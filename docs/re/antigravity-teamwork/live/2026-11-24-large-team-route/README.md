@@ -14,7 +14,7 @@ exists, no gate was written and no proof artifact was produced.
 
 | Item | Value |
 |---|---|
-| CLI | Antigravity Linux CLI `1.5.16`, `/home/john/.local/bin/agy`, 275,067,592 B, SHA-256 `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` |
+| CLI | Antigravity Linux CLI `1.5.16`, `<binary>`, 275,067,592 B, SHA-256 `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` |
 | Version evidence | the session's own log line, `server.go:2782 Language server version: 1.5.16` (`run.cli.txt`); `agy --version` was **not** run and the hash was not re-measured for this run |
 | Model | `Gemini 4 Hydrogen (Medium)`, from the session log's model-override line (`run.cli.txt`) |
 | Interface | TUI session with `--dangerously-skip-permissions`; no `--print`, no `print_timeout`, no `promptLength` |
@@ -40,7 +40,7 @@ It is not a capture of the session and is not used for any behavioural claim.
 
 | Original pattern | Replacement |
 |---|---|
-| `/home/john/.gemini/antigravity-cli/scratch/teamwork/<run-id>` (the original run id is withheld) | `<appData>/scratch/teamwork/<run-id>` |
+| `~/.gemini/antigravity-cli/scratch/teamwork/<run-id>` (the original run id is withheld) | `<appData>/scratch/teamwork/<run-id>` |
 | `/tmp/opencode` (the working directory) | `<workspace>` |
 
 `ORIGINAL_REQUEST.md` is byte-identical to the original (319 B); it contains no

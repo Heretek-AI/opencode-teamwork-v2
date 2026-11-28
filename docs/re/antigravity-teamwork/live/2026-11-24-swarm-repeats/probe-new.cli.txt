@@ -9,8 +9,8 @@ W1124 16:35:48.597175      98 cache.go:169] Cache(loadCodeAssistResponse): Singl
 W1124 16:35:48.597206      98 cache.go:169] Cache(userInfo): Singleflight refresh failed: failed to get load code assist response: error getting token source: You are not logged into Antigravity.
 E1124 16:35:48.597536      93 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
 I1124 16:35:48.600004     115 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
-I1124 16:35:48.601726      82 auth_store.go:199] Using file-based secret storage at /home/john/.config/antigravity/plugin-secrets.json
-I1124 16:35:48.601740      82 auth_store.go:199] Using file-based secret storage at /home/john/.config/antigravity/plugin-secrets.json
+I1124 16:35:48.601726      82 auth_store.go:199] Using file-based secret storage at ~/.config/antigravity/plugin-secrets.json
+I1124 16:35:48.601740      82 auth_store.go:199] Using file-based secret storage at ~/.config/antigravity/plugin-secrets.json
 W1124 16:35:48.601857     135 cache.go:169] Cache(peopleInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
 E1124 16:35:48.601909     135 errorreport.go:282] error getting token source: You are not logged into Antigravity.
 W1124 16:35:48.602031      82 defaults.go:709] failed to get cs path: cs path /usr/bin/cs invalid
@@ -42,8 +42,8 @@ I1124 16:35:48.640015     374 server.go:5005] [RemoteControl] RemoteControlEnabl
 I1124 16:35:48.640024     374 server.go:6124] [RemoteControl] Session toggle is off, staying disconnected
 I1124 16:35:48.640030     374 server.go:5802] [RemoteControl] Resolved proxyServerURL: ""
 E1124 16:35:48.640037       1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": .gemini must be an absolute path: path is not absolute, falling back to default
-I1124 16:35:48.640058       1 common.go:215] CLI app data directory: /home/john/.gemini/antigravity-cli
-I1124 16:35:48.640076       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[<workspace>] appDataDir=/home/john/.gemini/antigravity-cli languageServer=true codeAssist=true
+I1124 16:35:48.640058       1 common.go:215] CLI app data directory: ~/.gemini/antigravity-cli
+I1124 16:35:48.640076       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[<workspace>] appDataDir=~/.gemini/antigravity-cli languageServer=true codeAssist=true
 I1124 16:35:48.640122       1 auth_provider.go:816] [AuthProvider] SetEnableBusinessLogin called with enable: true
 I1124 16:35:48.640128     405 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
 I1124 16:35:48.640189     374 profiler.go:231] Continuous pprof profiling is disabled.
@@ -62,7 +62,7 @@ I1124 16:35:48.641142       1 server.go:2366] Backend project ID updated dynamic
 I1124 16:35:48.641158       1 analytics.go:249] CLI startup completed (took 46.743445ms, phases [main_entered=0ms ls_start=0ms ls_ready=44ms launch_cli=45ms backend_created=46ms project_resolved=46ms])
 I1124 16:35:48.641192       1 printmode.go:209] Print mode: starting (promptLength=51, model="", conversationID="")
 I1124 16:35:48.641203       1 manager.go:610] Initializing CLI store manager for workspace <workspace>
-I1124 16:35:48.641526       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from /home/john/.gemini/config/config.json
+I1124 16:35:48.641526       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from ~/.gemini/config/config.json
 I1124 16:35:48.641552       1 cli_setting_manager.go:98] CLI settings initialized: permissions=&{Allow:[command(*) execute_url(*) mcp(*) command(mkdir)] Deny:[] Ask:[write_file(*) replace_file_content(*) multi_replace_file_content(*)]}, toolPermission=request-review
 I1124 16:35:48.642231     223 reconcile_summaries.go:94] [Summaries] reconcile checked 561 conversations, restored 0, cached 561, skipped 0, dropped 0, cancelled false in 2ms (resident: 0 -> 0)
 W1124 16:35:49.098436     171 mcp_auth.go:885] OAuth setup failed for twitter: OAuth client ID required: server supports neither client ID metadata documents nor dynamic client registration

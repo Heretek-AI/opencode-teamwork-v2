@@ -4,7 +4,7 @@
 - **Branch:** `feat/remediation-waves-1-4`, merged into `main` at `884744e` and pushed
 - **Base for the audit:** `main` @ `efb5232ca` (last scanner analysis before the branch)
 - **Host contract:** OpenCode 2.4.1, zero runtime dependencies
-- **Reference behaviour:** `/home/john/.local/bin/agy` 1.5.17, `teamwork` command
+- **Reference behaviour:** `<binary>` 1.5.17, `teamwork` command
 - **Integrity mode:** `development`
 - **Date:** 2026-11-25
 

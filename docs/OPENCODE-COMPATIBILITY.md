@@ -12,7 +12,7 @@ implementation departs from them, and how the departure is tested.
 > are not mistaken for present behaviour.
 
 **Audited host:** OpenCode **2.4.1**, commit `b0cda2010b`, read from the clone at
-`/home/john/Projects/opencode`. Package version and commit are OBSERVED
+`opencode`. Package version and commit are OBSERVED
 (`package.json:5`; `git log -1` in the clone). **Audited plugin (historical):**
 this checkout at `main` `6340f64` (`package.json` version `0.16.0`). The
 current tree is version 0.19.4; the 0.19.2 runtime evidence is recorded in
@@ -408,7 +408,7 @@ tests/runtime/
 - Packaging: `tests/` is not in the root `files` list, so it is excluded from
   the tarball by omission. `npm pack --dry-run` and
   `scripts/test-packed-tarball.mjs` are the guards.
-- No test imports from `/home/john/Projects/opencode` at runtime. The clone is
+- No test imports from `opencode` at runtime. The clone is
   a reading reference; the harness installs the published packages.
 - The L4 suite is opt-in via `TEAMWORK_LIVE=1`; it is never a correctness gate.
 
