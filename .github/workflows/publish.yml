@@ -106,6 +106,8 @@ jobs:
       # Trusted publishing (OIDC) needs npm >= 11.5.1. Prefer the latest npm but
       # fall back to the newest 11.x if the latest requires a newer Node.
       # Both jobs pin the same npm version so `npm pack` is byte-identical.
+      # The pin lives in `.github/tools/npm/package-lock.json` and is installed
+      # with the lockfile-aware `npm ci` (no ad-hoc registry install).
       #
       # Run from a clean temp directory: npm reads `.npmrc` relative to the
       # working directory, and the consistency guard rejects a committed
@@ -116,10 +118,13 @@ jobs:
           NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-userconfig
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
-          mkdir -p "$RUNNER_TEMP/npm-clean"
+          mkdir -p "$RUNNER_TEMP/npm-clean" "$RUNNER_TEMP/npm-pin"
           cd "$RUNNER_TEMP/npm-clean"
-          npm install -g --ignore-scripts --registry=https://registry.npmjs.org npm@11.21.3
-          npm --version
+          cp "$GITHUB_WORKSPACE/.github/tools/npm/package.json" \
+             "$GITHUB_WORKSPACE/.github/tools/npm/package-lock.json" "$RUNNER_TEMP/npm-pin/"
+          npm ci --prefix "$RUNNER_TEMP/npm-pin" --ignore-scripts --registry=https://registry.npmjs.org
+          echo "$RUNNER_TEMP/npm-pin/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/npm-pin/node_modules/.bin/npm" --version
           node -e "const v=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(v[0]<11||(v[0]===11&&v[1]<5)){console.error('npm too old for OIDC:',v.join('.'));process.exit(1)}"
 
       - name: Sanity check
@@ -246,10 +251,13 @@ jobs:
           NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-userconfig
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
-          mkdir -p "$RUNNER_TEMP/npm-clean"
+          mkdir -p "$RUNNER_TEMP/npm-clean" "$RUNNER_TEMP/npm-pin"
           cd "$RUNNER_TEMP/npm-clean"
-          npm install -g --ignore-scripts --registry=https://registry.npmjs.org npm@11.21.3
-          npm --version
+          cp "$GITHUB_WORKSPACE/.github/tools/npm/package.json" \
+             "$GITHUB_WORKSPACE/.github/tools/npm/package-lock.json" "$RUNNER_TEMP/npm-pin/"
+          npm ci --prefix "$RUNNER_TEMP/npm-pin" --ignore-scripts --registry=https://registry.npmjs.org
+          echo "$RUNNER_TEMP/npm-pin/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/npm-pin/node_modules/.bin/npm" --version
 
       - name: Download the release tarball
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
