@@ -1,0 +1,8 @@
+{
+  "name": "heretek-ai-ci-npm-pin",
+  "private": true,
+  "description": "Lockfile-pinned npm used by the publish workflow (zizmor adhoc-packages).",
+  "dependencies": {
+    "npm": "11.21.3"
+  }
+}

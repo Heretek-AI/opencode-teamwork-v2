@@ -21,7 +21,7 @@
 The plugin was written against an earlier V2 host and the README still says
 OpenCode `v2.0.26` (`README.md:18`). The audited host is 2.4.1
 (`b0cda2010b`). In this ADR, `packages/...` paths are in the audited clone at
-`/home/john/Projects/opencode`; paths under `plugins/`, `scripts/` or `agents/`
+`opencode`; paths under `plugins/`, `scripts/` or `agents/`
 are this repository. Reading the two trees side by side
 (`docs/OPENCODE-COMPATIBILITY.md` §1-§3) produced two findings:
 

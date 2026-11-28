@@ -56,7 +56,7 @@ swarm existed at the snapshot.
 
 | Original pattern | Replacement |
 |---|---|
-| `/home/john/.gemini/antigravity-cli/brain/<conversation>` (C, D state roots) | `<appData>/brain/<conversation>` |
+| `~/.gemini/antigravity-cli/brain/<conversation>` (C, D state roots) | `<appData>/brain/<conversation>` |
 | `/tmp/opencode/re-r4/ws-c`, `/tmp/opencode/re-r4/ws-d` | `<workspace-C>`, `<workspace-D>` |
 | D's caller conversation id | `<caller-conversation>` |
 | the probe conversation ids | `<conversation-old>`, `<conversation-new>` |

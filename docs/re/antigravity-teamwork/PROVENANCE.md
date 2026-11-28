@@ -11,14 +11,14 @@ Three binaries are in play, and this corpus keeps all three apart. They form **t
 
 | Axis | Version | Path / status | Bytes | SHA-256 | Sentinel slice start (1-based) | `### Route Summary` (0-based) |
 |---|---|---|---:|---|---|---:|
-| Live | 1.5.16 | installed CLI, `/home/john/.local/bin/agy` | 275,067,592 | `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` | 113,868,721 | 113,892,679 |
+| Live | 1.5.16 | installed CLI, `<binary>` | 275,067,592 | `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` | 113,868,721 | 113,892,679 |
 | Historical (previous live) | 1.5.15 | no longer on disk in this pass; recorded from the 2026-11-23 runs | 273,879,752 | `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d` | 113,300,479 | 113,324,437 |
 | Historical (static) | 1.5.14 | re-extracted from the archived tarball, `~/Downloads/cli_linux_x64.tar.gz` | 273,240,776 | `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94` | 113,241,709 | 113,265,667 |
 
-- Source archive SHA-256 [OBSERVED]: `d58386322d2073e96b33f7cc32b4e9ae2db6228f58440369725967b2de48c7b5` (`/home/john/Downloads/cli_linux_x64.tar.gz`, 101,195,950 bytes) — this archive is the **1.5.14** build. [OBSERVED — `sha256sum`; extracting it reproduces the 1.5.14 binary hash below, and the 1.5.14 version was recorded from `agy --version` before the upgrade]
+- Source archive SHA-256 [OBSERVED]: `d58386322d2073e96b33f7cc32b4e9ae2db6228f58440369725967b2de48c7b5` (`<capture>/cli_linux_x64.tar.gz`, 101,195,950 bytes) — this archive is the **1.5.14** build. [OBSERVED — `sha256sum`; extracting it reproduces the 1.5.14 binary hash below, and the 1.5.14 version was recorded from `agy --version` before the upgrade]
 - Static binary SHA-256 [OBSERVED]: `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94` (273,240,776 bytes), re-extracted on 2026-11-24 from the archived tarball. The older working paths `/tmp/opencode/antigravity-re/antigravity` and `/tmp/opencode/ver-fix-1.5.14/` no longer exist on the host; the archive is the durable copy. [OBSERVED — re-extracted and re-hashed in this pass]
-- Live binary SHA-256 [OBSERVED]: `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` (275,067,592 bytes), `/home/john/.local/bin/agy`; the file mtime is `2026-11-24 14:02:08 -05:00`, the instant the auto-update replaced the 1.5.15 build. The version string `1.5.16` is read from the host server logs `cli-20261124_142128.log:3` and `cli-20261124_142542.log:3` (`Language server version: 1.5.16`); `agy --version` was **not** re-run in this corrections pass, so the hash and the log line are the earners here. [OBSERVED — `sha256sum`, `stat`, log line 3]
-- Previous live binary [OBSERVED at run time; not re-verifiable now]: `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d` (273,879,752 bytes), `agy --version` = `1.5.15`; corroborated by the run server logs `cli-20261123_073544.log:3`, `_104212.log:3`, `_105147.log:3`, `_105431.log:3`, `_110054.log:3` (`Language server version: 1.5.15`). The preserved copy the run notes named, `/home/john/.local/bin/agy.1795546924480305380.old`, is **not present** on 2026-11-24; the 1.5.15 hash and size therefore rest on the earlier measurement and the run logs, not on a file that can be re-hashed in this pass. [OBSERVED then; absence OBSERVED now]
+- Live binary SHA-256 [OBSERVED]: `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` (275,067,592 bytes), `<binary>`; the file mtime is `2026-11-24 14:02:08 -05:00`, the instant the auto-update replaced the 1.5.15 build. The version string `1.5.16` is read from the host server logs `cli-20261124_142128.log:3` and `cli-20261124_142542.log:3` (`Language server version: 1.5.16`); `agy --version` was **not** re-run in this corrections pass, so the hash and the log line are the earners here. [OBSERVED — `sha256sum`, `stat`, log line 3]
+- Previous live binary [OBSERVED at run time; not re-verifiable now]: `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d` (273,879,752 bytes), `agy --version` = `1.5.15`; corroborated by the run server logs `cli-20261123_073544.log:3`, `_104212.log:3`, `_105147.log:3`, `_105431.log:3`, `_110054.log:3` (`Language server version: 1.5.15`). The preserved copy the run notes named, `<binary>.1795546924480305380.old`, is **not present** on 2026-11-24; the 1.5.15 hash and size therefore rest on the earlier measurement and the run logs, not on a file that can be re-hashed in this pass. [OBSERVED then; absence OBSERVED now]
 - Build ID [OBSERVED]: `e91180c5c4c28f0207cfcfbbe3a26508` (`.note.gnu.build-id`, NT_GNU_BUILD_ID, 16-byte) — measured on the **1.5.14** static binary; the 1.5.15 and 1.5.16 build IDs are `UNKNOWN` (not measured).
 - Go toolchain string [OBSERVED]: `go1.28-20261102-RC01 cl/1012564305 +298f53e483 X:fieldtrack,boringscrypto,nogolistexportnewformat` (an internal Google release-candidate Go 1.28 build, not a public release) — measured on the **1.5.14** static binary; the 1.5.15/1.5.16 strings are `UNKNOWN`.
 
@@ -43,7 +43,7 @@ A run's identity is established by three measurements, and they answer different
 
 They can disagree, and the disagreement is evidence, not noise. The **hash is authoritative for what executed**: if a stored binary and a log disagree, believe the bytes only for the run whose process wrote the log, and never transfer a `--version` reading taken later onto an earlier run. **A server-log line belongs only to the process that wrote it** — it does not describe a sibling process, a later process, or the current install. [POLICY — method rule, derived from the observations below]
 
-**An auto-update can land mid-process.** Observed on 2026-11-24: a language-server process started at `14:02:04` local (−05:00) logged `Language server version: 1.5.15` (`cli-20261124_140204.log:3`), while `/home/john/.local/bin/agy` carries mtime `14:02:08` local and hashes to the 1.5.16 value. The process that started four seconds earlier was running the old bytes; the file on disk was replaced under it. A later `agy --version` or `sha256sum` would describe 1.5.16 and be wrong for that process. This is why the rule above puts the log and the hash on the same process, and why a capture must record the log line and the hash of the binary **that process** launched. [OBSERVED — log line 3, file mtime, `sha256sum`]
+**An auto-update can land mid-process.** Observed on 2026-11-24: a language-server process started at `14:02:04` local (−05:00) logged `Language server version: 1.5.15` (`cli-20261124_140204.log:3`), while `<binary>` carries mtime `14:02:08` local and hashes to the 1.5.16 value. The process that started four seconds earlier was running the old bytes; the file on disk was replaced under it. A later `agy --version` or `sha256sum` would describe 1.5.16 and be wrong for that process. This is why the rule above puts the log and the hash on the same process, and why a capture must record the log line and the hash of the binary **that process** launched. [OBSERVED — log line 3, file mtime, `sha256sum`]
 
 ## Licensing and Redistribution Notice
 
@@ -72,9 +72,9 @@ Artifact facts in this section are [OBSERVED]; the licensing paragraph below is 
 Exact commands to re-derive identity and the string dump. Paths refer to the investigation environment. [OBSERVED]
 
 ```sh
-sha256sum /home/john/Downloads/cli_linux_x64.tar.gz        # 1.5.14 source archive
+sha256sum <capture>/cli_linux_x64.tar.gz        # 1.5.14 source archive
 mkdir -p /tmp/opencode/axis116-1.5.14 && cd /tmp/opencode/axis116-1.5.14
-tar -xzf /home/john/Downloads/cli_linux_x64.tar.gz         # -> ./antigravity (1.5.14)
+tar -xzf <capture>/cli_linux_x64.tar.gz         # -> ./antigravity (1.5.14)
 sha256sum antigravity                                      # 37873b80…97d8c94
 readelf -h antigravity
 readelf -SW antigravity
@@ -90,12 +90,12 @@ grep -aob '### Route Summary' antigravity                     # 113265667 (0-bas
 
 # live axis (1.5.16, installed; one zero-turn probe in 17, one completed Document Review run in 18, one route selection in 19 and command repeats in 20)
 agy --version                                              # 1.5.16 (not re-run in the corrections pass)
-sha256sum /home/john/.local/bin/agy                        # 05245f43…430934e785
-stat -c '%s %y' /home/john/.local/bin/agy                  # 275067592, mtime 2026-11-24 14:02:08
+sha256sum <binary>                        # 05245f43…430934e785
+stat -c '%s %y' <binary>                  # 275067592, mtime 2026-11-24 14:02:08
 sed -n '3p' ~/.gemini/antigravity-cli/log/cli-20261124_142128.log   # Language server version: 1.5.16
 sed -n '3p' ~/.gemini/antigravity-cli/log/cli-20261124_160951.log   # Language server version: 1.5.16 (run 18)
-tail -c +113868721 /home/john/.local/bin/agy | head -c 36482 | sha256sum   # same 3e8c347e…
-grep -aob '### Route Summary' /home/john/.local/bin/agy     # 113892679 (0-based)
+tail -c +113868721 <binary> | head -c 36482 | sha256sum   # same 3e8c347e…
+grep -aob '### Route Summary' <binary>     # 113892679 (0-based)
 sed -n '3p' ~/.gemini/antigravity-cli/log/cli-20261124_142128.log   # 1.5.16
 ```
 

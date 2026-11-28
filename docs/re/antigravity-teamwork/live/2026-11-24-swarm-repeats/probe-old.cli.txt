@@ -9,8 +9,8 @@ W1124 16:35:28.938489     114 cache.go:169] Cache(loadCodeAssistResponse): Singl
 W1124 16:35:28.938551     114 cache.go:169] Cache(userInfo): Singleflight refresh failed: failed to get load code assist response: error getting token source: You are not logged into Antigravity.
 E1124 16:35:28.938931      94 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
 I1124 16:35:28.942163     148 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
-I1124 16:35:28.944035      83 auth_store.go:199] Using file-based secret storage at /home/john/.config/antigravity/plugin-secrets.json
-I1124 16:35:28.944046      83 auth_store.go:199] Using file-based secret storage at /home/john/.config/antigravity/plugin-secrets.json
+I1124 16:35:28.944035      83 auth_store.go:199] Using file-based secret storage at ~/.config/antigravity/plugin-secrets.json
+I1124 16:35:28.944046      83 auth_store.go:199] Using file-based secret storage at ~/.config/antigravity/plugin-secrets.json
 W1124 16:35:28.944303     168 cache.go:169] Cache(peopleInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
 E1124 16:35:28.944352     168 errorreport.go:282] error getting token source: You are not logged into Antigravity.
 W1124 16:35:28.944404      83 defaults.go:709] failed to get cs path: cs path /usr/bin/cs invalid
@@ -45,8 +45,8 @@ I1124 16:35:28.985091     429 manager.go:98] Migration [MIGRATION_ID_SANITY_CHEC
 I1124 16:35:28.985107       1 common.go:194] Launching CLI mode
 E1124 16:35:28.985127       1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": .gemini must be an absolute path: path is not absolute, falling back to default
 I1124 16:35:28.985151     429 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
-I1124 16:35:28.985145       1 common.go:215] CLI app data directory: /home/john/.gemini/antigravity-cli
-I1124 16:35:28.985166       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[<workspace>] appDataDir=/home/john/.gemini/antigravity-cli languageServer=true codeAssist=true
+I1124 16:35:28.985145       1 common.go:215] CLI app data directory: ~/.gemini/antigravity-cli
+I1124 16:35:28.985166       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[<workspace>] appDataDir=~/.gemini/antigravity-cli languageServer=true codeAssist=true
 I1124 16:35:28.985155     429 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
 I1124 16:35:28.985216       1 auth_provider.go:816] [AuthProvider] SetEnableBusinessLogin called with enable: true
 I1124 16:35:28.985245     429 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
@@ -63,7 +63,7 @@ I1124 16:35:28.986513       1 analytics.go:249] CLI startup completed (took 51.2
 I1124 16:35:28.986545       1 printmode.go:209] Print mode: starting (promptLength=59, model="", conversationID="")
 I1124 16:35:28.986558       1 manager.go:610] Initializing CLI store manager for workspace <workspace>
 I1124 16:35:28.986925     423 reconcile_summaries.go:94] [Summaries] reconcile checked 560 conversations, restored 0, cached 560, skipped 0, dropped 0, cancelled false in 1ms (resident: 0 -> 0)
-I1124 16:35:28.986965       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from /home/john/.gemini/config/config.json
+I1124 16:35:28.986965       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from ~/.gemini/config/config.json
 I1124 16:35:28.987010       1 cli_setting_manager.go:98] CLI settings initialized: permissions=&{Allow:[command(*) execute_url(*) mcp(*) command(mkdir)] Deny:[] Ask:[write_file(*) replace_file_content(*) multi_replace_file_content(*)]}, toolPermission=request-review
 W1124 16:35:29.464457     210 mcp_auth.go:885] OAuth setup failed for twitter: OAuth client ID required: server supports neither client ID metadata documents nor dynamic client registration
 I1124 16:35:38.991594       1 hooks_manager.go:54] loaded 1 named hooks from 1 hooks.json file(s)

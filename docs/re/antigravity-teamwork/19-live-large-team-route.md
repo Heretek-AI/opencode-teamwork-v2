@@ -17,7 +17,7 @@ Evidence bundle: [`live/2026-11-24-large-team-route/`](live/2026-11-24-large-tea
 |---|---|---|
 | Date | 2026-11-24 (local −05:00) | OBSERVED — file mtimes |
 | CLI | Antigravity Linux CLI **1.5.16** | OBSERVED — the session's own server log line, `server.go:2782 Language server version: 1.5.16` (`run.cli.txt`) |
-| Binary | `/home/john/.local/bin/agy`, 275,067,592 B | OBSERVED — corpus live axis (`PROVENANCE.md`) |
+| Binary | `<binary>`, 275,067,592 B | OBSERVED — corpus live axis (`PROVENANCE.md`) |
 | SHA-256 | `05245f4346d16b679fd059a73081af0161607a76b4a164642bd007430934e785` | OBSERVED — corpus live axis; the hash was **not** re-measured in this pass |
 | Model | `Gemini 4 Hydrogen (Medium)` | OBSERVED — the session log's `model_config_manager.go:375 … label="Gemini 4 Hydrogen (Medium)"` (`run.cli.txt`), reported as **Gemini 4 Hydrogen Medium** |
 | Interface | TUI session (not `--print`; no `print_timeout`) | OBSERVED — no print-mode lines in the session log |
