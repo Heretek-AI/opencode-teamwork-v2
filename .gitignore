@@ -26,3 +26,6 @@ docs/re/_scratch/
 docs/re/tools/pclntab/pclntab
 docs/re/tools/strhdr/strhdr
 signer/target/
+
+# Local Claude Code overrides (never synced by fleet-sync)
+.claude/settings.local.json
