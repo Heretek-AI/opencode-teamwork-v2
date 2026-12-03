@@ -31,7 +31,7 @@ async function triggerIdle(loaded: any, directory: string, sessionID: string, ba
 
 async function syntheticTexts(loaded: any, sessionID: string): Promise<string[]> {
   const texts: string[] = []
-  const inbox = await loaded.host.sessions.inbox.list({ sessionID }).catch(() => null)
+  const inbox = await loaded.host.sessions.inbox.list({ sessionID })
   const items = Array.isArray(inbox) ? inbox : Array.isArray(inbox?.data) ? inbox.data : []
   for (const item of items) {
     const t = item?.payload?.text ?? item?.text ?? item?.input?.text

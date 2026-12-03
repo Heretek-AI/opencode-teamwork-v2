@@ -135,9 +135,9 @@ try {
     assert.equal(mock.syntheticCalls.length, 0)
   })
 
-  await runCase("does not nudge after teamwork_handoff is recorded", async () => {
+  await runCase("does not nudge after teamwork_handoff is persisted to handoffs/index.json", async () => {
     const runPath = join(tmp, "run-3")
-    mkdirSync(runPath, { recursive: true })
+    mkdirSync(join(runPath, "handoffs"), { recursive: true })
     writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH" }))
 
     const mock = createMockCtx({ "ses-worker-3": "team/worker" })
@@ -152,16 +152,83 @@ try {
       input: { agent: "team/worker" },
       result: { metadata: { sessionID: "ses-worker-3" } },
     })
+
+    // A refused handoff must NOT mark handoffRecorded = true.
+    await mock.emitToolAfter({
+      tool: "teamwork_handoff",
+      id: "call-handoff-refused",
+      sessionID: "ses-worker-3",
+      agent: "team/worker",
+      status: "completed",
+      result: { content: "refused: missing required section" },
+    })
+    await mock.emitIdle({ sessionID: "ses-worker-3", background: [] })
+    assert.equal(mock.syntheticCalls.length, 1)
+
+    // Now persist a valid handoff entry and emit a recorded result.
+    writeFileSync(
+      join(runPath, "handoffs", "index.json"),
+      JSON.stringify({
+        entries: [
+          {
+            agent: "team/worker",
+            agentSessionId: "ses-worker-3",
+            generatedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    )
     await mock.emitToolAfter({
       tool: "teamwork_handoff",
       id: "call-handoff",
       sessionID: "ses-worker-3",
       agent: "team/worker",
       status: "completed",
-      result: { content: "ok" },
+      result: { content: "Handoff recorded: handoffs/t1-worker.md (120 bytes, sha256 abc)." },
     })
     await mock.emitIdle({ sessionID: "ses-worker-3", background: [] })
-    assert.equal(mock.syntheticCalls.length, 0)
+    assert.equal(mock.syntheticCalls.length, 1)
+  })
+
+  await runCase("nudges when handoffs/index.json only has a stale generatedAt or different agentSessionId", async () => {
+    const runPath = join(tmp, "run-3b")
+    mkdirSync(join(runPath, "handoffs"), { recursive: true })
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH" }))
+
+    const staleAt = new Date(Date.now() - 60_000).toISOString()
+    const freshAt = new Date(Date.now() + 1_000).toISOString()
+    writeFileSync(
+      join(runPath, "handoffs", "index.json"),
+      JSON.stringify({
+        entries: [
+          {
+            agent: "team/worker",
+            agentSessionId: "ses-worker-3b",
+            generatedAt: staleAt,
+          },
+          {
+            agent: "team/worker",
+            agentSessionId: "ses-other-worker",
+            generatedAt: freshAt,
+          },
+        ],
+      }),
+    )
+
+    const mock = createMockCtx({ "ses-worker-3b": "team/worker" })
+    await registerSubagentAndIdleHooks(mock.ctx, tmp, { runForSession: async () => runPath })
+
+    await mock.emitToolAfter({
+      tool: "subagent",
+      id: "call-3b",
+      sessionID: "ses-sentinel",
+      agent: "team/sentinel",
+      status: "completed",
+      input: { agent: "team/worker" },
+      result: { metadata: { sessionID: "ses-worker-3b" } },
+    })
+    await mock.emitIdle({ sessionID: "ses-worker-3b", background: [] })
+    assert.equal(mock.syntheticCalls.length, 1)
   })
 
   await runCase("never touches non-team sessions (e.g. build / general)", async () => {
@@ -177,10 +244,10 @@ try {
     assert.equal(mock.syntheticCalls.length, 0)
   })
 
-  await runCase("does not nudge when run is in a terminal phase", async () => {
+  await runCase("does not nudge when run is in a terminal or unrecognized phase", async () => {
     const runPath = join(tmp, "run-5")
     mkdirSync(runPath, { recursive: true })
-    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "COMPLETE" }))
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DONE" }))
 
     const mock = createMockCtx({ "ses-worker-5": "team/worker" })
     await registerSubagentAndIdleHooks(mock.ctx, tmp, { runForSession: async () => runPath })
@@ -194,6 +261,10 @@ try {
       input: { agent: "team/worker" },
       result: { metadata: { sessionID: "ses-worker-5" } },
     })
+    await mock.emitIdle({ sessionID: "ses-worker-5", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "UNKNOWN" }))
     await mock.emitIdle({ sessionID: "ses-worker-5", background: [] })
     assert.equal(mock.syntheticCalls.length, 0)
   })

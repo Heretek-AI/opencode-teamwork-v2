@@ -52,10 +52,10 @@ npm pack --dry-run                       # packaging guard; tests/ and docs/re/ 
 
 cd tests/runtime
 bun install --frozen-lockfile
-bun run test                              # L1-L3 against the real OpenCode 2.4.1
+bun run test                              # L1-L3 against the real OpenCode 2.4.4
 ```
 
-- `tests/runtime/` is dev-only: bun, exact `@opencode/*@2.4.1`, excluded from
+- `tests/runtime/` is dev-only: bun, exact `@opencode/*@2.4.4`, excluded from
   `files`, root dependencies stay empty.
 - L1 loads the plugin from memory and from a local directory, asserts the 26-tool
   catalog, commands, permissions, storage namespacing, agent decoding and result

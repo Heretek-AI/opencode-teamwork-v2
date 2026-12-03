@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { clean } from "./text-utils.ts"
 
 /**
  * Maximum number of synthetic continuations admitted per session before letting
@@ -10,15 +11,14 @@ export const MAX_IDLE_NUDGES = 2
 const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
 
-const TERMINAL_PHASES = new Set([
-  "COMPLETE",
-  "COMPLETED",
-  "DONE",
-  "ABORTED",
-  "CANCELLED",
-  "CANCELED",
-  "FAILED",
-  "HALTED",
+const ACTIVE_PHASES = new Set([
+  "LOAD_SPEC",
+  "WORKTREE_INIT",
+  "DAG_BUILD",
+  "DISPATCH",
+  "SECURITY_AUDIT",
+  "FINAL_VERIFICATION",
+  "MERGE",
 ])
 
 const HANDOFF_EXEMPT_TEAM_AGENTS = new Set([
@@ -49,7 +49,7 @@ type PendingDispatch = {
 export type SubagentHookDeps = {
   runForSession: (ctx: any, root: string, sessionID: string | undefined) => Promise<string | undefined>
   readRunPhase?: (runPath: string) => string | undefined
-  hasRecentHandoff?: (runPath: string, agent: string, sinceMs: number) => boolean
+  hasRecentHandoff?: (runPath: string, agent: string, sinceMs: number, childSessionID?: string) => boolean
 }
 
 function defaultReadRunPhase(runPath: string): string | undefined {
@@ -63,7 +63,12 @@ function defaultReadRunPhase(runPath: string): string | undefined {
   }
 }
 
-function defaultHasRecentHandoff(runPath: string, agent: string, sinceMs: number): boolean {
+function defaultHasRecentHandoff(
+  runPath: string,
+  agent: string,
+  sinceMs: number,
+  childSessionID?: string,
+): boolean {
   try {
     const p = join(runPath, "handoffs", "index.json")
     if (!existsSync(p)) return false
@@ -73,16 +78,20 @@ function defaultHasRecentHandoff(runPath: string, agent: string, sinceMs: number
       : Array.isArray(parsed?.handoffs)
         ? parsed.handoffs
         : []
+    const normalizedChildId = childSessionID ? clean(childSessionID, 64).trim() : ""
     for (const entry of entries) {
       if (!entry || entry.agent !== agent) continue
+      if (normalizedChildId) {
+        const entrySessionId = typeof entry.agentSessionId === "string" ? clean(entry.agentSessionId, 64).trim() : ""
+        if (entrySessionId !== normalizedChildId) continue
+      }
+      const rawTs = entry.generatedAt ?? entry.recordedAt ?? entry.createdAt ?? entry.timestamp
       const ts =
-        typeof entry.recordedAt === "string"
-          ? Date.parse(entry.recordedAt)
-          : typeof entry.createdAt === "string"
-            ? Date.parse(entry.createdAt)
-            : typeof entry.timestamp === "number"
-              ? entry.timestamp
-              : Number.NaN
+        typeof rawTs === "string"
+          ? Date.parse(rawTs)
+          : typeof rawTs === "number"
+            ? rawTs
+            : Number.NaN
       // Allow a small clock/ordering slack (5s) in case of coarse timestamps.
       if (Number.isFinite(ts) && ts >= sinceMs - 5_000) return true
       // If no parseable timestamp is present, conservatively treat an existing
@@ -93,6 +102,22 @@ function defaultHasRecentHandoff(runPath: string, agent: string, sinceMs: number
   } catch {
     return false
   }
+}
+
+function extractResultText(result: any): string {
+  if (!result) return ""
+  if (typeof result.content === "string") return result.content
+  if (Array.isArray(result.content)) {
+    return result.content
+      .map((part: any) => (part && part.type === "text" && typeof part.text === "string" ? part.text : ""))
+      .join("")
+  }
+  return ""
+}
+
+function isHandoffRecordedResult(result: any): boolean {
+  const text = extractResultText(result).trim()
+  return text.startsWith("Handoff recorded:")
 }
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -178,7 +203,10 @@ export async function registerSubagentAndIdleHooks(
           tracked.idleNudges = 0
           tracked.stalled = false
           if (event.tool === "teamwork_handoff") {
-            tracked.handoffRecorded = true
+            const persisted =
+              isHandoffRecordedResult(event?.result) &&
+              (!tracked.runPath || hasRecentHandoff(tracked.runPath, tracked.agent, tracked.dispatchedAt, sessionID))
+            if (persisted) tracked.handoffRecorded = true
           }
         }
         if (sentinelIdleNudges.has(sessionID)) {
@@ -268,11 +296,11 @@ export async function registerSubagentAndIdleHooks(
       if (!runPath) return
 
       const phase = readRunPhase(runPath)
-      if (phase && TERMINAL_PHASES.has(phase.toUpperCase())) return
+      if (!phase || !ACTIVE_PHASES.has(phase.toUpperCase())) return
 
       // Case 1: team/* child subagent trying to go idle without calling teamwork_handoff.
       if (tracked && !HANDOFF_EXEMPT_TEAM_AGENTS.has(agent)) {
-        if (tracked.handoffRecorded || hasRecentHandoff(runPath, agent, tracked.dispatchedAt)) {
+        if (tracked.handoffRecorded || hasRecentHandoff(runPath, agent, tracked.dispatchedAt, sessionID)) {
           tracked.handoffRecorded = true
           tracked.stalled = false
           return
@@ -304,7 +332,7 @@ export async function registerSubagentAndIdleHooks(
         for (const child of trackedSubagents.values()) {
           if (child.parentSessionID !== sessionID) continue
           if (child.handoffRecorded) continue
-          if (child.runPath && hasRecentHandoff(child.runPath, child.agent, child.dispatchedAt)) {
+          if (child.runPath && hasRecentHandoff(child.runPath, child.agent, child.dispatchedAt, child.childSessionID)) {
             child.handoffRecorded = true
             child.stalled = false
             continue
