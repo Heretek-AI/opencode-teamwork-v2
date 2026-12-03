@@ -959,14 +959,8 @@ export function classifyTournamentRoute(
 // ---------------------------------------------------------------------------
 
 /** Range violation for a numeric config field (integer-aware). */
-function isOutOfRangeNumber(val: unknown, min: number, max: number, integer: boolean): boolean {
-  return (
-    typeof val !== "number" ||
-    !Number.isFinite(val) ||
-    val < min ||
-    val > max ||
-    (integer && !Number.isInteger(val))
-  )
+function isOutOfRangeNumber(val: number, min: number, max: number, integer: boolean): boolean {
+  return !Number.isFinite(val) || val < min || val > max || (integer && !Number.isInteger(val))
 }
 
 /** Resolve the width alias pair: only one of branchingFactor/width, or identical values. */
@@ -994,7 +988,7 @@ function checkTournamentNum(
   rangeText: string,
 ): number | string {
   if (val === undefined || val === null) return fallback
-  if (isOutOfRangeNumber(val, min, max, integer)) {
+  if (typeof val !== "number" || isOutOfRangeNumber(val, min, max, integer)) {
     return `${name} must be ${integer ? "an integer" : "a finite number"} ${rangeText} (got ${clean(val, 32)})`
   }
   return val
@@ -1493,7 +1487,7 @@ function duplicateCandidateError(manifest: TournamentManifest, id: string): stri
   return ownHas(manifest.candidates, id) ? `refused: candidateId "${id}" already exists` : null
 }
 
-const FALSIFY_STATUS: Record<string, CandidateStatus> = {
+const FALSIFY_STATUS: Record<RefutationVerdict, CandidateStatus> = {
   FALSIFIED: "pruned",
   WEAKENED: "weakened",
   SURVIVES: "survives",
@@ -1676,7 +1670,7 @@ function appendFalsifierRefutation(
   id: string,
   cand: CandidateNode,
   agent: string,
-  verdict: string,
+  verdict: RefutationVerdict,
   reason: string,
   counterexample: string | undefined,
   now: string,
@@ -2019,7 +2013,7 @@ export function scoreCandidates(
   }
   const candidateCount = totalCandidateCount(manifest)
   const duplicateScoreId = findDuplicateScoreId(input.scores)
-  if (duplicateScoreId) {
+  if (duplicateScoreId !== null) {
     return { ok: false, error: `refused: duplicate candidateId "${clean(duplicateScoreId, 32)}" in scores batch` }
   }
   if (input.scores.length > candidateCount) {

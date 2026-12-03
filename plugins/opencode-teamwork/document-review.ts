@@ -254,13 +254,13 @@ function isContainedRegularFile(root: string, candidatePath: string): { ok: true
   return { ok: true, resolved: target }
 }
 
-const FORMAT_HINT_ALIASES: Record<string, string> = {
-  markdown: "md",
-  latex: "tex",
-  text: "txt",
-  plain: "txt",
-  htm: "html",
-}
+const FORMAT_HINT_ALIASES = new Map<string, string>([
+  ["markdown", "md"],
+  ["latex", "tex"],
+  ["text", "txt"],
+  ["plain", "txt"],
+  ["htm", "html"],
+])
 
 const CONTENT_TYPE_FORMATS: Array<[string, string]> = [
   ["application/pdf", "pdf"],
@@ -296,7 +296,7 @@ function formatFromLabel(label: string): string {
 function inferFormat(formatHint: unknown, label = "", contentType = ""): string {
   const hint = typeof formatHint === "string" ? formatHint.trim().toLowerCase().replace(/^\./, "") : ""
   if (hint) {
-    return FORMAT_HINT_ALIASES[hint] ?? hint
+    return FORMAT_HINT_ALIASES.get(hint) ?? hint
   }
   const fromCt = formatFromContentType(contentType)
   if (fromCt) return fromCt

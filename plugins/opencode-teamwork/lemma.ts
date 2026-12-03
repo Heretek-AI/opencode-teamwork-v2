@@ -2157,7 +2157,7 @@ export function verifyLeanFile(options: LeanVerifyOptions): LeanVerifyResult {
 
   // In lake-build mode without an explicit target covering the file, also check the exact file via `lake env lean`
   if (!execFailed && exitCode === 0 && mode === "lake-build" && !options.lakeTarget) {
-    const fileRes = runLeanVerifySpawn(binPath, ["env", "lean", options.filePath], runDirCwd, env, timeoutMs, binName, "lake env lean")
+    const fileRes = runLeanVerifySpawn(binPath, ["env", "lean", options.filePath], runDirCwd, env, timeoutMs, "lake env lean")
     stdout = [stdout, fileRes.stdout].filter(Boolean).join("\n")
     stderr = [stderr, fileRes.stderr].filter(Boolean).join("\n")
     if (fileRes.failed) {
@@ -3768,7 +3768,7 @@ function auditLemmaNodeEvidence(
   const vReport = readNodeVerifyReport(runDir, id, verifyRel, reasons)
   const flags = summarizeVerifyFlags(vReport)
 
-  if (vReport && checkNodeStampedStatus(id, nStatus, vReport, flags, reasons)) {
+  if (checkNodeStampedStatus(id, nStatus, vReport, flags, reasons) && vReport) {
     checkStampedDeclarationBinding(runDir, id, n, nStatus, vReport, reasons)
     checkStampedAxiomBinding(id, vReport, approvedAxioms, reasons)
     checkStampedAttemptBinding(runDir, id, vReport, reasons)

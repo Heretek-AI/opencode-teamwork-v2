@@ -758,8 +758,7 @@ const CANONICAL_STATUS_BY_SHORT: Record<string, string> = {
 
 /** Legacy aliases resolve to the canonical node; unrecognised statuses stay `pending`. */
 function canonicalTaskStatus(fromStatus: string, validStatuses: Set<string>): string {
-  const short = CANONICAL_STATUS_BY_SHORT[fromStatus]
-  if (short !== undefined) return short
+  if (Object.hasOwn(CANONICAL_STATUS_BY_SHORT, fromStatus)) return CANONICAL_STATUS_BY_SHORT[fromStatus]
   return validStatuses.has(fromStatus) ? fromStatus : "pending"
 }
 
@@ -1312,14 +1311,21 @@ function checkReviewedDigests(run: string, audit: any, reasons: string[]): boole
 function checkFinalBinding(run: string, audit: any, reasons: string[]): boolean {
   const recordedFinal = audit?.reviewedDigests?.final ?? null
   if (recordedFinal === null) return false
-  const currentFinalValue = readJson<any>(run, join(run, "verify", "final.json"), undefined)
-  const currentFinalAt = typeof currentFinalValue?.generatedAt === "string" ? Date.parse(currentFinalValue.generatedAt) : Number.NaN
+  const finalRaw = readBoundedRunFile(run, join(run, "verify", "final.json"), 1024 * 1024)
+  let currentFinalAt = Number.NaN
+  let currentFinalDigest: string | null = null
+  if (finalRaw.status === "ok") {
+    try {
+      const parsed = JSON.parse(finalRaw.text)
+      if (typeof parsed?.generatedAt === "string") currentFinalAt = Date.parse(parsed.generatedAt)
+      if (parsed?.status === "PASS") currentFinalDigest = sha256Hex(finalRaw.text)
+    } catch {}
+  }
   const auditAt = typeof audit?.timestamp === "string" ? Date.parse(audit.timestamp) : Number.NaN
-  const current = evidenceDigestsFromDisk(run)
   // A final verdict written *after* the audit could not have been reviewed by
   // it; only a final that predates the audit is a binding mismatch.
   const writtenAfterAudit = Number.isFinite(currentFinalAt) && Number.isFinite(auditAt) && currentFinalAt > auditAt
-  if (!writtenAfterAudit && recordedFinal !== current.final) {
+  if (!writtenAfterAudit && recordedFinal !== currentFinalDigest) {
     reasons.push("[AUTH_STALE] security audit: verify/final.json changed since the audit reviewed it")
     return true
   }

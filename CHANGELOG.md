@@ -34,6 +34,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Full gate green: `npm test`, `test:agy-parity` 156/156, OpenCode 2.4.4
     checkout contract 5/5, `npm pack --dry-run` (119 files), runtime
     `bun test` 120 pass / 1 skip / 0 fail.
+  - CodeRabbit review fixes: own-key lookups (`FORMAT_HINT_ALIASES` Map,
+    `Object.hasOwn`), missing-report gate in `auditLemmaNodeEvidence`,
+    single `final.json` bounded read in `checkFinalBinding`, and tournament
+    type guards (`RefutationVerdict`, `!== null` duplicate check).
 
 ## [0.21.0] - 2026-12-03
 
