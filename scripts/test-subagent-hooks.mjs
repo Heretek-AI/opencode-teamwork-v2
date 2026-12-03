@@ -37,13 +37,13 @@ function createMockCtx(sessionAgents = {}) {
     ctx,
     syntheticCalls,
     async emitToolBefore(event) {
-      for (const fn of toolHooks["execute.before"]) await fn(event)
+      await Promise.all(toolHooks["execute.before"].map((fn) => fn(event)))
     },
     async emitToolAfter(event) {
-      for (const fn of toolHooks["execute.after"]) await fn(event)
+      await Promise.all(toolHooks["execute.after"].map((fn) => fn(event)))
     },
     async emitIdle(event) {
-      for (const fn of sessionHooks["experimental.idle"]) await fn(event)
+      await Promise.all(sessionHooks["experimental.idle"].map((fn) => fn(event)))
     },
   }
 }
@@ -97,9 +97,10 @@ try {
     assert.equal(trackedSubagents.get("ses-worker-1").agent, "team/worker")
 
     // Premature idle without handoff -> nudge 1 and 2, then capped (stalled = true).
-    for (let i = 1; i <= MAX_IDLE_NUDGES + 2; i++) {
-      await mock.emitIdle({ sessionID: "ses-worker-1", background: [] })
-    }
+    await Array.from({ length: MAX_IDLE_NUDGES + 2 }).reduce(
+      (prev) => prev.then(() => mock.emitIdle({ sessionID: "ses-worker-1", background: [] })),
+      Promise.resolve(),
+    )
     assert.equal(mock.syntheticCalls.length, MAX_IDLE_NUDGES)
     assert.match(mock.syntheticCalls[0].text, /teamwork_handoff/)
     assert.equal(trackedSubagents.get("ses-worker-1").stalled, true)

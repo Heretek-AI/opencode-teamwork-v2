@@ -10,28 +10,67 @@
 // before OpenCode cuts a release to npm.
 
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
-import { resolve, join } from "node:path"
-import { execFileSync } from "node:child_process"
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { join, resolve } from "node:path"
 
-const targetArg = process.argv[2] || process.env.OPENCODE_SRC_DIR || "opencode"
-const opencodeDir = resolve(process.cwd(), targetArg)
+const rawArg = process.argv[2] || process.env.OPENCODE_SRC_DIR || "opencode"
+if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
+  console.error("ERROR: Invalid OpenCode checkout path")
+  process.exit(2)
+}
 
-if (!existsSync(join(opencodeDir, "package.json"))) {
-  console.error(`ERROR: OpenCode checkout not found at ${opencodeDir}`)
+const candidateDir = resolve(process.cwd(), rawArg)
+if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
+  console.error("ERROR: OpenCode checkout directory not found")
   console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
   process.exit(2)
 }
 
-const pkg = JSON.parse(readFileSync(join(opencodeDir, "package.json"), "utf8"))
-let head = "unknown"
-try {
-  head = execFileSync("git", ["-C", opencodeDir, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim()
-} catch {}
+const opencodeDir = realpathSync(candidateDir)
+const pkgPath = join(opencodeDir, "package.json")
+if (!existsSync(pkgPath)) {
+  console.error("ERROR: Missing package.json in OpenCode checkout")
+  process.exit(2)
+}
 
-console.log(`Checking OpenCode checkout: ${opencodeDir} (v${pkg.version || "?"}, commit ${head})`)
+const pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
+const versionMatch = typeof pkg?.version === "string" ? /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(pkg.version.trim()) : null
+const safeVersion = versionMatch ? versionMatch[0] : "unknown"
+
+function readGitHeadShort(repoDir) {
+  try {
+    const headRaw = readFileSync(join(repoDir, ".git", "HEAD"), "utf8").trim()
+    if (headRaw.startsWith("ref: ")) {
+      const refRel = headRaw.slice(5).trim()
+      if (!refRel.includes("..") && !refRel.includes("\0")) {
+        const refPath = join(repoDir, ".git", refRel)
+        if (existsSync(refPath)) {
+          const sha = readFileSync(refPath, "utf8").trim()
+          const m = /^[0-9a-f]{7,40}$/i.exec(sha)
+          if (m) return m[0].slice(0, 10)
+        }
+      }
+    } else {
+      const m = /^[0-9a-f]{7,40}$/i.exec(headRaw)
+      if (m) return m[0].slice(0, 10)
+    }
+  } catch {}
+  return "unknown"
+}
+
+const head = readGitHeadShort(opencodeDir)
+console.log(`Checking OpenCode checkout (v${safeVersion}, commit ${head})`)
+
+const EXPECTED_FILES = new Set([
+  "packages/core/src/tool/plugin/subagent.ts",
+  "packages/plugin/src/promise/tool.ts",
+  "packages/plugin/src/promise/session.ts",
+  "packages/plugin/src/promise/permission.ts",
+  "packages/core/src/session/runner/llm.ts",
+])
 
 function readReq(rel) {
+  assert.ok(EXPECTED_FILES.has(rel), `unexpected relative path: ${rel}`)
   const full = join(opencodeDir, rel)
   assert.ok(existsSync(full), `missing expected upstream file: ${rel}`)
   return readFileSync(full, "utf8")
@@ -83,4 +122,4 @@ check("Session runner triggers experimental.idle with { sessionID, background }"
   assert.match(src, /hooks\.trigger\(["']session["'],\s*["']experimental\.idle["'],\s*\{\s*sessionID,\s*background\s*\}\)/, "llm runner no longer triggers session experimental.idle with { sessionID, background }")
 })
 
-console.log(`test-against-opencode-checkout: ${passed}/${passed} contract checks passed (OpenCode v${pkg.version || "?"} @ ${head})`)
+console.log(`test-against-opencode-checkout: ${passed}/${passed} contract checks passed (OpenCode v${safeVersion} @ ${head})`)
