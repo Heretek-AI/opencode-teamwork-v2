@@ -18,7 +18,7 @@ import { createSession, execute, type RunSession, type ToolResult } from "./run"
 const DEFAULT_RUN_ID = "20261124-000000-l2"
 const DEFAULT_REQUEST = "Ship a deterministic two-task change with tests."
 
-export interface PlanOptions {
+interface PlanOptions {
   readonly sessionId?: string
   readonly topology?: string
   /** `null` omits the request (a re-plan must omit it: the file is write-once). */
@@ -38,7 +38,7 @@ export interface PlanOptions {
   readonly [key: string]: unknown
 }
 
-export interface HostFixture {
+interface HostFixture {
   readonly project: Project
   readonly loaded: LoadedHost
   readonly root: RunSession
@@ -170,7 +170,8 @@ async function buildRunFixture(base: HostFixture, label: string, options?: PlanO
   if (!plan.content.startsWith("Planned ")) {
     throw new Error(`withRun(${label}): plan did not succeed: ${plan.content || plan.error}`)
   }
-  const runId = String(plan.content.match(/SESSION_ID: (\S+)/)?.[1] ?? overrides.sessionId ?? DEFAULT_RUN_ID)
+  const sessionMatch = /SESSION_ID: (\S+)/.exec(plan.content)
+  const runId = String(sessionMatch?.[1] ?? overrides.sessionId ?? DEFAULT_RUN_ID)
   return {
     ...base,
     runId,
@@ -262,6 +263,25 @@ function sha256(data: string | Buffer): string {
 /** Sorted relative path -> sha256 for every regular file under `dir`. */
 export function snapshotTree(dir: string): Record<string, string> {
   const out: Record<string, string> = {}
+  const classify = (path: string): { isDir: boolean; digest?: string } => {
+    let fd: number | null = null
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY)
+      const st = fstatSync(fd)
+      if (st.isDirectory()) return { isDir: true }
+      if (st.isFile()) return { isDir: false, digest: sha256(readFileSync(fd)) }
+      return { isDir: false }
+    } catch (err: any) {
+      if (err?.code === "EISDIR") return { isDir: true }
+      return { isDir: false }
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
+    }
+  }
   const walk = (current: string) => {
     let entries: string[]
     try {
@@ -269,33 +289,22 @@ export function snapshotTree(dir: string): Record<string, string> {
     } catch {
       return
     }
-    for (const entry of entries.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (const entry of entries.sort(compareStrings)) {
       const path = join(current, entry)
-      let fd: number | null = null
-      let isDir = false
-      try {
-        fd = openSync(path, fsConstants.O_RDONLY)
-        const st = fstatSync(fd)
-        if (st.isDirectory()) {
-          isDir = true
-        } else if (st.isFile()) {
-          out[relative(dir, path).split("\\").join("/")] = sha256(readFileSync(fd))
-        }
-      } catch (err: any) {
-        if (err?.code === "EISDIR") isDir = true
-        else continue
-      } finally {
-        if (fd !== null) {
-          try {
-            closeSync(fd)
-          } catch {}
-        }
-      }
-      if (isDir) walk(path)
+      const seen = classify(path)
+      if (seen.digest !== undefined) out[relative(dir, path).replaceAll("\\", "/")] = seen.digest
+      else if (seen.isDir) walk(path)
     }
   }
   walk(dir)
   return out
+}
+
+/** String comparator for `Array.prototype.sort`: -1 / 0 / 1. */
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
 }
 
 /** Assertion-friendly difference between two snapshots. */
@@ -304,12 +313,11 @@ export function treeDiff(before: Record<string, string>, after: Record<string, s
   removed: string[]
   changed: string[]
 } {
-  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
-  const added = Object.keys(after).filter((key) => !(key in before)).sort(cmp)
-  const removed = Object.keys(before).filter((key) => !(key in after)).sort(cmp)
+  const added = Object.keys(after).filter((key) => !(key in before)).sort(compareStrings)
+  const removed = Object.keys(before).filter((key) => !(key in after)).sort(compareStrings)
   const changed = Object.keys(before)
     .filter((key) => key in after && before[key] !== after[key])
-    .sort(cmp)
+    .sort(compareStrings)
   return { added, removed, changed }
 }
 

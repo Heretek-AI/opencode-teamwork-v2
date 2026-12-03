@@ -40,7 +40,7 @@ const CHALLENGE_AGENT = "team/falsifier"
 const AUDIT_AGENT = "team/security-auditor"
 
 const WAVE_KINDS = ["challenge", "audit"] as const
-export type WaveKind = (typeof WAVE_KINDS)[number]
+type WaveKind = (typeof WAVE_KINDS)[number]
 
 export const WAVE_AGENTS: Record<WaveKind, string> = {
   challenge: CHALLENGE_AGENT,
@@ -99,14 +99,14 @@ export function resolveVerificationMode(
   return { mode: DEFAULT_VERIFICATION_MODE, source: "default" }
 }
 
-export interface WaveCite {
+interface WaveCite {
   path: string
   sha256: string
   /** Byte length, recorded for verify/evidence/** artifacts (0.12.0). */
   bytes?: number
 }
 
-export interface WaveVerdictFile {
+interface WaveVerdictFile {
   version: 1
   sessionId: string
   taskId: string
@@ -128,7 +128,7 @@ export interface WaveVerdictFile {
   _auth?: AuthEnvelope
 }
 
-export type RecordWaveResult =
+type RecordWaveResult =
   | { ok: true; verdict: WaveVerdictFile; artifact: string }
   | { ok: false; error: string }
 
@@ -339,7 +339,7 @@ export async function recordVerificationWave(
   return { ok: true, verdict: toWrite, artifact: target }
 }
 
-export interface WaveEvidence {
+interface WaveEvidence {
   path: string
   present: boolean
   /** The recorded verdict, or MISSING / INVALID / the bad value found. */
@@ -356,7 +356,7 @@ export interface WaveEvidence {
   reasons: string[]
 }
 
-export interface StrictTaskEvidence {
+interface StrictTaskEvidence {
   id: string
   workerStatus: string
   reportStatus: "PASS" | "FAIL" | "MISSING"
@@ -364,7 +364,7 @@ export interface StrictTaskEvidence {
   audit: WaveEvidence
 }
 
-export interface StrictGate {
+interface StrictGate {
   mode: VerificationMode
   skipped: boolean
   ok: boolean
@@ -508,6 +508,25 @@ function readWaveEvidence(
   return evidence
 }
 
+/** Read a verifier report's verdict and content hash (MISSING when unreadable). */
+function readReportStatus(run: string, taskId: string): { status: StrictTaskEvidence["reportStatus"]; hash: string | null } {
+  const reportRes = readBoundedRunFile(run, join(run, `verify/report-${taskId}.json`), MAX_VERIFIER_REPORT_BYTES)
+  if (reportRes.status !== "ok") return { status: "MISSING", hash: null }
+  const hash = sha256Hex(reportRes.text)
+  let status: StrictTaskEvidence["reportStatus"] = "MISSING"
+  try {
+    const parsed = JSON.parse(reportRes.text)
+    if (parsed?.status === "PASS") {
+      status = "PASS"
+    } else if (parsed?.status === "FAIL") {
+      status = "FAIL"
+    }
+  } catch {
+    status = "MISSING"
+  }
+  return { status, hash }
+}
+
 /**
  * Recompute the strict gate from disk. Standard mode is a no-op. Strict mode
  * requires, per task: the verifier report PASS, the challenge PASS from
@@ -535,18 +554,7 @@ export function evaluateStrictGate(
   const missing: Array<{ taskId: string; kind: WaveKind }> = []
   const evidence: StrictTaskEvidence[] = []
   for (const task of tasks) {
-    const reportRes = readBoundedRunFile(run, join(run, `verify/report-${task.id}.json`), MAX_VERIFIER_REPORT_BYTES)
-    let reportStatus: StrictTaskEvidence["reportStatus"] = "MISSING"
-    let currentReportHash: string | null = null
-    if (reportRes.status === "ok") {
-      currentReportHash = sha256Hex(reportRes.text)
-      try {
-        const parsed = JSON.parse(reportRes.text)
-        reportStatus = parsed?.status === "PASS" ? "PASS" : parsed?.status === "FAIL" ? "FAIL" : "MISSING"
-      } catch {
-        reportStatus = "MISSING"
-      }
-    }
+    const { status: reportStatus, hash: currentReportHash } = readReportStatus(run, task.id)
     if (reportStatus !== "PASS") {
       reasons.push(`strict verifier report ${task.id}: ${reportStatus}`)
     }
@@ -573,7 +581,7 @@ export function evaluateStrictGate(
   )
   const anyStale = evidence.some((task) => task.challenge.stale || task.audit.stale)
   const status: StrictGate["status"] =
-    reasons.length === 0 ? "PASS" : anyStale ? "STALE" : anyFileMissing ? "MISSING" : "FAIL"
+    reasons.length === 0 ? "PASS" : gateStatusFromFlags(anyStale, anyFileMissing)
   return {
     mode,
     skipped: false,
@@ -582,6 +590,22 @@ export function evaluateStrictGate(
     reasons,
     missing,
     tasks: evidence,
+  }
+}
+
+/** Verify a wave artifact, or report a missing-authenticity check. */
+async function verifyWaveArtifactForGate(
+  auth: AuthContext | undefined,
+  run: string,
+  relativePath: string,
+  value: unknown,
+) {
+  if (auth) {
+    return auth.verifyRunArtifact(basename(run), relativePath, value)
+  }
+  return {
+    status: "unknown" as const,
+    failure: { code: "AUTH_UNAVAILABLE" as const, message: "no authenticity context is wired for this run" },
   }
 }
 
@@ -605,12 +629,7 @@ export async function evaluateStrictGateChecked(
       const relativePath = `verify/${kind}-${task.id}.json`
       const res = readBoundedRunJson<any>(run, join(run, relativePath), MAX_WAVE_BYTES)
       if (res.status !== "ok") continue
-      const check = opts.auth
-        ? await opts.auth.verifyRunArtifact(basename(run), relativePath, res.value)
-        : {
-            status: "unknown" as const,
-            failure: { code: "AUTH_UNAVAILABLE" as const, message: "no authenticity context is wired for this run" },
-          }
+      const check = await verifyWaveArtifactForGate(opts.auth, run, relativePath, res.value)
       if (check.status === "unsigned") {
         reasons.push(`strict ${kind} ${task.id}: [AUTH_MISSING] ${relativePath} has no _auth envelope (a signed run requires one)`)
       } else if (check.status !== "signed") {
@@ -625,14 +644,21 @@ export async function evaluateStrictGateChecked(
   return {
     ...gate,
     ok: false,
-    status: anyStale ? "STALE" : anyFileMissing ? "MISSING" : "FAIL",
+    status: gateStatusFromFlags(anyStale, anyFileMissing),
     reasons,
     missing,
   }
 }
 
 function cell(value: unknown): string {
-  return clean(value, 200).replace(/\\/g, "\\\\").replace(/\|/g, "\\|")
+  return clean(value, 200).replaceAll("\\", "\\\\").replaceAll("|", "\\|")
+}
+
+/** Non-pass gate status from staleness/missing flags (stale wins). */
+function gateStatusFromFlags(anyStale: boolean, anyFileMissing: boolean): "STALE" | "MISSING" | "FAIL" {
+  if (anyStale) return "STALE"
+  if (anyFileMissing) return "MISSING"
+  return "FAIL"
 }
 
 /** Verdict cell: a stale/invalid present artifact is a FAIL, not its old label. */
@@ -669,16 +695,12 @@ export function renderGateStatus(input: {
     "| --- | --- | --- | --- |",
   ]
   for (const task of input.gate.tasks) {
+    const stateRef = `state.json#tasks.${task.id}`
+    const reportRef = `verify/report-${task.id}.json`
     lines.push(
-      `| ${cell("team/worker")} | worker | ${cell(task.workerStatus)} | ${cell(`state.json#tasks.${task.id}`)} |`,
-    )
-    lines.push(
-      `| ${cell("team/verifier")} | verifier | ${cell(task.reportStatus)} | ${cell(`verify/report-${task.id}.json`)} |`,
-    )
-    lines.push(
+      `| ${cell("team/worker")} | worker | ${cell(task.workerStatus)} | ${cell(stateRef)} |`,
+      `| ${cell("team/verifier")} | verifier | ${cell(task.reportStatus)} | ${cell(reportRef)} |`,
       `| ${cell(WAVE_AGENTS.challenge)} | challenger | ${cell(gateVerdict(task.challenge))} | ${cell(task.challenge.path)} |`,
-    )
-    lines.push(
       `| ${cell(WAVE_AGENTS.audit)} | auditor | ${cell(gateVerdict(task.audit))} | ${cell(task.audit.path)} |`,
     )
   }
@@ -691,16 +713,19 @@ export function renderGateStatus(input: {
       const showAuth = input.handoffs.entries.some((entry) => !!entry.auth)
       lines.push(`Handoffs: **${cell(input.handoffs.status)}** (required)`, "")
       if (showAuth) {
-        lines.push("| Task | Agent | Handoff | sha256 | Auth |")
-        lines.push("| --- | --- | --- | --- | --- |")
+        lines.push("| Task | Agent | Handoff | sha256 | Auth |", "| --- | --- | --- | --- | --- |")
       } else {
-        lines.push("| Task | Agent | Handoff | sha256 |")
-        lines.push("| --- | --- | --- | --- |")
+        lines.push("| Task | Agent | Handoff | sha256 |", "| --- | --- | --- | --- |")
       }
       for (const entry of input.handoffs.entries) {
-        const authCell = showAuth
-          ? `| ${cell(entry.auth ? `${entry.auth}${entry.keyId ? ` (${entry.keyId})` : ""}` : "unknown")}`
-          : ""
+        let authCell = ""
+        if (showAuth) {
+          let authText = "unknown"
+          if (entry.auth) {
+            authText = entry.keyId ? `${entry.auth} (${entry.keyId})` : entry.auth
+          }
+          authCell = `| ${cell(authText)}`
+        }
         lines.push(
           `| ${cell(entry.taskId)} | ${cell(entry.agent)} | ${cell(entry.path)} | ${cell(entry.sha256)}${authCell} |`,
         )

@@ -167,19 +167,7 @@ function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex")
 }
 
-function verifyRecord(recordDir, inputs, expectedCommit, expectedRef) {
-  const dir = resolve(recordDir)
-  let stat
-  try {
-    stat = lstatSync(dir)
-  } catch (err) {
-    throw new Error(`record directory is missing (${err?.code ?? "error"})`)
-  }
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new Error("record directory must be a real directory")
-  }
-
-  const record = readJson(join(dir, "test-record.json"), "test-record.json", MAX_RECORD_BYTES)
+function checkRecordFields(record, inputs, expectedCommit, expectedRef) {
   if (record.runId !== inputs.runId) throw new Error("test-record.json runId does not match RUN_ID")
   if (record.manifestDigest !== inputs.manifestDigest) {
     throw new Error("test-record.json manifestDigest does not match MANIFEST_DIGEST")
@@ -199,19 +187,9 @@ function verifyRecord(recordDir, inputs, expectedCommit, expectedRef) {
   if (!Number.isInteger(record.testExitCode) || record.testExitCode < 0 || record.testExitCode > 255) {
     throw new Error("test-record.json testExitCode must be an integer in 0..255")
   }
+}
 
-  const outputPath = join(dir, "test-output.txt")
-  plainFile(outputPath, "test-output.txt", MAX_OUTPUT_BYTES)
-  const output = readFileSync(outputPath)
-
-  const commandsPath = join(dir, "commands.json")
-  plainFile(commandsPath, "commands.json", MAX_RECORD_BYTES)
-  let commands
-  try {
-    commands = JSON.parse(readFileSync(commandsPath, "utf8"))
-  } catch (err) {
-    throw new Error(`commands.json is not valid JSON (${err?.message ?? err})`)
-  }
+function checkRecordCommands(commands, record, output) {
   if (!Array.isArray(commands) || commands.length !== 1) {
     throw new Error("commands.json must contain exactly the one `npm test` command")
   }
@@ -237,10 +215,39 @@ function verifyRecord(recordDir, inputs, expectedCommit, expectedRef) {
   if (command.outputBytes !== output.length) {
     throw new Error("commands.json[0].outputBytes does not match test-output.txt")
   }
-  const digest = sha256(output)
-  if (command.outputSha256 !== digest) {
+  if (command.outputSha256 !== sha256(output)) {
     throw new Error("commands.json[0].outputSha256 does not match test-output.txt")
   }
+}
+
+function verifyRecord(recordDir, inputs, expectedCommit, expectedRef) {
+  const dir = resolve(recordDir)
+  let stat
+  try {
+    stat = lstatSync(dir)
+  } catch (err) {
+    throw new Error(`record directory is missing (${err?.code ?? "error"})`)
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("record directory must be a real directory")
+  }
+
+  const record = readJson(join(dir, "test-record.json"), "test-record.json", MAX_RECORD_BYTES)
+  checkRecordFields(record, inputs, expectedCommit, expectedRef)
+
+  const outputPath = join(dir, "test-output.txt")
+  plainFile(outputPath, "test-output.txt", MAX_OUTPUT_BYTES)
+  const output = readFileSync(outputPath)
+
+  const commandsPath = join(dir, "commands.json")
+  plainFile(commandsPath, "commands.json", MAX_RECORD_BYTES)
+  let commands
+  try {
+    commands = JSON.parse(readFileSync(commandsPath, "utf8"))
+  } catch (err) {
+    throw new Error(`commands.json is not valid JSON (${err?.message ?? err})`)
+  }
+  checkRecordCommands(commands, record, output)
 
   checkManifestDigest(join(dir, "run.manifest.json"), inputs.manifestDigest)
   return { commands: commands.length, bytes: output.length }

@@ -24,6 +24,7 @@ import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
 import { COMMANDS } from "../plugins/opencode-teamwork/index.ts"
 import { SUPPORTED_KEYWORDS, isStrictInput, strictInput } from "../plugins/opencode-teamwork/tool-schema.mjs"
 import { effectiveToolName } from "./tool-registry.mjs"
+import { compareStrings as cmp } from "./test-helpers.mjs"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -78,7 +79,6 @@ await registerTeamworkTools(
   ROOT,
 )
 
-const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 const ids = [...registered.keys()].sort(cmp)
 assert.deepStrictEqual(
   ids,
@@ -116,7 +116,7 @@ for (const [id, tool] of registered) {
   )
   assert(isStrictInput(tool.input), `${id} input must be wrapped in strictInput (ADR 0019)`)
   const jsonSchema = tool.input["~standard"].jsonSchema.input({ target: "draft-2020-12" })
-  assert(jsonSchema && jsonSchema.type === "object", `${id} must expose an object input schema to the model`)
+  assert(jsonSchema?.type === "object", `${id} must expose an object input schema to the model`)
   assert.strictEqual(jsonSchema.additionalProperties, false, `${id} root object must reject unknown properties`)
   assertSupportedKeywords(jsonSchema, id)
 }

@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const PLUGIN_PACKAGE = "plugins/opencode-teamwork/package.json"
 const CHANGELOG = "CHANGELOG.md"
-const VERSION_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
 // npm and yarn read these from the working directory. None belong in a release
 // checkout: they can redirect the registry, inject an auth token or change the
@@ -104,6 +104,92 @@ function publishConfigKeys(pkg) {
  * }} [options]
  * @returns {{ ok: boolean, version: string | null, errors: string[], checks: Array<{ name: string, ok: boolean, detail: string }> }}
  */
+function checkVersions(record, pkg, pluginPkg, version, pluginVersion) {
+  if (version === null) {
+    record("root version", false, "package.json has no string version")
+  } else {
+    record("root version", VERSION_RE.test(version), `package.json version is ${JSON.stringify(version)}`)
+  }
+
+  if (version !== null && pluginVersion !== null) {
+    record(
+      "plugin version",
+      pluginVersion === version,
+      `${PLUGIN_PACKAGE} version is ${pluginVersion}, root package.json version is ${version}`,
+    )
+  } else if (pluginVersion === null) {
+    record("plugin version", false, `${PLUGIN_PACKAGE} has no string version`)
+  }
+}
+
+function checkChangelog(record, version, changelog) {
+  if (version !== null && changelog !== null) {
+    const heading = `## [${version}]`
+    record("changelog", changelog.includes(heading), `${CHANGELOG} must contain ${JSON.stringify(heading)}`)
+  }
+}
+
+function checkForbiddenConfigs(record, root) {
+  // Repository npm/yarn configuration is refused outright. The release jobs
+  // run npm from a clean temp directory with a temporary user config, but a
+  // committed file still affects local/manual publishes and is never part of a
+  // deliberate release. Remove the file rather than trying to sanitise it.
+  for (const relativePath of FORBIDDEN_CONFIG_FILES) {
+    const present = existsSync(resolve(root, relativePath))
+    record(
+      relativePath,
+      !present,
+      present
+        ? "committed at the repository root; remove it. npm/yarn read it during pack/publish, where it can redirect the registry, inject credentials or change the dist-tag. Pass --registry/--tag explicitly in the release job instead."
+        : "absent",
+    )
+  }
+}
+
+function checkPublishConfigs(record, entries) {
+  // `publishConfig` is embedded in the tarball and applied by `npm publish`
+  // even when publishing a tarball. Only the visibility key is allowed.
+  for (const [relativePath, pkgFile] of entries) {
+    if (pkgFile === null) continue // read/parse error already recorded
+    const keys = publishConfigKeys(pkgFile)
+    const forbidden = keys.filter((key) => !ALLOWED_PUBLISH_CONFIG_KEYS.has(key))
+    let detail
+    if (forbidden.length > 0) {
+      detail = `forbidden key(s) ${forbidden.map((key) => JSON.stringify(key)).join(", ")}; only "access" is allowed because registry/tag/provenance in the tarball can redirect or weaken npm publish. Pass --registry and --tag on the publish command line instead.`
+    } else if (keys.length === 0) {
+      detail = "absent"
+    } else {
+      detail = 'only "access" is set'
+    }
+    record(`publishConfig (${relativePath})`, forbidden.length === 0, detail)
+  }
+}
+
+function checkReleaseTag(record, env, version) {
+  if (env.GITHUB_REF_TYPE === "tag") {
+    const tag = String(env.GITHUB_REF_NAME ?? "").trim()
+    const expected = version === null ? null : `v${version}`
+    record(
+      "release tag",
+      expected !== null && tag === expected,
+      `GITHUB_REF_NAME is ${JSON.stringify(tag)}, expected ${JSON.stringify(expected)}`,
+    )
+  } else {
+    record("release tag", true, `not a tag build (GITHUB_REF_TYPE=${JSON.stringify(env.GITHUB_REF_TYPE ?? "")})`)
+  }
+}
+
+function checkWorktree(record, options, root, requireClean) {
+  if (!requireClean) return
+  const status = options.statusOutput !== undefined ? { ok: true, output: options.statusOutput } : gitStatus(root)
+  if (!status.ok) {
+    record("worktree", false, `could not inspect git status (${status.output})`)
+    return
+  }
+  const dirty = status.output.trim()
+  record("worktree", dirty === "", dirty === "" ? "clean" : `unexpected changes:\n${dirty}`)
+}
+
 export function checkReleaseConsistency(options = {}) {
   const root = options.root ?? ROOT
   const env = options.env ?? process.env
@@ -121,84 +207,17 @@ export function checkReleaseConsistency(options = {}) {
   const version = typeof pkg?.version === "string" ? pkg.version : null
   const pluginVersion = typeof pluginPkg?.version === "string" ? pluginPkg.version : null
 
-  if (version === null) {
-    record("root version", false, "package.json has no string version")
-  } else {
-    record("root version", VERSION_RE.test(version), `package.json version is ${JSON.stringify(version)}`)
-  }
-
-  if (version !== null && pluginVersion !== null) {
-    record(
-      "plugin version",
-      pluginVersion === version,
-      `${PLUGIN_PACKAGE} version is ${pluginVersion}, root package.json version is ${version}`,
-    )
-  } else if (pluginVersion === null) {
-    record("plugin version", false, `${PLUGIN_PACKAGE} has no string version`)
-  }
+  checkVersions(record, pkg, pluginPkg, version, pluginVersion)
 
   const changelog = readText(root, CHANGELOG, errors)
-  if (version !== null && changelog !== null) {
-    const heading = `## [${version}]`
-    record("changelog", changelog.includes(heading), `${CHANGELOG} must contain ${JSON.stringify(heading)}`)
-  }
-
-  // Repository npm/yarn configuration is refused outright. The release jobs
-  // run npm from a clean temp directory with a temporary user config, but a
-  // committed file still affects local/manual publishes and is never part of a
-  // deliberate release. Remove the file rather than trying to sanitise it.
-  for (const relativePath of FORBIDDEN_CONFIG_FILES) {
-    const present = existsSync(resolve(root, relativePath))
-    record(
-      relativePath,
-      !present,
-      present
-        ? "committed at the repository root; remove it. npm/yarn read it during pack/publish, where it can redirect the registry, inject credentials or change the dist-tag. Pass --registry/--tag explicitly in the release job instead."
-        : "absent",
-    )
-  }
-
-  // `publishConfig` is embedded in the tarball and applied by `npm publish`
-  // even when publishing a tarball. Only the visibility key is allowed.
-  for (const [relativePath, pkgFile] of [
+  checkChangelog(record, version, changelog)
+  checkForbiddenConfigs(record, root)
+  checkPublishConfigs(record, [
     ["package.json", pkg],
     [PLUGIN_PACKAGE, pluginPkg],
-  ]) {
-    if (pkgFile === null) continue // read/parse error already recorded
-    const keys = publishConfigKeys(pkgFile)
-    const forbidden = keys.filter((key) => !ALLOWED_PUBLISH_CONFIG_KEYS.has(key))
-    let detail
-    if (forbidden.length > 0) {
-      detail = `forbidden key(s) ${forbidden.map((key) => JSON.stringify(key)).join(", ")}; only "access" is allowed because registry/tag/provenance in the tarball can redirect or weaken npm publish. Pass --registry and --tag on the publish command line instead.`
-    } else if (keys.length === 0) {
-      detail = "absent"
-    } else {
-      detail = 'only "access" is set'
-    }
-    record(`publishConfig (${relativePath})`, forbidden.length === 0, detail)
-  }
-
-  if (env.GITHUB_REF_TYPE === "tag") {
-    const tag = String(env.GITHUB_REF_NAME ?? "").trim()
-    const expected = version === null ? null : `v${version}`
-    record(
-      "release tag",
-      expected !== null && tag === expected,
-      `GITHUB_REF_NAME is ${JSON.stringify(tag)}, expected ${JSON.stringify(expected)}`,
-    )
-  } else {
-    record("release tag", true, `not a tag build (GITHUB_REF_TYPE=${JSON.stringify(env.GITHUB_REF_TYPE ?? "")})`)
-  }
-
-  if (requireClean) {
-    const status = options.statusOutput !== undefined ? { ok: true, output: options.statusOutput } : gitStatus(root)
-    if (!status.ok) {
-      record("worktree", false, `could not inspect git status (${status.output})`)
-    } else {
-      const dirty = status.output.trim()
-      record("worktree", dirty === "", dirty === "" ? "clean" : `unexpected changes:\n${dirty}`)
-    }
-  }
+  ])
+  checkReleaseTag(record, env, version)
+  checkWorktree(record, options, root, requireClean)
 
   return { ok: errors.length === 0, version, errors, checks }
 }

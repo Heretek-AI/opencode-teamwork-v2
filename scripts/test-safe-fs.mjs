@@ -21,14 +21,14 @@ import {
   openSync,
   renameSync,
   rmSync,
-  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { spawn, spawnSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import assert from "node:assert"
+import { makeSafeFsFixture, makeTestLink, withSwapper } from "./test-helpers.mjs"
 import { readBoundedRunFile } from "../plugins/opencode-teamwork/tournament.ts"
 import {
   fdContainmentMode,
@@ -51,20 +51,13 @@ function check(name, fn) {
     console.log(`✓ ${name}`)
   } catch (err) {
     failed++
-    console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
+    console.error(`✗ ${name}\n    ${err?.message ?? err}`)
   }
 }
 
 // A fresh fixture root with a real run directory and a sibling "outside" dir.
 function makeFixture() {
-  const root = mkdtempSync(join(testDir, "root-"))
-  const run = join(root, "run")
-  const outside = join(root, "outside")
-  mkdirSync(run, { recursive: true })
-  mkdirSync(outside, { recursive: true })
-  writeFileSync(join(run, "inside.txt"), "INSIDE\n")
-  writeFileSync(join(outside, "secret.json"), SENTINEL + "\n")
-  return { root, run, outside }
+  return makeSafeFsFixture(testDir, SENTINEL)
 }
 
 function assertNoSentinel(result, label) {
@@ -72,25 +65,12 @@ function assertNoSentinel(result, label) {
   assert(!text.includes(SENTINEL), `${label} leaked the outside sentinel: ${text}`)
 }
 
-// Symlink creation is privileged on some Windows runners (junctions are not).
-// A missing fixture is an explicit SKIP with a recorded line, never a silent
-// pass or a failure.
-function makeLink(target, path, kind = "file") {
-  try {
-    symlinkSync(target, path, process.platform === "win32" ? (kind === "dir" ? "junction" : "file") : kind)
-    return true
-  } catch (err) {
-    console.log(`SKIP: symlink fixture unsupported on this runner (${err?.code || err?.message}); recorded`)
-    return false
-  }
-}
-
 // ---------------------------------------------------------------- static cases
 
 check("static intermediate symlink: run/verify -> outside is refused, no sentinel", () => {
   const { run, outside } = makeFixture()
   writeFileSync(join(outside, "report.json"), `{"status":"PASS","note":"${SENTINEL}"}\n`)
-  if (!makeLink(outside, join(run, "verify"), "dir")) return
+  if (!makeTestLink(outside, join(run, "verify"), "dir")) return
   const res = readBoundedRunFile(run, join(run, "verify", "report.json"), 4096)
   assert.strictEqual(res.status, "error", `expected refusal: ${JSON.stringify(res)}`)
   assert(/refused|symlink|not a regular|outside|containment/i.test(res.error), `refusal must name a reason: ${res.error}`)
@@ -100,7 +80,7 @@ check("static intermediate symlink: run/verify -> outside is refused, no sentine
 check("final symlink: run/report.json -> outside is refused, no sentinel", () => {
   const { run, outside } = makeFixture()
   writeFileSync(join(outside, "report.json"), SENTINEL + "\n")
-  if (!makeLink(join(outside, "report.json"), join(run, "report.json"), "file")) return
+  if (!makeTestLink(join(outside, "report.json"), join(run, "report.json"), "file")) return
   const res = readBoundedRunFile(run, join(run, "report.json"), 4096)
   assert.strictEqual(res.status, "error", `expected refusal: ${JSON.stringify(res)}`)
   assert(/refused|symlink|not a regular/i.test(res.error), `refusal must name a reason: ${res.error}`)
@@ -115,7 +95,7 @@ check("regular file: readRegularBounded and readWithinBounded return exact insid
   assert.strictEqual(rootless.text, "INSIDE\n")
   // 0.11.0 adds the exact bytes alongside the decoded text; a content digest
   // must use bytes, not a UTF-8 round trip.
-  assert(rootless.bytes && rootless.bytes.equals(Buffer.from("INSIDE\n")))
+  assert(rootless.bytes?.equals(Buffer.from("INSIDE\n")))
   if (!supportsFdContainment()) {
     console.log("SKIP: /proc/self/fd unavailable — readWithinBounded containment not asserted")
     return
@@ -123,7 +103,7 @@ check("regular file: readRegularBounded and readWithinBounded return exact insid
   const within = readWithinBounded(run, file, 4096)
   assert.strictEqual(within.status, "ok")
   assert.strictEqual(within.text, "INSIDE\n")
-  assert(within.bytes && within.bytes.equals(Buffer.from("INSIDE\n")))
+  assert(within.bytes?.equals(Buffer.from("INSIDE\n")))
 })
 
 check("oversize: a file over the cap is reported, never read", () => {
@@ -161,7 +141,7 @@ check("FIFO: readBoundedRunFile refuses without hanging (child timeout)", () => 
     timeout: 15000,
     env: { ...process.env, RUN: run },
   })
-  if (child.error && child.error.code === "ETIMEDOUT") assert.fail("readBoundedRunFile hung on a FIFO")
+  if (child.error?.code === "ETIMEDOUT") assert.fail("readBoundedRunFile hung on a FIFO")
   if (child.status !== 0 && /mkfifo/.test(child.stderr || "") && /ENOENT/.test(child.stderr || "")) {
     console.log("SKIP: mkfifo unavailable")
     rmSync(fifo, { force: true })
@@ -229,45 +209,11 @@ if (!supportsFdContainment()) {
   })
 
   // ------------------------------------------------------------ race harness
-
-  const SWAPPER = `
-    const fs = require("node:fs")
-    const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-    const SUB = process.env.SUB
-    const OUTSIDE = process.env.OUTSIDE
-    for (;;) {
-      try {
-        fs.renameSync(SUB, SUB + ".real")
-        fs.symlinkSync(OUTSIDE, SUB)
-        sleep(1)
-        fs.renameSync(SUB, SUB + ".link")
-        fs.renameSync(SUB + ".real", SUB)
-        sleep(1)
-        fs.unlinkSync(SUB + ".link")
-      } catch {}
-    }
-  `
-
-  function withSwapper(run, fn) {
-    const sub = join(run, "sub")
-    const outside = join(run, "..", "outside")
-    mkdirSync(sub, { recursive: true })
-    writeFileSync(join(sub, "secret.json"), "INSIDE_RACE\n")
-    writeFileSync(join(outside, "secret.json"), SENTINEL + "\n")
-    const child = spawn(process.execPath, ["-e", SWAPPER], {
-      env: { ...process.env, SUB: sub, OUTSIDE: outside },
-      stdio: "ignore",
-    })
-    try {
-      return fn(child, sub)
-    } finally {
-      child.kill("SIGKILL")
-    }
-  }
+  // (SWAPPER + withSwapper live in ./test-helpers.mjs.)
 
   check("race: intermediate directory swap never returns outside bytes (production)", () => {
     const { run } = makeFixture()
-    withSwapper(run, (_child, sub) => {
+    withSwapper(run, { seedName: "secret.json", seedContent: "INSIDE_RACE\n", outsideContent: SENTINEL + "\n" }, (_child, sub) => {
       const target = join(sub, "secret.json")
       let okInside = 0
       for (let i = 0; i < 2000; i++) {
@@ -319,14 +265,14 @@ if (!supportsFdContainment()) {
 
   check("race negative control: the old check-then-open sequence DOES leak", () => {
     const { run } = makeFixture()
-    withSwapper(run, (_child, sub) => {
+    withSwapper(run, { seedName: "secret.json", seedContent: "INSIDE_RACE\n", outsideContent: SENTINEL + "\n" }, (_child, sub) => {
       const target = join(sub, "secret.json")
       const res = spawnSync(
         process.execPath,
         [...process.execArgv, "--input-type=module", "-e", VULNERABLE_READ, target, SENTINEL],
         { encoding: "utf8", timeout: 15000 },
       )
-      if (res.error && res.error.code === "ETIMEDOUT") {
+      if (res.error?.code === "ETIMEDOUT") {
         assert.fail("negative-control child timed out")
       }
       assert.strictEqual(res.status, 0, `negative control did not leak (status ${res.status}): ${res.stdout || ""} ${res.stderr || ""}`)
@@ -360,7 +306,7 @@ if (!supportsFdContainment()) {
       assert.strictEqual(resolveTrustedExecutable("my-custom-tool", { env: { PATH: privDir }, standardOnly: true }), null)
 
       const gitPath = resolveTrustedExecutable("git", { env: { PATH: "" } })
-      assert(gitPath && gitPath.endsWith("/git"), `expected standard fallback for git, got ${gitPath}`)
+      assert(gitPath?.endsWith("/git"), `expected standard fallback for git, got ${gitPath}`)
     }
   })
 }

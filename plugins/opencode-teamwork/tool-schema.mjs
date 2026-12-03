@@ -68,8 +68,13 @@ const TYPES = new Set(["object", "array", "string", "number", "integer", "boolea
 
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value)
 
-const pathText = (path) =>
-  path.reduce((text, segment) => (typeof segment === "number" ? `${text}[${segment}]` : text ? `${text}.${segment}` : String(segment)), "") || "root"
+const segmentText = (text, segment) => {
+  if (typeof segment === "number") return `${text}[${segment}]`
+  if (text) return `${text}.${segment}`
+  return String(segment)
+}
+
+const pathText = (path) => path.reduce((text, segment) => segmentText(text, segment), "") || "root"
 
 /**
  * Assert that `schema` uses only keywords this validator enforces, and that
@@ -111,7 +116,7 @@ function assertSupportedSchema(schema, path = []) {
       throw new Error(`strictInput: "required" at ${pathText(path)} must be an array of strings`)
     }
     for (const name of schema.required) {
-      if (schema.properties !== undefined && !Object.prototype.hasOwnProperty.call(schema.properties, name)) {
+      if (schema.properties !== undefined && !Object.hasOwn(schema.properties, name)) {
         throw new Error(`strictInput: required property "${name}" at ${pathText(path)} is not declared in properties`)
       }
     }
@@ -225,13 +230,13 @@ function validateValue(schema, value, path, issues) {
         return
       }
       for (const name of schema.required ?? []) {
-        if (!Object.prototype.hasOwnProperty.call(value, name) || value[name] === undefined) {
+        if (!Object.hasOwn(value, name) || value[name] === undefined) {
           fail(issues, [...path, name], "required property is missing")
         }
       }
       for (const [name, item] of Object.entries(value)) {
         if (item === undefined) continue
-        const declared = schema.properties && Object.prototype.hasOwnProperty.call(schema.properties, name)
+        const declared = schema.properties && Object.hasOwn(schema.properties, name)
         if (declared) {
           validateValue(schema.properties[name], item, [...path, name], issues)
           continue

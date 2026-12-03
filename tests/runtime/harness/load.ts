@@ -22,9 +22,9 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const RUNTIME_DIR = join(HERE, "..")
 const INTERNAL_HOST = join(RUNTIME_DIR, "node_modules", "@opencode", "sdk", "dist", "internal", "host.js")
 
-export type LoadMode = "memory" | "directory"
+type LoadMode = "memory" | "directory"
 
-export interface Versions {
+interface Versions {
   readonly core: string
   readonly sdk: string
   readonly plugin: string
@@ -32,7 +32,7 @@ export interface Versions {
   readonly effect: string
 }
 
-export interface Capture {
+interface Capture {
   app: { name: string; version: string; channel: string }
   hostVersion: string
   listCommands: () => Promise<any>
@@ -160,7 +160,7 @@ export async function loadHost(
     const ids = new Set(info.map((plugin: any) => plugin.id))
     if (expectedIds.every((id) => ids.has(id))) break
     if (Date.now() > deadline) {
-      throw new Error(`plugins did not activate in time: expected [${expectedIds.join(", ")}], got [${[...ids].join(", ")}]`)
+      throw new Error(`plugins did not activate in time: expected [${expectedIds.join(", ")}], got [${[...ids].map(String).join(", ")}]`)
     }
     await Bun.sleep(10)
   }

@@ -92,26 +92,40 @@ function parseIpv4(value) {
   return n
 }
 
+function inCidr(n, base, bits) {
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
+  return (n & mask) === (parseIpv4(base) & mask)
+}
+
+/**
+ * Plain blocked ranges (first match wins). Loopback and the link-local /
+ * cloud-metadata split are handled in `ipv4BlockedReason` because they need
+ * the caller's localhost opt-in or a second discriminating check.
+ */
+const IPV4_BLOCKED_RANGES = [
+  ["0.0.0.0", 8, "unspecified"],
+  ["10.0.0.0", 8, "private"],
+  ["100.64.0.0", 10, "carrier-grade NAT"],
+  ["172.16.0.0", 12, "private"],
+  ["192.0.0.0", 24, "IETF protocol assignment"],
+  ["192.0.2.0", 24, "documentation"],
+  ["192.88.99.0", 24, "6to4 relay"],
+  ["192.168.0.0", 16, "private"],
+  ["198.18.0.0", 15, "benchmarking"],
+  ["198.51.100.0", 24, "documentation"],
+  ["203.0.113.0", 24, "documentation"],
+  ["224.0.0.0", 4, "multicast"],
+  ["240.0.0.0", 4, "reserved"],
+]
+
 function ipv4BlockedReason(n, allowLocalhost) {
-  const inRange = (base, bits) => {
-    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
-    return (n & mask) === (parseIpv4(base) & mask)
+  if (inCidr(n, "127.0.0.0", 8)) return allowLocalhost ? undefined : "loopback"
+  if (inCidr(n, "169.254.0.0", 16)) {
+    return n === parseIpv4("169.254.169.254") ? "cloud metadata" : "link-local"
   }
-  if (inRange("127.0.0.0", 8)) return allowLocalhost ? undefined : "loopback"
-  if (inRange("0.0.0.0", 8)) return "unspecified"
-  if (inRange("10.0.0.0", 8)) return "private"
-  if (inRange("100.64.0.0", 10)) return "carrier-grade NAT"
-  if (inRange("169.254.0.0", 16)) return n === parseIpv4("169.254.169.254") ? "cloud metadata" : "link-local"
-  if (inRange("172.16.0.0", 12)) return "private"
-  if (inRange("192.0.0.0", 24)) return "IETF protocol assignment"
-  if (inRange("192.0.2.0", 24)) return "documentation"
-  if (inRange("192.88.99.0", 24)) return "6to4 relay"
-  if (inRange("192.168.0.0", 16)) return "private"
-  if (inRange("198.18.0.0", 15)) return "benchmarking"
-  if (inRange("198.51.100.0", 24)) return "documentation"
-  if (inRange("203.0.113.0", 24)) return "documentation"
-  if (inRange("224.0.0.0", 4)) return "multicast"
-  if (inRange("240.0.0.0", 4)) return "reserved"
+  for (const [base, bits, reason] of IPV4_BLOCKED_RANGES) {
+    if (inCidr(n, base, bits)) return reason
+  }
   if (n === 0xffffffff) return "broadcast"
   return undefined
 }
@@ -145,12 +159,12 @@ function parseIpv6(value) {
   } else if (missing < 0) {
     return undefined
   }
-  const hextets = [...left, ...Array(halves.length === 2 ? missing : 0).fill("0"), ...right]
+  const hextets = [...left, ...new Array(halves.length === 2 ? missing : 0).fill("0"), ...right]
   if (hextets.length !== 8) return undefined
   const bytes = []
   for (const hextet of hextets) {
     if (!/^[0-9a-f]{1,4}$/.test(hextet)) return undefined
-    const word = parseInt(hextet, 16)
+    const word = Number.parseInt(hextet, 16)
     bytes.push((word >>> 8) & 0xff, word & 0xff)
   }
   return bytes
@@ -199,6 +213,24 @@ export function blockedAddressReason(address, allowLocalhost = false) {
   return "not an IP address"
 }
 
+/** True for loopback IPs and `localhost` names (no credentials/path/query). */
+function isLoopbackServiceHost(host) {
+  if (!host) return false
+  if (isIP(host) !== 0) {
+    return blockedAddressReason(host, false) === "loopback" && blockedAddressReason(host, true) === undefined
+  }
+  return host === "localhost" || host.endsWith(".localhost")
+}
+
+/** Normalized `:port` suffix, or `undefined` when the port is out of range. */
+function loopbackPortSuffix(parsed) {
+  if (!parsed.port) return ""
+  if (!/^\d{1,5}$/.test(parsed.port)) return undefined
+  const portNum = Number(parsed.port)
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return undefined
+  return `:${portNum}`
+}
+
 /**
  * Validate and normalize a local OpenCode service origin URL (from `service*.json`).
  * Only `http:` / `https:` origins pointing at loopback IPs (`127.0.0.0/8`, `::1`,
@@ -217,22 +249,9 @@ export function parseLoopbackServiceUrl(rawUrl) {
   if (parsed.username || parsed.password) return undefined
   if ((parsed.pathname !== "/" && parsed.pathname !== "") || parsed.search || parsed.hash) return undefined
   const host = normalizeHost(parsed.hostname)
-  if (!host) return undefined
-  const family = isIP(host)
-  if (family !== 0) {
-    if (blockedAddressReason(host, false) !== "loopback" || blockedAddressReason(host, true) !== undefined) {
-      return undefined
-    }
-  } else if (host !== "localhost" && !host.endsWith(".localhost")) {
-    return undefined
-  }
-  let portSuffix = ""
-  if (parsed.port) {
-    if (!/^\d{1,5}$/.test(parsed.port)) return undefined
-    const portNum = Number(parsed.port)
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return undefined
-    portSuffix = `:${portNum}`
-  }
+  if (!isLoopbackServiceHost(host)) return undefined
+  const portSuffix = loopbackPortSuffix(parsed)
+  if (portSuffix === undefined) return undefined
   const scheme = parsed.protocol === "https:" ? "https:" : "http:"
   const hostAuthority = parsed.hostname.startsWith("[") ? `[${host}]` : host
   return `${scheme}//${hostAuthority}${portSuffix}`
@@ -329,7 +348,7 @@ function requestPinned(safe, options, address) {
     }
 
     const lookup = (_hostname, lookupOptions, callback) => {
-      if (lookupOptions && lookupOptions.all) {
+      if (lookupOptions?.all) {
         callback(null, [{ address: address.address, family: address.family }])
         return
       }

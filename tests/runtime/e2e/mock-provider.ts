@@ -1,7 +1,7 @@
 // Minimal local scripted OpenAI-compatible HTTP provider for process-level E2E
 // tests (Issue #47). Zero API keys, zero outbound network traffic.
 
-export interface MockProviderHandle {
+interface MockProviderHandle {
   readonly url: string
   readonly port: number
   readonly requests: Array<{ path: string; body: any }>

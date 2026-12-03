@@ -90,22 +90,71 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --agent-user) AGENT_USER=${2:?--agent-user needs a value}; shift 2 ;;
-    --signer-user) SIGNER_USER=${2:?--signer-user needs a value}; shift 2 ;;
-    --approver-user) APPROVER_USER=${2:?--approver-user needs a value}; shift 2 ;;
-    --key-dir) KEY_DIR=${2:?--key-dir needs a value}; shift 2 ;;
-    --key-file) KEY_FILE=${2:?--key-file needs a value}; shift 2 ;;
-    --approval-dir) APPROVAL_DIR=${2:?--approval-dir needs a value}; shift 2 ;;
-    --signer-approval-dir) SIGNER_APPROVAL_DIR=${2:?--signer-approval-dir needs a value}; shift 2 ;;
-    --signer) SIGNER_PATH=${2:?--signer needs a value}; shift 2 ;;
-    --public-key) PUBLIC_KEY=${2:?--public-key needs a value}; shift 2 ;;
-    --socket) SOCKET_PATH=${2:?--socket needs a value}; shift 2 ;;
-    --socket-unit) SOCKET_UNIT=${2:?--socket-unit needs a value}; shift 2 ;;
-    --service-unit) SERVICE_UNIT=${2:?--service-unit needs a value}; shift 2 ;;
-    --sudo) USE_SUDO=1; shift ;;
-    --json) JSON=1; shift ;;
-    --help|-h) usage; exit 0 ;;
-    *) printf 'hardening-check: unknown option %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+  --agent-user)
+    AGENT_USER=${2:?--agent-user needs a value}
+    shift 2
+    ;;
+  --signer-user)
+    SIGNER_USER=${2:?--signer-user needs a value}
+    shift 2
+    ;;
+  --approver-user)
+    APPROVER_USER=${2:?--approver-user needs a value}
+    shift 2
+    ;;
+  --key-dir)
+    KEY_DIR=${2:?--key-dir needs a value}
+    shift 2
+    ;;
+  --key-file)
+    KEY_FILE=${2:?--key-file needs a value}
+    shift 2
+    ;;
+  --approval-dir)
+    APPROVAL_DIR=${2:?--approval-dir needs a value}
+    shift 2
+    ;;
+  --signer-approval-dir)
+    SIGNER_APPROVAL_DIR=${2:?--signer-approval-dir needs a value}
+    shift 2
+    ;;
+  --signer)
+    SIGNER_PATH=${2:?--signer needs a value}
+    shift 2
+    ;;
+  --public-key)
+    PUBLIC_KEY=${2:?--public-key needs a value}
+    shift 2
+    ;;
+  --socket)
+    SOCKET_PATH=${2:?--socket needs a value}
+    shift 2
+    ;;
+  --socket-unit)
+    SOCKET_UNIT=${2:?--socket-unit needs a value}
+    shift 2
+    ;;
+  --service-unit)
+    SERVICE_UNIT=${2:?--service-unit needs a value}
+    shift 2
+    ;;
+  --sudo)
+    USE_SUDO=1
+    shift
+    ;;
+  --json)
+    JSON=1
+    shift
+    ;;
+  --help | -h)
+    usage
+    exit 0
+    ;;
+  *)
+    printf 'hardening-check: unknown option %s\n\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
   esac
 done
 
@@ -118,14 +167,20 @@ FAIL_N=0
 UNKNOWN_N=0
 JSON_FIRST=1
 
+# Shared probe/message labels (Sonar S1192: one definition, many call sites).
+PROBE_PTRACE_SCOPE="sysctl -n kernel.yama.ptrace_scope"
+PROBE_GETENFORCE="getenforce"
+PROBE_STAT_CONTEXT="stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
+STAT_UNAVAILABLE_MSG="stat is unavailable"
+
 have() {
   command -v "$1" >/dev/null 2>&1
 }
 
 json_escape() {
-  printf '%s' "$1" \
-    | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/\r//g' -e 's/[[:cntrl:]]//g' \
-    | tr -d '\n'
+  printf '%s' "$1" |
+    sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/\r//g' -e 's/[[:cntrl:]]//g' |
+    tr -d '\n'
 }
 
 emit() {
@@ -135,9 +190,9 @@ emit() {
   _message=$3
   _probe=$4
   case "$_status" in
-    PASS) PASS_N=$((PASS_N + 1)) ;;
-    FAIL) FAIL_N=$((FAIL_N + 1)) ;;
-    UNKNOWN) UNKNOWN_N=$((UNKNOWN_N + 1)) ;;
+  PASS) PASS_N=$((PASS_N + 1)) ;;
+  FAIL) FAIL_N=$((FAIL_N + 1)) ;;
+  UNKNOWN) UNKNOWN_N=$((UNKNOWN_N + 1)) ;;
   esac
   if [ "$JSON" -eq 1 ]; then
     if [ "$JSON_FIRST" -eq 1 ]; then
@@ -222,10 +277,10 @@ check_agent_groups() {
   # shellcheck disable=SC2086
   for _g in $_groups; do
     case "$_hard_list" in
-      *" $_g "*) _hard="$_hard $_g" ;;
+    *" $_g "*) _hard="$_hard $_g" ;;
     esac
     case "$_policy_list" in
-      *" $_g "*) _policy="$_policy $_g" ;;
+    *" $_g "*) _policy="$_policy $_g" ;;
     esac
   done
   if [ -n "$_hard" ]; then
@@ -239,20 +294,20 @@ check_agent_groups() {
 
 check_ptrace_scope() {
   if ! have sysctl; then
-    emit UNKNOWN ptrace_scope "sysctl is unavailable" "sysctl -n kernel.yama.ptrace_scope"
+    emit UNKNOWN ptrace_scope "sysctl is unavailable" "$PROBE_PTRACE_SCOPE"
     return
   fi
   _scope=$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || true)
   if [ -z "$_scope" ]; then
-    emit UNKNOWN ptrace_scope "Yama ptrace_scope is unavailable (non-Linux kernel or no Yama)" "sysctl -n kernel.yama.ptrace_scope"
+    emit UNKNOWN ptrace_scope "Yama ptrace_scope is unavailable (non-Linux kernel or no Yama)" "$PROBE_PTRACE_SCOPE"
     return
   fi
   case "$_scope" in
-    2) emit PASS ptrace_scope "ptrace_scope=2 (admin-only attach)" "sysctl -n kernel.yama.ptrace_scope" ;;
-    3) emit PASS ptrace_scope "ptrace_scope=3 (no attach)" "sysctl -n kernel.yama.ptrace_scope" ;;
-    0) emit FAIL ptrace_scope "ptrace_scope=0: any same-UID process can attach and read memory" "sysctl -n kernel.yama.ptrace_scope" ;;
-    1) emit FAIL ptrace_scope "ptrace_scope=1 still permits an ancestor (the shell that started OpenCode) to trace; use 2" "sysctl -n kernel.yama.ptrace_scope" ;;
-    *) emit UNKNOWN ptrace_scope "unrecognised ptrace_scope=$_scope" "sysctl -n kernel.yama.ptrace_scope" ;;
+  2) emit PASS ptrace_scope "ptrace_scope=2 (admin-only attach)" "$PROBE_PTRACE_SCOPE" ;;
+  3) emit PASS ptrace_scope "ptrace_scope=3 (no attach)" "$PROBE_PTRACE_SCOPE" ;;
+  0) emit FAIL ptrace_scope "ptrace_scope=0: any same-UID process can attach and read memory" "$PROBE_PTRACE_SCOPE" ;;
+  1) emit FAIL ptrace_scope "ptrace_scope=1 still permits an ancestor (the shell that started OpenCode) to trace; use 2" "$PROBE_PTRACE_SCOPE" ;;
+  *) emit UNKNOWN ptrace_scope "unrecognised ptrace_scope=$_scope" "$PROBE_PTRACE_SCOPE" ;;
   esac
 }
 
@@ -267,12 +322,12 @@ check_hidepid() {
     return
   fi
   case "$_opts" in
-    *hidepid=2*|*hidepid=invisible*)
-      emit PASS proc_hidepid "hidepid is set; this hides other users' processes, not same-UID processes" "findmnt -no OPTIONS /proc"
-      ;;
-    *)
-      emit UNKNOWN proc_hidepid "hidepid is not set; marginal for this threat and not a same-UID control" "findmnt -no OPTIONS /proc"
-      ;;
+  *hidepid=2* | *hidepid=invisible*)
+    emit PASS proc_hidepid "hidepid is set; this hides other users' processes, not same-UID processes" "findmnt -no OPTIONS /proc"
+    ;;
+  *)
+    emit UNKNOWN proc_hidepid "hidepid is not set; marginal for this threat and not a same-UID control" "findmnt -no OPTIONS /proc"
+    ;;
   esac
 }
 
@@ -294,7 +349,7 @@ check_auditd() {
 
 check_key_dir() {
   if ! have stat; then
-    emit UNKNOWN key_dir "stat is unavailable" "stat -c '%u %g %a %F' $KEY_DIR"
+    emit UNKNOWN key_dir "$STAT_UNAVAILABLE_MSG" "stat -c '%u %g %a %F' $KEY_DIR"
     return
   fi
   _info=$(stat_info "$KEY_DIR") || {
@@ -304,7 +359,7 @@ check_key_dir() {
   # shellcheck disable=SC2086
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
-  case "$_type" in Directory) _type=directory ;; esac
+  case "$_type" in Directory) _type=directory ;; *) ;; esac
   if [ "$_type" != directory ]; then
     emit FAIL key_dir "$KEY_DIR is not a directory ($_type)" "stat -c '%u %g %a %F' $KEY_DIR"
     return
@@ -329,7 +384,7 @@ check_key_dir() {
 
 check_key_file() {
   if ! have stat; then
-    emit UNKNOWN key_file "stat is unavailable" "stat -c '%u %g %a %F' $KEY_FILE"
+    emit UNKNOWN key_file "$STAT_UNAVAILABLE_MSG" "stat -c '%u %g %a %F' $KEY_FILE"
     return
   fi
   _info=$(stat_info "$KEY_FILE") || {
@@ -340,9 +395,10 @@ check_key_file() {
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
   case "$_type" in
-    Directory) _type=directory ;;
-    "Regular File") _type=regular ;;
-    "Symbolic Link") _type=symlink ;;
+  Directory) _type=directory ;;
+  "Regular File") _type=regular ;;
+  "Symbolic Link") _type=symlink ;;
+  *) ;; # any other type fails the check below unchanged
   esac
   if [ "$_type" != regular ]; then
     emit FAIL key_file "$KEY_FILE is not a regular file ($_type)" "stat -c '%u %g %a %F' $KEY_FILE"
@@ -363,7 +419,7 @@ check_key_file() {
 
 check_approval_dir() {
   if ! have stat; then
-    emit UNKNOWN approval_dir "stat is unavailable" "stat -c '%u %g %a %F' $APPROVAL_DIR"
+    emit UNKNOWN approval_dir "$STAT_UNAVAILABLE_MSG" "stat -c '%u %g %a %F' $APPROVAL_DIR"
     return
   fi
   _info=$(stat_info "$APPROVAL_DIR") || {
@@ -374,8 +430,9 @@ check_approval_dir() {
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
   case "$_type" in
-    Directory) _type=directory ;;
-    "Symbolic Link") _type=symlink ;;
+  Directory) _type=directory ;;
+  "Symbolic Link") _type=symlink ;;
+  *) ;; # any other type fails the check below unchanged
   esac
   if [ "$_type" != directory ]; then
     emit FAIL approval_dir "$APPROVAL_DIR is not a real directory ($_type)" "stat -c '%u %g %a %F' $APPROVAL_DIR"
@@ -405,7 +462,7 @@ check_approval_dir() {
 
 check_signer_approval_dir() {
   if ! have stat; then
-    emit UNKNOWN signer_approval_dir "stat is unavailable" "stat -c '%u %g %a %F' $SIGNER_APPROVAL_DIR"
+    emit UNKNOWN signer_approval_dir "$STAT_UNAVAILABLE_MSG" "stat -c '%u %g %a %F' $SIGNER_APPROVAL_DIR"
     return
   fi
   _info=$(stat_info "$SIGNER_APPROVAL_DIR") || {
@@ -416,8 +473,9 @@ check_signer_approval_dir() {
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
   case "$_type" in
-    Directory) _type=directory ;;
-    "Symbolic Link") _type=symlink ;;
+  Directory) _type=directory ;;
+  "Symbolic Link") _type=symlink ;;
+  *) ;; # any other type fails the check below unchanged
   esac
   if [ "$_type" != directory ]; then
     emit FAIL signer_approval_dir "$SIGNER_APPROVAL_DIR is not a real directory ($_type)" "stat -c '%u %g %a %F' $SIGNER_APPROVAL_DIR"
@@ -447,7 +505,7 @@ check_signer_approval_dir() {
 
 check_public_key() {
   if ! have stat; then
-    emit UNKNOWN public_key "stat is unavailable" "stat -c '%u %g %a %F' $PUBLIC_KEY"
+    emit UNKNOWN public_key "$STAT_UNAVAILABLE_MSG" "stat -c '%u %g %a %F' $PUBLIC_KEY"
     return
   fi
   _info=$(stat_info "$PUBLIC_KEY") || {
@@ -457,7 +515,7 @@ check_public_key() {
   # shellcheck disable=SC2086
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
-  case "$_type" in "Regular File") _type=regular ;; esac
+  case "$_type" in "Regular File") _type=regular ;; *) ;; esac
   if [ "$_type" != regular ]; then
     emit FAIL public_key "$PUBLIC_KEY is not a regular file ($_type)" "stat -c '%u %g %a %F' $PUBLIC_KEY"
     return
@@ -476,7 +534,7 @@ check_public_key() {
 
 check_signer_code() {
   if ! have stat; then
-    emit UNKNOWN signer_code "stat is unavailable" "stat on $SIGNER_PATH and each parent directory"
+    emit UNKNOWN signer_code "$STAT_UNAVAILABLE_MSG" "stat on $SIGNER_PATH and each parent directory"
     return
   fi
   _info=$(stat_info "$SIGNER_PATH") || {
@@ -486,7 +544,7 @@ check_signer_code() {
   # shellcheck disable=SC2086
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
-  case "$_type" in "Regular File") _type=regular ;; esac
+  case "$_type" in "Regular File") _type=regular ;; *) ;; esac
   if [ "$_type" != regular ]; then
     emit FAIL signer_code "$SIGNER_PATH is not a regular file ($_type)" "stat -c '%u %g %a %F' $SIGNER_PATH"
     return
@@ -531,8 +589,8 @@ check_signer_service() {
   fi
   _active=$(systemctl_prop "$SERVICE_UNIT" ActiveState)
   case "$SERVICE_UNIT" in
-    *@.service) _template=1 ;;
-    *) _template=0 ;;
+  *@.service) _template=1 ;;
+  *) _template=0 ;;
   esac
   if [ "$_template" -eq 0 ] && [ "$_active" != active ]; then
     emit FAIL signer_service "unit $SERVICE_UNIT is $_active" "systemctl show -p LoadState=... $SERVICE_UNIT"
@@ -564,19 +622,20 @@ check_signer_service() {
     fi
   fi
   [ "$_nnp" = yes ] || _missing="$_missing NoNewPrivileges"
-  case "$_ps" in strict|full) ;; *) _missing="$_missing ProtectSystem" ;; esac
-  case "$_ph" in yes|read-only|tmpfs) ;; *) _missing="$_missing ProtectHome" ;; esac
+  case "$_ps" in strict | full) ;; *) _missing="$_missing ProtectSystem" ;; esac
+  case "$_ph" in yes | read-only | tmpfs) ;; *) _missing="$_missing ProtectHome" ;; esac
   [ "$_pt" = yes ] || _missing="$_missing PrivateTmp"
   case "$_raf" in *AF_UNIX*) ;; *) _missing="$_missing RestrictAddressFamilies=AF_UNIX" ;; esac
   [ "$_mdwe" = yes ] || _missing="$_missing MemoryDenyWriteExecute"
   [ -n "$_scf" ] || _missing="$_missing SystemCallFilter"
   case "$_exec" in
-    *node*)
-      case "$_exec" in
-        *--jitless*) ;;
-        *) _missing="$_missing NodeJIT(MDWE+node without --jitless)" ;;
-      esac
-      ;;
+  *node*)
+    case "$_exec" in
+    *--jitless*) ;;
+    *) _missing="$_missing NodeJIT(MDWE+node without --jitless)" ;;
+    esac
+    ;;
+  *) ;;
   esac
 
   if [ -n "$_missing" ]; then
@@ -612,7 +671,7 @@ check_signer_socket() {
   # shellcheck disable=SC2086
   set -- $_info
   _uid=$1 _gid=$2 _mode=$3 _type=$4
-  case "$_type" in Socket) _type=socket ;; esac
+  case "$_type" in Socket) _type=socket ;; *) ;; esac
   if [ "$_type" != socket ]; then
     emit FAIL signer_socket "$SOCKET_PATH is not a socket ($_type)" "stat -c '%u %g %a %F' $SOCKET_PATH"
     return
@@ -637,25 +696,25 @@ check_signer_socket() {
 
 check_selinux() {
   if ! have getenforce; then
-    emit UNKNOWN selinux "getenforce is unavailable (not an SELinux host)" "getenforce"
+    emit UNKNOWN selinux "getenforce is unavailable (not an SELinux host)" "$PROBE_GETENFORCE"
     return
   fi
   _mode=$(getenforce 2>/dev/null || true)
   case "$_mode" in
-    Enforcing) emit PASS selinux "SELinux Enforcing; labels/domains are not inspected by this probe" "getenforce" ;;
-    Permissive) emit UNKNOWN selinux "SELinux Permissive records but does not deny" "getenforce" ;;
-    Disabled) emit UNKNOWN selinux "SELinux Disabled" "getenforce" ;;
-    *) emit UNKNOWN selinux "getenforce returned '$_mode'" "getenforce" ;;
+  Enforcing) emit PASS selinux "SELinux Enforcing; labels/domains are not inspected by this probe" "$PROBE_GETENFORCE" ;;
+  Permissive) emit UNKNOWN selinux "SELinux Permissive records but does not deny" "$PROBE_GETENFORCE" ;;
+  Disabled) emit UNKNOWN selinux "SELinux Disabled" "$PROBE_GETENFORCE" ;;
+  *) emit UNKNOWN selinux "getenforce returned '$_mode'" "$PROBE_GETENFORCE" ;;
   esac
 }
 
 check_selinux_contexts() {
   if [ "$STAT_STYLE" != gnu ]; then
-    emit UNKNOWN selinux_contexts "this probe needs GNU stat -c %C" "stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
+    emit UNKNOWN selinux_contexts "this probe needs GNU stat -c %C" "$PROBE_STAT_CONTEXT"
     return
   fi
   if ! have getenforce || [ "$(getenforce 2>/dev/null || true)" != Enforcing ]; then
-    emit UNKNOWN selinux_contexts "SELinux is not Enforcing; file contexts are not a control" "stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
+    emit UNKNOWN selinux_contexts "SELinux is not Enforcing; file contexts are not a control" "$PROBE_STAT_CONTEXT"
     return
   fi
   _contexts=
@@ -664,18 +723,19 @@ check_selinux_contexts() {
     if [ -n "$_ctx" ]; then
       _contexts="$_contexts $_ctx"
       case "$_ctx" in
-        *:unconfined_t:*|*:unconfined_service_t:*)
-          emit UNKNOWN selinux_contexts "path $_p has an unconfined domain label; Enforcing does not separate two same-UID unconfined processes ($_ctx)" "stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
-          return
-          ;;
+      *:unconfined_t:* | *:unconfined_service_t:*)
+        emit UNKNOWN selinux_contexts "path $_p has an unconfined domain label; Enforcing does not separate two same-UID unconfined processes ($_ctx)" "$PROBE_STAT_CONTEXT"
+        return
+        ;;
+      *) ;;
       esac
     fi
   done
   if [ -z "$_contexts" ]; then
-    emit UNKNOWN selinux_contexts "no SELinux contexts were readable" "stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
+    emit UNKNOWN selinux_contexts "no SELinux contexts were readable" "$PROBE_STAT_CONTEXT"
     return
   fi
-  emit PASS selinux_contexts "contexts reported; this does not prove the agent is confined:$_contexts" "stat -c '%C' <key-dir> <approval-dir> <signer> <socket>"
+  emit PASS selinux_contexts "contexts reported; this does not prove the agent is confined:$_contexts" "$PROBE_STAT_CONTEXT"
 }
 
 sudo_ready() {

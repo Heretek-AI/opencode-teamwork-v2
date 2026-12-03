@@ -50,7 +50,7 @@ try {
     encoding: "utf8",
   })
   const packed = JSON.parse(packOut)[0]
-  assert(packed && packed.filename, "npm pack --json must return tarball metadata")
+  assert(packed?.filename, "npm pack --json must return tarball metadata")
   const tarballPath = join(work, packed.filename)
   const tarBytes = readFileSync(tarballPath)
   const sha256 = createHash("sha256").update(tarBytes).digest("hex")

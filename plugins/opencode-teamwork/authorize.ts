@@ -193,7 +193,7 @@ const RULES: Record<string, RoleSpec> = {
   },
 }
 
-export type AuthorizationFailureCode =
+type AuthorizationFailureCode =
   | "AUTHZ_UNKNOWN_TOOL"
   | "AUTHZ_UNKNOWN_ACTION"
   | "AUTHZ_IDENTITY_UNRESOLVED"
@@ -201,11 +201,11 @@ export type AuthorizationFailureCode =
   | "AUTHZ_ROOT_REQUIRED"
   | "AUTHZ_SESSION_TREE"
 
-export type AuthorizationDecision =
+type AuthorizationDecision =
   | { ok: true }
   | { ok: false; error: string; code: AuthorizationFailureCode }
 
-export interface AuthorizationOptions {
+interface AuthorizationOptions {
   /** Resolved run directory, when the tool operates on a run. */
   run?: string
   /** The run's recorded root session (plan-time Sentinel). */
@@ -241,9 +241,26 @@ function deny(code: AuthorizationFailureCode, error: string): AuthorizationDecis
 
 const SESSION_TREE_MAX_DEPTH = 32
 
+/** Next ancestry edge for a session row: parent first, then the fork source. */
+function nextAncestryEdge(info: any): string | undefined {
+  const parent = info?.parentID ?? info?.parentId ?? info?.parent_id
+  if (typeof parent === "string" && parent.trim() !== "") return parent
+  // A fork has no parentID; the session it was forked from is its ancestry
+  // edge (Session.Info.fork.sessionID, the row's fork_session_id). Treating
+  // that as "no parent" would refuse a legitimate forked descendant.
+  const fork = info?.fork?.sessionID ?? info?.fork_session_id ?? info?.forkSessionID
+  if (typeof fork === "string" && fork.trim() !== "") return fork
+  return undefined
+}
+
 function cleanId(value: unknown): string {
   if (value === undefined || value === null) return ""
-  return String(value).replace(/[^0-9A-Za-z._:-]/g, "").slice(0, 80)
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value).replace(/[^0-9A-Za-z._:-]/g, "").slice(0, 80)
+  }
+  // Non-primitives (notably objects, whose default string form is
+  // "[object Object]") carry no usable id; fail closed to "".
+  return ""
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -287,27 +304,74 @@ async function requireDescendantSession(
     } catch {
       return { ok: false, reason: `session ${cleanId(current)} could not be resolved (fail closed)` }
     }
-    const parent = info?.parentID ?? info?.parentId ?? info?.parent_id
-    if (typeof parent === "string" && parent.trim() !== "") {
-      if (parent === rootSessionId) return { ok: true }
-      current = parent
-      continue
+    const parent = nextAncestryEdge(info)
+    if (parent === rootSessionId) return { ok: true }
+    if (parent === undefined) {
+      return {
+        ok: false,
+        reason: `session ${cleanId(current)} has no parent, so it does not descend from ${cleanId(rootSessionId)} (fail closed)`,
+      }
     }
-    // A fork has no parentID; the session it was forked from is its ancestry
-    // edge (Session.Info.fork.sessionID, the row's fork_session_id). Treating
-    // that as "no parent" would refuse a legitimate forked descendant.
-    const fork = info?.fork?.sessionID ?? info?.fork_session_id ?? info?.forkSessionID
-    if (typeof fork === "string" && fork.trim() !== "") {
-      if (fork === rootSessionId) return { ok: true }
-      current = fork
-      continue
-    }
-    return {
-      ok: false,
-      reason: `session ${cleanId(current)} has no parent, so it does not descend from ${cleanId(rootSessionId)} (fail closed)`,
-    }
+    current = parent
+    continue
   }
   return { ok: false, reason: `session ancestry exceeds ${SESSION_TREE_MAX_DEPTH} levels (fail closed)` }
+}
+
+function denyUnknownAction(tool: string, rule: RoleSpec, act: string): AuthorizationDecision {
+  const allowed = Object.keys(rule.actions).filter((key) => key !== "*")
+  return deny(
+    "AUTHZ_UNKNOWN_ACTION",
+    `refused: unknown ${tool} action "${act || "(missing)"}" (allowed: ${allowed.join(" | ")}); nothing was written`,
+  )
+}
+
+function checkCallerIdentity(
+  tool: string,
+  rule: RoleSpec,
+  roles: string[],
+  act: string,
+  callerAgent: string | undefined,
+): { ok: true } | { ok: false; decision: AuthorizationDecision } {
+  const agent = typeof callerAgent === "string" ? callerAgent.trim() : ""
+  if (!agent) {
+    if (rule.readOnly) return { ok: true }
+    return {
+      ok: false,
+      decision: deny(
+        "AUTHZ_IDENTITY_UNRESOLVED",
+        `refused: ${tool} needs a trusted session identity (no calling-session agent could be resolved; fail closed); nothing was written`,
+      ),
+    }
+  }
+  if (INSTALLED_TEAM_ROLES.has(agent) && roles.includes(agent)) return { ok: true }
+  const actionLabel = act ? ` action "${act}"` : ""
+  return {
+    ok: false,
+    decision: deny(
+      "AUTHZ_ROLE_DENIED",
+      `refused: ${tool}${actionLabel} is restricted to ${describeRoles(roles)} (trusted session agent: ${cleanId(agent)}); nothing was written`,
+    ),
+  }
+}
+
+function checkRootRequirement(
+  tool: string,
+  rule: RoleSpec,
+  act: string,
+  root: string | undefined,
+): { ok: true } | { ok: false; decision: AuthorizationDecision } {
+  if (root) return { ok: true }
+  if (rule.requireRoot && !(rule.noRootActions ?? []).includes(act)) {
+    return {
+      ok: false,
+      decision: deny(
+        "AUTHZ_ROOT_REQUIRED",
+        `refused: ${tool} requires the run's recorded rootSessionId, but none was found (fail closed); nothing was written`,
+      ),
+    }
+  }
+  return { ok: true }
 }
 
 /**
@@ -328,43 +392,18 @@ export async function authorizeToolCall(
 
   const act = normalizeAction(action)
   const roles = rule.actions[act] ?? rule.actions["*"]
-  if (!roles) {
-    const allowed = Object.keys(rule.actions).filter((key) => key !== "*")
-    return deny(
-      "AUTHZ_UNKNOWN_ACTION",
-      `refused: unknown ${tool} action "${act || "(missing)"}" (allowed: ${allowed.join(" | ")}); nothing was written`,
-    )
-  }
+  if (!roles) return denyUnknownAction(tool, rule, act)
 
-  const agent = typeof callerAgent === "string" ? callerAgent.trim() : ""
-  if (!agent) {
-    if (rule.readOnly) return { ok: true }
-    return deny(
-      "AUTHZ_IDENTITY_UNRESOLVED",
-      `refused: ${tool} needs a trusted session identity (no calling-session agent could be resolved; fail closed); nothing was written`,
-    )
-  }
-  if (!INSTALLED_TEAM_ROLES.has(agent) || !roles.includes(agent)) {
-    const actionLabel = act ? ` action "${act}"` : ""
-    return deny(
-      "AUTHZ_ROLE_DENIED",
-      `refused: ${tool}${actionLabel} is restricted to ${describeRoles(roles)} (trusted session agent: ${cleanId(agent)}); nothing was written`,
-    )
-  }
+  const identity = checkCallerIdentity(tool, rule, roles, act, callerAgent)
+  if (identity.ok === false) return identity.decision
 
   if (rule.readOnly) return { ok: true }
   if (opts.skipSessionTree) return { ok: true }
 
   const root = typeof opts.rootSessionId === "string" && opts.rootSessionId.trim() ? opts.rootSessionId : undefined
-  if (!root) {
-    if (rule.requireRoot && !(rule.noRootActions ?? []).includes(act)) {
-      return deny(
-        "AUTHZ_ROOT_REQUIRED",
-        `refused: ${tool} requires the run's recorded rootSessionId, but none was found (fail closed); nothing was written`,
-      )
-    }
-    return { ok: true }
-  }
+  const rootCheck = checkRootRequirement(tool, rule, act, root)
+  if (rootCheck.ok === false) return rootCheck.decision
+  if (!root) return { ok: true }
 
   const ancestry = await requireDescendantSession(opts.ctx, root, opts.sessionID, {
     allowRoot: !rule.descendantOnly,

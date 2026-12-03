@@ -11,7 +11,6 @@ import { createHash, generateKeyPairSync, randomBytes } from "node:crypto"
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -21,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, relative, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 
 import { createAuthContext } from "../plugins/opencode-teamwork/auth.ts"
@@ -57,22 +56,7 @@ function nextRunId(tag) {
   return `20261124-120000${suffix}`.slice(0, 64)
 }
 
-function makeStorage() {
-  const map = new Map()
-  return {
-    map,
-    shim: {
-      get: async (key) => map.get(key),
-      set: async (key, value) => {
-        map.set(key, value)
-      },
-      remove: async (key) => {
-        map.delete(key)
-      },
-      scan: async () => ({ entries: [], hasMore: false }),
-    },
-  }
-}
+import { compareStrings, makeMemoryStorage as makeStorage } from "./test-helpers.mjs"
 
 function makeSigner(alg) {
   const storage = makeStorage()
@@ -122,18 +106,107 @@ function listFiles(root, prefix = "") {
   const out = []
   for (const dirent of readdirSync(join(root, prefix), { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${dirent.name}` : dirent.name
-    const abs = join(root, rel)
     if (dirent.isSymbolicLink()) out.push(rel)
     else if (dirent.isDirectory()) out.push(...listFiles(root, rel))
     else if (dirent.isFile()) out.push(rel)
   }
-  return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  return out.sort(compareStrings)
 }
 
 /**
  * Build one run. The options select the modes and which artifacts are written.
  * The default is a complete, consistent signed run.
  */
+function planDocument(runId, o) {
+  return {
+    version: 3,
+    sessionId: runId,
+    topology: "small-focused",
+    integrityMode: o.integrityMode,
+    verification: o.verification,
+    victoryAudit: o.victoryAudit,
+    ...(o.victoryAudit === "skip" ? { victorySkipReason: "fixture skip" } : {}),
+    requireHandoffs: o.requireHandoffs,
+    requireHandoffsSource: "plan",
+    route: "coding",
+    lemmaBounds: null,
+    tasks: o.tasks.map((t) => ({
+      id: t.id,
+      agent: t.agent ?? "team/worker",
+      title: `Task ${t.id}`,
+      dependsOn: [],
+    })),
+    ...(o.requireReportBinding ? { requireReportBinding: true } : {}),
+    ...(o.provenance === "command" ? { requiredProvenance: "command" } : {}),
+    ...(o.manifestVersion >= 5
+      ? {
+          attestationPolicy: o.attestationPolicy,
+          ...(o.attestationKeyId ? { attestationKeyId: o.attestationKeyId } : {}),
+          ...(o.attestationIssuer ? { attestationIssuer: o.attestationIssuer } : {}),
+        }
+      : {}),
+    requirePinnedWrites: false,
+  }
+}
+
+function stateDocument(runId, o) {
+  return {
+    version: 3,
+    sessionId: runId,
+    phase: "MERGE",
+    integrityMode: o.integrityMode,
+    verification: o.verification,
+    victoryAudit: o.victoryAudit,
+    requireHandoffs: o.requireHandoffs,
+    ...(o.provenance === "command" ? { requiredProvenance: "command" } : {}),
+    ...(o.manifestVersion >= 5
+      ? {
+          attestationPolicy: o.attestationPolicy,
+          ...(o.attestationKeyId ? { attestationKeyId: o.attestationKeyId } : {}),
+          ...(o.attestationIssuer ? { attestationIssuer: o.attestationIssuer } : {}),
+        }
+      : {}),
+    tasks: Object.fromEntries(
+      o.tasks.map((t) => [t.id, { status: "verified_pass", round: 1 }]),
+    ),
+  }
+}
+
+function manifestDocument(runId, o, { plan, requestHash, requirementsHash, signer, nonce }) {
+  return {
+    version: o.manifestVersion,
+    sessionId: runId,
+    rootSessionId: "ses_fixture_root",
+    integrityMode: o.integrityMode,
+    verification: o.verification,
+    victoryAudit: o.victoryAudit,
+    ...(o.victoryAudit === "skip" ? { victorySkipReason: "fixture skip" } : {}),
+    requireHandoffs: o.requireHandoffs,
+    handoffAuth: "signed",
+    ...(o.provenance === "command" ? { requiredProvenance: "command" } : {}),
+    ...(o.manifestVersion >= 5
+      ? { attestationPolicy: o.attestationPolicy, attestationKeyId: o.attestationKeyId, attestationIssuer: o.attestationIssuer }
+      : {}),
+    requestHash,
+    requirementsHash,
+    planHash: computePlanHash(plan),
+    lemmaPolicyHash: null,
+    runKeyId: signer.keyId,
+    runNonce: nonce,
+    trustLevel: o.trustLevel ?? (signer.alg === "ed25519" ? "external-signer" : "local-hmac"),
+    requireWitness: o.requireWitness,
+    approvalPolicy: "none",
+    approvalKeyId: null,
+    specHash: null,
+    specBytes: null,
+    approvalDigest: null,
+    approvalNonce: null,
+    approvedBy: null,
+    approvedAt: null,
+    createdAt: "2026-11-24T12:00:00.000Z",
+  }
+}
+
 async function makeRun({
   tag = "run",
   alg = "ed25519",
@@ -172,56 +245,24 @@ async function makeRun({
   const requestHash = sha256Hex(request)
   const requirementsHash = computeRequirementsHash(requirements)
 
-  const plan = {
-    version: 3,
-    sessionId: runId,
-    topology: "small-focused",
+  const o = {
     integrityMode,
     verification,
     victoryAudit,
-    ...(victoryAudit === "skip" ? { victorySkipReason: "fixture skip" } : {}),
     requireHandoffs,
-    requireHandoffsSource: "plan",
-    route: "coding",
-    lemmaBounds: null,
-    tasks: tasks.map((t) => ({
-      id: t.id,
-      agent: t.agent ?? "team/worker",
-      title: `Task ${t.id}`,
-      dependsOn: [],
-    })),
-    ...(requireReportBinding ? { requireReportBinding: true } : {}),
-    ...(provenance === "command" ? { requiredProvenance: "command" } : {}),
-    ...(manifestVersion >= 5
-      ? {
-          attestationPolicy,
-          ...(attestationKeyId ? { attestationKeyId } : {}),
-          ...(attestationIssuer ? { attestationIssuer } : {}),
-        }
-      : {}),
-    requirePinnedWrites: false,
+    tasks,
+    requireReportBinding,
+    provenance,
+    manifestVersion,
+    attestationPolicy,
+    attestationKeyId,
+    attestationIssuer,
+    trustLevel,
+    requireWitness,
   }
+  const plan = planDocument(runId, o)
   writeJson(join(run, "plan.dag.json"), plan)
-  const state = {
-    version: 3,
-    sessionId: runId,
-    phase: "MERGE",
-    integrityMode,
-    verification,
-    victoryAudit,
-    requireHandoffs,
-    ...(provenance === "command" ? { requiredProvenance: "command" } : {}),
-    ...(manifestVersion >= 5
-      ? {
-          attestationPolicy,
-          ...(attestationKeyId ? { attestationKeyId } : {}),
-          ...(attestationIssuer ? { attestationIssuer } : {}),
-        }
-      : {}),
-    tasks: Object.fromEntries(
-      tasks.map((t) => [t.id, { status: "verified_pass", round: 1 }]),
-    ),
-  }
+  const state = stateDocument(runId, o)
   writeJson(join(run, "state.json"), state)
 
   const ctx = {
@@ -247,38 +288,7 @@ async function makeRun({
     const nonce = randomBytes(16).toString("base64url")
     await ownSigner.auth.bindRunNonce(runId, nonce)
     await ownSigner.auth.bindRunKeyId(runId, ownSigner.keyId)
-    const manifest = {
-      version: manifestVersion,
-      sessionId: runId,
-      rootSessionId: "ses_fixture_root",
-      integrityMode,
-      verification,
-      victoryAudit,
-      ...(victoryAudit === "skip" ? { victorySkipReason: "fixture skip" } : {}),
-      requireHandoffs,
-      handoffAuth: "signed",
-      ...(provenance === "command" ? { requiredProvenance: "command" } : {}),
-      ...(manifestVersion >= 5
-        ? { attestationPolicy, attestationKeyId, attestationIssuer }
-        : {}),
-      requestHash,
-      requirementsHash,
-      planHash: computePlanHash(plan),
-      lemmaPolicyHash: null,
-      runKeyId: ownSigner.keyId,
-      runNonce: nonce,
-      trustLevel: trustLevel ?? (ownSigner.alg === "ed25519" ? "external-signer" : "local-hmac"),
-      requireWitness,
-      approvalPolicy: "none",
-      approvalKeyId: null,
-      specHash: null,
-      specBytes: null,
-      approvalDigest: null,
-      approvalNonce: null,
-      approvedBy: null,
-      approvedAt: null,
-      createdAt: "2026-11-24T12:00:00.000Z",
-    }
+    const manifest = manifestDocument(runId, o, { plan, requestHash, requirementsHash, signer: ownSigner, nonce })
     const signed = await ownSigner.auth.signRunArtifact(runId, "run.manifest.json", manifest)
     writeJson(join(run, "run.manifest.json"), signed)
   }
@@ -481,13 +491,7 @@ function finalPayload(ctx, {
  * -> audit -> victory -> victory handoff -> final, plus the run-level sentinel
  * handoff when the continuity matrix is required.
  */
-async function buildComplete(ctx, {
-  reportOptions = {},
-  auditOptions = {},
-  withFinal = true,
-  withVictory = ctx.victoryAudit === "required",
-  workerConclusion = "Worker completed the task.",
-} = {}) {
+async function writeTaskReports(ctx, { reportOptions = {}, workerConclusion = "Worker completed the task." } = {}) {
   const reports = {}
   for (const task of ctx.tasks) {
     if (ctx.requireHandoffs === "required") {
@@ -507,6 +511,34 @@ async function buildComplete(ctx, {
       await writeRoleHandoff(ctx, "team/verifier", task.id)
     }
   }
+  return reports
+}
+
+async function writeFinalArtifact(ctx, { withFinal, reports, auditDigest, withVictory }) {
+  if (!withFinal) return
+  const final = finalPayload(ctx, {
+    reportDigests: { ...reports },
+    auditDigest,
+    tasks: ctx.tasks.map((task) => ({
+      id: task.id,
+      status: "verified_pass",
+      report: `verify/report-${task.id}.json`,
+      reportStatus: "PASS",
+    })),
+    victory: withVictory ? "CONFIRMED" : "SKIPPED (explicit): fixture skip",
+    handoffs: ctx.requireHandoffs === "required" ? "PASS" : "SKIPPED (explicit)",
+  })
+  await signWrite(ctx, "verify/final.json", final)
+}
+
+async function buildComplete(ctx, {
+  reportOptions = {},
+  auditOptions = {},
+  withFinal = true,
+  withVictory = ctx.victoryAudit === "required",
+  workerConclusion = "Worker completed the task.",
+} = {}) {
+  const reports = await writeTaskReports(ctx, { reportOptions, workerConclusion })
 
   const audit = auditPayload(ctx, { ...reports }, auditOptions)
   await signWrite(ctx, "verify/security-audit.json", audit)
@@ -525,21 +557,7 @@ async function buildComplete(ctx, {
     await writeRoleHandoff(ctx, "team/sentinel", undefined, "Run-level continuity recorded.")
   }
 
-  if (withFinal) {
-    const final = finalPayload(ctx, {
-      reportDigests: { ...reports },
-      auditDigest,
-      tasks: ctx.tasks.map((task) => ({
-        id: task.id,
-        status: "verified_pass",
-        report: `verify/report-${task.id}.json`,
-        reportStatus: "PASS",
-      })),
-      victory: withVictory ? "CONFIRMED" : "SKIPPED (explicit): fixture skip",
-      handoffs: ctx.requireHandoffs === "required" ? "PASS" : "SKIPPED (explicit)",
-    })
-    await signWrite(ctx, "verify/final.json", final)
-  }
+  await writeFinalArtifact(ctx, { withFinal, reports, auditDigest, withVictory })
   return { reports, auditDigest, withVictory }
 }
 
@@ -785,7 +803,7 @@ function hashTree(root, prefix = "") {
     else if (dirent.isDirectory()) out.push(...hashTree(root, rel))
     else if (dirent.isFile()) out.push([rel, plainDigestFile(abs)])
   }
-  return contentSha256Hex(canonicalJson(out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))))
+  return contentSha256Hex(canonicalJson(out.sort((a, b) => compareStrings(a[0], b[0]))))
 }
 
 async function verify(ctx, extra = {}) {
@@ -846,11 +864,10 @@ function initGitRepo(root) {
   return gitRun(root, ["rev-parse", "HEAD"])
 }
 
-async function main() {
+async function t01() {
   // -------------------------------------------------------------------------
   // T01 — a valid Ed25519 run verifies with only the public key.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t01" })
     await buildComplete(ctx)
     const result = await verify(ctx)
@@ -869,12 +886,12 @@ async function main() {
     assert.strictEqual(cli.code, 0, cli.stderr)
     assert.strictEqual(JSON.parse(cli.stdout).verdict, "PASS")
     ok("T01 valid Ed25519 run verifies (exit 0, required checks pass)")
-  }
+}
 
+async function t02() {
   // -------------------------------------------------------------------------
   // T02 — flip a byte in a signed report.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t02" })
     await buildComplete(ctx)
     const path = join(ctx.run, "verify", "report-R1.json")
@@ -886,12 +903,12 @@ async function main() {
     assert(hasReason(result, "AUTH_INVALID"), JSON.stringify(result.reasons))
     assert.strictEqual(runCli(["verify", "--run-dir", ctx.run, ...signedArgs(ctx), "--json"]).code, 1)
     ok("T02 flipped report byte -> AUTH_INVALID (exit 1)")
-  }
+}
 
+async function t03() {
   // -------------------------------------------------------------------------
   // T03 — copy an `_auth` envelope from another run.
   // -------------------------------------------------------------------------
-  {
     const signer = makeSigner("ed25519")
     const a = await makeRun({ tag: "t03a", signer })
     const b = await makeRun({ tag: "t03b", signer })
@@ -910,12 +927,12 @@ async function main() {
       JSON.stringify(result.reasons),
     )
     ok("T03 copied _auth from another run -> AUTH_INVALID")
-  }
+}
 
+async function t04() {
   // -------------------------------------------------------------------------
   // T04 — edit a report after the victory audit (re-signed, so auth is valid).
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t04" })
     await buildComplete(ctx)
     const rel = "verify/report-R1.json"
@@ -928,12 +945,12 @@ async function main() {
     assert(hasReason(result, "AUTH_STALE"), JSON.stringify(result.reasons))
     assert(checkIds(result).includes("victory:evidenceDigests"))
     ok("T04 report edited after victory -> AUTH_STALE (evidenceDigests)")
-  }
+}
 
+async function t05() {
   // -------------------------------------------------------------------------
   // T05 — edit a report after the security audit.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t05" })
     await buildComplete(ctx)
     const rel = "verify/report-R1.json"
@@ -946,12 +963,12 @@ async function main() {
     assert(hasReason(result, "AUTH_STALE"))
     assert(checkIds(result).includes("audit:reviewedDigests"))
     ok("T05 report edited after audit -> AUTH_STALE (reviewedDigests)")
-  }
+}
 
+async function t06() {
   // -------------------------------------------------------------------------
   // T06 — delete a ruleChecks entry (audit re-signed so auth still passes).
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t06", integrityMode: "demo" })
     await buildComplete(ctx)
     const rel = "verify/security-audit.json"
@@ -963,12 +980,12 @@ async function main() {
     assert.strictEqual(result.verdict, "FAIL")
     assert(hasReason(result, "AUDIT_RULE_MISSING"), JSON.stringify(result.reasons))
     ok("T06 deleted ruleChecks entry -> missing forbidden rule (exit 1)")
-  }
+}
 
+async function t07() {
   // -------------------------------------------------------------------------
   // T07 — wave cite missing / edited / resized.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({
       tag: "t07",
       verification: "strict",
@@ -1030,12 +1047,12 @@ async function main() {
     assert.strictEqual(resized.verdict, "FAIL")
     assert(resized.reasons.some((r) => r.includes("byte length changed")), JSON.stringify(resized.reasons))
     ok("T07 wave cite missing/edited/resized -> stale (exit 1)")
-  }
+}
 
+async function t08() {
   // -------------------------------------------------------------------------
   // T08 — re-record the worker handoff after the report.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t08" })
     await buildComplete(ctx)
     await writeWorkerHandoff(ctx, "R1", "team/worker", "Rewritten worker narrative after the report.")
@@ -1043,31 +1060,12 @@ async function main() {
     assert.strictEqual(result.verdict, "FAIL")
     assert(hasReason(result, "REPORT_HANDOFF_STALE"), JSON.stringify(result.reasons))
     ok("T08 re-recorded worker handoff -> REPORT_HANDOFF_STALE")
-  }
+}
 
+async function t09() {
   // -------------------------------------------------------------------------
   // T09 — a commit after the report's headSha (with --repo).
   // -------------------------------------------------------------------------
-  const buildMovedBranch = async (tag) => {
-    const ctx = await makeRun({ tag, requireHandoffs: "skip", victoryAudit: "skip" })
-    const base = initGitRepo(ctx.root)
-    gitRun(ctx.root, ["branch", `teamwork/base-${ctx.runId}`, base])
-    gitRun(ctx.root, ["checkout", "-q", "-b", `teamwork/${ctx.runId}-R1`])
-    writeText(join(ctx.root, "task.txt"), "one\n")
-    gitRun(ctx.root, ["add", "task.txt"])
-    gitRun(ctx.root, ["commit", "-q", "-m", "task one"])
-    const head1 = gitRun(ctx.root, ["rev-parse", "HEAD"])
-    const diff1 = gitRun(ctx.root, ["diff", "--no-color", `${base}..${head1}`])
-    const report = makeReportPayload(ctx, "R1", {
-      headSha: head1,
-      diffHash: sha256Hex(diff1),
-    })
-    await signWrite(ctx, "verify/report-R1.json", report)
-    writeText(join(ctx.root, "task.txt"), "two\n")
-    gitRun(ctx.root, ["add", "task.txt"])
-    gitRun(ctx.root, ["commit", "-q", "-m", "task two"])
-    return ctx
-  }
   {
     const ctx = await buildMovedBranch("t09")
     const result = await verify(ctx, { repo: ctx.root })
@@ -1077,7 +1075,9 @@ async function main() {
     assert.strictEqual(cli.code, 1, cli.stderr)
     ok("T09 commit after headSha -> INCONSISTENT_REPORT_BRANCH (with --repo)")
   }
+}
 
+async function t10() {
   // -------------------------------------------------------------------------
   // T10 — each named contradiction.
   // -------------------------------------------------------------------------
@@ -1152,13 +1152,14 @@ async function main() {
     assert(hasReason(result, "INCONSISTENT_WAVE_REPORT"), JSON.stringify(result.reasons))
   }
   ok("T10 each contradiction -> exit 1 with its code")
+}
 
+async function t11() {
   // -------------------------------------------------------------------------
   // T11 — legacy victory without evidenceDigests.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t11", requireHandoffs: "skip" })
-    const built = await buildComplete(ctx, { withFinal: false })
+    await buildComplete(ctx, { withFinal: false })
     const rel = "verify/victory.json"
     const victory = readJson(join(ctx.run, rel))
     delete victory.evidenceDigests
@@ -1169,12 +1170,12 @@ async function main() {
     assert(hasReason(result, "AUTH_STALE"))
     assert(result.reasons.some((r) => r.includes("no evidenceDigests")), JSON.stringify(result.reasons))
     ok("T11 legacy victory without digests -> AUTH_STALE")
-  }
+}
 
+async function t12() {
   // -------------------------------------------------------------------------
   // T12 — `cites: []` under strict fails; absent cites warns.
   // -------------------------------------------------------------------------
-  {
     const makeWaveRun = async (tag) => {
       const ctx = await makeRun({
         tag,
@@ -1247,12 +1248,12 @@ async function main() {
     assert(absentResult.checks.some((c) => c.status === "warn" && c.detail.includes("legacy_unbound_wave")))
     assert.strictEqual(verifyExitCode(absentResult, { failOnWarning: true }), 1)
     ok("T12 cites: [] under strict -> fail; absent -> warn (--fail-on-warning exits 1)")
-  }
+}
 
+async function t13() {
   // -------------------------------------------------------------------------
   // T13 — unbound PASS under requireReportBinding.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({
       tag: "t13",
       requireHandoffs: "skip",
@@ -1265,12 +1266,12 @@ async function main() {
     assert.strictEqual(result.verdict, "FAIL")
     assert(hasReason(result, "REPORT_UNBOUND"), JSON.stringify(result.reasons))
     ok("T13 unbound PASS under requireReportBinding -> REPORT_UNBOUND")
-  }
+}
 
+async function t14() {
   // -------------------------------------------------------------------------
   // T14 — unsigned legacy is UNKNOWN, never PASS.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t14", unsigned: true, requireHandoffs: "skip", victoryAudit: "skip" })
     const report = makeReportPayload(ctx, "R1", { workerBinding: undefined })
     writeJson(join(ctx.run, "verify/report-R1.json"), report)
@@ -1290,12 +1291,12 @@ async function main() {
     assert.strictEqual(allowed.trust.approval.status, "NO_MANIFEST")
     assert.strictEqual(allowed.trust.witness.status, "NO_MANIFEST")
     ok("T14 unsigned legacy -> UNKNOWN (exit 2), never PASS")
-  }
+}
 
+async function t15() {
   // -------------------------------------------------------------------------
   // T15 — HMAC run without --hmac-key.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t15", alg: "hmac-sha256" })
     await buildComplete(ctx)
     const result = await verifyRun({ runDir: ctx.run })
@@ -1306,12 +1307,12 @@ async function main() {
     const withKey = await verify(ctx)
     assert.strictEqual(withKey.verdict, "PASS", JSON.stringify(withKey.reasons))
     ok("T15 HMAC run without --hmac-key -> UNKNOWN (exit 2)")
-  }
+}
 
+async function t16() {
   // -------------------------------------------------------------------------
   // T16 — index snapshot detects a rollback; no snapshot cannot.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t16" })
     await buildComplete(ctx)
     // Add a file, snapshot the newer set, then remove it. The resulting run is
@@ -1344,12 +1345,12 @@ async function main() {
     assert.strictEqual(silent.verdict, "PASS")
     assert(silent.checks.some((c) => c.id === "index:snapshot") === false)
     ok("T16 index rollback -> FAIL with snapshot, UNKNOWN when requested without one")
-  }
+}
 
+async function t17() {
   // -------------------------------------------------------------------------
   // T17 — negative control: a consistently forged observation still passes.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t17" })
     await buildComplete(ctx, {
       reportOptions: {
@@ -1365,12 +1366,12 @@ async function main() {
     assert.strictEqual(result.verdict, "PASS", JSON.stringify(result.reasons))
     assert.strictEqual(verifyExitCode(result), 0)
     ok("T17 negative control: a consistently forged observation still verifies (documented residual)")
-  }
+}
 
+async function t18() {
   // -------------------------------------------------------------------------
   // T18 — a read-only run directory still verifies and is not written.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t18" })
     await buildComplete(ctx)
     const before = new Map()
@@ -1380,7 +1381,6 @@ async function main() {
     }
     for (const rel of listFiles(ctx.run)) chmodSync(join(ctx.run, rel), 0o444)
     for (const rel of listFiles(ctx.run)) {
-      const abs = join(ctx.run, rel)
       // chmod every directory after its files, deepest first.
       const parts = rel.split("/")
       for (let i = 1; i < parts.length; i += 1) {
@@ -1391,8 +1391,7 @@ async function main() {
     try {
       const result = await verify(ctx)
       assert.strictEqual(result.verdict, "PASS", JSON.stringify(result.reasons))
-      const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
-      assert.deepStrictEqual(listFiles(ctx.run).sort(cmp), [...before.keys()].sort(cmp))
+      assert.deepStrictEqual(listFiles(ctx.run).sort(compareStrings), [...before.keys()].sort(compareStrings))
       for (const [rel, st] of before) {
         const now = statSync(join(ctx.run, rel))
         assert.strictEqual(now.size, st.size, `${rel} size changed`)
@@ -1414,12 +1413,12 @@ async function main() {
       }
     }
     ok("T18 chmod -R a-w run still verifies and writes nothing")
-  }
+}
 
+async function t19() {
   // -------------------------------------------------------------------------
   // T19 — --json shape is stable across fixtures.
   // -------------------------------------------------------------------------
-  {
     const happy = await makeRun({ tag: "t19a" })
     await buildComplete(happy)
     const broken = await makeRun({ tag: "t19b" })
@@ -1494,12 +1493,12 @@ async function main() {
     assert(text.includes("opencode-teamwork verify"))
     assert(text.includes("Verdict:"))
     ok("T19 --json shape is stable across 3 fixtures (and the human table is rendered from it)")
-  }
+}
 
+async function t20() {
   // -------------------------------------------------------------------------
   // T20 — checks[] v2: a command claim is not PASS until it is re-executed.
   // -------------------------------------------------------------------------
-  {
     const { repo, ctx } = await commandFixture("t20")
     const before = hashTree(repo)
     const claimed = await verify(ctx)
@@ -1526,12 +1525,12 @@ async function main() {
     assert.strictEqual(cli.code, 0, cli.stderr)
     assert.strictEqual(JSON.parse(cli.stdout).verdict, "PASS")
     ok("T20 command provenance is claimed without --rerun (exit 2), PASS after re-execution, worktree removed")
-  }
+}
 
+async function t21() {
   // -------------------------------------------------------------------------
   // T21 — each re-execution failure shape.
   // -------------------------------------------------------------------------
-  {
     const changed = await commandFixture("t21a", {
       command: [process.execPath, "-e", "process.stdout.write('actual\\n')"],
       output: "expected\n",
@@ -1568,12 +1567,12 @@ async function main() {
     assert.strictEqual(verifyExitCode(timedResult), 1)
     assert(hasReason(timedResult, "command-timeout"), JSON.stringify(timedResult.reasons))
     ok("T21 output-digest-mismatch / command-failed / command-unavailable (exit 2) / command-timeout")
-  }
+}
 
+async function t22() {
   // -------------------------------------------------------------------------
   // T22 — shell lines and escaping cwd are refused, not executed.
   // -------------------------------------------------------------------------
-  {
     const shell = await commandFixture("t22a", {
       command: ["sh", "-c", "exit 0"],
       output: "",
@@ -1593,12 +1592,12 @@ async function main() {
       JSON.stringify(escapedResult.reasons),
     )
     ok("T22 sh -c and a cwd outside the worktree are refused")
-  }
+}
 
+async function t23() {
   // -------------------------------------------------------------------------
   // T23 — --keep-worktree leaves the worktree; the default removes it.
   // -------------------------------------------------------------------------
-  {
     const { repo, ctx } = await commandFixture("t23")
     const kept = await verify(ctx, { rerun: true, repo, keepWorktree: true })
     assert.strictEqual(kept.verdict, "PASS", JSON.stringify(kept.reasons))
@@ -1612,12 +1611,12 @@ async function main() {
       if (gitBin) execFileSync(gitBin, ["-C", repo, "worktree", "prune"], { stdio: "ignore" })
     } catch {}
     ok("T23 --keep-worktree leaves the worktree and reports its path")
-  }
+}
 
+async function t24() {
   // -------------------------------------------------------------------------
   // T24 — an edited verify/rerun.json is AUTH_STALE, even when re-signed.
   // -------------------------------------------------------------------------
-  {
     const { ctx } = await commandFixture("t24")
     const rel = "verify/rerun.json"
     const rerun = readJson(join(ctx.run, rel))
@@ -1632,12 +1631,12 @@ async function main() {
       JSON.stringify(result.reasons),
     )
     ok("T24 edited rerun.json -> AUTH_STALE at verify (report/rerun digest relation)")
-  }
+}
 
+async function t25() {
   // -------------------------------------------------------------------------
   // T25 — manifest v4 requiredProvenance cannot be downgraded.
   // -------------------------------------------------------------------------
-  {
     const { ctx } = await commandFixture("t25")
     const plan = readJson(join(ctx.run, "plan.dag.json"))
     delete plan.requiredProvenance
@@ -1650,28 +1649,28 @@ async function main() {
     assert(hasReason(result, "AUTH_STALE"), JSON.stringify(result.reasons))
     assert(result.reasons.some((r) => r.includes("requiredProvenance")), JSON.stringify(result.reasons))
     ok("T25 plan downgrade of requiredProvenance -> AUTH_STALE")
-  }
+}
 
+async function t26() {
   // -------------------------------------------------------------------------
   // T26 — a command check with no headSha is REPORT_UNBOUND.
   // -------------------------------------------------------------------------
-  {
     const { ctx } = await commandFixture("t26", { headSha: null })
     const result = await verify(ctx)
     assert.strictEqual(result.verdict, "FAIL")
     assert(hasReason(result, "REPORT_UNBOUND"), JSON.stringify(result.reasons))
     ok("T26 command claim without headSha -> REPORT_UNBOUND")
-  }
+}
 
+async function t27() {
   // -------------------------------------------------------------------------
   // T27 — a legacy 0.15 report (manifest v3, checks v1) still parses as declared.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t27", manifestVersion: 3, requireHandoffs: "skip", victoryAudit: "skip" })
     const built = await buildComplete(ctx, { withFinal: false })
     const report = readJson(join(ctx.run, "verify/report-R1.json"))
     assert.strictEqual(
-      Object.prototype.hasOwnProperty.call(report.checks[0], "command"),
+      Object.hasOwn(report.checks[0], "command"),
       false,
       "legacy fixture must not carry v2 command fields",
     )
@@ -1691,12 +1690,12 @@ async function main() {
     assert(result.checks.some((c) => c.id === "provenance:declared" && c.status === "skip"))
     assert.strictEqual(result.checks.some((c) => c.id === "manifest:requiredProvenance"), true)
     ok("T27 legacy v3 manifest + checks v1 -> PASS as declared")
-  }
+}
 
+async function t28() {
   // -------------------------------------------------------------------------
   // T28 — T17 under command + --rerun: the forged observation is re-executed.
   // -------------------------------------------------------------------------
-  {
     const { repo, ctx } = await commandFixture("t28", {
       command: [process.execPath, "-e", "process.exit(1)"],
       output: "Ran 999 tests in 0.01s: all passed.\n",
@@ -1705,12 +1704,12 @@ async function main() {
     assert.strictEqual(result.verdict, "FAIL", JSON.stringify(result.reasons))
     assert(hasReason(result, "command-failed"), JSON.stringify(result.reasons))
     ok("T28 T17 negative control under command + --rerun -> command-failed")
-  }
+}
 
+async function t29() {
   // -------------------------------------------------------------------------
   // T29 — passed/exitCode conflicts are refused by name in checks[] v2.
   // -------------------------------------------------------------------------
-  {
     const liePass = await commandFixture("t29a", { output: "" })
     const report = readJson(join(liePass.ctx.run, "verify/report-R1.json"))
     report.checks[0].passed = true
@@ -1735,12 +1734,12 @@ async function main() {
     assert.strictEqual(failResult.verdict, "FAIL")
     assert(hasReason(failResult, "CHECK_EXIT_CONFLICT"), JSON.stringify(failResult.reasons))
     ok("T29 passed:true/exitCode:1 and passed:false/exitCode:0 -> CHECK_EXIT_CONFLICT")
-  }
+}
 
+async function t30() {
   // -------------------------------------------------------------------------
   // T30 — a valid CI attestation is PASS, and the CLI reports attested:true.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const { ctx } = await attestationFixture("t30")
     writeAttestation(ctx, attestationPayloadFor(ctx), keys)
@@ -1773,12 +1772,12 @@ async function main() {
     assert.strictEqual(parsed.attested, true)
     assert.strictEqual(parsed.attestation.status, "ATTESTED")
     ok("T30 required + valid fixture attestation -> PASS, attested:true (CLI and API)")
-  }
+}
 
+async function t31() {
   // -------------------------------------------------------------------------
   // T31 — required + missing is a named FAIL; without a key it is UNKNOWN.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const missing = await attestationFixture("t31a")
     const missingResult = await verify(missing.ctx, { attestationPublicKey: keys.publicKey })
@@ -1794,12 +1793,12 @@ async function main() {
     assert.strictEqual(unknown.attestation.status, "UNKNOWN")
     assert(!hasReason(unknown, "AUTH_ATTESTATION_STALE"))
     ok("T31 required missing -> AUTH_ATTESTATION_MISSING; no public key -> UNKNOWN (exit 2)")
-  }
+}
 
+async function t32() {
   // -------------------------------------------------------------------------
   // T32 — stale plan hash, commit mismatch and command/output mismatch.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const stale = await attestationFixture("t32a")
     writeAttestation(stale.ctx, attestationPayloadFor(stale.ctx, { planHash: "f".repeat(64) }), keys)
@@ -1822,12 +1821,12 @@ async function main() {
     assert.strictEqual(outputResult.verdict, "FAIL")
     assert(hasReason(outputResult, "AUTH_ATTESTATION_STALE"), JSON.stringify(outputResult.reasons))
     ok("T32 stale plan / commit mismatch / command-output mismatch -> named codes")
-  }
+}
 
+async function t33() {
   // -------------------------------------------------------------------------
   // T33 — replay from another run and a run-key signature are refused.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const replay = await attestationFixture("t33a")
     const payload = attestationPayloadFor(replay.ctx, { runId: "20261124-000000-other" })
@@ -1836,7 +1835,7 @@ async function main() {
     assert.strictEqual(replayResult.verdict, "FAIL")
     assert(hasReason(replayResult, "AUTH_ATTESTATION_REPLAY"), JSON.stringify(replayResult.reasons))
 
-    const runKeyed = await attestationFixture("t33b")
+    await attestationFixture("t33b")
     // The fixture's run is HMAC; rebuild one with an Ed25519 run key so the
     // same private key can sign the attestation.
     const ed = await makeRun({
@@ -1863,12 +1862,12 @@ async function main() {
     assert.strictEqual(runKeyResult.verdict, "FAIL")
     assert(hasReason(runKeyResult, "AUTH_ATTESTATION_UNTRUSTED"), JSON.stringify(runKeyResult.reasons))
     ok("T33 foreign runId/nonce -> REPLAY; run-key signature -> UNTRUSTED")
-  }
+}
 
+async function t34() {
   // -------------------------------------------------------------------------
   // T34 — policy downgrade is AUTH_STALE; off ignores; optional records.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const downgrade = await attestationFixture("t34a")
     writeAttestation(downgrade.ctx, attestationPayloadFor(downgrade.ctx), keys)
@@ -1899,12 +1898,12 @@ async function main() {
     assert.strictEqual(optionalResult.attestation.status, "INVALID")
     assert(optionalResult.counts.warn >= 1)
     ok("T34 downgrade -> AUTH_STALE; off ignores; optional records INVALID without failing")
-  }
+}
 
+async function t35() {
   // -------------------------------------------------------------------------
   // T35 — the producer CLI writes an artifact the verifier accepts.
   // -------------------------------------------------------------------------
-  {
     const keys = makeAttestationKeys()
     const { ctx } = await attestationFixture("t35")
     const manifestPath = join(ctx.run, "run.manifest.json")
@@ -1981,10 +1980,10 @@ async function main() {
     }
     assert.strictEqual(refused, 1)
     ok("T35 attest-sign.mjs produces a verifiable artifact and refuses a mismatched manifest digest")
-  }
+}
 
+async function t36() {
   // T36: real OIDC JWT validation, forged issuer refusal, cross-repo/ref replay, UNKNOWN without JWKS (#44)
-  {
     const { generateKeyPairSync, sign: cryptoSign } = await import("node:crypto")
     const { evaluateAttestation, signAttestation, ATTESTATION_CODES } = await import("../plugins/opencode-teamwork/attestation.mjs")
     const attKeys = generateKeyPairSync("ed25519")
@@ -2125,12 +2124,12 @@ async function main() {
     assert.strictEqual(wrongRef.status, "INVALID")
     assert.strictEqual(wrongRef.code, ATTESTATION_CODES.replay)
     ok("T36 OIDC real-token verification, forged-issuer refusal, replay checks, and UNKNOWN without JWKS")
-  }
+}
 
+async function t37() {
   // -------------------------------------------------------------------------
   // T37 — S3923: omitted requireHandoffs resolves to "skip"; "required" still enforces
   // -------------------------------------------------------------------------
-  {
     const omitted = await makeRun({ tag: "t37-omitted", unsigned: true, requireHandoffs: undefined, victoryAudit: "skip" })
     delete omitted.plan.requireHandoffs
     delete omitted.state.requireHandoffs
@@ -2158,8 +2157,9 @@ async function main() {
       `requireHandoffs=required without workerHandoff binding must fail report:R1:handoff: ${JSON.stringify(resRequired.checks)}`,
     )
     ok("T37 omitted requireHandoffs defaults to skip while required still enforces handoffs")
-  }
+}
 
+async function t38() {
   // -------------------------------------------------------------------------
   // T38 — S8476/S5144: --fetch-jwks refuses non-https, loopback, metadata, and
   // IPv6 loopback issuers before any run fixture is read.
@@ -2185,11 +2185,12 @@ async function main() {
     assert.match(allowed.stderr, /loopback/i, `localhost opt-in must still refuse loopback: ${allowed.stderr}`)
     ok("T38 --fetch-jwks refuses non-https, loopback, metadata, and IPv6 loopback issuers (exit 2), even with the localhost opt-in")
   }
+}
 
+async function t39() {
   // -------------------------------------------------------------------------
   // T39 — C1: --rerun must not execute an unsigned verify/rerun.json.
   // -------------------------------------------------------------------------
-  {
     const marker = join(TEST_ROOT, `t39-marker-${process.pid}`)
     rmSync(marker, { force: true })
     const argv = [
@@ -2242,12 +2243,12 @@ async function main() {
     assert.strictEqual(usage.code, 3, usage.stderr)
     assert.match(usage.stderr, /allow-unsigned/)
     ok("T39 unsigned rerun -> RERUN_UNTRUSTED, no worktree/spawn (exit 1); --allow-unsigned + --rerun is usage (exit 3)")
-  }
+}
 
+async function t40() {
   // -------------------------------------------------------------------------
   // T40 — H1: a present manifest never downgrades a missing envelope.
   // -------------------------------------------------------------------------
-  {
     // Only the final envelope is missing; every other relation still holds.
     const finalRun = await makeRun({ tag: "t40a" })
     await buildComplete(finalRun)
@@ -2291,33 +2292,33 @@ async function main() {
     assert.match(handoffAuth.detail, /AUTH_MISSING/)
 
     ok("T40 --allow-unsigned with a present manifest -> FAIL for unsigned final/report/handoff")
-  }
+}
 
+async function t41() {
   // -------------------------------------------------------------------------
   // T41 — H2: approval trust levels stay UNKNOWN without enforcement.
   // -------------------------------------------------------------------------
-  {
-    for (const level of ["human-approved", "ci-attested"]) {
-      const ctx = await makeRun({ tag: `t41-${level}`, trustLevel: level })
-      await buildComplete(ctx)
-      const result = await verify(ctx)
-      assert.strictEqual(result.verdict, "UNKNOWN", `${level}: ${JSON.stringify(result.reasons)}`)
-      assert.strictEqual(verifyExitCode(result), 2)
-      assert(hasReason(result, "AUTH_APPROVAL_UNVERIFIED"), JSON.stringify(result.reasons))
-      assert.strictEqual(result.trust.runTrustLevel, level)
-      assert.strictEqual(result.trust.approval.status, "UNVERIFIED")
-      const approval = result.checks.find((check) => check.id === "trust:approval")
-      assert.strictEqual(approval?.status, "unknown", JSON.stringify(result.checks))
-      assert.match(approval.detail, /AUTH_APPROVAL_UNVERIFIED/)
-      assert.notStrictEqual(result.trust.approval.status, "VERIFIED")
-    }
-    ok("T41 human-approved/ci-attested without approval enforcement -> UNKNOWN (AUTH_APPROVAL_UNVERIFIED)")
+  for (const level of ["human-approved", "ci-attested"]) {
+    const ctx = await makeRun({ tag: `t41-${level}`, trustLevel: level })
+    await buildComplete(ctx)
+    const result = await verify(ctx)
+    assert.strictEqual(result.verdict, "UNKNOWN", `${level}: ${JSON.stringify(result.reasons)}`)
+    assert.strictEqual(verifyExitCode(result), 2)
+    assert(hasReason(result, "AUTH_APPROVAL_UNVERIFIED"), JSON.stringify(result.reasons))
+    assert.strictEqual(result.trust.runTrustLevel, level)
+    assert.strictEqual(result.trust.approval.status, "UNVERIFIED")
+    const approval = result.checks.find((check) => check.id === "trust:approval")
+    assert.strictEqual(approval?.status, "unknown", JSON.stringify(result.checks))
+    assert.match(approval.detail, /AUTH_APPROVAL_UNVERIFIED/)
+    assert.notStrictEqual(result.trust.approval.status, "VERIFIED")
   }
+  ok("T41 human-approved/ci-attested without approval enforcement -> UNKNOWN (AUTH_APPROVAL_UNVERIFIED)")
+}
 
+async function t42() {
   // -------------------------------------------------------------------------
   // T42 — H2: requireWitness without a usable receipt stays UNKNOWN.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t42", requireWitness: true })
     await buildComplete(ctx)
     const result = await verify(ctx)
@@ -2336,14 +2337,14 @@ async function main() {
     assert(hasReason(keyOnly, "AUTH_WITNESS_UNVERIFIED"))
     assert.strictEqual(keyOnly.trust.witness.status, "UNVERIFIED")
     ok("T42 requireWitness without a usable receipt -> UNKNOWN (AUTH_WITNESS_UNVERIFIED)")
-  }
+}
 
+async function t43() {
   // -------------------------------------------------------------------------
   // T43 — the OIDC path owns one end-to-end deadline across DNS and both
   // fetches; a slow resolver cannot outlive it, and discovery + JWKS share the
   // same signal.
   // -------------------------------------------------------------------------
-  {
     const { fetchOidcJwks } = await import("../lib/oidc-fetch.mjs")
 
     const started = Date.now()
@@ -2392,12 +2393,12 @@ async function main() {
     assert.strictEqual(calls, 1, "the expired shared deadline must prevent the second fetch")
     assert(Date.now() - deadlineStarted < 2000)
     ok("T43 OIDC discovery/JWKS share one deadline that also covers a slow resolver")
-  }
+}
 
+async function t44() {
   // -------------------------------------------------------------------------
   // T44 — C-1: a signed run with no verify/final.json can never be PASS.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t44" })
     await buildComplete(ctx, { withFinal: false })
     const result = await verify(ctx)
@@ -2412,12 +2413,12 @@ async function main() {
     assert.strictEqual(checkById(result, "report:R1:present")?.status, "pass")
     assert.strictEqual(checkById(result, "victory:required")?.status, "pass")
     ok("T44 missing verify/final.json -> FAIL (final:present FINAL_MISSING, exit 1)")
-  }
+}
 
+async function t45() {
   // -------------------------------------------------------------------------
   // T45 — C-1: an unreadable verify/final.json is a named FAIL.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t45" })
     await buildComplete(ctx)
     writeFileSync(join(ctx.run, "verify/final.json"), "{not json\n")
@@ -2428,12 +2429,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /FINAL_UNREADABLE/)
     ok("T45 unreadable verify/final.json -> FAIL (final:present FINAL_UNREADABLE, exit 1)")
-  }
+}
 
+async function t46() {
   // -------------------------------------------------------------------------
   // T46 — C-1: verify/final.json with status FAIL is a FAIL verdict.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t46" })
     await buildComplete(ctx)
     const rel = "verify/final.json"
@@ -2447,12 +2448,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /FINAL_FAILED/)
     ok("T46 final status FAIL -> FAIL (final:status FINAL_FAILED, exit 1)")
-  }
+}
 
+async function t47() {
   // -------------------------------------------------------------------------
   // T47 — C-1: a FAIL task report fails the run.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t47" })
     await buildComplete(ctx, { reportOptions: { status: "FAIL", summary: "Task failed." } })
     const result = await verify(ctx)
@@ -2462,12 +2463,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /REPORT_FAILED/)
     ok("T47 FAIL task report -> FAIL (report:R1:status REPORT_FAILED, exit 1)")
-  }
+}
 
+async function t48() {
   // -------------------------------------------------------------------------
   // T48 — C-1: a missing task report fails the run by name.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t48" })
     await buildComplete(ctx)
     rmSync(join(ctx.run, "verify/report-R1.json"))
@@ -2478,12 +2479,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /REPORT_MISSING/)
     ok("T48 missing task report -> FAIL (report:R1:present REPORT_MISSING, exit 1)")
-  }
+}
 
+async function t49() {
   // -------------------------------------------------------------------------
   // T49 — C-1: a FAIL security audit fails the run.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t49" })
     await buildComplete(ctx, { auditOptions: { status: "FAIL", summary: "Audit failed." } })
     const result = await verify(ctx)
@@ -2493,12 +2494,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /AUDIT_FAILED/)
     ok("T49 FAIL security audit -> FAIL (audit:status AUDIT_FAILED, exit 1)")
-  }
+}
 
+async function t50() {
   // -------------------------------------------------------------------------
   // T50 — C-1: a missing security audit fails even without a PASS final claim.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t50" })
     await buildComplete(ctx)
     rmSync(join(ctx.run, "verify/security-audit.json"))
@@ -2509,12 +2510,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /AUDIT_MISSING/)
     ok("T50 missing security audit -> FAIL (audit:present AUDIT_MISSING, exit 1)")
-  }
+}
 
+async function t51() {
   // -------------------------------------------------------------------------
   // T51 — C-1: a REJECTED victory fails a run that requires victory.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t51" })
     await buildComplete(ctx)
     const rel = "verify/victory.json"
@@ -2528,12 +2529,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /VICTORY_REJECTED/)
     ok("T51 VICTORY REJECTED -> FAIL (victory:required VICTORY_REJECTED, exit 1)")
-  }
+}
 
+async function t52() {
   // -------------------------------------------------------------------------
   // T52 — C-1: a missing victory verdict fails a run that requires victory.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t52" })
     await buildComplete(ctx, { withVictory: false })
     const result = await verify(ctx)
@@ -2543,12 +2544,12 @@ async function main() {
     assert.strictEqual(check?.status, "fail", JSON.stringify(result.checks))
     assert.match(check.detail, /VICTORY_MISSING/)
     ok("T52 missing required victory -> FAIL (victory:required VICTORY_MISSING, exit 1)")
-  }
+}
 
+async function t53() {
   // -------------------------------------------------------------------------
   // T53 — C-1: no task ids means no task evidence, never PASS.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t53", tasks: [], victoryAudit: "skip", requireHandoffs: "skip" })
     await buildComplete(ctx)
     const result = await verify(ctx)
@@ -2558,12 +2559,12 @@ async function main() {
     assert.strictEqual(check?.status, "unknown", JSON.stringify(result.checks))
     assert.match(check.detail, /TASKS_MISSING/)
     ok("T53 empty task list -> UNKNOWN (tasks:present TASKS_MISSING, exit 2)")
-  }
+}
 
+async function t54() {
   // -------------------------------------------------------------------------
   // T54 — C-1: an unsigned final on a signed run is a FAIL.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t54" })
     await buildComplete(ctx)
     const path = join(ctx.run, "verify/final.json")
@@ -2578,12 +2579,12 @@ async function main() {
     assert.match(check.detail, /AUTH_MISSING/)
     assert.strictEqual(checkById(result, "auth:verify/final.json")?.status, "fail")
     ok("T54 unsigned final on a signed run -> FAIL (final:present AUTH_MISSING, exit 1)")
-  }
+}
 
+async function t55() {
   // -------------------------------------------------------------------------
   // T55 — positive control: the complete run passes every required check.
   // -------------------------------------------------------------------------
-  {
     const ctx = await makeRun({ tag: "t55" })
     await buildComplete(ctx)
     const result = await verify(ctx)
@@ -2603,12 +2604,12 @@ async function main() {
       assert.strictEqual(check?.status, "pass", `${id}: ${JSON.stringify(result.checks)}`)
     }
     ok("T55 complete signed run -> PASS, every required-artifact check passes (exit 0)")
-  }
+}
 
+async function t56() {
   // -------------------------------------------------------------------------
   // T56 — M-1: the rerun projection binds outputSha256, not just byte count.
   // -------------------------------------------------------------------------
-  {
     const command = [process.execPath, "-e", String.raw`process.stdout.write('ok\n')`]
     const output = "ok\n"
     const check = makeCommandCheck({ command, output })
@@ -2632,12 +2633,12 @@ async function main() {
       JSON.stringify(goodResult.checks),
     )
     ok("T56 same argv/exit/bytes but different output digest -> rerun link AUTH_STALE; matching digest passes")
-  }
+}
 
+async function t57() {
   // -------------------------------------------------------------------------
   // T57 — Document-review PDF visual audit completeness gate (Issue #51).
   // -------------------------------------------------------------------------
-  {
     const makeVisualFixture = async (name, mode) => {
       const ctx = await makeRun({ tag: name })
       await buildComplete(ctx)
@@ -2703,13 +2704,13 @@ async function main() {
     assert.strictEqual(passRes.verdict, "PASS", JSON.stringify(passRes.reasons))
     assert.strictEqual(checkById(passRes, "document-review:visualAudit")?.status, "pass")
     ok("T57 rendered PDF visual-audit gate: missing -> VISUAL_AUDIT_MISSING, stale -> VISUAL_AUDIT_STALE, valid -> PASS")
-  }
+}
 
+async function t58() {
   // -------------------------------------------------------------------------
   // T58 — Post-merge diffHash verification uses recorded report.baseSha when
   // teamwork/base-<runId> has already merged the task branch.
   // -------------------------------------------------------------------------
-  {
     const buildPostMerge = async (tag, diffHashOverride) => {
       const ctx = await makeRun({ tag, requireHandoffs: "skip", victoryAudit: "skip" })
       const base = initGitRepo(ctx.root)
@@ -2749,16 +2750,98 @@ async function main() {
     assert(hasReason(tamperRes, "INCONSISTENT_REPORT_BRANCH"), JSON.stringify(tamperRes.reasons))
 
     ok("T58 post-merge verify --repo passes via report.baseSha and still catches tampered diffHash")
+}
+
+  const buildMovedBranch = async (tag) => {
+    const ctx = await makeRun({ tag, requireHandoffs: "skip", victoryAudit: "skip" })
+    const base = initGitRepo(ctx.root)
+    gitRun(ctx.root, ["branch", `teamwork/base-${ctx.runId}`, base])
+    gitRun(ctx.root, ["checkout", "-q", "-b", `teamwork/${ctx.runId}-R1`])
+    writeText(join(ctx.root, "task.txt"), "one\n")
+    gitRun(ctx.root, ["add", "task.txt"])
+    gitRun(ctx.root, ["commit", "-q", "-m", "task one"])
+    const head1 = gitRun(ctx.root, ["rev-parse", "HEAD"])
+    const diff1 = gitRun(ctx.root, ["diff", "--no-color", `${base}..${head1}`])
+    const report = makeReportPayload(ctx, "R1", {
+      headSha: head1,
+      diffHash: sha256Hex(diff1),
+    })
+    await signWrite(ctx, "verify/report-R1.json", report)
+    writeText(join(ctx.root, "task.txt"), "two\n")
+    gitRun(ctx.root, ["add", "task.txt"])
+    gitRun(ctx.root, ["commit", "-q", "-m", "task two"])
+    return ctx
   }
 
+async function main() {
+  await t01()
+  await t02()
+  await t03()
+  await t04()
+  await t05()
+  await t06()
+  await t07()
+  await t08()
+  await t09()
+  await t10()
+  await t11()
+  await t12()
+  await t13()
+  await t14()
+  await t15()
+  await t16()
+  await t17()
+  await t18()
+  await t19()
+  await t20()
+  await t21()
+  await t22()
+  await t23()
+  await t24()
+  await t25()
+  await t26()
+  await t27()
+  await t28()
+  await t29()
+  await t30()
+  await t31()
+  await t32()
+  await t33()
+  await t34()
+  await t35()
+  await t36()
+  await t37()
+  await t38()
+  await t39()
+  await t40()
+  await t41()
+  await t42()
+  await t43()
+  await t44()
+  await t45()
+  await t46()
+  await t47()
+  await t48()
+  await t49()
+  await t50()
+  await t51()
+  await t52()
+  await t53()
+  await t54()
+  await t55()
+  await t56()
+  await t57()
+  await t58()
   rmSync(TEST_ROOT, { recursive: true, force: true })
   console.log(`\n${passed} verify tests passed`)
 }
 
-main().catch((err) => {
+try {
+  await main()
+} catch (err) {
   try {
     chmodSync(TEST_ROOT, 0o755)
   } catch {}
   console.error(err)
   process.exitCode = 1
-})
+}

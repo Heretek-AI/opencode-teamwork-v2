@@ -4,7 +4,7 @@
 // configured USD cap is reached. Keeping the accounting here makes the rule
 // testable without a live model (see l4-budget.test.ts).
 
-export interface BudgetTurnResult {
+interface BudgetTurnResult {
   readonly spentUsd: number
   readonly stopped: boolean
 }
@@ -85,7 +85,7 @@ export async function readSessionSpend(
   const messages = Array.isArray(response?.data) ? response.data : []
   let added = 0
   for (const message of messages) {
-    if (!message || message.type !== "assistant" || typeof message.id !== "string") continue
+    if (message?.type !== "assistant" || typeof message.id !== "string") continue
     if (seenMessageIds.has(message.id)) continue
     seenMessageIds.add(message.id)
     const cost = Number(message.cost)

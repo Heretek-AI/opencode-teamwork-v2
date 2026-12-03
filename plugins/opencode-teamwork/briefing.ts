@@ -200,15 +200,31 @@ function taskCounts(plan: any, state: any): {
   return { total: ids.length, ...counts, ids }
 }
 
-function identityFor(run: string, plan: any, state: any, costs: any) {
+function planStateText(plan: any, state: any, key: string, fallback: unknown, max: number): string {
+  return clean(plan?.[key] || state?.[key] || fallback, max)
+}
+
+/** Victory-audit identity fields for the briefing header. */
+function identityVictory(plan: any, state: any, run: string): {
+  victoryMode: string
+  victorySkipReason: string | undefined
+} {
   return {
-    sessionId: clean(plan?.sessionId || state?.sessionId || run.split(/[\\/]/).pop() || "unknown", 64),
-    topology: clean(plan?.topology || "unknown", 32),
-    integrityMode: clean(plan?.integrityMode || state?.integrityMode || "development", 32),
-    verification: normalizeVerificationMode(plan?.verification ?? state?.verification) ?? "standard",
     victoryMode: resolveVictoryAuditMode(plan, state, run).mode,
     victorySkipReason:
       recordedVictorySkipReason(plan?.victorySkipReason) ?? recordedVictorySkipReason(state?.victorySkipReason),
+  }
+}
+
+function identityFor(run: string, plan: any, state: any, costs: any) {
+  const victory = identityVictory(plan, state, run)
+  return {
+    sessionId: planStateText(plan, state, "sessionId", run.split(/[\\/]/).pop() || "unknown", 64),
+    topology: planStateText(plan, state, "topology", "unknown", 32),
+    integrityMode: planStateText(plan, state, "integrityMode", "development", 32),
+    verification: normalizeVerificationMode(plan?.verification ?? state?.verification) ?? "standard",
+    victoryMode: victory.victoryMode,
+    victorySkipReason: victory.victorySkipReason,
     budget: costs && typeof costs.budgetUsd === "number" ? `$${costs.budgetUsd}` : "unknown",
     phase: clean(state?.phase || "UNKNOWN", 32),
   }
@@ -361,16 +377,22 @@ export function refreshRunBriefing(run: string): { changed: boolean; bytes: numb
  * Bounded, no-follow excerpt for context injection. Returns undefined when the
  * briefing is absent or refused, so legacy runs keep their exact old context.
  */
+/** Bounded excerpt text with truncation metadata; undefined when blank. */
+function excerptFromText(text: string, maxBytes: number): { text: string; truncated: boolean; bytes: number } | undefined {
+  if (!text.trim()) return undefined
+  const safe = sanitizeBriefingOutput(text, MAX_BRIEFING_BYTES)
+  const bytes = Buffer.byteLength(safe, "utf8")
+  if (bytes <= maxBytes) return { text: safe, truncated: false, bytes }
+  return { text: truncateUtf8(safe, maxBytes), truncated: true, bytes }
+}
+
 export function readBriefingExcerpt(
   run: string,
   maxBytes = BRIEFING_EXCERPT_BYTES,
 ): { text: string; truncated: boolean; bytes: number } | undefined {
   const res = readBoundedRunFile(run, join(run, BRIEFING_FILE), MAX_BRIEFING_BYTES)
-  if (res.status !== "ok" || !res.text.trim()) return undefined
-  const safe = sanitizeBriefingOutput(res.text, MAX_BRIEFING_BYTES)
-  const bytes = Buffer.byteLength(safe, "utf8")
-  if (bytes <= maxBytes) return { text: safe, truncated: false, bytes }
-  return { text: truncateUtf8(safe, maxBytes), truncated: true, bytes }
+  if (res.status !== "ok") return undefined
+  return excerptFromText(res.text, maxBytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -454,6 +476,30 @@ function newestArtifactMtime(run: string): number {
  * Keep at most 64 per-agent briefing directories. Only correctly named real
  * directories are candidates; symlinks and any other entry are never touched.
  */
+/**
+ * Resolve one agent-briefing directory entry to a prune candidate. Only
+ * correctly named real directories qualify; symlinks and anything else are
+ * never touched. The candidate mtime prefers the briefing file when it is a
+ * regular, non-symlink copy.
+ */
+function briefingDirCandidate(dir: string, name: string): { path: string; mtime: number } | null {
+  if (!AGENT_BRIEFING_DIR_RE.test(name)) return null
+  const path = join(dir, name)
+  let st
+  try {
+    st = lstatSync(path)
+  } catch {
+    return null
+  }
+  if (!st.isDirectory() || st.isSymbolicLink()) return null
+  let mtime = st.mtimeMs
+  try {
+    const brief = lstatSync(join(path, BRIEFING_FILE))
+    if (brief.isFile() && !brief.isSymbolicLink()) mtime = brief.mtimeMs
+  } catch {}
+  return { path, mtime }
+}
+
 function pruneAgentBriefingDirs(run: string): void {
   const dir = join(run, AGENT_BRIEFING_DIR)
   let entries: { name: string }[]
@@ -464,21 +510,8 @@ function pruneAgentBriefingDirs(run: string): void {
   }
   const candidates: { path: string; mtime: number }[] = []
   for (const entry of entries) {
-    if (!AGENT_BRIEFING_DIR_RE.test(entry.name)) continue
-    const path = join(dir, entry.name)
-    let st
-    try {
-      st = lstatSync(path)
-    } catch {
-      continue
-    }
-    if (!st.isDirectory() || st.isSymbolicLink()) continue
-    let mtime = st.mtimeMs
-    try {
-      const brief = lstatSync(join(path, BRIEFING_FILE))
-      if (brief.isFile() && !brief.isSymbolicLink()) mtime = brief.mtimeMs
-    } catch {}
-    candidates.push({ path, mtime })
+    const candidate = briefingDirCandidate(dir, entry.name)
+    if (candidate) candidates.push(candidate)
   }
   if (candidates.length <= MAX_AGENT_BRIEFING_DIRS) return
   candidates.sort((a, b) => a.mtime - b.mtime)
@@ -530,9 +563,8 @@ export function readAgentBriefingExcerpt(
   if (!rel) return undefined
   const file = join(run, rel)
   const res = readBoundedRunFile(run, file, MAX_BRIEFING_BYTES)
-  if (res.status !== "ok" || !res.text.trim()) return undefined
-  const safe = sanitizeBriefingOutput(res.text, MAX_BRIEFING_BYTES)
-  const bytes = Buffer.byteLength(safe, "utf8")
-  if (bytes <= maxBytes) return { text: safe, truncated: false, bytes, path: file }
-  return { text: truncateUtf8(safe, maxBytes), truncated: true, bytes, path: file }
+  if (res.status !== "ok") return undefined
+  const body = excerptFromText(res.text, maxBytes)
+  if (!body) return undefined
+  return { ...body, path: file }
 }

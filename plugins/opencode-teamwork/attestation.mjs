@@ -84,7 +84,7 @@ export function normalizeAttestationPolicy(value) {
 
 export function attestationPolicyRank(value) {
   const index = ATTESTATION_POLICY_MODES.indexOf(value)
-  return index < 0 ? 0 : index
+  return Math.max(index, 0)
 }
 
 /** Manifest authority for the policy: versions before 5 are always `off`. */
@@ -127,7 +127,7 @@ function spkiOf(publicKey) {
 /** Load a verify-only SPKI Ed25519 public key (base64url or PEM). */
 export function loadAttestationPublicKey(value) {
   const key = keyObjectFromSpki(value)
-  if (!key || key.asymmetricKeyType !== "ed25519") return undefined
+  if (key?.asymmetricKeyType !== "ed25519") return undefined
   return key
 }
 
@@ -349,7 +349,7 @@ function verifyAttestationEnvelope(artifact, { publicKey, expectedKeyId, require
     return fail(ATTESTATION_CODES.untrusted, "no attestation public key is configured")
   }
   const sig = safeDecodeBase64Url(auth.sig)
-  if (!sig || sig.length !== 64) {
+  if (sig?.length !== 64) {
     return fail(ATTESTATION_CODES.untrusted, "_auth.sig is not a 64-byte base64url Ed25519 signature")
   }
   const message = attestationSignatureInput(ATTESTATION_ALG, auth.keyId, auth.path, auth.nonce, artifact)
@@ -379,7 +379,12 @@ function parseOidcJwks(input) {
       return undefined
     }
   }
-  const keys = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.keys) ? parsed.keys : undefined
+  let keys
+  if (Array.isArray(parsed)) {
+    keys = parsed
+  } else if (Array.isArray(parsed?.keys)) {
+    keys = parsed.keys
+  }
   if (!keys || keys.length === 0) return undefined
   return keys.filter((k) => k && typeof k === "object" && typeof k.kty === "string")
 }
@@ -486,7 +491,12 @@ function verifyOidcToken(
     return { ok: false, status: "INVALID", code: ATTESTATION_CODES.untrusted, message: `OIDC token iss ${JSON.stringify(claims.iss)} does not match ${JSON.stringify(expectedIssuer)}` }
   }
 
-  const audList = Array.isArray(claims.aud) ? claims.aud : typeof claims.aud === "string" ? [claims.aud] : []
+  let audList = []
+  if (Array.isArray(claims.aud)) {
+    audList = claims.aud
+  } else if (typeof claims.aud === "string") {
+    audList = [claims.aud]
+  }
   if (audList.length === 0) {
     return { ok: false, status: "INVALID", code: ATTESTATION_CODES.untrusted, message: "OIDC token is missing aud claim" }
   }
@@ -633,7 +643,7 @@ export function evaluateAttestation({
   if (!envelope.ok) {
     return {
       ...reported,
-      status: envelope.code === ATTESTATION_CODES.replay ? "INVALID" : publicKey ? "INVALID" : "UNKNOWN",
+      status: envelope.code === ATTESTATION_CODES.replay || publicKey ? "INVALID" : "UNKNOWN",
       code: envelope.code,
       message: envelope.message,
     }
@@ -728,7 +738,7 @@ export function evaluateAttestation({
   }
   for (const command of artifact.commands) {
     const cwd = normalizeCwd(command.cwd)
-    const match = reportChecks.find(
+    const matched = reportChecks.some(
       (check) =>
         !check.outputTruncated &&
         check.argv.length === command.argv.length &&
@@ -738,7 +748,7 @@ export function evaluateAttestation({
         contentSha256Hex(check.output) === command.outputSha256 &&
         Buffer.byteLength(check.output, "utf8") === command.outputBytes,
     )
-    if (!match) {
+    if (!matched) {
       return {
         ...reported,
         status: "INVALID",

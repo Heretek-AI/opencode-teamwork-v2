@@ -31,7 +31,7 @@ export const VICTORY_AUDITOR_AGENT = "team/victory-auditor"
 export const VICTORY_CONFIRMED = "VICTORY CONFIRMED"
 const VICTORY_REJECTED = "VICTORY REJECTED"
 const VICTORY_VERDICTS = [VICTORY_CONFIRMED, VICTORY_REJECTED] as const
-export type VictoryVerdictKind = (typeof VICTORY_VERDICTS)[number]
+type VictoryVerdictKind = (typeof VICTORY_VERDICTS)[number]
 
 const REQUIREMENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
 const REQUIREMENTS_MAX_ITEMS = 50
@@ -50,7 +50,7 @@ const MAX_FINAL_BYTES = 1024 * 1024
 
 export type VictoryAuditMode = "required" | "skip"
 
-export interface RequirementBaselineItem {
+interface RequirementBaselineItem {
   id: string
   text: string
 }
@@ -61,7 +61,7 @@ export interface RequirementsFile {
   items: RequirementBaselineItem[]
 }
 
-export interface VictoryRequirementResult {
+interface VictoryRequirementResult {
   id: string
   met: boolean
   evidence: string
@@ -72,7 +72,7 @@ export interface VictoryRequirementResult {
  * `recordVictoryAudit`. A verdict that does not match the current files is
  * stale: the audit is bound to the exact bytes it saw, never to caller input.
  */
-export interface VictoryEvidenceDigests {
+interface VictoryEvidenceDigests {
   /** sha256 of each `verify/report-<taskId>.json` present at audit time. */
   reports: Record<string, string>
   /** sha256 of `verify/security-audit.json`, or null when absent. */
@@ -81,7 +81,7 @@ export interface VictoryEvidenceDigests {
   final: string | null
 }
 
-export interface VictoryVerdictFile {
+interface VictoryVerdictFile {
   version: 1
   sessionId: string
   verdict: VictoryVerdictKind
@@ -101,7 +101,7 @@ export interface VictoryVerdictFile {
   _auth?: AuthEnvelope
 }
 
-export type VictoryGate =
+type VictoryGate =
   | { ok: true; skipped: true; status: "SKIPPED (explicit)"; reason: string | undefined; reasons: [] }
   | {
       ok: true
@@ -384,7 +384,7 @@ export function readVictoryVerdict(run: string): VictoryVerdictFile | undefined 
   return res.value as VictoryVerdictFile
 }
 
-export type RecordVictoryResult =
+type RecordVictoryResult =
   | { ok: true; verdict: VictoryVerdictFile }
   | { ok: false; error: string }
 
@@ -571,7 +571,7 @@ export function resolveVictoryAuditMode(
  * Recompute the completion gate from artifacts. This is the only authority used
  * by `teamwork_final_verify` and `teamwork_next`; it never trusts the caller.
  */
-export interface VictoryGateAuth {
+interface VictoryGateAuth {
   auth?: AuthContext
   /** A signed run must carry a valid `_auth` envelope and index entry. */
   requireSigned?: boolean
@@ -585,6 +585,17 @@ type AuthFailureCodeLike = Extract<
   VictoryGate extends { ok: false; status: infer S } ? S : never,
   `AUTH_${string}`
 >
+
+/** Verify the persisted victory verdict, or report a missing-authenticity check. */
+async function verifyVictoryArtifact(auth: AuthContext | undefined, run: string, victory: VictoryVerdictFile) {
+  if (auth) {
+    return auth.verifyRunArtifact(basename(run), "verify/victory.json", victory)
+  }
+  return {
+    status: "unknown" as const,
+    failure: { code: "AUTH_UNAVAILABLE" as const, message: "no authenticity context is wired for this run" },
+  }
+}
 
 function evaluateVictoryCore(
   run: string,
@@ -667,7 +678,7 @@ function evaluateVictoryCore(
         }
       }
       for (const id of Object.keys(current.reports)) {
-        if (!Object.prototype.hasOwnProperty.call(recordedReports, id)) {
+        if (!Object.hasOwn(recordedReports, id)) {
           authCode = "AUTH_STALE"
           reasons.push(`[AUTH_STALE] victory audit: report ${id} was never reviewed by this audit (drift)`)
         }
@@ -691,8 +702,8 @@ function evaluateVictoryCore(
       const currentFinalAt =
         currentFinalValue.status === "ok" && typeof currentFinalValue.value?.generatedAt === "string"
           ? Date.parse(currentFinalValue.value.generatedAt)
-          : NaN
-      const victoryAt = typeof victory.generatedAt === "string" ? Date.parse(victory.generatedAt) : NaN
+          : Number.NaN
+      const victoryAt = typeof victory.generatedAt === "string" ? Date.parse(victory.generatedAt) : Number.NaN
       const writtenAfterAudit = Number.isFinite(currentFinalAt) && Number.isFinite(victoryAt) && currentFinalAt > victoryAt
       if (!writtenAfterAudit) {
         authCode = "AUTH_STALE"
@@ -754,13 +765,14 @@ function evaluateVictoryCore(
   }
 
   if (reasons.length > 0) {
-    const semantic: VictoryGate["status"] = reasons.some((r) => r.includes("VICTORY REJECTED"))
-      ? "REJECTED"
-      : reasons.some((r) => r.includes("does not match"))
-        ? "STALE"
-        : reasons.some((r) => r.includes("auditor must be") || r.includes("invalid requirement result"))
-          ? "FORGED"
-          : "INVALID"
+    let semantic: VictoryGate["status"] = "INVALID"
+    if (reasons.some((r) => r.includes("VICTORY REJECTED"))) {
+      semantic = "REJECTED"
+    } else if (reasons.some((r) => r.includes("does not match"))) {
+      semantic = "STALE"
+    } else if (reasons.some((r) => r.includes("auditor must be") || r.includes("invalid requirement result"))) {
+      semantic = "FORGED"
+    }
     // An authenticity failure is the headline status unless a stronger semantic
     // rejection is also present; both kinds of reason stay in the list.
     const status: VictoryGate["status"] =
@@ -786,15 +798,8 @@ export async function evaluateVictoryGateChecked(
   let authCode: AuthFailureCodeLike | undefined
   if (opts.requireSigned && mode !== "skip") {
     const victory = readVictoryVerdict(run)
-    const check = victory
-      ? opts.auth
-        ? await opts.auth.verifyRunArtifact(basename(run), "verify/victory.json", victory)
-        : {
-            status: "unknown" as const,
-            failure: { code: "AUTH_UNAVAILABLE" as const, message: "no authenticity context is wired for this run" },
-          }
-      : undefined
-    if (check && check.status === "unsigned") {
+    const check = victory ? await verifyVictoryArtifact(opts.auth, run, victory) : undefined
+    if (check?.status === "unsigned") {
       authCode = "AUTH_MISSING"
       extra.push("[AUTH_MISSING] victory audit: verify/victory.json has no _auth envelope (a signed run requires one)")
     } else if (check && check.status !== "signed") {

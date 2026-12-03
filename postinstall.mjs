@@ -67,6 +67,8 @@ async function main() {
   console.log(`[${PACKAGE_NAME}] If the plugin isn't registered yet, run \`opencode plugin add ${PACKAGE_NAME}\`.`)
 }
 
-main().catch((error) => {
+try {
+  await main()
+} catch (error) {
   console.log(`[${PACKAGE_NAME}] postinstall skipped: ${error?.message || error}`)
-})
+}

@@ -23,7 +23,6 @@ import {
   readFileSync,
   realpathSync,
   writeFileSync,
-  renameSync,
   rmSync,
   openSync,
   readSync,
@@ -107,7 +106,7 @@ import {
   tournamentDir,
   writeSafeRunFile,
 } from "./tournament.ts"
-import type { BudgetEstimate, TournamentConfig, TournamentManifest } from "./tournament.ts"
+import type { BudgetEstimate, TournamentConfig } from "./tournament.ts"
 import {
   DEFAULT_VERIFICATION_MODE,
   evaluateStrictGateChecked,
@@ -178,7 +177,7 @@ import {
   readWorkerHandoffBinding,
 } from "./handoff.ts"
 import type { HandoffGate, HandoffMode, HandoffTaskRef } from "./handoff.ts"
-import { withCrossProcessLock, withFileLock, withPinnedCrossProcessLock, recentLockDiagnostics } from "./locks.ts"
+import { withFileLock, withPinnedCrossProcessLock, recentLockDiagnostics } from "./locks.ts"
 import { BLOCKING_CLAIM_STATES, deriveClaimStateFromClaim } from "./claim-state.mjs"
 import {
   acknowledgeWriteAnomalies,
@@ -329,8 +328,7 @@ function opencodeRoots(envHome: string, envKey: string, fallback: string): strin
   const roots: string[] = []
   const xdg = process.env[envKey]
   if (xdg) roots.push(join(xdg, "opencode"))
-  roots.push(join(envHome, fallback, "opencode"))
-  roots.push(join(envHome, "Library", "Application Support", "opencode"))
+  roots.push(join(envHome, fallback, "opencode"), join(envHome, "Library", "Application Support", "opencode"))
   if (process.env.LOCALAPPDATA) roots.push(join(process.env.LOCALAPPDATA, "opencode"))
   roots.push(join(envHome, "AppData", "Local", "opencode"))
   return [...new Set(roots)]
@@ -723,6 +721,162 @@ function accumulateTokenDelta(costs: any, bucket: string, cur: TokenTotals | und
   }
 }
 
+/** String comparator for `Array.prototype.sort`: -1 / 0 / 1. */
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
+
+/** One normalized task entry for a fresh massive-proof tournament plan. */
+function normalizeTournamentTask(t: any): {
+  id: string
+  dependsOn: string[]
+  requirements: string[]
+  agent: string
+  status: "pending"
+  round: 0
+  maxRounds: number
+} {
+  return {
+    id: clean(t.id, 64),
+    dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.map((d: any) => clean(d, 64)) : [],
+    requirements: Array.isArray(t.requirements) ? t.requirements.map((r: any) => clean(r, 120)) : [],
+    agent: clean(t.agent || "team/proposer", 64),
+    status: "pending",
+    round: 0,
+    maxRounds: Number.isFinite(t.maxRounds) ? t.maxRounds : 4,
+  }
+}
+
+/** Canonical task statuses for legacy short aliases (`pass`/`fail`/`running`). */
+const CANONICAL_STATUS_BY_SHORT: Record<string, string> = {
+  pass: "verified_pass",
+  fail: "verified_fail",
+  running: "worker_active",
+}
+
+/** Legacy aliases resolve to the canonical node; unrecognised statuses stay `pending`. */
+function canonicalTaskStatus(fromStatus: string, validStatuses: Set<string>): string {
+  const short = CANONICAL_STATUS_BY_SHORT[fromStatus]
+  if (short !== undefined) return short
+  return validStatuses.has(fromStatus) ? fromStatus : "pending"
+}
+
+/** Normalized PASS/FAIL/MISSING for an optional report status. */
+function reportStatusOf(status: unknown): "PASS" | "FAIL" | "MISSING" {
+  if (status === "PASS") return "PASS"
+  if (status === "FAIL") return "FAIL"
+  return "MISSING"
+}
+
+/** Spec-gate outcome for plan input: explicit opt-out, satisfied, bypassed, or missing. */
+function resolveSpecGate(
+  requireSpec: boolean | undefined,
+  hasSpec: boolean,
+  effectiveSkipInterview: boolean,
+): "satisfied" | "bypassed" | "not_required" | undefined {
+  if (requireSpec === false) return "not_required"
+  if (hasSpec) return "satisfied"
+  if (effectiveSkipInterview) return "bypassed"
+  return undefined
+}
+
+/** Effective handoff mode: persisted wins, then the caller, then the run baseline. */
+function resolveHandoffsMode(
+  persistedHandoffs: HandoffMode | undefined,
+  requestedHandoffs: HandoffMode | undefined,
+  runHasPlan: boolean,
+  requirementsBaseline: unknown,
+): HandoffMode {
+  if (persistedHandoffs !== undefined) return persistedHandoffs
+  if (requestedHandoffs !== undefined) return requestedHandoffs
+  if (runHasPlan) return "skip"
+  return requirementsBaseline ? "required" : "skip"
+}
+
+/** Where the effective handoff mode came from (for the plan receipt). */
+function resolveHandoffsSource(
+  persistedHandoffs: HandoffMode | undefined,
+  requestedHandoffs: HandoffMode | undefined,
+  runHasPlan: boolean,
+): "caller" | "default" | "legacy" | "unsigned" {
+  if (persistedHandoffs !== undefined) return "default"
+  if (requestedHandoffs !== undefined) return "caller"
+  if (runHasPlan) return "legacy"
+  return "default"
+}
+
+/** Victory evidence entry: skipped, confirmed with verdict, or required with reasons. */
+function victoryEvidenceEntry(victoryGate: any): Record<string, unknown> {
+  if (victoryGate.skipped) {
+    return { mode: "skip", status: victoryGate.status, reason: victoryGate.reason ?? null, reasons: [] }
+  }
+  if (victoryGate.ok) {
+    return {
+      mode: "required",
+      status: victoryGate.status,
+      auditor: victoryGate.verdict.auditor,
+      auditorSessionId: victoryGate.verdict.auditorSessionId,
+      requestHash: victoryGate.verdict.requestHash,
+      requirementsHash: (victoryGate.verdict as any).requirementsHash ?? null,
+    }
+  }
+  return { mode: "required", status: victoryGate.status, reasons: victoryGate.reasons }
+}
+
+/** One-line `status/verdict` summary for a tournament verify read result. */
+function verdictSummary(vRes: any): string {
+  if (vRes.status === "ok") return `${vRes.verdict.status}/${vRes.verdict.verdict}`
+  if (vRes.status === "error") return vRes.error
+  return "missing"
+}
+
+/** Who the caller is: explicit input, derived session, or plan default. */
+function resolveAgentSource(input: any, caller: any): "explicit" | "session" | "plan" {
+  if (input?.agent) return "explicit"
+  if (caller?.agent) return "session"
+  return "plan"
+}
+
+/** Preserve explicit `parentId: null` (root) while normalising other values to strings. */
+function normalizeParentId(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  return String(raw)
+}
+
+/** One normalized attestation command entry for the CI attestation report map. */
+function attestationReportCommand(check: any): {
+  argv: unknown
+  cwd: string
+  exitCode?: number
+  output: string
+  outputTruncated?: boolean
+} {
+  return {
+    argv: check.command,
+    cwd: typeof check.cwd === "string" ? check.cwd : ".",
+    exitCode: Number.isInteger(check.exitCode) ? check.exitCode : undefined,
+    output: typeof check.output === "string" ? check.output : "",
+    outputTruncated: check.outputTruncated === true,
+  }
+}
+
+/** One normalized task entry for the CI attestation report map. */
+function attestationReportEntry(
+  id: string,
+  report: any,
+): { taskId: string; headSha?: string; checks: Array<ReturnType<typeof attestationReportCommand>> } {
+  return {
+    taskId: id,
+    headSha: typeof report?.headSha === "string" && report.headSha !== "" ? report.headSha : undefined,
+    checks: Array.isArray(report?.checks)
+      ? report.checks.filter((check: any) => Array.isArray(check?.command)).map(attestationReportCommand)
+      : [],
+  }
+}
+
 /**
  * Stable digest of a usage observation. Applying the same observation twice
  * must be a no-op: the digest is stored in costs.json and compared before any
@@ -737,7 +891,7 @@ function costUsageDigest(sessions: SessionUsageItem[]): string {
       cost: Math.round((Number(s.cost) || 0) * 1e4) / 1e4,
       tokens: normalizeTokens(s.tokens),
     }))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .sort((a, b) => compareStrings(a.id, b.id))
   return sha256Hex(canonicalJson(normalized))
 }
 
@@ -811,7 +965,7 @@ async function usesOpencodeModel(ctx: any, sessionID?: string): Promise<boolean>
     if (typeof ctx?.agent?.list === "function") {
       const out: any = await ctx.agent.list()
       const agents = Array.isArray(out) ? out : (out?.data ?? [])
-      return agents.some((a: any) => /^team\//.test(String(a?.id ?? a?.name ?? "")) && providerOf(a?.model) === "opencode")
+      return agents.some((a: any) => String(a?.id ?? a?.name ?? "").startsWith("team/") && providerOf(a?.model) === "opencode")
     }
   } catch {}
   return false
@@ -1070,7 +1224,7 @@ function detectEvidenceContradictions(opts: {
     const digest = raw.status === "ok" ? contentSha256Hex(raw.text) : null
     if (!digest) continue
     const wave = [task.challenge, task.audit].find(
-      (w: any) => w && w.present && typeof w.reportHash === "string" && w.reportHash === digest,
+      (w: any) => w?.present && typeof w.reportHash === "string" && w.reportHash === digest,
     )
     if (wave) {
       out.push({
@@ -1087,6 +1241,91 @@ function detectEvidenceContradictions(opts: {
  * A PASS must cover every forbidden rule exactly once, contain no `violation`,
  * and its `reviewedDigests` must still match the evidence on disk.
  */
+/** Every forbidden rule appears exactly once; violations fail an otherwise-PASS audit. */
+function checkRuleCoverage(audit: any, mode: IntegrityMode, reasons: string[]): void {
+  const forbidden = forbiddenIntegrityRules(mode)
+  const checks = Array.isArray(audit?.ruleChecks) ? audit.ruleChecks : []
+  if (!Array.isArray(audit?.ruleChecks)) {
+    reasons.push(`security audit: ruleChecks is missing (a PASS must cover ${forbidden.join(", ")} at mode ${mode})`)
+    return
+  }
+  const seen = new Map<string, number>()
+  for (const check of checks) {
+    const rule = check && typeof check === "object" ? check.rule : undefined
+    if (typeof rule !== "string" || !Object.hasOwn(INTEGRITY_RULES, rule)) {
+      reasons.push(`security audit: ruleChecks names an unknown rule "${clean(rule, 64)}"`)
+      continue
+    }
+    seen.set(rule, (seen.get(rule) ?? 0) + 1)
+    if (check.result !== "clean" && check.result !== "violation") {
+      reasons.push(`security audit: ruleChecks[${rule}].result must be clean | violation`)
+    }
+    if (check.result === "violation") {
+      reasons.push(`security audit: ruleChecks records a violation for ${rule} while the audit reports PASS`)
+    }
+  }
+  for (const rule of forbidden) {
+    const count = seen.get(rule) ?? 0
+    if (count === 0) reasons.push(`security audit: ruleChecks is missing the forbidden rule ${rule} at mode ${mode}`)
+    else if (count > 1) reasons.push(`security audit: ruleChecks records ${rule} ${count} times (expected exactly once)`)
+  }
+}
+
+/** The audit's reviewedDigests must match the evidence on disk; returns true when stale. */
+function checkReviewedDigests(run: string, audit: any, reasons: string[]): boolean {
+  const reviewed = audit?.reviewedDigests
+  if (!reviewed || typeof reviewed !== "object" || Array.isArray(reviewed)) {
+    reasons.push("[AUTH_STALE] security audit: reviewedDigests is missing; the audit is not bound to the evidence it reviewed")
+    return true
+  }
+  const current = evidenceDigestsFromDisk(run)
+  const recordedReports =
+    reviewed.reports && typeof reviewed.reports === "object" && !Array.isArray(reviewed.reports)
+      ? reviewed.reports
+      : null
+  if (!recordedReports) {
+    reasons.push("[AUTH_STALE] security audit: reviewedDigests.reports is missing or malformed")
+    return true
+  }
+  let stale = false
+  for (const [id, digest] of Object.entries(recordedReports)) {
+    if (!isSafeTaskId(id)) {
+      stale = true
+      reasons.push(`[AUTH_STALE] security audit: reviewedDigests names an invalid task id "${clean(id, 40)}"`)
+      continue
+    }
+    if (current.reports[id] !== digest) {
+      stale = true
+      reasons.push(`[AUTH_STALE] security audit: report ${id} changed since the audit reviewed it`)
+    }
+  }
+  for (const id of Object.keys(current.reports)) {
+    if (!Object.hasOwn(recordedReports, id)) {
+      stale = true
+      reasons.push(`[AUTH_STALE] security audit: report ${id} was never reviewed by this audit`)
+    }
+  }
+  return stale
+}
+
+/** A recorded final binding must match the final on disk unless the final is newer. */
+function checkFinalBinding(run: string, audit: any, reasons: string[]): boolean {
+  const recordedFinal = audit?.reviewedDigests?.final ?? null
+  if (recordedFinal === null) return false
+  const currentFinalValue = readJson<any>(run, join(run, "verify", "final.json"), undefined)
+  const currentFinalAt = typeof currentFinalValue?.generatedAt === "string" ? Date.parse(currentFinalValue.generatedAt) : Number.NaN
+  const auditAt = typeof audit?.timestamp === "string" ? Date.parse(audit.timestamp) : Number.NaN
+  const current = evidenceDigestsFromDisk(run)
+  // A final verdict written *after* the audit could not have been reviewed by
+  // it; only a final that predates the audit is a binding mismatch.
+  const writtenAfterAudit = Number.isFinite(currentFinalAt) && Number.isFinite(auditAt) && currentFinalAt > auditAt
+  if (!writtenAfterAudit && recordedFinal !== current.final) {
+    reasons.push("[AUTH_STALE] security audit: verify/final.json changed since the audit reviewed it")
+    return true
+  }
+  return false
+}
+
 function evaluateSecurityAuditEvidence(
   run: string,
   audit: any,
@@ -1095,81 +1334,10 @@ function evaluateSecurityAuditEvidence(
   const reasons: string[] = []
   if (audit?.status !== "PASS") return { ok: true, authStale: false, reasons: [] }
 
-  const forbidden = forbiddenIntegrityRules(mode)
-  const checks = Array.isArray(audit?.ruleChecks) ? audit.ruleChecks : []
-  if (!Array.isArray(audit?.ruleChecks)) {
-    reasons.push(`security audit: ruleChecks is missing (a PASS must cover ${forbidden.join(", ")} at mode ${mode})`)
-  } else {
-    const seen = new Map<string, number>()
-    for (const check of checks) {
-      const rule = check && typeof check === "object" ? check.rule : undefined
-      if (typeof rule !== "string" || !Object.prototype.hasOwnProperty.call(INTEGRITY_RULES, rule)) {
-        reasons.push(`security audit: ruleChecks names an unknown rule "${clean(rule, 64)}"`)
-        continue
-      }
-      seen.set(rule, (seen.get(rule) ?? 0) + 1)
-      if (check.result !== "clean" && check.result !== "violation") {
-        reasons.push(`security audit: ruleChecks[${rule}].result must be clean | violation`)
-      }
-      if (check.result === "violation") {
-        reasons.push(`security audit: ruleChecks records a violation for ${rule} while the audit reports PASS`)
-      }
-    }
-    for (const rule of forbidden) {
-      const count = seen.get(rule) ?? 0
-      if (count === 0) reasons.push(`security audit: ruleChecks is missing the forbidden rule ${rule} at mode ${mode}`)
-      else if (count > 1) reasons.push(`security audit: ruleChecks records ${rule} ${count} times (expected exactly once)`)
-    }
-  }
-
-  let authStale = false
-  const reviewed = audit?.reviewedDigests
-  if (!reviewed || typeof reviewed !== "object" || Array.isArray(reviewed)) {
-    authStale = true
-    reasons.push("[AUTH_STALE] security audit: reviewedDigests is missing; the audit is not bound to the evidence it reviewed")
-  } else {
-    const current = evidenceDigestsFromDisk(run)
-    const recordedReports =
-      reviewed.reports && typeof reviewed.reports === "object" && !Array.isArray(reviewed.reports)
-        ? reviewed.reports
-        : null
-    if (!recordedReports) {
-      authStale = true
-      reasons.push("[AUTH_STALE] security audit: reviewedDigests.reports is missing or malformed")
-    } else {
-      for (const [id, digest] of Object.entries(recordedReports)) {
-        if (!isSafeTaskId(id)) {
-          authStale = true
-          reasons.push(`[AUTH_STALE] security audit: reviewedDigests names an invalid task id "${clean(id, 40)}"`)
-          continue
-        }
-        if (current.reports[id] !== digest) {
-          authStale = true
-          reasons.push(`[AUTH_STALE] security audit: report ${id} changed since the audit reviewed it`)
-        }
-      }
-      for (const id of Object.keys(current.reports)) {
-        if (!Object.prototype.hasOwnProperty.call(recordedReports, id)) {
-          authStale = true
-          reasons.push(`[AUTH_STALE] security audit: report ${id} was never reviewed by this audit`)
-        }
-      }
-    }
-    const recordedFinal = reviewed.final ?? null
-    if (recordedFinal !== null) {
-      const currentFinalValue = readJson<any>(run, join(run, "verify", "final.json"), undefined)
-      const currentFinalAt = typeof currentFinalValue?.generatedAt === "string" ? Date.parse(currentFinalValue.generatedAt) : NaN
-      const auditAt = typeof audit?.timestamp === "string" ? Date.parse(audit.timestamp) : NaN
-      // A final verdict written *after* the audit could not have been reviewed by
-      // it; only a final that predates the audit is a binding mismatch.
-      const writtenAfterAudit = Number.isFinite(currentFinalAt) && Number.isFinite(auditAt) && currentFinalAt > auditAt
-      if (!writtenAfterAudit && recordedFinal !== current.final) {
-        authStale = true
-        reasons.push("[AUTH_STALE] security audit: verify/final.json changed since the audit reviewed it")
-      }
-    }
-  }
-  return { ok: reasons.length === 0, authStale, reasons }
+  checkRuleCoverage(audit, mode, reasons)
+  const digestsStale = checkReviewedDigests(run, audit, reasons)
+  const finalStale = checkFinalBinding(run, audit, reasons)
+  return { ok: reasons.length === 0, authStale: digestsStale || finalStale, reasons }
 }
 
 
@@ -1191,7 +1359,7 @@ function readIntegrityMode(run: string): { mode: IntegrityMode; source: "artifac
       // verbatim request body must never override the header.
       const splitAt = text.indexOf("\n## Request")
       const header = splitAt === -1 ? text : text.slice(0, splitAt)
-      const m = header.match(/^- Integrity mode:[ \t]*(\S+)[ \t]*$/m)
+      const m = /^- Integrity mode:[ \t]*(\S+)[ \t]*$/m.exec(header)
       const mode = m && normalizeIntegrityMode(m[1])
       if (mode) return { mode, source: "artifact" }
     }
@@ -1290,7 +1458,9 @@ function checkInputPath(value: string): { status: PreflightItemStatus; detail?: 
   try {
     if (!existsSync(path)) return { status: "MISSING" }
     const st = lstatSync(path)
-    return { status: "READY", detail: st.isDirectory() ? "dir" : st.isFile() ? "file" : "other" }
+    if (st.isDirectory()) return { status: "READY", detail: "dir" }
+    if (st.isFile()) return { status: "READY", detail: "file" }
+    return { status: "READY", detail: "other" }
   } catch {
     return { status: "MISSING" }
   }
@@ -1477,7 +1647,7 @@ function newSessionId(): string {
  */
 function clean(value: unknown, max = 64): string {
   return String(value ?? "")
-    .replace(/[\r\n\t\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
+    .replace(/[\r\t\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
     .slice(0, max)
 }
 
@@ -1488,7 +1658,7 @@ function clean(value: unknown, max = 64): string {
  * did not join itself. Truncation is marked with "…" and stays within `max`.
  */
 function cleanBlock(value: unknown, max = 2000): string {
-  const s = String(value ?? "").replace(/[\r\t\x00-\x09\x0b-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
+  const s = String(value ?? "").replace(/[\t\x00-\x09\x0b-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
   return s.length > max ? s.slice(0, Math.max(0, max - 1)) + "…" : s
 }
 
@@ -1908,7 +2078,7 @@ function normalizeHistory(raw: any): any[] {
 }
 
 /** Sanitise an untrusted claim read from state.json. Invalid claims are absent. */
-function normalizeClaim(raw: any): any | undefined {
+function normalizeClaim(raw: any): any {
   if (!raw || typeof raw !== "object") return undefined
   const by = clean(raw.by, 80).trim()
   const at = claimTime(raw.at)
@@ -2092,7 +2262,7 @@ function renewClaimObject(
 }
 
 /** The claim shape returned to callers (never an untrusted raw object). */
-function publicClaim(raw: any): any | undefined {
+function publicClaim(raw: any): any {
   const claim = normalizeClaim(raw)
   if (!claim) return undefined
   return {
@@ -2208,7 +2378,7 @@ function scanUntracked(cwd: string): { count: number; digest: string; truncated:
   const names = raw
     .split("\u0000")
     .filter(Boolean)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .sort(compareStrings)
   if (names.length > MAX_UNTRACKED_FILES) {
     return { count: names.length, digest: "unknown", truncated: true }
   }
@@ -2362,7 +2532,7 @@ function collectArtifactFiles(
 
   let entries
   try {
-    entries = readdirSync(target, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    entries = readdirSync(target, { withFileTypes: true }).sort((a, b) => compareStrings(a.name, b.name))
   } catch {
     return "ok"
   }
@@ -2383,7 +2553,7 @@ function captureArtifactBaseline(run: string, targets: string[]): ClaimBaseline 
       break
     }
   }
-  const sorted = files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const sorted = files.sort((a, b) => compareStrings(a.path, b.path))
   if (truncated) {
     return {
       scope: "artifact",
@@ -2416,7 +2586,7 @@ function captureClaimBaseline(
 ): ClaimBaseline | undefined {
   const runId = basename(run)
   const topology = plan?.topology
-  const documentScope = topology === "document-review" || /^doc-/.test(taskId) || /^seg-/.test(taskId)
+  const documentScope = topology === "document-review" || taskId.startsWith("doc-") || taskId.startsWith("seg-")
   const lemmaScope = plan?.lemmaMode === true || plan?.route === "lemma"
   const verifierScope =
     !documentScope && !lemmaScope && (status === "worker_done" || status === "verifier_active" || status === "verified_pass")
@@ -2437,8 +2607,7 @@ function captureClaimBaseline(
     if (taskId === "doc-synthesis") targets.push(join(run, "document-review", "synthesis"))
     targets.push(join(run, "DOCUMENT_REVIEW_REPORT.md"))
   } else if (lemmaScope) {
-    targets.push(join(run, "lemma", "nodes", taskId))
-    targets.push(join(run, "lemma"))
+    targets.push(join(run, "lemma", "nodes", taskId), join(run, "lemma"))
   }
   if (!targets.length) return undefined
   return captureArtifactBaseline(run, targets)
@@ -2556,7 +2725,7 @@ async function claimRelation(
   return "none"
 }
 
-function normalizeInspection(raw: any): any | undefined {
+function normalizeInspection(raw: any): any {
   if (!raw || typeof raw !== "object") return undefined
   const tokenHash = typeof raw.tokenHash === "string" ? clean(raw.tokenHash, 128).trim() : ""
   const at = claimTime(raw.at)
@@ -2873,7 +3042,7 @@ function normalizeReportCheck(
 }
 
 /** The signed rerun record for one check; only a full, untruncated capture. */
-function rerunEntryForCheck(check: any): any | undefined {
+function rerunEntryForCheck(check: any): any {
   if (!check || !Array.isArray(check.command) || check.command.length === 0) return undefined
   if (check.outputTruncated !== false) return undefined
   return {
@@ -3160,22 +3329,32 @@ interface ClaimEvent {
  * marks the claim `needs-inspection` and excludes the task from the ready list;
  * it is never silently re-dispatched. A cross-host claim is never reclaimed.
  */
-async function claimReadyTasks(
-  root: string,
-  run: string,
-  plan: any,
-  readyForWorker: ClaimCandidate[],
-  readyForVerifier: ClaimCandidate[],
-  callSession: string | undefined,
-  observedBaselines: Map<string, ClaimBaseline | undefined> = new Map(),
-  observedWorktrees: Map<string, string | undefined> = new Map(),
-): Promise<{
+async function claimReadyTasks(args: {
+  root: string
+  run: string
+  plan: any
+  readyForWorker: ClaimCandidate[]
+  readyForVerifier: ClaimCandidate[]
+  callSession: string | undefined
+  observedBaselines?: Map<string, ClaimBaseline | undefined>
+  observedWorktrees?: Map<string, string | undefined>
+}): Promise<{
   worker: ClaimCandidate[]
   verifier: ClaimCandidate[]
   skipped: any[]
   events: ClaimEvent[]
   protocol: number
 }> {
+  const {
+    root,
+    run,
+    plan,
+    readyForWorker,
+    readyForVerifier,
+    callSession,
+    observedBaselines = new Map(),
+    observedWorktrees = new Map(),
+  } = args
   if (!callSession) return { worker: readyForWorker, verifier: readyForVerifier, skipped: [], events: [], protocol: 1 }
   const stateFile = join(run, "state.json")
   return withPinnedCrossProcessLock(run, runRel(run, stateFile), async () => {
@@ -3272,9 +3451,9 @@ async function claimReadyTasks(
         return
       }
 
-      if (existing && existing.by === callSession) {
+      if (existing?.by === callSession) {
         if (protocol < CLAIM_PROTOCOL) {
-          const claim = makeLegacyTaskClaim(callSession, now, undefined)
+          const claim = makeLegacyTaskClaim(callSession, now)
           if (existing.previousClaimant) claim.previousClaimant = existing.previousClaimant
           if (existing.override === "sentinel") claim.override = "sentinel"
           st.claim = claim
@@ -3369,11 +3548,10 @@ async function claimReadyTasks(
         const current = observedBaselines.get(candidate.id)
         const cwd = observedWorktrees.get(candidate.id)
         let drifted = false
-        if (current && current.scope === "git" && cwd) {
+        if (current?.scope === "git" && cwd) {
           const cheap = captureGitBaselineCheap(cwd, `teamwork/base-${basename(run)}`)
           drifted =
-            !cheap ||
-            cheap.headSha !== current.headSha ||
+            cheap?.headSha !== current.headSha ||
             cheap.diffHash !== current.diffHash ||
             cheap.statusHash !== current.statusHash
         }
@@ -3450,7 +3628,7 @@ async function claimReadyTasks(
         const status = typeof task.status === "string" ? task.status : ""
         if (status !== "worker_active" && status !== "verifier_active") continue
         const claim = normalizeClaim(task.claim)
-        if (!claim || claim.by !== callSession) continue
+        if (claim?.by !== callSession) continue
         const renewal = renewClaimObject(claim, now, leaseMs)
         task.claim = renewal.claim
         changed = true
@@ -3701,7 +3879,6 @@ async function appendEvent(
   },
 ) {
   try {
-    const eventsFile = join(run, "events.jsonl")
     // ADR 0010: the lock file and the append both live inside the pinned run
     // directory. `nextEventSeqFromFd` reads the tail through the *same* append
     // descriptor, so a sequence number cannot come from a different inode.
@@ -3716,6 +3893,8 @@ async function appendEvent(
         ev.agentSource === "plan")
           ? ev.agentSource
           : null
+      const specPathPart = ev.specPath ? { specPath: clean(ev.specPath, 200) } : {}
+      const specGatePart = ev.specGate ? { specGate: clean(ev.specGate, 16), ...specPathPart } : {}
       const buildLine = (fd: number) =>
         JSON.stringify({
           ts: new Date().toISOString(),
@@ -3735,9 +3914,7 @@ async function appendEvent(
           // Only run_created carries the spec-presence-gate decision. Every line now also
           // carries seq (and agentSource when an actor exists); legacy lines on
           // disk keep their old shape and remain valid.
-          ...(ev.specGate
-            ? { specGate: clean(ev.specGate, 16), ...(ev.specPath ? { specPath: clean(ev.specPath, 200) } : {}) }
-            : {}),
+          ...specGatePart,
           // run_created approval summary (0.11.0). The event is a record of
           // what the gate accepted; it is not itself a signature.
           ...(ev.approvalDigest ? { approvalDigest: clean(ev.approvalDigest, 64) } : {}),
@@ -4058,19 +4235,39 @@ function pdfPrerequisitesBody(status: "MISSING" | "OUTAGE", detail: string): str
   )
 }
 
+/** One `label: READY` or `label: status (error)` line for a toolchain probe part. */
+function probeAvailabilityLine(label: string, part: { available: boolean; status: string; error?: string }): string {
+  if (part.available) return label + ": READY"
+  return label + ": " + part.status + (part.error ? " (" + part.error + ")" : "")
+}
+
+/** One `leap doctor: ...` line; every optional section appends in fixed order. */
+function leapDoctorLine(doctor: {
+  status: string
+  failedChecks?: string[]
+  warning?: string
+  error?: string
+  output?: string
+}): string {
+  let line = "leap doctor: " + doctor.status
+  if (doctor.failedChecks?.length) line += " [failed: " + doctor.failedChecks.slice(0, 8).join(", ") + "]"
+  if (doctor.warning) line += " — warning: " + clean(doctor.warning, 240)
+  if (doctor.error) line += " (" + clean(doctor.error, 180) + ")"
+  if (doctor.output) line += " — " + cleanBlock(doctor.output, 400).trim().replace(/\s+/g, " ")
+  return line
+}
+
 /** LEMMA / Lean 4 toolchain prerequisites (A7). */
 function lemmaPrerequisitesBody(probe: LemmaProbeResult): string {
   const doctor = probe.leap.doctor
-  const doctorLine = doctor
-    ? `leap doctor: ${doctor.status}${doctor.failedChecks?.length ? ` [failed: ${doctor.failedChecks.slice(0, 8).join(", ")}]` : ""}${doctor.warning ? ` — warning: ${clean(doctor.warning, 240)}` : ""}${doctor.error ? ` (${clean(doctor.error, 180)})` : ""}${doctor.output ? ` — ${cleanBlock(doctor.output, 400).trim().replace(/\s+/g, " ")}` : ""}`
-    : ""
+  const doctorLine = doctor ? leapDoctorLine(doctor) : ""
   return prerequisitesBody(
     probe.status,
     "LEMMA route requires Lean 4 (`lean`, `lake`) and a healthy LEAP CLI (`leap` or legacy `leap-tools`)",
     [
-      `lean: ${probe.lean.available ? "READY" : `${probe.lean.status}${probe.lean.error ? ` (${probe.lean.error})` : ""}`}`,
-      `lake: ${probe.lake.available ? "READY" : `${probe.lake.status}${probe.lake.error ? ` (${probe.lake.error})` : ""}`}`,
-      `${LEAP_REQUIREMENT}: ${probe.leap.available ? "READY" : `${probe.leap.status}${probe.leap.error ? ` (${probe.leap.error})` : ""}`}`,
+      probeAvailabilityLine("lean", probe.lean),
+      probeAvailabilityLine("lake", probe.lake),
+      probeAvailabilityLine(LEAP_REQUIREMENT, probe.leap),
       ...(doctor ? [doctorLine] : []),
     ],
     probe.installInstructions.split("\n"),
@@ -4085,7 +4282,7 @@ function lemmaPrerequisitesBody(probe: LemmaProbeResult): string {
  * Dual-Track E2E gate and must be produced by the team, not pre-seeded.
  */
 function surveyStubBodies(tasks: Array<{ id?: unknown; agent?: unknown }>): Array<{ name: string; body: string }> {
-  const cell = (v: unknown, max = 64) => clean(v, max).replace(/\\/g, "\\\\").replace(/\|/g, "\\|")
+  const cell = (v: unknown, max = 64) => clean(v, max).replaceAll("\\", String.raw`\\`).replaceAll("|", String.raw`\|`)
   const inventory = tasks.length
     ? tasks.map((t) => `| ${cell(t.id)} | ${cell(t.agent || "team/worker")} | pending |`)
     : ["| (none) | team/worker | pending |"]
@@ -5691,16 +5888,17 @@ type ApprovalArtifactCheck = { reasons: string[]; legacy: boolean }
  * an Ed25519 approver key distinct from `runKeyId`, freshness, and a
  * `uid:`/`oidc:`/`ci:` identity.
  */
-async function checkApprovalArtifact(
-  ctx: any,
-  run: string,
-  runId: string,
-  manifest: RunManifest,
-  auth: AuthContext | undefined,
-  trustLevel: TrustLevel,
-  repoRoot: string,
-  env: Record<string, string | undefined>,
-): Promise<ApprovalArtifactCheck> {
+async function checkApprovalArtifact(args: {
+  ctx: any
+  run: string
+  runId: string
+  manifest: RunManifest
+  auth: AuthContext | undefined
+  trustLevel: TrustLevel
+  repoRoot: string
+  env: Record<string, string | undefined>
+}): Promise<ApprovalArtifactCheck> {
+  const { ctx, run, runId, manifest, auth, trustLevel, repoRoot, env } = args
   const reasons: string[] = []
   const relPath = `approvals/${runId}.json`
   const legacy = manifest.version < APPROVAL_EXTERNAL_MIN_VERSION
@@ -5911,16 +6109,17 @@ type PlanApprovalSummary = {
  * and a one-use nonce. Version 1/2 runs keep their pre-0.11 semantics; the
  * caller only consults this for version 3.
  */
-async function verifyPlanApproval(
-  run: string,
-  runId: string,
-  trustLevel: TrustLevel,
-  runKeyId: string | undefined,
-  existingPlanHash: string | null,
-  auth: AuthContext | undefined,
-  root: string,
-  env: Record<string, string | undefined>,
-): Promise<{ ok: true; summary: PlanApprovalSummary } | { ok: false; code: AuthFailure["code"]; message: string }> {
+async function verifyPlanApproval(args: {
+  run: string
+  runId: string
+  trustLevel: TrustLevel
+  runKeyId: string | undefined
+  existingPlanHash: string | null
+  auth: AuthContext | undefined
+  root: string
+  env: Record<string, string | undefined>
+}): Promise<{ ok: true; summary: PlanApprovalSummary } | { ok: false; code: AuthFailure["code"]; message: string }> {
+  const { run, runId, trustLevel, runKeyId, existingPlanHash, auth, root, env } = args
   const fail = (code: AuthFailure["code"], message: string) => ({ ok: false as const, code, message })
   const draft = readPromptDraft(run)
   if (!draft.ok) return fail(draft.code, draft.message)
@@ -6071,17 +6270,18 @@ async function verifyPlanApproval(
  *   * requireWitness — a witness receipt must exist for the signed manifest.
  * Returns named refusal reasons; an empty array means the level is satisfied.
  */
-async function evaluateTrustGate(
-  ctx: any,
-  run: string,
-  runId: string,
-  manifest: RunManifest,
-  auth: AuthContext | undefined,
-  trustLevel: TrustLevel,
-  observedAlgs: Array<string | undefined>,
-  repoRoot: string,
-  env: Record<string, string | undefined>,
-): Promise<string[]> {
+async function evaluateTrustGate(args: {
+  ctx: any
+  run: string
+  runId: string
+  manifest: RunManifest
+  auth: AuthContext | undefined
+  trustLevel: TrustLevel
+  observedAlgs: Array<string | undefined>
+  repoRoot: string
+  env: Record<string, string | undefined>
+}): Promise<string[]> {
+  const { ctx, run, runId, manifest, auth, trustLevel, observedAlgs, repoRoot, env } = args
   const reasons: string[] = []
   if (trustLevel === "external-signer") {
     const seen = [manifest._auth?.alg, ...observedAlgs].filter((alg): alg is string => alg !== undefined)
@@ -6093,7 +6293,7 @@ async function evaluateTrustGate(
     }
   }
   if (requiresApproval(trustLevel)) {
-    const check = await checkApprovalArtifact(ctx, run, runId, manifest, auth, trustLevel, repoRoot, env)
+    const check = await checkApprovalArtifact({ ctx, run, runId, manifest, auth, trustLevel, repoRoot, env })
     reasons.push(...check.reasons)
     if (check.legacy && check.reasons.length === 0 && !approvalUnboundEmitted.has(run)) {
       approvalUnboundEmitted.add(run)
@@ -6128,10 +6328,9 @@ async function evaluateTrustGate(
           failure: { code: "AUTH_UNAVAILABLE" as const, message: "no authenticity context is wired for this run" },
         }
     if (check.status === "missing" || check.status === "unknown") {
+      const messagePart = check.failure?.message ? " (" + check.failure.message + ")" : ""
       reasons.push(
-        `[${check.failure?.code ?? "AUTH_WITNESS_UNAVAILABLE"}] requireWitness is set but no usable witness receipt was recorded for run.manifest.json${
-          check.failure?.message ? ` (${check.failure.message})` : ""
-        }`,
+        `[${check.failure?.code ?? "AUTH_WITNESS_UNAVAILABLE"}] requireWitness is set but no usable witness receipt was recorded for run.manifest.json${messagePart}`,
       )
     } else if (check.status === "invalid") {
       reasons.push(
@@ -6652,20 +6851,23 @@ async function createPlanRun(
       // A7: record the toolchain prerequisites at the project root before the
       // refusal, so the operator gets an actionable checklist. Best-effort.
       const prereqWritten = writePrerequisitesSafe(root, lemmaPrerequisitesBody(lemmaProbe))
+      const prereqNote = prereqWritten ? "\nPrerequisites recorded at " + join(root, "PREREQUISITES.md") + "." : ""
       return {
         // Preserve the probe payload for the route/tool caller; the plan tool
         // only returns content, but tests inspect the refusal text.
         ok: false,
-        content: `${formatMissingToolchainRefusal(lemmaProbe)}${prereqWritten ? `\nPrerequisites recorded at ${join(root, "PREREQUISITES.md")}.` : ""}`,
+        content: `${formatMissingToolchainRefusal(lemmaProbe)}${prereqNote}`,
       }
     }
   }
   // Refuse an unknown integrity mode before anything is written. The mode
   // is the run's integrity contract, so a typo must never be persisted.
-  const integrityMode =
-    input.integrityMode === undefined || input.integrityMode === null
-      ? DEFAULT_INTEGRITY_MODE
-      : normalizeIntegrityMode(input.integrityMode)
+  let integrityMode: IntegrityMode | undefined
+  if (input.integrityMode === undefined || input.integrityMode === null) {
+    integrityMode = DEFAULT_INTEGRITY_MODE
+  } else {
+    integrityMode = normalizeIntegrityMode(input.integrityMode)
+  }
   if (!integrityMode) {
     return {
       ok: false,
@@ -7079,10 +7281,8 @@ async function createPlanRun(
       content: `refused: requireHandoffs is already persisted as "${persistedHandoffs}" for this run and cannot be changed by a re-plan; omit it to keep the mode or start a new session. Nothing was written.`,
     }
   }
-  let requireHandoffsMode: HandoffMode =
-    persistedHandoffs ?? requestedHandoffs ?? (runHasPlan ? "skip" : requirementsBaseline ? "required" : "skip")
-  let requireHandoffsSource: "caller" | "default" | "legacy" | "unsigned" =
-    persistedHandoffs ? "default" : requestedHandoffs ? "caller" : runHasPlan ? "legacy" : "default"
+  let requireHandoffsMode = resolveHandoffsMode(persistedHandoffs, requestedHandoffs, runHasPlan, requirementsBaseline)
+  let requireHandoffsSource = resolveHandoffsSource(persistedHandoffs, requestedHandoffs, runHasPlan)
   if (requireHandoffsMode === "required" && !existingManifest && allowUnsignedLegacy) {
     // A run that cannot be signed cannot satisfy the signed continuity
     // baseline; the baseline records the effective skip explicitly.
@@ -7294,8 +7494,7 @@ async function createPlanRun(
   const specRead = readBoundedRunFile(run, specFile, MAX_RUN_FILE_BYTES)
   const specText = specRead.status === "ok" ? specRead.text.trim() : ""
   const hasSpec = specText.length > 0
-  const specGate: "satisfied" | "bypassed" | "not_required" | undefined =
-    input.requireSpec === false ? "not_required" : hasSpec ? "satisfied" : effectiveSkipInterview ? "bypassed" : undefined
+  const specGate = resolveSpecGate(input.requireSpec, hasSpec, effectiveSkipInterview)
   if (!specGate) {
     return {
       ok: false,
@@ -7310,16 +7509,16 @@ async function createPlanRun(
   const promptBoundApproval =
     manifestVersion >= APPROVAL_PROMPT_MIN_VERSION && requiresApproval(trustLevel)
   if (promptBoundApproval) {
-    const approvalCheck = await verifyPlanApproval(
+    const approvalCheck = await verifyPlanApproval({
       run,
-      sessionId,
+      runId: sessionId,
       trustLevel,
-      authReady.ok ? authReady.keyId : undefined,
-      existingManifest?.planHash ?? null,
+      runKeyId: authReady.ok ? authReady.keyId : undefined,
+      existingPlanHash: existingManifest?.planHash ?? null,
       auth,
       root,
-      process.env,
-    )
+      env: process.env,
+    })
     if (!approvalCheck.ok) {
       return {
         ok: false,
@@ -7358,7 +7557,10 @@ async function createPlanRun(
         prerequisitesBody(
           preflightStatus,
           `${blockingProblems.length} required input(s) are missing or unreachable`,
-          blockingProblems.map((i) => `- ${i.status} \`${clean(i.value, 300)}\`${i.detail ? ` (${clean(i.detail, 300)})` : ""}`),
+          blockingProblems.map((i) => {
+            const detail = i.detail ? " (" + clean(i.detail, 300) + ")" : ""
+            return `- ${i.status} \`${clean(i.value, 300)}\`${detail}`
+          }),
           [
             "Create or restore the missing path(s) and re-run teamwork_plan",
             "Or re-call with allowMissingInputs: true to proceed and record the bypass",
@@ -7370,7 +7572,10 @@ async function createPlanRun(
         ok: false,
         content: [
           `refused: ${blockingProblems.length} required input(s) are missing or unreachable; no run directory or plan artifact was created.`,
-          ...blockingProblems.map((i) => `  ${i.status} ${i.value}${i.detail ? ` (${i.detail})` : ""}`),
+          ...blockingProblems.map((i) => {
+            const detail = i.detail ? " (" + i.detail + ")" : ""
+            return `  ${i.status} ${i.value}${detail}`
+          }),
           "Fix the paths/URLs, or re-call with allowMissingInputs: true to proceed and record the bypass.",
           ...(prereqWritten ? [`Prerequisites recorded at ${join(root, "PREREQUISITES.md")}.`] : []),
         ].join("\n"),
@@ -7383,7 +7588,11 @@ async function createPlanRun(
       preflight = { status: summary.status, bypassed: false }
     }
     const advisory = items.filter((i) => i.advisory && i.status === "MISSING").map((i) => i.value)
-    preflightLine = `Preflight: ${summary.status}${preflight.bypassed ? " (bypassed: allowMissingInputs)" : ""} (${summary.total} item(s); ${summary.unchecked} unchecked)${advisory.length ? `; ${advisory.length} advisory path missing (non-blocking): ${advisory.join(", ")}` : ""}.`
+    const bypassNote = preflight.bypassed ? " (bypassed: allowMissingInputs)" : ""
+    const advisoryNote = advisory.length
+      ? "; " + advisory.length + " advisory path missing (non-blocking): " + advisory.join(", ")
+      : ""
+    preflightLine = `Preflight: ${summary.status}${bypassNote} (${summary.total} item(s); ${summary.unchecked} unchecked)${advisoryNote}.`
   }
 
   if (context?.signal?.aborted) {
@@ -7468,12 +7677,12 @@ async function createPlanRun(
     return Math.min(MAX_CLAIM_LEASE_MS, Math.max(MIN_CLAIM_LEASE_MS, Math.trunc(raw)))
   }
   const persistedLease = Number(existingStateForClaims?.claimLeaseMs)
-  const claimLeaseMs =
-    input.claimLeaseMs !== undefined && input.claimLeaseMs !== null
-      ? clampLease(input.claimLeaseMs)
-      : Number.isFinite(persistedLease)
-        ? clampLease(persistedLease)
-        : DEFAULT_CLAIM_LEASE_MS
+  let claimLeaseMs = DEFAULT_CLAIM_LEASE_MS
+  if (input.claimLeaseMs !== undefined && input.claimLeaseMs !== null) {
+    claimLeaseMs = clampLease(input.claimLeaseMs)
+  } else if (Number.isFinite(persistedLease)) {
+    claimLeaseMs = clampLease(persistedLease)
+  }
   const requireSameHost = input.requireSameHost === true || existingStateForClaims?.requireSameHost === true
   const planHost =
     typeof existingStateForClaims?.host === "string" && existingStateForClaims.host.trim()
@@ -7485,6 +7694,9 @@ async function createPlanRun(
     hardlinkSupport: "auto",
     diagnostics: recentLockDiagnostics(5),
   }
+  let lemmaRoutePart: Record<string, unknown> = {}
+  if (isLemma) lemmaRoutePart = { lemmaMode: true, route: "lemma", lemmaBounds }
+  else if (rawRoute) lemmaRoutePart = { route: rawRoute }
   const planObject = {
     sessionId,
     rootSessionId,
@@ -7516,7 +7728,7 @@ async function createPlanRun(
     ...(requireSameHost ? { requireSameHost: true } : {}),
     ...(requirementsBaseline ? { requirementsSource: requirementsBaseline.source, requirementsCount: requirementsBaseline.items.length } : {}),
     preflight,
-    ...(isLemma ? { lemmaMode: true, route: "lemma", lemmaBounds } : rawRoute ? { route: rawRoute } : {}),
+    ...lemmaRoutePart,
     ...(validatedTournamentConfig && tournamentEstimate
       ? { tournament: { config: validatedTournamentConfig, estimate: tournamentEstimate } }
       : {}),
@@ -7909,6 +8121,31 @@ async function createPlanRun(
   if (input.budgetSource !== "credits" && (await isConsoleMcpConnected(ctx)) && (await usesOpencodeModel(ctx, context?.sessionID))) {
     creditWarning = "\n⚠ opencode/ models + opencode_console connected — run teamwork_budget and derive budgetUsd from credits before dispatching."
   }
+  const requestNote = request !== undefined ? " (request recorded in " + originalRequestFile + ")" : ""
+  const reasonNote = victorySkipReason ? " (reason: " + clean(victorySkipReason, 500) + ")" : ""
+  const baselineNote = requirementsBaseline
+    ? "; requirements baseline " +
+      requirementsBaseline.items.length +
+      " item(s) from " +
+      requirementsBaseline.source +
+      " (requirements.json)"
+    : "; no requirements baseline"
+  const HANDOFF_SOURCE_NOTE: Record<string, string> = {
+    caller: " (explicit)",
+    unsigned: " (unsigned legacy baseline records skip)",
+  }
+  const handoffNote = HANDOFF_SOURCE_NOTE[requireHandoffsSource] ?? ""
+  const authKeyId = clean(authReady.ok ? authReady.keyId : "unknown", 64)
+  const signedNote = signedRun
+    ? "signed baseline (run.manifest.json; key " + authKeyId + ")"
+    : "UNSIGNED LEGACY (allowUnsignedLegacy: true; final_verify/next require the recorded bypass)"
+  const specNote =
+    specGate === "bypassed"
+      ? "\n⚠ Spec presence gate bypassed (skipInterview: true): planned without an approved prompt_draft.md; the bypass is caller-controlled and recorded, not proof of approval."
+      : ""
+  const bypassNote = preflight.bypassed
+    ? "\n⚠ Input preflight bypassed (allowMissingInputs: true): " + preflight.status + "."
+    : ""
   return {
     ok: true,
     sessionId,
@@ -7916,7 +8153,7 @@ async function createPlanRun(
     tasks,
     topology,
     integrityMode,
-    content: `Planned ${tasks.length} task(s).\nSESSION_ID: ${sessionId}\nRun dir: ${run}\nBudget: $${budget} (source: ${input.budgetSource ? clean(input.budgetSource, 32) : "default"})\nplan.dag.json + state.json + costs.json written.\n${preflightLine}\nIntegrity mode: ${integrityMode}${request !== undefined ? ` (request recorded in ${originalRequestFile})` : ""}.\nVerification: ${verificationMode}${verificationMode === "strict" ? " (one falsifier challenge + one security-auditor audit per task)" : ""}.\nVictory audit: ${victoryAuditMode}${victoryAuditSource === "caller" ? " (explicit)" : ""}${victorySkipReason ? ` (reason: ${clean(victorySkipReason, 500)})` : ""}${requirementsBaseline ? `; requirements baseline ${requirementsBaseline.items.length} item(s) from ${requirementsBaseline.source} (requirements.json)` : "; no requirements baseline"}.\nHandoff gate: ${requireHandoffsMode}${requireHandoffsSource === "caller" ? " (explicit)" : requireHandoffsSource === "unsigned" ? " (unsigned legacy baseline records skip)" : ""}.\nTrust level: ${trustLevel}${requireWitness ? "; witness required" : ""}.\nAuthenticity: ${signedRun ? `signed baseline (run.manifest.json; key ${clean(authReady.ok ? authReady.keyId : "unknown", 64)})` : "UNSIGNED LEGACY (allowUnsignedLegacy: true; final_verify/next require the recorded bypass)"}.${benchmarkTrustWarning}${specGate === "bypassed" ? "\n⚠ Spec presence gate bypassed (skipInterview: true): planned without an approved prompt_draft.md; the bypass is caller-controlled and recorded, not proof of approval." : ""}${preflight.bypassed ? `\n⚠ Input preflight bypassed (allowMissingInputs: true): ${preflight.status}.` : ""}${creditWarning}`,
+    content: `Planned ${tasks.length} task(s).\nSESSION_ID: ${sessionId}\nRun dir: ${run}\nBudget: $${budget} (source: ${input.budgetSource ? clean(input.budgetSource, 32) : "default"})\nplan.dag.json + state.json + costs.json written.\n${preflightLine}\nIntegrity mode: ${integrityMode}${requestNote}.\nVerification: ${verificationMode}${verificationMode === "strict" ? " (one falsifier challenge + one security-auditor audit per task)" : ""}.\nVictory audit: ${victoryAuditMode}${victoryAuditSource === "caller" ? " (explicit)" : ""}${reasonNote}${baselineNote}.\nHandoff gate: ${requireHandoffsMode}${handoffNote}.\nTrust level: ${trustLevel}${requireWitness ? "; witness required" : ""}.\nAuthenticity: ${signedNote}.${benchmarkTrustWarning}${specNote}${bypassNote}${creditWarning}`,
   }
 }
 
@@ -8135,11 +8372,17 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const authz = await authorizeToolAction(ctx, planRun, "plan", undefined, context)
         if (!authz.ok) return { content: authz.content, refused: "unauthorized" }
         const res = await createPlanRun(ctx, root, input, context, undefined, auth)
+        let refusedPart: Record<string, unknown> = {}
+        let abortedPart: Record<string, unknown> = {}
+        if (!res.ok) {
+          if (res.refused) refusedPart = { refused: res.refused }
+          if (res.aborted) abortedPart = { aborted: true }
+        }
         return {
           content: res.content,
           ...(res.ok
             ? { sessionId: res.sessionId, run: res.run, tasks: res.tasks, topology: res.topology, integrityMode: res.integrityMode }
-            : { ...(res.refused ? { refused: res.refused } : {}), ...(res.aborted ? { aborted: true } : {}) }),
+            : { ...refusedPart, ...abortedPart }),
         }
       },
     })
@@ -8354,8 +8597,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               root,
               pdfPrerequisitesBody(pythonIngest.status, pythonIngest.detail),
             )
+            const prereqNote = prereqWritten ? "\nPrerequisites recorded at " + join(root, "PREREQUISITES.md") + "." : ""
             return {
-              content: `refused: ${pythonIngest.status} PDF text extraction prerequisites: pypdfium2 and Pillow are required for this image-only PDF. ${pythonIngest.detail}${prereqWritten ? `\nPrerequisites recorded at ${join(root, "PREREQUISITES.md")}.` : ""} No run directory was created.`,
+              content: `refused: ${pythonIngest.status} PDF text extraction prerequisites: pypdfium2 and Pillow are required for this image-only PDF. ${pythonIngest.detail}${prereqNote} No run directory was created.`,
               extractionStatus: "needs_ingestor",
               missing: ["pypdfium2", "Pillow"],
             }
@@ -8688,7 +8932,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           const lines = findings.map((f: any) => {
             if (typeof f === "string") return `- ${f}`
             const tag = [f.id, f.severity, f.location].filter(Boolean).join(" | ")
-            return `- ${tag ? `**[${tag}]** ` : ""}${f.claim || ""}${f.evidence ? ` — _Evidence:_ ${f.evidence}` : ""}`
+            const tagPrefix = tag ? "**[" + tag + "]** " : ""
+            const evidenceSuffix = f.evidence ? " — _Evidence:_ " + f.evidence : ""
+            return `- ${tagPrefix}${f.claim || ""}${evidenceSuffix}`
           })
           return `\n\n## Findings\n\n${lines.join("\n")}`
         }
@@ -8753,7 +8999,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
 
           // segment_report -> unit-report.md
           const outFile = join(segDir, "unit-report.md")
-          const md = `# Segment Report: ${rawSegId}\n\n- Summary: ${summary}${verdict ? `\n- Verdict: ${verdict}` : ""}${formatFindingsMd()}${bodyContent ? `\n\n## Details\n\n${bodyContent}` : ""}\n`
+          const verdictLine = verdict ? "\n- Verdict: " + verdict : ""
+          const detailsLine = bodyContent ? "\n\n## Details\n\n" + bodyContent : ""
+          const md = `# Segment Report: ${rawSegId}\n\n- Summary: ${summary}${verdictLine}${formatFindingsMd()}${detailsLine}\n`
           try {
             writeTextSafe(run, outFile, md)
           } catch (err: any) {
@@ -8782,7 +9030,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           }
           const candName = level === 0 ? `candidate-${index}.md` : `candidate-l${level}-${index}.md`
           const outFile = join(docDir, "synthesis", candName)
-          const md = `# Synthesis Candidate ${index}\n\n- Level: ${level}\n- Summary: ${summary}${verdict ? `\n- Verdict: ${verdict}` : ""}${formatFindingsMd()}${bodyContent ? `\n\n## Synthesis\n\n${bodyContent}` : ""}\n`
+          const verdictLine = verdict ? "\n- Verdict: " + verdict : ""
+          const synthesisLine = bodyContent ? "\n\n## Synthesis\n\n" + bodyContent : ""
+          const md = `# Synthesis Candidate ${index}\n\n- Level: ${level}\n- Summary: ${summary}${verdictLine}${formatFindingsMd()}${synthesisLine}\n`
           try {
             writeTextSafe(run, outFile, md)
           } catch (err: any) {
@@ -8799,7 +9049,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
 
         // final_report -> DOCUMENT_REVIEW_REPORT.md
         const outFile = join(run, "DOCUMENT_REVIEW_REPORT.md")
-        const md = `# Document Review Report\n\n- Session: ${basename(run)}\n- Source: ${clean(manifest?.sourceLabel, 240)}\n- Summary: ${summary}${verdict ? `\n- Verdict: ${verdict}` : ""}${formatFindingsMd()}${bodyContent ? `\n\n## Report\n\n${bodyContent}` : ""}\n`
+        const verdictLine = verdict ? "\n- Verdict: " + verdict : ""
+        const reportLine = bodyContent ? "\n\n## Report\n\n" + bodyContent : ""
+        const md = `# Document Review Report\n\n- Session: ${basename(run)}\n- Source: ${clean(manifest?.sourceLabel, 240)}\n- Summary: ${summary}${verdictLine}${formatFindingsMd()}${reportLine}\n`
         try {
           writeTextSafe(run, outFile, md)
         } catch (err: any) {
@@ -8999,7 +9251,11 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         })
 
         const lines = items.map(
-          (i) => `  ${i.status} ${i.value}${i.detail ? ` (${i.detail})` : ""}${i.advisory ? " [advisory]" : ""}`,
+          (i) => {
+            const detail = i.detail ? " (" + i.detail + ")" : ""
+            const advisory = i.advisory ? " [advisory]" : ""
+            return `  ${i.status} ${i.value}${detail}${advisory}`
+          },
         )
         return {
           content: [
@@ -9044,8 +9300,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const now = Date.now()
         const warnings: string[] = []
         if (host !== SELF_HOST) {
-          warnings.push(`FOREIGN_HOST: this run was recorded on ${clean(host, 80)}; the current host is ${clean(SELF_HOST, 80)}.`)
-          warnings.push("SHARED_FS_SUSPECTED: cross-host claims are never auto-reclaimed; use teamwork_recover with an explicit decision.")
+          warnings.push(
+            `FOREIGN_HOST: this run was recorded on ${clean(host, 80)}; the current host is ${clean(SELF_HOST, 80)}.`,
+            "SHARED_FS_SUSPECTED: cross-host claims are never auto-reclaimed; use teamwork_recover with an explicit decision.",
+          )
         }
         const needsInspection: string[] = []
         const claims: any[] = []
@@ -9086,11 +9344,11 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             })
             if (claimState === "needs-inspection" || t?.claim?.needsInspection === true) needsInspection.push(clean(id, 64))
           }
-          const claimText = claim
-            ? ` [claim ${claim.by} state=${claimState} until ${claim.leaseUntil}${
-                Number.isFinite(derived.remainingMs) ? ` remaining=${Math.max(0, derived.remainingMs)}ms` : ""
-              }${claim.previousClaimant ? ` reclaimed-from=${claim.previousClaimant.by}` : ""}]`
+          const remainingPart = Number.isFinite(derived.remainingMs)
+            ? " remaining=" + Math.max(0, Number(derived.remainingMs)) + "ms"
             : ""
+          const reclaimedPart = claim?.previousClaimant ? " reclaimed-from=" + claim.previousClaimant.by : ""
+          const claimText = claim ? " [claim " + claim.by + " state=" + claimState + " until " + claim.leaseUntil + remainingPart + reclaimedPart + "]" : ""
           return `  ${clean(id, 64)}: ${clean(t?.status, 16)} (round ${Number(t?.round) || 0})${claimText}`
         })
         const pass = Object.values(tasks).filter((t: any) => isPassStatus(t?.status)).length
@@ -9098,21 +9356,24 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const inspectionText = needsInspection.length
           ? `\nNeeds inspection (${needsInspection.length}): ${needsInspection.join(", ")} — run teamwork_recover { action: "inspect", taskId } before reclaiming.`
           : ""
+        const anomalyEntries = writeAnomalies
+          .slice(-10)
+          .map((entry: any) => {
+            const ack = entry.acknowledged ? " (acknowledged)" : ""
+            return `${clean(entry.kind, 32)}${ack}`
+          })
+          .join(", ")
         const anomalyText = writeAnomalies.length
-          ? `\nWrite anomalies (${writeAnomalies.length}, ${unacknowledgedAnomalies.length} unacknowledged): ${writeAnomalies
-              .slice(-10)
-              .map((entry: any) => `${clean(entry.kind, 32)}${entry.acknowledged ? " (acknowledged)" : ""}`)
-              .join(", ")}`
+          ? `\nWrite anomalies (${writeAnomalies.length}, ${unacknowledgedAnomalies.length} unacknowledged): ${anomalyEntries}`
           : ""
         const writeAnomalyState = unacknowledgedAnomalies.length ? "needs-inspection" : "ok"
+        const anomalyNotice = unacknowledgedAnomalies.length
+          ? `\nWRITE ANOMALY NEEDS INSPECTION: ${unacknowledgedAnomalies.length} unacknowledged write anomaly(ies); teamwork_final_verify will refuse this run. Inspect the config-dir audit, then acknowledge explicitly.`
+          : ""
         return {
           content: `Run ${basename(run)} — phase ${PHASES.has(state.phase) ? state.phase : "UNKNOWN"} (claim protocol ${protocol}, lease ${
             protocol >= CLAIM_PROTOCOL ? leaseMs : LEGACY_CLAIM_LEASE_MS
-          }ms, host ${clean(host, 80)})\n${pass}/${lines.length} pass\n${lines.join("\n")}${warningText}${inspectionText}${anomalyText}${
-            unacknowledgedAnomalies.length
-              ? `\nWRITE ANOMALY NEEDS INSPECTION: ${unacknowledgedAnomalies.length} unacknowledged write anomaly(ies); teamwork_final_verify will refuse this run. Inspect the config-dir audit, then acknowledge explicitly.`
-              : ""
-          }`,
+          }ms, host ${clean(host, 80)})\n${pass}/${lines.length} pass\n${lines.join("\n")}${warningText}${inspectionText}${anomalyText}${anomalyNotice}`,
           claims,
           needsInspection,
           claimProtocol: protocol,
@@ -9147,15 +9408,16 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const openDetails = open.map(([id, t]: any) => {
           const claim = publicClaim(t?.claim)
           const derived = deriveClaimState(t, now, { legacyHostless: protocol < CLAIM_PROTOCOL })
-          const claimText = claim
-            ? ` claim=${claim.by}/${derived.state}${derived.remainingMs > 0 ? ` (${Math.max(0, derived.remainingMs)}ms left)` : ` (${claim.leaseUntil})`}`
-            : ""
           return { id: clean(id, 64), status: clean(t?.status, 16), round: Number(t?.round) || 0, claim, claimState: derived.state }
+        })
+        const openLines = openDetails.map((t) => {
+          const claimPart = t.claim ? " [claim " + t.claim.by + " state=" + t.claimState + "]" : ""
+          return `  ${t.id}: ${t.status} round ${t.round}${claimPart}`
         })
         return {
           content:
             `Resume ${basename(run)} at phase ${PHASES.has(state.phase) ? state.phase : "UNKNOWN"} (claim protocol ${protocol}). Open tasks:\n` +
-            openDetails.map((t) => `  ${t.id}: ${t.status} round ${t.round}${t.claim ? ` [claim ${t.claim.by} state=${t.claimState}]` : ""}`).join("\n"),
+            openLines.join("\n"),
           open: openDetails,
           claimProtocol: protocol,
         }
@@ -9385,8 +9647,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               : ""
           // SEC-3: the bucket key is echoed to the caller, so it is sanitised too.
           const taskBreakdown = Object.entries(costs.byTask).map(([k, v]) => `    ${clean(k, 64)}: $${v}`).join("\n")
+          const taskBreakdownLine = taskBreakdown ? "\nPer-task:\n" + taskBreakdown : ""
+          const skippedNote = skippedDuplicate ? "; duplicate snapshot digest skipped" : ""
           return {
-            content: `Budget: $${budget} · spent: $${costs.spentUsd} (${pct}%)${warn}${taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""}\n(source: ${source}${skippedDuplicate ? "; duplicate snapshot digest skipped" : ""})${treeWarning}`,
+            content: `Budget: $${budget} · spent: $${costs.spentUsd} (${pct}%)${warn}${taskBreakdownLine}\n(source: ${source}${skippedNote})${treeWarning}`,
             shouldHalt,
             thresholdPct: BUDGET_HALT_PCT,
             pct,
@@ -9654,15 +9918,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               if (refused) return { content: refused }
             }
             if (!existingPlan) {
-              const tasks = (Array.isArray(input?.tasks) && input.tasks.length ? input.tasks : [{ id: "tournament", agent: "team/proposer" }]).map((t: any) => ({
-                id: clean(t.id, 64),
-                dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.map((d: any) => clean(d, 64)) : [],
-                requirements: Array.isArray(t.requirements) ? t.requirements.map((r: any) => clean(r, 120)) : [],
-                agent: clean(t.agent || "team/proposer", 64),
-                status: "pending",
-                round: 0,
-                maxRounds: Number.isFinite(t.maxRounds) ? t.maxRounds : 4,
-              }))
+              const tasks = (
+                Array.isArray(input?.tasks) && input.tasks.length ? input.tasks : [{ id: "tournament", agent: "team/proposer" }]
+              ).map(normalizeTournamentTask)
               writeJson(run, join(run, "plan.dag.json"), {
                 sessionId,
                 rootSessionId: callSession,
@@ -9963,7 +10221,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               to: res.manifest.phase,
               round: res.manifest.iteration,
               agent: res.candidate.agent,
-              agentSource: input?.agent ? "explicit" : caller?.agent ? "session" : "plan",
+              agentSource: resolveAgentSource(input, caller),
               phase: res.manifest.phase,
             })
             return {
@@ -9991,7 +10249,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               to: res.manifest.phase,
               round: res.manifest.iteration,
               agent: "team/falsifier",
-              agentSource: input?.agent ? "explicit" : caller?.agent ? "session" : "plan",
+              agentSource: resolveAgentSource(input, caller),
               phase: res.manifest.phase,
             })
             return {
@@ -10021,7 +10279,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               to: res.manifest.phase,
               round: res.manifest.iteration,
               agent: "team/synthesizer",
-              agentSource: input?.agent ? "explicit" : caller?.agent ? "session" : "plan",
+              agentSource: resolveAgentSource(input, caller),
               phase: res.manifest.phase,
             })
             return {
@@ -10049,7 +10307,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               to: res.manifest.phase,
               round: res.manifest.iteration,
               agent: "team/referee",
-              agentSource: input?.agent ? "explicit" : caller?.agent ? "session" : "plan",
+              agentSource: resolveAgentSource(input, caller),
               phase: res.manifest.phase,
             })
             return {
@@ -10077,7 +10335,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               to: res.manifest.phase,
               round: res.manifest.iteration,
               agent: "team/referee",
-              agentSource: input?.agent ? "explicit" : caller?.agent ? "session" : "plan",
+              agentSource: resolveAgentSource(input, caller),
               phase: res.manifest.phase,
             })
             return {
@@ -10118,7 +10376,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const run = resolved.run as string
         const authz = await authorizeToolAction(ctx, run, "pitfall", undefined, context)
         if (!authz.ok) return { content: authz.content }
-        const line = `- [round ${Number(input.round) || "?"}] ${clean(input.pitfall, 200)}${input.taskId ? ` — seen in ${clean(input.taskId, 64)}` : ""}\n`
+        const seenIn = input.taskId ? " — seen in " + clean(input.taskId, 64) : ""
+        const line = `- [round ${Number(input.round) || "?"}] ${clean(input.pitfall, 200)}${seenIn}\n`
         // ADR 0010: append through a pinned parent descriptor, O_NOFOLLOW, and
         // refuse an aliased inode (nlink !== 1).
         appendLineWithin(run, "pitfalls.md", () => line)
@@ -10213,7 +10472,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             earlyTasks.push({
               id,
               status: String(state.tasks[id]?.status ?? "pending"),
-              reportStatus: report?.status === "PASS" ? "PASS" : report?.status === "FAIL" ? "FAIL" : "MISSING",
+              reportStatus: reportStatusOf(report?.status),
             })
           }
           const earlyContradictions = detectEvidenceContradictions({
@@ -10226,9 +10485,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             victory: readVictoryVerdict(run),
           })
           if (earlyContradictions.length > 0) {
+            const contradictionLines = earlyContradictions.map((c) => "  - [" + c.code + "] " + c.detail).join("\n")
             return {
               status: "INCONSISTENT_EVIDENCE",
-              content: `INCONSISTENT_EVIDENCE: the recorded artifacts contradict each other; nothing is auto-fixed. Re-record the named evidence.\n${earlyContradictions.map((c) => `  - [${c.code}] ${c.detail}`).join("\n")}`,
+              content: `INCONSISTENT_EVIDENCE: the recorded artifacts contradict each other; nothing is auto-fixed. Re-record the named evidence.\n${contradictionLines}`,
               contradictions: earlyContradictions,
               reasons: earlyContradictions.map((c) => `[${c.code}] ${c.detail}`),
             }
@@ -10377,9 +10637,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                   !rRes.text.trim()
                 ) {
                   return {
-                    content: `BLOCKED_BY_TOURNAMENT: completed tournament evidence is missing or invalid (verdict: ${
-                      vRes.status === "ok" ? `${vRes.verdict.status}/${vRes.verdict.verdict}` : vRes.status === "error" ? vRes.error : "missing"
-                    }; report: ${rRes.status === "ok" && rRes.text.trim() ? "present" : "missing or empty"}). Re-run tournament audit before merging.`,
+                    content: `BLOCKED_BY_TOURNAMENT: completed tournament evidence is missing or invalid (verdict: ${verdictSummary(vRes)}; report: ${rRes.status === "ok" && rRes.text.trim() ? "present" : "missing or empty"}). Re-run tournament audit before merging.`,
                     status: "BLOCKED",
                   }
                 }
@@ -10394,7 +10652,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                 }
                 const nextAction = nextActionMap[manifest.phase] || "propose"
                 const candidateIds = Object.values(manifest.candidates || {})
-                  .filter((c) => c && c.iteration === manifest.iteration && c.level === manifest.currentLevel && c.status !== "pruned")
+                  .filter((c) => c?.iteration === manifest.iteration && c.level === manifest.currentLevel && c.status !== "pruned")
                   .map((c) => c.id)
                 return {
                   content: `TOURNAMENT_ACTIVE: phase=${manifest.phase}, iteration=${manifest.iteration}/${manifest.config.maxIterations}, level=${manifest.currentLevel}/${manifest.config.levels}. Next teamwork_tournament action: ${nextAction}.`,
@@ -10619,7 +10877,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
 
           // 0.12.0: the security audit is bound to the reports/final it
           // reviewed. A PASS must also cover every forbidden rule exactly once.
-          if (audit && audit.status === "PASS") {
+          if (audit?.status === "PASS") {
             const auditCoverage = evaluateSecurityAuditEvidence(run, audit, integrity.mode)
             if (auditCoverage.reasons.length > 0) {
               const stale = auditCoverage.authStale
@@ -10637,8 +10895,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             }
           }
 
-          if (!audit || audit.status !== "PASS") {
-            const auditFailed = audit && audit.status === "FAIL"
+          if (audit?.status !== "PASS") {
+            const auditFailed = audit?.status === "FAIL"
             if (state.phase !== "SECURITY_AUDIT" && !auditFailed) {
               state.phase = "SECURITY_AUDIT"
               await setRunPhase(run, "SECURITY_AUDIT")
@@ -10696,9 +10954,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               strictGate,
             })
             if (waveContradictions.length > 0) {
+              const contradictionLines = waveContradictions.map((c) => "  - [" + c.code + "] " + c.detail).join("\n")
               return {
                 status: "INCONSISTENT_EVIDENCE",
-                content: `INCONSISTENT_EVIDENCE: a strict wave verdict approves a FAIL report; nothing is auto-fixed. Re-record the report and the wave.\n${waveContradictions.map((c) => `  - [${c.code}] ${c.detail}`).join("\n")}`,
+                content: `INCONSISTENT_EVIDENCE: a strict wave verdict approves a FAIL report; nothing is auto-fixed. Re-record the report and the wave.\n${contradictionLines}`,
                 contradictions: waveContradictions,
                 reasons: waveContradictions.map((c) => `[${c.code}] ${c.detail}`),
                 passedCount: passedTasks.length,
@@ -10709,12 +10968,12 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               const status =
                 strictGate.status === "MISSING" ? "NEEDS_STRICT_WAVE" : "BLOCKED_BY_STRICT_WAVE"
               const pairs = strictGate.missing.map((m) => `${m.taskId}:${m.kind}`)
+              const missingNote = pairs.length
+                ? "Missing strict verdict(s): " + pairs.join(", ") + "."
+                : "Every strict verdict is present but at least one is not PASS/CLEAN."
+              const reasonLines = strictGate.reasons.map((r) => "  - " + r).join("\n")
               return {
-                content: `${status}: strict verification is incomplete. ${
-                  pairs.length
-                    ? `Missing strict verdict(s): ${pairs.join(", ")}.`
-                    : "Every strict verdict is present but at least one is not PASS/CLEAN."
-                }\nDispatch team/falsifier and team/security-auditor in parallel for each ready task; each must call teamwork_wave_record (challenge=PASS, audit=CLEAN). Then run teamwork_final_verify.\n${strictGate.reasons.map((r) => `  - ${r}`).join("\n")}`,
+                content: `${status}: strict verification is incomplete. ${missingNote}\nDispatch team/falsifier and team/security-auditor in parallel for each ready task; each must call teamwork_wave_record (challenge=PASS, audit=CLEAN). Then run teamwork_final_verify.\n${reasonLines}`,
                 status,
                 strictWave: {
                   status: strictGate.status,
@@ -10743,7 +11002,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               nextEvidenceTasks.push({
                 id,
                 status: String(taskStates[id]?.status ?? "pending"),
-                reportStatus: report?.status === "PASS" ? "PASS" : report?.status === "FAIL" ? "FAIL" : "MISSING",
+                reportStatus: reportStatusOf(report?.status),
               })
             }
             const contradictions = detectEvidenceContradictions({
@@ -10757,9 +11016,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               strictGate: nextStrictGate,
             })
             if (contradictions.length > 0) {
+              const contradictionLines = contradictions.map((c) => "  - [" + c.code + "] " + c.detail).join("\n")
               return {
                 status: "INCONSISTENT_EVIDENCE",
-                content: `INCONSISTENT_EVIDENCE: the recorded artifacts contradict each other; nothing is auto-fixed. Re-record the named evidence.\n${contradictions.map((c) => `  - [${c.code}] ${c.detail}`).join("\n")}\n${integrityModeNote}`,
+                content: `INCONSISTENT_EVIDENCE: the recorded artifacts contradict each other; nothing is auto-fixed. Re-record the named evidence.\n${contradictionLines}\n${integrityModeNote}`,
                 contradictions,
                 reasons: contradictions.map((c) => `[${c.code}] ${c.detail}`),
                 passedCount: passedTasks.length,
@@ -10862,12 +11122,12 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             const status =
               nextHandoffs.status === "MISSING" ? "NEEDS_HANDOFFS" : "BLOCKED_BY_HANDOFFS"
             const pairs = nextHandoffs.missing.map((m) => `${m.taskId}:${m.agent}`)
+            const missingNote = pairs.length
+              ? "Missing handoff(s): " + pairs.join(", ") + "."
+              : "Every required handoff exists but at least one is stale, duplicated, unknown, or tampered."
+            const reasonLines = nextHandoffs.reasons.map((r) => "  - " + r).join("\n")
             return {
-              content: `${status}: continuity handoffs are incomplete. ${
-                pairs.length
-                  ? `Missing handoff(s): ${pairs.join(", ")}.`
-                  : "Every required handoff exists but at least one is stale, duplicated, unknown, or tampered."
-              }\nDispatch each agent with the run id and task id; the agent must call teamwork_handoff before reporting. Then run teamwork_final_verify.\n${nextHandoffs.reasons.map((r) => `  - ${r}`).join("\n")}`,
+              content: `${status}: continuity handoffs are incomplete. ${missingNote}\nDispatch each agent with the run id and task id; the agent must call teamwork_handoff before reporting. Then run teamwork_final_verify.\n${reasonLines}`,
               status,
               handoffs: {
                 mode: "required",
@@ -11093,16 +11353,16 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             observedBaselines.set(candidate.id, captureClaimBaseline(root, run, task, candidate.id, status, plan))
             observedWorktrees.set(candidate.id, findTaskWorktree(root, basename(run), task, candidate.id)?.path)
           }
-          const claimed = await claimReadyTasks(
+          const claimed = await claimReadyTasks({
             root,
             run,
             plan,
             readyForWorker,
             readyForVerifier,
-            claimCallSession,
+            callSession: claimCallSession,
             observedBaselines,
             observedWorktrees,
-          )
+          })
           readyForWorker.length = 0
           readyForWorker.push(...claimed.worker)
           readyForVerifier.length = 0
@@ -11158,7 +11418,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             lines.push(`  - Task: ${t.id} (Agent: ${t.agent}, Round: ${t.round}/${t.maxRounds})`)
             lines.push(`    Branch: ${t.branch}`)
             if (t.fence !== undefined) lines.push(`    Fence: ${t.fence} (pass it back on teamwork_task_update)`)
-            if (t.claim) lines.push(`    Claim: ${t.claim.by} until ${t.claim.leaseUntil}${t.claim.previousClaimant ? ` (reclaimed from ${t.claim.previousClaimant.by})` : ""}`)
+            if (t.claim) {
+              const reclaimed = t.claim.previousClaimant ? " (reclaimed from " + t.claim.previousClaimant.by + ")" : ""
+              lines.push(`    Claim: ${t.claim.by} until ${t.claim.leaseUntil}${reclaimed}`)
+            }
             if (t.feedback) lines.push(`    Verifier Feedback: ${clean(t.feedback, 120)}`)
             if (t.avoidPitfalls?.length) {
               lines.push(`    ⚠ Avoid Known Pitfalls: ${t.avoidPitfalls.slice(0, 3).map((p: string) => clean(p, 80)).join("; ")}`)
@@ -11176,10 +11439,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         if (inProgress.length) {
           lines.push(`\n⏳ IN PROGRESS (${inProgress.length}):`)
           for (const t of inProgress) {
-            const claim = t.claim
-              ? `; claim ${t.claim.by}${t.claimState ? ` state=${t.claimState}` : ""} until ${t.claim.leaseUntil}`
-              : ""
-            lines.push(`  - ${t.id}: ${t.status} (round ${t.round})${claim}${t.reason ? ` — ${clean(t.reason, 120)}` : ""}`)
+            const claimState = t.claimState ? " state=" + t.claimState : ""
+            const claim = t.claim ? "; claim " + t.claim.by + claimState + " until " + t.claim.leaseUntil : ""
+            const reason = t.reason ? " — " + clean(t.reason, 120) : ""
+            lines.push(`  - ${t.id}: ${t.status} (round ${t.round})${claim}${reason}`)
           }
         }
         lines.push(`\nProgress: ${passedTasks.length}/${taskDefs.size} passed, ${blockedTasks.length} blocked.`)
@@ -11265,7 +11528,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const caller = explicitAgent ? undefined : await deriveCallerAgent(ctx, run, callSession, context)
         const planAgent = def?.agent ? clean(def.agent, 64) : undefined
         const recordedAgent = explicitAgent || caller?.agent || planAgent || null
-        const agentSource = explicitAgent ? "explicit" : (caller?.source ?? (planAgent ? "plan" : undefined))
+        let agentSource: string | undefined
+        if (explicitAgent) agentSource = "explicit"
+        else if (caller?.source) agentSource = caller.source
+        else if (planAgent !== undefined) agentSource = "plan"
         const sentinelCaller = isSentinelAgent(authz.caller?.agent)
         const reasonText = typeof input.reason === "string" ? clean(input.reason, 200).trim() : ""
 
@@ -11290,7 +11556,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         let reportEvidence: { headSha?: string; baseSha?: string; diffHash?: string } | undefined
         if (preProtocol >= CLAIM_PROTOCOL) {
           const rawStatus = clean(input.status, 32)
-          const preStatus = rawStatus === "pass" ? "verified_pass" : rawStatus === "fail" ? "verified_fail" : rawStatus === "running" ? "worker_active" : rawStatus
+          const preStatus = CANONICAL_STATUS_BY_SHORT[rawStatus] ?? rawStatus
           if (preStatus === "worker_active" || preStatus === "verifier_active") {
             const captureTask = {
               ...(preTask ?? {}),
@@ -11318,7 +11584,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           }
           // SEC-1: null-prototype task map; existence is an OWN-property check, never truthiness.
           state.tasks = nullMap(state.tasks)
-          if (!def && !Object.prototype.hasOwnProperty.call(state.tasks, taskId)) {
+          if (!def && !Object.hasOwn(state.tasks, taskId)) {
             return { content: `Error: Task "${taskId}" not found in plan or state.` }
           }
 
@@ -11371,12 +11637,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           // Legacy aliases in an existing state.json still resolve to the canonical
           // node; an unrecognised status is treated as `pending` (same fail-open
           // default the rest of the engine uses). The event log keeps the raw value.
-          const canonicalFrom =
-            fromStatus === "pass" ? "verified_pass"
-              : fromStatus === "fail" ? "verified_fail"
-              : fromStatus === "running" ? "worker_active"
-              : VALID_STATUSES.has(fromStatus) ? fromStatus
-              : "pending"
+          const canonicalFrom = canonicalTaskStatus(fromStatus, VALID_STATUSES)
           const allowedNext = ALLOWED_NEXT[canonicalFrom] || []
           if (status !== canonicalFrom && !allowedNext.includes(status)) {
             return {
@@ -11442,7 +11703,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             (relation === "same" || relation === "descendant") &&
             !(protocol >= CLAIM_PROTOCOL && derivedCurrent.crossHost)
           let claimNote: string | undefined
-          let claimForState: any | undefined
+          let claimForState: any
           let claimEvent: "claim_override" | "claim_reclaimed" | undefined
           let override = false
           if (protocol >= CLAIM_PROTOCOL && existingClaim && !claimOwnedByCaller) {
@@ -11551,11 +11812,17 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             const report = reportFile && existsSync(reportFile) ? readJson<any>(run, reportFile, undefined) : undefined
             const inlinePass = inlineRequested && legacyInlineAllowed
             if (inlineRequested && !legacyInlineAllowed && report?.status !== "PASS") {
+              const reportName = `report-${taskId}.json`
+              const reportPath = isSafeTaskId(taskId) ? join(run, "verify", reportName) : "verify/report-<taskId>.json"
+              const signedRefusal =
+                `Error: Refusing verified_pass for task "${taskId}": the inline verification.status = "PASS" shortcut is not accepted on a signed run. ` +
+                `Write a verifier report at ${reportPath} with "status": "PASS".`
+              const legacyRefusal =
+                `Error: [AUTH_LEGACY] Refusing verified_pass for task "${taskId}": this unsigned run did not record allowUnsignedLegacy, ` +
+                "so inline evidence is not accepted. Re-plan with allowUnsignedLegacy: true or write a verifier report."
               return {
                 status: "REPORT_MISSING",
-                content: signedEvidenceRun
-                  ? `Error: Refusing verified_pass for task "${taskId}": the inline verification.status = "PASS" shortcut is not accepted on a signed run. Write a verifier report at ${isSafeTaskId(taskId) ? join(run, "verify", `report-${taskId}.json`) : "verify/report-<taskId>.json"} with "status": "PASS".`
-                  : `Error: [AUTH_LEGACY] Refusing verified_pass for task "${taskId}": this unsigned run did not record allowUnsignedLegacy, so inline evidence is not accepted. Re-plan with allowUnsignedLegacy: true or write a verifier report.`,
+                content: signedEvidenceRun ? signedRefusal : legacyRefusal,
               }
             }
             if (!inlinePass && report?.status !== "PASS") {
@@ -11910,9 +12177,16 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         }
         await refreshBriefingSafe(run)
 
+        // SEC-3: the branch is echoed to the caller, so it is sanitised like every other field.
+        const fencePart = outcome.fence !== undefined ? ", fence=" + outcome.fence : ""
+        const branchPart = input.branch ? ", branch=" + clean(input.branch, 120) : ""
+        const blockedPart = outcome.status === "blocked" ? " (BLOCKED: max rounds reached)" : ""
+        const keepClaimPart = outcome.keepClaim
+          ? ", claim=" + outcome.keepClaim.by + " until " + outcome.keepClaim.leaseUntil
+          : ""
+        const warningPart = outcome.reportWarning ? " (" + outcome.reportWarning + ")" : ""
         return {
-          // SEC-3: the branch is echoed to the caller, so it is sanitised like every other field.
-          content: `Task ${outcome.taskId} updated: status=${outcome.status}, round=${outcome.round}${outcome.fence !== undefined ? `, fence=${outcome.fence}` : ""}${input.branch ? `, branch=${clean(input.branch, 120)}` : ""}${outcome.status === "blocked" ? " (BLOCKED: max rounds reached)" : ""}${outcome.keepClaim ? `, claim=${outcome.keepClaim.by} until ${outcome.keepClaim.leaseUntil}` : ""}${outcome.reportWarning ? ` (${outcome.reportWarning})` : ""}`,
+          content: `Task ${outcome.taskId} updated: status=${outcome.status}, round=${outcome.round}${fencePart}${branchPart}${blockedPart}${keepClaimPart}${warningPart}`,
           taskId: outcome.taskId,
           status: outcome.status,
           round: outcome.round,
@@ -11974,7 +12248,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         }
         const plan = readJson<any>(run, join(run, "plan.dag.json"), undefined)
         const state = readJson<any>(run, join(run, "state.json"), undefined)
-        if (!state || typeof state.tasks !== "object" || !Object.prototype.hasOwnProperty.call(state.tasks, taskId)) {
+        if (!state || typeof state.tasks !== "object" || !Object.hasOwn(state.tasks, taskId)) {
           return { content: `refused: task "${taskId}" is not in state.json; nothing was written` }
         }
         const task = state.tasks[taskId] ?? {}
@@ -12065,10 +12339,12 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             note: `inspection token issued by ${authz.caller?.agent ?? callSession}`,
           })
           const fingerprintMatch = !!baseline && baseline.fingerprint === observedFingerprint && observedFingerprint !== "unknown"
+          const baselinePart = baseline ? baseline.scope + " " + baseline.fingerprint.slice(0, 16) : "none"
+          const observedPart = observed ? observed.scope + " " + observedFingerprint.slice(0, 16) : "unavailable"
           return {
             content: `INSPECTION for ${taskId} (claim ${claim.by}, state ${derived.state}, fence ${nextFence(task)}).\nFingerprint: ${
               fingerprintMatch ? "unchanged since the baseline" : "changed/unknown since the baseline"
-            }.\nBaseline: ${baseline ? `${baseline.scope} ${baseline.fingerprint.slice(0, 16)}` : "none"}.\nObserved: ${observed ? `${observed.scope} ${observedFingerprint.slice(0, 16)}` : "unavailable"}.\nCommits since base: ${inspectionState.commitCount}. Dirty: ${inspectionState.dirty ? inspectionState.dirtyPaths.length : 0}; untracked: ${
+            }.\nBaseline: ${baselinePart}.\nObserved: ${observedPart}.\nCommits since base: ${inspectionState.commitCount}. Dirty: ${inspectionState.dirty ? inspectionState.dirtyPaths.length : 0}; untracked: ${
               inspectionState.untracked?.count ?? 0
             }.\nTOKEN (single use, 10 minutes): ${token}\nNext: adopt (clean committed branch), requeue (fingerprint unchanged or force+confirm), block, or release.`,
             status: "INSPECTED",
@@ -12172,7 +12448,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               return {
                 code: "OK",
                 event: "claim_released",
-                note: `released claim ${currentClaim.by}${reasonText ? `: ${reasonText}` : ""}`,
+                note: `released claim ${currentClaim.by}` + (reasonText ? `: ${reasonText}` : ""),
                 content: `Claim released for ${taskId} (fence ${t.fence}).`,
               }
             }
@@ -12187,14 +12463,14 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               return {
                 code: "OK",
                 event: "claim_recovered",
-                note: `blocked claim ${currentClaim.by}${reasonText ? `: ${reasonText}` : ""}`,
+                note: `blocked claim ${currentClaim.by}` + (reasonText ? `: ${reasonText}` : ""),
                 content: `Task ${taskId} blocked and claim released (fence ${t.fence}).`,
               }
             }
 
             if (rawAction === "adopt") {
               const base = normalizeBaseline(currentClaim.baseline)
-              if (!base || !base.headSha) {
+              if (!base?.headSha) {
                 return {
                   code: "BASELINE_MISSING",
                   content: `refused: BASELINE_MISSING: adopt needs a committed branch baseline with a head SHA; inspect exists only as an artifact/progress handoff. Nothing was written.`,
@@ -12262,7 +12538,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             return {
               code: "OK",
               event: "claim_recovered",
-              note: `${explicitDiscard ? "requeued and discarded unverified changes" : "requeued with an unchanged fingerprint"}${reasonText ? `: ${reasonText}` : ""}`,
+              note: (explicitDiscard ? "requeued and discarded unverified changes" : "requeued with an unchanged fingerprint") + (reasonText ? ": " + reasonText : ""),
               content: `Task ${taskId} requeued as pending (fence ${t.fence}).${
                 explicitDiscard ? " Unverified changes were left in place and marked discarded; nothing was committed or deleted." : ""
               }`,
@@ -12271,7 +12547,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           { write: () => wrote },
         )
 
-        if (!outcome || outcome.code !== "OK") {
+        if (outcome?.code !== "OK") {
           return { content: outcome?.content ?? `refused: recovery state could not be read; nothing was written`, status: outcome?.code ?? "REFUSED" }
         }
 
@@ -12347,7 +12623,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           const plan = readJson<any>(run, join(run, "plan.dag.json"), undefined)
           const state = readJson<any>(run, join(run, "state.json"), undefined)
           const inPlan = Array.isArray(plan?.tasks) && plan.tasks.some((t: any) => t?.id === scope.taskId)
-          const inState = !!state?.tasks && Object.prototype.hasOwnProperty.call(state.tasks, scope.taskId)
+          const inState = !!state?.tasks && Object.hasOwn(state.tasks, scope.taskId)
           if (!inPlan && !inState) {
             return { content: `refused: task "${scope.taskId}" is not in plan.dag.json or state.json; nothing was written` }
           }
@@ -12384,9 +12660,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             agentSource: "session",
             note: written.relativePath,
           })
-          const citeLine = written.entry.cites.length
-            ? `\nCitations: ${written.entry.cites.map((c) => `${c.path} (sha256 ${c.sha256})`).join(", ")}`
-            : ""
+          const citeList = written.entry.cites.map((c) => c.path + " (sha256 " + c.sha256 + ")").join(", ")
+          const citeLine = written.entry.cites.length ? "\nCitations: " + citeList : ""
           return {
             content: `Handoff recorded: ${written.relativePath} (${written.bytes} bytes, sha256 ${written.sha256}).${citeLine}`,
             path: written.path,
@@ -12466,7 +12741,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             why: clean(f?.why, 500),
           }))
         const unknownRule = integrityFindings.find(
-          (f: { rule: string }) => !Object.prototype.hasOwnProperty.call(INTEGRITY_RULES, f.rule),
+          (f: { rule: string }) => !Object.hasOwn(INTEGRITY_RULES, f.rule),
         )
         if (unknownRule) {
           return {
@@ -12531,9 +12806,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           // rule appears exactly once; any violation forces FAIL above.
           ruleChecks: forbiddenIntegrityRules(integrity.mode).map((rule) => {
             const finding = integrityFindings.find((f: any) => f.rule === rule)
-            return finding
-              ? { rule, result: "violation" as const, ...(finding.where ? { where: finding.where } : {}) }
-              : { rule, result: "clean" as const }
+            if (!finding) return { rule, result: "clean" as const }
+            return { rule, result: "violation" as const, ...(finding.where ? { where: finding.where } : {}) }
           }),
           reviewedDigests: (() => {
             const digests = evidenceDigestsFromDisk(run)
@@ -12570,7 +12844,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             // Append critical/high findings to pitfalls so they become known
             for (const f of findings) {
               if (["critical", "high"].includes(String(f.severity).toLowerCase())) {
-                const line = `- [security] ${clean(f.severity, 16).toUpperCase()}: ${clean(f.description, 160)}${f.location ? ` at ${clean(f.location, 64)}` : ""}\n`
+                const locationPart = f.location ? " at " + clean(f.location, 64) : ""
+                const line = `- [security] ${clean(f.severity, 16).toUpperCase()}: ${clean(f.description, 160)}${locationPart}\n`
                 appendLineWithin(run, "pitfalls.md", () => line)
               }
             }
@@ -12981,8 +13256,11 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         if (checkProblems.length > 0) {
           const exitConflict = checkProblems.some((p) => p.startsWith("CHECK_EXIT_CONFLICT"))
           const commandMissing = checkProblems.some((p) => p.startsWith("CHECK_COMMAND_MISSING"))
+          let status = "CHECK_INVALID"
+          if (exitConflict) status = "CHECK_EXIT_CONFLICT"
+          else if (commandMissing) status = "CHECK_COMMAND_MISSING"
           return {
-            status: exitConflict ? "CHECK_EXIT_CONFLICT" : commandMissing ? "CHECK_COMMAND_MISSING" : "CHECK_INVALID",
+            status,
             content: `refused: ${checkProblems.join("; ")}; nothing was written`,
           }
         }
@@ -13115,6 +13393,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           input?.checkpoint && typeof input.checkpoint === "object" && typeof input.checkpoint.headSha === "string"
             ? clean(input.checkpoint.headSha, 64).trim()
             : ""
+        const checkpointPart: Record<string, unknown> = {}
+        if (checkpointNote) checkpointPart.note = checkpointNote
+        if (checkpointHead) checkpointPart.headSha = checkpointHead
         // 0.12.0: bind the report to the worker handoff that preceded it. The
         // binding is resolved from the handoff index on disk, never from input.
         const handoffMode = resolveHandoffMode(plan, state).mode
@@ -13157,9 +13438,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           ...(observedHead ? { headSha: observedHead } : {}),
           ...(observedDiffHash ? { diffHash: observedDiffHash } : {}),
           bound: !!(observedHead && observedDiffHash),
-          ...(checkpointNote || checkpointHead
-            ? { checkpoint: { ...(checkpointNote ? { note: checkpointNote } : {}), ...(checkpointHead ? { headSha: checkpointHead } : {}) } }
-            : {}),
+          ...(Object.keys(checkpointPart).length > 0 ? { checkpoint: checkpointPart } : {}),
         }
         const relativePath = `verify/report-${taskId}.json`
         let toWrite: any = report
@@ -13209,8 +13488,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           agentSource: "session",
           phase: state?.phase ?? null,
         })
+        const rerunNote = rerunToWrite ? "\nRe-execution record: verify/rerun.json" : ""
         return {
-          content: `VERIFIER REPORT WRITTEN: ${taskId} ${status}${manifestCheck.signed ? " (signed)" : " (unsigned legacy)"}.${rerunToWrite ? "\nRe-execution record: verify/rerun.json" : ""}\nArtifact: ${join(run, relativePath)}`,
+          content: `VERIFIER REPORT WRITTEN: ${taskId} ${status}${manifestCheck.signed ? " (signed)" : " (unsigned legacy)"}.${rerunNote}\nArtifact: ${join(run, relativePath)}`,
           report: toWrite,
           artifact: join(run, relativePath),
           signed: manifestCheck.signed,
@@ -13294,9 +13574,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                 .slice(-5)
                 .map((entry: any) => clean(entry.kind, 32))
                 .join(", ")} (${incidents.length} durable incident manifest(s) recorded). Detection is a report about an event that already happened; no rollback was attempted. Inspect the config-dir incident manifests and re-record any refused artifact before final verification; nothing was written.`,
-              reasons: pendingAnomalies.map(
-                (entry: any) => `[WRITE_ANOMALY] ${clean(entry.kind, 32)}${entry.name ? ` ${clean(entry.name, 64)}` : ""}: ${clean(entry.detail, 200)}`,
-              ),
+              reasons: pendingAnomalies.map((entry: any) => {
+                const namePart = entry.name ? " " + clean(entry.name, 64) : ""
+                return `[WRITE_ANOMALY] ${clean(entry.kind, 32)}${namePart}: ${clean(entry.detail, 200)}`
+              }),
               unacknowledgedWriteAnomalies: pendingAnomalies.length,
               containmentIncidents: incidents,
             }
@@ -13395,8 +13676,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               id: clean(id, 64),
               status: typeof rawStatus === "string" ? clean(rawStatus, 32) : "pending",
               report: reportRel,
-              reportStatus:
-                report?.status === "PASS" ? "PASS" : report?.status === "FAIL" ? "FAIL" : "MISSING",
+              reportStatus: reportStatusOf(report?.status),
             })
             if (reportRel && report?.status === "PASS") {
               const problems = verifierReportIntegrityProblems(report, provenance)
@@ -13496,7 +13776,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           const audit = readJson<any>(run, join(run, "verify", "security-audit.json"), undefined)
           const securityAudit = {
             path: "verify/security-audit.json",
-            status: audit?.status === "PASS" ? "PASS" : audit?.status === "FAIL" ? "FAIL" : "MISSING",
+            status: reportStatusOf(audit?.status),
           }
           // 0.12.0: a PASS audit must cover every forbidden rule exactly once
           // and its reviewed digests must still match. Violations force FAIL.
@@ -13608,21 +13888,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               ? attestationKeyIdFromPublicKey(attestationKeyRaw, process.env[ENV_ATTESTATION_KEY_ID])
               : undefined
             const attestedManifest = manifestCheck.manifest
-            const attestationReports = Object.entries(reportValues).map(([id, report]) => ({
-              taskId: id,
-              headSha: typeof report?.headSha === "string" && report.headSha !== "" ? report.headSha : undefined,
-              checks: Array.isArray(report?.checks)
-                ? report.checks
-                    .filter((check: any) => Array.isArray(check?.command))
-                    .map((check: any) => ({
-                      argv: check.command,
-                      cwd: typeof check.cwd === "string" ? check.cwd : ".",
-                      exitCode: Number.isInteger(check.exitCode) ? check.exitCode : undefined,
-                      output: typeof check.output === "string" ? check.output : "",
-                      outputTruncated: check.outputTruncated === true,
-                    }))
-                : [],
-            }))
+            const attestationReports = Object.entries(reportValues).map(([id, report]) => attestationReportEntry(id, report))
             const evaluated = evaluateAttestation({
               artifact: attestationArtifact,
               policy: attestationPolicy,
@@ -13666,21 +13932,20 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             if (t.reportStatus !== "PASS") reasons.push(`task ${t.id}: report ${t.reportStatus}`)
           }
           if (securityAudit.status !== "PASS") reasons.push(`security audit: ${securityAudit.status}`)
-          reasons.push(...authReasons)
-          reasons.push(...contentIntegrityReasons)
+          reasons.push(...authReasons, ...contentIntegrityReasons)
           if (signedRun) {
             reasons.push(
-              ...(await evaluateTrustGate(
+              ...(await evaluateTrustGate({
                 ctx,
                 run,
-                basename(run),
-                manifestCheck.manifest,
+                runId: basename(run),
+                manifest: manifestCheck.manifest,
                 auth,
                 trustLevel,
                 observedAlgs,
-                root,
-                process.env,
-              )),
+                repoRoot: root,
+                env: process.env,
+              })),
             )
           }
 
@@ -13988,15 +14253,12 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               const v = vRes.status === "ok" ? vRes.verdict : null
               const ranked = Array.isArray(v?.rankedCandidates) ? v.rankedCandidates : m.rankedCandidates
               const winnerId = v?.winnerId ?? null
-              const winnerNode = winnerId && Object.prototype.hasOwnProperty.call(m.candidates, winnerId) ? m.candidates[winnerId] : null
+              const winnerNode = winnerId && Object.hasOwn(m.candidates, winnerId) ? m.candidates[winnerId] : null
               const topScore = ranked.length > 0 && typeof ranked[0].score === "number" ? ranked[0].score : null
 
               if (m.phase !== "COMPLETED") {
-                reasons.push(
-                  m.cancelled
-                    ? `tournament ${m.phase}: ${m.cancelled.reason}`
-                    : `tournament incomplete (phase ${m.phase})`,
-                )
+                const phaseNote = m.cancelled ? `tournament ${m.phase}: ${m.cancelled.reason}` : `tournament incomplete (phase ${m.phase})`
+                reasons.push(phaseNote)
               }
               if (vRes.status !== "ok") {
                 reasons.push(vRes.status === "error" ? vRes.error : "tournament/verdict.json missing")
@@ -14165,8 +14427,10 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                 }
             const required = manifestCheck.manifest.requireWitness === true
             if (required || (witnessCheck.status !== "missing" && witnessCheck.status !== "unknown")) {
-              const failureCode =
-                witnessCheck.failure?.code ?? (required && witnessCheck.status === "unverified" ? "AUTH_WITNESS_UNVERIFIED" : undefined)
+              let failureCode = witnessCheck.failure?.code
+              if (failureCode === undefined && required && witnessCheck.status === "unverified") {
+                failureCode = "AUTH_WITNESS_UNVERIFIED"
+              }
               witnessEvidence = {
                 required,
                 status: witnessCheck.status,
@@ -14191,18 +14455,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               reportDigests,
               auditDigest,
               rerunDigest,
-              victory: victoryGate.skipped
-                ? { mode: "skip", status: victoryGate.status, reason: victoryGate.reason ?? null, reasons: [] }
-                : victoryGate.ok
-                  ? {
-                      mode: "required",
-                      status: victoryGate.status,
-                      auditor: victoryGate.verdict.auditor,
-                      auditorSessionId: victoryGate.verdict.auditorSessionId,
-                      requestHash: victoryGate.verdict.requestHash,
-                      requirementsHash: (victoryGate.verdict as any).requirementsHash ?? null,
-                    }
-                  : { mode: "required", status: victoryGate.status, reasons: victoryGate.reasons },
+              victory: victoryEvidenceEntry(victoryGate),
               ...(documentReviewEvidence ? { documentReview: documentReviewEvidence } : {}),
               ...(lemmaEvidence ? { lemma: lemmaEvidence } : {}),
               ...(tournamentEvidence ? { tournament: tournamentEvidence } : {}),
@@ -14289,11 +14542,14 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             integrity.source === "artifact"
               ? `Integrity mode: ${integrity.mode} (from ORIGINAL_REQUEST.md).`
               : `Integrity mode: ${integrity.mode} (default applied; no ORIGINAL_REQUEST.md for this run).`
-          const evidenceLine = `Evidence: ${tasks.length} task(s), allTasksVerifiedPass=${allTasksVerifiedPass}, security audit ${securityAudit.status}, ${verificationMode === "strict" ? `strict wave ${strictGate.status}, ` : ""}handoffs ${handoffGate.skipped ? "SKIPPED (explicit)" : handoffGate.status}, ${describeVictoryGate(victoryGate)}`
+          const strictPart = verificationMode === "strict" ? "strict wave " + strictGate.status + ", " : ""
+          const evidenceLine = `Evidence: ${tasks.length} task(s), allTasksVerifiedPass=${allTasksVerifiedPass}, security audit ${securityAudit.status}, ${strictPart}handoffs ${handoffGate.skipped ? "SKIPPED (explicit)" : handoffGate.status}, ${describeVictoryGate(victoryGate)}`
 
+          const gatePart = verificationMode === "strict" ? "\nGate status: " + join(run, "GATE_STATUS.md") : ""
+          const reasonLines = cappedReasons.map((r) => "  - " + r).join("\n")
           if (status === "FAIL") {
             return {
-              content: `FINAL VERIFICATION FAILED: ${reasons.length} unmet condition(s). Final merge is BLOCKED.\nReasons:\n${cappedReasons.map((r) => `  - ${r}`).join("\n")}\n${evidenceLine}\n${integrityModeNote}\nArtifact: ${finalFile}${verificationMode === "strict" ? `\nGate status: ${join(run, "GATE_STATUS.md")}` : ""}`,
+              content: `FINAL VERIFICATION FAILED: ${reasons.length} unmet condition(s). Final merge is BLOCKED.\nReasons:\n${reasonLines}\n${evidenceLine}\n${integrityModeNote}\nArtifact: ${finalFile}${gatePart}`,
               status: "FAIL",
               finalReport: finalFile,
               integrityMode: integrity.mode,
@@ -14305,8 +14561,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             }
           }
 
+          const wavePart = verificationMode === "strict" ? "the strict challenge/audit wave is PASS, " : ""
           return {
-            content: `FINAL VERIFICATION PASSED: every task is verified_pass, every task report is PASS, the security audit is PASS, ${verificationMode === "strict" ? "the strict challenge/audit wave is PASS, " : ""}and the victory audit is ${victoryRecord}.\n${evidenceLine}\n${integrityModeNote}\nArtifact: ${finalFile}${verificationMode === "strict" ? `\nGate status: ${join(run, "GATE_STATUS.md")}` : ""}`,
+            content: `FINAL VERIFICATION PASSED: every task is verified_pass, every task report is PASS, the security audit is PASS, ${wavePart}and the victory audit is ${victoryRecord}.\n${evidenceLine}\n${integrityModeNote}\nArtifact: ${finalFile}${gatePart}`,
             status: "PASS",
             finalReport: finalFile,
             integrityMode: integrity.mode,
@@ -14559,10 +14816,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               }
             })
             const renewal = await renewClaimFor(run, taskId, authz.sessionID, ctx, `worktree setup (${role})`)
+            const renewalNote = renewal.renewed ? "\nClaim lease renewed." : ""
             return {
-              content: `${role} worktree ready at: ${targetDir}\nBranch: ${branch}\nBase: ${startPoint}${
-                baselineRecorded ? "\nClaim baseline recorded (side-effect fingerprint)." : ""
-              }${renewal.renewed ? "\nClaim lease renewed." : ""}`,
+              content: `${role} worktree ready at: ${targetDir}\nBranch: ${branch}\nBase: ${startPoint}${baselineRecorded ? "\nClaim baseline recorded (side-effect fingerprint)." : ""}${renewalNote}`,
               worktreePath: targetDir,
               branch,
               baseBranch: startPoint,
@@ -14723,7 +14979,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           if (blockingClaims.length) {
             return {
               content: `refused: cleanup is blocked by claim(s) that are not stale: ${blockingClaims
-                .map((entry) => `${clean(entry.id, 64)} (${entry.claim!.by}, state=${entry.claimState} until ${entry.claim!.leaseUntil})`)
+                .map((entry) => clean(entry.id, 64) + " (" + entry.claim!.by + ", state=" + entry.claimState + " until " + entry.claim!.leaseUntil + ")")
                 .join(", ")}. Wait for release, or use teamwork_recover to release/requeue explicitly. Nothing was removed.`,
               refused: "LIVE_CLAIM",
               liveClaims: blockingClaims.map((entry) => ({
@@ -14814,14 +15070,19 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         if (!probe.ready) {
           // A7: give the operator an actionable PREREQUISITES.md at the repo root.
           const prereqWritten = writePrerequisitesSafe(root, lemmaPrerequisitesBody(probe))
+          const prereqNote = prereqWritten ? "\nPrerequisites recorded at " + join(root, "PREREQUISITES.md") + "." : ""
           return {
-            content: `${formatMissingToolchainRefusal(probe)}${prereqWritten ? `\nPrerequisites recorded at ${join(root, "PREREQUISITES.md")}.` : ""}`,
+            content: `${formatMissingToolchainRefusal(probe)}${prereqNote}`,
             ...probe,
           }
         }
         const doctor = probe.leap.doctor
         const doctorText = doctor
-          ? `; leap doctor ${doctor.status}${doctor.failedChecks?.length ? ` [failed: ${doctor.failedChecks.slice(0, 8).join(", ")}]` : ""}${doctor.warning ? ` — ${clean(doctor.warning, 240)}` : ""}${doctor.output ? ` (${cleanBlock(doctor.output, 240).trim().replace(/\s+/g, " ")})` : ""}`
+          ? "; leap doctor " +
+            doctor.status +
+            (doctor.failedChecks?.length ? " [failed: " + doctor.failedChecks.slice(0, 8).join(", ") + "]" : "") +
+            (doctor.warning ? " — " + clean(doctor.warning, 240) : "") +
+            (doctor.output ? " (" + cleanBlock(doctor.output, 240).trim().replace(/\s+/g, " ") + ")" : "")
           : ""
         return {
           content: `LEMMA toolchain READY: lean (${probe.lean.version}), lake (${probe.lake.version}), ${probe.leap.name} (${probe.leap.version})${doctorText}.`,
@@ -14957,7 +15218,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           const res = mutateLemmaNode(run, {
             action,
             lemmaId: String(input?.lemmaId ?? ""),
-            parentId: input?.parentId === undefined ? undefined : input.parentId === null ? null : String(input.parentId),
+            parentId: normalizeParentId(input?.parentId),
             statement: typeof input?.statement === "string" ? input.statement : undefined,
             declaration: typeof input?.declaration === "string" ? input.declaration : undefined,
             status: typeof input?.status === "string" ? input.status : undefined,
@@ -15035,13 +15296,13 @@ export async function registerTeamworkHooks(ctx: any, root: string) {
   // Fail-closed: if the permission API is unavailable we refuse to load rather
   // than silently dropping the read-only guardrail.
   if (typeof ctx?.permission?.hook !== "function") {
-    throw new Error("teamwork: permission API unavailable — refusing to load without the read-only guardrail")
+    throw new TypeError("teamwork: permission API unavailable — refusing to load without the read-only guardrail")
   }
 
   // Read-only guarantee for critic/verifier/security-auditor agents, enforced in code.
   await ctx.permission.hook("evaluate", (event: any) => {
     const deny = READ_ONLY_ACTIONS[event.agent]
-    if (deny && deny.has(event.action)) {
+    if (deny?.has(event.action)) {
       event.effect = "deny"
       event.message = `${event.agent} is restricted during a Teamwork run (${event.action} denied).`
       return

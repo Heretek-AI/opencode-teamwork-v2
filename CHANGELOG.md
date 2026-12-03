@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2026-12-03
+
+### Fixed
+
+- **Fallow + SonarCloud cleanup (no behavior change):**
+  - Fallow dead-code: 102 unused type exports un-exported across
+    `plugins/opencode-teamwork/` (`auth`, `handoff`, `strict`, `victory`,
+    `locks`, `authorize`, `lemma`, `tournament`, `document-review`) and
+    `tests/runtime/harness/*` — now 0 issues. Internal-only types keep their
+    definitions; only the `export` keyword was removed.
+  - Fallow dupes: 181 → 141 clone groups. Eliminated the 7
+    `lib/export.mjs` ↔ `lib/timeline.mjs` groups via the new shared
+    zero-dependency `lib/run-common.mjs`, plus internal clones in
+    `lib/security.mjs`, `lib/locks-doctor.mjs`, `lib/approve.mjs`,
+    `lib/verify.mjs`, and shared test fixtures via the new
+    `scripts/test-helpers.mjs`. Cross-lane clones (e.g.
+    `lib/verify.mjs` ↔ `plugins/opencode-teamwork/tools.ts`) are deferred to
+    a follow-up.
+  - Fallow health criticals: 366 → 315 (max cognitive 1358 → 1331) via
+    guard clauses, lookup tables, and extracted helpers. Two intentional
+    behavior adjustments, both commented: `sanitizeHandoffText` serializes
+    objects via JSON instead of `"[object Object]"`, and `cleanId`
+    fail-closes to `""` for non-primitives.
+  - Sonar: fixed S3776/S3358/S4624/S6582 families and others across
+    `plugins/`, `lib/`, `scripts/`, and `tests/`; `S9382` (sequential awaits
+    in `scripts/test-*.mjs`) and `S1313` (SSRF blocklist in `url-guard.mjs`)
+    remain intentionally excluded per `sonar-project.properties`.
+  - Full gate green: `npm test`, `test:agy-parity` 156/156, OpenCode 2.4.4
+    checkout contract 5/5, `npm pack --dry-run` (119 files), runtime
+    `bun test` 120 pass / 1 skip / 0 fail.
+
 ## [0.21.0] - 2026-12-03
 
 ### Added

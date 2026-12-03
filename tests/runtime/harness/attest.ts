@@ -17,7 +17,7 @@ export const ATTESTATION_ENV_KEY_ID = "OPENCODE_TEAMWORK_ATTESTATION_KEY_ID"
 export const ATTESTATION_ENV_ISSUER = "OPENCODE_TEAMWORK_ATTESTATION_ISSUER"
 export const ATTESTATION_ISSUER = "https://ci.example.invalid/issuer"
 
-export interface AttestationKeys {
+interface AttestationKeys {
   readonly publicKey: string
   readonly privateKey: string
   readonly keyId: string
@@ -40,7 +40,7 @@ export async function makeAttestationKeys(): Promise<AttestationKeys> {
   }
 }
 
-export interface AttestationOptions {
+interface AttestationOptions {
   readonly taskId?: string
   readonly keys?: AttestationKeys
   readonly planHash?: string
@@ -50,7 +50,7 @@ export interface AttestationOptions {
   readonly nonce?: string
 }
 
-export interface AttestationResult {
+interface AttestationResult {
   readonly artifact: any
   readonly payload: any
   readonly path: string

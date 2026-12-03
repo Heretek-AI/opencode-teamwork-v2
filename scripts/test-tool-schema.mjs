@@ -9,6 +9,7 @@
 // Run: node scripts/test-tool-schema.mjs (part of `npm test`).
 
 import assert from "node:assert"
+import { compareStrings } from "./test-helpers.mjs"
 import { SUPPORTED_KEYWORDS, isStrictInput, strictInput } from "../plugins/opencode-teamwork/tool-schema.mjs"
 
 let passed = 0
@@ -221,7 +222,7 @@ check("host-repair independence: unknown keys are rejected even without patternP
   const wrapped = strictInput(plain)
   // Both non-enumerable guards exist and are invisible to JSON serialization.
   assert.deepStrictEqual(
-    Object.keys(plain).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    Object.keys(plain).sort(compareStrings),
     ["additionalProperties", "properties", "type"],
   )
   assert.ok("patternProperties" in plain && "allOf" in plain)
