@@ -33,8 +33,8 @@ sqlite3 "file:$HOME/.local/share/opencode/opencode.db?mode=ro" \
 
 Results:
 
-- `opencode v2.3.2`; data dir `/home/john/.local/share/opencode`; DB
-  `/home/john/.local/share/opencode/opencode.db`. **OBSERVED**
+- `opencode v2.3.2`; data dir `~/.local/share/opencode`; DB
+  `~/.local/share/opencode/opencode.db`. **OBSERVED**
 - DB mode `-rw------- john:john`, 13,349,199,872 bytes; `-wal` and `-shm` are
   also `john:john`. **OBSERVED**
 - Tables include `kv`, `permission`, `session`, `message`, `part`, `blob`,

@@ -1,6 +1,6 @@
 // L1–L3 OpenCode 2.4.1 Runtime Behavioral Parity & Security Regression Suite.
 //
-// Covers A1–A9 (/home/john/.local/bin/agy 1.5.17 parity) and M1 (URL/FS/DB/path
+// Covers A1–A9 (agy 1.5.17 parity) and M1 (URL/FS/DB/path
 // security regressions) across all 4 tiers:
 //   - Tier 1: Feature Coverage (happy paths)
 //   - Tier 2: Boundary & Corner Cases

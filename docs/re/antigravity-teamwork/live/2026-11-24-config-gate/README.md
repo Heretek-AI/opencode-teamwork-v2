@@ -30,7 +30,7 @@ Conversation ids, the workspace and the binary path are replaced consistently. N
 
 | Original pattern | Replacement |
 |---|---|
-| the binary path `/home/john/.local/bin/agy` | `<binary>` |
+| the binary path `<binary>` | `<binary>` |
 | the T conversation id | `<conversation-T>` |
 | the C1 conversation id | `<conversation-C1>` |
 | the C2 conversation id | `<conversation-C2>` |

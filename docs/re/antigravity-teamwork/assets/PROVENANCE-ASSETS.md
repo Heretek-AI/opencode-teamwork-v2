@@ -13,7 +13,7 @@
 
 ## Source and Capture [OBSERVED]
 
-- Absolute source path: `/home/john/.gemini/antigravity-cli/builtin` (the CLI's app-data directory is `~/.gemini/antigravity-cli`).
+- Absolute source path: `~/.gemini/antigravity-cli/builtin` (the CLI's app-data directory is `~/.gemini/antigravity-cli`).
 - Capture date: 2026-11-21 (UTC), from the local installation on this machine.
 - CLI version at capture time: `1.5.14` (`agy --version`).
 
@@ -21,13 +21,13 @@
 
 The fixture tree was produced by the exact binary analysed in `00-artifact-identity.md`, not by a different build:
 
-- Installed binary `/home/john/.local/bin/agy` **on 2026-11-21**: 273,240,776 bytes; SHA-256 `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94`.
+- Installed binary `<binary>` **on 2026-11-21**: 273,240,776 bytes; SHA-256 `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94`.
 - Analysed artifact, re-extracted from the archived tarball to `/tmp/opencode/ver-fix-1.5.14/antigravity`: 273,240,776 bytes; same SHA-256.
 - `cmp` against that 1.5.14 copy exits 0. (The old working path `/tmp/opencode/antigravity-re/antigravity` no longer exists; the archive `~/Downloads/cli_linux_x64.tar.gz` is the durable copy.)
 
 ### Version fork (2026-11-23, extended 2026-11-24) [OBSERVED]
 
-The installed CLI was **1.5.15** on 2026-11-23 — `/home/john/.local/bin/agy`, 273,879,752 bytes, SHA-256 `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d`, since replaced. Its materialised builtin tree differed from this capture:
+The installed CLI was **1.5.15** on 2026-11-23 — `<binary>`, 273,879,752 bytes, SHA-256 `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d`, since replaced. Its materialised builtin tree differed from this capture:
 
 - `.checksum` was `builtin:930df4a72b3ebb9547221dbd601535185717e8e73bac68ca96713e69832d3aaa` (vs this capture's `builtin:f46b8917…`).
 - Five `plugins/swarm/sidecars/swarm_board/` files differed: `app.js`, `board_cache.mjs`, `hive.js`, `main.mjs`, `README.md`.
