@@ -31,7 +31,7 @@ The transcripts cited are the **parent** (`<appDataDir>/brain/<top-level>/.syste
 | Field | Default-model run | flash-low run | Label |
 |---|---|---|---|
 | CLI | `agy` **1.5.15** | same | OBSERVED at run time — `agy --version` reported 1.5.15 then; server logs `cli-20261123_104212.log:3`, `_105147.log:3`, `_105431.log:3`, `_110054.log:3` = `Language server version: 1.5.15`. The installed binary is now **1.5.16**, so `agy --version` today does **not** name these runs |
-| Binary | `7b004d26…41fa2d` (273,879,752 B) | same | OBSERVED at run time — `sha256sum` / `stat` on `/home/john/.local/bin/agy`; the file has since been replaced and no copy remains to re-hash |
+| Binary | `7b004d26…41fa2d` (273,879,752 B) | same | OBSERVED at run time — `sha256sum` / `stat` on `<binary>`; the file has since been replaced and no copy remains to re-hash |
 | Control probe (separate, earlier) | `agy` **1.5.14**, `37873b80…97d8c94` | — | OBSERVED at run time — `<capture>/probe.meta` (lost with the capture); **cross-version control**, not these runs' identity (§8.2) |
 | Host | Linux x86-64, UTC−05:00 local | same | OBSERVED — `<capture>/probe.meta` line 4; server-log timestamps are UTC−05:00 |
 | Top-level conversation | `84b1064f-61b5-4c8b-8561-a4f037299bb2` | `62ca5ebf-e58b-459b-b264-ac48451582dd` | OBSERVED — `<capture>/interview*.stream.jsonl` `init` |
@@ -469,7 +469,7 @@ for f in cli-20261123_104212.log cli-20261123_105147.log \
          cli-20261123_105431.log cli-20261123_110054.log; do
   sed -n '3p' ~/.gemini/antigravity-cli/log/$f; done              # all 1.5.15 — the runs' processes
 agy --version                                                     # 1.5.16 today, NOT these runs
-sha256sum /home/john/.local/bin/agy                               # 05245f43… (1.5.16)
+sha256sum <binary>                               # 05245f43… (1.5.16)
 sha256sum ~/Downloads/cli_linux_x64.tar.gz                        # d5838632… (1.5.14 archive)
 # the runs' recorded 1.5.15 hash (7b004d26…41fa2d) has no file on disk to re-hash
 

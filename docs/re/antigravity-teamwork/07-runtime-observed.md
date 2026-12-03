@@ -12,7 +12,7 @@ The executed binary is **byte-identical** to the artifact analysed throughout th
 
 | Check | Installed CLI | Analysed copy (`00-artifact-identity.md`) | Result |
 |---|---|---|---|
-| Path | `/home/john/.local/bin/agy` | `/tmp/opencode/antigravity-re/antigravity` | different files, different inodes |
+| Path | `<binary>` | `/tmp/opencode/antigravity-re/antigravity` | different files, different inodes |
 | Size | 273,240,776 bytes | 273,240,776 bytes | equal [OBSERVED] |
 | SHA-256 | `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94` | `37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94` | equal [OBSERVED] |
 | Build ID (`.note.gnu.build-id`) | `e91180c5c4c28f0207cfcfbbe3a26508` | `e91180c5c4c28f0207cfcfbbe3a26508` | equal [OBSERVED] |
@@ -21,7 +21,7 @@ The executed binary is **byte-identical** to the artifact analysed throughout th
 
 Additional provenance, measured for this document without executing the binary:
 
-- `file /home/john/.local/bin/agy` → `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, BuildID[md5/uuid]=e91180c5c4c28f0207cfcfbbe3a26508, stripped`. [OBSERVED]
+- `file <binary>` → `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, BuildID[md5/uuid]=e91180c5c4c28f0207cfcfbbe3a26508, stripped`. [OBSERVED]
 - The two files have different mtimes (2026-11-21 14:22 vs 01:24) and different inodes; only their contents are identical. [OBSERVED]
 - Version reported by the CLI: `1.5.14` [OBSERVED], corroborated independently in the runtime log: `Language server version: 1.5.14` (`agy-run.log:3`, `agy2.log:3`).
 
@@ -34,10 +34,10 @@ Additional provenance, measured for this document without executing the binary:
 | Item | Value | Label |
 |---|---|---|
 | Host | Fedora Linux 46 (KDE Plasma Desktop Edition Prerelease), kernel `7.4.0-0.rc3.261119g4405c18c95d2.29.fc46.x86_64`, x86-64, 32 logical CPUs, 62 GiB RAM | OBSERVED |
-| CLI | `/home/john/.local/bin/agy`, version `1.5.14` | OBSERVED |
+| CLI | `<binary>`, version `1.5.14` | OBSERVED |
 | Surface | Headless **print mode** (`-p`); the TUI was not used. A `/teamwork-preview` prompt is recognised and dispatches a `teamwork` subagent (§3.5) | OBSERVED |
 | Workspace | `/tmp/opencode/agy-lab` (created empty for the attempts); log records `workspaceDirs=[/tmp/opencode/agy-lab]` (`agy-run.log:50`, `agy2.log:48`) | OBSERVED |
-| CLI app-data directory | `/home/john/.gemini/antigravity-cli` (`agy-run.log:49`); this is *not* `~/.config/antigravity` | OBSERVED |
+| CLI app-data directory | `~/.gemini/antigravity-cli` (`agy-run.log:49`); this is *not* `~/.config/antigravity` | OBSERVED |
 | Antigravity config directory | `~/.config/antigravity/` contained exactly one file, `credential-user-scope` (17 bytes, mode `0600`); the log also names a secret-storage path `~/.config/antigravity/plugin-secrets.json` (`agy-run.log:14`) that did not exist at inspection time | OBSERVED |
 | Authentication | Consumer Google account, keyring token; email redacted here. Log: `keyringAuth: loaded token … expired=false` (`agy-run.log:74`), `applyAuthResult: … authMethod=consumer` (`agy-run.log:76`) | OBSERVED |
 | Default model when `--model` is omitted | Resolved label `"Gemini 4 Argon (Medium)"` (`agy-run.log:83`, `agy2.log:82`) — the CLI default, not evidence about the `/teamwork` default | OBSERVED |
@@ -177,7 +177,7 @@ The session reached a real model turn and returned a provider quota error (O4), 
 
 `~/.config/antigravity/` contained only `credential-user-scope` at inspection time. [OBSERVED] Two adjacent filesystem facts, stated so they are not mistaken for materialisation:
 
-- The log declares `Using file-based secret storage at /home/john/.config/antigravity/plugin-secrets.json` (`agy-run.log:14`), but no such file existed in the directory listing afterwards. Whether the declaration names a path used only when a secret is written is `UNKNOWN`; nothing was written during these attempts. [OBSERVED absence; UNKNOWN cause]
+- The log declares `Using file-based secret storage at ~/.config/antigravity/plugin-secrets.json` (`agy-run.log:14`), but no such file existed in the directory listing afterwards. Whether the declaration names a path used only when a secret is written is `UNKNOWN`; nothing was written during these attempts. [OBSERVED absence; UNKNOWN cause]
 - The CLI's actual app-data tree is `~/.gemini/antigravity-cli`, and it contains a `builtin/` directory with materialised skills (`native_swarm`, `swarm_monitor`, `swarm_pane`, `agy-customizations`, …). Its mtime is **14:32**, more than four hours before these attempts (18:36–18:48), so it pre-existed and nothing in it was created by these runs; no `teamwork` payload was found in it. [OBSERVED] `~/.config/antigravity/` is therefore not the materialisation target — the app-data directory is. [INFERRED]
 
 ---

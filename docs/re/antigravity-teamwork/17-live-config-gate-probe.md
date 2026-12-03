@@ -8,7 +8,7 @@ Confidence labels follow [`PROVENANCE.md`](PROVENANCE.md). One placeholder is us
 
 | Placeholder | Resolves to |
 |---|---|
-| `<binary>` | the installed CLI, `/home/john/.local/bin/agy`; not re-run or re-copied in this pass, only hashed and `stat`ed |
+| `<binary>` | the installed CLI; not re-run or re-copied in this pass, only hashed and `stat`ed |
 
 ---
 
@@ -212,7 +212,7 @@ Every quoted artifact is reproduced, redacted, in [`live/2026-11-24-config-gate/
 
 ```sh
 bundle=docs/re/antigravity-teamwork/live/2026-11-24-config-gate
-binary=/home/john/.local/bin/agy
+binary="<binary>"
 
 # bundle integrity (five evidence files; README excluded by rule)
 (cd "$bundle" && sha256sum -c MANIFEST.sha256)                 # all OK

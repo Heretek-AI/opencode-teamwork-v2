@@ -21,6 +21,8 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # The package has no dependencies; the suites use Node built-ins only.
       # Node 24 strips TypeScript in the imported plugin/test modules.

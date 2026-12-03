@@ -29,7 +29,7 @@ Three transcripts are cited: the **parent** (`<appDataDir>/brain/c9bb22c0-05b0-4
 | Field | Value | Label |
 |---|---|---|
 | CLI | `agy` **1.5.15** | OBSERVED at run time — `agy --version` reported 1.5.15 then; the run's server log `~/.gemini/antigravity-cli/log/cli-20261123_073544.log:3` reads `Language server version: 1.5.15`. The installed binary is now **1.5.16**, so `agy --version` today does **not** name this run |
-| Binary | SHA-256 `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d`, 273,879,752 bytes | OBSERVED at run time — `sha256sum` / `stat` on `/home/john/.local/bin/agy`. That file has since been replaced; no copy remains to re-hash, so the value is recorded, not re-verified |
+| Binary | SHA-256 `7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d`, 273,879,752 bytes | OBSERVED at run time — `sha256sum` / `stat` on `<binary>`. That file has since been replaced; no copy remains to re-hash, so the value is recorded, not re-verified |
 | Control probe (separate, earlier) | `agy` **1.5.14**, SHA-256 `37873b80…97d8c94` | OBSERVED at run time — `<capture>/probe.meta` lines 2–3, written `2026-11-23T12:32:36Z` (the file is lost with the capture). This is a **cross-version** control on the previous binary, **not** the LEMMA run's identity (§8.3) |
 | Host | Linux x86-64 (`fc46` kernel), UTC−05:00 local | OBSERVED — `<capture>/probe.meta` line 4; unchanged across the upgrade, and the run's server log timestamps are UTC−05:00 |
 | Top-level conversation | `c9bb22c0-05b0-4674-a348-1c06fdf7ed91` | OBSERVED — `<capture>/lemma.stream.jsonl` `init`; parent transcript |
@@ -381,7 +381,7 @@ state=$HOME/.gemini/antigravity-cli/scratch/teamwork/9461e3b4-2958-43d9-80fd-685
 sed -n '3p' ~/.gemini/antigravity-cli/log/cli-20261123_073544.log   # 1.5.15 — the run's process
 sed -n '3p' ~/.gemini/antigravity-cli/log/cli-20261123_073238.log   # 1.5.14 — control probe
 agy --version                                                       # 1.5.16 today, NOT the run
-sha256sum /home/john/.local/bin/agy                                 # 05245f43… (1.5.16)
+sha256sum <binary>                                 # 05245f43… (1.5.16)
 sha256sum ~/Downloads/cli_linux_x64.tar.gz                          # d5838632… (1.5.14 archive)
 # the run's recorded 1.5.15 hash (7b004d26…41fa2d) has no file on disk to re-hash
 

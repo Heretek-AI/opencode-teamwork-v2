@@ -1,7 +1,7 @@
 <!--
 PROVENANCE — Antigravity sentinel/orchestrator system prompt (verbatim)
 
-Source artifact   : 1.5.14 — re-extracted from /home/john/Downloads/cli_linux_x64.tar.gz
+Source artifact   : 1.5.14 — re-extracted from <capture>/cli_linux_x64.tar.gz
                     (the 2026-11-23 working path /tmp/opencode/ver-fix-1.5.14/ is gone; re-extract
                     to any scratch directory — the archive is the durable copy)
 Artifact size     : 273,240,776 bytes (stripped ELF)
@@ -15,7 +15,7 @@ Byte range used   : 1.5.14  start offset 113241709 (1-based file offset of the l
                     (= slice offsets 0..36481 of the raw extraction, identical in all three builds)
 Extraction method : tail -c +113241709 antigravity | head -c 36482 > sentinel.prompt   (1.5.14)
                     tail -c +113300479 <1.5.15 binary> | head -c 36482 > sentinel.prompt   (1.5.15)
-                    tail -c +113868721 /home/john/.local/bin/agy | head -c 36482 > sentinel.prompt   (1.5.16)
+                    tail -c +113868721 <binary> | head -c 36482 > sentinel.prompt   (1.5.16)
 Date              : 2026-11-21 (1.5.14 capture); 2026-11-23 (1.5.15 re-verification);
                     2026-11-24 (1.5.16 re-verification)
 
