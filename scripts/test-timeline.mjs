@@ -21,24 +21,17 @@ import { fileURLToPath } from "node:url"
 import { spawnSync, execFileSync } from "node:child_process"
 import assert from "node:assert"
 import { runFifoProbe } from "./test-fifo.mjs"
+import { compareStrings as cmp, hermeticEnv, makeRoot, runDirOf, writeJson } from "./test-helpers.mjs"
 
 // Sonar S6324: build ESC without embedding a control character in a regex literal.
-const ESC_CHAR = String.fromCharCode(27)
+const ESC_CHAR = String.fromCodePoint(27)
 
 const here = dirname(fileURLToPath(import.meta.url))
 const cliPath = join(here, "..", "bin", "opencode-teamwork.mjs")
 const ESC = "\u001b["
 
 // Root temp dir for this run; every fixture lives under it and it is removed in the end.
-const testDir = mkdtempSync(join(tmpdir(), "teamwork-timeline-test-"))
-
-// An empty HOME: any accidental read of ~/.config/opencode finds nothing.
-const emptyHome = mkdtempSync(join(testDir, "home-"))
-
-// Keep the in-process environment hermetic too.
-process.env.HOME = emptyHome
-process.env.USERPROFILE = emptyHome
-process.env.XDG_CONFIG_HOME = join(emptyHome, ".config")
+const { testDir, emptyHome } = hermeticEnv("teamwork-timeline-test-")
 
 const SESSION = "20261018-100000-tl01"
 const SESSION_TWO = "20261018-110000-tl02"
@@ -55,26 +48,13 @@ async function check(name, fn) {
     console.log(`✓ ${name}`)
   } catch (err) {
     failed++
-    console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
+    console.error(`✗ ${name}\n    ${err?.message ?? err}`)
   }
-}
-
-function makeRoot() {
-  return mkdtempSync(join(testDir, "root-"))
 }
 
 // A unique path under testDir for a sibling/outside fixture (never collides).
 let fixtureSeq = 0
 const uniq = (label) => join(testDir, `${label}-${++fixtureSeq}`)
-
-function runDirOf(root, id) {
-  return join(root, ".opencode", "teamwork", id)
-}
-
-function writeJson(file, value) {
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(value, null, 2) + "\n")
-}
 
 // ---------------------------------------------------------------- fixtures
 
@@ -133,7 +113,7 @@ const COSTS = {
  * Pass `null` for any file to omit it (an explicit `undefined` would take the default).
  */
 function makeRun({ id = SESSION, events = null, state = STATE, plan = PLAN, costs = COSTS, reports = {} } = {}) {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const dir = runDirOf(root, id)
   mkdirSync(dir, { recursive: true })
   if (events !== null) {
@@ -163,8 +143,6 @@ const TIMELINE_KEYS = [
   "startedAt", "endedAt", "durationMs", "tasks", "unattributed", "totals",
 ]
 const TOTALS_KEYS = ["tasks", "passed", "failed", "blocked", "totalRounds", "spentUsd", "tokens"]
-
-const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 
 function assertApprox(actual, expected, msg) {
   assert(
@@ -315,7 +293,7 @@ await check("derived mode: totals still come from state.json", () => {
 // ==========================================
 
 await check("no fabrication: hand-carried startedAt/durationMs in state.json are ignored", () => {
-  const forged = JSON.parse(JSON.stringify(STATE))
+  const forged = structuredClone(STATE)
   forged.startedAt = "2020-01-01T00:00:00.000Z"
   forged.durationMs = 987654321
   forged.tasks.alpha.startedAt = "2020-01-01T00:00:00.000Z"
@@ -370,7 +348,7 @@ await check("corrupt tolerance: a file of pure garbage falls back to derived mod
 })
 
 await check("missing run dir yields a well-formed empty timeline (no throw)", () => {
-  const t = buildTimeline(makeRoot(), "20261018-999999-none")
+  const t = buildTimeline(makeRoot(testDir), "20261018-999999-none")
   assertShape(t)
   assert.deepStrictEqual(t.tasks, [])
   assert.strictEqual(t.durationMs, 0)
@@ -385,7 +363,7 @@ await check("missing state.json yields a well-formed timeline with no tasks (no 
 })
 
 await check("no runs at all yields a well-formed empty timeline (no throw)", () => {
-  const t = buildTimeline(makeRoot())
+  const t = buildTimeline(makeRoot(testDir))
   assertShape(t)
   assert.deepStrictEqual(t.tasks, [])
 })
@@ -648,7 +626,7 @@ await check("CLI: a missing session exits 1 and explains on stderr", () => {
 })
 
 await check("CLI: no runs at all exits 1", () => {
-  const res = runCli(["timeline"], makeRoot())
+  const res = runCli(["timeline"], makeRoot(testDir))
   assert.strictEqual(res.status, 1, `no runs must exit 1, got ${res.status}`)
 })
 
@@ -804,7 +782,7 @@ await check("R6.6 (2r): a dangling symlinked events.jsonl is not read by buildTi
 
 for (const where of ["outside", "inside"]) {
   await check(`R6.6 (3r): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by buildTimeline`, () => {
-    const root = makeRoot()
+    const root = makeRoot(testDir)
     // "outside" points at a sibling tree; "inside" points at a directory within the project.
     const target = where === "outside" ? uniq("outside-runs") : join(root, "elsewhere")
     const outDir = join(target, SESSION)
@@ -846,7 +824,7 @@ await check("R6.6 (5): hostile task ids cannot read a report outside their own s
   for (const id of hostile) {
     const task = taskOf(t, id)
     assert.strictEqual(task.passedAtRound, null, `task ${JSON.stringify(id)} must not read a report`)
-    assert(task.note && task.note.includes("failed validation"), `task ${JSON.stringify(id)} must say why it was not read`)
+    assert(task.note?.includes("failed validation"), `task ${JSON.stringify(id)} must say why it was not read`)
   }
 })
 
@@ -922,7 +900,7 @@ async function engineTools(root) {
 
 /** A project root holding one engine-writable run (state with alpha pending, plan with alpha). */
 function engineRun() {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const dir = runDirOf(root, SESSION)
   mkdirSync(dir, { recursive: true })
   writeJson(join(dir, "state.json"), { sessionId: SESSION, rootSessionId: "ses_timeline_root", phase: "DISPATCH", tasks: { alpha: { status: "pending", round: 0 } } })
@@ -967,7 +945,7 @@ await check("R6.6 (2): a DANGLING symlinked events.jsonl is refused; no target i
 
 for (const where of ["outside", "inside"]) {
   await check(`R6.6 (3e): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by the engine`, async () => {
-    const root = makeRoot()
+    const root = makeRoot(testDir)
     const target = where === "outside" ? uniq("outside-engine-runs") : join(root, "elsewhere")
     const outDir = join(target, SESSION)
     mkdirSync(outDir, { recursive: true })
@@ -1099,7 +1077,7 @@ await check("document-review: buildTimeline and renderTimeline handle seg-01/seg
     byTask: { "seg-01": 0.06, "doc-synthesis": 0.08 },
     byTaskTokens: {},
   }
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const dir = runDirOf(root, docSession)
   mkdirSync(join(dir, "document-review", "segments", "seg-01"), { recursive: true })
   writeFileSync(join(dir, "events.jsonl"), docEvents.map((e) => JSON.stringify(e)).join("\n") + "\n")
@@ -1176,7 +1154,7 @@ await check("LEMMA: buildTimeline & renderTimeline surface lemma/manifest.json a
 await check("tournament: completed and cancelled runs surface tournament summary without breaking non-tournament TIMELINE_KEYS", () => {
   assertShape(eventsTimeline)
 
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const sid = "20261018-120000-tour"
   const dir = runDirOf(root, sid)
   writeJson(join(dir, "state.json"), { version: 1, sessionId: sid, phase: "PRESENT_PARTIAL", tasks: {}, updatedAt: "2026-10-18T12:05:00.000Z" })
@@ -1221,7 +1199,7 @@ await check("tournament: completed and cancelled runs surface tournament summary
 })
 
 await check("tournament: symlinked tournament/ dir is refused with diagnostic warning", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const sid = "20261018-120100-tsym"
   const dir = runDirOf(root, sid)
   const outside = uniq("outside-tour")

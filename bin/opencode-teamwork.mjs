@@ -14,7 +14,6 @@ import {
   PACKAGE_NAME,
   TEAM_AGENTS,
   resolveConfigDir,
-  readModelMap,
   readRawModelMap,
   writeModelMap,
   installAgents,
@@ -131,170 +130,94 @@ Options:
   -h, --help             Show this help
 `
 
+// Boolean CLI flags: token -> [option key, value]. `--html` resets Markdown.
+const BOOLEAN_FLAGS = new Map([
+  ["-y", ["yes", true]],
+  ["--yes", ["yes", true]],
+  ["--no-register", ["register", false]],
+  ["--dry-run", ["dryRun", true]],
+  ["--refresh", ["refresh", true]],
+  ["--json", ["json", true]],
+  ["--no-color", ["noColor", true]],
+  ["--force", ["force", true]],
+  ["--confirm", ["confirm", true]],
+  ["--security", ["security", true]],
+  ["--locks", ["locks", true]],
+  ["--require-git", ["requireGit", true]],
+  ["--allow-unsigned", ["allowUnsigned", true]],
+  ["--fail-on-warning", ["failOnWarning", true]],
+  ["--rerun", ["rerun", true]],
+  ["--keep-worktree", ["keepWorktree", true]],
+  ["--require-oidc", ["requireOidcToken", true]],
+  ["--html", ["markdown", false]],
+  ["-m", ["markdown", true]],
+  ["--markdown", ["markdown", true]],
+  ["-h", ["help", true]],
+  ["--help", ["help", true]],
+])
+
+// Value CLI flags: token -> option key taking the next argv word ("" when
+// missing; "" is rejected by exportCommand, "-" means stdout for -o).
+const VALUE_FLAGS = new Map([
+  ["--config-dir", "configDir"],
+  ["--reason", "reason"],
+  ["--unlock", "unlock"],
+  ["--run-dir", "runDir"],
+  ["--public-key", "publicKey"],
+  ["--key-id", "keyId"],
+  ["--hmac-key", "hmacKey"],
+  ["--hmac-key-id", "hmacKeyId"],
+  ["--repo", "repo"],
+  ["--timeout", "timeout"],
+  ["--witness-public-key", "witnessPublicKey"],
+  ["--witness-key-id", "witnessKeyId"],
+  ["--witness-receipt", "witnessReceipt"],
+  ["--attestation-public-key", "attestationPublicKey"],
+  ["--attestation-key-id", "attestationKeyId"],
+  ["--attestation-issuer", "attestationIssuer"],
+  ["--oidc-jwks", "oidcJwks"],
+  ["--fetch-jwks", "fetchJwks"],
+  ["--expected-repo", "attestationRepository"],
+  ["--expected-ref", "attestationRef"],
+  ["--expected-audience", "attestationAudience"],
+  ["-o", "output"],
+  ["--output", "output"],
+])
+
+function parseModelAssignment(options, pair) {
+  const eq = pair.indexOf("=")
+  if (eq > 0) options.assignments[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim()
+  else console.warn(`Ignoring malformed --model "${pair}" (expected id=provider/model)`)
+}
+
 function parseArgs(argv) {
   const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, configDir: undefined, session: undefined, json: false, noColor: false, help: false, markdown: false, output: undefined, security: false, requireHardened: false, runDir: undefined, publicKey: undefined, keyId: undefined, hmacKey: undefined, hmacKeyId: undefined, repo: undefined, requireIndex: undefined, requireGit: false, allowUnsigned: false, failOnWarning: false, witnessPublicKey: undefined, witnessKeyId: undefined, witnessReceipt: undefined, attestationPublicKey: undefined, attestationKeyId: undefined, attestationIssuer: undefined }
   const rest = [...argv]
   options.command = rest.shift()
   while (rest.length) {
     const arg = rest.shift()
-    switch (arg) {
-      case "-y":
-      case "--yes":
-        options.yes = true
-        break
-      case "--all":
-        options.all = rest.shift() || true
-        break
-      case "--session":
-        options.session = rest.shift()
-        break
-      case "--model": {
-        const pair = rest.shift() || ""
-        const eq = pair.indexOf("=")
-        if (eq > 0) options.assignments[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim()
-        else console.warn(`Ignoring malformed --model "${pair}" (expected id=provider/model)`)
-        break
-      }
-      case "--no-register":
-        options.register = false
-        break
-      case "--config-dir":
-        options.configDir = rest.shift()
-        break
-      case "--dry-run":
-        options.dryRun = true
-        break
-      case "--refresh":
-        options.refresh = true
-        break
-      case "--json":
-        options.json = true
-        break
-      case "--no-color":
-        options.noColor = true
-        break
-      case "--force":
-        options.force = true
-        break
-      case "--reason":
-        options.reason = rest.shift() ?? ""
-        break
-      case "--security":
-        options.security = true
-        break
-      case "--locks":
-        options.locks = true
-        break
-      case "--unlock":
-        options.unlock = rest.shift() ?? ""
-        break
-      case "--confirm":
-        options.confirm = true
-        break
-      case "--require-hardened":
-        options.security = true
-        options.requireHardened = true
-        break
-      case "--run-dir":
-        options.runDir = rest.shift() ?? ""
-        break
-      case "--public-key":
-        options.publicKey = rest.shift() ?? ""
-        break
-      case "--key-id":
-        options.keyId = rest.shift() ?? ""
-        break
-      case "--hmac-key":
-        options.hmacKey = rest.shift() ?? ""
-        break
-      case "--hmac-key-id":
-        options.hmacKeyId = rest.shift() ?? ""
-        break
-      case "--repo":
-        options.repo = rest.shift() ?? ""
-        break
-      case "--require-index": {
-        const next = rest[0]
-        if (next !== undefined && !next.startsWith("-")) options.requireIndex = rest.shift()
-        else options.requireIndex = true
-        break
-      }
-      case "--require-git":
-        options.requireGit = true
-        break
-      case "--allow-unsigned":
-        options.allowUnsigned = true
-        break
-      case "--fail-on-warning":
-        options.failOnWarning = true
-        break
-      case "--rerun":
-        options.rerun = true
-        break
-      case "--timeout":
-        options.timeout = rest.shift() ?? ""
-        break
-      case "--keep-worktree":
-        options.keepWorktree = true
-        break
-      case "--witness-public-key":
-        options.witnessPublicKey = rest.shift() ?? ""
-        break
-      case "--witness-key-id":
-        options.witnessKeyId = rest.shift() ?? ""
-        break
-      case "--witness-receipt":
-        options.witnessReceipt = rest.shift() ?? ""
-        break
-      case "--attestation-public-key":
-        options.attestationPublicKey = rest.shift() ?? ""
-        break
-      case "--attestation-key-id":
-        options.attestationKeyId = rest.shift() ?? ""
-        break
-      case "--attestation-issuer":
-        options.attestationIssuer = rest.shift() ?? ""
-        break
-      case "--oidc-jwks":
-        options.oidcJwks = rest.shift() ?? ""
-        break
-      case "--fetch-jwks":
-        options.fetchJwks = rest.shift() ?? ""
-        break
-      case "--require-oidc":
-        options.requireOidcToken = true
-        break
-      case "--expected-repo":
-        options.attestationRepository = rest.shift() ?? ""
-        break
-      case "--expected-ref":
-        options.attestationRef = rest.shift() ?? ""
-        break
-      case "--expected-audience":
-        options.attestationAudience = rest.shift() ?? ""
-        break
-      case "--html":
-        options.markdown = false
-        break
-      case "-m":
-      case "--markdown":
-        options.markdown = true
-        break
-      case "-o":
-      case "--output":
-        // "" (missing value) is rejected by exportCommand; "-" means stdout.
-        options.output = rest.shift() ?? ""
-        break
-      case "-h":
-      case "--help":
-        options.help = true
-        break
-      default:
-        if (arg && !options.session && (options.command === "inspect" || options.command === "prune" || options.command === "timeline" || options.command === "export") && !arg.startsWith("-")) {
-          options.session = arg
-        } else if (arg) {
-          console.warn(`Ignoring unknown argument: ${arg}`)
-        }
+    if (BOOLEAN_FLAGS.has(arg)) {
+      const [key, value] = BOOLEAN_FLAGS.get(arg)
+      options[key] = value
+    } else if (VALUE_FLAGS.has(arg)) {
+      options[VALUE_FLAGS.get(arg)] = rest.shift() ?? ""
+    } else if (arg === "--session") {
+      options.session = rest.shift()
+    } else if (arg === "--all") {
+      options.all = rest.shift() || true
+    } else if (arg === "--model") {
+      parseModelAssignment(options, rest.shift() || "")
+    } else if (arg === "--require-index") {
+      const next = rest[0]
+      if (next !== undefined && !next.startsWith("-")) options.requireIndex = rest.shift()
+      else options.requireIndex = true
+    } else if (arg === "--require-hardened") {
+      options.security = true
+      options.requireHardened = true
+    } else if (arg && !options.session && (options.command === "inspect" || options.command === "prune" || options.command === "timeline" || options.command === "export") && !arg.startsWith("-")) {
+      options.session = arg
+    } else if (arg) {
+      console.warn(`Ignoring unknown argument: ${arg}`)
     }
   }
   return options
@@ -349,6 +272,18 @@ async function run(options, { register, init = false }) {
   printSummary(configDir, models, install, registration, { init })
 }
 
+function printAgentStatus(configDir, models) {
+  console.log("\nAgents:")
+  for (const agent of TEAM_AGENTS) {
+    const file = join(configDir, "agents", "team", agent.file)
+    const present = existsSync(file)
+    const model = present ? (readFileSync(file, "utf8").match(/^model:\s*(.+?)\s*$/m)?.[1] ?? "?") : "not installed"
+    const mismatch = models[agent.id] && models[agent.id] !== model && present ? `  (teamwork.json: ${models[agent.id]})` : ""
+    console.log(`  ${agent.id.padEnd(20)} ${present ? "ok " : "-- "} ${model}${mismatch}`)
+  }
+  console.log(`\nModel map  : ${modelMapPath(configDir)} (${existsSync(modelMapPath(configDir)) ? "present" : "not written"})`)
+}
+
 function status(options) {
   const configDir = resolveConfigDir(options.configDir)
   const hasMap = existsSync(modelMapPath(configDir))
@@ -365,14 +300,7 @@ function status(options) {
       console.log("Plugin     : (config not parsed)")
     }
   }
-  console.log("\nAgents:")
-  for (const agent of TEAM_AGENTS) {
-    const file = join(configDir, "agents", "team", agent.file)
-    const present = existsSync(file)
-    const model = present ? (readFileSync(file, "utf8").match(/^model:\s*(.+?)\s*$/m)?.[1] ?? "?") : "not installed"
-    console.log(`  ${agent.id.padEnd(20)} ${present ? "ok " : "-- "} ${model}${models[agent.id] && models[agent.id] !== model && present ? `  (teamwork.json: ${models[agent.id]})` : ""}`)
-  }
-  console.log(`\nModel map  : ${modelMapPath(configDir)} (${existsSync(modelMapPath(configDir)) ? "present" : "not written"})`)
+  printAgentStatus(configDir, models)
 }
 
 function runsCommand() {
@@ -395,7 +323,8 @@ function runsCommand() {
   console.log("-".repeat(106))
 
   for (const r of runs) {
-    const tasks = `${r.tasksPassed}/${r.tasksTotal}${r.tasksBlocked ? ` (${r.tasksBlocked} blk)` : ""}`
+    const blocked = r.tasksBlocked ? ` (${r.tasksBlocked} blk)` : ""
+    const tasks = `${r.tasksPassed}/${r.tasksTotal}${blocked}`
     const cost = `$${r.spentUsd} / $${r.budgetUsd}`
     console.log(
       r.sessionId.padEnd(26) +
@@ -406,6 +335,46 @@ function runsCommand() {
       (r.authenticity || "unknown").padEnd(10) +
       cost
     )
+  }
+}
+
+function printInspectTasks(tasks) {
+  console.log(`\nTasks (${Object.keys(tasks).length}):`)
+  for (const [id, t] of Object.entries(tasks)) {
+    const round = t?.round ? `round ${t.round}` : "round 0"
+    const branch = t?.branch ? `[${t.branch}]` : ""
+    console.log(`  ${id.padEnd(20)} : ${String(t?.status || "pending").padEnd(16)} (${round}) ${branch}`)
+    if (t?.summary) console.log(`    Summary : ${t.summary}`)
+    if (t?.feedback) console.log(`    Feedback: ${t.feedback}`)
+  }
+}
+
+function printInspectAudit(run, audit) {
+  console.log(`\nSecurity Audit:`)
+  if (!audit) {
+    console.log(`  Not yet run (phase: ${run.phase})`)
+    return
+  }
+  console.log(`  Status  : ${audit.status}`)
+  console.log(`  Summary : ${audit.summary || "No summary"}`)
+  if (audit.severityCounts) {
+    console.log(`  Findings: ${audit.severityCounts.critical || 0} Critical, ${audit.severityCounts.high || 0} High, ${audit.severityCounts.medium || 0} Medium, ${audit.severityCounts.low || 0} Low`)
+  }
+}
+
+function printInspectExtras(conflicts, pitfalls) {
+  if (conflicts.length) {
+    console.log(`\nMerge Conflicts (${conflicts.length}):`)
+    for (const c of conflicts) {
+      console.log(`  - Task ${c.taskId}: ${c.conflictingFiles?.join(", ") || "conflicts recorded"}`)
+    }
+  }
+
+  if (pitfalls.length) {
+    console.log(`\nPitfalls (${pitfalls.length}):`)
+    for (const p of pitfalls.slice(-5)) {
+      console.log(`  ${p}`)
+    }
   }
 }
 
@@ -426,39 +395,19 @@ function inspectCommand(options) {
   console.log(`Cost        : $${run.spentUsd} / $${run.budgetUsd} (source: ${costs?.budgetSource || "default"})`)
   console.log(`Updated At  : ${run.updatedAt}`)
 
-  console.log(`\nTasks (${Object.keys(tasks).length}):`)
-  for (const [id, t] of Object.entries(tasks)) {
-    const round = t?.round ? `round ${t.round}` : "round 0"
-    const branch = t?.branch ? `[${t.branch}]` : ""
-    console.log(`  ${id.padEnd(20)} : ${String(t?.status || "pending").padEnd(16)} (${round}) ${branch}`)
-    if (t?.summary) console.log(`    Summary : ${t.summary}`)
-    if (t?.feedback) console.log(`    Feedback: ${t.feedback}`)
-  }
+  printInspectTasks(tasks)
+  printInspectAudit(run, audit)
+  printInspectExtras(conflicts, pitfalls)
+}
 
-  console.log(`\nSecurity Audit:`)
-  if (!audit) {
-    console.log(`  Not yet run (phase: ${run.phase})`)
-  } else {
-    console.log(`  Status  : ${audit.status}`)
-    console.log(`  Summary : ${audit.summary || "No summary"}`)
-    if (audit.severityCounts) {
-      console.log(`  Findings: ${audit.severityCounts.critical || 0} Critical, ${audit.severityCounts.high || 0} High, ${audit.severityCounts.medium || 0} Medium, ${audit.severityCounts.low || 0} Low`)
-    }
-  }
-
-  if (conflicts.length) {
-    console.log(`\nMerge Conflicts (${conflicts.length}):`)
-    for (const c of conflicts) {
-      console.log(`  - Task ${c.taskId}: ${c.conflictingFiles?.join(", ") || "conflicts recorded"}`)
-    }
-  }
-
-  if (pitfalls.length) {
-    console.log(`\nPitfalls (${pitfalls.length}):`)
-    for (const p of pitfalls.slice(-5)) {
-      console.log(`  ${p}`)
-    }
-  }
+// JSON.stringify escapes C0 only; escape DEL and C1 (incl. 0x9b CSI) too so
+// no raw control byte from a run file can reach the terminal.
+function printSanitizedJson(value) {
+  const json = JSON.stringify(value, null, 2).replace(
+    /[\x7f-\x9f]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  )
+  console.log(json)
 }
 
 function timelineCommand(options) {
@@ -477,13 +426,7 @@ function timelineCommand(options) {
 
   const timeline = buildTimeline(process.cwd(), target.sessionId)
   if (options.json) {
-    // JSON.stringify escapes C0 only; escape DEL and C1 (incl. 0x9b CSI) too so
-    // no raw control byte from a run file can reach the terminal.
-    const json = JSON.stringify(timeline, null, 2).replace(
-      /[\x7f-\x9f]/g,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-    )
-    console.log(json)
+    printSanitizedJson(timeline)
     for (const warning of timelineWarnings(timeline)) console.error(`warning: ${warning}`)
     return
   }
@@ -506,6 +449,46 @@ function realOrResolved(p) {
 function isWithin(child, parent) {
   const rel = relative(parent, child)
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))
+}
+
+// O_NOFOLLOW refuses a symlinked final component at open time (ELOOP), while
+// a regular file is still allowed to be truncated and replaced. The fd is the
+// authority, so there is no lstat-then-write race.
+function writeReportFile(target, doc) {
+  let fd = null
+  try {
+    fd = openSync(
+      target,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
+      0o666,
+    )
+    writeFileSync(fd, doc, { encoding: "utf8" })
+  } catch (err) {
+    if (err && (err.code === "ELOOP" || err.code === "EMLINK")) {
+      console.error(`Refusing to write ${safeEcho(target, 200)}: target is a symlink`)
+    } else {
+      console.error(`Could not write ${safeEcho(target, 200)}: ${safeEcho(err?.code || err?.message, 120)}`)
+    }
+    process.exitCode = 1
+    return
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+  console.log(target)
+}
+
+// Validate an explicit -o target: inside the project root or the OS temp dir.
+function resolveExportTarget(options, root, sessionId, format) {
+  if (options.output === undefined) {
+    return { target: join(root, ".opencode", "teamwork", sessionId, format === "markdown" ? "report.md" : "report.html") }
+  }
+  const resolved = resolveExportOutput(options.output, root)
+  if (resolved.error) return { error: resolved.error }
+  return { target: resolved.path }
 }
 
 // Validate an explicit -o target. Returns { path } or { error }.
@@ -566,45 +549,15 @@ function exportCommand(options) {
   }
 
   let target
-  if (options.output === undefined) {
-    target = join(root, ".opencode", "teamwork", sessionId, format === "markdown" ? "report.md" : "report.html")
-  } else {
-    const resolved = resolveExportOutput(options.output, root)
-    if (resolved.error) {
-      console.error(resolved.error)
-      process.exitCode = 1
-      return
-    }
-    target = resolved.path
-  }
-
-  // O_NOFOLLOW refuses a symlinked final component at open time (ELOOP), while
-  // a regular file is still allowed to be truncated and replaced. The fd is the
-  // authority, so there is no lstat-then-write race.
-  let fd = null
-  try {
-    fd = openSync(
-      target,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
-      0o666,
-    )
-    writeFileSync(fd, doc, { encoding: "utf8" })
-  } catch (err) {
-    if (err && (err.code === "ELOOP" || err.code === "EMLINK")) {
-      console.error(`Refusing to write ${safeEcho(target, 200)}: target is a symlink`)
-    } else {
-      console.error(`Could not write ${safeEcho(target, 200)}: ${safeEcho(err?.code || err?.message, 120)}`)
-    }
+  const resolvedTarget = resolveExportTarget(options, root, sessionId, format)
+  if (resolvedTarget.error) {
+    console.error(resolvedTarget.error)
     process.exitCode = 1
     return
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
   }
-  console.log(target)
+  target = resolvedTarget.target
+
+  writeReportFile(target, doc)
 }
 
 function pruneCommand(options) {
@@ -647,6 +600,26 @@ function runPlanRequirePinnedWrites(runDir) {
   }
 }
 
+/** Resolve the OIDC JWKS for `verify`: explicit fetch, file, or env. */
+async function loadVerifyJwks(options) {
+  if (options.fetchJwks) return fetchOidcJwks(options.fetchJwks)
+  if (options.oidcJwks) return JSON.parse(readFileSync(resolve(options.oidcJwks), "utf8"))
+  if (process.env.OPENCODE_TEAMWORK_OIDC_JWKS) {
+    const raw = process.env.OPENCODE_TEAMWORK_OIDC_JWKS.trim()
+    return raw.startsWith("@") ? JSON.parse(readFileSync(resolve(raw.slice(1)), "utf8")) : JSON.parse(raw)
+  }
+  return undefined
+}
+
+function printVerifyResult(result, options) {
+  if (options.json) {
+    printSanitizedJson(result)
+    return
+  }
+  const color = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && !options.noColor
+  for (const line of renderVerify(result, { color })) console.log(line)
+}
+
 /**
  * Opt-in CLI-only OIDC JWKS fetcher (`verify --fetch-jwks <issuer-url>`).
  * The network path lives in `lib/oidc-fetch.mjs` so the guard and the shared
@@ -654,15 +627,7 @@ function runPlanRequirePinnedWrites(runDir) {
  */
 async function verifyCommand(options) {
   try {
-    let oidcJwks
-    if (options.fetchJwks) {
-      oidcJwks = await fetchOidcJwks(options.fetchJwks)
-    } else if (options.oidcJwks) {
-      oidcJwks = JSON.parse(readFileSync(resolve(options.oidcJwks), "utf8"))
-    } else if (process.env.OPENCODE_TEAMWORK_OIDC_JWKS) {
-      const raw = process.env.OPENCODE_TEAMWORK_OIDC_JWKS.trim()
-      oidcJwks = raw.startsWith("@") ? JSON.parse(readFileSync(resolve(raw.slice(1)), "utf8")) : JSON.parse(raw)
-    }
+    const oidcJwks = await loadVerifyJwks(options)
     const result = await verifyRun({
       cwd: process.cwd(),
       session: options.session,
@@ -691,18 +656,7 @@ async function verifyCommand(options) {
       oidcJwks,
       requireOidcToken: options.requireOidcToken === true,
     })
-    if (options.json) {
-      // JSON.stringify escapes C0 only; escape DEL and C1 (incl. 0x9b CSI) too
-      // so no raw control byte from a run file can reach the terminal.
-      const json = JSON.stringify(result, null, 2).replace(
-        /[\x7f-\x9f]/g,
-        (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-      )
-      console.log(json)
-    } else {
-      const color = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && !options.noColor
-      for (const line of renderVerify(result, { color })) console.log(line)
-    }
+    printVerifyResult(result, options)
     process.exitCode = verifyExitCode(result, { failOnWarning: options.failOnWarning === true })
   } catch (err) {
     if (err instanceof VerifyUsageError) {
@@ -715,13 +669,58 @@ async function verifyCommand(options) {
   }
 }
 
-function doctorCommand(options) {
+function securitySummaryText(security, failedSecurity, unknownSecurity) {
+  if (failedSecurity || unknownSecurity) {
+    return `\n${failedSecurity} security failure(s), ${unknownSecurity} unknown check(s), ${security.warnings.length} warning(s).`
+  }
+  if (security.warnings.length) return `\n${security.warnings.length} security warning(s).`
+  return "\nNo security warnings."
+}
+
+function printDoctorChecks(checks) {
+  for (const check of checks) {
+    const indicator = DOCTOR_INDICATORS[check.status] || DOCTOR_INDICATORS.fail
+    console.log(`${indicator} ${check.name.padEnd(20)} ${check.message}`)
+  }
+}
+
+function resolveDoctorRunDir(options) {
+  if (typeof options.session === "string" && /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/.test(options.session)) {
+    return join(process.cwd(), ".opencode", "teamwork", options.session)
+  }
+  return undefined
+}
+
+function collectDoctorSecurity(options, configDir, runDir, planRequirePinnedWrites) {
+  if (!options.security && !options.json) return undefined
+  return collectSecurityReport({
+    env: process.env,
+    configDir,
+    repoRoot: process.cwd(),
+    ...(runDir ? { runDir } : {}),
+    ...(planRequirePinnedWrites !== undefined ? { planRequirePinnedWrites } : {}),
+  })
+}
+
+function printSecuritySection(security) {
+  console.log("\nArtifact-trust security posture (ADR 0006/0008):")
+  printDoctorChecks(security.checks)
+  const failedSecurity = security.failures.length
+  const unknownSecurity = security.unknowns.length
+  const summary = securitySummaryText(security, failedSecurity, unknownSecurity)
+  console.log(
+    `${summary} Authenticity is tamper-evident against a run-dir-only writer; it is not a same-UID boundary (see SECURITY.md).`,
+  )
+}
+
+/** `--unlock` / `--locks` early branches of doctor. Returns true when handled. */
+function doctorLocksCommand(options) {
   if (options.unlock !== undefined) {
     const result = unlockLock(options.unlock, { confirm: options.confirm === true })
     if (options.json) console.log(JSON.stringify(result, null, 2))
     else console.log(result.message)
     process.exitCode = result.ok ? 0 : 1
-    return
+    return true
   }
   if (options.locks) {
     const root = options.runDir ? resolve(options.runDir) : join(process.cwd(), ".opencode", "teamwork")
@@ -729,43 +728,21 @@ function doctorCommand(options) {
     if (options.json) console.log(JSON.stringify(inventory, null, 2))
     else console.log(formatLocksReport(inventory))
     process.exitCode = 0
-    return
+    return true
   }
-  const configDir = resolveConfigDir(options.configDir)
-  const report = runDoctor({ configDir, cwd: process.cwd() })
-  const steps = nextSteps(report.checks)
-  const runDir =
-    typeof options.session === "string" && /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/.test(options.session)
-      ? join(process.cwd(), ".opencode", "teamwork", options.session)
-      : undefined
-  const planRequirePinnedWrites = runPlanRequirePinnedWrites(runDir)
-  const security =
-    options.security || options.json
-      ? collectSecurityReport({
-          env: process.env,
-          configDir,
-          repoRoot: process.cwd(),
-          ...(runDir ? { runDir } : {}),
-          ...(planRequirePinnedWrites !== undefined ? { planRequirePinnedWrites } : {}),
-        })
-      : undefined
+  return false
+}
 
-  if (options.json) {
-    // Additive: existing consumers still see { ok, checks }; nextSteps and
-    // (when requested or --json) the security section are new.
-    console.log(
-      JSON.stringify({ ...report, nextSteps: steps, ...(security ? { security } : {}) }, null, 2),
-    )
-    process.exitCode = options.requireHardened && security ? hardenedExitCode(security) : report.ok ? 0 : 1
-    return
-  }
+/** Exit code for `doctor --json`: hardened profile first, then report health. */
+function doctorJsonExitCode(options, security, report) {
+  if (options.requireHardened && security) return hardenedExitCode(security)
+  return report.ok ? 0 : 1
+}
 
+function printDoctorHuman(report, steps, security) {
   console.log("opencode-teamwork doctor")
-  console.log(`Config dir: ${configDir}\n`)
-  for (const check of report.checks) {
-    const indicator = DOCTOR_INDICATORS[check.status] || DOCTOR_INDICATORS.fail
-    console.log(`${indicator} ${check.name.padEnd(20)} ${check.message}`)
-  }
+  console.log(`Config dir: ${report.configDir ?? ""}\n`)
+  printDoctorChecks(report.checks)
 
   const failed = report.checks.filter((check) => check.status === "fail").length
   const warned = report.checks.filter((check) => check.status === "warn").length
@@ -773,30 +750,36 @@ function doctorCommand(options) {
   if (report.ok) {
     console.log(warned ? `Environment looks healthy (${warned} warning(s)).` : "Environment looks healthy.")
   } else {
-    console.log(`Environment has ${failed} failing check(s)${warned ? ` and ${warned} warning(s)` : ""}.`)
+    const warnNote = warned ? ` and ${warned} warning(s)` : ""
+    console.log(`Environment has ${failed} failing check(s)${warnNote}.`)
   }
-  if (security) {
-    console.log("\nArtifact-trust security posture (ADR 0006/0008):")
-    for (const check of security.checks) {
-      const indicator = DOCTOR_INDICATORS[check.status] || DOCTOR_INDICATORS.fail
-      console.log(`${indicator} ${check.name.padEnd(20)} ${check.message}`)
-    }
-    const failedSecurity = security.failures.length
-    const unknownSecurity = security.unknowns.length
-    const securitySummary =
-      failedSecurity || unknownSecurity
-        ? `\n${failedSecurity} security failure(s), ${unknownSecurity} unknown check(s), ${security.warnings.length} warning(s).`
-        : security.warnings.length
-          ? `\n${security.warnings.length} security warning(s).`
-          : "\nNo security warnings."
-    console.log(
-      `${securitySummary} Authenticity is tamper-evident against a run-dir-only writer; it is not a same-UID boundary (see SECURITY.md).`,
-    )
-  }
+  if (security) printSecuritySection(security)
   if (steps.length) {
     console.log("\nNext steps:")
     for (const step of steps) console.log(`  → ${step}`)
   }
+}
+
+function doctorCommand(options) {
+  if (doctorLocksCommand(options)) return
+  const configDir = resolveConfigDir(options.configDir)
+  const report = runDoctor({ configDir, cwd: process.cwd() })
+  const steps = nextSteps(report.checks)
+  const runDir = resolveDoctorRunDir(options)
+  const planRequirePinnedWrites = runPlanRequirePinnedWrites(runDir)
+  const security = collectDoctorSecurity(options, configDir, runDir, planRequirePinnedWrites)
+
+  if (options.json) {
+    // Additive: existing consumers still see { ok, checks }; nextSteps and
+    // (when requested or --json) the security section are new.
+    console.log(
+      JSON.stringify({ ...report, nextSteps: steps, ...(security ? { security } : {}) }, null, 2),
+    )
+    process.exitCode = doctorJsonExitCode(options, security, report)
+    return
+  }
+
+  printDoctorHuman({ ...report, configDir }, steps, security)
   if (options.requireHardened) {
     process.exitCode = security ? hardenedExitCode(security) : 2
     if (process.exitCode === 2) {
@@ -847,7 +830,9 @@ async function main() {
   return run(options, { register: options.register, init: true })
 }
 
-main().catch((error) => {
+try {
+  await main()
+} catch (error) {
   console.error(`@heretek-ai/opencode-teamwork-v2: ${error?.message || error}`)
   process.exitCode = 1
-})
+}

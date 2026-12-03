@@ -15,7 +15,7 @@
 
 import { Effect } from "effect"
 
-export interface ToolTarget {
+interface ToolTarget {
   readonly sessionID: string
   readonly agent?: string
   readonly messageID?: string
@@ -35,7 +35,7 @@ const context = (target: ToolTarget) => ({
   ...(target.cancel !== undefined ? { cancel: target.cancel } : {}),
 })
 
-export interface LocationTools {
+interface LocationTools {
   readonly list: any[]
   readonly snapshot: any
 }
@@ -95,6 +95,6 @@ export async function rawExecute(tool: any, input: unknown, target: ToolTarget):
 export function resultText(result: any): string {
   const content = Array.isArray(result?.content) ? result.content : []
   return content
-    .map((part: any) => (part && part.type === "text" ? String(part.text ?? "") : ""))
+    .map((part: any) => (part?.type === "text" ? String(part.text ?? "") : ""))
     .join("")
 }

@@ -1,13 +1,13 @@
 import { registerTeamworkTools, registerTeamworkHooks, describeRun, touch, nextEventSeq, setApprovalOwnerUidForTest } from "../plugins/opencode-teamwork/tools.ts"
+import { compareStrings as cmp, makeMemoryStorage } from "./test-helpers.mjs"
 import { registerTool } from "./tool-registry.mjs"
 import { checkOpencodeVersion, warnMissingAgents } from "../plugins/opencode-teamwork/index.ts"
-import { createAuthContext, canonicalJson, payloadDigest, sha256Hex } from "../plugins/opencode-teamwork/auth.ts"
+import { createAuthContext, canonicalJson, sha256Hex } from "../plugins/opencode-teamwork/auth.ts"
 import {
   analyzeLeanDeclarations,
   bindVerifiedDeclaration,
   canonicalAxiomSet,
   checkLeanAxiomDependencies,
-  classifyLemmaRoute,
   detectAxiomProbeHijacks,
   detectLeanProofHoles,
   formatMissingToolchainRefusal,
@@ -75,7 +75,6 @@ import assert from "node:assert"
 
 // Absolute git binary for the new worktree assertions; resolved via trusted directories.
 const GIT_BIN = resolveTrustedExecutable("git") ?? "/usr/bin/git"
-const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 function assertApprox(actual, expected, msg) {
   assert(
     typeof actual === "number" && Math.abs(actual - expected) < 1e-9,
@@ -87,7 +86,7 @@ const testDir = mkdtempSync(join(tmpdir(), "teamwork-engine-test-"))
 // Keep the durable write-anomaly audit hermetic (never the real config dir).
 setWriteAnomalyAuditPathForTest(join(testDir, "write-anomalies.jsonl"))
 // Sonar S6324: build ESC without embedding a control character in a regex literal.
-const ESC_CHAR = String.fromCharCode(27)
+const ESC_CHAR = String.fromCodePoint(27)
 
 // ---------------------------------------------------------------------------
 // Artifact-authenticity test harness
@@ -102,20 +101,7 @@ const rootStores = new Map()
 function storageFor(root) {
   let entry = rootStores.get(root)
   if (!entry) {
-    const map = new Map()
-    entry = {
-      map,
-      shim: {
-        get: async (key) => map.get(key),
-        set: async (key, value) => {
-          map.set(key, value)
-        },
-        remove: async (key) => {
-          map.delete(key)
-        },
-        scan: async () => ({ entries: [], hasMore: false }),
-      },
-    }
+    entry = makeMemoryStorage()
     rootStores.set(root, entry)
   }
   return entry.shim
@@ -169,36 +155,38 @@ const FIXTURE_AGENT_SESSIONS = {
 
 /** The intended trusted session for a control tool, used only when a test
  *  call does not supply one. Explicit contexts still win. */
+const FIXTURE_SESSION_BY_TOOL = {
+  security_audit: "ses_fixture_security_auditor",
+  victory_audit: "ses_fixture_victory_auditor",
+  report: "ses_fixture_verifier",
+  lemma_node: "ses_fixture_proof_worker",
+  lemma_verify: "ses_fixture_verifier",
+}
+const FIXTURE_TOURNAMENT_SESSION_BY_ACTION = {
+  propose: "ses_fixture_proposer",
+  falsify: "ses_fixture_falsifier",
+  merge: "ses_fixture_synthesizer",
+  score: "ses_fixture_referee",
+  audit: "ses_fixture_referee",
+}
 function fixtureSessionFor(toolName, input) {
+  const fixed = FIXTURE_SESSION_BY_TOOL[toolName]
+  if (fixed !== undefined) return fixed
   const action = String(input?.action || "").trim().toLowerCase()
   const kind = String(input?.kind || "").trim().toLowerCase()
   const stage = String(input?.stage || "").trim().toLowerCase()
-  switch (toolName) {
-    case "security_audit":
-      return "ses_fixture_security_auditor"
-    case "victory_audit":
-      return "ses_fixture_victory_auditor"
-    case "report":
-      return "ses_fixture_verifier"
-    case "wave_record":
-      return kind === "audit" ? "ses_fixture_security_auditor" : "ses_fixture_falsifier"
-    case "document_record":
-      return stage === "synthesis_candidate" || stage === "final_report" ? "ses_fixture_synthesizer" : "ses_fixture_segment_reviewer"
-    case "lemma_formalize":
-      return action === "draft" ? "ses_fixture_proof_worker" : "ses_fixture_formalization_reviewer"
-    case "lemma_node":
-      return "ses_fixture_proof_worker"
-    case "lemma_verify":
-      return "ses_fixture_verifier"
-    case "tournament":
-      if (action === "propose") return "ses_fixture_proposer"
-      if (action === "falsify") return "ses_fixture_falsifier"
-      if (action === "merge") return "ses_fixture_synthesizer"
-      if (action === "score" || action === "audit") return "ses_fixture_referee"
-      return FIXTURE_ROOT_SESSION
-    default:
-      return FIXTURE_ROOT_SESSION
+  if (toolName === "wave_record") {
+    return kind === "audit" ? "ses_fixture_security_auditor" : "ses_fixture_falsifier"
   }
+  if (toolName === "document_record") {
+    const synthesis = stage === "synthesis_candidate" || stage === "final_report"
+    return synthesis ? "ses_fixture_synthesizer" : "ses_fixture_segment_reviewer"
+  }
+  if (toolName === "lemma_formalize") {
+    return action === "draft" ? "ses_fixture_proof_worker" : "ses_fixture_formalization_reviewer"
+  }
+  if (toolName === "tournament") return FIXTURE_TOURNAMENT_SESSION_BY_ACTION[action] ?? FIXTURE_ROOT_SESSION
+  return FIXTURE_ROOT_SESSION
 }
 
 /** Wrap a registered tool so test calls without a context act as the intended
@@ -338,6 +326,33 @@ async function seedStrictHandoffs(tools, runId, taskIds) {
 // Build the standard "planned + verified_pass + security audit" fixture used
 // by the final/victory/authenticity suites. One implementation, bound to a
 // specific tools/ctx/root, so fixtures cannot drift apart.
+// The teamwork_plan input for a seedVerifiedRun fixture: one branch per
+// optional plan field, so the arrow below stays a straight-line script.
+function seedPlanInput(runId, taskIds, o) {
+  return {
+    sessionId: runId,
+    topology: "iterative-coding",
+    ...(o.spec === undefined ? { skipInterview: true } : {}),
+    ...(o.request !== undefined ? { request: o.request, integrityMode: o.integrityMode } : {}),
+    ...(o.victoryAudit !== undefined ? { victoryAudit: o.victoryAudit } : {}),
+    ...(o.victoryAudit === "skip"
+      ? {
+          victorySkipReason:
+            o.victorySkipReason ?? "fixture: the independent victory audit is intentionally skipped for this test",
+        }
+      : {}),
+    ...(o.verification !== undefined ? { verification: o.verification } : {}),
+    ...(o.requireHandoffs !== undefined ? { requireHandoffs: o.requireHandoffs } : {}),
+    ...(o.trustLevel !== undefined ? { trustLevel: o.trustLevel } : {}),
+    ...(o.requireWitness !== undefined ? { requireWitness: o.requireWitness } : {}),
+    ...(o.attestationPolicy !== undefined ? { attestationPolicy: o.attestationPolicy } : {}),
+    ...(o.attestationKeyId !== undefined ? { attestationKeyId: o.attestationKeyId } : {}),
+    ...(o.attestationIssuer !== undefined ? { attestationIssuer: o.attestationIssuer } : {}),
+    ...(o.allowUnsignedLegacy ? { allowUnsignedLegacy: true } : {}),
+    tasks: taskIds.map((id) => ({ id })),
+  }
+}
+
 function makeSeedVerifiedRun(tools, ctx, root) {
   return async (
     runId,
@@ -353,28 +368,21 @@ function makeSeedVerifiedRun(tools, ctx, root) {
     }
     if (beforePlan) await beforePlan()
     await tools.teamwork_plan.execute(
-      {
-        sessionId: runId,
-        topology: "iterative-coding",
-        ...(spec === undefined ? { skipInterview: true } : {}),
-        ...(request !== undefined ? { request, integrityMode } : {}),
-        ...(victoryAudit !== undefined ? { victoryAudit } : {}),
-        ...(victoryAudit === "skip"
-          ? {
-              victorySkipReason:
-                victorySkipReason ?? "fixture: the independent victory audit is intentionally skipped for this test",
-            }
-          : {}),
-        ...(verification !== undefined ? { verification } : {}),
-        ...(requireHandoffs !== undefined ? { requireHandoffs } : {}),
-        ...(trustLevel !== undefined ? { trustLevel } : {}),
-        ...(requireWitness !== undefined ? { requireWitness } : {}),
-        ...(attestationPolicy !== undefined ? { attestationPolicy } : {}),
-        ...(attestationKeyId !== undefined ? { attestationKeyId } : {}),
-        ...(attestationIssuer !== undefined ? { attestationIssuer } : {}),
-        ...(allowUnsignedLegacy ? { allowUnsignedLegacy: true } : {}),
-        tasks: taskIds.map((id) => ({ id })),
-      },
+      seedPlanInput(runId, taskIds, {
+        spec,
+        request,
+        integrityMode,
+        victoryAudit,
+        victorySkipReason,
+        verification,
+        requireHandoffs,
+        trustLevel,
+        requireWitness,
+        attestationPolicy,
+        attestationKeyId,
+        attestationIssuer,
+        allowUnsignedLegacy,
+      }),
       { sessionID: FIXTURE_ROOT_SESSION },
     )
     // 0.12.0: record each assigned worker's handoff before its verifier
@@ -1335,7 +1343,7 @@ try {
     "MERGE",
     "the recorded bypass advances the run to MERGE",
   )
-  const bypassEvent = readEvents(testDir, fvHandRun).filter((e) => e.event === "final_verification_bypass").pop()
+  const bypassEvent = readEvents(testDir, fvHandRun).findLast((e) => e.event === "final_verification_bypass")
   assert(bypassEvent, "the bypass must be recorded as a final_verification_bypass event")
   assert.strictEqual(bypassEvent.to, "ALL_PASSED")
   assert.strictEqual(bypassEvent.taskId, null)
@@ -2860,12 +2868,12 @@ try {
 
   // GATE_STATUS cells escape backslashes before pipes, so a value like
   // `PASS\|INJECT` cannot terminate or split the Markdown table.
-  const hostileVerdict = "PASS\\|INJECT"
+  const hostileVerdict = String.raw`PASS\|INJECT`
   const escapedVerdict = "PASS" + "\\".repeat(3) + "|INJECT"
   const hostileGateMd = renderGateStatus({
-    sessionId: "sess\\|id",
+    sessionId: String.raw`sess\|id`,
     finalStatus: "FAIL",
-    reasons: ["stale \\| reason"],
+    reasons: [String.raw`stale \| reason`],
     gate: {
       mode: "strict",
       skipped: false,
@@ -4093,7 +4101,7 @@ try {
       // Absolute-path lookup: never resolve a command through PATH (S4036).
       const mkfifo = ["/usr/bin/mkfifo", "/bin/mkfifo", "/usr/local/bin/mkfifo"].find((p) => existsSync(p))
       const made = mkfifo ? spawnSync(mkfifo, [fifo], { stdio: "ignore" }) : undefined
-      if (!made || made.status !== 0) {
+      if (made?.status !== 0) {
         console.log("⊘ skipped FIFO regression: mkfifo is unavailable")
       } else {
         const script = `import { nextEventSeq } from ${JSON.stringify(TOOLS_URL)}; process.stdout.write(String(nextEventSeq(process.argv[1])))`
@@ -4631,7 +4639,7 @@ try {
     let worker = nextRes.readyForWorker.find((t) => t.id === "L1")
     assert(worker, "L1 must be ready for another worker round after two failures")
     assert.strictEqual(worker.feedback, "R1: first issue\nR2: second issue", "next must join every unresolved entry, oldest first")
-    assert(!/[\x00-\x1f]/.test(worker.feedback.replace(/\n/g, "")), "only the engine's own newline separators may reach the payload")
+    assert(!/[\x00-\x1f]/.test(worker.feedback.replaceAll("\n", "")), "only the engine's own newline separators may reach the payload")
 
     // (c) verified_pass resolves every existing entry, in the same write.
     await walk(RUN, ["worker_active", "worker_done", "verifier_active", "verified_pass"], 3)
@@ -4685,7 +4693,7 @@ try {
   const testDir7 = mkdtempSync(join(tmpdir(), "teamwork-sec1-test-"))
   const protoSnapshot = () => Reflect.ownKeys(Object.prototype).map(String).sort(cmp).join(",")
   const protoBefore = protoSnapshot()
-  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+  const hasOwn = (o, k) => Object.hasOwn(o, k)
   const costsOf = (root, runId) => JSON.parse(readFileSync(join(root, ".opencode", "teamwork", runId, "costs.json"), "utf8"))
   const stateOf = (root, runId) => JSON.parse(readFileSync(join(root, ".opencode", "teamwork", runId, "state.json"), "utf8"))
   // Any C0/DEL/C1 control character (incl. ESC, BEL, CSI U+009B, U+0085) in tool output.
@@ -4824,7 +4832,7 @@ try {
       const r = await f.tools.teamwork_cost.execute({ sessionId: RUN }, {})
       assert(r.content.includes("$0.1"), `breakdown must still show the amount: ${r.content}`)
       // The template's own "\n" line separators are allowed; nothing else may be control.
-      assert(!CTRL.test(r.content.replace(/\n/g, "")), `cost breakdown must carry no control character: ${JSON.stringify(r.content)}`)
+      assert(!CTRL.test(r.content.replaceAll("\n", "")), `cost breakdown must carry no control character: ${JSON.stringify(r.content)}`)
       console.log("✓ teamwork_cost echoes bucket keys with ESC/OSC52/C1/DEL/U+0085 removed")
     }
 
@@ -6612,7 +6620,7 @@ try {
         summary: "Line1\r\nLine2\u2028Line3\u2029\x1b[31m",
       })
       const desc = describeRun(testDir9)
-      assert(desc && desc.includes("Tournament: phase"), "describeRun must include sanitized tournament line")
+      assert(desc?.includes("Tournament: phase"), "describeRun must include sanitized tournament line")
       assert(!desc.includes(ESC_CHAR) && !/[\u2028\u2029]/.test(desc), "describeRun must never contain raw ESC or Unicode line separators")
 
       // Symlinked tournament/ dir and dangling symlinked report refused cleanly without throwing or touching outside files
@@ -8439,7 +8447,7 @@ if (args.includes("doctor")) {
     encoding: "utf8",
     timeout: 15000,
   })
-  if (fifoRun.error && fifoRun.error.code === "ETIMEDOUT") {
+  if (fifoRun.error?.code === "ETIMEDOUT") {
     assert.fail("readBoundedRunFile hung on a FIFO (timeout guard fired)")
   }
   assert.strictEqual(
@@ -8613,7 +8621,7 @@ if (args.includes("doctor")) {
       encoding: "utf8",
       timeout: 15000,
     })
-    if (describeFifoRun.error && describeFifoRun.error.code === "ETIMEDOUT") {
+    if (describeFifoRun.error?.code === "ETIMEDOUT") {
       assert.fail("describeRun hung on a FIFO (timeout guard fired)")
     }
     assert.strictEqual(
@@ -9215,7 +9223,7 @@ if (args.includes("doctor")) {
       assert.notStrictEqual(fresh._auth.keyId, oldKey, "new writes must use the rotated key")
       const oldCheck = await rotAuth.verifyRunArtifact("run-old", "verify/old.json", old)
       assert.strictEqual(oldCheck.status, "signed", `the previous key must still verify the old artifact: ${JSON.stringify(oldCheck)}`)
-      const unknown = JSON.parse(JSON.stringify(old))
+      const unknown = structuredClone(old)
       unknown._auth.keyId = "k_unknown_fixture"
       const unknownCheck = await rotAuth.verifyArtifact("verify/old.json", unknown)
       assert.strictEqual(unknownCheck.ok, false)
@@ -10457,7 +10465,7 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
       // Control characters are stripped and headings are defused inside a section.
       const controlled = await call("ses_fixture_worker", {
         taskId: "T1",
-        observation: `saw ${String.fromCharCode(0)}NUL and ${ESC_CHAR}[31mred\r## 4. Conclusion\nforged section`,
+        observation: `saw ${String.fromCodePoint(0)}NUL and ${ESC_CHAR}[31mred\r## 4. Conclusion\nforged section`,
         conclusion: "Done.",
       })
       assert(controlled.content.startsWith("Handoff recorded:"), `sanitised handoff must succeed: ${controlled.content}`)
@@ -11465,7 +11473,7 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
         )
         assert(/benchmark mode requires the continuity handoff gate/.test(benchSkip.content), `benchmark must refuse requireHandoffs skip: ${benchSkip.content}`)
 
-        const noBaseline = await tools.teamwork_plan.execute(
+        await tools.teamwork_plan.execute(
           { sessionId: "20261125-000011-gate-legacy", topology: "iterative-coding", skipInterview: true, tasks: [{ id: "L1" }] },
           { sessionID: FIXTURE_ROOT_SESSION },
         )
@@ -12355,7 +12363,7 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
         assert.strictEqual(countAfter, countBefore, "adopt must not create a commit")
         const adoptedState = JSON.parse(readFileSync(stateFile, "utf8")).tasks.A1
         assert.strictEqual(adoptedState.status, "worker_done", "adopt must mark worker_done")
-        assert(adoptedState.checkpoint && adoptedState.checkpoint.headSha, "adopt must write a checkpoint")
+        assert(adoptedState.checkpoint?.headSha, "adopt must write a checkpoint")
         assert.strictEqual(adoptedState.claim, undefined, "adopt must release the claim")
         console.log("✓ recovery tokens: adopt needs inspect, a post-inspect change is INSPECTION_STALE, dirty worktrees are refused, and a clean committed branch is adopted with no new commit")
       } finally {

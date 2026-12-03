@@ -76,7 +76,7 @@ const TASK_SCOPED_HANDOFF_ROLES = [
 /** These roles record run-level handoffs and must omit `taskId`. */
 const RUN_LEVEL_HANDOFF_ROLES = ["team/victory-auditor", "team/sentinel", "team/orchestrator"] as const
 
-export interface HandoffCite {
+interface HandoffCite {
   path: string
   sha256: string
 }
@@ -85,7 +85,7 @@ export interface HandoffCite {
  * A verifier report's binding to the worker handoff that preceded it (0.12.0).
  * Filled by `teamwork_report` from `handoffs/index.json`; never caller input.
  */
-export interface WorkerHandoffBinding {
+interface WorkerHandoffBinding {
   taskId: string
   agent: string
   path: string
@@ -118,7 +118,7 @@ interface HandoffIndex {
   entries: HandoffIndexEntry[]
 }
 
-export interface HandoffSections {
+interface HandoffSections {
   observation: string
   logicChain: string
   caveats: string
@@ -150,7 +150,19 @@ function defuseHeading(line: string): string {
  * Oversize is refused by `validateHandoffSections`, not truncated here.
  */
 function sanitizeHandoffText(value: unknown): string {
-  const raw = String(value ?? "")
+  let text: string
+  if (typeof value === "string") {
+    text = value
+  } else if (value === undefined || value === null) {
+    text = ""
+  } else if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    text = String(value)
+  } else {
+    // Objects have no meaningful default string form ("[object Object]");
+    // serialise explicitly so persisted handoffs stay informative.
+    text = JSON.stringify(value) ?? ""
+  }
+  const raw = text
     .replace(/\r\n?/g, "\n")
     .replace(CONTROL_CHARS, " ")
   return raw
@@ -359,13 +371,14 @@ function handoffMarkdown(opts: {
   sections: NormalizedHandoffSection[]
   cites: HandoffCite[]
 }): string {
+  const taskLabel = opts.taskId ?? `${RUN_LEVEL_HANDOFF_ID} (run-level)`
   const lines = [
     `# HANDOFF — ${opts.taskId ?? opts.taskKey} — ${opts.agent}`,
     "",
     `- Run: ${opts.runId}`,
     `- Agent: ${opts.agent}`,
     `- Agent session: ${opts.agentSessionId}`,
-    `- Task: ${opts.taskId ?? `${RUN_LEVEL_HANDOFF_ID} (run-level)`}`,
+    `- Task: ${taskLabel}`,
     `- Round: ${opts.round}`,
     `- Generated: ${opts.generatedAt}`,
     `- Citations: ${opts.cites.length ? opts.cites.map((c) => `${c.path} (sha256 ${c.sha256})`).join(", ") : "none"}`,
@@ -463,7 +476,7 @@ function assertRegularOrAbsent(file: string): void {
   }
 }
 
-export interface WriteHandoffOptions {
+interface WriteHandoffOptions {
   sessionId: string
   agent: string
   agentSessionId: string
@@ -613,7 +626,7 @@ async function signPreparedHandoff(prepared: PreparedHandoff, auth: AuthContext)
     throw authRefusal(failure, `could not sign ${prepared.relativePath} (${clean(err?.message ?? err, 200)})`)
   }
   const envelope = signed?._auth as AuthEnvelope | undefined
-  if (!envelope || envelope.keyId !== ready.keyId) {
+  if (envelope?.keyId !== ready.keyId) {
     throw authRefusal(
       { code: "AUTH_INVALID", message: "the signing helper returned an envelope for a different key" },
       `could not bind ${prepared.relativePath} to run key ${ready.keyId}`,
@@ -694,7 +707,7 @@ export interface HandoffTaskRef {
   agent?: string
 }
 
-export interface RequiredHandoffPair {
+interface RequiredHandoffPair {
   taskId: string
   agent: string
 }
@@ -706,7 +719,10 @@ interface HandoffGateRequirement {
   label: string
 }
 
-export interface HandoffGateEntryEvidence {
+/** Provenance of a handoff entry, checked only against `_auth`, never prose. */
+type HandoffAuth = "signed" | "unsigned" | "invalid"
+
+interface HandoffGateEntryEvidence {
   taskId: string
   agent: string
   path: string
@@ -714,7 +730,7 @@ export interface HandoffGateEntryEvidence {
   agentSessionId: string
   cites: HandoffCite[]
   /** Provenance of this entry, checked only against `_auth`, never prose. */
-  auth?: "signed" | "unsigned" | "invalid"
+  auth?: HandoffAuth
   keyId?: string
 }
 
@@ -728,10 +744,10 @@ export interface HandoffGate {
   required: RequiredHandoffPair[]
   entries: HandoffGateEntryEvidence[]
   /** Aggregate provenance of the required entries when the checked gate ran. */
-  auth?: "signed" | "unsigned" | "invalid"
+  auth?: HandoffAuth
 }
 
-export interface HandoffAuthCheckOptions {
+interface HandoffAuthCheckOptions {
   /** Authenticity context; absent fails closed for a signed entry. */
   auth?: AuthContext
   /** True when the run manifest pinned `handoffAuth: "signed"`. */
@@ -852,11 +868,12 @@ export async function evaluateHandoffGateChecked(
       ...(check?.keyId ? { keyId: check.keyId } : {}),
     }
   })
-  const auth: HandoffGateEntryEvidence["auth"] = authInvalid
-    ? "invalid"
-    : entries.some((e) => e.auth === "signed")
-      ? "signed"
-      : "unsigned"
+  let auth: HandoffGateEntryEvidence["auth"] = "unsigned"
+  if (authInvalid) {
+    auth = "invalid"
+  } else if (entries.some((e) => e.auth === "signed")) {
+    auth = "signed"
+  }
 
   if (reasons.length === gate.reasons.length) {
     return { ...gate, entries, auth }
@@ -1105,8 +1122,14 @@ function evaluateHandoffGate(
         /duplicate|unsupported role|unknown task|sha256|byte length|header|not readable|missing file/.test(r),
     )
   }
-  const status: HandoffGate["status"] =
-    reasons.length === 0 ? "PASS" : stale ? "STALE" : invalid ? "INVALID" : "MISSING"
+  let status: HandoffGate["status"] = "MISSING"
+  if (reasons.length === 0) {
+    status = "PASS"
+  } else if (stale) {
+    status = "STALE"
+  } else if (invalid) {
+    status = "INVALID"
+  }
   return {
     mode: "required",
     skipped: false,

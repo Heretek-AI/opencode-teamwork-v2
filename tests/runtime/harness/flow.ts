@@ -83,7 +83,7 @@ export function commitChange(worktree: string, relativePath: string, content: st
   return commitInWorktree(worktree, relativePath, content, message)
 }
 
-export interface ReportOptions {
+interface ReportOptions {
   readonly summary?: string
   readonly checks?: Array<Record<string, unknown>>
   readonly fatalFindings?: Array<Record<string, unknown>>
@@ -110,7 +110,7 @@ export async function verifierReport(
   return ok(await call(fx, fx.verifier, "report", input), `report ${taskId} ${status}`, `VERIFIER REPORT WRITTEN: ${taskId} ${status}`)
 }
 
-export interface TaskCycleOptions {
+interface TaskCycleOptions {
   /** Round 1 FAIL then round 2 PASS (the "one retry" path). */
   readonly retry?: boolean
   /** Extra checks recorded on each verifier PASS. */
@@ -195,7 +195,7 @@ export async function evidence(fx: RunFixture, name: string, content: string): P
   return `verify/evidence/${name}`
 }
 
-export interface VictoryOptions {
+interface VictoryOptions {
   readonly verdict?: "VICTORY CONFIRMED" | "VICTORY REJECTED"
   readonly unmet?: string[]
   readonly findings?: string[]

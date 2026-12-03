@@ -25,6 +25,7 @@
 
 import { registerTeamworkTools, setApprovalOwnerUidForTest } from "../plugins/opencode-teamwork/tools.ts"
 import { registerTool } from "./tool-registry.mjs"
+import { withEnv } from "./test-helpers.mjs"
 import { createAuthContext, canonicalJson } from "../plugins/opencode-teamwork/auth.ts"
 import { payloadDigest, contentSha256Hex } from "../plugins/opencode-teamwork/approval-format.mjs"
 import {
@@ -58,6 +59,11 @@ const CLI = join(here, "..", "bin", "opencode-teamwork.mjs")
 const DRIVER = join(here, "approval-driver.mjs")
 const testDir = mkdtempSync(join(tmpdir(), "teamwork-approval-test-"))
 const ROOT_SESSION = "ses_approval_root"
+const APPROVAL_SESSION_AGENTS = {
+  ses_approval_verifier: "team/verifier",
+  ses_approval_auditor: "team/security-auditor",
+  ses_approval_worker: "team/worker",
+}
 const OWNER_UID_CEILING = 2_000_000_000
 
 let caseSeq = 0
@@ -97,23 +103,6 @@ function approvalEnv(dir, keys, extra = {}) {
   }
 }
 
-async function withEnv(env, fn) {
-  const saved = {}
-  for (const key of Object.keys(env)) {
-    saved[key] = process.env[key]
-    if (env[key] === undefined) delete process.env[key]
-    else process.env[key] = env[key]
-  }
-  try {
-    return await fn()
-  } finally {
-    for (const [key, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // In-process tool registration (TUI + negative cases)
 // ---------------------------------------------------------------------------
@@ -148,14 +137,7 @@ async function toolsFor(root, env) {
         session: {
           async get({ sessionID }) {
             if (sessionID === ROOT_SESSION) return { agent: "team/sentinel" }
-            const agent =
-              sessionID === "ses_approval_verifier"
-                ? "team/verifier"
-                : sessionID === "ses_approval_auditor"
-                  ? "team/security-auditor"
-                  : sessionID === "ses_approval_worker"
-                    ? "team/worker"
-                    : undefined
+            const agent = APPROVAL_SESSION_AGENTS[sessionID]
             return agent ? { agent, parentID: ROOT_SESSION } : undefined
           },
         },
@@ -265,7 +247,7 @@ function runDriver(spec, env, cwd) {
     cwd,
     timeout: 120_000,
   })
-  const line = String(res.stdout ?? "").trim().split("\n").filter(Boolean).pop()
+  const line = String(res.stdout ?? "").trim().split("\n").findLast(Boolean)
   let parsed
   try {
     parsed = line ? JSON.parse(line) : undefined
@@ -437,7 +419,7 @@ try {
 
       const gapRequest = parseCliJson(runCli(["approve", "request", "--session", runId, "--json"], driverEnv, root))
       assert(
-        gapRequest && gapRequest.openGaps === 2,
+        gapRequest?.openGaps === 2,
         `approve request must report the [OPEN:] gaps: ${JSON.stringify(gapRequest)}`,
       )
       assert.strictEqual(gapRequest.manifestDigest, null, "no manifest exists before the plan")
@@ -481,7 +463,7 @@ try {
       assert(!existsSync(runFile(root, runId, "ORIGINAL_REQUEST.md")), "no ORIGINAL_REQUEST.md before the approval turn")
 
       const request = parseCliJson(runCli(["approve", "request", "--session", runId, "--json"], driverEnv, root))
-      assert(request && request.openGaps === 0, JSON.stringify(request))
+      assert(request?.openGaps === 0, JSON.stringify(request))
       assert.strictEqual(request.promptDraftSha256, contentSha256Hex(Buffer.from(resolvedDraft, "utf8")))
       assert.strictEqual(request.promptDraftBytes, Buffer.byteLength(resolvedDraft))
       const requestFile = writeRequestFile(request.payload)
@@ -510,7 +492,7 @@ try {
 
       // approve verify re-runs the binding and agrees with the gate.
       const verify = parseCliJson(runCli(["approve", "verify", "--session", runId, "--json"], driverEnv, root))
-      assert(verify && verify.ok === true, JSON.stringify(verify))
+      assert(verify?.ok === true, JSON.stringify(verify))
       const manifest = JSON.parse(readFileSync(runFile(root, runId, "run.manifest.json"), "utf8"))
       assert.strictEqual(verify.promptDraftSha256, manifest.specHash)
       assert.strictEqual(verify.promptDraftBytes, manifest.specBytes)
@@ -776,7 +758,7 @@ try {
       openGaps: (a) => (a.openGaps = 1),
     }
     for (const [name, mutate] of Object.entries(tampers)) {
-      const copy = JSON.parse(JSON.stringify(valid))
+      const copy = structuredClone(valid)
       mutate(copy)
       const res = verifyApprovalArtifact(copy, { publicKey, expectedKeyId: keys.keyId })
       assert.strictEqual(res.ok, false, `a tampered ${name} must not verify`)
@@ -799,14 +781,14 @@ try {
     } catch (err) {
       localError = err
     }
-    assert(localError && localError.failure.code === "AUTH_APPROVAL_SCOPE", String(localError))
+    assert(localError?.failure.code === "AUTH_APPROVAL_SCOPE", String(localError))
     let runScopeError
     try {
       await local.signRunArtifact("run", "approvals/run.json", { runId: "run" })
     } catch (err) {
       runScopeError = err
     }
-    assert(runScopeError && runScopeError.failure.code === "AUTH_APPROVAL_SCOPE", String(runScopeError))
+    assert(runScopeError?.failure.code === "AUTH_APPROVAL_SCOPE", String(runScopeError))
 
     const marker = join(testDir, "signer-called.txt")
     const signerScript = join(testDir, "signer.mjs")
@@ -827,7 +809,7 @@ try {
     } catch (err) {
       signerError = err
     }
-    assert(signerError && signerError.failure.code === "AUTH_APPROVAL_SCOPE", String(signerError))
+    assert(signerError?.failure.code === "AUTH_APPROVAL_SCOPE", String(signerError))
     assert(!existsSync(marker), "the command signer must not be invoked for an approval path")
     console.log("✓ scope: local, run-artifact and command signers refuse approvals/ before signing")
   }

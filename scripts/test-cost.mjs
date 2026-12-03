@@ -56,7 +56,7 @@ const ROWS = [
 function sqlLiteral(value) {
   if (value === null) return "NULL"
   if (typeof value === "number") return String(value)
-  return `'${String(value).replace(/'/g, "''")}'`
+  return `'${String(value).replaceAll("'", "''")}'`
 }
 
 function assertApprox(actual, expected, msg) {

@@ -4,7 +4,6 @@
 // Erasable TypeScript compatible with Node 22+ `--experimental-strip-types`.
 
 import {
-  constants as fsConstants,
   existsSync,
   lstatSync,
   realpathSync,
@@ -59,22 +58,22 @@ export interface LemmaPolicy {
   allowedAxioms: string[]
 }
 
-export type ProbeStatus = "READY" | "MISSING" | "OUTAGE"
+type ProbeStatus = "READY" | "MISSING" | "OUTAGE"
 /**
  * `leap doctor --offline` verdict. `WARN` means the only failed check was
  * `LEAN_PROJECT_DIR`: the host has core Lean and a usable LEAP CLI but no local
  * Lake project, which LEMMA does not require (Mathlib and `leap lean` are
  * optional). Every other non-zero exit stays `OUTAGE`.
  */
-export type LeapDoctorStatus = ProbeStatus | "WARN"
-export type LemmaBinaryName = "lean" | "lake" | "leap" | "leap-tools"
+type LeapDoctorStatus = ProbeStatus | "WARN"
+type LemmaBinaryName = "lean" | "lake" | "leap" | "leap-tools"
 /** The real LEAP requirement: the `leap` console script, with the legacy `leap-tools` alias. */
 export const LEAP_REQUIREMENT = "leap (LEAP CLI) or legacy leap-tools"
-export type LemmaRequirement = "lean" | "lake" | typeof LEAP_REQUIREMENT
+type LemmaRequirement = "lean" | "lake" | typeof LEAP_REQUIREMENT
 /** The only `leap doctor` check whose failure is advisory for LEMMA. */
 const LEAP_DOCTOR_PROJECT_CHECK = "LEAN_PROJECT_DIR"
 
-export interface LeapDoctorResult {
+interface LeapDoctorResult {
   status: LeapDoctorStatus
   output: string
   error?: string
@@ -84,7 +83,7 @@ export interface LeapDoctorResult {
   warning?: string
 }
 
-export interface BinaryProbeResult {
+interface BinaryProbeResult {
   name: LemmaBinaryName
   available: boolean
   status: ProbeStatus
@@ -106,7 +105,7 @@ export interface LemmaProbeResult {
   installInstructions: string
 }
 
-export type RouteName =
+type RouteName =
   | "document-review"
   | "lemma"
   | "massive-proof"
@@ -115,7 +114,7 @@ export type RouteName =
   | "iterative-coding"
   | "general"
 
-export type CanonicalTopology =
+type CanonicalTopology =
   | "small-focused"
   | "iterative-coding"
   | "distributed-coding"
@@ -123,7 +122,7 @@ export type CanonicalTopology =
   | "massive-proof"
   | "document-review"
 
-export interface LemmaRouteClassification {
+interface LemmaRouteClassification {
   route: RouteName
   topology: CanonicalTopology
   lemmaMode: boolean
@@ -153,7 +152,9 @@ function asStr(value: unknown): string {
  * - Refuses any symlinked component along the path (including dangling target)
  * - Verifies `realpathSync` containment for existing ancestors and target
  */
-function ensureSafeSubpath(runDir: string, relPath: string): { path?: string; runReal?: string; error?: string } {
+
+/** Lexical validation of a run-relative path: non-empty, relative, no dot segments. */
+function checkLemmaPathLexical(runDir: string, relPath: string): { absRun: string; parts: string[] } | { error: string } {
   if (typeof relPath !== "string" || !relPath.trim()) {
     return { error: "refused: empty relative path" }
   }
@@ -170,17 +171,15 @@ function ensureSafeSubpath(runDir: string, relPath: string): { path?: string; ru
   if (!rel || isAbsolute(rel) || rel.startsWith("..")) {
     return { error: "refused: target path escapes run directory" }
   }
+  return { absRun, parts }
+}
 
-  let runReal: string
-  try {
-    if (lstatSync(absRun).isSymbolicLink()) {
-      return { error: "refused: run directory is a symlink" }
-    }
-    runReal = realpathSync(absRun)
-  } catch {
-    return { error: "refused: run directory is not resolvable" }
-  }
-
+/** Walk every segment, refusing symlinks and realpath escapes (missing suffix allowed). */
+function checkLemmaPathSegments(
+  absRun: string,
+  runReal: string,
+  parts: string[],
+): { error?: string } {
   let cur = absRun
   for (const part of parts) {
     cur = join(cur, part)
@@ -203,6 +202,27 @@ function ensureSafeSubpath(runDir: string, relPath: string): { path?: string; ru
       return { error: `refused: cannot inspect "${clean(relative(absRun, cur), 120)}"` }
     }
   }
+  return {}
+}
+
+function ensureSafeSubpath(runDir: string, relPath: string): { path?: string; runReal?: string; error?: string } {
+  const lexical = checkLemmaPathLexical(runDir, relPath)
+  if ("error" in lexical) return lexical
+  const { absRun, parts } = lexical
+  const target = resolve(absRun, ...parts)
+
+  let runReal: string
+  try {
+    if (lstatSync(absRun).isSymbolicLink()) {
+      return { error: "refused: run directory is a symlink" }
+    }
+    runReal = realpathSync(absRun)
+  } catch {
+    return { error: "refused: run directory is not resolvable" }
+  }
+
+  const segRes = checkLemmaPathSegments(absRun, runReal, parts)
+  if (segRes.error) return segRes
 
   return { path: target, runReal }
 }
@@ -284,12 +304,66 @@ function resolveExecutableOnPath(binName: string, pathEnv: string | undefined): 
   })
 }
 
+/** Unknown probe output as text without ever emitting `[object Object]`. */
+function lemmaTextRaw(text: unknown): string {
+  if (typeof text === "string") return text
+  if (text === null || text === undefined) return ""
+  try {
+    const json = JSON.stringify(text)
+    return typeof json === "string" ? json : ""
+  } catch {
+    return ""
+  }
+}
+
 function firstNonEmptyLine(text: unknown): string {
-  const lines = String(text ?? "")
+  const lines = lemmaTextRaw(text)
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter(Boolean)
-  return lines[0] ?? ""
+  return lines.find((l) => l.length > 0) ?? ""
+}
+
+/** Detail line for a failed probe arg run. */
+function probeErrorDetail(err: any, stdout: string, stderr: string): string {
+  return firstNonEmptyLine(stderr) || firstNonEmptyLine(stdout) || err?.code || err?.message || "probe failed"
+}
+
+/** Detail and message for a failed probe arg run. */
+function probeRunError(
+  err: any,
+  stdout: string,
+  stderr: string,
+  name: string,
+  arg: string,
+  timeoutMs: number,
+): { output: string; error: string } {
+  return {
+    output: stdout || stderr,
+    error: err?.code === "ETIMEDOUT" ? `${name} ${arg} timed out after ${timeoutMs}ms` : clean(probeErrorDetail(err, stdout, stderr), 180),
+  }
+}
+
+/** Run one probe arg against a resolved binary; never throws. */
+function runProbeOnce(
+  resolved: string,
+  arg: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  name: string,
+): { ok: boolean; output: string; error?: string } {
+  try {
+    const out = execFileSync(resolved, [arg], {
+      env,
+      timeout: timeoutMs,
+      maxBuffer: 256 * 1024,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    return { ok: true, output: out }
+  } catch (err: any) {
+    const probeError = probeRunError(err, String(err?.stdout ?? ""), String(err?.stderr ?? ""), name, arg, timeoutMs)
+    return { ok: false, output: probeError.output, error: probeError.error }
+  }
 }
 
 function probeBinary(
@@ -310,29 +384,7 @@ function probeBinary(
     }
   }
 
-  const runProbe = (arg: string): { ok: boolean; output: string; error?: string } => {
-    try {
-      const out = execFileSync(resolved, [arg], {
-        env,
-        timeout: timeoutMs,
-        maxBuffer: 256 * 1024,
-        encoding: "utf8",
-        stdio: ["pipe", "pipe", "pipe"],
-      })
-      return { ok: true, output: out }
-    } catch (err: any) {
-      const stderr = String(err?.stderr ?? "")
-      const stdout = String(err?.stdout ?? "")
-      const detail = firstNonEmptyLine(stderr) || firstNonEmptyLine(stdout) || err?.code || err?.message || "probe failed"
-      return {
-        ok: false,
-        output: stdout || stderr,
-        error: err?.code === "ETIMEDOUT" ? `${name} ${arg} timed out after ${timeoutMs}ms` : clean(detail, 180),
-      }
-    }
-  }
-
-  const primary = runProbe("--version")
+  const primary = runProbeOnce(resolved, "--version", env, timeoutMs, name)
   if (primary.ok) {
     const verLine = clean(firstNonEmptyLine(primary.output) || `${name} ready`, 120)
     if (name === "lean" && /\bversion\s+[0-3]\./i.test(verLine)) {
@@ -355,7 +407,7 @@ function probeBinary(
   }
 
   if (allowHelpFallback) {
-    const fallback = runProbe("--help")
+    const fallback = runProbeOnce(resolved, "--help", env, timeoutMs, name)
     if (fallback.ok) {
       return {
         name,
@@ -405,6 +457,65 @@ function buildInstallInstructions(): string {
   ].join("\n")
 }
 
+/** Timeouts, signals, and spawn failures are never downgraded to WARN. */
+function isDoctorExecutionError(err: any): boolean {
+  return (
+    err?.code === "ETIMEDOUT" ||
+    err?.code === "ENOBUFS" ||
+    err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+    Boolean(err?.signal)
+  )
+}
+
+/** WARN only for a real non-zero exit whose failures are all project-only. */
+function isProjectOnlyDoctorFailure(err: any, failedChecks: string[]): boolean {
+  // WARN requires a real non-zero exit: a timeout, signal termination, spawn
+  // failure (ENOENT), or output overflow is never downgraded, even when
+  // partial output mentions LEAN_PROJECT_DIR.
+  if (isDoctorExecutionError(err)) return false
+  const doctorExit = typeof err?.status === "number" ? err.status : null
+  return (
+    doctorExit !== null &&
+    doctorExit !== 0 &&
+    failedChecks.length > 0 &&
+    failedChecks.every((c) => c === LEAP_DOCTOR_PROJECT_CHECK)
+  )
+}
+
+/** Combined output, failed checks, and detail of a failed doctor run. */
+function doctorFailureOutput(
+  err: any,
+  stdout: string,
+  stderr: string,
+): { failedChecks: string[]; output: string; detail: string } {
+  const combined = [stdout, stderr].filter(Boolean).join("\n")
+  return {
+    failedChecks: parseLeapDoctorFailures(combined),
+    output: cleanBlock(combined, 2000).trim(),
+    detail: firstNonEmptyLine(stderr) || firstNonEmptyLine(stdout) || err?.code || err?.message || "leap doctor failed",
+  }
+}
+
+/** Classify a failed `leap doctor --offline` run: WARN or OUTAGE. */
+function doctorFailureResult(err: any, stdout: string, stderr: string, timeoutMs: number): LeapDoctorResult {
+  const { failedChecks, output, detail } = doctorFailureOutput(err, stdout, stderr)
+  if (isProjectOnlyDoctorFailure(err, failedChecks)) {
+    return {
+      status: "WARN",
+      output,
+      failedChecks,
+      warning:
+        "only LEAN_PROJECT_DIR failed: no local Lean project; core Lean and the LEAP CLI are usable and Mathlib/`leap lean` is optional",
+    }
+  }
+  return {
+    status: "OUTAGE",
+    output,
+    failedChecks,
+    error: err?.code === "ETIMEDOUT" ? `leap doctor timed out after ${timeoutMs}ms` : clean(detail, 180),
+  }
+}
+
 function runLeapDoctor(
   resolved: string,
   env: NodeJS.ProcessEnv,
@@ -424,43 +535,7 @@ function runLeapDoctor(
     })
     return { status: "READY", output: cleanBlock(out, 2000).trim() }
   } catch (err: any) {
-    const stderr = String(err?.stderr ?? "")
-    const stdout = String(err?.stdout ?? "")
-    const combined = [stdout, stderr].filter(Boolean).join("\n")
-    const failedChecks = parseLeapDoctorFailures(combined)
-    const output = cleanBlock(combined, 2000).trim()
-    const detail =
-      firstNonEmptyLine(stderr) || firstNonEmptyLine(stdout) || err?.code || err?.message || "leap doctor failed"
-    // WARN requires a real non-zero exit: a timeout, signal termination, spawn
-    // failure (ENOENT), or output overflow is never downgraded, even when
-    // partial output mentions LEAN_PROJECT_DIR.
-    const executionError =
-      err?.code === "ETIMEDOUT" ||
-      err?.code === "ENOBUFS" ||
-      err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
-      Boolean(err?.signal)
-    const doctorExit = typeof err?.status === "number" ? err.status : null
-    if (
-      !executionError &&
-      doctorExit !== null &&
-      doctorExit !== 0 &&
-      failedChecks.length > 0 &&
-      failedChecks.every((c) => c === LEAP_DOCTOR_PROJECT_CHECK)
-    ) {
-      return {
-        status: "WARN",
-        output,
-        failedChecks,
-        warning:
-          "only LEAN_PROJECT_DIR failed: no local Lean project; core Lean and the LEAP CLI are usable and Mathlib/`leap lean` is optional",
-      }
-    }
-    return {
-      status: "OUTAGE",
-      output,
-      failedChecks,
-      error: err?.code === "ETIMEDOUT" ? `leap doctor timed out after ${timeoutMs}ms` : clean(detail, 180),
-    }
+    return doctorFailureResult(err, String(err?.stdout ?? ""), String(err?.stderr ?? ""), timeoutMs)
   }
 }
 
@@ -486,6 +561,30 @@ function parseLeapDoctorFailures(text: string): string[] {
   return [...failures].sort((a, b) => a.localeCompare(b))
 }
 
+/** Attach the doctor verdict to a resolved LEAP binary; OUTAGE flips availability. */
+function attachLeapDoctor(
+  chosen: BinaryProbeResult,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): BinaryProbeResult {
+  // A5/A7: `leap --help` only proves the console script starts. `leap doctor
+  // --offline` is the CLI's own local environment check (toolchain, cache,
+  // project state), so a failing doctor blocks the CLI for LEMMA unless the only
+  // failed check is `LEAN_PROJECT_DIR` (no Lake project; Mathlib is optional).
+  const doctor = runLeapDoctor(chosen.path as string, env, timeoutMs)
+  if (doctor.status === "OUTAGE") {
+    return {
+      ...chosen,
+      available: false,
+      status: "OUTAGE",
+      error: `leap doctor failed: ${doctor.error ?? "unhealthy LEAP environment"}`,
+      doctor,
+    }
+  }
+  // READY or WARN: the binary is usable and neither flips `available` to false.
+  return { ...chosen, doctor }
+}
+
 function probeLeapCli(env: NodeJS.ProcessEnv, timeoutMs: number): BinaryProbeResult {
   // `leap` is the current console script; fall back to the legacy `leap-tools`
   // name only when `leap` is absent. A present-but-broken `leap` is an OUTAGE,
@@ -506,22 +605,14 @@ function probeLeapCli(env: NodeJS.ProcessEnv, timeoutMs: number): BinaryProbeRes
       doctor: { status: "OUTAGE", output: "", error: "leap doctor not run: the CLI probe failed" },
     }
   }
-  // A5/A7: `leap --help` only proves the console script starts. `leap doctor
-  // --offline` is the CLI's own local environment check (toolchain, cache,
-  // project state), so a failing doctor blocks the CLI for LEMMA unless the only
-  // failed check is `LEAN_PROJECT_DIR` (no Lake project; Mathlib is optional).
-  const doctor = runLeapDoctor(chosen.path, env, timeoutMs)
-  if (doctor.status === "OUTAGE") {
-    return {
-      ...chosen,
-      available: false,
-      status: "OUTAGE",
-      error: `leap doctor failed: ${doctor.error ?? "unhealthy LEAP environment"}`,
-      doctor,
-    }
-  }
-  // READY or WARN: the binary is usable and neither flips `available` to false.
-  return { ...chosen, doctor }
+  return attachLeapDoctor(chosen, env, timeoutMs)
+}
+
+/** Overall toolchain status from per-binary availability. */
+function toolchainStatus(results: BinaryProbeResult[]): ProbeStatus {
+  const failedResults = results.filter((r) => !r.available)
+  if (failedResults.length === 0) return "READY"
+  return failedResults.some((r) => r.status === "MISSING") ? "MISSING" : "OUTAGE"
 }
 
 export function probeLemmaToolchain(options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }): LemmaProbeResult {
@@ -539,11 +630,7 @@ export function probeLemmaToolchain(options?: { env?: NodeJS.ProcessEnv; timeout
 
   // A doctor WARN (project-only) keeps `leap.available` true, so a core-only
   // host reports READY/ready here; only MISSING/OUTAGE verdicts block.
-  const failedResults = [lean, lake, leap].filter((r) => !r.available)
-  let status: ProbeStatus = "READY"
-  if (failedResults.length > 0) {
-    status = failedResults.some((r) => r.status === "MISSING") ? "MISSING" : "OUTAGE"
-  }
+  const status = toolchainStatus([lean, lake, leap])
 
   return {
     status,
@@ -556,16 +643,20 @@ export function probeLemmaToolchain(options?: { env?: NodeJS.ProcessEnv; timeout
   }
 }
 
+/** One `leap doctor` line for the toolchain refusal: status plus bounded details. */
+function describeLeapDoctor(doctor: NonNullable<BinaryProbeResult["doctor"]>): string {
+  const output = doctor.output ? ` (${cleanBlock(doctor.output, 300).trim()})` : ""
+  const warning = doctor.warning ? ` — warning: ${doctor.warning}` : ""
+  const error = doctor.error ? ` — ${doctor.error}` : ""
+  return `  - leap doctor: ${doctor.status}${output}${warning}${error}`
+}
+
 export function formatMissingToolchainRefusal(probe: LemmaProbeResult): string {
   const details = [
     `  - lean: ${describeProbe(probe.lean)}`,
     `  - lake: ${describeProbe(probe.lake)}`,
     `  - ${LEAP_REQUIREMENT}: ${describeProbe(probe.leap)}`,
-    ...(probe.leap.doctor
-      ? [
-          `  - leap doctor: ${probe.leap.doctor.status}${probe.leap.doctor.output ? ` (${cleanBlock(probe.leap.doctor.output, 300).trim()})` : ""}${probe.leap.doctor.warning ? ` — warning: ${probe.leap.doctor.warning}` : ""}${probe.leap.doctor.error ? ` — ${probe.leap.doctor.error}` : ""}`,
-        ]
-      : []),
+    ...(probe.leap.doctor ? [describeLeapDoctor(probe.leap.doctor)] : []),
   ]
   return [
     `refused: LEMMA route requires Lean 4 (lean, lake) and a LEAP CLI binary (${LEAP_REQUIREMENT}), which are not ready (status: ${probe.status}; missing/unusable: ${probe.missing.join(", ")}). No run directory or plan artifact was created; zero budget spent.`,
@@ -599,31 +690,41 @@ function maskFencedCodeBlocks(rawText: string): string {
     .replace(/``[\s\S]*?``/g, " ")
     .replace(/`([^`\r\n]*)`/g, (_m, inner: string) => {
       const trimmed = inner.trim()
-      if (/^(?:sorry|[A-Za-z0-9_./-]+\.lean)$/i.test(trimmed)) return trimmed
+      if (/^(?:sorry|[a-z0-9_./-]+\.lean)$/i.test(trimmed)) return trimmed
       return " "
     })
 }
 
+/** Tactic closers that signal a Lean proof attempt (split for readability). */
+const LEAN_TACTIC_HEAD_RE =
+  /\b(?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_'.]*[\s\S]{0,200}?:=[\s\S]{0,120}?\b(?:by|sorry|rfl|simp|omega|linarith|exact|apply)\b/
+const LEAN_TACTIC_TAIL_RE =
+  /\b(?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_'.]*[\s\S]{0,200}?:=[\s\S]{0,120}?\b(?:intro|cases|induction|ring|norm_num|decide)\b/
+
+/** The Lean language as a real token: capitalised `Lean`, excluding the
+ * "lean manufacturing/startup/..." adjective uses via chained lookaheads. */
+const LEAN_WORD_RE =
+  /\bLean\b(?!\s+startup\b)(?!\s+manufacturing\b)(?!\s+agile\b)(?!\s+management\b)(?!\s+methodology\b)(?!\s+ux\b)(?!\s+product\b)/
+
 function hasLeanSignal(rawText: string): boolean {
   if (!rawText) return false
-  if (/\b[A-Za-z0-9_./-]+\.lean\b/i.test(rawText)) return true
+  if (/\b[a-z0-9_./-]+\.lean\b/i.test(rawText)) return true
   if (/\blean\s*4\b/i.test(rawText) || /\bleap-tools\b/i.test(rawText)) return true
-  if (/\bLean\b(?!\s+(?:startup|manufacturing|agile|management|methodology|ux|product)\b)/.test(rawText)) return true
+  if (LEAN_WORD_RE.test(rawText)) return true
   if (
     /\bimport\s+Mathlib\b/.test(rawText) ||
     /:=\s*by\b/.test(rawText) ||
     /\blake\s+build\b/.test(rawText) ||
     /\blakefile\.(?:lean|toml)\b/i.test(rawText) ||
-    /\b(?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_'.]*[\s\S]{0,200}?:=[\s\S]{0,120}?\b(?:by|sorry|rfl|simp|omega|linarith|exact|apply|intro|cases|induction|ring|norm_num|decide)\b/.test(
-      rawText,
-    )
+    LEAN_TACTIC_HEAD_RE.test(rawText) ||
+    LEAN_TACTIC_TAIL_RE.test(rawText)
   ) {
     return true
   }
   return false
 }
 
-const LEAN_TARGET_STR = String.raw`(?:Lean\s*4|Lean(?!\s+(?:startup|manufacturing|agile|management|methodology|ux|product)\b)|[A-Za-z0-9_./-]+\.lean\b)`
+const LEAN_TARGET_STR = String.raw`(?:Lean\s*4|Lean(?!\s+(?:startup|manufacturing|agile|management|methodology|ux|product)\b)|[a-z0-9_./-]+\.lean\b)`
 const PROVE_IN_LEAN_RE = new RegExp(
   String.raw`\b(?:prove|formalize|formalise|disprove|refute)\b[\s\S]{0,80}?\b(?:in|using|with|via)\s+${LEAN_TARGET_STR}`,
   "i",
@@ -632,57 +733,76 @@ const CHECK_PROOF_IN_LEAN_RE = new RegExp(
   String.raw`\b(?:verify|typecheck|type-check|kernel[- ]check|check)\b[\s\S]{0,60}?\b(?:proof|theorem|lemma|formalization|formalisation)\b[\s\S]{0,60}?\b(?:in|with|using|via)\s+${LEAN_TARGET_STR}`,
   "i",
 )
+const FILE_EXISTS_DIRECT_RE = /\b(?:check|verify)\s+(?:if|whether)\s+[a-z0-9_./-]+\.lean\s+exists\b/i
+/** `formalize <file>.lean` with or without the `the <noun> in/from` middle. */
+const FORMALIZE_FILE_DIRECT_RE = /\b(?:formalize|formalise)\s+[a-z0-9_./-]+\.lean\b/i
+const FORMALIZE_FILE_THE_RE =
+  /\b(?:formalize|formalise)\s+the\s+(?:theorem|lemma|proof|claim|statement)s?\s+(?:in|from)\s+[a-z0-9_./-]+\.lean\b/i
+const FILE_EXISTS_STATE_RE =
+  /\b(?:check|verify)\s+(?:if|whether)\s+[a-z0-9_./-]+\.lean\s+is\s+(?:present|tracked|committed|in)\b/i
 const NON_PROVE_STYLE_CLAUSE_RE =
   /\b(?:formatting|style|lint(?:ing)?|spelling|indentation|whitespace|syntax\s+highlighting|filename|names?|imports?\s+only)\b/i
-const FILE_EXISTS_CLAUSE_RE =
-  /\b(?:check|verify)\s+(?:if|whether)\s+[A-Za-z0-9_./-]+\.lean\s+(?:exists|is\s+(?:present|tracked|committed|in))\b/i
 const EXPLAIN_ONLY_START_RE = /^\s*(?:what\s+is|how\s+is|explain|describe|summarize|summarise)\b/i
 
 function clauseHasExplicitProofCheck(clause: string): boolean {
-  if (NON_PROVE_STYLE_CLAUSE_RE.test(clause) || FILE_EXISTS_CLAUSE_RE.test(clause)) return false
+  if (
+    NON_PROVE_STYLE_CLAUSE_RE.test(clause) ||
+    FILE_EXISTS_DIRECT_RE.test(clause) ||
+    FILE_EXISTS_STATE_RE.test(clause)
+  )
+    return false
   if (CHECK_PROOF_IN_LEAN_RE.test(clause)) return true
   if (
-    /\b(?:verify|typecheck|type-check|kernel[- ]check)\s+(?:the\s+)?(?:(?:proof|theorem|lemma|formalization|formalisation)s?\s+(?:in|of)\s+)?[A-Za-z0-9_./-]*\.lean\b/i.test(
+    /\b(?:verify|typecheck|type-check|kernel[- ]check)\s+(?:the\s+)?(?:(?:proof|theorem|lemma|formalization|formalisation)s?\s+(?:in|of)\s+)?[a-z0-9_./-]*\.lean\b/i.test(
       clause,
     )
   ) {
     return true
   }
-  return /\b(?:verify|typecheck|type-check|kernel[- ]check|check)\s+(?:(?:this|the|a)\s+)?[A-Za-z0-9_./-]*\.lean\s+(?:proof|theorem|lemma|formalization|formalisation)\b/i.test(
+  return /\b(?:verify|typecheck|type-check|kernel[- ]check|check)\s+(?:(?:this|the|a)\s+)?[a-z0-9_./-]*\.lean\s+(?:proof|theorem|lemma|formalization|formalisation)\b/i.test(
     clause,
   )
 }
 
+const WRITE_FORMALIZATION_RE =
+  /\b(?:write|produce|create|give|run|build|do)\s+(?:a\s+|the\s+)?(?:Lean\s*4|Lean)\s+(?:formalization|formalisation|proof|verification)\b/i
+const COMPLETE_PROOF_RE = /\b(?:complete|finish)\s+(?:the\s+)?(?:proof|formalization|formalisation)\b/i
+const FILL_SORRY_RE =
+  /\b(?:fill(?:\s+in)?|replace|eliminate|remove|resolve|discharge)\s+(?:the\s+|all\s+)?`?sorry`?s?\b/i
+
+/** Explicit prove/formalize intent: in-Lean proof, authored formalization, or file formalize. */
+function matchProveOrFormalize(proseOnly: string): boolean {
+  return (
+    PROVE_IN_LEAN_RE.test(proseOnly) ||
+    (!EXPLAIN_ONLY_START_RE.test(proseOnly) && WRITE_FORMALIZATION_RE.test(proseOnly)) ||
+    FORMALIZE_FILE_DIRECT_RE.test(proseOnly) ||
+    FORMALIZE_FILE_THE_RE.test(proseOnly)
+  )
+}
+
+/** Complete/fill-sorry intent over an existing formalization. */
+function matchCompleteOrFillSorry(proseOnly: string): boolean {
+  return COMPLETE_PROOF_RE.test(proseOnly) || FILL_SORRY_RE.test(proseOnly)
+}
+
 function hasExplicitLeanRequest(proseOnly: string): boolean {
-  if (!proseOnly || !proseOnly.trim()) return false
+  if (!proseOnly?.trim()) return false
 
   const hasProseLeanTarget =
     /\blean\s*4\b/i.test(proseOnly) ||
-    /\bLean\b(?!\s+(?:startup|manufacturing|agile|management|methodology|ux|product)\b)/.test(proseOnly) ||
-    /\b[A-Za-z0-9_./-]+\.lean\b/i.test(proseOnly) ||
+    LEAN_WORD_RE.test(proseOnly) ||
+    /\b[a-z0-9_./-]+\.lean\b/i.test(proseOnly) ||
     /\bleap-tools\b/i.test(proseOnly) ||
     /\blake\s+build\b/i.test(proseOnly)
 
   if (!hasProseLeanTarget) return false
 
-  const proveOrFormalize =
-    PROVE_IN_LEAN_RE.test(proseOnly) ||
-    (!EXPLAIN_ONLY_START_RE.test(proseOnly) &&
-      /\b(?:write|produce|create|give|run|build|do)\s+(?:a\s+|the\s+)?(?:Lean\s*4|Lean)\s+(?:formalization|formalisation|proof|verification)\b/i.test(
-        proseOnly,
-      )) ||
-    /\b(?:formalize|formalise)\s+(?:the\s+(?:theorem|lemma|proof|claim|statement)s?\s+(?:in|from)\s+)?[A-Za-z0-9_./-]+\.lean\b/i.test(
-      proseOnly,
-    )
+  const proveOrFormalize = matchProveOrFormalize(proseOnly)
 
   const clauses = proseOnly.split(/(?:[;\n]+|\.(?=\s|$)|,\s*(?:then|and\s+then)\s+)/)
   const checkProof = clauses.some((c) => clauseHasExplicitProofCheck(c))
 
-  const completeOrFillSorry =
-    /\b(?:complete|finish)\s+(?:the\s+)?(?:proof|formalization|formalisation)\b/i.test(proseOnly) ||
-    /\b(?:fill(?:\s+in)?|replace|eliminate|remove|resolve|discharge)\s+(?:the\s+|all\s+)?`?sorry`?s?\b/i.test(
-      proseOnly,
-    )
+  const completeOrFillSorry = matchCompleteOrFillSorry(proseOnly)
 
   return proveOrFormalize || checkProof || completeOrFillSorry
 }
@@ -710,13 +830,22 @@ function isDocumentReviewRequest(rawText: string, proseOnly: string, inputs: str
   return hasDocument === true || suppliedDocInInputs || suppliedDocInText
 }
 
+/** Normalize the lemma route input union into raw text, file inputs, and doc flag. */
+function normalizeLemmaInput(input: string | { request?: string; inputs?: string[]; hasDocument?: boolean }): {
+  rawText: string
+  inputs: string[]
+  hasDocument: boolean
+} {
+  if (typeof input === "string") return { rawText: input, inputs: [], hasDocument: false }
+  const arrayInputs = Array.isArray(input?.inputs) ? input.inputs : []
+  return { rawText: String(input?.request ?? ""), inputs: arrayInputs.map(String), hasDocument: input?.hasDocument === true }
+}
+
 export function classifyLemmaRoute(
   input: string | { request?: string; inputs?: string[]; hasDocument?: boolean },
   _root?: string,
 ): LemmaRouteClassification {
-  const rawText = typeof input === "string" ? input : String(input?.request ?? "")
-  const inputs = typeof input === "string" ? [] : (Array.isArray(input?.inputs) ? input.inputs : []).map(String)
-  const hasDocument = typeof input === "string" ? false : input?.hasDocument === true
+  const { rawText, inputs, hasDocument } = normalizeLemmaInput(input)
 
   const proseOnly = maskFencedCodeBlocks(rawText)
   const docReview = isDocumentReviewRequest(rawText, proseOnly, inputs, hasDocument)
@@ -821,6 +950,42 @@ export function classifyLemmaRoute(
  * Char literals do not open strings, and optionally strips string literal
  * interiors (`"..."` -> `""`, preserving newlines).
  */
+/** Lean 4 Char literal (`'a'`, `'\n'`, `'\x41'`) anchored at a string start. */
+const LEAN_CHAR_LIT_RE = /^'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[^\r\n]))'/
+
+/** Match a Char literal at i (guarding against identifier primes); null when absent. */
+function matchLeanCharLiteral(
+  source: string,
+  i: number,
+  stripStrings: boolean,
+): { text: string; next: number } | null {
+  if (source[i] !== "'" || (i !== 0 && /[A-Za-z0-9_.'»]/.test(source[i - 1]))) return null
+  const charLit = LEAN_CHAR_LIT_RE.exec(source.slice(i))
+  if (!charLit) return null
+  return { text: stripStrings ? "' '" : charLit[0], next: i + charLit[0].length }
+}
+
+/** One escape inside a string literal: emitted text plus extra advance. */
+function scanStringEscape(source: string, i: number, stripStrings: boolean): { text: string; skip: number } {
+  const n = source[i + 1]
+  if (n === undefined) return { text: stripStrings ? "" : source[i], skip: 0 }
+  if (!stripStrings) return { text: source[i] + n, skip: 1 }
+  return { text: n === "\n" ? "\n" : "", skip: 1 }
+}
+
+/** One step inside a `/-...-/` block comment: emitted chunk, depth, and next offset. */
+function stepScanBlockComment(
+  source: string,
+  i: number,
+  depth: number,
+): { chunk: string; depth: number; next: number } {
+  const c = source[i]
+  const n = source[i + 1]
+  if (c === "/" && n === "-") return { chunk: "", depth: depth + 1, next: i + 1 }
+  if (c === "-" && n === "/") return { chunk: " ", depth: depth - 1, next: i + 1 }
+  return { chunk: c === "\n" ? "\n" : " ", depth, next: i }
+}
+
 function scanLeanSource(source: string, stripStrings: boolean): string {
   let out = ""
   let blockDepth = 0
@@ -840,30 +1005,18 @@ function scanLeanSource(source: string, stripStrings: boolean): string {
     }
 
     if (blockDepth > 0) {
-      if (c === "/" && n === "-") {
-        blockDepth++
-        i++
-        continue
-      }
-      if (c === "-" && n === "/") {
-        blockDepth--
-        i++
-        out += " "
-        continue
-      }
-      out += c === "\n" ? "\n" : " "
+      const step = stepScanBlockComment(source, i, blockDepth)
+      blockDepth = step.depth
+      out += step.chunk
+      i = step.next
       continue
     }
 
     if (inString) {
       if (c === "\\") {
-        if (n !== undefined) {
-          if (!stripStrings) out += c + n
-          else if (n === "\n") out += "\n"
-          i++
-        } else if (!stripStrings) {
-          out += c
-        }
+        const esc = scanStringEscape(source, i, stripStrings)
+        out += esc.text
+        i += esc.skip
       } else if (c === '"') {
         inString = false
         out += '"'
@@ -876,13 +1029,11 @@ function scanLeanSource(source: string, stripStrings: boolean): string {
     }
 
     // Handle Lean 4 Char literals like `'"'` when `'` is not a trailing identifier prime.
-    if (c === "'" && (i === 0 || !/[A-Za-z0-9_.'»]/.test(source[i - 1]))) {
-      const charLit = source.slice(i).match(/^'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[^\r\n]))'/)
-      if (charLit) {
-        out += stripStrings ? "' '" : charLit[0]
-        i += charLit[0].length - 1
-        continue
-      }
+    const lit = matchLeanCharLiteral(source, i, stripStrings)
+    if (lit) {
+      out += lit.text
+      i = lit.next - 1
+      continue
     }
 
     if (c === '"') {
@@ -919,7 +1070,7 @@ export function stripLeanCommentsAndStrings(source: string): string {
   return scanLeanSource(source, true)
 }
 
-export interface ProofHoleCheck {
+interface ProofHoleCheck {
   hasSorry: boolean
   hasAdmit: boolean
   hasUnauthorizedAxiom: boolean
@@ -930,24 +1081,15 @@ function stripGuillemets(name: string): string {
   return name.startsWith("«") && name.endsWith("»") && name.length >= 2 ? name.slice(1, -1) : name
 }
 
-export function detectLeanProofHoles(
-  source: string,
-  compilerOutput = "",
-  allowedAxioms: string[] = [],
-): ProofHoleCheck {
-  const codeOnly = stripLeanCommentsAndStrings(source)
-  const allowed = new Set<string>()
-  for (const a of allowedAxioms) {
-    const trimmed = String(a).trim()
-    if (!trimmed) continue
-    allowed.add(trimmed)
-    allowed.add(stripGuillemets(trimmed))
-  }
-  const findings: string[] = []
+/** Source-text holes: `sorry` / `sorryAx` / `admit` / undeclared axioms. */
+function scanSourceProofHoles(
+  codeOnly: string,
+  allowed: Set<string>,
+  findings: string[],
+): { hasSorry: boolean; hasAdmit: boolean; hasUnauthorizedAxiom: boolean } {
   let hasSorry = false
   let hasAdmit = false
   let hasUnauthorizedAxiom = false
-
   if (/\bsorry\b/.test(codeOnly)) {
     hasSorry = true
     findings.push("source contains 'sorry'")
@@ -970,7 +1112,16 @@ export function detectLeanProofHoles(
       findings.push(`unauthorized axiom declaration: ${clean(axName, 64)}`)
     }
   }
+  return { hasSorry, hasAdmit, hasUnauthorizedAxiom }
+}
 
+/** Compiler-output holes: reported `sorry` / `admit` usage. */
+function scanCompilerProofHoles(
+  compilerOutput: string,
+  findings: string[],
+  source: { hasSorry: boolean; hasAdmit: boolean },
+): { hasSorry: boolean; hasAdmit: boolean } {
+  let { hasSorry, hasAdmit } = source
   if (/declaration uses 'sorry'/i.test(compilerOutput) || /\buses 'sorry'/i.test(compilerOutput) || /\bsorryAx\b/.test(compilerOutput)) {
     hasSorry = true
     if (!findings.some((f) => f.includes("compiler"))) {
@@ -981,27 +1132,46 @@ export function detectLeanProofHoles(
     hasAdmit = true
     findings.push("compiler reported 'admit'")
   }
+  return { hasSorry, hasAdmit }
+}
 
-  return { hasSorry, hasAdmit, hasUnauthorizedAxiom, findings }
+export function detectLeanProofHoles(
+  source: string,
+  compilerOutput = "",
+  allowedAxioms: string[] = [],
+): ProofHoleCheck {
+  const codeOnly = stripLeanCommentsAndStrings(source)
+  const allowed = new Set<string>()
+  for (const a of allowedAxioms) {
+    const trimmed = String(a).trim()
+    if (!trimmed) continue
+    allowed.add(trimmed)
+    allowed.add(stripGuillemets(trimmed))
+  }
+  const findings: string[] = []
+  const fromSource = scanSourceProofHoles(codeOnly, allowed, findings)
+  const fromCompiler = scanCompilerProofHoles(compilerOutput, findings, fromSource)
+
+  return { hasSorry: fromCompiler.hasSorry, hasAdmit: fromCompiler.hasAdmit, hasUnauthorizedAxiom: fromSource.hasUnauthorizedAxiom, findings }
 }
 
 // ---------------------------------------------------------------------------
 // Declaration binding (verified attempt must prove the approved proposition)
 // ---------------------------------------------------------------------------
 
-export interface LeanDeclaration {
+interface LeanDeclaration {
   name: string
   type: string
   normalizedType: string
 }
 
-export interface DeclarationBindingExpectation {
+interface DeclarationBindingExpectation {
   declaration?: string | null
   statement: string
   disproof?: boolean
 }
 
-export interface DeclarationBindingResult {
+interface DeclarationBindingResult {
   ok: boolean
   declaration?: LeanDeclaration
   findings: string[]
@@ -1012,7 +1182,7 @@ const LEAN_DECL_START_RE =
 
 /** Collapse whitespace in a Lean statement/type so formatting differences do not matter. */
 function normalizeLeanStatement(statement: unknown): string {
-  return stripLeanComments(String(statement ?? ""))
+  return stripLeanComments(lemmaTextRaw(statement))
     .replace(/\s+/g, " ")
     .trim()
 }
@@ -1022,24 +1192,48 @@ interface LeanMaskResult {
   error?: string
 }
 
+/** Skip a `"..."` string starting at its opening quote; returns the offset past it. */
+function skipQuotationString(source: string, i: number): number {
+  let j = i + 1
+  while (j < source.length) {
+    if (source[j] === "\\") {
+      j += 2
+      continue
+    }
+    if (source[j] === '"') {
+      j++
+      break
+    }
+    j++
+  }
+  return j
+}
+
+/** Skip a nested `/-...-/` block comment starting at its opener. */
+function skipNestedBlockComment(source: string, i: number): number {
+  let block = 1
+  let j = i + 2
+  while (j < source.length && block > 0) {
+    if (source[j] === "/" && source[j + 1] === "-") {
+      block++
+      j += 2
+    } else if (source[j] === "-" && source[j + 1] === "/") {
+      block--
+      j += 2
+    } else {
+      j++
+    }
+  }
+  return j
+}
+
 function findLeanQuotationEnd(source: string, openParen: number): number {
   let depth = 0
   let i = openParen
   while (i < source.length) {
     const c = source[i]
     if (c === '"') {
-      i++
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2
-          continue
-        }
-        if (source[i] === '"') {
-          i++
-          break
-        }
-        i++
-      }
+      i = skipQuotationString(source, i)
       continue
     }
     if (c === "-" && source[i + 1] === "-") {
@@ -1047,27 +1241,13 @@ function findLeanQuotationEnd(source: string, openParen: number): number {
       continue
     }
     if (c === "/" && source[i + 1] === "-") {
-      let block = 1
-      i += 2
-      while (i < source.length && block > 0) {
-        if (source[i] === "/" && source[i + 1] === "-") {
-          block++
-          i += 2
-        } else if (source[i] === "-" && source[i + 1] === "/") {
-          block--
-          i += 2
-        } else {
-          i++
-        }
-      }
+      i = skipNestedBlockComment(source, i)
       continue
     }
-    if (c === "'" && (i === 0 || !/[A-Za-z0-9_.'»]/.test(source[i - 1]))) {
-      const charLit = source.slice(i).match(/^'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[^\r\n]))'/)
-      if (charLit) {
-        i += charLit[0].length
-        continue
-      }
+    const lit = matchLeanCharLiteral(source, i, false)
+    if (lit) {
+      i = lit.next
+      continue
     }
     if (c === "(") depth++
     else if (c === ")") {
@@ -1085,6 +1265,78 @@ function findLeanQuotationEnd(source: string, openParen: number): number {
  * Unreliable delimiters fail closed: a caller must not guess what a quotation
  * contains. This is a lexical defense, not a Lean parser.
  */
+/** Mask a `--` line comment from i to (not including) the newline. */
+function maskLineComment(src: string, i: number): { masked: string; next: number } {
+  let out = ""
+  let j = i
+  while (j < src.length && src[j] !== "\n") {
+    out += " "
+    j++
+  }
+  return { masked: out, next: j }
+}
+
+/** Mask a nested `/-...-/` block comment; error when unterminated. */
+function maskBlockComment(src: string, i: number): { masked: string; next: number } | { error: string } {
+  let out = "  "
+  let j = i + 2
+  let depth = 1
+  while (j < src.length && depth > 0) {
+    if (src[j] === "/" && src[j + 1] === "-") {
+      depth++
+      out += "  "
+      j += 2
+    } else if (src[j] === "-" && src[j + 1] === "/") {
+      depth--
+      out += "  "
+      j += 2
+    } else {
+      out += src[j] === "\n" ? "\n" : " "
+      j++
+    }
+  }
+  if (depth > 0) return { error: "refused: unterminated block comment; cannot scan declarations" }
+  return { masked: out, next: j }
+}
+
+/** Mask a `"..."` string literal with escapes; error when unterminated. */
+function maskStringLiteral(src: string, i: number): { masked: string; next: number } | { error: string } {
+  let out = " "
+  let j = i + 1
+  let closed = false
+  while (j < src.length) {
+    if (src[j] === "\\") {
+      out += src[j + 1] === "\n" ? "\n" : " "
+      j += 2
+      continue
+    }
+    if (src[j] === '"') {
+      out += " "
+      j++
+      closed = true
+      break
+    }
+    out += src[j] === "\n" ? "\n" : " "
+    j++
+  }
+  if (!closed) return { error: "refused: unterminated string literal; cannot scan declarations" }
+  return { masked: out, next: j }
+}
+
+/** Mask a backtick syntax quotation; error when not a quotation or unterminated. */
+function maskSyntaxQuotation(src: string, i: number): { masked: string; next: number } | { error: string } {
+  let j = i
+  while (j < src.length && src[j] === "`") j++
+  if (src[j] !== "(") {
+    return { error: "refused: cannot delimit syntax quotation; declaration binding is unavailable" }
+  }
+  const end = findLeanQuotationEnd(src, j)
+  if (end < 0) return { error: "refused: unterminated syntax quotation; cannot scan declarations" }
+  let out = ""
+  for (let k = i; k < end; k++) out += src[k] === "\n" ? "\n" : " "
+  return { masked: out, next: end }
+}
+
 function maskLeanDeclarationsSource(source: string): LeanMaskResult {
   const src = String(source ?? "")
   let out = ""
@@ -1092,73 +1344,38 @@ function maskLeanDeclarationsSource(source: string): LeanMaskResult {
   while (i < src.length) {
     const c = src[i]
     if (c === "-" && src[i + 1] === "-") {
-      while (i < src.length && src[i] !== "\n") {
-        out += " "
-        i++
-      }
+      const r = maskLineComment(src, i)
+      out += r.masked
+      i = r.next
       continue
     }
     if (c === "/" && src[i + 1] === "-") {
-      let depth = 1
-      out += "  "
-      i += 2
-      while (i < src.length && depth > 0) {
-        if (src[i] === "/" && src[i + 1] === "-") {
-          depth++
-          out += "  "
-          i += 2
-        } else if (src[i] === "-" && src[i + 1] === "/") {
-          depth--
-          out += "  "
-          i += 2
-        } else {
-          out += src[i] === "\n" ? "\n" : " "
-          i++
-        }
-      }
-      if (depth > 0) return { error: "refused: unterminated block comment; cannot scan declarations" }
+      const r = maskBlockComment(src, i)
+      if ("error" in r) return r
+      out += r.masked
+      i = r.next
       continue
     }
     if (c === '"') {
-      out += " "
-      i++
-      let closed = false
-      while (i < src.length) {
-        if (src[i] === "\\") {
-          out += src[i + 1] === "\n" ? "\n" : " "
-          i += 2
-          continue
-        }
-        if (src[i] === '"') {
-          out += " "
-          i++
-          closed = true
-          break
-        }
-        out += src[i] === "\n" ? "\n" : " "
-        i++
-      }
-      if (!closed) return { error: "refused: unterminated string literal; cannot scan declarations" }
+      const r = maskStringLiteral(src, i)
+      if ("error" in r) return r
+      out += r.masked
+      i = r.next
       continue
     }
     if (c === "'" && (i === 0 || !/[A-Za-z0-9_.'»]/.test(src[i - 1]))) {
-      const charLit = src.slice(i).match(/^'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[^\r\n]))'/)
+      const charLit = LEAN_CHAR_LIT_RE.exec(src.slice(i))
       if (charLit) {
-        for (let k = 0; k < charLit[0].length; k++) out += charLit[0][k] === "\n" ? "\n" : " "
+        out += charLit[0].replace(/[^\n]/g, " ")
         i += charLit[0].length
         continue
       }
     }
     if (c === "`") {
-      let j = i
-      while (j < src.length && src[j] === "`") j++
-      if (src[j] !== "(") {
-        return { error: "refused: cannot delimit syntax quotation; declaration binding is unavailable" }
-      }
-      const end = findLeanQuotationEnd(src, j)
-      if (end < 0) return { error: "refused: unterminated syntax quotation; cannot scan declarations" }
-      for (let k = i; k < end; k++) out += src[k] === "\n" ? "\n" : " "
-      i = end
+      const r = maskSyntaxQuotation(src, i)
+      if ("error" in r) return r
+      out += r.masked
+      i = r.next
       continue
     }
     out += c
@@ -1182,7 +1399,7 @@ function stripSimpleBinderParens(binders: string): string | null {
   let rest = binders.trim()
   let out = ""
   while (rest) {
-    const m = rest.match(/^[([{]([^()[\]{}]*)[)\]}]/)
+    const m = /^[([{]([^()[\]{}]*)[)\]}]/.exec(rest)
     if (!m) return null
     out += (out ? " " : "") + m[1].trim()
     rest = rest.slice(m[0].length).trim()
@@ -1195,6 +1412,40 @@ function stripSimpleBinderParens(binders: string): string | null {
  * equivalent `(n : Nat) : P` and `∀ n : Nat, P` spellings, so binder forms are
  * expanded. This is still a syntactic comparison, never semantic equality.
  */
+/** Split the body after the first comma: binders before, body after. */
+function matchForallBody(rest: string): { binders: string; body: string } | null {
+  const comma = rest.indexOf(",")
+  if (comma <= 0 || comma >= rest.length - 1) return null
+  const after = rest.slice(comma + 1)
+  const stripped = after.replace(/^\s+/, "")
+  return { binders: rest.slice(0, comma), body: stripped.length > 0 ? stripped : after.slice(-1) }
+}
+
+/** Split a `∀ binders, body` statement; null when the shape does not match. */
+function matchForallStatement(raw: string): { binders: string; body: string } | null {
+  if (raw.length < 2 || raw[0] !== "∀" || !/\s/.test(raw[1])) return null
+  let w = 1
+  while (w < raw.length && /\s/.test(raw[w])) w++
+  for (let j = w; j >= 2; j--) {
+    const matched = matchForallBody(raw.slice(j))
+    if (matched) return matched
+  }
+  return null
+}
+
+/** Expand a `(binders) : body` statement into its `∀` spelling variants. */
+function addBinderColonVariants(raw: string, variants: Set<string>): void {
+  if (!/^[([{]/.test(raw)) return
+  const idx = findTopLevelBinderColon(raw)
+  if (idx <= 0) return
+  const binders = raw.slice(0, idx).trim()
+  const body = raw.slice(idx + 1).trim()
+  if (!binders || !body) return
+  variants.add(normalizeLeanStatement(`∀ ${binders}, ${body}`))
+  const simple = stripSimpleBinderParens(binders)
+  if (simple) variants.add(normalizeLeanStatement(`∀ ${simple}, ${body}`))
+}
+
 function leanStatementVariants(statement: unknown): string[] {
   const raw = normalizeLeanStatement(statement)
   const variants = new Set<string>()
@@ -1204,24 +1455,44 @@ function leanStatementVariants(statement: unknown): string[] {
     variants.add(base.replace(/¬\s+/g, "¬"))
     variants.add(base.replace(/\bNot\s+\(/g, "Not("))
   }
-  if (/^[([{]/.test(raw)) {
-    const idx = findTopLevelBinderColon(raw)
+  addBinderColonVariants(raw, variants)
+  const forall = matchForallStatement(raw)
+  if (forall) {
+    const simple = stripSimpleBinderParens(forall.binders)
+    if (simple) variants.add(normalizeLeanStatement(`∀ ${simple}, ${forall.body}`))
+  }
+  return [...variants].filter(Boolean)
+}
+
+/** Negated proposition spellings of one expected form. */
+function negatedFormCandidates(statement: string): string[] {
+  return [`Not (${statement})`, `¬(${statement})`, `¬ (${statement})`, `¬${statement}`, `Not ${statement}`]
+}
+
+/** Binder-local negations: `(binders) : ¬body` proves `∀ binders, ¬body`. */
+function binderNegationCandidates(statement: string): string[] {
+  const out: string[] = []
+  // `(n : Nat) : ¬P n` proves `∀ n, ¬P n`, which implies `¬∀ n, P n`.
+  // Binder-local negation is therefore a sound (stronger) disproof.
+  if (/^[([{]/.test(statement)) {
+    const idx = findTopLevelBinderColon(statement)
     if (idx > 0) {
-      const binders = raw.slice(0, idx).trim()
-      const body = raw.slice(idx + 1).trim()
+      const binders = statement.slice(0, idx).trim()
+      const body = statement.slice(idx + 1).trim()
       if (binders && body) {
-        variants.add(normalizeLeanStatement(`∀ ${binders}, ${body}`))
-        const simple = stripSimpleBinderParens(binders)
-        if (simple) variants.add(normalizeLeanStatement(`∀ ${simple}, ${body}`))
+        for (const negatedBody of [`¬(${body})`, `¬ (${body})`, `Not (${body})`]) {
+          out.push(`${binders} : ${negatedBody}`)
+        }
       }
     }
   }
-  const forall = raw.match(/^∀\s+([\s\S]+?),\s*([\s\S]+)$/)
+  const forall = matchForallStatement(statement)
   if (forall) {
-    const simple = stripSimpleBinderParens(forall[1])
-    if (simple) variants.add(normalizeLeanStatement(`∀ ${simple}, ${forall[2]}`))
+    for (const negatedBody of [`¬(${forall.body})`, `¬ (${forall.body})`, `Not (${forall.body})`]) {
+      out.push(`∀ ${forall.binders}, ${negatedBody}`)
+    }
   }
-  return [...variants].filter(Boolean)
+  return out
 }
 
 /** Syntactic proposition match, including binder and negation spelling forms. */
@@ -1233,34 +1504,17 @@ export function leanStatementMatches(actual: unknown, expected: unknown, disproo
 
   const candidates = new Set<string>()
   for (const statement of expectedForms) {
-    for (const negated of [`Not (${statement})`, `¬(${statement})`, `¬ (${statement})`, `¬${statement}`, `Not ${statement}`]) {
+    for (const negated of negatedFormCandidates(statement)) {
       for (const form of leanStatementVariants(negated)) candidates.add(form)
     }
-    // `(n : Nat) : ¬P n` proves `∀ n, ¬P n`, which implies `¬∀ n, P n`.
-    // Binder-local negation is therefore a sound (stronger) disproof.
-    if (/^[([{]/.test(statement)) {
-      const idx = findTopLevelBinderColon(statement)
-      if (idx > 0) {
-        const binders = statement.slice(0, idx).trim()
-        const body = statement.slice(idx + 1).trim()
-        if (binders && body) {
-          for (const negatedBody of [`¬(${body})`, `¬ (${body})`, `Not (${body})`]) {
-            for (const form of leanStatementVariants(`${binders} : ${negatedBody}`)) candidates.add(form)
-          }
-        }
-      }
-    }
-    const forall = statement.match(/^∀\s+([\s\S]+?),\s*([\s\S]+)$/)
-    if (forall) {
-      for (const negatedBody of [`¬(${forall[2]})`, `¬ (${forall[2]})`, `Not (${forall[2]})`]) {
-        for (const form of leanStatementVariants(`∀ ${forall[1]}, ${negatedBody}`)) candidates.add(form)
-      }
+    for (const binderNegated of binderNegationCandidates(statement)) {
+      for (const form of leanStatementVariants(binderNegated)) candidates.add(form)
     }
   }
   return [...actualForms].some((form) => candidates.has(form))
 }
 
-export interface LeanDeclarationScan {
+interface LeanDeclarationScan {
   declarations: LeanDeclaration[]
   errors: string[]
 }
@@ -1327,6 +1581,33 @@ export function parseLeanDeclarations(source: string): LeanDeclaration[] {
  * quotations, namespaces, private/protected, duplicate names, more than one
  * candidate) are rejected; there is no "first match".
  */
+/** Select the bound declaration: named match, sole candidate, or ambiguity refusal. */
+function selectBoundDeclaration(
+  declarations: LeanDeclaration[],
+  expectedName: string,
+  findings: string[],
+): LeanDeclaration | undefined {
+  if (expectedName) {
+    const matches = declarations.filter((d) => stripGuillemets(d.name) === expectedName)
+    if (matches.length > 1) {
+      findings.push(`verified attempt declares ${matches.length} theorem/lemmas named "${expectedName}"; ambiguous binding is refused`)
+    } else if (matches.length === 1) {
+      return matches[0]
+    } else {
+      const found = declarations.map((d) => d.name).join(", ")
+      findings.push(
+        `verified attempt does not declare expected theorem/lemma "${expectedName}" (found: ${found || "none"})`,
+      )
+    }
+    return undefined
+  }
+  if (declarations.length === 1) return declarations[0]
+  findings.push(
+    `cannot bind proposition: verified attempt declares ${declarations.length} theorem/lemma candidates and no declaration name is recorded on the node`,
+  )
+  return undefined
+}
+
 export function bindVerifiedDeclaration(
   source: string,
   expected: DeclarationBindingExpectation,
@@ -1350,26 +1631,7 @@ export function bindVerifiedDeclaration(
     findings.push("approved node statement is empty; cannot bind the verified declaration to a proposition")
   }
 
-  let declaration: LeanDeclaration | undefined
-  if (expectedName) {
-    const matches = declarations.filter((d) => stripGuillemets(d.name) === expectedName)
-    if (matches.length > 1) {
-      findings.push(`verified attempt declares ${matches.length} theorem/lemmas named "${expectedName}"; ambiguous binding is refused`)
-    } else if (matches.length === 1) {
-      declaration = matches[0]
-    } else {
-      const found = declarations.map((d) => d.name).join(", ")
-      findings.push(
-        `verified attempt does not declare expected theorem/lemma "${expectedName}" (found: ${found || "none"})`,
-      )
-    }
-  } else if (declarations.length === 1) {
-    declaration = declarations[0]
-  } else {
-    findings.push(
-      `cannot bind proposition: verified attempt declares ${declarations.length} theorem/lemma candidates and no declaration name is recorded on the node`,
-    )
-  }
+  const declaration = selectBoundDeclaration(declarations, expectedName, findings)
 
   if (declaration && statement) {
     if (!leanStatementMatches(declaration.normalizedType, statement, expected.disproof === true)) {
@@ -1390,7 +1652,7 @@ export function bindVerifiedDeclaration(
 /** Axioms Lean itself and Mathlib treat as standard, non-proof-relevant trust. */
 const STANDARD_LEAN_AXIOMS = ["Classical.choice", "propext", "Quot.sound"] as const
 
-export interface AxiomDependencyCheck {
+interface AxiomDependencyCheck {
   recognized: boolean
   dependencies: string[]
   unauthorized: string[]
@@ -1429,24 +1691,29 @@ interface AxiomDependencyEvaluation {
 }
 
 /** Classify a dependency list against the standard axioms + caller allowlist. */
+/** Normalize an axiom name for allowlist comparison; "" when blank. */
+function cleanAxiomName(value: unknown): string {
+  return stripGuillemets(lemmaTextRaw(value).trim())
+}
+
 function evaluateAxiomDependencies(
   dependencies: string[],
   allowedAxioms: string[] = [],
 ): AxiomDependencyEvaluation {
   const allowed = new Set<string>(STANDARD_LEAN_AXIOMS)
   for (const a of allowedAxioms) {
-    const name = stripGuillemets(String(a ?? "").trim())
+    const name = cleanAxiomName(a)
     if (name) allowed.add(name)
   }
 
   const unauthorized: string[] = []
   for (const dep of dependencies) {
-    const name = stripGuillemets(String(dep ?? "").trim())
+    const name = cleanAxiomName(dep)
     if (!name) continue
     if (name === "sorryAx" || !allowed.has(name)) unauthorized.push(name)
   }
 
-  const uniqueDeps = [...new Set(dependencies.map((d) => stripGuillemets(String(d ?? "").trim())).filter(Boolean))]
+  const uniqueDeps = [...new Set(dependencies.map(cleanAxiomName).filter(Boolean))]
   const uniqueUnauthorized = [...new Set(unauthorized)]
   const findings =
     uniqueUnauthorized.length > 0
@@ -1462,22 +1729,14 @@ function evaluateAxiomDependencies(
  * axioms` count. Exactly one report must exist, and it must name `declaration`.
  * `sorryAx` is never allowed, even if a caller tries to allowlist it.
  */
-export function parseLeanAxiomOutput(
-  output: unknown,
-  allowedAxioms: string[] = [],
-  declarationName?: string,
-): AxiomDependencyCheck {
-  const expected = stripGuillemets(String(declarationName ?? "").trim())
-  if (!expected) {
-    return {
-      recognized: false,
-      dependencies: [],
-      unauthorized: [],
-      findings: ["refused: declaration name is required to parse axiom probe output (failing closed)"],
-    }
-  }
 
-  const text = String(output ?? "").replace(/\r\n?/g, "\n")
+/** Quote foreign declaration names for the probe-mismatch refusal. */
+function quoteReportNames(foreign: Array<{ name: string }>): string {
+  return foreign.map((r) => `"${r.name}"`).join(", ")
+}
+
+/** Match all `#print axioms` report lines in probe output. */
+function matchAxiomReports(text: string): Array<{ name: string; dependencies: string[] | null }> {
   const reports: Array<{ name: string; dependencies: string[] | null }> = []
   const reportRe =
     /^[ \t]*'([^'\r\n]+)'[ \t]+(?:depends on axioms:[ \t]*\[([^\]\r\n]*)\]|does not depend on any axioms)[ \t]*$/gim
@@ -1487,12 +1746,20 @@ export function parseLeanAxiomOutput(
       dependencies: m[2] === undefined ? null : m[2].split(",").map((d) => stripGuillemets(d.trim())).filter(Boolean),
     })
   }
+  return reports
+}
 
+/** Exactly one report naming the declaration; otherwise fail closed. */
+function assembleAxiomCheck(
+  reports: Array<{ name: string; dependencies: string[] | null }>,
+  expected: string,
+  allowedAxioms: string[],
+): AxiomDependencyCheck {
   const findings: string[] = []
   const foreign = reports.filter((r) => r.name !== expected)
   if (foreign.length > 0) {
     findings.push(
-      `refused: axiom probe output contains a report for a different declaration (${foreign.map((r) => `"${r.name}"`).join(", ")})`,
+      `refused: axiom probe output contains a report for a different declaration (${quoteReportNames(foreign)})`,
     )
   }
   const matches = reports.filter((r) => r.name === expected)
@@ -1518,19 +1785,41 @@ export function parseLeanAxiomOutput(
   }
 }
 
-export interface LeanAxiomProbeOptions {
+export function parseLeanAxiomOutput(
+  output: unknown,
+  allowedAxioms: string[] = [],
+  declarationName?: string,
+): AxiomDependencyCheck {
+  const expected = stripGuillemets(String(declarationName ?? "").trim())
+  if (!expected) {
+    return {
+      recognized: false,
+      dependencies: [],
+      unauthorized: [],
+      findings: ["refused: declaration name is required to parse axiom probe output (failing closed)"],
+    }
+  }
+
+  const text = lemmaTextRaw(output).replace(/\r\n?/g, "\n")
+  const reports = matchAxiomReports(text)
+  return assembleAxiomCheck(reports, expected, allowedAxioms)
+}
+
+type LeanRunMode = "lean" | "lake-env-lean" | "lake-build"
+
+interface LeanAxiomProbeOptions {
   filePath: string
   declaration: string
   /** Run root when `filePath` is a run artifact: pins the probe create/unlink. */
   runDir?: string
   cwd?: string
-  mode?: "lean" | "lake-env-lean" | "lake-build"
+  mode?: LeanRunMode
   env?: NodeJS.ProcessEnv
   timeoutMs?: number
   allowedAxioms?: string[]
 }
 
-export interface LeanAxiomProbeResult {
+interface LeanAxiomProbeResult {
   executed: boolean
   check: AxiomDependencyCheck
   stdout: string
@@ -1542,6 +1831,109 @@ function isSafeLeanDeclarationName(name: unknown): name is string {
   return typeof name === "string" && /^(?:«[^»]+»|[A-Za-z_][A-Za-z0-9_'.]*)$/.test(name)
 }
 
+/** Failure envelope for the axiom probe: never executed, findings recorded. */
+function axiomProbeFailure(findings: string[], error: string | undefined): LeanAxiomProbeResult {
+  const empty: AxiomDependencyCheck = { recognized: false, dependencies: [], unauthorized: [], findings: [] }
+  return { executed: false, check: { ...empty, findings }, stdout: "", stderr: "", error }
+}
+
+/** Resolve the throwaway probe file target, pinned inside the run when applicable. */
+function resolveAxiomProbeTarget(
+  options: { filePath: string; runDir?: string },
+  probePath: string,
+  probeSource: string,
+): { probeRel: string; pinnedProbe: boolean } {
+  const probeRel =
+    options.runDir && !relative(resolve(options.runDir), probePath).startsWith("..")
+      ? relative(resolve(options.runDir), probePath)
+      : ""
+  return { probeRel, pinnedProbe: probeRel !== "" && !isAbsolute(probeRel) && options.runDir !== undefined }
+}
+
+/** Write the throwaway axiom probe; error string or null. */
+function writeAxiomProbeFile(
+  runDir: string | undefined,
+  probeRel: string,
+  pinnedProbe: boolean,
+  probePath: string,
+  probeSource: string,
+): string | null {
+  try {
+    // ADR 0010: inside a run, create the throwaway probe through the pinned
+    // parent descriptor, so a swapped intermediate directory cannot redirect it.
+    if (pinnedProbe) writeOnceWithin(runDir as string, probeRel, probeSource)
+    else writeFileSync(probePath, probeSource, { encoding: "utf8", flag: "wx" })
+  } catch (err: any) {
+    return clean(err?.message, 160)
+  }
+  return null
+}
+
+/** Spawn a Lean/lake subprocess with the shared stdio/size discipline. */
+function spawnLeanTool(
+  binPath: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): {
+  proc: { error?: any; status: number | null; signal?: string | null; stdout: unknown; stderr: unknown }
+  stdout: string
+  stderr: string
+} {
+  const proc = spawnSync(binPath, args, {
+    cwd,
+    env,
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+    shell: false,
+  })
+  return {
+    proc,
+    stdout: typeof proc.stdout === "string" ? proc.stdout : String(proc.stdout ?? ""),
+    stderr: typeof proc.stderr === "string" ? proc.stderr : String(proc.stderr ?? ""),
+  }
+}
+
+/** Spawn failure of the axiom probe: message or null when it ran. */
+function axiomProbeSpawnError(
+  proc: { error?: any; status: number | null; signal?: string | null },
+  binName: string,
+  timeoutMs: number,
+): string | null {
+  if (proc.error) {
+    const code = proc.error?.code
+    return code === "ETIMEDOUT"
+      ? `${binName} axiom probe timed out after ${timeoutMs}ms`
+      : clean(proc.error.message || code, 200)
+  }
+  if (proc.status === null) {
+    return `${binName} axiom probe terminated by signal ${proc.signal ?? "unknown"}`
+  }
+  return null
+}
+
+/** Run the `#print axioms` probe; never throws, reports execution failure. */
+function runAxiomProbe(
+  binPath: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  binName: string,
+): { stdout: string; stderr: string; executed: boolean; error?: string } {
+  const { proc, stdout, stderr } = spawnLeanTool(binPath, args, cwd, env, timeoutMs)
+  const spawnError = axiomProbeSpawnError(proc, binName, timeoutMs)
+  if (spawnError) return { stdout, stderr, executed: false, error: spawnError }
+  const status = typeof proc.status === "number" ? proc.status : -1
+  if (status !== 0) {
+    return { stdout, stderr, executed: false, error: `${binName} axiom probe exited with status ${status}` }
+  }
+  return { stdout, stderr, executed: true }
+}
+
 /**
  * Compile the attempt plus `#print axioms <declaration>` in a throwaway file
  * (same cwd/mode/timeout discipline as the attempt check) and parse the axiom
@@ -1549,41 +1941,22 @@ function isSafeLeanDeclarationName(name: unknown): name is string {
  * interpreted.
  */
 export function checkLeanAxiomDependencies(options: LeanAxiomProbeOptions): LeanAxiomProbeResult {
-  const empty: AxiomDependencyCheck = { recognized: false, dependencies: [], unauthorized: [], findings: [] }
   const declaration = options.declaration
   if (!isSafeLeanDeclarationName(declaration)) {
-    return {
-      executed: false,
-      check: {
-        ...empty,
-        findings: [`refused: unsafe Lean declaration name "${clean(declaration, 80)}"; cannot check transitive axioms`],
-      },
-      stdout: "",
-      stderr: "",
-      error: "unsafe declaration name",
-    }
+    return axiomProbeFailure(
+      [`refused: unsafe Lean declaration name "${clean(declaration, 80)}"; cannot check transitive axioms`],
+      "unsafe declaration name",
+    )
   }
 
   const read = readBoundedRegular(options.filePath)
   if (read.error || read.text === undefined) {
-    return {
-      executed: false,
-      check: { ...empty, findings: [read.error ?? "could not read Lean attempt for axiom check"] },
-      stdout: "",
-      stderr: "",
-      error: read.error,
-    }
+    return axiomProbeFailure([read.error ?? "could not read Lean attempt for axiom check"], read.error)
   }
 
   const hijacks = detectAxiomProbeHijacks(read.text)
   if (hijacks.length > 0) {
-    return {
-      executed: false,
-      check: { ...empty, findings: hijacks },
-      stdout: "",
-      stderr: "",
-      error: hijacks[0],
-    }
+    return axiomProbeFailure(hijacks, hijacks[0])
   }
 
   const env = options.env ?? process.env
@@ -1593,16 +1966,10 @@ export function checkLeanAxiomDependencies(options: LeanAxiomProbeOptions): Lean
   const binName = mode === "lean" ? "lean" : "lake"
   const binPath = resolveExecutableOnPath(binName, env.PATH)
   if (!binPath) {
-    return {
-      executed: false,
-      check: {
-        ...empty,
-        findings: [`${binName} executable not found on PATH; cannot check transitive axiom dependencies (failing closed)`],
-      },
-      stdout: "",
-      stderr: "",
-      error: `${binName} not found on PATH`,
-    }
+    return axiomProbeFailure(
+      [`${binName} executable not found on PATH; cannot check transitive axiom dependencies (failing closed)`],
+      `${binName} not found on PATH`,
+    )
   }
 
   const probePath = join(
@@ -1610,24 +1977,10 @@ export function checkLeanAxiomDependencies(options: LeanAxiomProbeOptions): Lean
     `.lemma-axioms-${process.pid}-${randomBytes(8).toString("hex")}.lean`,
   )
   const probeSource = `${read.text.endsWith("\n") ? read.text : read.text + "\n"}#print axioms ${declaration}\n`
-  const probeRel =
-    options.runDir && !relative(resolve(options.runDir), probePath).startsWith("..")
-      ? relative(resolve(options.runDir), probePath)
-      : ""
-  const pinnedProbe = probeRel !== "" && !isAbsolute(probeRel) && options.runDir !== undefined
-  try {
-    // ADR 0010: inside a run, create the throwaway probe through the pinned
-    // parent descriptor, so a swapped intermediate directory cannot redirect it.
-    if (pinnedProbe) writeOnceWithin(options.runDir as string, probeRel, probeSource)
-    else writeFileSync(probePath, probeSource, { encoding: "utf8", flag: "wx" })
-  } catch (err: any) {
-    return {
-      executed: false,
-      check: { ...empty, findings: [`could not write axiom probe: ${clean(err?.message, 160)}`] },
-      stdout: "",
-      stderr: "",
-      error: clean(err?.message, 160),
-    }
+  const { probeRel, pinnedProbe } = resolveAxiomProbeTarget(options, probePath, probeSource)
+  const writeError = writeAxiomProbeFile(options.runDir, probeRel, pinnedProbe, probePath, probeSource)
+  if (writeError) {
+    return axiomProbeFailure([`could not write axiom probe: ${writeError}`], writeError)
   }
 
   let stdout = ""
@@ -1635,29 +1988,11 @@ export function checkLeanAxiomDependencies(options: LeanAxiomProbeOptions): Lean
   let error: string | undefined
   let executed = false
   try {
-    const args = mode === "lean" ? [probePath] : ["env", "lean", probePath]
-    const proc = spawnSync(binPath, args, {
-      cwd,
-      env,
-      timeout: timeoutMs,
-      maxBuffer: 1024 * 1024,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-    })
-    stdout = typeof proc.stdout === "string" ? proc.stdout : String(proc.stdout ?? "")
-    stderr = typeof proc.stderr === "string" ? proc.stderr : String(proc.stderr ?? "")
-    const status = typeof proc.status === "number" ? proc.status : -1
-    if (proc.error) {
-      const code = (proc.error as any)?.code
-      error = code === "ETIMEDOUT" ? `${binName} axiom probe timed out after ${timeoutMs}ms` : clean(proc.error.message || code, 200)
-    } else if (proc.status === null) {
-      error = `${binName} axiom probe terminated by signal ${proc.signal ?? "unknown"}`
-    } else if (status !== 0) {
-      error = `${binName} axiom probe exited with status ${status}`
-    } else {
-      executed = true
-    }
+    const probed = runAxiomProbe(binPath, mode === "lean" ? [probePath] : ["env", "lean", probePath], cwd, env, timeoutMs, binName)
+    stdout = probed.stdout
+    stderr = probed.stderr
+    executed = probed.executed
+    error = probed.error
   } finally {
     try {
       if (pinnedProbe) unlinkWithin(options.runDir as string, probeRel)
@@ -1676,10 +2011,10 @@ export function checkLeanAxiomDependencies(options: LeanAxiomProbeOptions): Lean
   }
 }
 
-export interface LeanVerifyOptions {
+interface LeanVerifyOptions {
   filePath: string
   cwd?: string
-  mode?: "lean" | "lake-env-lean" | "lake-build"
+  mode?: LeanRunMode
   lakeTarget?: string
   env?: NodeJS.ProcessEnv
   timeoutMs?: number
@@ -1687,7 +2022,7 @@ export interface LeanVerifyOptions {
   allowSorry?: boolean
 }
 
-export interface LeanVerifyResult {
+interface LeanVerifyResult {
   executed: boolean
   status: "PASS" | "FAIL"
   exitCode: number
@@ -1702,6 +2037,72 @@ export interface LeanVerifyResult {
   error?: string
 }
 
+/** Failure envelope for a verification that never executed. */
+function leanVerifyFailure(
+  timestamp: string,
+  toolVersion: string | null,
+  exitCode: number,
+  findings: string[],
+  error: string | undefined,
+  stdout = "",
+  stderr = "",
+): LeanVerifyResult {
+  return {
+    executed: false,
+    status: "FAIL",
+    exitCode,
+    hasSorry: false,
+    hasAdmit: false,
+    hasUnauthorizedAxiom: false,
+    findings,
+    stdout,
+    stderr,
+    toolVersion,
+    timestamp,
+    error,
+  }
+}
+
+/** Spawn failure of a verification subprocess: exit code, flag, and message. */
+function leanVerifySpawnError(
+  proc: { error?: any; status: number | null; signal?: string | null },
+  timeoutLabel: string,
+  timeoutMs: number,
+): { exitCode: number; failed: boolean; errorMsg: string } {
+  if (proc.error) {
+    const errCode = proc.error?.code
+    return {
+      exitCode: typeof proc.status === "number" ? proc.status : -1,
+      failed: true,
+      errorMsg:
+        errCode === "ETIMEDOUT"
+          ? `${timeoutLabel} timed out after ${timeoutMs}ms`
+          : clean(proc.error.message || errCode || `${timeoutLabel} execution failed`, 200),
+    }
+  }
+  if (proc.status === null) {
+    return {
+      exitCode: -1,
+      failed: true,
+      errorMsg: `${timeoutLabel} terminated by signal ${proc.signal ?? "unknown"}`,
+    }
+  }
+  return { exitCode: proc.status, failed: false, errorMsg: "" }
+}
+
+/** Run one Lean/lake subprocess; never throws, reports execution failure. */
+function runLeanVerifySpawn(
+  binPath: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  timeoutLabel: string,
+): { stdout: string; stderr: string; exitCode: number; failed: boolean; errorMsg: string } {
+  const { proc, stdout, stderr } = spawnLeanTool(binPath, args, cwd, env, timeoutMs)
+  return { stdout, stderr, ...leanVerifySpawnError(proc, timeoutLabel, timeoutMs) }
+}
+
 export function verifyLeanFile(options: LeanVerifyOptions): LeanVerifyResult {
   const env = options.env ?? process.env
   const timeoutMs = Math.max(500, Math.min(120000, Number(options.timeoutMs) || 30000))
@@ -1710,39 +2111,19 @@ export function verifyLeanFile(options: LeanVerifyOptions): LeanVerifyResult {
 
   const read = readBoundedRegular(options.filePath)
   if (read.error || read.text === undefined) {
-    return {
-      executed: false,
-      status: "FAIL",
-      exitCode: -1,
-      hasSorry: false,
-      hasAdmit: false,
-      hasUnauthorizedAxiom: false,
-      findings: [read.error ?? "could not read Lean file"],
-      stdout: "",
-      stderr: "",
-      toolVersion: null,
-      timestamp,
-      error: read.error,
-    }
+    return leanVerifyFailure(timestamp, null, -1, [read.error ?? "could not read Lean file"], read.error)
   }
 
   const binName = mode === "lean" ? "lean" : "lake"
   const binPath = resolveExecutableOnPath(binName, env.PATH)
   if (!binPath) {
-    return {
-      executed: false,
-      status: "FAIL",
-      exitCode: -1,
-      hasSorry: false,
-      hasAdmit: false,
-      hasUnauthorizedAxiom: false,
-      findings: [`${binName} executable not found on PATH`],
-      stdout: "",
-      stderr: "",
-      toolVersion: null,
+    return leanVerifyFailure(
       timestamp,
-      error: `${binName} not found on PATH`,
-    }
+      null,
+      -1,
+      [`${binName} executable not found on PATH`],
+      `${binName} not found on PATH`,
+    )
   }
 
   let toolVersion: string | null = null
@@ -1767,83 +2148,29 @@ export function verifyLeanFile(options: LeanVerifyOptions): LeanVerifyResult {
   }
 
   const runDirCwd = options.cwd ?? dirname(options.filePath)
-  const proc = spawnSync(binPath, args, {
-    cwd: runDirCwd,
-    env,
-    timeout: timeoutMs,
-    maxBuffer: 1024 * 1024,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-    shell: false,
-  })
-
-  let stdout = typeof proc.stdout === "string" ? proc.stdout : String(proc.stdout ?? "")
-  let stderr = typeof proc.stderr === "string" ? proc.stderr : String(proc.stderr ?? "")
-  let exitCode = typeof proc.status === "number" ? proc.status : -1
-  let execFailed = false
-  let execErrorMsg = ""
-
-  if (proc.error) {
-    execFailed = true
-    exitCode = typeof proc.status === "number" ? proc.status : -1
-    const errCode = (proc.error as any)?.code
-    execErrorMsg =
-      errCode === "ETIMEDOUT"
-        ? `${binName} timed out after ${timeoutMs}ms`
-        : clean(proc.error.message || errCode || `${binName} execution failed`, 200)
-  } else if (proc.status === null) {
-    execFailed = true
-    exitCode = -1
-    execErrorMsg = `${binName} terminated by signal ${proc.signal ?? "unknown"}`
-  }
+  const mainRes = runLeanVerifySpawn(binPath, args, runDirCwd, env, timeoutMs, binName)
+  let stdout = mainRes.stdout
+  let stderr = mainRes.stderr
+  let exitCode = mainRes.exitCode
+  let execFailed = mainRes.failed
+  let execErrorMsg = mainRes.errorMsg
 
   // In lake-build mode without an explicit target covering the file, also check the exact file via `lake env lean`
   if (!execFailed && exitCode === 0 && mode === "lake-build" && !options.lakeTarget) {
-    const fileProc = spawnSync(binPath, ["env", "lean", options.filePath], {
-      cwd: runDirCwd,
-      env,
-      timeout: timeoutMs,
-      maxBuffer: 1024 * 1024,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-    })
-    const fStdout = typeof fileProc.stdout === "string" ? fileProc.stdout : String(fileProc.stdout ?? "")
-    const fStderr = typeof fileProc.stderr === "string" ? fileProc.stderr : String(fileProc.stderr ?? "")
-    stdout = [stdout, fStdout].filter(Boolean).join("\n")
-    stderr = [stderr, fStderr].filter(Boolean).join("\n")
-    if (fileProc.error) {
+    const fileRes = runLeanVerifySpawn(binPath, ["env", "lean", options.filePath], runDirCwd, env, timeoutMs, "lake env lean")
+    stdout = [stdout, fileRes.stdout].filter(Boolean).join("\n")
+    stderr = [stderr, fileRes.stderr].filter(Boolean).join("\n")
+    if (fileRes.failed) {
       execFailed = true
-      exitCode = typeof fileProc.status === "number" ? fileProc.status : -1
-      const errCode = (fileProc.error as any)?.code
-      execErrorMsg =
-        errCode === "ETIMEDOUT"
-          ? `lake env lean timed out after ${timeoutMs}ms`
-          : clean(fileProc.error.message || errCode || "lake env lean execution failed", 200)
-    } else if (fileProc.status === null) {
-      execFailed = true
-      exitCode = -1
-      execErrorMsg = `lake env lean terminated by signal ${fileProc.signal ?? "unknown"}`
-    } else if (typeof fileProc.status === "number" && fileProc.status !== 0) {
-      exitCode = fileProc.status
+      exitCode = fileRes.exitCode
+      execErrorMsg = fileRes.errorMsg
+    } else if (fileRes.exitCode !== 0) {
+      exitCode = fileRes.exitCode
     }
   }
 
   if (execFailed) {
-    return {
-      executed: false,
-      status: "FAIL",
-      exitCode,
-      hasSorry: false,
-      hasAdmit: false,
-      hasUnauthorizedAxiom: false,
-      findings: [execErrorMsg || `${binName} failed to execute`],
-      stdout: cleanBlock(stdout, 4000),
-      stderr: cleanBlock(stderr, 4000),
-      toolVersion,
-      timestamp,
-      error: execErrorMsg,
-    }
+    return leanVerifyFailure(timestamp, toolVersion, exitCode, [execErrorMsg || `${binName} failed to execute`], execErrorMsg, cleanBlock(stdout, 4000), cleanBlock(stderr, 4000))
   }
 
   const combined = `${stdout}\n${stderr}`
@@ -1907,15 +2234,24 @@ export function validateLemmaBounds(raw?: any): { bounds?: LemmaBounds; error?: 
  * blanks, dedupe, and sort. Standard axioms are implicit; this list only
  * extends them.
  */
-export function canonicalAxiomSet(values: unknown): string[] {
+
+/** Deterministic string ordering for axiom-name lists. */
+function compareAxiomNames(a: string, b: string): number {
+  if (a === b) return 0
+  return a < b ? -1 : 1
+}
+
+export function canonicalAxiomSet(
+  values: unknown,
+): string[] {
   if (!Array.isArray(values)) return []
   return [
     ...new Set(
       values
-        .map((value) => stripGuillemets(String(value ?? "").trim()))
+        .map((value) => cleanAxiomName(value))
         .filter(Boolean),
     ),
-  ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  ].sort(compareAxiomNames)
 }
 
 export function sameAxiomSet(a: unknown, b: unknown): boolean {
@@ -2031,7 +2367,7 @@ export function resolveManifestAxiomAllowlist(manifest: unknown): { allowedAxiom
   return { allowedAxioms: checked.policy.allowedAxioms }
 }
 
-export interface LemmaNodeRecord {
+interface LemmaNodeRecord {
   id: string
   parentId: string | null
   depth: number
@@ -2196,6 +2532,53 @@ export function initLemmaArtifacts(
   return {}
 }
 
+/** Persist the formalization review alongside the manifest; error or null. */
+function persistLemmaReview(
+  runDir: string,
+  manifest: LemmaManifest,
+  review: FormalizationReviewFile,
+): string | null {
+  const wRev = writeJsonAtomicSafe(runDir, "lemma/formalization-review.json", review)
+  if (wRev.error) return wRev.error
+  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
+  if (wMan.error) return wMan.error
+  return null
+}
+
+/** Verify a formalization draft (sorry-tolerant); skipped unless disabled. */
+function verifyFormalizationDraft(
+  wDraftPath: string,
+  options: { verifyDraft?: boolean; cwd?: string; mode?: "lean" | "lake-env-lean"; env?: NodeJS.ProcessEnv } | undefined,
+): {
+  compiled: boolean
+  result: { executed: boolean; exitCode: number; findings: string[]; timestamp: string }
+} {
+  if (options?.verifyDraft === false) {
+    return {
+      compiled: false,
+      result: {
+        executed: false,
+        exitCode: -1,
+        findings: ["draft verification skipped (verifyDraft=false)"],
+        timestamp: new Date().toISOString(),
+      },
+    }
+  }
+  // Phase 0 formalization draft may contain placeholder `sorry` in the proof body;
+  // it must elaborate/compile with exitCode === 0.
+  const v = verifyLeanFile({
+    filePath: wDraftPath,
+    cwd: options?.cwd ?? dirname(wDraftPath),
+    mode: options?.mode === "lake-env-lean" ? "lake-env-lean" : "lean",
+    env: options?.env,
+    allowSorry: true,
+  })
+  return {
+    compiled: v.executed && v.exitCode === 0,
+    result: { executed: v.executed, exitCode: v.exitCode, findings: v.findings, timestamp: v.timestamp },
+  }
+}
+
 export function recordFormalizationDraft(
   runDir: string,
   leanCode: string,
@@ -2225,36 +2608,63 @@ export function recordFormalizationDraft(
   let compiled = false
   let exitCode = -1
   let findings: string[] = ["draft verification skipped (verifyDraft=false)"]
+  const draftCheck = verifyFormalizationDraft(wDraft.path, options)
+  compiled = draftCheck.compiled
+  exitCode = draftCheck.result.exitCode
+  findings = draftCheck.result.findings
   if (options?.verifyDraft !== false) {
-    // Phase 0 formalization draft may contain placeholder `sorry` in the proof body;
-    // it must elaborate/compile with exitCode === 0.
-    const v = verifyLeanFile({
-      filePath: wDraft.path,
-      cwd: options?.cwd ?? dirname(wDraft.path),
-      mode: options?.mode === "lake-env-lean" ? "lake-env-lean" : "lean",
-      env: options?.env,
-      allowSorry: true,
-    })
-    compiled = v.executed && v.exitCode === 0
-    exitCode = v.exitCode
-    findings = v.findings
     review.draftVerification = {
-      executed: v.executed,
-      exitCode: v.exitCode,
+      executed: draftCheck.result.executed,
+      exitCode: draftCheck.result.exitCode,
       compiled,
       draftHash,
-      findings: v.findings.map((f) => clean(f, 200)),
-      timestamp: v.timestamp,
+      findings: draftCheck.result.findings.map((f) => clean(f, 200)),
+      timestamp: draftCheck.result.timestamp,
     }
   }
 
   manifest.updatedAt = new Date().toISOString()
-  const wRev = writeJsonAtomicSafe(runDir, "lemma/formalization-review.json", review)
-  if (wRev.error) return { error: wRev.error }
-  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-  if (wMan.error) return { error: wMan.error }
+  const draftPersistError = persistLemmaReview(runDir, manifest, review)
+  if (draftPersistError) return { error: draftPersistError }
 
   return { compiled, exitCode, findings }
+}
+
+/** APPROVE requires a verified, current, compiling draft; error or null. */
+function checkApprovePromotionGate(
+  draftText: string,
+  review: FormalizationReviewFile,
+): string | null {
+  const currentDraftHash = createHash("sha256").update(draftText, "utf8").digest("hex")
+  if (!review.draftVerification) {
+    return "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean has not been verified (re-run action=\"draft\" with verifyDraft=true)"
+  }
+  if (review.draftVerification.draftHash !== currentDraftHash) {
+    return "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean changed since last verified draft (re-run action=\"draft\" with verifyDraft=true)"
+  }
+  if (!review.draftVerification.compiled) {
+    return "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean failed Lean compilation"
+  }
+  return null
+}
+
+/** Promote a verified draft to lemma/problem.lean, invalidating stale finals. */
+function promoteFormalizationDraft(
+  runDir: string,
+  manifest: LemmaManifest,
+  review: FormalizationReviewFile,
+  draftText: string,
+): { error?: string } {
+  const promotedHash = createHash("sha256").update(draftText, "utf8").digest("hex")
+  const wProb = writeTextAtomicSafe(runDir, "lemma/problem.lean", draftText)
+  if (wProb.error) return { error: wProb.error }
+  review.preSearch!.problemHash = promotedHash
+  // Promoting a new formalization invalidates any previous final faithfulness review for a different problem digest.
+  if (review.final && review.final.problemHash !== promotedHash) {
+    review.final = null
+  }
+  manifest.phase = "SOLVING"
+  return {}
 }
 
 export function recordFormalizationPreReview(
@@ -2274,7 +2684,7 @@ export function recordFormalizationPreReview(
   const draftSafe = ensureSafeSubpath(runDir, "lemma/problem_draft.lean")
   if (draftSafe.error || !draftSafe.path) return { error: draftSafe.error }
   const draftRead = readSafeSubpath(draftSafe)
-  if (draftRead.error || draftRead.text === undefined || !draftRead.text.trim()) {
+  if (draftRead.error || !draftRead.text?.trim()) {
     return { error: "refused: cannot review formalization without non-empty lemma/problem_draft.lean" }
   }
 
@@ -2282,22 +2692,8 @@ export function recordFormalizationPreReview(
   const review: FormalizationReviewFile = rRead.value ?? { rounds: [], draftVerification: null, preSearch: null, final: null }
 
   if (norm === "APPROVE") {
-    const currentDraftHash = createHash("sha256").update(draftRead.text, "utf8").digest("hex")
-    if (!review.draftVerification) {
-      return {
-        error:
-          "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean has not been verified (re-run action=\"draft\" with verifyDraft=true)",
-      }
-    }
-    if (review.draftVerification.draftHash !== currentDraftHash) {
-      return {
-        error:
-          "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean changed since last verified draft (re-run action=\"draft\" with verifyDraft=true)",
-      }
-    }
-    if (!review.draftVerification.compiled) {
-      return { error: "refused: cannot APPROVE promotion to lemma/problem.lean because problem_draft.lean failed Lean compilation" }
-    }
+    const gateError = checkApprovePromotionGate(draftRead.text, review)
+    if (gateError) return { error: gateError }
   }
 
   if (manifest.formalizationRounds >= (manifest.bounds.maxFormalizationRounds || MAX_FORMALIZATION_ROUNDS)) {
@@ -2325,27 +2721,27 @@ export function recordFormalizationPreReview(
 
   let promoted = false
   if (norm === "APPROVE") {
-    const promotedHash = createHash("sha256").update(draftRead.text, "utf8").digest("hex")
-    const wProb = writeTextAtomicSafe(runDir, "lemma/problem.lean", draftRead.text)
-    if (wProb.error) return { error: wProb.error }
-    review.preSearch.problemHash = promotedHash
-    // Promoting a new formalization invalidates any previous final faithfulness review for a different problem digest.
-    if (review.final && review.final.problemHash !== promotedHash) {
-      review.final = null
-    }
-    manifest.phase = "SOLVING"
+    const promoteRes = promoteFormalizationDraft(runDir, manifest, review, draftRead.text)
+    if (promoteRes.error) return { error: promoteRes.error }
     promoted = true
   } else if (nextRound >= (manifest.bounds.maxFormalizationRounds || MAX_FORMALIZATION_ROUNDS)) {
     manifest.phase = "BLOCKED"
   }
 
   manifest.updatedAt = now
-  const wRev = writeJsonAtomicSafe(runDir, "lemma/formalization-review.json", review)
-  if (wRev.error) return { error: wRev.error }
-  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-  if (wMan.error) return { error: wMan.error }
+  const preReviewPersistError = persistLemmaReview(runDir, manifest, review)
+  if (preReviewPersistError) return { error: preReviewPersistError }
 
   return { promoted, phase: manifest.phase }
+}
+
+/** Digest of the current problem.lean, if it is readable. */
+function currentProblemLeanHash(runDir: string): string | undefined {
+  const probSafe = ensureSafeSubpath(runDir, "lemma/problem.lean")
+  if (probSafe.error || !probSafe.path) return undefined
+  const probRead = readSafeSubpath(probSafe)
+  if (probRead.error || !probRead.text) return undefined
+  return createHash("sha256").update(probRead.text, "utf8").digest("hex")
 }
 
 export function recordFormalizationFinalReview(
@@ -2362,14 +2758,7 @@ export function recordFormalizationFinalReview(
   if (mRead.error || !mRead.value) return { error: mRead.error ?? "refused: lemma/manifest.json missing" }
   const manifest = mRead.value
 
-  let problemHash: string | undefined
-  const probSafe = ensureSafeSubpath(runDir, "lemma/problem.lean")
-  if (!probSafe.error && probSafe.path) {
-    const probRead = readSafeSubpath(probSafe)
-    if (!probRead.error && probRead.text) {
-      problemHash = createHash("sha256").update(probRead.text, "utf8").digest("hex")
-    }
-  }
+  const problemHash = currentProblemLeanHash(runDir)
 
   const rRead = readJsonSafe<FormalizationReviewFile>(runDir, "lemma/formalization-review.json")
   const review: FormalizationReviewFile = rRead.value ?? { rounds: [], draftVerification: null, preSearch: null, final: null }
@@ -2394,28 +2783,405 @@ export function recordFormalizationFinalReview(
     manifest.phase = "BLOCKED"
   }
   manifest.updatedAt = now
-  const wRev = writeJsonAtomicSafe(runDir, "lemma/formalization-review.json", review)
-  if (wRev.error) return { error: wRev.error }
+  const finalReviewPersistError = persistLemmaReview(runDir, manifest, review)
+  if (finalReviewPersistError) return { error: finalReviewPersistError }
+  return { phase: manifest.phase }
+}
+
+/** Persist one lemma node state alongside the manifest; error or null. */
+function persistLemmaNodeState(
+  runDir: string,
+  manifest: LemmaManifest,
+  lemmaId: string,
+  node: LemmaNodeRecord,
+): string | null {
+  const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
+  if (wNode.error) return wNode.error
+  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
+  if (wMan.error) return wMan.error
+  return null
+}
+
+interface LemmaMutationParams {
+  action: "create" | "update" | "blueprint" | "attempt"
+  lemmaId: string
+  parentId?: string | null
+  statement?: string
+  declaration?: string
+  status?: string
+  blueprint?: string
+  leanCode?: string
+  round?: number
+}
+
+interface LemmaMutationCtx {
+  runDir: string
+  manifest: LemmaManifest
+  nodes: Record<string, LemmaNodeRecord>
+  bounds: LemmaBounds
+  now: string
+  lemmaId: string
+}
+
+/** Link a new node under its parent: cycle check, depth/width caps, child list. */
+function linkLemmaParent(
+  nodes: Record<string, LemmaNodeRecord>,
+  lemmaId: string,
+  parentId: string,
+  bounds: LemmaBounds,
+  now: string,
+): { depth: number } | { error: string } {
+  if (parentId === lemmaId) return { error: `refused: cycle detected (parentId === lemmaId "${lemmaId}")` }
+  if (!Object.hasOwn(nodes, parentId)) {
+    return { error: `refused: unknown parentId "${parentId}"` }
+  }
+  const parent = nodes[parentId]
+  // Cycle guard walking ancestors
+  const seen = new Set<string>([lemmaId])
+  let cur: string | null = parentId
+  while (cur !== null) {
+    if (seen.has(cur)) return { error: `refused: cycle detected at "${cur}"` }
+    seen.add(cur)
+    cur = nodes[cur]?.parentId ?? null
+  }
+  const depth = parent.depth + 1
+  if (depth > bounds.maxDepth) {
+    return { error: `refused: lemma depth ${depth} exceeds maxDepth (${bounds.maxDepth})` }
+  }
+  if (parent.children.length >= bounds.maxWidth) {
+    return { error: `refused: parent "${parentId}" already has ${parent.children.length} children (maxWidth ${bounds.maxWidth})` }
+  }
+  parent.children = [...parent.children, lemmaId]
+  parent.updatedAt = now
+  return { depth }
+}
+
+/** Node status for a create: pending default, allowlisted, never proved/disproved. */
+function resolveCreateStatus(params: LemmaMutationParams): { status: string } | { error: string } {
+  const status = params.status ? clean(params.status, 32) : "pending"
+  if (!VALID_NODE_STATUSES.has(status)) {
+    return { error: `refused: invalid node status "${status}"` }
+  }
+  if (status === "proved" || status === "disproved") {
+    return {
+      error: `refused: use teamwork_lemma_verify to mark a node ${status} with executed kernel verification`,
+    }
+  }
+  return { status }
+}
+
+/** Build the node record for a create. */
+function buildLemmaNode(
+  lemmaId: string,
+  parentId: string | null,
+  depth: number,
+  params: LemmaMutationParams,
+  status: string,
+  now: string,
+): LemmaNodeRecord {
+  return {
+    id: lemmaId,
+    parentId,
+    depth,
+    statement: cleanBlock(params.statement ?? "", 2000),
+    declaration: params.declaration ? clean(params.declaration, 128).trim() || null : null,
+    status: status as LemmaNodeRecord["status"],
+    attempts: 0,
+    verifiedRound: null,
+    latestVerify: null,
+    children: [],
+    updatedAt: now,
+  }
+}
+
+/** Persist a created node, its parent link, and the manifest. */
+function persistCreatedNode(
+  runDir: string,
+  manifest: LemmaManifest,
+  nodes: Record<string, LemmaNodeRecord>,
+  lemmaId: string,
+  node: LemmaNodeRecord,
+  parentId: string | null,
+  now: string,
+): { error?: string } {
+  nodes[lemmaId] = node
+  manifest.nodes = nodes
+  if (manifest.phase === "VERIFIED") {
+    manifest.phase = "SOLVING"
+  }
+  manifest.updatedAt = now
+
+  // Pre-create the node directory at node-add (attack-surface reduction).
+  createDirWithin(runDir, `lemma/nodes/${lemmaId}`)
+  const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
+  if (wNode.error) return { error: wNode.error }
+  if (parentId !== null) {
+    const wParent = writeJsonAtomicSafe(runDir, `lemma/nodes/${parentId}/state.json`, nodes[parentId])
+    if (wParent.error) return { error: wParent.error }
+  }
   const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
   if (wMan.error) return { error: wMan.error }
-  return { phase: manifest.phase }
+  return {}
+}
+
+/** Create-input validation: duplicate, declaration, and node-count caps. */
+function validateCreateInputs(
+  nodes: Record<string, LemmaNodeRecord>,
+  params: LemmaMutationParams,
+  bounds: LemmaBounds,
+): { existingCount: number } | { error: string } {
+  if (Object.hasOwn(nodes, params.lemmaId)) {
+    return { error: `refused: duplicate lemmaId "${params.lemmaId}"` }
+  }
+  if (params.declaration?.trim() && !isSafeLeanDeclarationName(params.declaration.trim())) {
+    return { error: `refused: invalid declaration "${clean(params.declaration, 80)}" (must be a Lean theorem/lemma name)` }
+  }
+  const existingCount = Object.keys(nodes).length
+  if (existingCount >= bounds.maxNodes) {
+    return { error: `refused: lemma node count (${existingCount}) already reached maxNodes (${bounds.maxNodes})` }
+  }
+  return { existingCount }
+}
+
+function createLemmaNode(
+  ctx: LemmaMutationCtx,
+  params: LemmaMutationParams,
+): { node?: LemmaNodeRecord; error?: string } {
+  const { runDir, manifest, nodes, bounds, now, lemmaId } = ctx
+  const validRes = validateCreateInputs(nodes, params, bounds)
+  if ("error" in validRes) return validRes
+
+  const parentId = params.parentId ?? null
+  let depth = 0
+  if (parentId !== null) {
+    const linkRes = linkLemmaParent(nodes, lemmaId, parentId, bounds, now)
+    if ("error" in linkRes) return linkRes
+    depth = linkRes.depth
+  } else if (validRes.existingCount > 0) {
+    return { error: `refused: parentId is required when root node already exists` }
+  }
+
+  const statusRes = resolveCreateStatus(params)
+  if ("error" in statusRes) return statusRes
+  const node = buildLemmaNode(lemmaId, parentId, depth, params, statusRes.status, now)
+  const persistRes = persistCreatedNode(runDir, manifest, nodes, lemmaId, node, parentId, now)
+  if (persistRes.error) return persistRes
+  return { node }
+}
+
+function blueprintLemmaNode(
+  ctx: LemmaMutationCtx,
+  params: LemmaMutationParams,
+  node: LemmaNodeRecord,
+): { node?: LemmaNodeRecord; error?: string } {
+  const { runDir, manifest, nodes, now, lemmaId } = ctx
+  if (typeof params.blueprint !== "string" || !params.blueprint.trim()) {
+    return { error: "refused: blueprint text must be non-empty" }
+  }
+  const wBp = writeTextAtomicSafe(runDir, `lemma/nodes/${lemmaId}/blueprint.md`, cleanBlock(params.blueprint, 16000) + "\n")
+  if (wBp.error) return { error: wBp.error }
+  if (node.status === "pending") node.status = "informal"
+  node.updatedAt = now
+  manifest.nodes = nodes
+  manifest.updatedAt = now
+  const persistError = persistLemmaNodeState(runDir, manifest, lemmaId, node)
+  if (persistError) return { error: persistError }
+  return { node }
+}
+
+/** Phase 0 gate for proof attempts: preSearch APPROVE + problem.lean. */
+function checkAttemptGate(runDir: string): string | null {
+  const rRead = readJsonSafe<FormalizationReviewFile>(runDir, "lemma/formalization-review.json")
+  const probSafe = ensureSafeSubpath(runDir, "lemma/problem.lean")
+  if (rRead.value?.preSearch?.verdict !== "APPROVE" || probSafe.error || !probSafe.path || !existsSync(probSafe.path)) {
+    return "refused: cannot record proof attempt before Phase 0 formalization review APPROVE and lemma/problem.lean"
+  }
+  return null
+}
+
+/** Resolve the attempt round: explicit or next, within the retry budget. */
+function resolveAttemptRound(
+  roundParam: number | undefined,
+  attempts: number,
+  maxRetries: number,
+): { round: number } | { error: string } {
+  const round = roundParam !== undefined ? Number(roundParam) : attempts + 1
+  if (!Number.isInteger(round) || round < 1 || round > maxRetries) {
+    return { error: `refused: attempt round ${round} exceeds maxRetries (${maxRetries})` }
+  }
+  return { round }
+}
+
+/** Write one attempt file, refusing to overwrite different bytes; returns its path. */
+function writeLemmaAttempt(
+  runDir: string,
+  relAttempt: string,
+  attemptSafe: { path: string },
+  normalizedAttempt: string,
+  round: number,
+  attempts: number,
+): { path: string } | { error: string } {
+  if (existsSync(attemptSafe.path)) {
+    const existingRead = readSafeSubpath(attemptSafe)
+    if (!existingRead.error && existingRead.text !== undefined && existingRead.text !== normalizedAttempt) {
+      return {
+        error: `refused: attempt round ${round} (${relAttempt}) already exists and is immutable; submit the next round (${attempts + 1}) instead`,
+      }
+    }
+  }
+  const wAtt = writeTextAtomicSafe(runDir, relAttempt, normalizedAttempt)
+  if (wAtt.error || !wAtt.path) return { error: wAtt.error ?? "failed to write attempt" }
+  return { path: wAtt.path }
+}
+
+/** Resolve the attempt target: gate, code, round, path, and normalized bytes. */
+function resolveAttemptTarget(
+  runDir: string,
+  lemmaId: string,
+  params: LemmaMutationParams,
+  node: LemmaNodeRecord,
+  bounds: LemmaBounds,
+): {
+  round: number
+  relAttempt: string
+  attemptSafe: { path: string; runReal?: string }
+  normalizedAttempt: string
+} | { error: string } {
+  const gateError = checkAttemptGate(runDir)
+  if (gateError) return { error: gateError }
+  if (typeof params.leanCode !== "string" || !params.leanCode.trim()) {
+    return { error: "refused: leanCode must be non-empty for attempt" }
+  }
+  const roundRes = resolveAttemptRound(params.round, node.attempts, bounds.maxRetries)
+  if ("error" in roundRes) return roundRes
+  const round = roundRes.round
+  const relAttempt = `lemma/nodes/${lemmaId}/attempt-${round}.lean`
+  const attemptSafe = ensureSafeSubpath(runDir, relAttempt)
+  if (attemptSafe.error || !attemptSafe.path) return { error: attemptSafe.error }
+  const normalizedAttempt = params.leanCode.endsWith("\n") ? params.leanCode : params.leanCode + "\n"
+  return {
+    round,
+    relAttempt,
+    attemptSafe: { path: attemptSafe.path, runReal: attemptSafe.runReal },
+    normalizedAttempt,
+  }
+}
+
+function recordLemmaAttempt(
+  ctx: LemmaMutationCtx,
+  params: LemmaMutationParams,
+  node: LemmaNodeRecord,
+): { node?: LemmaNodeRecord; attemptFile?: string; error?: string } {
+  const { runDir, manifest, nodes, bounds, now, lemmaId } = ctx
+  const targetRes = resolveAttemptTarget(runDir, lemmaId, params, node, bounds)
+  if ("error" in targetRes) return targetRes
+  const { round, relAttempt, attemptSafe, normalizedAttempt } = targetRes
+  const writeRes = writeLemmaAttempt(runDir, relAttempt, attemptSafe, normalizedAttempt, round, node.attempts)
+  if ("error" in writeRes) return writeRes
+
+  node.attempts = Math.max(node.attempts, round)
+  if (node.status === "pending" || node.status === "informal") node.status = "formal"
+  node.updatedAt = now
+  manifest.nodes = nodes
+  manifest.updatedAt = now
+
+  const persistError = persistLemmaNodeState(runDir, manifest, lemmaId, node)
+  if (persistError) return { error: persistError }
+  return { node, attemptFile: writeRes.path }
+}
+
+/** Validate an update's declaration: cleared, kept, renamed, or rejected. */
+function resolveUpdateDeclaration(
+  declaration: string | undefined,
+): { declaration?: string | null } | { error: string } {
+  if (declaration === undefined) return {}
+  const decl = declaration.trim()
+  if (!decl) return { declaration: null }
+  if (!isSafeLeanDeclarationName(decl)) {
+    return { error: `refused: invalid declaration "${clean(declaration, 80)}" (must be a Lean theorem/lemma name)` }
+  }
+  return { declaration: clean(decl, 128) }
+}
+
+/** Validate an update's status: allowlisted and never straight to proved/disproved. */
+function resolveUpdateStatus(
+  status: string | undefined,
+): { status?: LemmaNodeRecord["status"] } | { error: string } {
+  if (status === undefined) return {}
+  const cleanedStatus = clean(status, 32)
+  if (!VALID_NODE_STATUSES.has(cleanedStatus)) {
+    return { error: `refused: invalid node status "${cleanedStatus}"` }
+  }
+  // Never allow jumping straight to "proved" or "disproved" without stamped verification.
+  if (cleanedStatus === "proved" || cleanedStatus === "disproved") {
+    return {
+      error: `refused: use teamwork_lemma_verify to mark a node ${cleanedStatus} with executed kernel verification`,
+    }
+  }
+  return { status: cleanedStatus as LemmaNodeRecord["status"] }
+}
+
+/** Verified-node freeze: statement/declaration edits need reset + re-verify. */
+function checkVerifiedNodeFreeze(
+  node: LemmaNodeRecord,
+  nextStatement: string | undefined,
+  nextDeclaration: string | null | undefined,
+): string | null {
+  const wasVerified = node.status === "proved" || node.status === "disproved"
+  const statementChanged = nextStatement !== undefined && nextStatement !== node.statement
+  const declarationChanged = nextDeclaration !== undefined && (nextDeclaration ?? null) !== (node.declaration ?? null)
+  if (wasVerified && (statementChanged || declarationChanged)) {
+    return `refused: cannot change statement/declaration on a ${node.status} node; reset it to "formal" first and re-verify`
+  }
+  return null
+}
+
+/** Validate an update against the verified-node freeze and status allowlist. */
+function resolveNodeUpdate(
+  params: LemmaMutationParams,
+  node: LemmaNodeRecord,
+):
+  | { update: { statement?: string; declaration?: string | null; status?: LemmaNodeRecord["status"] } }
+  | { error: string } {
+  let nextStatement: string | undefined
+  if (typeof params.statement === "string") {
+    nextStatement = cleanBlock(params.statement, 2000)
+  }
+  const declRes = resolveUpdateDeclaration(params.declaration)
+  if ("error" in declRes) return declRes
+  const nextDeclaration = declRes.declaration
+  const freezeError = checkVerifiedNodeFreeze(node, nextStatement, nextDeclaration)
+  if (freezeError) return { error: freezeError }
+  const statusRes = resolveUpdateStatus(params.status)
+  if ("error" in statusRes) return statusRes
+  const nextStatus = statusRes.status
+  return { update: { statement: nextStatement, declaration: nextDeclaration, status: nextStatus } }
+}
+
+function updateLemmaNode(
+  ctx: LemmaMutationCtx,
+  params: LemmaMutationParams,
+  node: LemmaNodeRecord,
+): { node?: LemmaNodeRecord; error?: string } {
+  const { runDir, manifest, nodes, now, lemmaId } = ctx
+  const resolved = resolveNodeUpdate(params, node)
+  if ("error" in resolved) return resolved
+  if (resolved.update.statement !== undefined) node.statement = resolved.update.statement
+  if (resolved.update.declaration !== undefined) node.declaration = resolved.update.declaration
+  if (resolved.update.status !== undefined) node.status = resolved.update.status
+  node.updatedAt = now
+  manifest.nodes = nodes
+  manifest.updatedAt = now
+  const persistError = persistLemmaNodeState(runDir, manifest, lemmaId, node)
+  if (persistError) return { error: persistError }
+  return { node }
 }
 
 const VALID_NODE_STATUSES = new Set(["pending", "informal", "formal", "disprove", "review", "proved", "disproved", "blocked"])
 
 export function mutateLemmaNode(
   runDir: string,
-  params: {
-    action: "create" | "update" | "blueprint" | "attempt"
-    lemmaId: string
-    parentId?: string | null
-    statement?: string
-    declaration?: string
-    status?: string
-    blueprint?: string
-    leanCode?: string
-    round?: number
-  },
+  params: LemmaMutationParams,
 ): { node?: LemmaNodeRecord; attemptFile?: string; error?: string } {
   if (!isSafeLemmaId(params.lemmaId)) {
     return { error: `refused: invalid lemmaId "${clean(params.lemmaId, 32)}" (must match ${LEMMA_ID})` }
@@ -2431,204 +3197,30 @@ export function mutateLemmaNode(
   const bounds = validateLemmaBounds(manifest.bounds).bounds ?? { ...DEFAULT_LEMMA_BOUNDS }
   const now = new Date().toISOString()
   const lemmaId = params.lemmaId
+  const ctx: LemmaMutationCtx = { runDir, manifest, nodes, bounds, now, lemmaId }
 
   if (params.action === "create") {
-    if (Object.prototype.hasOwnProperty.call(nodes, lemmaId)) {
-      return { error: `refused: duplicate lemmaId "${lemmaId}"` }
-    }
-    if (params.declaration !== undefined && params.declaration.trim() && !isSafeLeanDeclarationName(params.declaration.trim())) {
-      return { error: `refused: invalid declaration "${clean(params.declaration, 80)}" (must be a Lean theorem/lemma name)` }
-    }
-    const existingCount = Object.keys(nodes).length
-    if (existingCount >= bounds.maxNodes) {
-      return { error: `refused: lemma node count (${existingCount}) already reached maxNodes (${bounds.maxNodes})` }
-    }
-
-    const parentId = params.parentId ?? null
-    let depth = 0
-    if (parentId !== null) {
-      if (parentId === lemmaId) return { error: `refused: cycle detected (parentId === lemmaId "${lemmaId}")` }
-      if (!Object.prototype.hasOwnProperty.call(nodes, parentId)) {
-        return { error: `refused: unknown parentId "${parentId}"` }
-      }
-      const parent = nodes[parentId]
-      // Cycle guard walking ancestors
-      const seen = new Set<string>([lemmaId])
-      let cur: string | null = parentId
-      while (cur !== null) {
-        if (seen.has(cur)) return { error: `refused: cycle detected at "${cur}"` }
-        seen.add(cur)
-        cur = nodes[cur]?.parentId ?? null
-      }
-      depth = parent.depth + 1
-      if (depth > bounds.maxDepth) {
-        return { error: `refused: lemma depth ${depth} exceeds maxDepth (${bounds.maxDepth})` }
-      }
-      if (parent.children.length >= bounds.maxWidth) {
-        return { error: `refused: parent "${parentId}" already has ${parent.children.length} children (maxWidth ${bounds.maxWidth})` }
-      }
-      parent.children = [...parent.children, lemmaId]
-      parent.updatedAt = now
-    } else if (existingCount > 0) {
-      return { error: `refused: parentId is required when root node already exists` }
-    }
-
-    const status = params.status ? clean(params.status, 32) : "pending"
-    if (!VALID_NODE_STATUSES.has(status)) {
-      return { error: `refused: invalid node status "${status}"` }
-    }
-    if (status === "proved" || status === "disproved") {
-      return {
-        error: `refused: use teamwork_lemma_verify to mark a node ${status} with executed kernel verification`,
-      }
-    }
-    const node: LemmaNodeRecord = {
-      id: lemmaId,
-      parentId,
-      depth,
-      statement: cleanBlock(params.statement ?? "", 2000),
-      declaration: params.declaration ? clean(params.declaration, 128).trim() || null : null,
-      status: status as LemmaNodeRecord["status"],
-      attempts: 0,
-      verifiedRound: null,
-      latestVerify: null,
-      children: [],
-      updatedAt: now,
-    }
-    nodes[lemmaId] = node
-    manifest.nodes = nodes
-    if (manifest.phase === "VERIFIED") {
-      manifest.phase = "SOLVING"
-    }
-    manifest.updatedAt = now
-
-    // Pre-create the node directory at node-add (attack-surface reduction).
-    createDirWithin(runDir, `lemma/nodes/${lemmaId}`)
-    const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
-    if (wNode.error) return { error: wNode.error }
-    if (parentId !== null) {
-      const wParent = writeJsonAtomicSafe(runDir, `lemma/nodes/${parentId}/state.json`, nodes[parentId])
-      if (wParent.error) return { error: wParent.error }
-    }
-    const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-    if (wMan.error) return { error: wMan.error }
-    return { node }
+    return createLemmaNode(ctx, params)
   }
 
-  if (!Object.prototype.hasOwnProperty.call(nodes, lemmaId)) {
+  if (!Object.hasOwn(nodes, lemmaId)) {
     return { error: `refused: unknown lemmaId "${lemmaId}"` }
   }
   const node = nodes[lemmaId]
 
   if (params.action === "blueprint") {
-    if (typeof params.blueprint !== "string" || !params.blueprint.trim()) {
-      return { error: "refused: blueprint text must be non-empty" }
-    }
-    const wBp = writeTextAtomicSafe(runDir, `lemma/nodes/${lemmaId}/blueprint.md`, cleanBlock(params.blueprint, 16000) + "\n")
-    if (wBp.error) return { error: wBp.error }
-    if (node.status === "pending") node.status = "informal"
-    node.updatedAt = now
-    manifest.nodes = nodes
-    manifest.updatedAt = now
-    const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
-    if (wNode.error) return { error: wNode.error }
-    const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-    if (wMan.error) return { error: wMan.error }
-    return { node }
+    return blueprintLemmaNode(ctx, params, node)
   }
 
   if (params.action === "attempt") {
-    // Formal proof attempts require Phase 0 preSearch APPROVE + problem.lean.
-    const rRead = readJsonSafe<FormalizationReviewFile>(runDir, "lemma/formalization-review.json")
-    const probSafe = ensureSafeSubpath(runDir, "lemma/problem.lean")
-    if (rRead.value?.preSearch?.verdict !== "APPROVE" || probSafe.error || !probSafe.path || !existsSync(probSafe.path)) {
-      return { error: "refused: cannot record proof attempt before Phase 0 formalization review APPROVE and lemma/problem.lean" }
-    }
-    if (typeof params.leanCode !== "string" || !params.leanCode.trim()) {
-      return { error: "refused: leanCode must be non-empty for attempt" }
-    }
-    const round = params.round !== undefined ? Number(params.round) : node.attempts + 1
-    if (!Number.isInteger(round) || round < 1 || round > bounds.maxRetries) {
-      return { error: `refused: attempt round ${round} exceeds maxRetries (${bounds.maxRetries})` }
-    }
-    const relAttempt = `lemma/nodes/${lemmaId}/attempt-${round}.lean`
-    const attemptSafe = ensureSafeSubpath(runDir, relAttempt)
-    if (attemptSafe.error || !attemptSafe.path) return { error: attemptSafe.error }
-    const normalizedAttempt = params.leanCode.endsWith("\n") ? params.leanCode : params.leanCode + "\n"
-    if (existsSync(attemptSafe.path)) {
-      const existingRead = readSafeSubpath(attemptSafe)
-      if (!existingRead.error && existingRead.text !== undefined && existingRead.text !== normalizedAttempt) {
-        return {
-          error: `refused: attempt round ${round} (${relAttempt}) already exists and is immutable; submit the next round (${node.attempts + 1}) instead`,
-        }
-      }
-    }
-    const wAtt = writeTextAtomicSafe(runDir, relAttempt, normalizedAttempt)
-    if (wAtt.error || !wAtt.path) return { error: wAtt.error ?? "failed to write attempt" }
-
-    node.attempts = Math.max(node.attempts, round)
-    if (node.status === "pending" || node.status === "informal") node.status = "formal"
-    node.updatedAt = now
-    manifest.nodes = nodes
-    manifest.updatedAt = now
-
-    const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
-    if (wNode.error) return { error: wNode.error }
-    const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-    if (wMan.error) return { error: wMan.error }
-    return { node, attemptFile: wAtt.path }
+    return recordLemmaAttempt(ctx, params, node)
   }
 
   // update
-  const wasVerified = node.status === "proved" || node.status === "disproved"
-  let nextStatement: string | undefined
-  if (typeof params.statement === "string") {
-    nextStatement = cleanBlock(params.statement, 2000)
-  }
-  let nextDeclaration: string | null | undefined
-  if (typeof params.declaration === "string") {
-    const decl = params.declaration.trim()
-    if (!decl) {
-      nextDeclaration = null
-    } else if (!isSafeLeanDeclarationName(decl)) {
-      return { error: `refused: invalid declaration "${clean(params.declaration, 80)}" (must be a Lean theorem/lemma name)` }
-    } else {
-      nextDeclaration = clean(decl, 128)
-    }
-  }
-  const statementChanged = nextStatement !== undefined && nextStatement !== node.statement
-  const declarationChanged = nextDeclaration !== undefined && (nextDeclaration ?? null) !== (node.declaration ?? null)
-  if (wasVerified && (statementChanged || declarationChanged)) {
-    return {
-      error: `refused: cannot change statement/declaration on a ${node.status} node; reset it to "formal" first and re-verify`,
-    }
-  }
-  if (params.status !== undefined) {
-    const nextStatus = clean(params.status, 32)
-    if (!VALID_NODE_STATUSES.has(nextStatus)) {
-      return { error: `refused: invalid node status "${nextStatus}"` }
-    }
-    // Never allow jumping straight to "proved" or "disproved" without stamped verification.
-    if (nextStatus === "proved" || nextStatus === "disproved") {
-      return {
-        error: `refused: use teamwork_lemma_verify to mark a node ${nextStatus} with executed kernel verification`,
-      }
-    }
-    node.status = nextStatus as LemmaNodeRecord["status"]
-  }
-  if (nextStatement !== undefined) node.statement = nextStatement
-  if (nextDeclaration !== undefined) node.declaration = nextDeclaration
-  node.updatedAt = now
-  manifest.nodes = nodes
-  manifest.updatedAt = now
-  const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${lemmaId}/state.json`, node)
-  if (wNode.error) return { error: wNode.error }
-  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-  if (wMan.error) return { error: wMan.error }
-  return { node }
+  return updateLemmaNode(ctx, params, node)
 }
 
-export interface StampedLemmaVerifyReport extends LeanVerifyResult {
+interface StampedLemmaVerifyReport extends LeanVerifyResult {
   lemmaId: string
   round: number
   attemptFile: string
@@ -2647,14 +3239,11 @@ export interface StampedLemmaVerifyReport extends LeanVerifyResult {
  * always wins over the fallback, so an approved informal statement cannot be
  * silently replaced by the formalization.
  */
-function expectedDeclarationForNode(
+/** Infer the expected declaration from the approved problem.lean (single-decl only). */
+function inferDeclarationFromProblemLean(
   runDir: string,
-  node: LemmaNodeRecord,
+  statement: string,
 ): { declaration: string | null; statement: string; error?: string } {
-  const recorded = node.declaration ? stripGuillemets(clean(node.declaration, 128).trim()) : ""
-  const statement = cleanBlock(node.statement ?? "", 2000).trim()
-  if (recorded) return { declaration: recorded, statement }
-
   const probSafe = ensureSafeSubpath(runDir, "lemma/problem.lean")
   if (probSafe.error || !probSafe.path) {
     return { declaration: null, statement, error: "cannot bind declaration: node has no declaration and lemma/problem.lean is unavailable" }
@@ -2688,18 +3277,29 @@ function expectedDeclarationForNode(
   }
 }
 
-export function verifyLemmaNodeAttempt(
+function expectedDeclarationForNode(
   runDir: string,
-  params: {
-    lemmaId: string
-    round?: number
-    mode?: "lean" | "lake-env-lean" | "lake-build"
-    cwd?: string
-    env?: NodeJS.ProcessEnv
-  },
-): { report?: StampedLemmaVerifyReport; verifyPath?: string; node?: LemmaNodeRecord; error?: string } {
-  if (!isSafeLemmaId(params.lemmaId)) {
-    return { error: `refused: invalid lemmaId "${clean(params.lemmaId, 32)}"` }
+  node: LemmaNodeRecord,
+): { declaration: string | null; statement: string; error?: string } {
+  const recorded = node.declaration ? stripGuillemets(clean(node.declaration, 128).trim()) : ""
+  const statement = cleanBlock(node.statement ?? "", 2000).trim()
+  if (recorded) return { declaration: recorded, statement }
+  return inferDeclarationFromProblemLean(runDir, statement)
+}
+
+/** Manifest, node, bounds, and allowlist for a verify attempt; error or the target. */
+function resolveVerifyNode(
+  runDir: string,
+  lemmaId: string,
+): {
+  manifest: LemmaManifest
+  nodes: Record<string, LemmaNodeRecord>
+  node: LemmaNodeRecord
+  bounds: LemmaBounds
+  approvedAxioms: string[]
+} | { error: string } {
+  if (!isSafeLemmaId(lemmaId)) {
+    return { error: `refused: invalid lemmaId "${clean(lemmaId, 32)}"` }
   }
   const mRead = readJsonSafe<LemmaManifest>(runDir, "lemma/manifest.json")
   if (mRead.error || !mRead.value) return { error: mRead.error ?? "refused: lemma/manifest.json missing" }
@@ -2708,21 +3308,19 @@ export function verifyLemmaNodeAttempt(
   // never taken from the tool caller, so an agent cannot widen the gate.
   const approvedPolicy = resolveManifestAxiomAllowlist(manifest)
   if (approvedPolicy.error) return { error: approvedPolicy.error }
-  const approvedAxioms = approvedPolicy.allowedAxioms
   const nodes: Record<string, LemmaNodeRecord> = Object.assign(Object.create(null), manifest.nodes || {})
-  if (!Object.prototype.hasOwnProperty.call(nodes, params.lemmaId)) {
-    return { error: `refused: unknown lemmaId "${params.lemmaId}"` }
+  if (!Object.hasOwn(nodes, lemmaId)) {
+    return { error: `refused: unknown lemmaId "${lemmaId}"` }
   }
-  const node = nodes[params.lemmaId]
   const bounds = validateLemmaBounds(manifest.bounds).bounds ?? { ...DEFAULT_LEMMA_BOUNDS }
-  const round = params.round !== undefined ? Number(params.round) : Math.max(1, node.attempts)
-  if (!Number.isInteger(round) || round < 1 || round > bounds.maxRetries) {
-    return { error: `refused: invalid verify round ${round} (must be 1..${bounds.maxRetries})` }
-  }
+  return { manifest, nodes, node: nodes[lemmaId], bounds, approvedAxioms: approvedPolicy.allowedAxioms }
+}
 
-  const attemptRel = `lemma/nodes/${params.lemmaId}/attempt-${round}.lean`
-  const attemptSafe = ensureSafeSubpath(runDir, attemptRel)
-  if (attemptSafe.error || !attemptSafe.path) return { error: attemptSafe.error }
+/** Read and hash the attempt file for a verify round; error or the text+hash. */
+function readVerifyAttemptFile(
+  attemptRel: string,
+  attemptSafe: { path: string; runReal?: string },
+): { text: string; hash: string } | { error: string } {
   if (!existsSync(attemptSafe.path)) {
     return { error: `refused: attempt file ${attemptRel} does not exist` }
   }
@@ -2730,7 +3328,126 @@ export function verifyLemmaNodeAttempt(
   if (attemptRead.error || attemptRead.text === undefined) {
     return { error: attemptRead.error ?? `refused: cannot read ${attemptRel}` }
   }
-  const attemptHash = createHash("sha256").update(attemptRead.text, "utf8").digest("hex")
+  return { text: attemptRead.text, hash: createHash("sha256").update(attemptRead.text, "utf8").digest("hex") }
+}
+
+/** Read and hash the attempt file for a verify round; error or the loaded attempt. */
+function loadVerifyAttempt(
+  runDir: string,
+  lemmaId: string,
+  node: LemmaNodeRecord,
+  bounds: LemmaBounds,
+  roundParam: number | undefined,
+): {
+  round: number
+  attemptRel: string
+  attemptSafe: { path: string; runReal?: string }
+  attemptRead: { text: string }
+  attemptHash: string
+} | { error: string } {
+  const round = roundParam !== undefined ? Number(roundParam) : Math.max(1, node.attempts)
+  if (!Number.isInteger(round) || round < 1 || round > bounds.maxRetries) {
+    return { error: `refused: invalid verify round ${round} (must be 1..${bounds.maxRetries})` }
+  }
+
+  const attemptRel = `lemma/nodes/${lemmaId}/attempt-${round}.lean`
+  const attemptSafe = ensureSafeSubpath(runDir, attemptRel)
+  if (attemptSafe.error || !attemptSafe.path) return { error: attemptSafe.error }
+  const fileRes = readVerifyAttemptFile(attemptRel, attemptSafe)
+  if ("error" in fileRes) return fileRes
+  const attemptRead = { text: fileRes.text }
+  const attemptHash = fileRes.hash
+  return { round, attemptRel, attemptSafe: { path: attemptSafe.path, runReal: attemptSafe.runReal }, attemptRead, attemptHash }
+}
+
+/** Apply the transitive-axiom gate to a bound report; FAILs closed on violation. */
+function applyAxiomGate(report: StampedLemmaVerifyReport, axioms: LeanAxiomProbeResult): void {
+  report.axiomDependencies = axioms.check.dependencies
+  report.unauthorizedAxioms = axioms.check.unauthorized
+  if (!axioms.executed || !axioms.check.recognized || axioms.check.unauthorized.length > 0) {
+    report.status = "FAIL"
+    if (axioms.check.unauthorized.length > 0) report.hasUnauthorizedAxiom = true
+    if (axioms.check.unauthorized.includes("sorryAx")) report.hasSorry = true
+    report.findings.push(...axioms.check.findings)
+    if (axioms.check.findings.length === 0) {
+      report.findings.push(axioms.error ?? "transitive axiom check failed (failing closed)")
+    }
+  }
+}
+
+/** Bind a PASS report to the approved proposition and its axiom gate. */
+function bindVerifyReport(
+  runDir: string,
+  node: LemmaNodeRecord,
+  attemptText: string,
+  report: StampedLemmaVerifyReport,
+  approvedAxioms: string[],
+  attempt: { attemptPath: string; cwd?: string; mode?: LeanRunMode; env?: NodeJS.ProcessEnv },
+): void {
+  // Acceptance is not proof of the assignment: bind the verified declaration to
+  // the approved proposition and check its transitive axiom dependencies before
+  // the PASS branch can mark the node proved/disproved.
+  const expected = expectedDeclarationForNode(runDir, node)
+  const binding: DeclarationBindingResult = expected.error
+    ? { ok: false, findings: [expected.error] }
+    : bindVerifiedDeclaration(attemptText, {
+        declaration: expected.declaration,
+        statement: expected.statement,
+        disproof: node.status === "disprove" || node.status === "disproved",
+      })
+  if (!binding.ok || !binding.declaration) {
+    report.status = "FAIL"
+    report.findings.push(...binding.findings)
+    return
+  }
+  const declaration = stripGuillemets(binding.declaration.name)
+  report.declaration = declaration
+  report.declarationType = binding.declaration.normalizedType
+  const axioms = checkLeanAxiomDependencies({
+    filePath: attempt.attemptPath,
+    runDir,
+    declaration,
+    cwd: attempt.cwd ?? dirname(attempt.attemptPath),
+    mode: attempt.mode ?? "lean",
+    env: attempt.env,
+    allowedAxioms: approvedAxioms,
+  })
+  applyAxiomGate(report, axioms)
+}
+
+/** Manifest phase policy after a verify: VERIFIED when all nodes decided. */
+function advanceManifestAfterVerify(
+  manifest: LemmaManifest,
+  nodes: Record<string, LemmaNodeRecord>,
+  formalizationBlocked: boolean,
+): void {
+  const allNodes = Object.values(nodes)
+  if (formalizationBlocked) {
+    manifest.phase = "BLOCKED"
+  } else if (allNodes.length > 0 && allNodes.every((n) => n.status === "proved" || n.status === "disproved")) {
+    manifest.phase = "VERIFIED"
+  } else if (allNodes.some((n) => n.status === "blocked")) {
+    manifest.phase = "BLOCKED"
+  }
+}
+
+export function verifyLemmaNodeAttempt(
+  runDir: string,
+  params: {
+    lemmaId: string
+    round?: number
+    mode?: LeanRunMode
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+  },
+): { report?: StampedLemmaVerifyReport; verifyPath?: string; node?: LemmaNodeRecord; error?: string } {
+  const targetRes = resolveVerifyNode(runDir, params.lemmaId)
+  if ("error" in targetRes) return targetRes
+  const { manifest, nodes, node, bounds, approvedAxioms } = targetRes
+
+  const attemptRes = loadVerifyAttempt(runDir, params.lemmaId, node, bounds, params.round)
+  if ("error" in attemptRes) return attemptRes
+  const { round, attemptRel, attemptSafe, attemptRead, attemptHash } = attemptRes
 
   const res = verifyLeanFile({
     filePath: attemptSafe.path,
@@ -2749,46 +3466,13 @@ export function verifyLemmaNodeAttempt(
     ...res,
   }
 
-  // Acceptance is not proof of the assignment: bind the verified declaration to
-  // the approved proposition and check its transitive axiom dependencies before
-  // the PASS branch can mark the node proved/disproved.
   if (report.status === "PASS") {
-    const expected = expectedDeclarationForNode(runDir, node)
-    const binding: DeclarationBindingResult = expected.error
-      ? { ok: false, findings: [expected.error] }
-      : bindVerifiedDeclaration(attemptRead.text, {
-          declaration: expected.declaration,
-          statement: expected.statement,
-          disproof: node.status === "disprove" || node.status === "disproved",
-        })
-    if (!binding.ok || !binding.declaration) {
-      report.status = "FAIL"
-      report.findings.push(...binding.findings)
-    } else {
-      const declaration = stripGuillemets(binding.declaration.name)
-      report.declaration = declaration
-      report.declarationType = binding.declaration.normalizedType
-      const axioms = checkLeanAxiomDependencies({
-        filePath: attemptSafe.path,
-        runDir,
-        declaration,
-        cwd: params.cwd ?? dirname(attemptSafe.path),
-        mode: params.mode ?? "lean",
-        env: params.env,
-        allowedAxioms: approvedAxioms,
-      })
-      report.axiomDependencies = axioms.check.dependencies
-      report.unauthorizedAxioms = axioms.check.unauthorized
-      if (!axioms.executed || !axioms.check.recognized || axioms.check.unauthorized.length > 0) {
-        report.status = "FAIL"
-        if (axioms.check.unauthorized.length > 0) report.hasUnauthorizedAxiom = true
-        if (axioms.check.unauthorized.includes("sorryAx")) report.hasSorry = true
-        report.findings.push(...axioms.check.findings)
-        if (axioms.check.findings.length === 0) {
-          report.findings.push(axioms.error ?? "transitive axiom check failed (failing closed)")
-        }
-      }
-    }
+    bindVerifyReport(runDir, node, attemptRead.text, report, approvedAxioms, {
+      attemptPath: attemptSafe.path,
+      cwd: params.cwd,
+      mode: params.mode,
+      env: params.env,
+    })
   }
 
   const verifyRel = `lemma/nodes/${params.lemmaId}/verify-${round}.json`
@@ -2809,26 +3493,17 @@ export function verifyLemmaNodeAttempt(
   const finalVerdict = revRead.value?.final?.verdict
   const formalizationBlocked = finalVerdict === "UNFAITHFUL" || finalVerdict === "MISFORMALIZED"
 
-  const allNodes = Object.values(nodes)
-  if (formalizationBlocked) {
-    manifest.phase = "BLOCKED"
-  } else if (allNodes.length > 0 && allNodes.every((n) => n.status === "proved" || n.status === "disproved")) {
-    manifest.phase = "VERIFIED"
-  } else if (allNodes.some((n) => n.status === "blocked")) {
-    manifest.phase = "BLOCKED"
-  }
+  advanceManifestAfterVerify(manifest, nodes, formalizationBlocked)
   manifest.nodes = nodes
   manifest.updatedAt = now
 
-  const wNode = writeJsonAtomicSafe(runDir, `lemma/nodes/${params.lemmaId}/state.json`, node)
-  if (wNode.error) return { error: wNode.error }
-  const wMan = writeJsonAtomicSafe(runDir, "lemma/manifest.json", manifest)
-  if (wMan.error) return { error: wMan.error }
+  const verifyPersistError = persistLemmaNodeState(runDir, manifest, params.lemmaId, node)
+  if (verifyPersistError) return { error: verifyPersistError }
 
   return { report, verifyPath: wVer.path, node }
 }
 
-export interface LemmaFinalEvidence {
+interface LemmaFinalEvidence {
   active: boolean
   manifestPath: string
   phase: string | null
@@ -2850,36 +3525,281 @@ export interface LemmaFinalEvidence {
   reasons: string[]
 }
 
+/** Empty evidence shell for the fail-closed early returns. */
+function blankLemmaEvidence(reasons: string[]): LemmaFinalEvidence {
+  return {
+    active: true,
+    manifestPath: "lemma/manifest.json",
+    phase: null,
+    problemLeanPresent: false,
+    preSearchVerdict: null,
+    finalVerdict: null,
+    nodes: [],
+    reasons,
+  }
+}
+
+/** Normalize a stamped report status to the evidence enum. */
+function normalizeVerifyStatus(vReport: StampedLemmaVerifyReport | undefined): "PASS" | "FAIL" | "MISSING" {
+  if (vReport?.status === "PASS") return "PASS"
+  if (vReport?.status === "FAIL") return "FAIL"
+  return "MISSING"
+}
+
+/** Resolve the verify-report path: recorded latestVerify or the verified round. */
+function resolveNodeVerifyRel(id: string, latestVerify: unknown, vRound: number | null): string | null {
+  const verifyPathRe = new RegExp(
+    String.raw`^lemma/nodes/` + id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + String.raw`/verify-\d+\.json$`,
+  )
+  if (typeof latestVerify === "string" && verifyPathRe.test(latestVerify)) return latestVerify
+  if (vRound !== null && vRound >= 1) return `lemma/nodes/${id}/verify-${vRound}.json`
+  return null
+}
+
+/** Load the stamped report, recording read failures as evidence reasons. */
+function readNodeVerifyReport(
+  runDir: string,
+  id: string,
+  verifyRel: string | null,
+  reasons: string[],
+): StampedLemmaVerifyReport | undefined {
+  if (!verifyRel) return undefined
+  const vr = readJsonSafe<StampedLemmaVerifyReport>(runDir, verifyRel)
+  if (vr.error) {
+    reasons.push(`lemma node ${id}: ${vr.error}`)
+    return undefined
+  }
+  return vr.value
+}
+
+/** The report must record the bound declaration; error or null. */
+function checkStampedReportDeclaration(
+  id: string,
+  expectedDeclaration: string | null,
+  reportDeclaration: string,
+  reasons: string[],
+): void {
+  if (!reportDeclaration) {
+    reasons.push(`lemma node ${id}: stamped verification does not record the bound declaration`)
+    return
+  }
+  if (expectedDeclaration && reportDeclaration !== expectedDeclaration) {
+    reasons.push(
+      `lemma node ${id}: stamped declaration "${reportDeclaration}" does not match node declaration "${expectedDeclaration}"`,
+    )
+  }
+}
+
+/** The report must record the bound declaration type; error or null. */
+function checkStampedReportType(
+  id: string,
+  nStatus: string,
+  expectedStatement: string,
+  reportType: string,
+  reasons: string[],
+): void {
+  if (!reportType) {
+    reasons.push(`lemma node ${id}: stamped verification does not record the bound declaration type`)
+    return
+  }
+  if (expectedStatement && !leanStatementMatches(reportType, expectedStatement, nStatus === "disproved")) {
+    reasons.push(
+      `lemma node ${id}: stamped declaration type "${clean(reportType, 240)}" does not match node statement "${clean(expectedStatement, 240)}"`,
+    )
+  }
+}
+
+/** Declaration/type binding between the stamped report and the node metadata. */
+function checkStampedDeclarationBinding(
+  runDir: string,
+  id: string,
+  n: LemmaNodeRecord,
+  nStatus: string,
+  vReport: StampedLemmaVerifyReport,
+  reasons: string[],
+): void {
+  // The stamped report is only valid for the node metadata it was produced
+  // against. A later statement/declaration edit (or a replaced report) must
+  // invalidate final evidence rather than silently reusing the old PASS.
+  const expected = expectedDeclarationForNode(runDir, n)
+  const reportDeclaration = typeof vReport.declaration === "string" ? stripGuillemets(vReport.declaration.trim()) : ""
+  const reportType = typeof vReport.declarationType === "string" ? vReport.declarationType : ""
+  if (expected.error) {
+    reasons.push(`lemma node ${id}: ${expected.error}`)
+  }
+  checkStampedReportDeclaration(id, expected.declaration, reportDeclaration, reasons)
+  checkStampedReportType(id, nStatus, expected.statement, reportType, reasons)
+}
+
+/** Axiom binding: the report's allowlist and dependencies must match the approved policy. */
+function checkStampedAxiomBinding(
+  id: string,
+  vReport: StampedLemmaVerifyReport,
+  approvedAxioms: string[],
+  reasons: string[],
+): void {
+  if (!Array.isArray(vReport.axiomDependencies)) {
+    reasons.push(`lemma node ${id}: stamped verification does not record axiomDependencies`)
+  } else {
+    if (!Array.isArray(vReport.allowedAxioms)) {
+      reasons.push(`lemma node ${id}: stamped verification does not record the approved axiom allowlist`)
+    } else if (!sameAxiomSet(vReport.allowedAxioms, approvedAxioms)) {
+      reasons.push(
+        `lemma node ${id}: stamped axiom allowlist does not match the approved lemma/manifest.json policy`,
+      )
+    }
+    const evaluated = evaluateAxiomDependencies(vReport.axiomDependencies.map(String), approvedAxioms)
+    if (evaluated.unauthorized.length > 0) {
+      reasons.push(
+        `lemma node ${id}: stamped axiomDependencies contain unauthorized dependencies (${evaluated.unauthorized.join(", ")})`,
+      )
+    }
+  }
+  if (
+    !Array.isArray(vReport.unauthorizedAxioms) ||
+    vReport.unauthorizedAxioms.length > 0 ||
+    vReport.hasUnauthorizedAxiom === true
+  ) {
+    reasons.push(`lemma node ${id}: stamped verification records unauthorized or missing axiom data`)
+  }
+}
+
+/** Read the attempt file a stamped report cites; null with a reason when unreadable. */
+function readStampedAttemptFile(
+  runDir: string,
+  id: string,
+  attemptFile: string,
+  reasons: string[],
+): string | null {
+  const attSafe = ensureSafeSubpath(runDir, attemptFile)
+  if (attSafe.error || !attSafe.path) {
+    reasons.push(`lemma node ${id}: ${attSafe.error ?? "unsafe attemptFile"}`)
+    return null
+  }
+  const attRead = readSafeSubpath(attSafe)
+  if (attRead.error || attRead.text === undefined) {
+    reasons.push(`lemma node ${id}: ${attRead.error ?? "cannot read attemptFile"}`)
+    return null
+  }
+  return attRead.text
+}
+
+/** Attempt-file binding: the verified bytes must still be on disk. */
+function checkStampedAttemptBinding(
+  runDir: string,
+  id: string,
+  vReport: StampedLemmaVerifyReport,
+  reasons: string[],
+): void {
+  if (!vReport.attemptHash || !vReport.attemptFile) return
+  const attText = readStampedAttemptFile(runDir, id, vReport.attemptFile, reasons)
+  if (attText === null) return
+  const curAttHash = createHash("sha256").update(attText, "utf8").digest("hex")
+  if (curAttHash !== vReport.attemptHash) {
+    reasons.push(`lemma node ${id}: attempt file ${vReport.attemptFile} modified since verification`)
+  }
+}
+
+/** Verify flags and normalized status from a stamped report. */
+function summarizeVerifyFlags(vReport: StampedLemmaVerifyReport | undefined): {
+  executed: boolean
+  exitCode: number | null
+  hasSorry: boolean
+  hasAdmit: boolean
+  hasUnauthorizedAxiom: boolean
+  verifyStatus: "PASS" | "FAIL" | "MISSING"
+} {
+  return {
+    executed: vReport?.executed === true,
+    exitCode: typeof vReport?.exitCode === "number" ? vReport.exitCode : null,
+    hasSorry: vReport?.hasSorry === true,
+    hasAdmit: vReport?.hasAdmit === true,
+    hasUnauthorizedAxiom: vReport?.hasUnauthorizedAxiom === true,
+    verifyStatus: normalizeVerifyStatus(vReport),
+  }
+}
+
+/** Usability gate for one stamped report: true when it may be trusted. */
+function isStampedVerificationUsable(
+  vReport: StampedLemmaVerifyReport | undefined,
+  verifyStatus: "PASS" | "FAIL" | "MISSING",
+  executed: boolean,
+  exitCode: number | null,
+  hasSorry: boolean,
+  hasAdmit: boolean,
+  hasUnauthorizedAxiom: boolean,
+): boolean {
+  return !!vReport && verifyStatus === "PASS" && executed && exitCode === 0 && !hasSorry && !hasAdmit && !hasUnauthorizedAxiom
+}
+
+/** Stamped-status gate for one node: true when its verification may be trusted. */
+function checkNodeStampedStatus(
+  id: string,
+  nStatus: string,
+  vReport: StampedLemmaVerifyReport | undefined,
+  flags: { executed: boolean; exitCode: number | null; hasSorry: boolean; hasAdmit: boolean; hasUnauthorizedAxiom: boolean; verifyStatus: "PASS" | "FAIL" | "MISSING" },
+  reasons: string[],
+): boolean {
+  const { executed, exitCode, hasSorry, hasAdmit, hasUnauthorizedAxiom, verifyStatus } = flags
+  if (nStatus !== "proved" && nStatus !== "disproved") {
+    reasons.push(`lemma node ${id}: status ${nStatus} (not proved/disproved)`)
+  }
+  if (!isStampedVerificationUsable(vReport, verifyStatus, executed, exitCode, hasSorry, hasAdmit, hasUnauthorizedAxiom)) {
+    reasons.push(
+      `lemma node ${id}: invalid/missing stamped verification (status=${verifyStatus}, executed=${executed}, exitCode=${exitCode}, sorry=${hasSorry}, admit=${hasAdmit}, axiom=${hasUnauthorizedAxiom})`,
+    )
+    return false
+  }
+  return true
+}
+
+/** Audit one lemma node into its evidence summary, recording reasons. */
+function auditLemmaNodeEvidence(
+  runDir: string,
+  id: string,
+  rawNode: LemmaNodeRecord,
+  approvedAxioms: string[],
+  reasons: string[],
+): LemmaFinalEvidence["nodes"][number] {
+  const n = rawNode
+  const nStatus = typeof n?.status === "string" ? clean(n.status, 32) : "pending"
+  const vRound = typeof n?.verifiedRound === "number" && Number.isInteger(n.verifiedRound) ? n.verifiedRound : null
+  const verifyRel = resolveNodeVerifyRel(id, n?.latestVerify, vRound)
+  const vReport = readNodeVerifyReport(runDir, id, verifyRel, reasons)
+  const flags = summarizeVerifyFlags(vReport)
+
+  if (checkNodeStampedStatus(id, nStatus, vReport, flags, reasons) && vReport) {
+    checkStampedDeclarationBinding(runDir, id, n, nStatus, vReport, reasons)
+    checkStampedAxiomBinding(id, vReport, approvedAxioms, reasons)
+    checkStampedAttemptBinding(runDir, id, vReport, reasons)
+  }
+
+  return {
+    id,
+    status: nStatus,
+    verifiedRound: vRound,
+    verifyReport: verifyRel,
+    verifyStatus: flags.verifyStatus,
+    executed: flags.executed,
+    exitCode: flags.exitCode,
+    hasSorry: flags.hasSorry,
+    hasAdmit: flags.hasAdmit,
+    hasUnauthorizedAxiom: flags.hasUnauthorizedAxiom,
+  }
+}
+
 export function evaluateLemmaFinalEvidence(runDir: string): LemmaFinalEvidence {
   const reasons: string[] = []
   const lemmaSub = ensureSafeSubpath(runDir, "lemma")
   if (lemmaSub.error) {
     reasons.push(`lemma dir invalid: ${lemmaSub.error}`)
-    return {
-      active: true,
-      manifestPath: "lemma/manifest.json",
-      phase: null,
-      problemLeanPresent: false,
-      preSearchVerdict: null,
-      finalVerdict: null,
-      nodes: [],
-      reasons,
-    }
+    return blankLemmaEvidence(reasons)
   }
 
   const mRead = readJsonSafe<LemmaManifest>(runDir, "lemma/manifest.json")
   if (mRead.error || !mRead.value) {
     reasons.push(`lemma/manifest.json: ${mRead.error ?? "missing"}`)
-    return {
-      active: true,
-      manifestPath: "lemma/manifest.json",
-      phase: null,
-      problemLeanPresent: false,
-      preSearchVerdict: null,
-      finalVerdict: null,
-      nodes: [],
-      reasons,
-    }
+    return blankLemmaEvidence(reasons)
   }
   const manifest = mRead.value
   const manifestPhase = typeof manifest.phase === "string" ? clean(manifest.phase, 32) : null
@@ -2947,117 +3867,7 @@ export function evaluateLemmaFinalEvidence(runDir: string): LemmaFinalEvidence {
       reasons.push(`unsafe lemma node id "${clean(id, 32)}"`)
       continue
     }
-    const n = rawNodes[id]
-    const nStatus = typeof n?.status === "string" ? clean(n.status, 32) : "pending"
-    const vRound = typeof n?.verifiedRound === "number" && Number.isInteger(n.verifiedRound) ? n.verifiedRound : null
-    const verifyPathRe = new RegExp(`^lemma/nodes/${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/verify-\\d+\\.json$`)
-    const verifyRel =
-      typeof n?.latestVerify === "string" && verifyPathRe.test(n.latestVerify)
-        ? n.latestVerify
-        : vRound !== null && vRound >= 1
-          ? `lemma/nodes/${id}/verify-${vRound}.json`
-          : null
-
-    let vReport: StampedLemmaVerifyReport | undefined
-    if (verifyRel) {
-      const vr = readJsonSafe<StampedLemmaVerifyReport>(runDir, verifyRel)
-      if (vr.error) reasons.push(`lemma node ${id}: ${vr.error}`)
-      else vReport = vr.value
-    }
-
-    const executed = vReport?.executed === true
-    const exitCode = typeof vReport?.exitCode === "number" ? vReport.exitCode : null
-    const hasSorry = vReport?.hasSorry === true
-    const hasAdmit = vReport?.hasAdmit === true
-    const hasUnauthorizedAxiom = vReport?.hasUnauthorizedAxiom === true
-    const verifyStatus = vReport?.status === "PASS" ? "PASS" : vReport?.status === "FAIL" ? "FAIL" : "MISSING"
-
-    if (nStatus !== "proved" && nStatus !== "disproved") {
-      reasons.push(`lemma node ${id}: status ${nStatus} (not proved/disproved)`)
-    }
-    if (!vReport || verifyStatus !== "PASS" || !executed || exitCode !== 0 || hasSorry || hasAdmit || hasUnauthorizedAxiom) {
-      reasons.push(
-        `lemma node ${id}: invalid/missing stamped verification (status=${verifyStatus}, executed=${executed}, exitCode=${exitCode}, sorry=${hasSorry}, admit=${hasAdmit}, axiom=${hasUnauthorizedAxiom})`,
-      )
-    } else {
-      // The stamped report is only valid for the node metadata it was produced
-      // against. A later statement/declaration edit (or a replaced report) must
-      // invalidate final evidence rather than silently reusing the old PASS.
-      const expected = expectedDeclarationForNode(runDir, n)
-      const reportDeclaration = typeof vReport.declaration === "string" ? stripGuillemets(vReport.declaration.trim()) : ""
-      const reportType = typeof vReport.declarationType === "string" ? vReport.declarationType : ""
-      if (expected.error) {
-        reasons.push(`lemma node ${id}: ${expected.error}`)
-      }
-      if (!reportDeclaration) {
-        reasons.push(`lemma node ${id}: stamped verification does not record the bound declaration`)
-      } else if (expected.declaration && reportDeclaration !== expected.declaration) {
-        reasons.push(
-          `lemma node ${id}: stamped declaration "${reportDeclaration}" does not match node declaration "${expected.declaration}"`,
-        )
-      }
-      if (!reportType) {
-        reasons.push(`lemma node ${id}: stamped verification does not record the bound declaration type`)
-      } else if (expected.statement && !leanStatementMatches(reportType, expected.statement, nStatus === "disproved")) {
-        reasons.push(
-          `lemma node ${id}: stamped declaration type "${clean(reportType, 240)}" does not match node statement "${clean(expected.statement, 240)}"`,
-        )
-      }
-      if (!Array.isArray(vReport.axiomDependencies)) {
-        reasons.push(`lemma node ${id}: stamped verification does not record axiomDependencies`)
-      } else {
-        if (!Array.isArray(vReport.allowedAxioms)) {
-          reasons.push(`lemma node ${id}: stamped verification does not record the approved axiom allowlist`)
-        } else if (!sameAxiomSet(vReport.allowedAxioms, approvedAxioms)) {
-          reasons.push(
-            `lemma node ${id}: stamped axiom allowlist does not match the approved lemma/manifest.json policy`,
-          )
-        }
-        const evaluated = evaluateAxiomDependencies(vReport.axiomDependencies.map(String), approvedAxioms)
-        if (evaluated.unauthorized.length > 0) {
-          reasons.push(
-            `lemma node ${id}: stamped axiomDependencies contain unauthorized dependencies (${evaluated.unauthorized.join(", ")})`,
-          )
-        }
-      }
-      if (
-        !Array.isArray(vReport.unauthorizedAxioms) ||
-        vReport.unauthorizedAxioms.length > 0 ||
-        vReport.hasUnauthorizedAxiom === true
-      ) {
-        reasons.push(`lemma node ${id}: stamped verification records unauthorized or missing axiom data`)
-      }
-
-      if (vReport.attemptHash && vReport.attemptFile) {
-        const attSafe = ensureSafeSubpath(runDir, vReport.attemptFile)
-        if (attSafe.error || !attSafe.path) {
-          reasons.push(`lemma node ${id}: ${attSafe.error ?? "unsafe attemptFile"}`)
-        } else {
-          const attRead = readSafeSubpath(attSafe)
-          if (attRead.error || attRead.text === undefined) {
-            reasons.push(`lemma node ${id}: ${attRead.error ?? "cannot read attemptFile"}`)
-          } else {
-            const curAttHash = createHash("sha256").update(attRead.text, "utf8").digest("hex")
-            if (curAttHash !== vReport.attemptHash) {
-              reasons.push(`lemma node ${id}: attempt file ${vReport.attemptFile} modified since verification`)
-            }
-          }
-        }
-      }
-    }
-
-    nodeSummaries.push({
-      id,
-      status: nStatus,
-      verifiedRound: vRound,
-      verifyReport: verifyRel,
-      verifyStatus,
-      executed,
-      exitCode,
-      hasSorry,
-      hasAdmit,
-      hasUnauthorizedAxiom,
-    })
+    nodeSummaries.push(auditLemmaNodeEvidence(runDir, id, rawNodes[id], approvedAxioms, reasons))
   }
 
   return {

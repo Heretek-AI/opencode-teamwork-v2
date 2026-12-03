@@ -29,13 +29,12 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  symlinkSync,
   unlinkSync,
   writeFileSync,
   linkSync,
 } from "node:fs"
 import { tmpdir, hostname } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import assert from "node:assert"
 import {
@@ -57,7 +56,6 @@ import {
   setFdContainmentModeForTest,
   setFdTraversalModeForTest,
   setIdentityUnavailableForTest,
-  setRequirePinnedWritesForTest,
   setRunRequirePinnedWrites,
   setWindowsLexicalModeForTest,
   setWriteAnomalyAuditPathForTest,
@@ -66,7 +64,6 @@ import {
   unlinkWithin,
   writeFileAtomicAt,
   writeFileAtomicWithin,
-  writeOnceWithin,
 } from "../plugins/opencode-teamwork/safe-fs.mjs"
 import {
   crossProcessLockPath,
@@ -76,8 +73,12 @@ import {
   withCrossProcessLock,
   withPinnedCrossProcessLock,
 } from "../plugins/opencode-teamwork/locks.ts"
-import { nextEventSeqFromFd } from "../plugins/opencode-teamwork/tools.ts"
-import { assertRunRootIdentity, writeSafeRunJson } from "../plugins/opencode-teamwork/tournament.ts"
+import { assertRunRootIdentity } from "../plugins/opencode-teamwork/tournament.ts"
+import { compareStrings, makeSafeFsFixture, makeTestLink, withSwapper } from "./test-helpers.mjs"
+// Side-effect import: loading the tools module registers the write-anomaly
+// audit sink that appends write_anomaly lines to the run event log. Nothing
+// is named from it on purpose (see the detective-fallback assertions below).
+import "../plugins/opencode-teamwork/tools.ts"
 
 const MARKER = "OUTSIDE_WRITE_SENTINEL_DO_NOT_LEAK"
 const SECRET = "OUTSIDE_SECRET_SENTINEL"
@@ -100,7 +101,7 @@ function check(name, fn) {
     console.log(`✓ ${name}`)
   } catch (err) {
     failed++
-    console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
+    console.error(`✗ ${name}\n    ${err?.message ?? err}`)
   }
 }
 
@@ -111,19 +112,12 @@ async function checkAsync(name, fn) {
     console.log(`✓ ${name}`)
   } catch (err) {
     failed++
-    console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
+    console.error(`✗ ${name}\n    ${err?.message ?? err}`)
   }
 }
 
 function makeFixture() {
-  const root = mkdtempSync(join(testDir, "root-"))
-  const run = join(root, "run")
-  const outside = join(root, "outside")
-  mkdirSync(run, { recursive: true })
-  mkdirSync(outside, { recursive: true })
-  writeFileSync(join(run, "inside.txt"), "INSIDE\n")
-  writeFileSync(join(outside, "secret.json"), SECRET + "\n")
-  return { root, run, outside }
+  return makeSafeFsFixture(testDir, SECRET)
 }
 
 function markerIn(dir) {
@@ -263,47 +257,7 @@ check("root rename after pin: bytes stay in the renamed dir, outside unchanged",
 
 // ---------------------------------------------------------- 5/6. race harness
 
-const SWAPPER = `
-  const fs = require("node:fs")
-  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  const SUB = process.env.SUB
-  const OUTSIDE = process.env.OUTSIDE
-  for (;;) {
-    try {
-      fs.renameSync(SUB, SUB + ".real")
-      fs.symlinkSync(OUTSIDE, SUB)
-      sleep(1)
-      fs.renameSync(SUB, SUB + ".link")
-      fs.renameSync(SUB + ".real", SUB)
-      sleep(1)
-      fs.unlinkSync(SUB + ".link")
-    } catch {}
-  }
-`
-
-function withSwapper(run, fn) {
-  const sub = join(run, "sub")
-  const outside = join(run, "..", "outside")
-  mkdirSync(sub, { recursive: true })
-  writeFileSync(join(sub, "seed.json"), "INSIDE_RACE\n")
-  writeFileSync(join(outside, "secret.json"), SECRET + "\n")
-  const child = spawn(process.execPath, ["-e", SWAPPER], {
-    env: { ...process.env, SUB: sub, OUTSIDE: outside },
-    stdio: "ignore",
-  })
-  try {
-    return fn(child, sub)
-  } finally {
-    child.kill("SIGKILL")
-    // Normalise whatever half-swapped state the killed child left behind.
-    try {
-      if (lstatSync(sub).isSymbolicLink()) unlinkSync(sub)
-    } catch {}
-    try {
-      if (existsSync(`${sub}.real`)) renameSync(`${sub}.real`, sub)
-    } catch {}
-  }
-}
+const RACE_FIXTURE = { seedName: "seed.json", seedContent: "INSIDE_RACE\n", outsideContent: SECRET + "\n" }
 
 check("race: 2,000 writes to sub/report.json never land outside (<15s)", () => {
   if (!PINNED) {
@@ -313,7 +267,7 @@ check("race: 2,000 writes to sub/report.json never land outside (<15s)", () => {
   const { run, outside } = makeFixture()
   const started = Date.now()
   let ok = 0
-  withSwapper(run, () => {
+  withSwapper(run, RACE_FIXTURE, () => {
     for (let i = 0; i < 2000; i++) {
       try {
         writeFileAtomicWithin(run, "sub/report.json", JSON.stringify({ i, marker: MARKER }))
@@ -336,7 +290,7 @@ check("race: append log under a swapped intermediate never writes outside", () =
   }
   const { run, outside } = makeFixture()
   let ok = 0
-  withSwapper(run, () => {
+  withSwapper(run, RACE_FIXTURE, () => {
     for (let i = 0; i < 500; i++) {
       try {
         appendLineWithin(run, "sub/events.jsonl", () => JSON.stringify({ i, marker: MARKER }) + "\n")
@@ -461,7 +415,7 @@ const WRITE_ONCE_CHILD = `
     console.log("OK")
   } catch (err) {
     if (err.code === "EEXIST") console.log("EEXIST")
-    else { console.error(err && err.message); process.exit(2) }
+    else { console.error(err?.message); process.exit(2) }
   }
 `
 
@@ -475,7 +429,7 @@ await checkAsync("write-once: concurrent ORIGINAL_REQUEST writes -> one wins, on
     runChild(WRITE_ONCE_CHILD, { RUN: run, BODY: "REQ-A" }),
     runChild(WRITE_ONCE_CHILD, { RUN: run, BODY: "REQ-B" }),
   ])
-  const outcomes = [a.stdout.trim(), b.stdout.trim()].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))
+  const outcomes = [a.stdout.trim(), b.stdout.trim()].sort(compareStrings)
   assert.deepStrictEqual(outcomes, ["EEXIST", "OK"], `unexpected outcomes: ${a.stdout}|${b.stdout}|${a.stderr}|${b.stderr}`)
   const body = readFileSync(join(run, "ORIGINAL_REQUEST.md"), "utf8")
   assert(body === "REQ-A" || body === "REQ-B", "the winning bytes must be one complete request")
@@ -541,7 +495,7 @@ check("FIFO at the append target is refused without hanging (child timeout)", ()
     [...process.execArgv, "--input-type=module", "-e", code],
     { encoding: "utf8", timeout: 15000, env: { ...process.env, RUN: run } },
   )
-  if (res.error && res.error.code === "ETIMEDOUT") assert.fail("appendLineWithin hung on a FIFO")
+  if (res.error?.code === "ETIMEDOUT") assert.fail("appendLineWithin hung on a FIFO")
   assert.strictEqual(res.status, 0, `FIFO child failed: ${res.stderr || ""}`)
   assert(/REFUSED/.test(res.stdout || ""), `FIFO must be refused: ${res.stdout || ""}`)
   try {
@@ -938,16 +892,6 @@ function withDetectiveMode(fn) {
     return fn()
   } finally {
     if (PINNED) setFdTraversalModeForTest(null)
-  }
-}
-
-function makeTestLink(target, path, kind = "file") {
-  try {
-    symlinkSync(target, path, process.platform === "win32" ? (kind === "dir" ? "junction" : "file") : kind)
-    return true
-  } catch (err) {
-    console.log(`SKIP: symlink fixture unsupported on this runner (${err?.code || err?.message}); recorded`)
-    return false
   }
 }
 
@@ -1391,7 +1335,7 @@ check("detective swap leaves one structured incident manifest outside the run an
     assert.strictEqual(files.length, 3, `incident dir must be pruned to cap 3, got ${files.length}`)
     const incidents = listContainmentIncidents(run, { incidentDir })
     assert.strictEqual(incidents.length, 3)
-    const last = incidents[incidents.length - 1]
+    const last = incidents.at(-1)
     assert.strictEqual(last.v, 1)
     assert.strictEqual(last.kind, "detective-identity")
     assert.strictEqual(last.mode, "detective")

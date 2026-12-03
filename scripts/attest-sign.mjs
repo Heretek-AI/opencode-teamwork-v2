@@ -113,7 +113,7 @@ function readJsonInput(value, label) {
       command.outputSha256 = createHash("sha256").update(bytes).digest("hex")
       command.outputBytes = bytes.length
     } else {
-      throw new Error(`${label}[${index}] needs outputSha256/outputBytes or an output string`)
+      throw new TypeError(`${label}[${index}] needs outputSha256/outputBytes or an output string`)
     }
     return command
   })
@@ -124,7 +124,8 @@ function parseDuration(text) {
   if (!match) return undefined
   const n = Number(match[1])
   const unit = match[2] ?? "h"
-  const factor = unit === "ms" ? 1 : unit === "s" ? 1000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000
+  const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
+  const factor = UNIT_MS[unit] ?? 86_400_000
   return n * factor
 }
 
@@ -189,6 +190,102 @@ function writeAtomically(target, text) {
   return path
 }
 
+function parseScalarOptions(o) {
+  if (!RUN_ID.test(o["run-id"])) return { error: "--run-id is not a valid run id" }
+  const manifestDigest = o["manifest-digest"].trim().toLowerCase()
+  if (!SHA256_HEX.test(manifestDigest)) return { error: "--manifest-digest must be 64 lowercase hex characters" }
+  const commit = o.commit.trim().toLowerCase()
+  if (!GIT_SHA.test(commit)) return { error: "--commit must be a 40/64-hex git id" }
+  const base = String(o.base ?? "").trim().toLowerCase()
+  if (base && !GIT_SHA.test(base)) return { error: "--base must be a 40/64-hex git id" }
+  const promptHash = o["prompt-hash"] ? o["prompt-hash"].trim().toLowerCase() : undefined
+  if (promptHash !== undefined && !SHA256_HEX.test(promptHash)) {
+    return { error: "--prompt-hash must be 64 lowercase hex characters" }
+  }
+  const planHash = o["plan-hash"] ? o["plan-hash"].trim().toLowerCase() : undefined
+  if (planHash !== undefined && !SHA256_HEX.test(planHash)) {
+    return { error: "--plan-hash must be 64 lowercase hex characters" }
+  }
+  const issuedAtMs = o["issued-at"] ? Date.parse(o["issued-at"]) : Date.now()
+  if (!Number.isFinite(issuedAtMs)) return { error: "--issued-at is not an ISO timestamp" }
+  const duration = o["expires-in"] === undefined ? 60 * 60 * 1000 : parseDuration(o["expires-in"])
+  if (duration === undefined || duration <= 0) return { error: "--expires-in must look like 30m, 1h or 1d" }
+  const expiresAtMs = o["expires-at"] ? Date.parse(o["expires-at"]) : issuedAtMs + Math.min(duration, 24 * 60 * 60 * 1000)
+  if (!Number.isFinite(expiresAtMs)) return { error: "--expires-at is not an ISO timestamp" }
+  const runAttempt = o["run-attempt"] === undefined ? 1 : Number(o["run-attempt"])
+  if (!Number.isInteger(runAttempt) || runAttempt < 1) return { error: "--run-attempt must be a positive integer" }
+  return { manifestDigest, commit, base, promptHash, planHash, issuedAtMs, expiresAtMs, runAttempt }
+}
+
+function resolveManifestHashes(o, manifestDigest, promptHash, planHash, nonce) {
+  let effectivePlanHash = planHash
+  let effectivePromptHash = promptHash
+  if (!o.manifest) return { effectivePlanHash, effectivePromptHash, nonce }
+  const manifest = readManifest(o.manifest)
+  const digest = payloadDigest(manifest)
+  if (digest !== manifestDigest) {
+    return { error: `--manifest-digest does not match ${o.manifest} (expected ${digest})` }
+  }
+  if (!nonce) nonce = manifest.runNonce
+  if (typeof manifest.planHash !== "string" || !SHA256_HEX.test(manifest.planHash)) {
+    return { error: `${o.manifest} has no valid planHash` }
+  }
+  // A run planned with skipInterview has no prompt_draft.md and therefore
+  // `specHash: null`. The canonical "no draft" prompt hash is the unkeyed
+  // sha256 of the empty input; `verify` skips the prompt binding when the
+  // manifest records null, so this does not claim a draft existed.
+  const manifestPromptHash =
+    typeof manifest.specHash === "string" && SHA256_HEX.test(manifest.specHash)
+      ? manifest.specHash
+      : contentSha256Hex("")
+  if (effectivePlanHash !== undefined && manifest.planHash !== effectivePlanHash) {
+    return { error: `--plan-hash does not match ${o.manifest}.planHash` }
+  }
+  if (effectivePromptHash !== undefined && manifestPromptHash !== effectivePromptHash) {
+    return { error: `--prompt-hash does not match ${o.manifest}.specHash` }
+  }
+  return { effectivePlanHash: manifest.planHash, effectivePromptHash: manifestPromptHash, nonce }
+}
+
+function readCommandInputs(o) {
+  const commands = readJsonInput(o.commands, "--commands")
+  const privateKey = loadAttestationPrivateKey(readFileSync(resolve(o.key), "utf8"))
+  if (!privateKey) return { error: "--key is not a PKCS#8 Ed25519 private key (PEM or base64url)" }
+  const spki = publicKeyFromAttestationPrivateKey(privateKey)
+  const keyId = attestationKeyIdFromPublicKey(spki, o["key-id"])
+  if (!keyId) return { error: "could not derive a key id from --key" }
+  if (o["run-key-id"] && o["run-key-id"] === keyId) {
+    return { error: "the attestation key is the run key; a CI attestation must use a distinct key" }
+  }
+  return { commands, privateKey, keyId }
+}
+
+function reportAttestation(o, out, payload, keyId, nonce) {
+  if (!o.json) {
+    console.log(`Wrote ${out} (mode 0600)`)
+    console.log(`Run ${payload.runId} at ${payload.commitSha} (plan ${payload.planHash})`)
+    console.log(`Key ${keyId}; ${payload.commands.length} command(s); expires ${payload.expiresAt}`)
+    return
+  }
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        path: out,
+        keyId,
+        runId: payload.runId,
+        commitSha: payload.commitSha,
+        planHash: payload.planHash,
+        nonce,
+        commands: payload.commands.length,
+        expiresAt: payload.expiresAt,
+      },
+      null,
+      2,
+    ),
+  )
+}
+
 function run(argv) {
   const parsed = parseArgs(argv)
   if (parsed.error) return usage(parsed.error)
@@ -196,90 +293,34 @@ function run(argv) {
   const required = ["run-id", "manifest-digest", "commit", "commands", "key", "out"]
   if (!o.manifest) required.push("prompt-hash", "plan-hash")
   const missing = required.filter((name) => typeof o[name] !== "string" || o[name] === "")
-  if (missing.length) return usage(`missing ${missing.map((name) => `--${name}`).join(", ")}`)
+  if (missing.length) return usage(`missing ${missing.map((name) => "--" + name).join(", ")}`)
 
   try {
-    if (!RUN_ID.test(o["run-id"])) return usage(`--run-id is not a valid run id`)
-    const manifestDigest = o["manifest-digest"].trim().toLowerCase()
-    if (!SHA256_HEX.test(manifestDigest)) return usage("--manifest-digest must be 64 lowercase hex characters")
-    const commit = o.commit.trim().toLowerCase()
-    if (!GIT_SHA.test(commit)) return usage("--commit must be a 40/64-hex git id")
-    const base = String(o.base ?? "").trim().toLowerCase()
-    if (base && !GIT_SHA.test(base)) return usage("--base must be a 40/64-hex git id")
-    const promptHash = o["prompt-hash"] ? o["prompt-hash"].trim().toLowerCase() : undefined
-    if (promptHash !== undefined && !SHA256_HEX.test(promptHash)) {
-      return usage("--prompt-hash must be 64 lowercase hex characters")
-    }
-    const planHash = o["plan-hash"] ? o["plan-hash"].trim().toLowerCase() : undefined
-    if (planHash !== undefined && !SHA256_HEX.test(planHash)) {
-      return usage("--plan-hash must be 64 lowercase hex characters")
-    }
-
-    const commands = readJsonInput(o.commands, "--commands")
-    const privateKey = loadAttestationPrivateKey(readFileSync(resolve(o.key), "utf8"))
-    if (!privateKey) return usage("--key is not a PKCS#8 Ed25519 private key (PEM or base64url)")
-    const spki = publicKeyFromAttestationPrivateKey(privateKey)
-    const keyId = attestationKeyIdFromPublicKey(spki, o["key-id"])
-    if (!keyId) return usage("could not derive a key id from --key")
-    if (o["run-key-id"] && o["run-key-id"] === keyId) {
-      return usage("the attestation key is the run key; a CI attestation must use a distinct key")
-    }
-
-    let nonce = o.nonce
-    let effectivePlanHash = planHash
-    let effectivePromptHash = promptHash
-    if (o.manifest) {
-      const manifest = readManifest(o.manifest)
-      const digest = payloadDigest(manifest)
-      if (digest !== manifestDigest) {
-        return usage(`--manifest-digest does not match ${o.manifest} (expected ${digest})`)
-      }
-      if (!nonce) nonce = manifest.runNonce
-      if (typeof manifest.planHash !== "string" || !SHA256_HEX.test(manifest.planHash)) {
-        return usage(`${o.manifest} has no valid planHash`)
-      }
-      // A run planned with skipInterview has no prompt_draft.md and therefore
-      // `specHash: null`. The canonical "no draft" prompt hash is the unkeyed
-      // sha256 of the empty input; `verify` skips the prompt binding when the
-      // manifest records null, so this does not claim a draft existed.
-      const manifestPromptHash =
-        typeof manifest.specHash === "string" && SHA256_HEX.test(manifest.specHash)
-          ? manifest.specHash
-          : contentSha256Hex("")
-      if (effectivePlanHash !== undefined && manifest.planHash !== effectivePlanHash) {
-        return usage(`--plan-hash does not match ${o.manifest}.planHash`)
-      }
-      if (effectivePromptHash !== undefined && manifestPromptHash !== effectivePromptHash) {
-        return usage(`--prompt-hash does not match ${o.manifest}.specHash`)
-      }
-      effectivePlanHash = manifest.planHash
-      effectivePromptHash = manifestPromptHash
-    }
-    if (effectivePlanHash === undefined || effectivePromptHash === undefined) {
+    const scalars = parseScalarOptions(o)
+    if ("error" in scalars) return usage(scalars.error)
+    const inputs = readCommandInputs(o)
+    if ("error" in inputs) return usage(inputs.error)
+    const hashes = resolveManifestHashes(o, scalars.manifestDigest, scalars.promptHash, scalars.planHash, o.nonce)
+    if ("error" in hashes) return usage(hashes.error)
+    if (hashes.effectivePlanHash === undefined || hashes.effectivePromptHash === undefined) {
       return usage("--manifest is needed (or pass --plan-hash and --prompt-hash) to bind the run")
     }
-    if (typeof nonce !== "string" || nonce === "") {
+    if (typeof hashes.nonce !== "string" || hashes.nonce === "") {
       return usage("--nonce or --manifest is required so the attestation binds the run manifest nonce")
     }
-
-    const issuedAtMs = o["issued-at"] ? Date.parse(o["issued-at"]) : Date.now()
-    if (!Number.isFinite(issuedAtMs)) return usage("--issued-at is not an ISO timestamp")
-    const duration = o["expires-in"] === undefined ? 60 * 60 * 1000 : parseDuration(o["expires-in"])
-    if (duration === undefined || duration <= 0) return usage("--expires-in must look like 30m, 1h or 1d")
-    const expiresAtMs = o["expires-at"] ? Date.parse(o["expires-at"]) : issuedAtMs + Math.min(duration, 24 * 60 * 60 * 1000)
-    if (!Number.isFinite(expiresAtMs)) return usage("--expires-at is not an ISO timestamp")
-
-    const repository = String(o.repository ?? "").trim()
-    const provider = String(o.provider ?? "github-actions").trim()
-    const workflow = String(o.workflow ?? "attest").trim()
-    const runAttempt = o["run-attempt"] === undefined ? 1 : Number(o["run-attempt"])
-    if (!Number.isInteger(runAttempt) || runAttempt < 1) return usage("--run-attempt must be a positive integer")
-
+    const effectivePlanHash = hashes.effectivePlanHash
+    const effectivePromptHash = hashes.effectivePromptHash
+    const nonce = hashes.nonce
+    const { manifestDigest, commit, base, issuedAtMs, expiresAtMs, runAttempt } = scalars
+    const { commands, privateKey, keyId } = inputs
     let oidcToken
     if (typeof o["oidc-token"] === "string" && o["oidc-token"].trim() !== "") {
       const raw = o["oidc-token"].trim()
       oidcToken = raw.startsWith("@") ? readFileSync(resolve(raw.slice(1)), "utf8").trim() : raw
     }
+    const repository = String(o.repository ?? "").trim()
+    const provider = String(o.provider ?? "github-actions").trim()
+    const workflow = String(o.workflow ?? "attest").trim()
     const payload = {
       v: 1,
       provider,
@@ -313,29 +354,7 @@ function run(argv) {
       path: ATTESTATION_PATH,
     })
     const out = writeAtomically(o.out, `${JSON.stringify(artifact, null, 2)}\n`)
-    if (o.json) {
-      console.log(
-        JSON.stringify(
-          {
-            ok: true,
-            path: out,
-            keyId,
-            runId: payload.runId,
-            commitSha: payload.commitSha,
-            planHash: payload.planHash,
-            nonce,
-            commands: payload.commands.length,
-            expiresAt: payload.expiresAt,
-          },
-          null,
-          2,
-        ),
-      )
-    } else {
-      console.log(`Wrote ${out} (mode 0600)`)
-      console.log(`Run ${payload.runId} at ${payload.commitSha} (plan ${payload.planHash})`)
-      console.log(`Key ${keyId}; ${payload.commands.length} command(s); expires ${payload.expiresAt}`)
-    }
+    reportAttestation(o, out, payload, keyId, nonce)
     return 0
   } catch (err) {
     console.error(`attest-sign: ${err?.message ?? err}`)

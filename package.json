@@ -1,6 +1,6 @@
 {
   "name": "@heretek-ai/opencode-teamwork-v2",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Antigravity-style multi-agent orchestration for OpenCode V2 — 14 agents, 2 commands, interactive model assignment on install.",
   "keywords": [
     "opencode",

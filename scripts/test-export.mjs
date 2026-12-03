@@ -30,22 +30,15 @@ import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 import assert from "node:assert"
 import { runFifoProbe } from "./test-fifo.mjs"
+import { compareStrings as cmp, hermeticEnv, makeRoot, runDirOf, writeJson } from "./test-helpers.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 /** Mirror lib/export.mjs md(): escape the same characters, backslash first. */
-const escMd = (s) => String(s).replace(/[\\`*_[\]<>|~!&]/g, "\\$&")
+const escMd = (s) => String(s).replace(/[\\`*_[\]<>|~!&]/g, String.raw`\$&`)
 const cliPath = join(here, "..", "bin", "opencode-teamwork.mjs")
 
 // Root temp dir for this run; every fixture lives under it and it is removed in the end.
-const testDir = mkdtempSync(join(tmpdir(), "teamwork-export-test-"))
-
-// An empty HOME: any accidental read of ~/.config/opencode finds nothing.
-const emptyHome = mkdtempSync(join(testDir, "home-"))
-
-// Keep the in-process environment hermetic too.
-process.env.HOME = emptyHome
-process.env.USERPROFILE = emptyHome
-process.env.XDG_CONFIG_HOME = join(emptyHome, ".config")
+const { testDir, emptyHome } = hermeticEnv("teamwork-export-test-")
 
 const SESSION = "20261018-100000-ex01"
 const MISSING = "20261018-999999-none"
@@ -63,21 +56,8 @@ async function check(name, fn) {
     console.log(`✓ ${name}`)
   } catch (err) {
     failed++
-    console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
+    console.error(`✗ ${name}\n    ${err?.message ?? err}`)
   }
-}
-
-function makeRoot() {
-  return mkdtempSync(join(testDir, "root-"))
-}
-
-function runDirOf(root, id) {
-  return join(root, ".opencode", "teamwork", id)
-}
-
-function writeJson(file, value) {
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(value, null, 2) + "\n")
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -206,7 +186,7 @@ function writeRun(root, { id = SESSION, events = EVENTS, state = STATE, plan = P
 
 /** Write a run directory under a fresh root and return the root. */
 function makeRun(opts) {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   writeRun(root, opts)
   return root
 }
@@ -330,7 +310,7 @@ await check("Run terms: Markdown shows integrity mode, preflight bypass and the 
   assert(md.includes("demo"), "the integrity mode must appear")
   assert(md.includes("MISSING (bypassed)"), "the bypassed preflight must be marked")
   assert(md.includes("team/final-verifier"), "the stamping agent must appear")
-  assert(md.includes("ses\\_final\\_verify"), "the stamping session must appear (escaped)")
+  assert(md.includes(String.raw`ses\_final\_verify`), "the stamping session must appear (escaped)")
   assert(md.includes("stamped by "), "the verdict must be labelled as stamped")
 })
 
@@ -378,7 +358,7 @@ await check("Run terms: a <script> agent name is escaped in both outputs", () =>
   assert(!html.includes("<script>"), "raw <script> must not appear in the HTML")
   assert(/<dt>Final verdict<\/dt><dd>stamped by &lt;script&gt;alert\(1\)&lt;\/script&gt; \/ ses_final_verify at /.test(html), "the terms verdict must be HTML-escaped")
   assert(!md.includes("<script>"), "raw <script> must not appear in the Markdown")
-  assert(md.includes("stamped by \\<script\\>alert(1)\\</script\\> / ses\\_final\\_verify"), "the terms verdict must be Markdown-escaped")
+  assert(md.includes(String.raw`stamped by \<script\>alert(1)\</script\> / ses\_final\_verify`), "the terms verdict must be Markdown-escaped")
 })
 
 await check("Run terms: a signed final with required handoffs shows the victory, handoff and authenticity labels", () => {
@@ -454,7 +434,7 @@ await check("Run terms: a <script> payload in the skip reason and handoff status
   assert(!html.includes("<script>"), "raw <script> must not appear in the HTML")
   assert(html.includes("&lt;script&gt;"), "the skip reason must be HTML-escaped")
   assert(!md.includes("<script>"), "raw <script> must not appear in the Markdown")
-  assert(md.includes("\\<script\\>"), "the skip reason must be Markdown-escaped")
+  assert(md.includes(String.raw`\<script\>`), "the skip reason must be Markdown-escaped")
 })
 
 
@@ -561,7 +541,6 @@ await check("CLI: `--session <id>` selects the named run (no unknown-argument wa
 // would already contain anything a broken `-o -` path leaked before this snapshot is taken.
 await check("CLI: `-o -` writes the document to stdout and creates no file", () => {
   const cleanRoot = makeRun()
-  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
   const before = readdirSync(cleanRoot).sort(cmp)
   const res = runCli(["export", SESSION, "-o", "-"], cleanRoot)
   assert.strictEqual(res.status, 0, `-o - must exit 0, got ${res.status}: ${res.stderr}`)
@@ -749,7 +728,7 @@ await check("LEMMA: buildExportData & renderExport render lemma/ artifacts safel
 // ==========================================
 
 await check("tournament: completed tournament renders ## Tournament with HTML escaping & URL defanging", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const sid = "20261018-130000-tex1"
   const dir = writeRun(root, {
     id: sid,
@@ -808,7 +787,7 @@ await check("tournament: completed tournament renders ## Tournament with HTML es
 
 await check("tournament: cancelled or budget-halted tournament NEVER reports PASS even when DAG tasks are verified_pass", () => {
   for (const phase of ["CANCELLED", "BUDGET_HALTED"]) {
-    const root = makeRoot()
+    const root = makeRoot(testDir)
     const sid = `20261018-130100-${phase.toLowerCase().slice(0, 4)}`
     const dir = writeRun(root, {
       id: sid,
@@ -848,7 +827,7 @@ await check("tournament: cancelled or budget-halted tournament NEVER reports PAS
 })
 
 await check("tournament: symlinked tournament/ dir is refused with warning and NEVER exports PASS", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   const sid = "20261018-130200-tsym"
   const dir = writeRun(root, { id: sid, plan: { ...PASS_PLAN, sessionId: sid, topology: "massive-proof" }, state: PASS_STATE, reports: PASS_REPORTS })
   const outside = mkdtempSync(join(testDir, "outside-exp-"))
@@ -863,7 +842,7 @@ await check("tournament: symlinked tournament/ dir is refused with warning and N
 
   // Even when finalReport says PASS, symlinked tournament/ must still never export PASS;
   // when finalReport says FAIL, status must be FAIL.
-  const rootPassFinal = makeRoot()
+  const rootPassFinal = makeRoot(testDir)
   const dirPassFinal = writeRun(rootPassFinal, {
     id: sid,
     plan: { ...PASS_PLAN, sessionId: sid, topology: "massive-proof" },
@@ -875,7 +854,7 @@ await check("tournament: symlinked tournament/ dir is refused with warning and N
   const dataPassFinal = buildExportData(rootPassFinal, sid)
   assert.strictEqual(dataPassFinal.status, "INCOMPLETE", "symlinked tournament/ must override stamped PASS finalReport to INCOMPLETE")
 
-  const rootFailFinal = makeRoot()
+  const rootFailFinal = makeRoot(testDir)
   const dirFailFinal = writeRun(rootFailFinal, {
     id: sid,
     plan: { ...PASS_PLAN, sessionId: sid, topology: "massive-proof" },
@@ -898,7 +877,7 @@ await check("reader: an absent events.jsonl yields timing unknown with no warnin
 })
 
 await check("reader: a symlinked events.jsonl is never followed", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   writeRun(root, { events: null })
   const outside = join(testDir, "outside-events.jsonl")
   writeFileSync(outside, JSON.stringify({ ts: "2026-10-18T10:00:00.000Z", event: "run_created", sessionId: SESSION }) + "\n")
@@ -910,7 +889,7 @@ await check("reader: a symlinked events.jsonl is never followed", () => {
 })
 
 await check("reader: an intermediate-symlinked verify/ dir never leaks outside bytes", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   writeRun(root, { events: null })
   const dir = runDirOf(root, SESSION)
   rmSync(join(dir, "verify"), { recursive: true, force: true })
@@ -929,7 +908,7 @@ await check("reader: an intermediate-symlinked verify/ dir never leaks outside b
 })
 
 await check("reader: an intermediate-symlinked lemma/ dir never leaks outside bytes", () => {
-  const root = makeRoot()
+  const root = makeRoot(testDir)
   writeRun(root, { events: null })
   const dir = runDirOf(root, SESSION)
   const outside = join(testDir, "outside-lemma-dir")

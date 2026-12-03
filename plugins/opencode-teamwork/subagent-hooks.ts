@@ -142,6 +142,19 @@ function formatChildSummary(c: TrackedSubagent): string {
   return `${c.agent} (${c.childSessionID}${suffix})`
 }
 
+/** True when the completed handoff tool call was actually persisted. */
+function persistedHandoff(
+  event: any,
+  tracked: TrackedSubagent,
+  sessionID: string,
+  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
+): boolean {
+  if (event.tool !== "teamwork_handoff") return false
+  if (!isHandoffRecordedResult(event?.result)) return false
+  if (!tracked.runPath) return true
+  return hasRecentHandoff(tracked.runPath, tracked.agent, tracked.dispatchedAt, sessionID)
+}
+
 function recordToolProgress(
   event: any,
   sessionID: string,
@@ -154,12 +167,7 @@ function recordToolProgress(
   if (tracked) {
     tracked.idleNudges = 0
     tracked.stalled = false
-    if (event.tool === "teamwork_handoff") {
-      const persisted =
-        isHandoffRecordedResult(event?.result) &&
-        (!tracked.runPath || hasRecentHandoff(tracked.runPath, tracked.agent, tracked.dispatchedAt, sessionID))
-      if (persisted) tracked.handoffRecorded = true
-    }
+    if (persistedHandoff(event, tracked, sessionID, hasRecentHandoff)) tracked.handoffRecorded = true
   }
   if (sentinelIdleNudges.has(sessionID)) {
     sentinelIdleNudges.set(sessionID, 0)
@@ -269,13 +277,12 @@ async function handleTrackedChildIdle(
   }
 }
 
-async function handleSentinelIdle(
-  ctx: any,
-  sessionID: string,
+/** Children of this session that stopped without a recorded handoff. */
+function collectStalledChildren(
   trackedSubagents: Map<string, TrackedSubagent>,
-  sentinelIdleNudges: Map<string, number>,
+  sessionID: string,
   hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
-): Promise<void> {
+): TrackedSubagent[] {
   const stalledChildren: TrackedSubagent[] = []
   for (const child of trackedSubagents.values()) {
     if (child.parentSessionID !== sessionID || child.handoffRecorded) continue
@@ -286,6 +293,17 @@ async function handleSentinelIdle(
     }
     if (child.stalled) stalledChildren.push(child)
   }
+  return stalledChildren
+}
+
+async function handleSentinelIdle(
+  ctx: any,
+  sessionID: string,
+  trackedSubagents: Map<string, TrackedSubagent>,
+  sentinelIdleNudges: Map<string, number>,
+  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
+): Promise<void> {
+  const stalledChildren = collectStalledChildren(trackedSubagents, sessionID, hasRecentHandoff)
   if (stalledChildren.length === 0) return
 
   const nudges = sentinelIdleNudges.get(sessionID) ?? 0

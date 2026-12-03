@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url"
 import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
 import { COMMANDS } from "../plugins/opencode-teamwork/index.ts"
 import { effectiveToolName } from "./tool-registry.mjs"
+import { compareStrings } from "./test-helpers.mjs"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
@@ -32,7 +33,7 @@ await registerTeamworkTools(
               namespace: tool.options?.namespace ?? null,
               codemode: tool.options?.codemode ?? null,
               required: Array.isArray(schema?.required)
-                ? [...schema.required].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+                ? [...schema.required].sort(compareStrings)
                 : [],
               schemaDigest: sha256(schema ?? {}),
             })
@@ -43,9 +44,9 @@ await registerTeamworkTools(
   },
   ROOT,
 )
-tools.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+tools.sort((a, b) => compareStrings(a.id, b.id))
 
-const commands = COMMANDS.map((c) => c.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+const commands = COMMANDS.map((c) => c.name).sort(compareStrings)
 const snapshot = { tools, commands, toolCount: tools.length, commandCount: commands.length }
 
 const outIdx = process.argv.indexOf("--out")

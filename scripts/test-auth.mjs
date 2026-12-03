@@ -20,22 +20,7 @@ const testDir = mkdtempSync(join(tmpdir(), "teamwork-auth-test-"))
 const NONCE_A = "AAAAAAAAAAAAAAAAAAAAAA"
 const NONCE_B = "BBBBBBBBBBBBBBBBBBBBBB"
 
-function makeStorage() {
-  const map = new Map()
-  return {
-    map,
-    shim: {
-      get: async (key) => map.get(key),
-      set: async (key, value) => {
-        map.set(key, value)
-      },
-      remove: async (key) => {
-        map.delete(key)
-      },
-      scan: async () => ({ entries: [], hasMore: false }),
-    },
-  }
-}
+import { compareStrings, makeMemoryStorage as makeStorage } from "./test-helpers.mjs"
 
 function generatedEd25519() {
   const pair = generateKeyPairSync("ed25519")
@@ -179,7 +164,7 @@ try {
     assert.strictEqual(signed._auth.alg, "ed25519", "the envelope must be Ed25519")
     assert.strictEqual(signed._auth.keyId, "fixture-ed25519")
     assert.strictEqual(signed._auth.nonce, NONCE_A, "the run nonce must be in the envelope")
-    assert(typeof signed._auth.mac === "undefined", "an Ed25519 envelope has no mac")
+    assert(signed._auth.mac === undefined, "an Ed25519 envelope has no mac")
     assert.strictEqual(typeof signed._auth.sig, "string")
 
     const verified = await verifier.verifyRunArtifact("run-ed", "verify/report-A1.json", signed)
@@ -233,7 +218,7 @@ try {
     const legacy = await auth.signArtifact("verify/legacy.json", { n: 1 })
     assert.strictEqual(legacy._auth.alg, "hmac-sha256")
     assert.strictEqual(typeof legacy._auth.mac, "string")
-    assert(typeof legacy._auth.nonce === "undefined")
+    assert(legacy._auth.nonce === undefined)
     const legacyCheck = await auth.verifyArtifact("verify/legacy.json", legacy)
     assert.strictEqual(legacyCheck.ok, true, "a pre-nonce HMAC envelope must still verify")
 
@@ -254,7 +239,7 @@ try {
     assert(/nonce does not match/.test(replay.failure.message))
 
     // Key-id mismatch against the pinned run key.
-    const rekeyed = JSON.parse(JSON.stringify(signed))
+    const rekeyed = structuredClone(signed)
     rekeyed._auth.keyId = "k_someone_else"
     const keyFail = await auth.verifyRunArtifact("run-a", "verify/report-A1.json", rekeyed)
     assert.strictEqual(keyFail.status, "unknown")
@@ -370,7 +355,7 @@ try {
     mkdirSync(approvalDir, { recursive: true })
     const log = join(testDir, "signer-v2-requests.jsonl")
     const v2Signer = versionedSignerScript(keys.privateKey, log, 2)
-    const v1Signer = versionedSignerScript(keys.privateKey, join(testDir, "signer-v1-requests.jsonl"), 1)
+    versionedSignerScript(keys.privateKey, join(testDir, "signer-v1-requests.jsonl"), 1)
     const euid = typeof process.geteuid === "function" ? process.geteuid() : 0
     // The fixture directory is owned by this test UID; the seam declares that
     // UID to be "the workload" so a real different-owner check still runs.
@@ -429,7 +414,7 @@ try {
       assert(!("runId" in v1Request), "v1 has no runId")
       assert(!("approvalRef" in v1Request), "v1 has no approvalRef")
       assert.deepStrictEqual(
-        Object.keys(v1Request).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+        Object.keys(v1Request).sort(compareStrings),
         ["alg", "at", "digest", "keyId", "message", "nonce", "path", "v"],
         "the v1 request stays byte-compatible",
       )
@@ -586,14 +571,14 @@ try {
       assert.strictEqual(good.keyId, wKeyId)
 
       const storedKey = "auth/witness/run-w3/run.manifest.json"
-      const pristine = JSON.parse(JSON.stringify(fixture.storage.map.get(storedKey)))
+      const pristine = structuredClone(fixture.storage.map.get(storedKey))
       assert.strictEqual(pristine.alg, "ed25519", "the record stores the witness algorithm")
       assert.strictEqual(typeof pristine.sig, "string")
       assert.strictEqual(pristine.at, pristine.record.at)
       assert.strictEqual(pristine.verified, true)
 
       // A forged KV record with a signature that does not verify fails.
-      const forged = JSON.parse(JSON.stringify(pristine))
+      const forged = structuredClone(pristine)
       forged.sig = Buffer.alloc(64).toString("base64url")
       fixture.storage.map.set(storedKey, forged)
       const forgedCheck = await auth.verifyWitnessReceipt("run-w3", "run.manifest.json")

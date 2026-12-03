@@ -158,6 +158,30 @@ export async function warnMissingAgents(configDir?: string): Promise<{ configDir
   }
 }
 
+/** Full prompt text for a slash command: template plus launch parameters. */
+function commandPromptText(cmd: { name: string; template: string }, args: string): string {
+  if (cmd.name !== "teamwork") return cmd.template.split("$ARGUMENTS").join(args)
+  // A1: only a leading [skip-interview] is a launch parameter. An empty
+  // remainder must ask the user instead of loading the routing template (which
+  // names teamwork_plan and the DAG).
+  const parsed = parseTeamworkLaunch(args)
+  if (parsed.text.trim() === "") {
+    return "Ask the user what task they would like to run. Do not route or plan until they answer."
+  }
+  const launchLines = [`Launch parameters: skipInterview=${parsed.skipInterview ? "true" : "false"}.`]
+  if (parsed.skipInterview) {
+    launchLines.push(
+      "The leading [skip-interview] bracket was stripped from the task text; skip the pre-routing interview and record the bypass before routing.",
+    )
+  }
+  if (parsed.ignoredBracket) {
+    launchLines.push(
+      `Ignored leading bracket: ${parsed.ignoredBracket} (not a recognised parameter; it remains part of the task).`,
+    )
+  }
+  return `${cmd.template.split("$ARGUMENTS").join(parsed.text)}\n\n${launchLines.join("\n")}`
+}
+
 export default {
   id: "opencode-teamwork",
   async setup(ctx: any) {
@@ -182,31 +206,7 @@ export default {
             // must switch the session agent explicitly.
             await ctx.session.switchAgent({ sessionID, agent: cmd.agent })
             const args = typeof prompt?.text === "string" ? prompt.text : ""
-            let text: string
-            if (cmd.name === "teamwork") {
-              // A1: only a leading [skip-interview] is a launch parameter. An
-              // empty remainder must ask the user instead of loading the routing
-              // template (which names teamwork_plan and the DAG).
-              const parsed = parseTeamworkLaunch(args)
-              if (parsed.text.trim() === "") {
-                text = "Ask the user what task they would like to run. Do not route or plan until they answer."
-              } else {
-                const launchLines = [`Launch parameters: skipInterview=${parsed.skipInterview ? "true" : "false"}.`]
-                if (parsed.skipInterview) {
-                  launchLines.push(
-                    "The leading [skip-interview] bracket was stripped from the task text; skip the pre-routing interview and record the bypass before routing.",
-                  )
-                }
-                if (parsed.ignoredBracket) {
-                  launchLines.push(
-                    `Ignored leading bracket: ${parsed.ignoredBracket} (not a recognised parameter; it remains part of the task).`,
-                  )
-                }
-                text = `${cmd.template.split("$ARGUMENTS").join(parsed.text)}\n\n${launchLines.join("\n")}`
-              }
-            } else {
-              text = cmd.template.split("$ARGUMENTS").join(args)
-            }
+            const text = commandPromptText(cmd, args)
             await ctx.session.prompt({ ...prompt, sessionID, text, delivery })
           },
         })

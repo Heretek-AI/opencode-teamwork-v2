@@ -25,7 +25,7 @@ export interface RunSession {
   readonly info: any
 }
 
-export interface CreateSessionOptions {
+interface CreateSessionOptions {
   readonly agent: string
   readonly parent?: RunSession
   readonly title?: string
@@ -76,9 +76,14 @@ export async function createSession(loaded: LoadedHost, options: CreateSessionOp
   }
 }
 
+function contentOf(raw: any): string {
+  if (typeof raw?.content === "string") return raw.content
+  if (Array.isArray(raw?.content)) return resultText(raw)
+  return String(raw?.content ?? "")
+}
+
 function normalize(name: string, raw: any): ToolResult {
-  const content =
-    typeof raw?.content === "string" ? raw.content : Array.isArray(raw?.content) ? resultText(raw) : String(raw?.content ?? "")
+  const content = contentOf(raw)
   const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
   return {
     ...source,

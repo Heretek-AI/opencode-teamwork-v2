@@ -37,7 +37,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -77,7 +76,7 @@ export function withFileLock<T>(key: string, fn: () => Promise<T> | T): Promise<
   return next as Promise<T>
 }
 
-export interface CrossProcessLockOptions {
+interface CrossProcessLockOptions {
   /** Reclaim a lock older than this when its owner is not alive on this host. */
   leaseMs?: number
   /** Fail closed after waiting this long for the lock. */
@@ -111,21 +110,21 @@ export interface CrossProcessLockOptions {
   onDiagnostic?: (diagnostic: LockDiagnostic) => void
 }
 
-export interface LockOwner {
+interface LockOwner {
   pid: number
   host: string
   at: string
   nonce: string
 }
 
-export type LockDiagnosticEvent =
+type LockDiagnosticEvent =
   | "stale_reclaimed"
   | "unreadable_lock_reclaimed"
   | "stale_reclaim_raced"
   | "hardlink_unsupported"
   | "detective_lock"
 
-export interface LockDiagnostic {
+interface LockDiagnostic {
   at: string
   path: string
   event: LockDiagnosticEvent
@@ -134,7 +133,7 @@ export interface LockDiagnostic {
 }
 
 /** Read-only observation of a lock artifact. */
-export interface LockArtifactObservation {
+interface LockArtifactObservation {
   path: string
   kind: "file" | "directory"
   mtimeMs: number
@@ -225,6 +224,31 @@ function readOwnerText(raw: string): LockOwner | undefined {
   }
 }
 
+/** Read the owner text of a directory lock (`<lockPath>/owner.json`). */
+function readOwnerFileText(lockPath: string): string | undefined {
+  const read = readRegularBounded(join(lockPath, "owner.json"), 4096)
+  return read.status === "ok" ? read.text : undefined
+}
+
+/** Build the observation record from a stat and optional owner text. */
+function lockObservation(
+  lockPath: string,
+  kind: "file" | "directory",
+  stat: { mtimeMs: number; ino: number },
+  raw: string | undefined,
+): LockArtifactObservation {
+  const owner = raw === undefined ? undefined : readOwnerText(raw)
+  return {
+    path: lockPath,
+    kind,
+    mtimeMs: stat.mtimeMs,
+    ino: typeof stat.ino === "number" && stat.ino > 0 ? stat.ino : undefined,
+    nonce: owner?.nonce ?? "",
+    owner,
+    readable: owner !== undefined,
+  }
+}
+
 /**
  * Observe a lock artifact without modifying it. Returns `undefined` when the
  * path does not exist. Directory locks (mkdir fallback) keep their owner in
@@ -248,22 +272,12 @@ export function observeLockArtifact(lockPath: string): LockArtifactObservation |
     }
     const kind: "file" | "directory" = stat.isDirectory() ? "directory" : "file"
     if (kind === "directory") {
-      const read = readRegularBounded(join(lockPath, "owner.json"), 4096)
-      raw = read.status === "ok" ? read.text : undefined
+      raw = readOwnerFileText(lockPath)
     } else if (stat.isFile() && stat.size <= 4096) {
       const read = readRegularBounded(lockPath, 4096)
       raw = read.status === "ok" ? read.text : undefined
     }
-    const owner = raw === undefined ? undefined : readOwnerText(raw)
-    return {
-      path: lockPath,
-      kind,
-      mtimeMs: stat.mtimeMs,
-      ino: typeof stat.ino === "number" && stat.ino > 0 ? stat.ino : undefined,
-      nonce: owner?.nonce ?? "",
-      owner,
-      readable: owner !== undefined,
-    }
+    return lockObservation(lockPath, kind, stat, raw)
   }
 
   let fd: number | null = null
@@ -277,18 +291,8 @@ export function observeLockArtifact(lockPath: string): LockArtifactObservation |
       }
       if (err?.code === "EISDIR") {
         const dirStat = statSync(lockPath)
-        const read = readRegularBounded(join(lockPath, "owner.json"), 4096)
-        raw = read.status === "ok" ? read.text : undefined
-        const owner = raw === undefined ? undefined : readOwnerText(raw)
-        return {
-          path: lockPath,
-          kind: "directory",
-          mtimeMs: dirStat.mtimeMs,
-          ino: typeof dirStat.ino === "number" && dirStat.ino > 0 ? dirStat.ino : undefined,
-          nonce: owner?.nonce ?? "",
-          owner,
-          readable: owner !== undefined,
-        }
+        raw = readOwnerFileText(lockPath)
+        return lockObservation(lockPath, "directory", dirStat, raw)
       }
       throw err
     }
@@ -297,8 +301,7 @@ export function observeLockArtifact(lockPath: string): LockArtifactObservation |
     const kind: "file" | "directory" = stat.isDirectory() ? "directory" : "file"
     try {
       if (kind === "directory") {
-        const read = readRegularBounded(join(lockPath, "owner.json"), 4096)
-        raw = read.status === "ok" ? read.text : undefined
+        raw = readOwnerFileText(lockPath)
       } else if (stat.isFile() && stat.size <= 4096) {
         const buf = Buffer.alloc(4097)
         let total = 0
@@ -318,16 +321,7 @@ export function observeLockArtifact(lockPath: string): LockArtifactObservation |
     } catch {
       raw = undefined
     }
-    const owner = raw === undefined ? undefined : readOwnerText(raw)
-    return {
-      path: lockPath,
-      kind,
-      mtimeMs: stat.mtimeMs,
-      ino: typeof stat.ino === "number" && stat.ino > 0 ? stat.ino : undefined,
-      nonce: owner?.nonce ?? "",
-      owner,
-      readable: owner !== undefined,
-    }
+    return lockObservation(lockPath, kind, stat, raw)
   } finally {
     if (fd !== null) {
       try {
@@ -673,6 +667,92 @@ function pathWithinOrEqual(root: string, target: string): boolean {
  * is recorded, and a failed containment check fails closed. Linux without a
  * usable `/proc/self/fd` still fails closed; it never silently falls back.
  */
+/** Verify the detective-mode lock parent is still inside the run realpath. */
+function verifyDetectiveParent(
+  runReal: string,
+  lockPath: string,
+  phase: string,
+  onDiagnostic: CrossProcessLockOptions["onDiagnostic"],
+): void {
+  let parentReal: string
+  try {
+    parentReal = realpathSync(dirname(lockPath))
+  } catch (err: any) {
+    recordWriteAnomaly({
+      kind: "detective-lock",
+      detail: `${phase}: the lock parent cannot be resolved (${err?.code ?? "unavailable"})`,
+    })
+    throw new Error(`refused: ${phase} containment check failed for "${lockPath}"; nothing was written`)
+  }
+  if (!pathWithinOrEqual(runReal, parentReal)) {
+    recordWriteAnomaly({
+      kind: "detective-lock",
+      detail: `${phase}: lock parent "${parentReal}" is outside the run realpath "${runReal}"`,
+    })
+    recordDiagnostic(
+      {
+        at: new Date().toISOString(),
+        path: lockPath,
+        event: "detective_lock",
+        nonce: null,
+        detail: `${phase}: lock parent escaped the run realpath`,
+      },
+      onDiagnostic,
+    )
+    throw new Error(`refused: ${phase} containment check failed for "${lockPath}"; nothing was written`)
+  }
+}
+
+/** Path-based lock for hosts without fd traversal (macOS/Windows). */
+async function withDetectiveCrossProcessLock<T>(
+  run: string,
+  relTargetPath: string,
+  fn: () => Promise<T> | T,
+  options: CrossProcessLockOptions = {},
+): Promise<T> {
+  let runReal: string
+  try {
+    const st = lstatSync(run)
+    if (st.isSymbolicLink()) throw new Error("the run directory is a symlink")
+    if (!st.isDirectory()) throw new Error("the run path is not a directory")
+    runReal = realpathSync(run)
+  } catch (err: any) {
+    throw new Error(`refused: cannot lock inside "${run}" (${err?.code ?? err?.message ?? "unavailable"}); nothing was written`)
+  }
+  const lockPath = crossProcessLockPath(join(run, relTargetPath))
+  const lexicalRel = relative(resolve(run), resolve(run, relTargetPath))
+  if (!lexicalRel || lexicalRel.startsWith("..") || isAbsolute(lexicalRel)) {
+    throw new Error(`refused: lock target "${relTargetPath}" escapes "${run}"; nothing was written`)
+  }
+  const key = `detective|${runReal}|${resolve(relTargetPath)}`
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true })
+  } catch (err: any) {
+    throw new Error(`refused: cannot create the lock parent for "${lockPath}" (${err?.code ?? "unavailable"}); nothing was written`)
+  }
+  verifyDetectiveParent(runReal, lockPath, "pre-acquire", options.onDiagnostic)
+  try {
+    return await withFileLock(key, () => acquireAndRun(lockPath, fn, options))
+  } finally {
+    verifyDetectiveParent(runReal, lockPath, "post-release", options.onDiagnostic)
+    // Detective, not preventive: the path-based lock itself is the residual.
+    recordWriteAnomaly({
+      kind: "detective-lock",
+      detail: `path-based cross-process lock for "${lockPath}" (no fd traversal on this host)`,
+    })
+    recordDiagnostic(
+      {
+        at: new Date().toISOString(),
+        path: lockPath,
+        event: "detective_lock",
+        nonce: null,
+        detail: "released a path-based lock after verifying the parent realpath",
+      },
+      options.onDiagnostic,
+    )
+  }
+}
+
 export async function withPinnedCrossProcessLock<T>(
   run: string,
   relTargetPath: string,
@@ -689,76 +769,7 @@ export async function withPinnedCrossProcessLock<T>(
     throw containmentModeRefusal(run, mode)
   }
   if (mode === "detective") {
-    let runReal: string
-    try {
-      const st = lstatSync(run)
-      if (st.isSymbolicLink()) throw new Error("the run directory is a symlink")
-      if (!st.isDirectory()) throw new Error("the run path is not a directory")
-      runReal = realpathSync(run)
-    } catch (err: any) {
-      throw new Error(`refused: cannot lock inside "${run}" (${err?.code ?? err?.message ?? "unavailable"}); nothing was written`)
-    }
-    const lockPath = crossProcessLockPath(join(run, relTargetPath))
-    const lexicalRel = relative(resolve(run), resolve(run, relTargetPath))
-    if (!lexicalRel || lexicalRel.startsWith("..") || isAbsolute(lexicalRel)) {
-      throw new Error(`refused: lock target "${relTargetPath}" escapes "${run}"; nothing was written`)
-    }
-    const key = `detective|${runReal}|${resolve(relTargetPath)}`
-    const verifyParent = (phase: string): void => {
-      let parentReal: string
-      try {
-        parentReal = realpathSync(dirname(lockPath))
-      } catch (err: any) {
-        recordWriteAnomaly({
-          kind: "detective-lock",
-          detail: `${phase}: the lock parent cannot be resolved (${err?.code ?? "unavailable"})`,
-        })
-        throw new Error(`refused: ${phase} containment check failed for "${lockPath}"; nothing was written`)
-      }
-      if (!pathWithinOrEqual(runReal, parentReal)) {
-        recordWriteAnomaly({
-          kind: "detective-lock",
-          detail: `${phase}: lock parent "${parentReal}" is outside the run realpath "${runReal}"`,
-        })
-        recordDiagnostic(
-          {
-            at: new Date().toISOString(),
-            path: lockPath,
-            event: "detective_lock",
-            nonce: null,
-            detail: `${phase}: lock parent escaped the run realpath`,
-          },
-          options.onDiagnostic,
-        )
-        throw new Error(`refused: ${phase} containment check failed for "${lockPath}"; nothing was written`)
-      }
-    }
-    try {
-      mkdirSync(dirname(lockPath), { recursive: true })
-    } catch (err: any) {
-      throw new Error(`refused: cannot create the lock parent for "${lockPath}" (${err?.code ?? "unavailable"}); nothing was written`)
-    }
-    verifyParent("pre-acquire")
-    try {
-      return await withFileLock(key, () => acquireAndRun(lockPath, fn, options))
-    } finally {
-      verifyParent("post-release")
-      // Detective, not preventive: the path-based lock itself is the residual.
-      recordWriteAnomaly({
-        kind: "detective-lock",
-        detail: `path-based cross-process lock for "${lockPath}" (no fd traversal on this host)`,
-      })
-      recordDiagnostic(
-        {
-          at: new Date().toISOString(),
-          path: lockPath,
-          event: "detective_lock",
-          nonce: null,
-          detail: "released a path-based lock after verifying the parent realpath",
-        },
-        options.onDiagnostic,
-      )
-    }
+    return withDetectiveCrossProcessLock(run, relTargetPath, fn, options)
   }
   const pin = pinParent(run, relTargetPath, { create: true })
   if (pin.status !== "ok") {
@@ -823,12 +834,9 @@ async function acquireLock(lockPath: string, options: CrossProcessLockOptions): 
     if (tryCreateLock(lockPath, owner, options) === "created") return nonce
 
     let observed: LockArtifactObservation | undefined
-    try {
-      observed = observeLockArtifact(lockPath)
-    } catch (err) {
-      // A symlink planted at the lock path is a refusal, not a retry.
-      throw err
-    }
+    // A symlink planted at the lock path is a refusal, not a retry:
+    // observeLockArtifact throws and the error propagates (no retry here).
+    observed = observeLockArtifact(lockPath)
 
     if (observed) {
       const verdict = staleVerdict(observed, { leaseMs, now: now(), host, pid, isAlive })

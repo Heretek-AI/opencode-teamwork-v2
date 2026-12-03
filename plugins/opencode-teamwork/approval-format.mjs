@@ -40,52 +40,60 @@ const SIGNER_APPROVAL_DOMAIN = "teamwork-signer-approval-v1"
 const ATTESTATION_DOMAIN = "teamwork-ci-attestation-v1"
 export const AUTH_ED25519 = "ed25519"
 
+function walkCanonicalScalar(v, t) {
+  if (t === "string") return JSON.stringify(v)
+  if (t === "boolean") return v ? "true" : "false"
+  if (t === "number") {
+    if (!Number.isFinite(v)) throw new Error("canonicalJson: non-finite number")
+    return JSON.stringify(v)
+  }
+  throw new Error(`canonicalJson: ${t} is not allowed`)
+}
+
+function walkCanonicalArray(v, seen) {
+  if (seen.has(v)) throw new Error("canonicalJson: cyclic value")
+  seen.add(v)
+  const out = `[${v.map((item) => walkCanonical(item, seen)).join(",")}]`
+  seen.delete(v)
+  return out
+}
+
+function walkCanonicalObject(obj, seen) {
+  if (seen.has(obj)) throw new Error("canonicalJson: cyclic value")
+  if (Object.getPrototypeOf(obj) !== Object.prototype && Object.getPrototypeOf(obj) !== null) {
+    throw new Error("canonicalJson: only plain objects are allowed")
+  }
+  seen.add(obj)
+  // Explicit codepoint comparator: a total order independent of locale.
+  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const parts = []
+  for (const key of keys) {
+    const item = obj[key]
+    if (item === undefined) throw new Error(`canonicalJson: undefined at key "${key}"`)
+    parts.push(`${JSON.stringify(key)}:${walkCanonical(item, seen)}`)
+  }
+  seen.delete(obj)
+  return `{${parts.join(",")}}`
+}
+
+function walkCanonical(v, seen) {
+  if (v === null) return "null"
+  const t = typeof v
+  if (t === "string" || t === "boolean" || t === "number") return walkCanonicalScalar(v, t)
+  if (t === "undefined" || t === "bigint" || t === "function" || t === "symbol") {
+    throw new Error(`canonicalJson: ${t} is not allowed`)
+  }
+  if (Array.isArray(v)) return walkCanonicalArray(v, seen)
+  if (t === "object") return walkCanonicalObject(v, seen)
+  throw new Error(`canonicalJson: unsupported type ${t}`)
+}
+
 /**
  * Canonical JSON: object keys sorted, arrays in order, no whitespace. Throws on
  * `undefined`, non-finite numbers, bigints, functions, symbols, and cycles.
  */
 export function canonicalJson(value) {
-  const seen = new Set()
-  const walk = (v) => {
-    if (v === null) return "null"
-    const t = typeof v
-    if (t === "string") return JSON.stringify(v)
-    if (t === "boolean") return v ? "true" : "false"
-    if (t === "number") {
-      if (!Number.isFinite(v)) throw new Error("canonicalJson: non-finite number")
-      return JSON.stringify(v)
-    }
-    if (t === "undefined") throw new Error("canonicalJson: undefined is not allowed")
-    if (t === "bigint") throw new Error("canonicalJson: bigint is not allowed")
-    if (t === "function" || t === "symbol") throw new Error(`canonicalJson: ${t} is not allowed`)
-    if (Array.isArray(v)) {
-      if (seen.has(v)) throw new Error("canonicalJson: cyclic value")
-      seen.add(v)
-      const out = `[${v.map((item) => walk(item)).join(",")}]`
-      seen.delete(v)
-      return out
-    }
-    if (t === "object") {
-      const obj = v
-      if (seen.has(obj)) throw new Error("canonicalJson: cyclic value")
-      if (Object.getPrototypeOf(obj) !== Object.prototype && Object.getPrototypeOf(obj) !== null) {
-        throw new Error("canonicalJson: only plain objects are allowed")
-      }
-      seen.add(obj)
-      // Explicit codepoint comparator: a total order independent of locale.
-      const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-      const parts = []
-      for (const key of keys) {
-        const item = obj[key]
-        if (item === undefined) throw new Error(`canonicalJson: undefined at key "${key}"`)
-        parts.push(`${JSON.stringify(key)}:${walk(item)}`)
-      }
-      seen.delete(obj)
-      return `{${parts.join(",")}}`
-    }
-    throw new Error(`canonicalJson: unsupported type ${t}`)
-  }
-  return walk(value)
+  return walkCanonical(value, new Set())
 }
 
 export function sha256Hex(input) {

@@ -54,21 +54,21 @@ export function isSafePageImageName(name: unknown): name is string {
 const DOC_EXT_RE = /\.(?:md|markdown|pdf|tex|txt|rst|html?|adoc)$/i
 const URL_TOKEN_RE = /https?:\/\/[^\s)>\]}"']+/gi
 
-export interface DocumentInput {
+interface DocumentInput {
   path?: string
   url?: string
   content?: string
   format?: string
 }
 
-export interface RouteClassifyInput {
+interface RouteClassifyInput {
   request?: string
   document?: DocumentInput
   inputs?: string[]
   checkPaths?: boolean
 }
 
-export interface DocumentRouteClassification {
+interface DocumentRouteClassification {
   topology: string
   routingReason: string
   documentDetected: boolean
@@ -85,13 +85,13 @@ export interface DocumentRouteClassification {
   }
 }
 
-export interface TreeBounds {
+interface TreeBounds {
   maxSegments: number
   reviewTreeShape: number[]
   synthTreeShape: number[]
 }
 
-export interface ResolvedDocument {
+interface ResolvedDocument {
   sourceType: "path" | "url" | "content"
   sourceLabel: string
   format: string
@@ -99,7 +99,7 @@ export interface ResolvedDocument {
   byteLength: number
 }
 
-export interface IngestedDocument {
+interface IngestedDocument {
   ok: true
   format: string
   text: string
@@ -107,7 +107,7 @@ export interface IngestedDocument {
   warning?: string
 }
 
-export interface DocumentSegment {
+interface DocumentSegment {
   id: string
   title: string
   charCount: number
@@ -115,14 +115,30 @@ export interface DocumentSegment {
   content: string
 }
 
+/**
+ * Render an unknown value for user-facing text without ever emitting
+ * `[object Object]`: strings pass through, nullish becomes "", and anything
+ * else is JSON-encoded (falling back to String() when not serializable).
+ */
+function docTextRaw(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value === null || value === undefined) return ""
+  try {
+    const json = JSON.stringify(value)
+    return typeof json === "string" ? json : String(value)
+  } catch {
+    return String(value)
+  }
+}
+
 function cleanDocText(value: unknown, max = 64): string {
-  return String(value ?? "")
-    .replace(/[\r\n\t\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
+  return String(docTextRaw(value))
+    .replace(/[\r\n\t\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
     .slice(0, max)
 }
 
 function cleanDocBlock(value: unknown, max = 2000): string {
-  const s = String(value ?? "").replace(/[\r\x00-\x09\x0b-\x1f\x7f-\x9f\u0085\u2028\u2029]/g, " ")
+  const s = String(docTextRaw(value)).replace(/[\r\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
   return s.length > max ? s.slice(0, Math.max(0, max - 1)) + "…" : s
 }
 
@@ -145,6 +161,16 @@ function trimToken(token: string): string {
   return token.slice(start, end)
 }
 
+function hasExplicitDocPrefix(tok: string): boolean {
+  return (
+    tok.startsWith("/") ||
+    tok.startsWith("~/") ||
+    tok.startsWith("file://") ||
+    tok.startsWith("./") ||
+    tok.includes("/")
+  )
+}
+
 function escapesRel(rel: string): boolean {
   return !rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../")
 }
@@ -162,39 +188,41 @@ function resolveUserPath(root: string, rawPath: string): string {
   return isAbsolute(p) ? resolve(p) : resolve(root, p)
 }
 
-function isContainedRegularFile(root: string, candidatePath: string): { ok: true; resolved: string } | { ok: false; error: string } {
-  const absRoot = resolve(root)
-  const target = resolveUserPath(absRoot, candidatePath)
-  const rel = relative(absRoot, target)
-  if (escapesRel(rel)) {
-    return { ok: false, error: "refused: document path escapes workspace root" }
+/** Check one existing path segment: symlink and regular-file validation. */
+function checkPathSegment(target: string, cur: string): string | null {
+  const isTarget = cur === target
+  try {
+    const st = lstatSync(cur)
+    if (st.isSymbolicLink()) {
+      return `refused: document path contains a symlink ("${cur}")`
+    }
+    if (isTarget && !st.isFile()) {
+      return "refused: document path is not a regular file"
+    }
+  } catch (err: any) {
+    if (isTarget) {
+      return `refused: document path does not exist (${cleanDocText(err?.code || err?.message, 64)})`
+    }
   }
+  return null
+}
 
-  // Check every existing path segment from root down to target for symlinks.
+/** Walk existing segments from target up to root, refusing symlinks. */
+function checkExistingPathSegments(target: string, absRoot: string): { ok: true } | { ok: false; error: string } {
   let cur = target
   while (true) {
-    try {
-      const st = lstatSync(cur)
-      if (st.isSymbolicLink()) {
-        return { ok: false, error: `refused: document path contains a symlink ("${cur}")` }
-      }
-      if (cur === target && !st.isFile()) {
-        return { ok: false, error: "refused: document path is not a regular file" }
-      }
-    } catch (err: any) {
-      if (cur === target) {
-        return { ok: false, error: `refused: document path does not exist (${cleanDocText(err?.code || err?.message, 64)})` }
-      }
-    }
+    const segmentError = checkPathSegment(target, cur)
+    if (segmentError) return { ok: false, error: segmentError }
     const parent = dirname(cur)
     if (parent === cur || cur === absRoot) break
-    const parentRel = relative(absRoot, parent)
-    if (escapesRel(parentRel)) {
-      break
-    }
+    if (escapesRel(relative(absRoot, parent))) break
     cur = parent
   }
+  return { ok: true }
+}
 
+/** Realpath containment: the resolved target must stay inside the real root. */
+function checkRealpathContained(absRoot: string, target: string): { ok: true } | { ok: false; error: string } {
   try {
     const realRoot = realpathSync(absRoot)
     const realTarget = realpathSync(target)
@@ -205,25 +233,54 @@ function isContainedRegularFile(root: string, candidatePath: string): { ok: true
   } catch {
     return { ok: false, error: "refused: document path is not resolvable" }
   }
+  return { ok: true }
+}
+
+function isContainedRegularFile(root: string, candidatePath: string): { ok: true; resolved: string } | { ok: false; error: string } {
+  const absRoot = resolve(root)
+  const target = resolveUserPath(absRoot, candidatePath)
+  const rel = relative(absRoot, target)
+  if (escapesRel(rel)) {
+    return { ok: false, error: "refused: document path escapes workspace root" }
+  }
+
+  // Check every existing path segment from root down to target for symlinks.
+  const segRes = checkExistingPathSegments(target, absRoot)
+  if (!segRes.ok) return segRes
+
+  const realRes = checkRealpathContained(absRoot, target)
+  if (!realRes.ok) return realRes
 
   return { ok: true, resolved: target }
 }
 
-function inferFormat(formatHint: unknown, label = "", contentType = ""): string {
-  const hint = typeof formatHint === "string" ? formatHint.trim().toLowerCase().replace(/^\./, "") : ""
-  if (hint) {
-    if (hint === "markdown") return "md"
-    if (hint === "latex") return "tex"
-    if (hint === "text" || hint === "plain") return "txt"
-    if (hint === "htm") return "html"
-    return hint
-  }
-  const ct = contentType.toLowerCase()
-  if (ct.includes("application/pdf")) return "pdf"
-  if (ct.includes("text/html")) return "html"
-  if (ct.includes("text/markdown")) return "md"
-  if (ct.includes("application/x-tex") || ct.includes("text/x-tex")) return "tex"
+const FORMAT_HINT_ALIASES = new Map<string, string>([
+  ["markdown", "md"],
+  ["latex", "tex"],
+  ["text", "txt"],
+  ["plain", "txt"],
+  ["htm", "html"],
+])
 
+const CONTENT_TYPE_FORMATS: Array<[string, string]> = [
+  ["application/pdf", "pdf"],
+  ["text/html", "html"],
+  ["text/markdown", "md"],
+  ["application/x-tex", "tex"],
+  ["text/x-tex", "tex"],
+]
+
+/** Content-Type header to format, or null when no known type matches. */
+function formatFromContentType(contentType: string): string | null {
+  const ct = contentType.toLowerCase()
+  for (const [needle, format] of CONTENT_TYPE_FORMATS) {
+    if (ct.includes(needle)) return format
+  }
+  return null
+}
+
+/** File-extension format from a label or URL; "md" when unknown. */
+function formatFromLabel(label: string): string {
   let pathForExt = label
   if (/^https?:\/\//i.test(label)) {
     try {
@@ -234,6 +291,16 @@ function inferFormat(formatHint: unknown, label = "", contentType = ""): string 
   if (ext === "markdown") return "md"
   if (ext === "htm") return "html"
   return ext || "md"
+}
+
+function inferFormat(formatHint: unknown, label = "", contentType = ""): string {
+  const hint = typeof formatHint === "string" ? formatHint.trim().toLowerCase().replace(/^\./, "") : ""
+  if (hint) {
+    return FORMAT_HINT_ALIASES.get(hint) ?? hint
+  }
+  const fromCt = formatFromContentType(contentType)
+  if (fromCt) return fromCt
+  return formatFromLabel(label)
 }
 
 interface TextSpan {
@@ -253,23 +320,29 @@ const LATEX_CMD_SET = new Set(["title", "author", "date", "maketitle", "newcomma
 const LATEX_SEC_SET = new Set(["part", "chapter", "section", "subsection", "part*", "chapter*", "section*", "subsection*"])
 const LATEX_PKG_SET = new Set(["documentclass", "documentstyle", "usepackage", "RequirePackage"])
 
+/** Read a backslash-command name (`\section`, `\begin`, ...) with its end offset. */
+function readLatexCommand(s: string, allowStar: boolean): { cmd: string; end: number } {
+  let i = 1
+  while (i < s.length && ((s[i] >= "a" && s[i] <= "z") || (s[i] >= "A" && s[i] <= "Z") || (allowStar && s[i] === "*"))) i++
+  return { cmd: s.slice(1, i), end: i }
+}
+
+/** `\usepackage` / `\documentclass` argument: `{...}` or `[...]{...}`. */
+function matchLatexPackageArg(s: string, i: number): boolean {
+  if (s[i] === "{") return true
+  if (s[i] !== "[") return false
+  const close = s.indexOf("]", i + 1)
+  return close !== -1 && s[close + 1] === "{"
+}
+
 function isLatexStructLine(line: string): boolean {
   const s = line.trimStart()
   if (!s.startsWith("\\")) return false
-  let i = 1
-  while (i < s.length && ((s[i] >= "a" && s[i] <= "z") || (s[i] >= "A" && s[i] <= "Z") || s[i] === "*")) i++
-  const cmd = s.slice(1, i)
+  const { cmd, end: i } = readLatexCommand(s, true)
   if (!cmd) return false
   if (LATEX_CMD_SET.has(cmd)) return true
   if (LATEX_SEC_SET.has(cmd) && s[i] === "{") return true
-  if (LATEX_PKG_SET.has(cmd)) {
-    if (s[i] === "{") return true
-    if (s[i] === "[") {
-      const close = s.indexOf("]", i + 1)
-      return close !== -1 && s[close + 1] === "{"
-    }
-    return false
-  }
+  if (LATEX_PKG_SET.has(cmd)) return matchLatexPackageArg(s, i)
   if (cmd === "begin" && s[i] === "{") {
     const close = s.indexOf("}", i + 1)
     return close !== -1 && LATEX_ENV_SET.has(s.slice(i + 1, close))
@@ -287,17 +360,22 @@ const STRUCT_PARA_CMDS = new Set([
   "title", "author", "date", "maketitle", "item",
 ])
 
+const STRUCT_FENCE_PREFIXES = ["```", "~~~", "---", "...", "|"]
+
+/** Structural line markers: headings, fences, quotes (block latex handled separately). */
+function isStructParaMarker(line: string): boolean {
+  if (/^#{1,6}[ \t]+\S/.test(line)) return true
+  if (STRUCT_FENCE_PREFIXES.some((p) => line.startsWith(p))) return true
+  return line.startsWith(">") && (line[1] === " " || line[1] === "\t")
+}
+
 function hasStructParaLine(paraText: string): boolean {
   for (const rawLine of paraText.split("\n")) {
     const line = rawLine.replace(/\r$/, "").trimStart()
     if (!line) continue
-    if (/^#{1,6}[ \t]+\S/.test(line)) return true
-    if (line.startsWith("```") || line.startsWith("~~~") || line.startsWith("---") || line.startsWith("...") || line.startsWith("|")) return true
-    if (line.startsWith(">") && (line[1] === " " || line[1] === "\t")) return true
+    if (isStructParaMarker(line)) return true
     if (line.startsWith("\\")) {
-      let i = 1
-      while (i < line.length && ((line[i] >= "a" && line[i] <= "z") || (line[i] >= "A" && line[i] <= "Z"))) i++
-      if (STRUCT_PARA_CMDS.has(line.slice(1, i))) return true
+      if (STRUCT_PARA_CMDS.has(readLatexCommand(line, false).cmd)) return true
     }
   }
   return false
@@ -310,7 +388,7 @@ const EXPLICIT_ASSISTANT_PHRASES = [
 
 function hasExplicitAssistantPhrase(text: string): boolean {
   const norm = text.toLowerCase().replace(/\s+/g, " ")
-  return EXPLICIT_ASSISTANT_PHRASES.some((p) => new RegExp(`\\b${p}\\b`).test(norm))
+  return EXPLICIT_ASSISTANT_PHRASES.some((p) => new RegExp(String.raw`\b${p}\b`).test(norm))
 }
 
 const QUESTION_ABOUT_DOC_NOUNS = [
@@ -323,7 +401,7 @@ function isQuestionAboutDoc(trimmed: string): boolean {
   const norm = trimmed.toLowerCase().replace(/\s+/g, " ")
   const lastQ = norm.slice(Math.max(0, norm.lastIndexOf(".", norm.length - 2) + 1, norm.lastIndexOf("!", norm.length - 2) + 1))
   if (/\bthe above\b/.test(lastQ)) return true
-  return QUESTION_ABOUT_DOC_NOUNS.some((n) => new RegExp(`\\bthis ${n}\\b`).test(lastQ))
+  return QUESTION_ABOUT_DOC_NOUNS.some((n) => new RegExp(String.raw`\bthis ${n}\b`).test(lastQ))
 }
 
 const IMPERATIVE_LEAD_ADVERBS = new Set(["now", "then", "also", "finally", "next"])
@@ -355,16 +433,20 @@ const NARRATION_WE_VERBS = new Set([
   "discuss", "describe", "propose", "report", "compare", "demonstrate",
 ])
 
+/** "in <section>" / "in this <noun>" narration after tokenization. */
+function isInPhraseNarration(tokens: string[]): boolean {
+  if (NARRATION_SECTION_NOUNS.has(tokens[1])) return true
+  return tokens[1] === "this" && NARRATION_THIS_NOUNS.has(tokens[2] || "")
+}
+
+const NARRATION_ADVERBS = new Set(["here", "below", "above", "finally", "overall"])
+
 function isBodyNarration(trimmed: string): boolean {
   const tokens = trimmed.toLowerCase().split(/[\s,]+/).filter(Boolean)
   if (tokens.length < 2) return false
-  if (tokens[0] === "in") {
-    if (NARRATION_SECTION_NOUNS.has(tokens[1])) return true
-    if (tokens[1] === "this" && NARRATION_THIS_NOUNS.has(tokens[2] || "")) return true
-  }
-  if (["here", "below", "above", "finally", "overall"].includes(tokens[0]) && tokens[1] === "we") return true
-  if (tokens[0] === "we" && NARRATION_WE_VERBS.has(tokens[1])) return true
-  return false
+  if (tokens[0] === "in") return isInPhraseNarration(tokens)
+  if (tokens[0] === "we") return NARRATION_WE_VERBS.has(tokens[1])
+  return tokens[1] === "we" && NARRATION_ADVERBS.has(tokens[0])
 }
 
 function isTrailingUserInstruction(paraText: string): boolean {
@@ -393,24 +475,27 @@ function getLineInfos(text: string): LineInfo[] {
   return lines
 }
 
+/** Scan one `---`-opened YAML candidate: true when a close line follows keys. */
+function yamlBlockHasKeys(lines: LineInfo[], start: number, beforeLine: number): boolean {
+  let hasKey = false
+  for (let j = start + 1; j < beforeLine; j++) {
+    const ln = lines[j].text
+    if (YAML_FM_CLOSE_RE.test(ln)) return hasKey
+    const trimmed = ln.trim()
+    if (!trimmed || trimmed.startsWith("#")) continue
+    if (YAML_FM_KEY_RE.test(trimmed)) {
+      hasKey = true
+    } else if (!/^\s+\S/.test(ln) && !/^-\s+/.test(trimmed)) {
+      return false
+    }
+  }
+  return false
+}
+
 function findYamlFrontmatterStart(lines: LineInfo[], beforeLine: number): number {
   for (let i = 0; i < beforeLine; i++) {
     if (!YAML_FM_OPEN_RE.test(lines[i].text)) continue
-    let hasKey = false
-    for (let j = i + 1; j < beforeLine; j++) {
-      const ln = lines[j].text
-      if (YAML_FM_CLOSE_RE.test(ln)) {
-        if (hasKey) return i
-        break
-      }
-      const trimmed = ln.trim()
-      if (!trimmed || trimmed.startsWith("#")) continue
-      if (YAML_FM_KEY_RE.test(trimmed)) {
-        hasKey = true
-      } else if (!/^\s+\S/.test(ln) && !/^-\s+/.test(trimmed)) {
-        break
-      }
-    }
+    if (yamlBlockHasKeys(lines, i, beforeLine)) return i
   }
   return -1
 }
@@ -446,11 +531,46 @@ function maskSpansPreservingLines(text: string, spans: TextSpan[]): string {
   return chars.join("")
 }
 
-function scanFencedSpans(request: string, rawLines: LineInfo[], spans: TextSpan[]): void {
+/** Fence marker that opens a fenced-code line, or "" when the line is not a fence. */
+function fenceMarkerOf(trimmedLine: string): "`" | "~" | "" {
+  if (trimmedLine.startsWith("```")) return "`"
+  if (trimmedLine.startsWith("~~~")) return "~"
+  return ""
+}
+
+/** Line index of the fence close for an opened fence, or -1 when unclosed. */
+function findFenceClose(rawLines: LineInfo[], fromIdx: number, closePrefix: string, fenceChar: string): number {
+  for (let j = fromIdx; j < rawLines.length; j++) {
+    const cand = rawLines[j].text.trim()
+    if (cand.startsWith(closePrefix) && cand.replaceAll(fenceChar, "").length === 0) return j
+  }
+  return -1
+}
+
+/** Record a fenced span when its body carries enough prose to be a document. */
+function pushFenceSpan(
+  request: string,
+  rawLines: LineInfo[],
+  spans: TextSpan[],
+  openIdx: number,
+  closeIdx: number,
+): void {
+  const bodyStart = rawLines[openIdx].end
+  const bodyEnd = rawLines[closeIdx].start
+  if (request.slice(bodyStart, bodyEnd).trim().length < 120) return
+  const spanStart = rawLines[openIdx].start
+  const spanEnd = rawLines[closeIdx].end
+  if (!overlapsAny(spans, spanStart, spanEnd)) {
+    spans.push({ start: spanStart, end: spanEnd })
+  }
+}
+
+/** Line-oriented ``` / ~~~ fences. */
+function scanLineFences(request: string, rawLines: LineInfo[], spans: TextSpan[]): void {
   let i = 0
   while (i < rawLines.length) {
     const ln = rawLines[i].text.trimStart()
-    const fenceChar = ln.startsWith("```") ? "`" : ln.startsWith("~~~") ? "~" : ""
+    const fenceChar = fenceMarkerOf(ln)
     if (!fenceChar || overlapsAny(spans, rawLines[i].start, rawLines[i].end)) {
       i++
       continue
@@ -462,31 +582,18 @@ function scanFencedSpans(request: string, rawLines: LineInfo[], spans: TextSpan[
       i++
       continue
     }
-    const closePrefix = fenceChar.repeat(fenceLen)
-    let closeIdx = -1
-    for (let j = i + 1; j < rawLines.length; j++) {
-      const cand = rawLines[j].text.trim()
-      if (cand.startsWith(closePrefix) && cand.replaceAll(fenceChar, "").length === 0) {
-        closeIdx = j
-        break
-      }
-    }
+    const closeIdx = findFenceClose(rawLines, i + 1, fenceChar.repeat(fenceLen), fenceChar)
     if (closeIdx === -1) {
       i++
       continue
     }
-    const bodyStart = rawLines[i].end
-    const bodyEnd = rawLines[closeIdx].start
-    if (request.slice(bodyStart, bodyEnd).trim().length >= 120) {
-      const spanStart = rawLines[i].start
-      const spanEnd = rawLines[closeIdx].end
-      if (!overlapsAny(spans, spanStart, spanEnd)) {
-        spans.push({ start: spanStart, end: spanEnd })
-      }
-    }
+    pushFenceSpan(request, rawLines, spans, i, closeIdx)
     i = closeIdx + 1
   }
+}
 
+/** Inline ``` spans that the line scanner cannot delimit. */
+function scanInlineCodeSpans(request: string, spans: TextSpan[]): void {
   let searchFrom = 0
   while (searchFrom < request.length) {
     const open = request.indexOf("```", searchFrom)
@@ -500,6 +607,11 @@ function scanFencedSpans(request: string, rawLines: LineInfo[], spans: TextSpan[
     }
     searchFrom = close + 3
   }
+}
+
+function scanFencedSpans(request: string, rawLines: LineInfo[], spans: TextSpan[]): void {
+  scanLineFences(request, rawLines, spans)
+  scanInlineCodeSpans(request, spans)
 }
 
 function collectParagraphSpans(request: string, rawLines: LineInfo[], startLine: number): { start: number; end: number; text: string }[] {
@@ -543,14 +655,8 @@ function peelTrailingInstructions(
   return keepCount < paras.length ? paras[keepCount - 1].end : defaultEnd
 }
 
-function findStructuredDocSpan(request: string, masked: string, rawLines: LineInfo[]): TextSpan | null {
-  if (masked.replace(/[ \t]+/g, " ").trim().length < 240) return null
-  const lines = getLineInfos(masked)
-  if (lines.length < 3) return null
-  const firstMdIdx = lines.findIndex((ln) => MD_HEADING_LINE_RE.test(ln.text))
-  const firstLatexIdx = lines.findIndex((ln) => isLatexStructLine(ln.text))
-  if (firstMdIdx === -1 && firstLatexIdx === -1) return null
-
+/** Earliest line where the structured document plausibly starts. */
+function resolveDocStartLine(lines: LineInfo[], firstMdIdx: number, firstLatexIdx: number): number {
   let mdStartLine = firstMdIdx
   if (firstMdIdx !== -1) {
     const fmStart = findYamlFrontmatterStart(lines, firstMdIdx)
@@ -562,23 +668,34 @@ function findStructuredDocSpan(request: string, masked: string, rawLines: LineIn
       latexStartLine--
     }
   }
-  let startLine = latexStartLine
-  if (mdStartLine !== -1 && latexStartLine !== -1) startLine = Math.min(mdStartLine, latexStartLine)
-  else if (mdStartLine !== -1) startLine = mdStartLine
+  if (mdStartLine !== -1 && latexStartLine !== -1) return Math.min(mdStartLine, latexStartLine)
+  return mdStartLine !== -1 ? mdStartLine : latexStartLine
+}
 
-  const docStart = lines[startLine].start
+/** End of the structured document: `\end{document}` or trailing prose. */
+function structuredDocEnd(request: string, masked: string, rawLines: LineInfo[], docStart: number, startLine: number): number {
   const endDocMatches = [...masked.matchAll(/\\end\{document\}/gi)].filter(
     (m) => m.index !== undefined && m.index >= docStart,
   )
-  let docEnd = request.length
   const lastEnd = endDocMatches.at(-1)
   if (lastEnd?.index !== undefined) {
-    docEnd = lastEnd.index + lastEnd[0].length
-  } else {
-    const paras = collectParagraphSpans(request, rawLines, startLine)
-    docEnd = peelTrailingInstructions(masked, docStart, paras, request.length)
+    return lastEnd.index + lastEnd[0].length
   }
-  return { start: docStart, end: docEnd }
+  const paras = collectParagraphSpans(request, rawLines, startLine)
+  return peelTrailingInstructions(masked, docStart, paras, request.length)
+}
+
+function findStructuredDocSpan(request: string, masked: string, rawLines: LineInfo[]): TextSpan | null {
+  if (masked.replace(/[ \t]+/g, " ").trim().length < 240) return null
+  const lines = getLineInfos(masked)
+  if (lines.length < 3) return null
+  const firstMdIdx = lines.findIndex((ln) => MD_HEADING_LINE_RE.test(ln.text))
+  const firstLatexIdx = lines.findIndex((ln) => isLatexStructLine(ln.text))
+  if (firstMdIdx === -1 && firstLatexIdx === -1) return null
+
+  const startLine = resolveDocStartLine(lines, firstMdIdx, firstLatexIdx)
+  const docStart = lines[startLine].start
+  return { start: docStart, end: structuredDocEnd(request, masked, rawLines, docStart, startLine) }
 }
 
 export function splitInstructionAndInlineDoc(request: string): {
@@ -648,6 +765,24 @@ const DOC_TARGETED_ANALYZE_CHECK_RE = new RegExp(
   "i",
 )
 
+const SOLVE_ANSWER_RE = /\b(?:solve\s+(?:problem|exercise|question|equation|this|the\s+problem)|answer\s+(?:problem|question|exercise))\b/i
+const PROVE_FIND_RE =
+  /\b(?:prove\s+(?:theorem|lemma|conjecture|proposition|corollary|that\b|the\s+following|it\b)|disprove|find\s+(?:a\s+)?(?:proof|solution|counterexample)\s+(?:for|of|to))\b/i
+
+const DOC_MATH_WORD_RE =
+  /\b(?:prove|theorem|lemma|conjecture|corollary|proposition|open\s+problem|math(?:ematical)?\s+proof|formal\s+proof|solve\s+(?:problem|exercise|question)|infinitely\s+many)\b/i
+const DOC_MATH_SYMBOL_RE = /[∀∃⊢]|\\begin\{(?:theorem|lemma|proof)\}/i
+
+const MASSIVE_DOC_PHRASE_RE = /\b(?:massive[- ]?proof|massively\s+parallel)\b/i
+const TEAM_SIZE_DOC_RE = /\b(?:very\s+large\s+team|100\+?\s*searchers|very\s+many\s+agents)\b/i
+
+const LIGHTNESS_FIX_RE = /\b(?:small[- ]?focused|quick\s+fix|small\s+change|tiny\s+fix|minor\s+tweak|keep\s+it\s+cheap)\b/i
+const LIGHTNESS_SINGLE_RE =
+  /\b(?:don'?t\s+spin\s+up\s+a\s+big\s+team|single\s+small\s+fix|tweak\s+this\s+one|rename\s+this)\b/i
+
+const ITERATIVE_CODE_RE = /\b(?:iterative[- ]?coding|fix\s+(?:the\s+|a\s+)?bug|failing\s+test|make\s+tests\s+pass)\b/i
+const ITERATIVE_SINGLE_DOC_RE = /\b(?:tdd|tight\s+loop|single\s+(?:file|module)|unit\s+test)\b/i
+
 const DEFECT_HEAD_NOUN_BODY =
   String.raw`bugs?|defects?|issues?|errors?|faults?|glitches?|crash(?:es)?|failures?|outages?|panics?|hangs?|freezes?|deadlocks?|timeouts?|regressions?|exceptions?|stack\s*traces?|tracebacks?|core\s*dumps?|leaks?|bottlenecks?|slowdowns?|spikes?|contentions?|race\s+conditions?|races?`
 const NON_MODIFIER_GUARD =
@@ -691,11 +826,8 @@ function hasDebugAttrNounAfter(after: string): boolean {
   const tokens = after.trimStart().toLowerCase().split(/[^a-z0-9_-]+/).filter(Boolean)
   if (tokens.length === 0) return false
   if (DEBUG_ATTR_NOUNS.has(tokens[0])) return true
-  if (tokens[0] === "and" || tokens[0] === "or") {
-    if (DEBUG_ATTR_NOUNS.has(tokens[1] || "")) return true
-    if (DEBUG_ATTR_NOUNS.has(tokens[2] || "")) return true
-  }
-  return false
+  if (tokens[0] !== "and" && tokens[0] !== "or") return false
+  return DEBUG_ATTR_NOUNS.has(tokens[1] || "") || DEBUG_ATTR_NOUNS.has(tokens[2] || "")
 }
 
 function extractHowToListTail(beforeHard: string): string | null {
@@ -779,22 +911,51 @@ const CODE_TARGET_QUALIFIERS = new Set([
   "scala", "sql", "shell", "bash", "sh", "react", "vue", "node", "helper", "utility",
 ])
 
+const CODE_DOC_ARTICLES = new Set(["the", "this", "that", "a", "an"])
+
+/** Skip up to maxSteps qualifier words, returning the first content position. */
+function skipQualifierWords(words: string[], from: number, allowed: Set<string>, maxSteps: number): number {
+  let j = from
+  let steps = 0
+  while (j < words.length && steps < maxSteps && allowed.has(words[j])) {
+    j++
+    steps++
+  }
+  return j
+}
+
+/** `verb [qualifiers] target`: code-review target after a review verb. */
+function matchReviewVerbTarget(words: string[], i: number): boolean {
+  const j = skipQualifierWords(words, i + 1, CODE_TARGET_QUALIFIERS, 3)
+  const target = words[j] || ""
+  const next = words[j + 1] || ""
+  return CODE_TARGET_NOUNS.has(target) || (target === "pull" && next === "request")
+}
+
 function isPrOrCodeReviewIntent(intentText: string): boolean {
   const norm = intentText.toLowerCase().replace(/\s+/g, " ")
   if (/\b(?:pr|pull request)\s*#?\d+\b/.test(norm) || /\bcode review\b/.test(norm)) return true
   const words = norm.split(/[^a-z0-9#+-]+/).filter(Boolean)
   for (let i = 0; i < words.length; i++) {
     if (!CODE_REVIEW_VERBS.has(words[i])) continue
-    let j = i + 1
-    let steps = 0
-    while (j < words.length && steps < 3 && CODE_TARGET_QUALIFIERS.has(words[j])) {
-      j++
-      steps++
-    }
-    const target = words[j] || ""
-    const next = words[j + 1] || ""
-    if (CODE_TARGET_NOUNS.has(target)) return true
-    if (target === "pull" && next === "request") return true
+    if (matchReviewVerbTarget(words, i)) return true
+  }
+  return false
+}
+
+const UNEXPLAINED_IMPLEMENT_RE = /\b(implement|refactor)\b/g
+/** "how to X" (and its explanatory variants) cancel an implement/refactor signal. */
+const HOW_TO_LEAD_RE = /\bhow\s+to\s+$/
+const HOW_TO_EXPLAIN_RE = /\b(?:explains?|describes?|about|covering)\s+how\s+to\s+$/
+
+/** Bare implement/refactor unless preceded by a "how to" explanation. */
+function matchUnexplainedImplement(norm: string): boolean {
+  for (const m of norm.matchAll(UNEXPLAINED_IMPLEMENT_RE)) {
+    const idx = m.index ?? 0
+    const before = norm.slice(Math.max(0, idx - 40), idx)
+    if (HOW_TO_LEAD_RE.test(before)) continue
+    if (HOW_TO_EXPLAIN_RE.test(before)) continue
+    return true
   }
   return false
 }
@@ -806,41 +967,49 @@ const WRITE_TARGETS = new Set(["function", "module", "script", "test", "tests", 
 const ADD_TARGETS = new Set(["feature", "flag", "endpoint", "test", "option", "command"])
 const DOC_MUTATE_VERBS = new Set(["edit", "update", "fix", "modify", "patch", "rewrite"])
 
-function hasImplementOrEditAction(intentText: string): boolean {
-  const norm = intentText.toLowerCase().replace(/\s+/g, " ")
-  // Match "implement" / "refactor" unless preceded by "how to " or "explains/describes/discusses how to "
-  for (const m of norm.matchAll(/\b(implement|refactor)\b/g)) {
-    const idx = m.index ?? 0
-    const before = norm.slice(Math.max(0, idx - 40), idx)
-    if (/\b(?:how\s+to|explains?\s+how\s+to|describes?\s+how\s+to|about\s+how\s+to|covering\s+how\s+to)\s+$/.test(before)) {
-      continue
-    }
-    return true
-  }
-  if (/\b(?:build\s+(?:a|the)|make\s+tests\s+pass|edit\s+(?:the\s+)?(?:file|code)|update\s+(?:the\s+)?(?:code|docs|readme)|fix\s+(?:this|that|it))\b/.test(norm)) {
-    return true
-  }
-  const words = norm.split(/[^a-z0-9_-]+/).filter(Boolean)
+const BUILD_MAKE_RE = /\b(?:build\s+(?:a|the)|make\s+tests\s+pass)\b/
+const EDIT_UPDATE_FIX_RE =
+  /\b(?:edit\s+(?:the\s+)?(?:file|code)|update\s+(?:the\s+)?(?:code|docs|readme)|fix\s+(?:this|that|it))\b/
+
+/** `write <modifiers> <target>`: bounded modifier skip then a write target. */
+function matchWriteTarget(words: string[], i: number): boolean {
+  const j = skipQualifierWords(words, i + 1, WRITE_MODIFIERS, 3)
+  return WRITE_TARGETS.has(words[j] || "")
+}
+
+/** `add a|the <target>`: feature/flag/endpoint/test/option/command. */
+function matchAddTarget(words: string[], i: number): boolean {
+  return (words[i + 1] === "a" || words[i + 1] === "the") && ADD_TARGETS.has(words[i + 2] || "")
+}
+
+/** `<mutate> [article] <doc>` or `<mutate> [article] <prep> __DOC_REF__`. */
+function matchDocMutate(words: string[], i: number): boolean {
+  const j = skipQualifierWords(words, i + 1, CODE_DOC_ARTICLES, 1)
+  if (words[j] === "__doc_ref__") return true
+  return !!words[j] && ["in", "of", "on"].includes(words[j + 1] || "") && words[j + 2] === "__doc_ref__"
+}
+
+/** write/add/edit-style action words over the tokenized intent. */
+function scanWriteActions(words: string[]): boolean {
   for (let i = 0; i < words.length; i++) {
     const w = words[i]
     if (w === "write") {
-      let j = i + 1
-      let steps = 0
-      while (j < words.length && steps < 3 && WRITE_MODIFIERS.has(words[j])) {
-        j++
-        steps++
-      }
-      if (WRITE_TARGETS.has(words[j] || "")) return true
-    } else if (w === "add" && (words[i + 1] === "a" || words[i + 1] === "the") && ADD_TARGETS.has(words[i + 2] || "")) {
-      return true
+      if (matchWriteTarget(words, i)) return true
+    } else if (w === "add") {
+      if (matchAddTarget(words, i)) return true
     } else if (DOC_MUTATE_VERBS.has(w)) {
-      let j = i + 1
-      if (words[j] === "the" || words[j] === "this" || words[j] === "that" || words[j] === "a" || words[j] === "an") j++
-      if (words[j] === "__doc_ref__") return true
-      if (words[j] && ["in", "of", "on"].includes(words[j + 1] || "") && words[j + 2] === "__doc_ref__") return true
+      if (matchDocMutate(words, i)) return true
     }
   }
   return false
+}
+
+function hasImplementOrEditAction(intentText: string): boolean {
+  const norm = intentText.toLowerCase().replace(/\s+/g, " ")
+  // Match "implement" / "refactor" unless preceded by "how to " or "explains/describes/discusses how to "
+  if (matchUnexplainedImplement(norm)) return true
+  if (BUILD_MAKE_RE.test(norm) || EDIT_UPDATE_FIX_RE.test(norm)) return true
+  return scanWriteActions(norm.split(/[^a-z0-9_-]+/).filter(Boolean))
 }
 
 function hasExplicitLeanAction(routeEvalText: string): boolean {
@@ -854,77 +1023,148 @@ function hasExplicitLeanAction(routeEvalText: string): boolean {
   return false
 }
 
-function selectRouteDecision(
+/** One priority-branch result of the document route decision. */
+function routeDecision(topology: string, routingReason: string, documentDetected: boolean): {
+  topology: string
+  routingReason: string
+  documentDetected: boolean
+} {
+  return { topology, routingReason, documentDetected }
+}
+
+/** Priorities 1-3: document-review, proof/lemmaMode, massive-proof. Null when none hit. */
+function selectPriorityRoute(
   signals: DocumentRouteClassification["signals"],
   hasSuppliedDocument: boolean,
-): { topology: string; routingReason: string; documentDetected: boolean } {
+): { topology: string; routingReason: string; documentDetected: boolean } | null {
   if (
     signals.hasSuppliedDocument &&
     signals.hasCritiqueIntent &&
     !signals.rejectedAsPrOrCodeReview &&
     !signals.rejectedAsImplementOrSolve
   ) {
-    return {
-      topology: "document-review",
-      routingReason: "Priority 1: supplied document with critique/assessment intent (checked before Math/Proof).",
-      documentDetected: true,
-    }
+    return routeDecision(
+      "document-review",
+      "Priority 1: supplied document with critique/assessment intent (checked before Math/Proof).",
+      true,
+    )
   }
   if (signals.leanExplicit) {
-    return {
-      topology: "proof",
-      routingReason: "Priority 2: explicit Lean 4 formal proof/verification request.",
-      documentDetected: hasSuppliedDocument,
-    }
+    return routeDecision("proof", "Priority 2: explicit Lean 4 formal proof/verification request.", hasSuppliedDocument)
   }
   if (signals.mathSignal && signals.massiveOptIn) {
-    return {
-      topology: "massive-proof",
-      routingReason: "Priority 3: math/proof request with explicit large-team opt-in.",
-      documentDetected: hasSuppliedDocument,
-    }
+    return routeDecision(
+      "massive-proof",
+      "Priority 3: math/proof request with explicit large-team opt-in.",
+      hasSuppliedDocument,
+    )
   }
+  return null
+}
+
+function selectRouteDecision(
+  signals: DocumentRouteClassification["signals"],
+  hasSuppliedDocument: boolean,
+): { topology: string; routingReason: string; documentDetected: boolean } {
+  const priority = selectPriorityRoute(signals, hasSuppliedDocument)
+  if (priority) return priority
   if (signals.mathSignal) {
-    return {
-      topology: "proof",
-      routingReason: "Priority 4: mathematical/proof problem-solving request.",
-      documentDetected: hasSuppliedDocument,
-    }
+    return routeDecision("proof", "Priority 4: mathematical/proof problem-solving request.", hasSuppliedDocument)
   }
   if (signals.lightnessSignal) {
-    return {
-      topology: "small-focused",
-      routingReason: "Priority 5: single self-contained change with explicit lightness signal.",
-      documentDetected: hasSuppliedDocument,
-    }
+    return routeDecision(
+      "small-focused",
+      "Priority 5: single self-contained change with explicit lightness signal.",
+      hasSuppliedDocument,
+    )
   }
   if (signals.iterativeSignal) {
-    return {
-      topology: "iterative-coding",
-      routingReason: "Priority 6: single-module bug-fix or TDD loop.",
-      documentDetected: hasSuppliedDocument,
-    }
+    return routeDecision("iterative-coding", "Priority 6: single-module bug-fix or TDD loop.", hasSuppliedDocument)
   }
+  return routeDecision("distributed-coding", "Priority 7: default distributed-coding route.", hasSuppliedDocument)
+}
+
+/** Rejection signals: PR/code-review shapes and implement/solve/debug intent. */
+function detectRejectionSignals(intentText: string): {
+  rejectedAsPrOrCodeReview: boolean
+  rejectedAsImplementOrSolve: boolean
+} {
+  const rejectedAsPrOrCodeReview = isPrOrCodeReviewIntent(intentText)
+  const hasMathOrSolveIntent = SOLVE_ANSWER_RE.test(intentText) || PROVE_FIND_RE.test(intentText)
   return {
-    topology: "distributed-coding",
-    routingReason: "Priority 7: default distributed-coding route.",
-    documentDetected: hasSuppliedDocument,
+    rejectedAsPrOrCodeReview,
+    rejectedAsImplementOrSolve:
+      hasImplementOrEditAction(intentText) || hasMathOrSolveIntent || hasDebuggingOrDiagnosticIntent(intentText),
   }
 }
 
-export function classifyDocumentRoute(rawInput: RouteClassifyInput | string, root: string): DocumentRouteClassification {
-  const input: RouteClassifyInput = typeof rawInput === "string" ? { request: rawInput } : rawInput || {}
-  const request = typeof input.request === "string" ? input.request : ""
-  const doc = input.document && typeof input.document === "object" ? input.document : undefined
+/** Critique signal: explicit doc object with bare analyze/check, or critique verbs. */
+function detectCritiqueSignal(
+  intentText: string,
+  instructionText: string,
+  hasExplicitDocObj: boolean,
+): { hasCritiqueIntent: boolean } {
+  const trimmedInstr = instructionText.trim()
+  return {
+    hasCritiqueIntent:
+      (hasExplicitDocObj &&
+        (trimmedInstr.length === 0 || /^(?:please\s+)?(?:analy[sz]e|check)(?:\s+(?:this|it))?[.!?]?$/i.test(trimmedInstr))) ||
+      STRONG_CRITIQUE_RE.test(intentText) ||
+      DOC_TARGETED_ANALYZE_CHECK_RE.test(intentText),
+  }
+}
+
+/** Capability signals evaluated against the route text (inline doc or request). */
+function detectCapabilitySignals(routeEvalText: string): {
+  leanExplicit: boolean
+  mathSignal: boolean
+  massiveOptIn: boolean
+  lightnessSignal: boolean
+  iterativeSignal: boolean
+} {
+  return {
+    leanExplicit: hasExplicitLeanAction(routeEvalText),
+    mathSignal: DOC_MATH_WORD_RE.test(routeEvalText) || DOC_MATH_SYMBOL_RE.test(routeEvalText),
+    massiveOptIn: MASSIVE_DOC_PHRASE_RE.test(routeEvalText) || TEAM_SIZE_DOC_RE.test(routeEvalText),
+    lightnessSignal: LIGHTNESS_FIX_RE.test(routeEvalText) || LIGHTNESS_SINGLE_RE.test(routeEvalText),
+    iterativeSignal: ITERATIVE_CODE_RE.test(routeEvalText) || ITERATIVE_SINGLE_DOC_RE.test(routeEvalText),
+  }
+}
+
+/** Evaluate every route signal from the masked intent and the eval text. */
+function detectDocRouteSignals(args: {
+  intentText: string
+  instructionText: string
+  request: string
+  hasExplicitDocObj: boolean
+  hasInlineDoc: boolean
+}): {
+  rejectedAsPrOrCodeReview: boolean
+  rejectedAsImplementOrSolve: boolean
+  hasCritiqueIntent: boolean
+  leanExplicit: boolean
+  mathSignal: boolean
+  massiveOptIn: boolean
+  lightnessSignal: boolean
+  iterativeSignal: boolean
+} {
+  const { intentText, instructionText, request, hasExplicitDocObj, hasInlineDoc } = args
+  return {
+    ...detectRejectionSignals(intentText),
+    ...detectCritiqueSignal(intentText, instructionText, hasExplicitDocObj),
+    ...detectCapabilitySignals(hasInlineDoc ? instructionText : request),
+  }
+}
+
+/** Inputs, URL tokens, and the masked intent text for route evaluation. */
+function collectDocRouteInputs(
+  root: string,
+  input: RouteClassifyInput,
+  request: string,
+  instructionText: string,
+  checkPaths: boolean,
+): { inputs: string[]; hasDocInputs: boolean; hasRequestUrl: boolean; hasExplicitRequestDocPath: boolean; intentText: string } {
   const inputs = Array.isArray(input.inputs) ? input.inputs.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : []
-  const checkPaths = input.checkPaths !== false
-
-  const { instructionText, hasInlineDoc } = splitInstructionAndInlineDoc(request)
-
-  const hasExplicitDocObj = Boolean(
-    doc && (isNonEmptyString(doc.path) || isNonEmptyString(doc.url) || isNonEmptyString(doc.content)),
-  )
-
   const hasDocInputs = inputs.some((entry) => {
     const v = entry.trim()
     if (/^https?:\/\//i.test(v)) return true
@@ -939,13 +1179,7 @@ export function classifyDocumentRoute(rawInput: RouteClassifyInput | string, roo
   const isSuppliedDocToken = (tok: string): boolean => {
     if (!tok) return false
     if (/^https?:\/\//i.test(tok)) return true
-    const hasExplicitPrefix =
-      tok.startsWith("/") ||
-      tok.startsWith("~/") ||
-      tok.startsWith("file://") ||
-      tok.startsWith("./") ||
-      tok.includes("/")
-    if (!hasExplicitPrefix || !DOC_EXT_RE.test(tok)) return false
+    if (!hasExplicitDocPrefix(tok) || !DOC_EXT_RE.test(tok)) return false
     return !checkPaths || isContainedRegularFile(root, tok).ok
   }
 
@@ -955,53 +1189,29 @@ export function classifyDocumentRoute(rawInput: RouteClassifyInput | string, roo
     if (!/^https?:\/\//i.test(tok)) hasExplicitRequestDocPath = true
     return rawTok.replace(tok, "__DOC_REF__")
   })
+  return { inputs, hasDocInputs, hasRequestUrl, hasExplicitRequestDocPath, intentText }
+}
+
+export function classifyDocumentRoute(rawInput: RouteClassifyInput | string, root: string): DocumentRouteClassification {
+  const input: RouteClassifyInput = typeof rawInput === "string" ? { request: rawInput } : rawInput || {}
+  const request = typeof input.request === "string" ? input.request : ""
+  const doc = input.document && typeof input.document === "object" ? input.document : undefined
+  const checkPaths = input.checkPaths !== false
+
+  const { instructionText, hasInlineDoc } = splitInstructionAndInlineDoc(request)
+
+  const hasExplicitDocObj = Boolean(
+    doc && (isNonEmptyString(doc.path) || isNonEmptyString(doc.url) || isNonEmptyString(doc.content)),
+  )
+  const collected = collectDocRouteInputs(root, input, request, instructionText, checkPaths)
+  const { inputs, hasDocInputs, hasRequestUrl, hasExplicitRequestDocPath, intentText } = collected
 
   const hasSuppliedDocument = hasExplicitDocObj || hasDocInputs || hasRequestUrl || hasExplicitRequestDocPath || hasInlineDoc
-  const rejectedAsPrOrCodeReview = isPrOrCodeReviewIntent(intentText)
-  const hasImplementOrEditIntent = hasImplementOrEditAction(intentText)
-  const hasMathOrSolveIntent =
-    /\b(?:solve\s+(?:problem|exercise|question|equation|this|the\s+problem)|answer\s+(?:problem|question|exercise)|prove\s+(?:theorem|lemma|conjecture|proposition|corollary|that\b|the\s+following|it\b)|disprove|find\s+(?:a\s+)?(?:proof|solution|counterexample)\s+(?:for|of|to))\b/i.test(
-      intentText,
-    )
-  const rejectedAsImplementOrSolve =
-    hasImplementOrEditIntent || hasMathOrSolveIntent || hasDebuggingOrDiagnosticIntent(intentText)
-
-  const trimmedInstr = instructionText.trim()
-  const hasCritiqueIntent =
-    (hasExplicitDocObj &&
-      (trimmedInstr.length === 0 || /^(?:please\s+)?(?:analy[sz]e|check)(?:\s+(?:this|it))?[.!?]?$/i.test(trimmedInstr))) ||
-    STRONG_CRITIQUE_RE.test(intentText) ||
-    DOC_TARGETED_ANALYZE_CHECK_RE.test(intentText)
-
-  const routeEvalText = hasInlineDoc ? instructionText : request
-  const leanExplicit = hasExplicitLeanAction(routeEvalText)
-  const mathSignal =
-    /\b(?:prove|theorem|lemma|conjecture|corollary|proposition|open\s+problem|math(?:ematical)?\s+proof|formal\s+proof|solve\s+(?:problem|exercise|question)|infinitely\s+many)\b|[∀∃⊢]|\\begin\{(?:theorem|lemma|proof)\}/i.test(
-      routeEvalText,
-    )
-  const massiveOptIn =
-    /\b(?:massive[- ]?proof|very\s+large\s+team|100\+?\s*searchers|very\s+many\s+agents|massively\s+parallel)\b/i.test(
-      routeEvalText,
-    )
-  const lightnessSignal =
-    /\b(?:small[- ]?focused|quick\s+fix|small\s+change|tiny\s+fix|minor\s+tweak|keep\s+it\s+cheap|don'?t\s+spin\s+up\s+a\s+big\s+team|single\s+small\s+fix|tweak\s+this\s+one|rename\s+this)\b/i.test(
-      routeEvalText,
-    )
-  const iterativeSignal =
-    /\b(?:iterative[- ]?coding|fix\s+(?:the\s+|a\s+)?bug|failing\s+test|make\s+tests\s+pass|tdd|tight\s+loop|single\s+(?:file|module)|unit\s+test)\b/i.test(
-      routeEvalText,
-    )
+  const detected = detectDocRouteSignals({ intentText, instructionText, request, hasExplicitDocObj, hasInlineDoc })
 
   const signals = {
     hasSuppliedDocument,
-    hasCritiqueIntent,
-    rejectedAsPrOrCodeReview,
-    rejectedAsImplementOrSolve,
-    leanExplicit,
-    mathSignal,
-    massiveOptIn,
-    lightnessSignal,
-    iterativeSignal,
+    ...detected,
   }
 
   const decision = selectRouteDecision(signals, hasSuppliedDocument)
@@ -1009,6 +1219,28 @@ export function classifyDocumentRoute(rawInput: RouteClassifyInput | string, roo
     ...decision,
     signals,
   }
+}
+
+/** Validate one tree-shape level: positive int, within ceiling, non-increasing. */
+function checkShapeLevel(
+  label: string,
+  w: number,
+  i: number,
+  maxWidth: number,
+  perLevelCeiling: readonly number[] | undefined,
+  prev: number | undefined,
+): string | null {
+  if (typeof w !== "number" || !Number.isInteger(w) || w < 1) {
+    return `refused: ${label}[${i}] must be a positive integer`
+  }
+  const levelCap = perLevelCeiling && i < perLevelCeiling.length ? Math.min(maxWidth, perLevelCeiling[i]) : maxWidth
+  if (w > levelCap) {
+    return `refused: ${label}[${i}] width ${w} exceeds ceiling ${levelCap}`
+  }
+  if (prev !== undefined && w > prev) {
+    return `refused: ${label} must be monotonically non-increasing (${prev} -> ${w})`
+  }
+  return null
 }
 
 function validateShape(
@@ -1026,23 +1258,30 @@ function validateShape(
   }
   const shape: number[] = []
   for (let i = 0; i < value.length; i++) {
-    const w = value[i]
-    if (typeof w !== "number" || !Number.isInteger(w) || w < 1) {
-      return { ok: false, error: `refused: ${label}[${i}] must be a positive integer` }
+    const levelError = checkShapeLevel(label, value[i], i, maxWidth, perLevelCeiling, i > 0 ? shape[i - 1] : undefined)
+    if (levelError) {
+      return { ok: false, error: levelError }
     }
-    const levelCap = perLevelCeiling && i < perLevelCeiling.length ? Math.min(maxWidth, perLevelCeiling[i]) : maxWidth
-    if (w > levelCap) {
-      return { ok: false, error: `refused: ${label}[${i}] width ${w} exceeds ceiling ${levelCap}` }
-    }
-    if (i > 0 && w > shape[i - 1]) {
-      return { ok: false, error: `refused: ${label} must be monotonically non-increasing (${shape[i - 1]} -> ${w})` }
-    }
-    shape.push(w)
+    shape.push(value[i])
   }
   if (shape.at(-1) !== 1) {
     return { ok: false, error: `refused: ${label} must end in 1 (single adjudicated/reduced output), got ${shape.at(-1)}` }
   }
   return { ok: true, shape }
+}
+
+/** Resolve one tree-shape input with its defaults, then validate it. */
+function resolveTreeShape(
+  input: { reviewTreeShape?: unknown; synthTreeShape?: unknown } | undefined,
+  key: "reviewTreeShape" | "synthTreeShape",
+  defaults: readonly number[],
+  maxDepth: number,
+  maxWidth: number,
+): { ok: true; shape: number[] } | { ok: false; error: string } {
+  const raw = input?.[key] === undefined ? [...defaults] : input[key]
+  const res = validateShape(raw, key, maxDepth, maxWidth, defaults)
+  if (!res.ok) return res
+  return { ok: true, shape: res.shape }
 }
 
 export function validateTreeBounds(input?: {
@@ -1058,12 +1297,10 @@ export function validateTreeBounds(input?: {
     }
   }
 
-  const reviewRaw = input?.reviewTreeShape === undefined ? [...DEFAULT_REVIEW_TREE_SHAPE] : input.reviewTreeShape
-  const reviewRes = validateShape(reviewRaw, "reviewTreeShape", MAX_RSA_DEPTH, MAX_RSA_WIDTH, DEFAULT_REVIEW_TREE_SHAPE)
+  const reviewRes = resolveTreeShape(input, "reviewTreeShape", DEFAULT_REVIEW_TREE_SHAPE, MAX_RSA_DEPTH, MAX_RSA_WIDTH)
   if (!reviewRes.ok) return reviewRes
 
-  const synthRaw = input?.synthTreeShape === undefined ? [...DEFAULT_SYNTH_TREE_SHAPE] : input.synthTreeShape
-  const synthRes = validateShape(synthRaw, "synthTreeShape", MAX_SYNTH_DEPTH, MAX_SYNTH_WIDTH, DEFAULT_SYNTH_TREE_SHAPE)
+  const synthRes = resolveTreeShape(input, "synthTreeShape", DEFAULT_SYNTH_TREE_SHAPE, MAX_SYNTH_DEPTH, MAX_SYNTH_WIDTH)
   if (!synthRes.ok) return synthRes
 
   return {
@@ -1082,12 +1319,63 @@ function redactUrlForDisplay(parsed: URL): string {
   const safe = new URL(parsed.toString())
   safe.username = ""
   safe.password = ""
-  for (const k of [...safe.searchParams.keys()]) {
+  for (const k of safe.searchParams.keys()) {
     if (CREDENTIAL_QUERY_RE.test(k)) {
       safe.searchParams.set(k, "[REDACTED]")
     }
   }
   return cleanDocText(safe.toString(), 240)
+}
+
+/** Bounded fd read: refuse when the stream exceeds maxBytes. */
+function readFdBounded(fd: number, maxBytes: number): { ok: true; full: Buffer } | { ok: false; error: string } {
+  const chunks: Buffer[] = []
+  let total = 0
+  const buf = Buffer.allocUnsafe(65536)
+  while (true) {
+    const n = readSync(fd, buf, 0, buf.length, null)
+    if (n === 0) break
+    total += n
+    if (total > maxBytes) {
+      return { ok: false, error: `refused: document exceeds ${maxBytes} byte limit` }
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)))
+  }
+  return { ok: true, full: Buffer.concat(chunks, total) }
+}
+
+/** Open the resolved document no-follow and validate it; closes the fd on refusal. */
+function openBoundedDocumentFd(
+  resolved: string,
+): { fd: number } | { error: string } {
+  let fd: number
+  try {
+    const nofollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0
+    fd = openSync(resolved, fsConstants.O_RDONLY | nofollow)
+  } catch (err: any) {
+    return { error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
+  }
+  const closeQuietly = (): void => {
+    try {
+      closeSync(fd)
+    } catch {}
+  }
+  let st: ReturnType<typeof fstatSync>
+  try {
+    st = fstatSync(fd)
+  } catch (err: any) {
+    closeQuietly()
+    return { error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
+  }
+  if (!st.isFile()) {
+    closeQuietly()
+    return { error: "refused: document path is not a regular file" }
+  }
+  if (st.size > MAX_DOCUMENT_BYTES) {
+    closeQuietly()
+    return { error: `refused: document exceeds ${MAX_DOCUMENT_BYTES} byte limit (${st.size} bytes)` }
+  }
+  return { fd }
 }
 
 function readPathDocument(
@@ -1099,28 +1387,12 @@ function readPathDocument(
 
   let fd: number | undefined
   try {
-    const nofollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0
-    fd = openSync(check.resolved, fsConstants.O_RDONLY | nofollow)
-    const st = fstatSync(fd)
-    if (!st.isFile()) {
-      return { ok: false, error: "refused: document path is not a regular file" }
-    }
-    if (st.size > MAX_DOCUMENT_BYTES) {
-      return { ok: false, error: `refused: document exceeds ${MAX_DOCUMENT_BYTES} byte limit (${st.size} bytes)` }
-    }
-    const chunks: Buffer[] = []
-    let total = 0
-    const buf = Buffer.allocUnsafe(65536)
-    while (true) {
-      const n = readSync(fd, buf, 0, buf.length, null)
-      if (n === 0) break
-      total += n
-      if (total > MAX_DOCUMENT_BYTES) {
-        return { ok: false, error: `refused: document exceeds ${MAX_DOCUMENT_BYTES} byte limit` }
-      }
-      chunks.push(Buffer.from(buf.subarray(0, n)))
-    }
-    const full = Buffer.concat(chunks, total)
+    const opened = openBoundedDocumentFd(check.resolved)
+    if ("error" in opened) return opened
+    fd = opened.fd
+    const contentRes = readFdBounded(fd, MAX_DOCUMENT_BYTES)
+    if (!contentRes.ok) return contentRes
+    const full = contentRes.full
     return {
       ok: true,
       doc: {
@@ -1139,6 +1411,88 @@ function readPathDocument(
         closeSync(fd)
       } catch {}
     }
+  }
+}
+
+/** Map a failed safeFetch outcome to its refusal message. */
+function urlFetchFailureOf(fetched: { code?: string; error?: unknown }): string {
+  if (fetched.code === "URL_TOO_LARGE") {
+    return `refused: URL response exceeds ${MAX_DOCUMENT_BYTES} byte limit`
+  }
+  if (fetched.code === "URL_BLOCKED_ADDRESS") {
+    return `refused: URL blocked by SSRF guard (${cleanDocText(fetched.error, 180)})`
+  }
+  if (fetched.code === "URL_TIMEOUT") {
+    return "refused: URL fetch error (timeout)"
+  }
+  return `refused: URL fetch error (${cleanDocText(fetched.error, 120)})`
+}
+
+/** Validate a redirect Location (or pass through when absent); error or null. */
+async function checkRedirectLocation(location: unknown, parsed: URL): Promise<string | null> {
+  if (!location) return null
+  try {
+    const next = new URL(String(location), parsed)
+    const target = await assertSafeUrl(next.toString(), {
+      signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS),
+    })
+    if (!target.ok) {
+      return `refused: URL redirect to a blocked address (${cleanDocText(target.error, 160)})`
+    }
+  } catch {
+    return "refused: URL redirect with an invalid Location"
+  }
+  return null
+}
+
+/** Fetch and validate a URL document: SSRF-guarded fetch, no redirect follows. */
+async function fetchUrlDocument(
+  doc: DocumentInput,
+  parsed: URL,
+  displayLabel: string,
+): Promise<{ ok: true; doc: ResolvedDocument } | { ok: false; error: string }> {
+  try {
+    // SSRF guard: resolve and validate the address before connecting, then pin
+    // the connection to that address (no DNS rebinding). Redirects are not
+    // followed; a Location is validated so a redirect cannot point at a blocked
+    // address.
+    const fetched = await safeFetch(parsed.toString(), {
+      method: "GET",
+      timeoutMs: URL_FETCH_TIMEOUT_MS,
+      signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS),
+      maxBytes: MAX_DOCUMENT_BYTES,
+    })
+    if (!fetched.ok) {
+      return { ok: false, error: urlFetchFailureOf(fetched) }
+    }
+    const status = fetched.status
+    if (status >= 300 && status < 400) {
+      const redirectError = await checkRedirectLocation(fetched.headers?.location, parsed)
+      if (redirectError) {
+        return { ok: false, error: redirectError }
+      }
+      return { ok: false, error: `refused: URL redirect (HTTP ${status}) rejected` }
+    }
+    if (status < 200 || status >= 300) {
+      return { ok: false, error: `refused: URL fetch failed with HTTP ${status}` }
+    }
+    const full = fetched.body ?? Buffer.alloc(0)
+    if (full.byteLength > MAX_DOCUMENT_BYTES) {
+      return { ok: false, error: `refused: URL response exceeds ${MAX_DOCUMENT_BYTES} byte limit` }
+    }
+    const ct = String(fetched.headers?.["content-type"] || "")
+    return {
+      ok: true,
+      doc: {
+        sourceType: "url",
+        sourceLabel: displayLabel,
+        format: inferFormat(doc.format, displayLabel, ct),
+        bufferOrText: full,
+        byteLength: full.byteLength,
+      },
+    }
+  } catch (err: any) {
+    return { ok: false, error: `refused: URL fetch error (${cleanDocText(err?.message || err?.name, 120)})` }
   }
 }
 
@@ -1179,71 +1533,41 @@ async function readUrlDocument(
     return { ok: false, error: "refused: offline mode refuses live URL fetch unless fetchUrl: true or document.content is supplied" }
   }
 
-  try {
-    // SSRF guard: resolve and validate the address before connecting, then pin
-    // the connection to that address (no DNS rebinding). Redirects are not
-    // followed; a Location is validated so a redirect cannot point at a blocked
-    // address.
-    const fetched = await safeFetch(parsed.toString(), {
-      method: "GET",
-      timeoutMs: URL_FETCH_TIMEOUT_MS,
-      signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS),
-      maxBytes: MAX_DOCUMENT_BYTES,
-    })
-    if (!fetched.ok) {
-      if (fetched.code === "URL_TOO_LARGE") {
-        return { ok: false, error: `refused: URL response exceeds ${MAX_DOCUMENT_BYTES} byte limit` }
-      }
-      if (fetched.code === "URL_BLOCKED_ADDRESS") {
-        return { ok: false, error: `refused: URL blocked by SSRF guard (${cleanDocText(fetched.error, 180)})` }
-      }
-      if (fetched.code === "URL_TIMEOUT") {
-        return { ok: false, error: "refused: URL fetch error (timeout)" }
-      }
-      return { ok: false, error: `refused: URL fetch error (${cleanDocText(fetched.error, 120)})` }
-    }
-    const status = fetched.status
-    if (status >= 300 && status < 400) {
-      const location = fetched.headers?.location
-      if (location) {
-        try {
-          const next = new URL(String(location), parsed)
-          const target = await assertSafeUrl(next.toString(), {
-            signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS),
-          })
-          if (!target.ok) {
-            return {
-              ok: false,
-              error: `refused: URL redirect to a blocked address (${cleanDocText(target.error, 160)})`,
-            }
-          }
-        } catch {
-          return { ok: false, error: "refused: URL redirect with an invalid Location" }
-        }
-      }
-      return { ok: false, error: `refused: URL redirect (HTTP ${status}) rejected` }
-    }
-    if (status < 200 || status >= 300) {
-      return { ok: false, error: `refused: URL fetch failed with HTTP ${status}` }
-    }
-    const full = fetched.body ?? Buffer.alloc(0)
-    if (full.byteLength > MAX_DOCUMENT_BYTES) {
-      return { ok: false, error: `refused: URL response exceeds ${MAX_DOCUMENT_BYTES} byte limit` }
-    }
-    const ct = String(fetched.headers?.["content-type"] || "")
-    return {
-      ok: true,
-      doc: {
-        sourceType: "url",
-        sourceLabel: displayLabel,
-        format: inferFormat(doc.format, displayLabel, ct),
-        bufferOrText: full,
-        byteLength: full.byteLength,
-      },
-    }
-  } catch (err: any) {
-    return { ok: false, error: `refused: URL fetch error (${cleanDocText(err?.message || err?.name, 120)})` }
+  return fetchUrlDocument(doc, parsed, displayLabel)
+}
+
+/** Resolve an inline-content document: bounded, non-empty, format-sniffed. */
+function resolveInlineContentDoc(doc: DocumentInput): { ok: true; doc: ResolvedDocument } | { ok: false; error: string } {
+  if (!doc.content!.trim()) {
+    return { ok: false, error: "refused: inline document.content is empty" }
   }
+  const byteLength = Buffer.byteLength(doc.content!, "utf8")
+  if (byteLength > MAX_INLINE_BYTES) {
+    return { ok: false, error: `refused: inline document.content exceeds ${MAX_INLINE_BYTES} byte limit (${byteLength} bytes)` }
+  }
+  return {
+    ok: true,
+    doc: {
+      sourceType: "content",
+      sourceLabel: "inline-content",
+      format: inferFormat(doc.format, "inline.md"),
+      bufferOrText: doc.content!,
+      byteLength,
+    },
+  }
+}
+
+/** Exactly one of path/url/content must be supplied; error or the source flags. */
+function checkDocumentSourceCombo(
+  doc: DocumentInput,
+  hasPath: boolean,
+  hasUrl: boolean,
+  hasContent: boolean,
+): { error: string } | null {
+  if (hasPath && (hasUrl || (hasContent && doc.content!.trim().length > 0))) {
+    return { error: "refused: document.path cannot be combined with document.url or document.content" }
+  }
+  return null
 }
 
 export async function resolveAndReadDocument(
@@ -1259,9 +1583,8 @@ export async function resolveAndReadDocument(
   const hasUrl = isNonEmptyString(doc.url)
   const hasContent = typeof doc.content === "string"
 
-  if (hasPath && (hasUrl || (hasContent && doc.content!.trim().length > 0))) {
-    return { ok: false, error: "refused: document.path cannot be combined with document.url or document.content" }
-  }
+  const comboError = checkDocumentSourceCombo(doc, hasPath, hasUrl, hasContent)
+  if (comboError) return comboError
 
   if (hasPath) {
     return readPathDocument(root, doc)
@@ -1272,23 +1595,7 @@ export async function resolveAndReadDocument(
   }
 
   if (hasContent) {
-    if (!doc.content!.trim()) {
-      return { ok: false, error: "refused: inline document.content is empty" }
-    }
-    const byteLength = Buffer.byteLength(doc.content!, "utf8")
-    if (byteLength > MAX_INLINE_BYTES) {
-      return { ok: false, error: `refused: inline document.content exceeds ${MAX_INLINE_BYTES} byte limit (${byteLength} bytes)` }
-    }
-    return {
-      ok: true,
-      doc: {
-        sourceType: "content",
-        sourceLabel: "inline-content",
-        format: inferFormat(doc.format, "inline.md"),
-        bufferOrText: doc.content!,
-        byteLength,
-      },
-    }
+    return resolveInlineContentDoc(doc)
   }
 
   return { ok: false, error: "refused: document must supply one of path, url, or non-empty content" }
@@ -1305,6 +1612,36 @@ const PDF_ESCAPE_BYTES: Record<string, number> = {
   "\\": 0x5c,
 }
 
+/** Read a `\ddd` octal escape at raw[i] (an octal digit), returning value and next. */
+function readPdfOctalEscape(raw: string, i: number): { value: number; next: number } {
+  let oct = raw[i]
+  let j = i
+  while (oct.length < 3 && j + 1 < raw.length && raw[j + 1] >= "0" && raw[j + 1] <= "7") {
+    oct += raw[j + 1]
+    j++
+  }
+  return { value: Number.parseInt(oct, 8) & 0xff, next: j }
+}
+
+/** One `\` escape inside a PDF literal: emitted bytes and the next offset. */
+function decodePdfEscape(raw: string, i: number): { bytes: number[]; next: number } {
+  const esc = raw[i]
+  if (esc === "\r") {
+    return { bytes: [], next: raw[i + 1] === "\n" ? i + 1 : i }
+  }
+  if (esc === "\n") {
+    // line continuation: emit nothing
+    return { bytes: [], next: i }
+  }
+  const mapped = PDF_ESCAPE_BYTES[esc]
+  if (mapped !== undefined) return { bytes: [mapped], next: i }
+  if (esc >= "0" && esc <= "7") {
+    const oct = readPdfOctalEscape(raw, i)
+    return { bytes: [oct.value], next: oct.next }
+  }
+  return { bytes: [(esc.codePointAt(0) ?? 0) & 0xff], next: i }
+}
+
 function decodePdfLiteralBytes(raw: string): Buffer {
   const out: number[] = []
   for (let i = 0; i < raw.length; i++) {
@@ -1315,22 +1652,9 @@ function decodePdfLiteralBytes(raw: string): Buffer {
     }
     i++
     if (i >= raw.length) break
-    const esc = raw[i]
-    const mapped = PDF_ESCAPE_BYTES[esc]
-    if (mapped !== undefined) {
-      out.push(mapped)
-    } else if (esc === "\r") {
-      if (raw[i + 1] === "\n") i++
-    } else if (esc === "\n") {
-      // line continuation: emit nothing
-    } else if (esc >= "0" && esc <= "7") {
-      let oct = esc
-      if (i + 1 < raw.length && raw[i + 1] >= "0" && raw[i + 1] <= "7") oct += raw[++i]
-      if (i + 1 < raw.length && raw[i + 1] >= "0" && raw[i + 1] <= "7") oct += raw[++i]
-      out.push(Number.parseInt(oct, 8) & 0xff)
-    } else {
-      out.push((esc.codePointAt(0) ?? 0) & 0xff)
-    }
+    const esc = decodePdfEscape(raw, i)
+    for (const b of esc.bytes) out.push(b)
+    i = esc.next
   }
   return Buffer.from(out)
 }
@@ -1353,12 +1677,18 @@ function decodePdfHexString(hex: string): string {
   return pdfBytesToText(Buffer.from(padded, "hex"))
 }
 
+/** Skip a `%` comment through its line ending. */
+function skipPdfComment(streamText: string, i: number): number {
+  while (i < streamText.length && streamText[i] !== "\n" && streamText[i] !== "\r") i++
+  return i
+}
+
 function skipPdfWhitespace(streamText: string, pos: number): number {
   let i = pos
   while (i < streamText.length) {
     const c = streamText[i]
     if (c === "%") {
-      while (i < streamText.length && streamText[i] !== "\n" && streamText[i] !== "\r") i++
+      i = skipPdfComment(streamText, i)
     } else if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === "\f" || c === "\0") {
       i++
     } else {
@@ -1403,40 +1733,56 @@ function readPdfHexAt(streamText: string, start: number): { text: string; next: 
   return { text: decodePdfHexString(streamText.slice(i, close)), next: close + 1 }
 }
 
+/** Number/kerning token in a PDF text array: only wide negative kerning emits a space. */
+function pdfArrayTokenSpace(streamText: string, i: number, arrText: string): { space: string; next: number } {
+  const prev = i
+  let num = ""
+  while (i < streamText.length && !/[\s()<>[\]]/.test(streamText[i])) {
+    num += streamText[i++]
+  }
+  if (i === prev) {
+    // Advance past unexpected delimiter (e.g. '<<', '>', '(') so loop always terminates
+    return { space: "", next: i + 1 }
+  }
+  const kerning = Number(num)
+  const spaced = Number.isFinite(kerning) && kerning <= -150 && !arrText.endsWith(" ") ? " " : ""
+  return { space: spaced, next: i }
+}
+
+/** One `(literal)` / `<hex>` operand inside a PDF text array. */
+function readPdfArrayValue(streamText: string, i: number): { text: string; next: number } {
+  if (streamText[i] === "(") {
+    const lit = readPdfLiteralAt(streamText, i)
+    return { text: lit.text, next: lit.next }
+  }
+  const hx = readPdfHexAt(streamText, i)
+  return { text: hx.text, next: hx.next }
+}
+
 function readPdfArrayAt(streamText: string, start: number): { text: string; next: number } {
   let i = start + 1
   let arrText = ""
   while (i < streamText.length && streamText[i] !== "]") {
     i = skipPdfWhitespace(streamText, i)
     if (i >= streamText.length || streamText[i] === "]") break
-    if (streamText[i] === "(") {
-      const lit = readPdfLiteralAt(streamText, i)
-      arrText += lit.text
-      i = lit.next
-    } else if (streamText[i] === "<" && streamText[i + 1] !== "<") {
-      const hx = readPdfHexAt(streamText, i)
-      arrText += hx.text
-      i = hx.next
+    if (streamText[i] === "(" || (streamText[i] === "<" && streamText[i + 1] !== "<")) {
+      const val = readPdfArrayValue(streamText, i)
+      arrText += val.text
+      i = val.next
     } else {
-      const prev = i
-      let num = ""
-      while (i < streamText.length && !/[\s()<>[\]]/.test(streamText[i])) {
-        num += streamText[i++]
-      }
-      if (i === prev) {
-        // Advance past unexpected delimiter (e.g. '<<', '>', '(') so loop always terminates
-        i++
-        continue
-      }
-      const kerning = Number(num)
-      if (Number.isFinite(kerning) && kerning <= -150 && !arrText.endsWith(" ")) {
-        arrText += " "
-      }
+      const tok = pdfArrayTokenSpace(streamText, i, arrText)
+      arrText += tok.space
+      i = tok.next
     }
   }
   if (i < streamText.length && streamText[i] === "]") i++
   return { text: arrText, next: i }
 }
+
+/** Text-showing operators: pop one operand as shown text. */
+const PDF_TEXT_SHOW_OPS = new Set(["Tj", "TJ", "'", '"'])
+/** Line-positioning operators that only break the line. */
+const PDF_LINE_BREAK_OPS = new Set(["T*", "Td", "TD"])
 
 function applyPdfOperator(tok: string, state: { inTextObj: boolean; recentOperands: string[]; out: string[] }): void {
   if (tok === "BT") {
@@ -1451,20 +1797,62 @@ function applyPdfOperator(tok: string, state: { inTextObj: boolean; recentOperan
     return
   }
   if (!state.inTextObj) return
-  if (tok === "Tj" || tok === "TJ" || tok === "'" || tok === '"') {
+  if (PDF_TEXT_SHOW_OPS.has(tok)) {
     const text = state.recentOperands.pop() || ""
     if (tok === "'" || tok === '"') state.out.push("\n")
     if (text) state.out.push(text)
     state.recentOperands = []
-  } else if (tok === "T*" || tok === "Td" || tok === "TD") {
+    return
+  }
+  if (PDF_LINE_BREAK_OPS.has(tok)) {
     state.out.push("\n")
     state.recentOperands = []
-  } else if (tok === "Tm") {
+    return
+  }
+  if (tok === "Tm") {
     if (state.out.length > 0 && !(state.out.at(-1) ?? "").endsWith("\n")) {
       state.out.push("\n")
     }
     state.recentOperands = []
   }
+}
+
+/** Read one PDF operator token; empty tok means a lone delimiter was skipped. */
+function readPdfOperatorToken(streamText: string, i: number): { tok: string; next: number } {
+  let tok = ""
+  let j = i
+  while (j < streamText.length && !/[\s()<>[\]{}/%]/.test(streamText[j])) {
+    tok += streamText[j++]
+  }
+  return { tok, next: tok ? j : i + 1 }
+}
+
+/** Feed one `(literal)` / `<hex>` / `[array]` operand, returning the next offset. */
+function pushContentOperand(
+  streamText: string,
+  i: number,
+  c: string,
+  pushOperand: (val: string) => void,
+): number {
+  if (c === "(") {
+    const lit = readPdfLiteralAt(streamText, i)
+    pushOperand(lit.text)
+    return lit.next
+  }
+  if (c === "<") {
+    const hx = readPdfHexAt(streamText, i)
+    pushOperand(hx.text)
+    return hx.next
+  }
+  const arr = readPdfArrayAt(streamText, i)
+  pushOperand(arr.text)
+  return arr.next
+}
+
+/** `<<` / `>>` dictionary delimiters reset the operand stack. */
+function isPdfDictDelimiter(streamText: string, i: number): boolean {
+  const c = streamText[i]
+  return (c === "<" && streamText[i + 1] === "<") || (c === ">" && streamText[i + 1] === ">")
 }
 
 function extractTextFromPdfContentStream(streamText: string): string {
@@ -1480,32 +1868,15 @@ function extractTextFromPdfContentStream(streamText: string): string {
     if (i >= streamText.length) break
     const c = streamText[i]
 
-    if (c === "(") {
-      const lit = readPdfLiteralAt(streamText, i)
-      pushOperand(lit.text)
-      i = lit.next
-    } else if (c === "<" && streamText[i + 1] === "<") {
+    if (isPdfDictDelimiter(streamText, i)) {
       i += 2
       state.recentOperands = []
-    } else if (c === "<") {
-      const hx = readPdfHexAt(streamText, i)
-      pushOperand(hx.text)
-      i = hx.next
-    } else if (c === "[") {
-      const arr = readPdfArrayAt(streamText, i)
-      pushOperand(arr.text)
-      i = arr.next
-    } else if (c === ">" && streamText[i + 1] === ">") {
-      i += 2
-      state.recentOperands = []
+    } else if (c === "(" || c === "<" || c === "[") {
+      i = pushContentOperand(streamText, i, c, pushOperand)
     } else {
-      let tok = ""
-      while (i < streamText.length && !/[\s()<>[\]{}/%]/.test(streamText[i])) {
-        tok += streamText[i++]
-      }
-      if (!tok) {
-        i++
-      } else {
+      const { tok, next } = readPdfOperatorToken(streamText, i)
+      i = next
+      if (tok) {
         applyPdfOperator(tok, state)
       }
     }
@@ -1538,6 +1909,67 @@ function inflatePdfStream(rawBytes: Buffer, isFlate: boolean): Buffer | undefine
   }
 }
 
+/** A `stream` keyword that opens a real stream object (not part of a name). */
+function isPdfStreamStart(latin: string, streamIdx: number): boolean {
+  const before = streamIdx > 0 ? latin[streamIdx - 1] : "\n"
+  return /[\s>]/.test(before)
+}
+
+/** EOL handling after `stream`: returns the data start or null when malformed. */
+function pdfStreamDataStart(latin: string, streamIdx: number): { dataStart: number } | null {
+  let dataStart = streamIdx + 6
+  if (latin[dataStart] === "\r" && latin[dataStart + 1] === "\n") dataStart += 2
+  else if (latin[dataStart] === "\n") dataStart += 1
+  else return null
+  return { dataStart }
+}
+
+/** Trailing EOL trimming before `endstream`. */
+function pdfStreamDataEnd(latin: string, dataStart: number, endIdx: number): number {
+  let dataEnd = endIdx
+  if (dataEnd >= dataStart + 2 && latin[dataEnd - 2] === "\r" && latin[dataEnd - 1] === "\n") dataEnd -= 2
+  else if (dataEnd >= dataStart + 1 && (latin[dataEnd - 1] === "\n" || latin[dataEnd - 1] === "\r")) dataEnd -= 1
+  return dataEnd
+}
+
+/** Bounds of the next `stream`…`endstream` byte range at or after pos. */
+type PdfStreamLocation =
+  | { kind: "stream"; streamIdx: number; dataStart: number; dataEnd: number; endIdx: number }
+  | { kind: "skip"; nextPos: number }
+
+function locatePdfStream(latin: string, pos: number): PdfStreamLocation | null {
+  const streamIdx = latin.indexOf("stream", pos)
+  if (streamIdx === -1) return null
+  if (!isPdfStreamStart(latin, streamIdx)) {
+    return { kind: "skip", nextPos: streamIdx + 6 }
+  }
+  const startRes = pdfStreamDataStart(latin, streamIdx)
+  if (!startRes) {
+    return { kind: "skip", nextPos: streamIdx + 6 }
+  }
+  const endIdx = latin.indexOf("endstream", startRes.dataStart)
+  if (endIdx === -1) return null
+  return { kind: "stream", streamIdx, dataStart: startRes.dataStart, dataEnd: pdfStreamDataEnd(latin, startRes.dataStart, endIdx), endIdx }
+}
+
+/** Extract text from one stream range; null when it carries no text object. */
+function extractPdfStreamText(
+  buf: Buffer,
+  latin: string,
+  dataStart: number,
+  dataEnd: number,
+  streamIdx: number,
+): { text: string; length: number } | null {
+  const isFlate = currentStreamIsFlate(latin, streamIdx)
+  const streamBytes = inflatePdfStream(buf.subarray(dataStart, dataEnd), isFlate)
+  if (!streamBytes || streamBytes.length === 0) return null
+  const contentStr = streamBytes.toString("latin1")
+  if (!contentStr.includes("BT") || !contentStr.includes("ET")) return null
+  const extracted = extractTextFromPdfContentStream(contentStr).trim()
+  if (!extracted) return null
+  return { text: extracted, length: extracted.length }
+}
+
 function extractPdfTextPureNode(buf: Buffer): string {
   const latin = buf.toString("latin1")
   const chunks: string[] = []
@@ -1545,44 +1977,18 @@ function extractPdfTextPureNode(buf: Buffer): string {
   let pos = 0
 
   while (pos < latin.length && totalChars < MAX_TEXT_MAP_CHARS) {
-    const streamIdx = latin.indexOf("stream", pos)
-    if (streamIdx === -1) break
-
-    const before = streamIdx > 0 ? latin[streamIdx - 1] : "\n"
-    if (!/[\s>]/.test(before)) {
-      pos = streamIdx + 6
+    const located = locatePdfStream(latin, pos)
+    if (!located) break
+    if (located.kind === "skip") {
+      pos = located.nextPos
       continue
     }
-
-    let dataStart = streamIdx + 6
-    if (latin[dataStart] === "\r" && latin[dataStart + 1] === "\n") dataStart += 2
-    else if (latin[dataStart] === "\n") dataStart += 1
-    else {
-      pos = streamIdx + 6
-      continue
+    const extracted = extractPdfStreamText(buf, latin, located.dataStart, located.dataEnd, located.streamIdx)
+    if (extracted) {
+      chunks.push(extracted.text)
+      totalChars += extracted.length
     }
-
-    const endIdx = latin.indexOf("endstream", dataStart)
-    if (endIdx === -1) break
-
-    let dataEnd = endIdx
-    if (dataEnd >= dataStart + 2 && latin[dataEnd - 2] === "\r" && latin[dataEnd - 1] === "\n") dataEnd -= 2
-    else if (dataEnd >= dataStart + 1 && (latin[dataEnd - 1] === "\n" || latin[dataEnd - 1] === "\r")) dataEnd -= 1
-
-    const isFlate = currentStreamIsFlate(latin, streamIdx)
-    const streamBytes = inflatePdfStream(buf.subarray(dataStart, dataEnd), isFlate)
-    if (streamBytes && streamBytes.length > 0) {
-      const contentStr = streamBytes.toString("latin1")
-      if (contentStr.includes("BT") && contentStr.includes("ET")) {
-        const extracted = extractTextFromPdfContentStream(contentStr).trim()
-        if (extracted) {
-          chunks.push(extracted)
-          totalChars += extracted.length
-        }
-      }
-    }
-
-    pos = endIdx + 9
+    pos = located.endIdx + 9
   }
 
   return chunks.join("\n\n")
@@ -1691,9 +2097,95 @@ const PYTHON_PDF_SCRIPT = [
   'print(json.dumps({"ok": True, "pages": pages}))',
 ].join("\n")
 
-export type PdfPythonIngestResult =
+type PdfPythonIngestResult =
   | { ok: true; text: string }
   | { ok: false; status: "MISSING" | "OUTAGE"; detail: string }
+
+const PYTHON_MISSING_DEP_RE = /ModuleNotFoundError|No module named|ImportError/i
+
+/** Resolve the trusted python3 once for both PDF subprocess callers. */
+function resolvePdfPython(
+  env: NodeJS.ProcessEnv | undefined,
+): { ok: true; env: NodeJS.ProcessEnv; python: string } | { ok: false; status: "MISSING"; detail: string } {
+  const resolvedEnv = env ?? process.env
+  // A probe must reflect the PATH the caller narrowed (tests and hardened
+  // hosts), so no silent fallback to /usr/bin when that PATH lacks python3.
+  const python = resolveTrustedExecutable("python3", {
+    env: { PATH: resolvedEnv.PATH, PATHEXT: resolvedEnv.PATHEXT },
+    fallbackToStandard: false,
+  })
+  if (!python) {
+    return { ok: false, status: "MISSING", detail: "python3 was not found on a trusted PATH entry" }
+  }
+  return { ok: true, env: resolvedEnv, python }
+}
+
+/** Classify a failed python3 PDF subprocess: missing deps are MISSING, else OUTAGE. */
+function classifyPythonFailure(
+  stderr: string,
+  stdout: string,
+  detail: string,
+): { ok: false; status: "MISSING" | "OUTAGE"; detail: string } {
+  const missingDep = PYTHON_MISSING_DEP_RE.test(`${stderr}\n${stdout}`)
+  return { ok: false, status: missingDep ? "MISSING" : "OUTAGE", detail }
+}
+
+/** Parse the single trailing JSON line of a python3 PDF payload. */
+function parsePythonJsonLine(stdout: string): { ok: true; parsed: any } | { ok: false } {
+  const jsonLine = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .findLast(Boolean)
+  try {
+    return { ok: true, parsed: JSON.parse(jsonLine ?? "") }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/** Validate a python3 PDF payload envelope, mapping MISSING vs OUTAGE. */
+function checkedPdfPayload(
+  parsed: any,
+  fallbackDetail: string,
+): { ok: true } | { ok: false; status: "MISSING" | "OUTAGE"; detail: string } {
+  if (parsed?.ok === true && Array.isArray(parsed?.pages)) return { ok: true }
+  const status = parsed?.status === "MISSING" ? "MISSING" : "OUTAGE"
+  return { ok: false, status, detail: cleanPdfDetail(parsed?.detail) || fallbackDetail }
+}
+
+/** Run a python3 PDF subprocess on stdin bytes; classifies failures as MISSING/OUTAGE. */
+function runPythonPdfSubprocess(
+  python: string,
+  scriptArgs: string[],
+  buf: Buffer,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  maxBuffer: number,
+  scriptName: string,
+): { ok: true; stdout: string } | { ok: false; status: "MISSING" | "OUTAGE"; detail: string } {
+  let stdout = ""
+  let stderr = ""
+  try {
+    stdout = execFileSync(python, ["-c", ...scriptArgs], {
+      input: buf,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer,
+      stdio: ["pipe", "pipe", "pipe"],
+      env,
+    })
+  } catch (err: any) {
+    stderr = String(err?.stderr ?? "")
+    stdout = String(err?.stdout ?? "")
+    if (err?.code === "ETIMEDOUT") {
+      return { ok: false, status: "OUTAGE", detail: `python3 ${scriptName} timed out` }
+    }
+    const detail =
+      stderr.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || cleanPdfDetail(err?.message) || `python3 ${scriptName} failed`
+    return classifyPythonFailure(stderr, stdout, detail)
+  }
+  return { ok: true, stdout }
+}
 
 /**
  * Ingest an image-only PDF with `python3` + pypdfium2 + Pillow. The executable
@@ -1706,51 +2198,26 @@ export function ingestPdfWithPython(
   buf: Buffer,
   options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ): PdfPythonIngestResult {
-  const env = options?.env ?? process.env
-  // A probe must reflect the PATH the caller narrowed (tests and hardened
-  // hosts), so no silent fallback to /usr/bin when that PATH lacks python3.
-  const python = resolveTrustedExecutable("python3", {
-    env: { PATH: env.PATH, PATHEXT: env.PATHEXT },
-    fallbackToStandard: false,
-  })
-  if (!python) {
-    return { ok: false, status: "MISSING", detail: "python3 was not found on a trusted PATH entry" }
-  }
-  let stdout = ""
-  let stderr = ""
-  try {
-    stdout = execFileSync(python, ["-c", PYTHON_PDF_SCRIPT], {
-      input: buf,
-      encoding: "utf8",
-      timeout: Math.max(1000, Math.min(30000, Number(options?.timeoutMs) || 10000)),
-      maxBuffer: 4 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "pipe"],
-      env,
-    })
-  } catch (err: any) {
-    stderr = String(err?.stderr ?? "")
-    stdout = String(err?.stdout ?? "")
-    const detail = stderr.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || cleanPdfDetail(err?.message) || "python3 PDF extraction failed"
-    if (err?.code === "ETIMEDOUT") {
-      return { ok: false, status: "OUTAGE", detail: "python3 PDF extraction timed out" }
-    }
-    const missingDep = /ModuleNotFoundError|No module named|ImportError/i.test(`${stderr}\n${stdout}`)
-    return { ok: false, status: missingDep ? "MISSING" : "OUTAGE", detail }
-  }
-  const jsonLine = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .findLast(Boolean)
-  let parsed: any
-  try {
-    parsed = JSON.parse(jsonLine ?? "")
-  } catch {
+  const resolved = resolvePdfPython(options?.env)
+  if (!resolved.ok) return resolved
+  const env = resolved.env
+  const runRes = runPythonPdfSubprocess(
+    resolved.python,
+    [PYTHON_PDF_SCRIPT],
+    buf,
+    env,
+    Math.max(1000, Math.min(30000, Number(options?.timeoutMs) || 10000)),
+    4 * 1024 * 1024,
+    "PDF extraction",
+  )
+  if (!runRes.ok) return runRes
+  const payloadLine = parsePythonJsonLine(runRes.stdout)
+  if (!payloadLine.ok) {
     return { ok: false, status: "OUTAGE", detail: "python3 returned an unrecognised PDF extraction payload" }
   }
-  if (parsed?.ok !== true || !Array.isArray(parsed?.pages)) {
-    const status = parsed?.status === "MISSING" ? "MISSING" : "OUTAGE"
-    return { ok: false, status, detail: cleanPdfDetail(parsed?.detail) || "pypdfium2 could not extract text from the PDF" }
-  }
+  const parsed = payloadLine.parsed
+  const checked = checkedPdfPayload(parsed, "pypdfium2 could not extract text from the PDF")
+  if (!checked.ok) return checked
   const text = parsed.pages
     .filter((page: unknown): page is string => typeof page === "string")
     .join("\n\n")
@@ -1764,7 +2231,7 @@ export function ingestPdfWithPython(
 }
 
 function cleanPdfDetail(value: unknown): string {
-  return String(value ?? "").replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 500)
+  return String(docTextRaw(value)).replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 500)
 }
 
 // Constant stdin-fed script for bounded PDF page-image rendering (Issue #51).
@@ -1817,7 +2284,7 @@ const PYTHON_PDF_RENDER_SCRIPT = [
   'print(json.dumps({"ok": True, "dpi": dpi, "pageCount": page_count, "truncated": truncated, "pages": pages}))',
 ].join("\n")
 
-export interface RenderedPdfPage {
+interface RenderedPdfPage {
   page: number
   file: string
   width: number
@@ -1827,7 +2294,7 @@ export interface RenderedPdfPage {
   png: Buffer
 }
 
-export type PdfPageRenderResult =
+type PdfPageRenderResult =
   | {
       ok: true
       dpi: number
@@ -1845,6 +2312,59 @@ function clampBoundedInt(raw: unknown, fallback: number, min: number, max: numbe
   return Math.max(min, Math.min(max, Math.floor(n)))
 }
 
+/** Rendered page number: integer in range. */
+function renderedPageNumber(
+  rec: Record<string, unknown> | null,
+  i: number,
+): { pageNum: number } | { detail: string } {
+  const pageNum = Number(rec?.page)
+  if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > 9999) {
+    return { detail: `invalid page number at rendered index ${i}` }
+  }
+  return { pageNum }
+}
+
+/** Rendered page dimensions: positive integers. */
+function renderedPageSize(
+  rec: Record<string, unknown> | null,
+  pageNum: number,
+): { width: number; height: number } | { detail: string } {
+  const width = Number(rec?.width)
+  const height = Number(rec?.height)
+  if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1) {
+    return { detail: `invalid PNG dimensions for page ${pageNum}` }
+  }
+  return { width, height }
+}
+
+/** Rendered page bytes: valid base64 PNG magic. */
+function decodeRenderedPagePng(
+  rec: Record<string, unknown> | null,
+  pageNum: number,
+): { png: Buffer } | { detail: string } {
+  const b64 = typeof rec?.pngBase64 === "string" ? rec.pngBase64 : ""
+  const png = Buffer.from(b64, "base64")
+  if (png.length < PNG_MAGIC.length || !png.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+    return { detail: `page ${pageNum} output is not a valid PNG` }
+  }
+  return { png }
+}
+
+/** Validate one rendered page record: integer number, dimensions, and PNG magic. */
+function parseRenderedPageFields(
+  item: unknown,
+  i: number,
+): { ok: true; pageNum: number; width: number; height: number; png: Buffer } | { ok: false; detail: string } {
+  const rec = item as Record<string, unknown> | null
+  const numRes = renderedPageNumber(rec, i)
+  if ("detail" in numRes) return { ok: false, detail: numRes.detail }
+  const sizeRes = renderedPageSize(rec, numRes.pageNum)
+  if ("detail" in sizeRes) return { ok: false, detail: sizeRes.detail }
+  const pngRes = decodeRenderedPagePng(rec, numRes.pageNum)
+  if ("detail" in pngRes) return { ok: false, detail: pngRes.detail }
+  return { ok: true, pageNum: numRes.pageNum, width: sizeRes.width, height: sizeRes.height, png: pngRes.png }
+}
+
 function decodeRenderedPdfPages(
   rawPages: unknown[],
   maxPages: number,
@@ -1859,21 +2379,11 @@ function decodeRenderedPdfPages(
       truncated = true
       break
     }
-    const item = rawPages[i] as Record<string, unknown> | null
-    const pageNum = Number(item?.page)
-    const width = Number(item?.width)
-    const height = Number(item?.height)
-    const b64 = typeof item?.pngBase64 === "string" ? item.pngBase64 : ""
-    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > 9999) {
-      return { ok: false, detail: `invalid page number at rendered index ${i}` }
+    const parsed = parseRenderedPageFields(rawPages[i], i)
+    if (!parsed.ok) {
+      return { ok: false, detail: parsed.detail }
     }
-    if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1) {
-      return { ok: false, detail: `invalid PNG dimensions for page ${pageNum}` }
-    }
-    const png = Buffer.from(b64, "base64")
-    if (png.length < PNG_MAGIC.length || !png.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
-      return { ok: false, detail: `page ${pageNum} output is not a valid PNG` }
-    }
+    const { pageNum, width, height, png } = parsed
     if (png.length > maxPageBytes || totalBytes + png.length > maxTotalBytes) {
       truncated = true
       break
@@ -1897,68 +2407,12 @@ function decodeRenderedPdfPages(
  * Pillow (Issue #51). Enforces DPI, page count, per-page byte, and total-byte
  * caps on both sides of the subprocess boundary.
  */
-export function renderPdfPageImages(
-  buf: Buffer,
-  options?: {
-    dpi?: number
-    maxPages?: number
-    maxPageBytes?: number
-    maxTotalBytes?: number
-    env?: NodeJS.ProcessEnv
-    timeoutMs?: number
-  },
+/** Validate a rendered batch: decodes pages, enforces bounds, builds the result. */
+function finalizeRenderedPages(
+  parsed: any,
+  decoded: { ok: true; pages: RenderedPdfPage[]; totalBytes: number; truncated: boolean } | { ok: false; detail: string },
+  dpi: number,
 ): PdfPageRenderResult {
-  const dpi = clampBoundedInt(options?.dpi, DEFAULT_PDF_RENDER_DPI, MIN_PDF_RENDER_DPI, MAX_PDF_RENDER_DPI)
-  const maxPages = clampBoundedInt(options?.maxPages, MAX_PDF_RENDER_PAGES, 1, MAX_PDF_RENDER_PAGES)
-  const maxPageBytes = clampBoundedInt(options?.maxPageBytes, MAX_PDF_PAGE_PNG_BYTES, 1024, MAX_PDF_PAGE_PNG_BYTES)
-  const maxTotalBytes = clampBoundedInt(options?.maxTotalBytes, MAX_PDF_TOTAL_PNG_BYTES, 1024, MAX_PDF_TOTAL_PNG_BYTES)
-  const env = options?.env ?? process.env
-  const python = resolveTrustedExecutable("python3", {
-    env: { PATH: env.PATH, PATHEXT: env.PATHEXT },
-    fallbackToStandard: false,
-  })
-  if (!python) {
-    return { ok: false, status: "MISSING", detail: "python3 was not found on a trusted PATH entry" }
-  }
-  let stdout = ""
-  try {
-    stdout = execFileSync(
-      python,
-      ["-c", PYTHON_PDF_RENDER_SCRIPT, String(dpi), String(maxPages), String(maxPageBytes), String(maxTotalBytes)],
-      {
-        input: buf,
-        encoding: "utf8",
-        timeout: clampBoundedInt(options?.timeoutMs, 20000, 1000, 60000),
-        maxBuffer: 64 * 1024 * 1024,
-        stdio: ["pipe", "pipe", "pipe"],
-        env,
-      },
-    )
-  } catch (err: any) {
-    const stderr = String(err?.stderr ?? "")
-    const out = String(err?.stdout ?? "")
-    if (err?.code === "ETIMEDOUT") {
-      return { ok: false, status: "OUTAGE", detail: "python3 PDF page rendering timed out" }
-    }
-    const detail = stderr.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || cleanPdfDetail(err?.message) || "python3 PDF page rendering failed"
-    const missingDep = /ModuleNotFoundError|No module named|ImportError/i.test(`${stderr}\n${out}`)
-    return { ok: false, status: missingDep ? "MISSING" : "OUTAGE", detail }
-  }
-  const jsonLine = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .findLast(Boolean)
-  let parsed: any
-  try {
-    parsed = JSON.parse(jsonLine ?? "")
-  } catch {
-    return { ok: false, status: "OUTAGE", detail: "python3 returned an unrecognised PDF render payload" }
-  }
-  if (parsed?.ok !== true || !Array.isArray(parsed?.pages)) {
-    const status = parsed?.status === "MISSING" ? "MISSING" : "OUTAGE"
-    return { ok: false, status, detail: cleanPdfDetail(parsed?.detail) || "pypdfium2 could not render PDF pages" }
-  }
-  const decoded = decodeRenderedPdfPages(parsed.pages, maxPages, maxPageBytes, maxTotalBytes)
   if (!decoded.ok) {
     return { ok: false, status: "OUTAGE", detail: decoded.detail }
   }
@@ -1975,6 +2429,50 @@ export function renderPdfPageImages(
     totalBytes: decoded.totalBytes,
     pages: decoded.pages,
   }
+}
+
+/**
+ * Render bounded per-page PNGs for a PDF using trusted `python3` + pypdfium2 +
+ * Pillow (Issue #51). Enforces DPI, page count, per-page byte, and total-byte
+ * caps on both sides of the subprocess boundary.
+ */
+export function renderPdfPageImages(
+  buf: Buffer,
+  options?: {
+    dpi?: number
+    maxPages?: number
+    maxPageBytes?: number
+    maxTotalBytes?: number
+    env?: NodeJS.ProcessEnv
+    timeoutMs?: number
+  },
+): PdfPageRenderResult {
+  const dpi = clampBoundedInt(options?.dpi, DEFAULT_PDF_RENDER_DPI, MIN_PDF_RENDER_DPI, MAX_PDF_RENDER_DPI)
+  const maxPages = clampBoundedInt(options?.maxPages, MAX_PDF_RENDER_PAGES, 1, MAX_PDF_RENDER_PAGES)
+  const maxPageBytes = clampBoundedInt(options?.maxPageBytes, MAX_PDF_PAGE_PNG_BYTES, 1024, MAX_PDF_PAGE_PNG_BYTES)
+  const maxTotalBytes = clampBoundedInt(options?.maxTotalBytes, MAX_PDF_TOTAL_PNG_BYTES, 1024, MAX_PDF_TOTAL_PNG_BYTES)
+  const resolved = resolvePdfPython(options?.env)
+  if (!resolved.ok) return resolved
+  const env = resolved.env
+  const runRes = runPythonPdfSubprocess(
+    resolved.python,
+    [PYTHON_PDF_RENDER_SCRIPT, String(dpi), String(maxPages), String(maxPageBytes), String(maxTotalBytes)],
+    buf,
+    env,
+    clampBoundedInt(options?.timeoutMs, 20000, 1000, 60000),
+    64 * 1024 * 1024,
+    "PDF page rendering",
+  )
+  if (!runRes.ok) return runRes
+  const payloadLine = parsePythonJsonLine(runRes.stdout)
+  if (!payloadLine.ok) {
+    return { ok: false, status: "OUTAGE", detail: "python3 returned an unrecognised PDF render payload" }
+  }
+  const parsed = payloadLine.parsed
+  const checked = checkedPdfPayload(parsed, "pypdfium2 could not render PDF pages")
+  if (!checked.ok) return checked
+  const decoded = decodeRenderedPdfPages(parsed.pages, maxPages, maxPageBytes, maxTotalBytes)
+  return finalizeRenderedPages(parsed, decoded, dpi)
 }
 
 export function ingestDocument(
@@ -2078,21 +2576,42 @@ function splitLargeSection(title: string, body: string): RawSection[] {
   return out
 }
 
+/** Count of leading `#` characters. */
+function countLeadingHashes(line: string): number {
+  let hashes = 0
+  while (hashes < line.length && line[hashes] === "#") hashes++
+  return hashes
+}
+
+/** Markdown `#` heading (levels 1-3) with its cleaned title. */
+function parseMdHeading(line: string): string | null {
+  if (!line.startsWith("#")) return null
+  const hashes = countLeadingHashes(line)
+  if (hashes < 1 || hashes > 3 || (line[hashes] !== " " && line[hashes] !== "\t")) return null
+  const rest = line.slice(hashes).trim()
+  return rest ? cleanDocText(rest, 120) || "Untitled Section" : null
+}
+
 function parseLineHeading(line: string): string | null {
-  if (line.startsWith("#")) {
-    let hashes = 0
-    while (hashes < line.length && line[hashes] === "#") hashes++
-    if (hashes >= 1 && hashes <= 3 && (line[hashes] === " " || line[hashes] === "\t")) {
-      const rest = line.slice(hashes).trim()
-      if (rest) return cleanDocText(rest, 120) || "Untitled Section"
-    }
-  }
+  const mdTitle = parseMdHeading(line)
+  if (mdTitle) return mdTitle
   const trimmed = line.trim()
   const latexMatch = /^\\(?:part|chapter|section|subsection)\*?\{([^}]{1,200})\}/.exec(trimmed)
   if (latexMatch) {
     return cleanDocText(latexMatch[1].trim(), 120) || "Untitled Section"
   }
   return null
+}
+
+/** Paragraph fallback when a document has at most one heading. */
+function splitFallbackSections(trimmed: string): RawSection[] | null {
+  if (trimmed.length <= 1200) return null
+  const paras = trimmed.split(/\n{2,}/).filter((p) => p.trim().length > 0)
+  if (paras.length <= 1) return null
+  return paras.map((p, idx) => ({
+    title: cleanDocText(p.split("\n")[0] || `Section ${idx + 1}`, 80),
+    body: p.trim(),
+  }))
 }
 
 function extractRawSections(trimmed: string): RawSection[] {
@@ -2115,14 +2634,8 @@ function extractRawSections(trimmed: string): RawSection[] {
   const tailBody = currentLines.join("\n").trim()
   if (tailBody) rawSections.push({ title: currentTitle, body: tailBody })
 
-  if (rawSections.length <= 1 && trimmed.length > 1200) {
-    const paras = trimmed.split(/\n{2,}/).filter((p) => p.trim().length > 0)
-    if (paras.length > 1) {
-      return paras.map((p, idx) => ({
-        title: cleanDocText(p.split("\n")[0] || `Section ${idx + 1}`, 80),
-        body: p.trim(),
-      }))
-    }
+  if (rawSections.length <= 1) {
+    return splitFallbackSections(trimmed) ?? rawSections
   }
   return rawSections
 }
@@ -2132,40 +2645,33 @@ function formatGroupTitle(group: RawSection[]): string {
   return cleanDocText(`${group[0].title} … ${(group.at(-1) ?? group[0]).title}`, 120)
 }
 
-function packSizedSections(sizedSections: RawSection[], limit: number): RawSection[] {
-  if (sizedSections.length <= limit) return sizedSections
-  const totalChars = sizedSections.reduce((acc, s) => acc + s.body.length, 0)
-  const targetPerSeg = Math.max(1, Math.floor(totalChars / limit))
-  const packed: RawSection[] = []
-  let curGroup: RawSection[] = []
-  let curLen = 0
+/** Split decision for one section: start a new bucket or append to the current one. */
+function packSectionDecision(args: {
+  curLen: number
+  groupSize: number
+  secLen: number
+  targetPerSeg: number
+  remainingSections: number
+  remainingSlots: number
+}): { split: boolean; nextLen: number } {
+  const { curLen, groupSize, secLen, targetPerSeg, remainingSections, remainingSlots } = args
+  const nextLen = curLen + (groupSize ? 2 : 0) + secLen
+  if (groupSize === 0) return { split: false, nextLen }
+  const mustReserveSlots = remainingSlots > 1 && remainingSections <= remainingSlots - 1
+  const split =
+    mustReserveSlots ||
+    (remainingSlots > 1 && (nextLen > MAX_SEGMENT_CHARS || (curLen >= targetPerSeg && remainingSections >= remainingSlots))) ||
+    nextLen > MAX_SEGMENT_CHARS
+  return { split, nextLen }
+}
 
-  for (let i = 0; i < sizedSections.length; i++) {
-    const sec = sizedSections[i]
-    const remainingSections = sizedSections.length - i
-    const remainingSlots = limit - packed.length
-    const nextLen = curLen + (curGroup.length ? 2 : 0) + sec.body.length
-    const mustReserveSlots = curGroup.length > 0 && remainingSlots > 1 && remainingSections <= remainingSlots - 1
-    const shouldSplit =
-      curGroup.length > 0 &&
-      (mustReserveSlots ||
-        (remainingSlots > 1 && (nextLen > MAX_SEGMENT_CHARS || (curLen >= targetPerSeg && remainingSections >= remainingSlots))) ||
-        nextLen > MAX_SEGMENT_CHARS)
+/** Fuse one packed section into a bucket, capping the body. */
+function pushPackedSection(packed: RawSection[], group: RawSection[]): void {
+  packed.push({ title: formatGroupTitle(group), body: group.map((g) => g.body).join("\n\n").slice(0, MAX_SEGMENT_CHARS) })
+}
 
-    if (shouldSplit) {
-      packed.push({ title: formatGroupTitle(curGroup), body: curGroup.map((g) => g.body).join("\n\n").slice(0, MAX_SEGMENT_CHARS) })
-      curGroup = [sec]
-      curLen = sec.body.length
-    } else {
-      curGroup.push(sec)
-      curLen = nextLen
-    }
-  }
-  if (curGroup.length > 0) {
-    packed.push({ title: formatGroupTitle(curGroup), body: curGroup.map((g) => g.body).join("\n\n").slice(0, MAX_SEGMENT_CHARS) })
-  }
-
-  // Rebalance adjacent buckets within MAX_SEGMENT_CHARS when packed exceeds limit
+/** Merge adjacent buckets while the packed list exceeds the segment limit. */
+function rebalancePackedBuckets(packed: RawSection[], limit: number): void {
   while (packed.length > limit) {
     let mergedIdx = -1
     let bestCombined = Infinity
@@ -2190,6 +2696,42 @@ function packSizedSections(sizedSections: RawSection[], limit: number): RawSecti
       prev.body = `${prev.body}\n\n${last.body}`.slice(0, MAX_SEGMENT_CHARS)
     }
   }
+}
+
+function packSizedSections(sizedSections: RawSection[], limit: number): RawSection[] {
+  if (sizedSections.length <= limit) return sizedSections
+  const totalChars = sizedSections.reduce((acc, s) => acc + s.body.length, 0)
+  const targetPerSeg = Math.max(1, Math.floor(totalChars / limit))
+  const packed: RawSection[] = []
+  let curGroup: RawSection[] = []
+  let curLen = 0
+
+  for (let i = 0; i < sizedSections.length; i++) {
+    const sec = sizedSections[i]
+    const decision = packSectionDecision({
+      curLen,
+      groupSize: curGroup.length,
+      secLen: sec.body.length,
+      targetPerSeg,
+      remainingSections: sizedSections.length - i,
+      remainingSlots: limit - packed.length,
+    })
+    curLen = decision.nextLen
+
+    if (decision.split) {
+      pushPackedSection(packed, curGroup)
+      curGroup = [sec]
+      curLen = sec.body.length
+    } else {
+      curGroup.push(sec)
+    }
+  }
+  if (curGroup.length > 0) {
+    pushPackedSection(packed, curGroup)
+  }
+
+  // Rebalance adjacent buckets within MAX_SEGMENT_CHARS when packed exceeds limit
+  rebalancePackedBuckets(packed, limit)
   return packed
 }
 

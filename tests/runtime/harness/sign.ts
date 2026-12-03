@@ -81,7 +81,7 @@ function isBase64UrlBytes(value: unknown, bytes?: number): boolean {
   return bytes === undefined ? decoded.length > 0 : decoded.length === bytes
 }
 
-export interface ManifestExpectations {
+interface ManifestExpectations {
   readonly version?: number
   readonly handoffAuth?: string
   readonly planAgent?: string | null
@@ -92,6 +92,21 @@ export interface ManifestExpectations {
  * Assert the signed-baseline shape the plan writes: manifest v4, a 128-bit run
  * nonce, the three baseline hashes, signed handoffs, the run key and planAgent.
  */
+function assertManifestHashes(manifest: RunManifest): void {
+  for (const field of ["planHash", "requestHash", "requirementsHash"]) {
+    if (typeof manifest[field] !== "string" || !/^[0-9a-f]{64}$/.test(manifest[field])) {
+      throw new Error(`manifest.${field} is not a sha256 hex digest`)
+    }
+  }
+}
+
+function assertManifestIdentity(manifest: RunManifest, expected: ManifestExpectations): void {
+  if (typeof manifest.runKeyId !== "string" || manifest.runKeyId === "") throw new Error("manifest.runKeyId is missing")
+  if (!isBase64UrlBytes(manifest.runNonce, 16)) throw new Error("manifest.runNonce is not 128 bits of base64url")
+  const handoffAuth = expected.handoffAuth ?? "signed"
+  if (manifest.handoffAuth !== handoffAuth) throw new Error(`manifest.handoffAuth is ${manifest.handoffAuth}, expected ${handoffAuth}`)
+}
+
 export function assertSignedManifest(
   project: Project,
   runId: string,
@@ -102,22 +117,15 @@ export function assertSignedManifest(
   const version = expected.version ?? 5
   if (manifest.version !== version) throw new Error(`manifest.version is ${manifest.version}, expected ${version}`)
   if (manifest.integrityMode === undefined) throw new Error("manifest.integrityMode is missing")
-  if (typeof manifest.runKeyId !== "string" || manifest.runKeyId === "") throw new Error("manifest.runKeyId is missing")
-  if (!isBase64UrlBytes(manifest.runNonce, 16)) throw new Error("manifest.runNonce is not 128 bits of base64url")
-  for (const field of ["planHash", "requestHash", "requirementsHash"]) {
-    if (typeof manifest[field] !== "string" || !/^[0-9a-f]{64}$/.test(manifest[field])) {
-      throw new Error(`manifest.${field} is not a sha256 hex digest`)
-    }
-  }
-  const handoffAuth = expected.handoffAuth ?? "signed"
-  if (manifest.handoffAuth !== handoffAuth) throw new Error(`manifest.handoffAuth is ${manifest.handoffAuth}, expected ${handoffAuth}`)
+  assertManifestIdentity(manifest, expected)
+  assertManifestHashes(manifest)
   if (expected.planAgent !== undefined && manifest.planAgent !== expected.planAgent) {
     throw new Error(`manifest.planAgent is ${manifest.planAgent}, expected ${expected.planAgent}`)
   }
   if (expected.requiredProvenance !== undefined && manifest.requiredProvenance !== expected.requiredProvenance) {
     throw new Error(`manifest.requiredProvenance is ${manifest.requiredProvenance}, expected ${expected.requiredProvenance}`)
   }
-  if (!manifest._auth || manifest._auth.v !== 1) throw new Error("manifest._auth envelope is missing")
+  if (manifest._auth?.v !== 1) throw new Error("manifest._auth envelope is missing")
   return manifest
 }
 
@@ -136,7 +144,7 @@ export function assertManifestStable(before: RunManifest, after: RunManifest | u
 // Prompt approvals (the `approve sign` producer)
 // ---------------------------------------------------------------------------
 
-export interface ApprovalKeys {
+interface ApprovalKeys {
   readonly publicKey: string
   readonly privateKey: string
   readonly keyId: string
@@ -193,7 +201,7 @@ async function approvalFormat() {
   return import(pathToFileURL(join(PLUGIN_DIR, "approval-format.mjs")).href)
 }
 
-export interface SignDraftOptions {
+interface SignDraftOptions {
   readonly keys?: ApprovalKeys
   readonly approver?: string
   readonly trustLevel?: "human-approved" | "ci-attested"
@@ -201,7 +209,7 @@ export interface SignDraftOptions {
   readonly now?: number
 }
 
-export interface SignedApproval {
+interface SignedApproval {
   readonly artifact: any
   readonly path: string
   readonly payload: any
@@ -242,7 +250,7 @@ export async function signDraftApproval(
   return { artifact, path: written.path, payload, dir }
 }
 
-export interface HmacApprovalOptions {
+interface HmacApprovalOptions {
   readonly approver?: string
   readonly trustLevel?: "human-approved" | "ci-attested"
   readonly key?: string

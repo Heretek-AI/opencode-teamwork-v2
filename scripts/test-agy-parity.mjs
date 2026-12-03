@@ -11,35 +11,32 @@
 
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto"
+import { createHash, generateKeyPairSync } from "node:crypto"
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { deflateSync } from "node:zlib"
 
 import { registerTool } from "./tool-registry.mjs"
+import { compareStrings } from "./test-helpers.mjs"
 import { collectSecurityReport } from "../lib/security.mjs"
 import { verifyRun } from "../lib/verify.mjs"
 import { TEAM_AGENTS } from "../lib/team.mjs"
 import pluginDefault, { COMMANDS } from "../plugins/opencode-teamwork/index.ts"
 import { registerTeamworkTools, registerTeamworkHooks } from "../plugins/opencode-teamwork/tools.ts"
-import { createAuthContext } from "../plugins/opencode-teamwork/auth.ts"
 import { refreshRunBriefing } from "../plugins/opencode-teamwork/briefing.ts"
-import { probeLemmaToolchain } from "../plugins/opencode-teamwork/lemma.ts"
 import { evaluateStrictGate, renderGateStatus } from "../plugins/opencode-teamwork/strict.ts"
 import { setWriteAnomalyAuditPathForTest, resolveTrustedExecutable } from "../plugins/opencode-teamwork/safe-fs.mjs"
 
@@ -132,7 +129,7 @@ function loadNodeSqlite() {
 function sqlLiteral(value) {
   if (value === null || value === undefined) return "NULL"
   if (typeof value === "number") return String(value)
-  return `'${String(value).replace(/'/g, "''")}'`
+  return `'${String(value).replaceAll("'", "''")}'`
 }
 
 async function createSessionDb(dbPath, rows) {
@@ -286,7 +283,7 @@ async function makeHarness(root, options = {}) {
 }
 
 function makePdfBuffer(textContent) {
-  const escaped = String(textContent).replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)")
+  const escaped = String(textContent).replaceAll("\\", String.raw`\\`).replaceAll("(", String.raw`\(`).replaceAll(")", String.raw`\)`)
   const streamBody = escaped ? `BT /F1 12 Tf 72 720 Td (${escaped}) Tj ET` : ""
   const compressed = deflateSync(Buffer.from(streamBody, "utf8"))
   const parts = [
@@ -377,7 +374,7 @@ async function invokeFollowUpAppend(tools, sessionId, message, callCtx) {
   // Check dedicated follow-up / append tools first
   const candidateToolNames = Object.keys(tools)
     .filter((k) => /^teamwork_.*(append|follow|request)/i.test(k) && k !== "teamwork_route")
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .sort(compareStrings)
   for (const name of candidateToolNames) {
     const tool = tools[name]
     const props = tool?.input?.["~standard"]?.jsonSchema?.input?.({ target: "draft-2020-12" })?.properties ?? {}
@@ -405,36 +402,23 @@ async function invokeFollowUpAppend(tools, sessionId, message, callCtx) {
 }
 
 // Helper to create a signed/complete run up to verify/victory or final_verify
-async function setupCodingRunToPass(tools, root, sessionId, opts = {}) {
-  const topology = opts.topology ?? "iterative-coding"
-  const verification = opts.verification ?? "standard"
-  const integrityMode = opts.integrityMode ?? "development"
-  const requireHandoffs = opts.requireHandoffs ?? "required"
-  const victoryAudit = opts.victoryAudit ?? "required"
-  const taskId = opts.taskId ?? "t1"
-  const draftDir = join(root, ".opencode", "teamwork", sessionId)
-  if (!opts.skipInterview) {
-    mkdirSync(draftDir, { recursive: true })
-    writeFileSync(join(draftDir, "prompt_draft.md"), opts.draftText ?? "# Spec\n\nImplement parser fix.\n")
+function codingPlanInput(sessionId, o) {
+  return {
+    sessionId,
+    topology: o.topology ?? "iterative-coding",
+    request: o.request ?? "Fix parser off-by-one bug",
+    integrityMode: o.integrityMode ?? "development",
+    verification: o.verification ?? "standard",
+    requireHandoffs: o.requireHandoffs ?? "required",
+    victoryAudit: o.victoryAudit ?? "required",
+    ...(o.victorySkipReason ? { victorySkipReason: o.victorySkipReason } : {}),
+    ...(o.skipInterview ? { skipInterview: true } : {}),
+    requirements: o.requirements ?? [{ id: "R1", text: "Fix parser off-by-one bug" }],
+    tasks: [{ id: o.taskId ?? "t1", ...(o.maxRounds ? { maxRounds: o.maxRounds } : {}) }],
   }
-  const planRes = await tools.teamwork_plan.execute(
-    {
-      sessionId,
-      topology,
-      request: opts.request ?? "Fix parser off-by-one bug",
-      integrityMode,
-      verification,
-      requireHandoffs,
-      victoryAudit,
-      ...(opts.victorySkipReason ? { victorySkipReason: opts.victorySkipReason } : {}),
-      ...(opts.skipInterview ? { skipInterview: true } : {}),
-      requirements: opts.requirements ?? [{ id: "R1", text: "Fix parser off-by-one bug" }],
-      tasks: [{ id: taskId, ...(opts.maxRounds ? { maxRounds: opts.maxRounds } : {}) }],
-    },
-    { sessionID: "ses_sentinel" },
-  )
-  assert(!String(planRes.content).startsWith("refused:"), `plan failed unexpectedly: ${planRes.content}`)
+}
 
+async function driveTaskToPass(tools, sessionId, taskId, requireHandoffs) {
   const next1 = await tools.teamwork_next.execute({ sessionId }, { sessionID: "ses_sentinel" })
   const fence1 = next1.readyForWorker?.[0]?.fence
   await tools.teamwork_task_update.execute(
@@ -451,6 +435,59 @@ async function setupCodingRunToPass(tools, root, sessionId, opts = {}) {
   await tools.teamwork_task_update.execute({ sessionId, taskId, status: "verifier_active" }, { sessionID: "ses_sentinel" })
   const rep = await tools.teamwork_report.execute(makePassReportInput(sessionId, taskId), { sessionID: "ses_verifier" })
   assert(!String(rep.content).startsWith("refused:"), `report failed: ${rep.content}`)
+}
+
+async function closeCodingRun(tools, sessionId, requireHandoffs, victoryAudit) {
+  const sec = await tools.teamwork_security_audit.execute(
+    { sessionId, status: "PASS", findings: [], summary: "Clean." },
+    { sessionID: "ses_auditor" },
+  )
+  assert.equal(sec.status, "PASS", `security audit failed: ${sec.content}`)
+
+  if (victoryAudit === "required") {
+    const vic = await tools.teamwork_victory_audit.execute(
+      {
+        sessionId,
+        verdict: "VICTORY CONFIRMED",
+        requirements: [{ id: "R1", met: true, evidence: "Tests passed." }],
+        summary: makeThreePhaseVictorySummary("VICTORY CONFIRMED"),
+      },
+      { sessionID: "ses_victory" },
+    )
+    assert(!String(vic.content).startsWith("refused:"), `victory audit failed: ${vic.content}`)
+    if (requireHandoffs === "required") {
+      const vh = await tools.teamwork_handoff.execute(makeHandoffInput(sessionId, undefined, "VICTORY CONFIRMED."), {
+        sessionID: "ses_victory",
+      })
+      assert(!String(vh.content).startsWith("refused:"), `victory handoff failed: ${vh.content}`)
+    }
+  }
+  if (requireHandoffs === "required") {
+    const sh = await tools.teamwork_handoff.execute(makeHandoffInput(sessionId, undefined, "Run complete."), {
+      sessionID: "ses_sentinel",
+    })
+    assert(!String(sh.content).startsWith("refused:"), `sentinel handoff failed: ${sh.content}`)
+  }
+}
+
+async function setupCodingRunToPass(tools, root, sessionId, opts = {}) {
+  const requireHandoffs = opts.requireHandoffs ?? "required"
+  const victoryAudit = opts.victoryAudit ?? "required"
+  const taskId = opts.taskId ?? "t1"
+  if (!opts.skipInterview) {
+    const draftDir = join(root, ".opencode", "teamwork", sessionId)
+    mkdirSync(draftDir, { recursive: true })
+    writeFileSync(join(draftDir, "prompt_draft.md"), opts.draftText ?? "# Spec\n\nImplement parser fix.\n")
+  }
+  const planRes = await tools.teamwork_plan.execute(codingPlanInput(sessionId, opts), { sessionID: "ses_sentinel" })
+  assert(!String(planRes.content).startsWith("refused:"), `plan failed unexpectedly: ${planRes.content}`)
+
+  await driveTaskToPass(tools, sessionId, taskId, requireHandoffs)
+  await sealTaskAsPass(tools, sessionId, taskId, requireHandoffs, opts.verification ?? "standard")
+  await closeCodingRun(tools, sessionId, requireHandoffs, victoryAudit)
+}
+
+async function sealTaskAsPass(tools, sessionId, taskId, requireHandoffs, verification) {
   if (requireHandoffs === "required") {
     const vh = await tools.teamwork_handoff.execute(makeHandoffInput(sessionId, taskId, "Verified PASS."), {
       sessionID: "ses_verifier",
@@ -498,37 +535,6 @@ async function setupCodingRunToPass(tools, root, sessionId, opts = {}) {
         sessionID: "ses_auditor",
       })
     }
-  }
-
-  const sec = await tools.teamwork_security_audit.execute(
-    { sessionId, status: "PASS", findings: [], summary: "Clean." },
-    { sessionID: "ses_auditor" },
-  )
-  assert.equal(sec.status, "PASS", `security audit failed: ${sec.content}`)
-
-  if (victoryAudit === "required") {
-    const vic = await tools.teamwork_victory_audit.execute(
-      {
-        sessionId,
-        verdict: "VICTORY CONFIRMED",
-        requirements: [{ id: "R1", met: true, evidence: "Tests passed." }],
-        summary: makeThreePhaseVictorySummary("VICTORY CONFIRMED"),
-      },
-      { sessionID: "ses_victory" },
-    )
-    assert(!String(vic.content).startsWith("refused:"), `victory audit failed: ${vic.content}`)
-    if (requireHandoffs === "required") {
-      const vh = await tools.teamwork_handoff.execute(makeHandoffInput(sessionId, undefined, "VICTORY CONFIRMED."), {
-        sessionID: "ses_victory",
-      })
-      assert(!String(vh.content).startsWith("refused:"), `victory handoff failed: ${vh.content}`)
-    }
-  }
-  if (requireHandoffs === "required") {
-    const sh = await tools.teamwork_handoff.execute(makeHandoffInput(sessionId, undefined, "Run complete."), {
-      sessionID: "ses_sentinel",
-    })
-    assert(!String(sh.content).startsWith("refused:"), `sentinel handoff failed: ${sh.content}`)
   }
 }
 
@@ -748,7 +754,7 @@ addCase({
       rmSync(join(runDir, "handoffs"), { recursive: true, force: true })
       const vr = await verifyRun({ runDir, allowUnsigned: true })
       const hc = vr.checks.find((c) => c.id.startsWith("handoff"))
-      assert.ok(hc && hc.status === "fail", `expected handoff failure, got: ${JSON.stringify(vr.checks)}`)
+      assert.ok(hc?.status === "fail", `expected handoff failure, got: ${JSON.stringify(vr.checks)}`)
     }),
 })
 
@@ -3473,7 +3479,7 @@ addCase({
         entries: [{ taskId: "t|1", agent: "team/worker", path: "h.md", sha256: "abc" }],
       },
     })
-    assert.ok(md.includes("t\\|1"), `expected escaped pipe in GATE_STATUS.md:\n${md}`)
+    assert.ok(md.includes(String.raw`t\|1`), `expected escaped pipe in GATE_STATUS.md:\n${md}`)
   },
 })
 

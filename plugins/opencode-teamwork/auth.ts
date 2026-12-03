@@ -60,14 +60,13 @@ import {
   payloadDigest,
   approvalKeyIdFromPublicKey,
   sha256Hex,
-  signerApprovalSignatureInput,
   witnessSignatureInput,
 } from "./approval-format.mjs"
 
 export { canonicalJson, payloadDigest, sha256Hex }
 
 const AUTH_ALG = "hmac-sha256"
-export type AuthAlg = typeof AUTH_ALG | typeof AUTH_ED25519
+type AuthAlg = typeof AUTH_ALG | typeof AUTH_ED25519
 export const KEY_RING_STORAGE_KEY = "auth/key/ring"
 export const ENV_KEY = "OPENCODE_TEAMWORK_HMAC_KEY"
 export const ENV_KEY_ID = "OPENCODE_TEAMWORK_HMAC_KEY_ID"
@@ -103,7 +102,7 @@ const KEY_RING_MAX_KEYS = 3
 const DEFAULT_TIMEOUT_MS = 5000
 const MAX_TIMEOUT_MS = 60000
 
-export type AuthFailureCode =
+type AuthFailureCode =
   | "AUTH_UNAVAILABLE"
   | "AUTH_KEY_CORRUPT"
   | "AUTH_MISSING"
@@ -175,14 +174,14 @@ interface KeyRing {
   keys: KeyRecord[]
 }
 
-export interface StorageLike {
-  get(key: string): unknown | Promise<unknown>
-  set(key: string, value: unknown): unknown | Promise<unknown>
-  remove?(key: string): unknown | Promise<unknown>
-  scan?(...args: unknown[]): unknown | Promise<unknown>
+interface StorageLike {
+  get(key: string): unknown
+  set(key: string, value: unknown): unknown
+  remove?(key: string): unknown
+  scan?(...args: unknown[]): unknown
 }
 
-export type AuthResult<T> = ({ ok: true } & T) | { ok: false; failure: AuthFailure }
+type AuthResult<T> = ({ ok: true } & T) | { ok: false; failure: AuthFailure }
 
 export class AuthError extends Error {
   readonly failure: AuthFailure
@@ -582,12 +581,15 @@ function resolveWitness(env: Record<string, string | undefined>): WitnessConfig 
     return undefined
   }
   const command = commandPath(raw)
-  const base =
-    command
-      ? { kind: "command" as const, target: command, timeoutMs: timeoutFromEnv(env, ENV_WITNESS_TIMEOUT_MS) }
-      : raw.startsWith("http://") || raw.startsWith("https://")
-        ? { kind: "http" as const, target: raw, timeoutMs: timeoutFromEnv(env, ENV_WITNESS_TIMEOUT_MS) }
-        : undefined
+  let base:
+    | { kind: "command"; target: string; timeoutMs: number }
+    | { kind: "http"; target: string; timeoutMs: number }
+    | undefined
+  if (command) {
+    base = { kind: "command" as const, target: command, timeoutMs: timeoutFromEnv(env, ENV_WITNESS_TIMEOUT_MS) }
+  } else if (raw.startsWith("http://") || raw.startsWith("https://")) {
+    base = { kind: "http" as const, target: raw, timeoutMs: timeoutFromEnv(env, ENV_WITNESS_TIMEOUT_MS) }
+  }
   if (!base) {
     throw new AuthError({
       code: "AUTH_WITNESS_UNAVAILABLE",
@@ -648,7 +650,8 @@ function spawnJson(
       if (settled) return
       const out = Buffer.concat(chunks).toString("utf8")
       if (code !== 0) {
-        fail(`${command} exited ${String(code)}${stderr.trim() ? `: ${stderr.trim().slice(0, 200)}` : ""}`)
+        const detail = stderr.trim() ? `: ${stderr.trim().slice(0, 200)}` : ""
+        fail(`${command} exited ${String(code)}${detail}`)
         return
       }
       let parsed: any
@@ -714,7 +717,7 @@ async function httpWitness(target: string, request: unknown, timeoutMs: number):
 // Auth context
 // ---------------------------------------------------------------------------
 
-export interface ArtifactCheck {
+interface ArtifactCheck {
   status: "signed" | "unsigned" | "unknown"
   auth?: AuthEnvelope
   keyId?: string
@@ -732,14 +735,14 @@ export interface ArtifactCheck {
  *                    (AUTH_INVALID).
  *   * `unknown`    — storage is unavailable; cannot tell.
  */
-export interface WitnessCheck {
+interface WitnessCheck {
   status: "verified" | "unverified" | "missing" | "invalid" | "unknown"
   failure?: AuthFailure
   keyId?: string
   at?: string
 }
 
-export interface SignOptions {
+interface SignOptions {
   /** Per-run nonce. Required for ed25519 run artifacts. */
   nonce?: string
   /** Pin verification to this key id (a signed run's `runKeyId`). */
@@ -968,8 +971,7 @@ export function createAuthContext(storage: StorageLike | undefined, env: Record<
     if (
       response?.alg !== AUTH_ED25519 ||
       response?.keyId !== external.keyId ||
-      !sig ||
-      sig.length !== 64
+      sig?.length !== 64
     ) {
       throw new AuthError({
         code: "AUTH_SIGNER_UNAVAILABLE",
@@ -1177,7 +1179,7 @@ export function createAuthContext(storage: StorageLike | undefined, env: Record<
       return fail("AUTH_INVALID", "an ed25519 _auth envelope requires a nonce")
     }
     const sig = decodeBase64Url(auth.sig)
-    if (!sig || sig.length !== 64) return fail("AUTH_INVALID", "_auth.sig is not a 64-byte base64url Ed25519 signature")
+    if (sig?.length !== 64) return fail("AUTH_INVALID", "_auth.sig is not a 64-byte base64url Ed25519 signature")
     const publicKey = await resolveEd25519Public(auth.keyId)
     if (!publicKey) {
       return fail("AUTH_UNKNOWN_KEY", `_auth.keyId ${auth.keyId} has no configured Ed25519 public key`)
@@ -1295,8 +1297,7 @@ export function createAuthContext(storage: StorageLike | undefined, env: Record<
       if (
         response?.alg !== AUTH_ED25519 ||
         response?.keyId !== config.keyId ||
-        !sig ||
-        sig.length !== 64
+        sig?.length !== 64
       ) {
         throw new AuthError({
           code: "AUTH_WITNESS_UNAVAILABLE",
@@ -1604,7 +1605,7 @@ export function createAuthContext(storage: StorageLike | undefined, env: Record<
       }
     }
     const sig = decodeBase64Url(value.sig)
-    if (!sig || sig.length !== 64) {
+    if (sig?.length !== 64) {
       return {
         status: "invalid",
         failure: { code: "AUTH_INVALID", message: `the witness receipt for ${relPath} has no 64-byte signature` },

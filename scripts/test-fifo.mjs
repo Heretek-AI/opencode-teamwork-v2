@@ -33,7 +33,7 @@ export function runFifoProbe({ root, session, moduleUrl, importNames, assertionL
     encoding: "utf8",
     timeout: 15000,
   })
-  if (res.error && res.error.code === "ETIMEDOUT") assert.fail(timeoutMessage)
+  if (res.error?.code === "ETIMEDOUT") assert.fail(timeoutMessage)
   assert.strictEqual(res.status, 0, `${failureLabel} failed (status ${res.status}): ${res.stderr || ""}`)
   assert(/REFUSED|SKIP/.test(res.stdout || ""), `FIFO child must report REFUSED or SKIP: ${res.stdout || ""}`)
 }

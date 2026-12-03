@@ -142,7 +142,7 @@ export function fdWithin(runReal, fd) {
 
 function sanitize(message) {
   return String(message === undefined || message === null ? "" : message)
-    .replace(/[\r\n\t\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
     .slice(0, 80)
 }
 
@@ -156,10 +156,10 @@ function notRegular(file) {
 
 /** Map an open/read error to the shared result vocabulary (never throws). */
 function mapError(err, file) {
-  const code = err && err.code
+  const code = err?.code
   if (code === "ENOENT") return { status: "absent" }
   if (code === "ELOOP" || code === "EMLINK") return notRegular(file)
-  return refused("unreadable", `refused: cannot read "${basename(file)}" (${sanitize(err && err.message)})`)
+  return refused("unreadable", `refused: cannot read "${basename(file)}" (${sanitize(err?.message)})`)
 }
 
 /**
@@ -200,7 +200,7 @@ function readOpened(file, maxBytes, runReal) {
       try {
         n = readSync(fd, buf, total, cap - total, null)
       } catch (err) {
-        if (err && err.code === "EINTR") continue
+        if (err?.code === "EINTR") continue
         throw err // EAGAIN and everything else fail closed
       }
       if (n === 0) break
@@ -652,6 +652,12 @@ function maxIncidentFiles() {
 }
 
 function buildIncidentManifest(record) {
+  let intendedBytes = null
+  if (Number.isFinite(record.intendedBytes)) {
+    intendedBytes = record.intendedBytes
+  } else if (Number.isFinite(record.bytesWritten)) {
+    intendedBytes = record.bytesWritten
+  }
   return {
     v: 1,
     id: record.id ?? `${Date.now()}-${randomBytes(6).toString("hex")}`,
@@ -667,11 +673,7 @@ function buildIncidentManifest(record) {
     pinnedIdentity: record.pinnedIdentity ?? null,
     observedIdentity: record.observedIdentity ?? null,
     intendedDigest: record.intendedDigest ?? record.intendedSha256 ?? null,
-    intendedBytes: Number.isFinite(record.intendedBytes)
-      ? record.intendedBytes
-      : Number.isFinite(record.bytesWritten)
-        ? record.bytesWritten
-        : null,
+    intendedBytes,
     tempName: record.tempName ?? (typeof record.tempPath === "string" ? basename(record.tempPath) : null),
     detail: record.detail ?? null,
     rollbackAttempted: false,
@@ -679,12 +681,19 @@ function buildIncidentManifest(record) {
   }
 }
 
+/** Ordering for manifest file names (also reused for anomaly records). */
+function compareNames(a, b) {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
+
 function pruneIncidentDir(dir) {
   try {
     const cap = maxIncidentFiles()
     const files = readdirSync(dir)
       .filter((name) => name.endsWith(".json") && !name.startsWith("."))
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .sort(compareNames)
     if (files.length <= cap) return
     const excess = files.length - cap
     for (let i = 0; i < excess; i++) {
@@ -732,7 +741,7 @@ export function listContainmentIncidents(run, options = {}) {
   try {
     files = readdirSync(dir)
       .filter((name) => name.endsWith(".json") && !name.startsWith("."))
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .sort(compareNames)
   } catch {
     return out
   }
@@ -878,7 +887,7 @@ export function writeAnomaliesForRun(run, options = {}) {
     })
   }
   const committedIntents = new Set(
-    all.filter((r) => r && r.event === "write_commit" && typeof r.intentId === "string").map((r) => r.intentId),
+    all.filter((r) => r?.event === "write_commit" && typeof r.intentId === "string").map((r) => r.intentId),
   )
   const seen = new Set()
   const out = []
@@ -909,11 +918,7 @@ export function writeAnomaliesForRun(run, options = {}) {
     seen.add(key)
     out.push({ ...record, acknowledged: acknowledgedAt(record) })
   }
-  out.sort((a, b) => {
-    const left = String(a.at)
-    const right = String(b.at)
-    return left < right ? -1 : left > right ? 1 : 0
-  })
+  out.sort((a, b) => compareNames(String(a.at), String(b.at)))
   return out
 }
 
@@ -1494,21 +1499,28 @@ function pinOrThrow(run, relPath, create, mode) {
   return pin
 }
 
+/** Run `fn` with the pinned parent descriptor; the descriptor is always closed. */
+function withPinnedParent(run, relPath, create, mode, fn) {
+  const pin = pinOrThrow(run, relPath, create, mode)
+  try {
+    return fn(pin)
+  } finally {
+    try {
+      closeSync(pin.dirFd)
+    } catch {}
+  }
+}
+
 /** Atomic write of `content` to `run/relPath` with pinned-fd containment. */
 export function writeFileAtomicWithin(run, relPath, content, options = {}) {
   assertPinnedWritePolicy(run, options)
   noteTraversalModeForRun(run)
   const mode = options.mode ?? currentTraversalMode()
   if (mode === "detective") return writeFileAtomicDetective(run, relPath, content, options)
-  const pin = pinOrThrow(run, relPath, options.createDirs !== false, mode)
-  try {
+  return withPinnedParent(run, relPath, options.createDirs !== false, mode, (pin) => {
     const out = writeFileAtomicAt(pin.dirFd, pin.name, content, { ...options, run })
     return { ...out, path: resolve(run, relPath) }
-  } finally {
-    try {
-      closeSync(pin.dirFd)
-    } catch {}
-  }
+  })
 }
 
 /** Write `run/relPath` once. `EEXIST` is propagated to the caller. */
@@ -1517,15 +1529,10 @@ export function writeOnceWithin(run, relPath, content, options = {}) {
   noteTraversalModeForRun(run)
   const mode = options.mode ?? currentTraversalMode()
   if (mode === "detective") return writeOnceDetective(run, relPath, content, options)
-  const pin = pinOrThrow(run, relPath, options.createDirs !== false, mode)
-  try {
+  return withPinnedParent(run, relPath, options.createDirs !== false, mode, (pin) => {
     const out = writeOnceAt(pin.dirFd, pin.name, content, { ...options, run })
     return { ...out, path: resolve(run, relPath) }
-  } finally {
-    try {
-      closeSync(pin.dirFd)
-    } catch {}
-  }
+  })
 }
 
 /** Create `run/relPath` only if absent; `EEXIST` is a no-op. */
@@ -1534,15 +1541,10 @@ export function touchWithin(run, relPath, content, options = {}) {
   noteTraversalModeForRun(run)
   const mode = options.mode ?? currentTraversalMode()
   if (mode === "detective") return touchDetective(run, relPath, content, options)
-  const pin = pinOrThrow(run, relPath, options.createDirs !== false, mode)
-  try {
+  return withPinnedParent(run, relPath, options.createDirs !== false, mode, (pin) => {
     const out = touchAt(pin.dirFd, pin.name, content, { ...options, run })
     return { ...out, path: resolve(run, relPath) }
-  } finally {
-    try {
-      closeSync(pin.dirFd)
-    } catch {}
-  }
+  })
 }
 
 /**
@@ -1555,15 +1557,10 @@ export function appendLineWithin(run, relPath, buildLineFromFd, options = {}) {
   noteTraversalModeForRun(run)
   const mode = options.mode ?? currentTraversalMode()
   if (mode === "detective") return appendLineDetective(run, relPath, buildLineFromFd, options)
-  const pin = pinOrThrow(run, relPath, true, mode)
-  try {
+  return withPinnedParent(run, relPath, true, mode, (pin) => {
     const out = appendLineAt(pin.dirFd, pin.name, buildLineFromFd, { ...options, run })
     return { ...out, path: resolve(run, relPath) }
-  } finally {
-    try {
-      closeSync(pin.dirFd)
-    } catch {}
-  }
+  })
 }
 
 /** Remove `run/relPath` through a pinned parent (best-effort ENOENT). */
@@ -1614,14 +1611,7 @@ export function unlinkWithin(run, relPath, options = {}) {
     return true
   }
   if (mode !== "pinned") return false
-  const pin = pinOrThrow(run, relPath, false, mode)
-  try {
-    return unlinkAt(pin.dirFd, pin.name)
-  } finally {
-    try {
-      closeSync(pin.dirFd)
-    } catch {}
-  }
+  return withPinnedParent(run, relPath, false, mode, (pin) => unlinkAt(pin.dirFd, pin.name))
 }
 
 /**
@@ -1719,7 +1709,13 @@ let darwinRootFdCheckOverride = null
 
 /** Test seam: run the darwin run-root fd identity check on any host. */
 export function setDarwinRootFdCheckForTest(enabled) {
-  darwinRootFdCheckOverride = enabled === true ? true : enabled === false ? false : null
+  if (enabled === true) {
+    darwinRootFdCheckOverride = true
+  } else if (enabled === false) {
+    darwinRootFdCheckOverride = false
+  } else {
+    darwinRootFdCheckOverride = null
+  }
 }
 
 function identityPair(stat, label) {
@@ -2174,8 +2170,6 @@ function writeOnceDetective(run, relPath, content, options) {
     fd = null
     detectivePostCheck(target, recorded)
     return { status: "ok", bytes: data.length, name: target.name, path: target.dest }
-  } catch (err) {
-    throw err
   } finally {
     if (fd !== null) {
       try {
