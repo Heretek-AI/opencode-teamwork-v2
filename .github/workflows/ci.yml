@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # L1/L2: the real plugin inside the real OpenCode 2.4.1 runtime, with no model
+  # L1/L2: the real plugin inside the real OpenCode 2.4.4 runtime, with no model
   # call and no network at test time. Dependencies are pinned in
   # tests/runtime/package.json; the root package stays dependency-free.
   #
@@ -37,12 +37,10 @@ jobs:
         working-directory: tests/runtime
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Install the pinned OpenCode 2.4.1 CLI
+      - name: Install the pinned OpenCode 2.4.4 CLI
         # The pinned host CLI needs its own postinstall to materialize the
         # tested binary. This is a dev-only CI tool, not a package dependency.
-        # Bun is already pinned above; --trust runs that postinstall while the
-        # exact CLI version stays pinned on the command line.
-        run: bun add --global --trust @opencode/cli@2.4.1
+        run: npm install --global --no-audit --no-fund @opencode/cli@2.4.4 # NOSONAR (S6505): required postinstall for the pinned dev-only host CLI
 
       # The harness looks up `opencode` with `which`; OPENCODE_BIN is the
       # harness's explicit override when a global bin directory is not on PATH.
@@ -54,7 +52,7 @@ jobs:
             bin="$(npm prefix -g)/bin/opencode"
           fi
           if [ ! -x "$bin" ]; then
-            echo "::error::opencode is not executable after installing @opencode/cli@2.4.1"
+            echo "::error::opencode is not executable after installing @opencode/cli@2.4.4"
             exit 1
           fi
           echo "OPENCODE_BIN=$bin" >> "$GITHUB_ENV"
@@ -62,9 +60,9 @@ jobs:
           version="$("$bin" --version | head -n 1)"
           echo "opencode --version: $version"
           case "$version" in
-            "opencode v2.4.1"|"2.4.1") ;;
+            "opencode v2.4.4"|"2.4.4") ;;
             *)
-              echo "::error::expected OpenCode 2.4.1, got: $version"
+              echo "::error::expected OpenCode 2.4.4, got: $version"
               exit 1
               ;;
           esac
@@ -84,7 +82,7 @@ jobs:
           skip="$(grep -E '^[[:space:]]+[0-9]+ skip$' "$log" | tail -n 1 | awk '{print $1}')"
           fail="$(grep -E '^[[:space:]]+[0-9]+ fail$' "$log" | tail -n 1 | awk '{print $1}')"
           echo "runtime summary: pass=${pass:-?} skip=${skip:-?} fail=${fail:-?}"
-          test "$pass" = "119" || { echo "::error::expected 119 passing runtime specs, got ${pass:-none}"; exit 1; }
+          test "$pass" = "120" || { echo "::error::expected 120 passing runtime specs, got ${pass:-none}"; exit 1; }
           test "$skip" = "1" || { echo "::error::expected exactly 1 skip (L4 live), got ${skip:-none}"; exit 1; }
           test "$fail" = "0" || { echo "::error::runtime specs failed"; exit 1; }
           if grep -q '2 skip' "$log"; then

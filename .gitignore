@@ -12,6 +12,11 @@ dist/
 .opencode/
 .vscode/
 .swarm/
+.fallow/
+.lane/
+.ruff_cache/
+opencode/
+HANDOFF.md
 
 # local reverse-engineering scratch data
 .re-scratch/

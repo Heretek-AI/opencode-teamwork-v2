@@ -7,7 +7,7 @@
 //   * Default export is now an object definition `{ id, setup }` instead of the
 //     V1 async plugin function returning a `config` hook.
 //   * Agent registration moved OUT of the plugin. The V2 AgentEditor has no
-//     `add`, so plugins cannot create agents. The 15 `team/*` agents are
+//     `add`, so plugins cannot create agents. The 14 `team/*` agents are
 //     installed as markdown files under ~/.config/opencode/agents/team/.
 //   * Commands are still registered by the plugin, via ctx.command.transform,
 //     which is the V2 replacement for the V1 `config` hook's command injection.
@@ -91,102 +91,6 @@ Save the spec to \`.opencode/teamwork/<session-id>/prompt_draft.md\`.
 When the spec is approved by the user, they can run \`/teamwork <session-id>\` to dispatch the Sentinel.
 
 If the user just wants speed, tell them: "Run \`/teamwork\` with your prompt. The Sentinel will ask the same 9 questions in compressed form. The wizard is the right tool for multi-hour / multi-day problems."`,
-  },
-  {
-    name: "team-orchestrate",
-    description:
-      "Legacy v1 orchestrator loop. Use /teamwork (sentinel) for new runs. This is the original propose/falsify/synthesize/verify loop without DAG, worktrees, or cost tracking.",
-    agent: "team/orchestrator",
-    template: `$ARGUMENTS
-
-You are the legacy v1 orchestrator. The user has explicitly requested the v1 loop (or is running a project that hasn't migrated to v2).
-
-Follow the v1 run loop:
-
-1. Scout first.
-2. Propose 3-5 candidates in parallel.
-3. Falsify each one. Mandatory.
-4. Synthesize (unless iterative-coding).
-5. Verify.
-6. If FAIL, log a pitfall and re-propose.
-7. Present the final artifact at \`.opencode/teamwork/<session-id>/final.md\`.
-
-If you want the v2 features (DAG engine, git worktrees per agent, typed artifact bus, cost tracking, prompt-crafter wizard), use \`/teamwork\` instead.`,
-  },
-  {
-    name: "team-propose",
-    description:
-      "Legacy v1 command; prefer /teamwork for new runs. Run only the propose step. Generates N candidate solutions in parallel and writes them under .opencode/teamwork/. Use when you want to inspect raw candidates before the falsifier step.",
-    agent: "team/orchestrator",
-    template: `$ARGUMENTS
-
-The user wants raw candidates, not a full Teamwork run. Do this:
-
-1. Pick a pattern from the prompt (default: distributed-coding).
-2. Run scout first to gather context.
-3. Dispatch \`@team/proposer\` N=3 times in parallel, each with a different strategy framing. If no strategy framing is obvious, use these defaults:
-   - Candidate 1: "the textbook approach"
-   - Candidate 2: "an unconventional / contrarian angle"
-   - Candidate 3: "the minimal change that could work"
-4. Write the candidates to \`.opencode/teamwork/<session-id>/candidates/cand-1.md\` through \`cand-3.md\`.
-5. STOP after writing the candidates. Do not run falsifier, synthesizer, or verifier. The user will inspect and decide next.
-
-Report back: where the candidates are, a 1-line summary of each, and any patterns you noticed across them (e.g. "all 3 candidates picked the same library — this might be the wrong choice").`,
-  },
-  {
-    name: "team-falsify",
-    description:
-      "Legacy v1 command; prefer /teamwork for new runs. Run only the falsifier step on existing candidates. Use after /team-propose to get adversarial critique before deciding to synthesize.",
-    agent: "team/orchestrator",
-    template: `$ARGUMENTS
-
-The user wants falsifier critiques of existing candidates. Do this:
-
-1. List the candidates in \`.opencode/teamwork/<session-id>/candidates/\`.
-2. For each candidate, dispatch \`@team/falsifier\`. Falsifiers run in parallel.
-3. Write the critiques to \`.opencode/teamwork/<session-id>/critiques/crit-<n>.md\`.
-4. After all critiques are in, write a meta-summary at \`.opencode/teamwork/<session-id>/critiques/summary.md\`:
-   - How many candidates were killed (FATAL).
-   - How many have SERIOUS findings.
-   - How many pass with MINOR findings only.
-   - Which failure modes appear across multiple candidates (these are likely real and the proposers should be told).
-5. STOP. Do not synthesize. The user will decide.
-
-Report back: the summary and a recommendation ("synthesis likely unnecessary, all 3 are broken in the same way" or "candidates diverge enough that synthesis will be hard" or "one clear winner, ready to verify").`,
-  },
-  {
-    name: "team-synthesize",
-    description:
-      "Legacy v1 command; prefer /teamwork for new runs. Run the synthesizer on existing candidates + critiques. Use after /team-falsify when candidates have been critiqued and a merge is needed.",
-    agent: "team/orchestrator",
-    template: `$ARGUMENTS
-
-The user wants a synthesis of existing candidates and their critiques. Do this:
-
-1. Read all candidates in \`.opencode/teamwork/<session-id>/candidates/\`.
-2. Read all critiques in \`.opencode/teamwork/<session-id>/critiques/\`.
-3. Read the pitfall registry \`.opencode/teamwork/<session-id>/pitfalls.md\` if it exists.
-4. Dispatch \`@team/synthesizer\` with all of the above.
-5. Write the synthesis to \`.opencode/teamwork/<session-id>/synthesis/syn-1.md\`.
-6. STOP. Do not verify. The user will run /teamwork or call the verifier directly.
-
-Report back: where the synthesis is, what was kept from each source candidate, and any new failure modes the synthesizer flagged. If the synthesis was inconclusive, say so explicitly and explain why.`,
-  },
-  {
-    name: "team-review",
-    description:
-      "Legacy v1 command; prefer /teamwork for new runs. Run the verifier on the current synthesis or candidate. Use after /team-synthesize (or directly on a candidate) to get a binary PASS/FAIL with evidence.",
-    agent: "team/orchestrator",
-    template: `$ARGUMENTS
-
-The user wants verification of a specific artifact. Do this:
-
-1. Find the artifact: the latest file in \`.opencode/teamwork/<session-id>/synthesis/\`, or fall back to the latest in \`candidates/\` if no synthesis exists.
-2. Dispatch \`@team/verifier\` with the artifact and the relevant critiques.
-3. Write the verification report to \`.opencode/teamwork/<session-id>/verify/v-<n>.md\`.
-4. STOP. The user will read the report and decide.
-
-Report back: PASS or FAIL, a 1-line summary of the checks, and (if FAIL) the specific commands to reproduce. Do not propose a fix.`,
   },
 ]
 

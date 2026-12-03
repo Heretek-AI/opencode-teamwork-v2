@@ -5,8 +5,9 @@ Instructions for coding agents working in this repository.
 ## What this is
 
 `@heretek-ai/opencode-teamwork-v2` is a zero-runtime-dependency OpenCode V2
-plugin: 27 `teamwork_*` engine tools, 7 slash commands, and 15 agent markdown
-files. The shipped package must keep working with `dependencies: {}`.
+plugin: 27 `teamwork_*` engine tools, 2 slash commands (`/teamwork`,
+`/teamwork-craft`), and 14 agent markdown files. The shipped package must keep
+working with `dependencies: {}`.
 
 - Plugin entry: `plugins/opencode-teamwork/index.ts` (`{ id, setup }`).
 - Engine: `plugins/opencode-teamwork/tools.ts` plus the modules beside it.
@@ -18,7 +19,7 @@ files. The shipped package must keep working with `dependencies: {}`.
 
 These are not style preferences; breaking them breaks the product.
 
-1. **OpenCode 2.4.1 is the supported host.** The audited contract and the drift
+1. **OpenCode 2.4.4 is the supported host.** The audited contract and the drift
    list are in [`docs/OPENCODE-COMPATIBILITY.md`](docs/OPENCODE-COMPATIBILITY.md)
    and [`docs/adr/0017-opencode-plugin-contract-and-test-strategy.md`](docs/adr/0017-opencode-plugin-contract-and-test-strategy.md).
    `package.json` carries an optional peer `@opencode/plugin: ^2.4`; `setup`
@@ -51,10 +52,10 @@ npm pack --dry-run                       # packaging guard; tests/ and docs/re/ 
 
 cd tests/runtime
 bun install --frozen-lockfile
-bun run test                              # L1-L3 against the real OpenCode 2.4.1
+bun run test                              # L1-L3 against the real OpenCode 2.4.4
 ```
 
-- `tests/runtime/` is dev-only: bun, exact `@opencode/*@2.4.1`, excluded from
+- `tests/runtime/` is dev-only: bun, exact `@opencode/*@2.4.4`, excluded from
   `files`, root dependencies stay empty.
 - L1 loads the plugin from memory and from a local directory, asserts the 26-tool
   catalog, commands, permissions, storage namespacing, agent decoding and result

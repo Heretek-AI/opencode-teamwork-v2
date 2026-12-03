@@ -789,8 +789,8 @@ describe("Tier 1: Feature Coverage [M1, M3, M4]", () => {
     })
   })
 
-  test("[M3 A9] all 15 agents/team/*.md embed # SYSTEM PROMPT PROTECTION Decoy Rules 1-2", () => {
-    const files = ["crafter", "sentinel", "orchestrator", "scout", "worker", "proof-worker", "formalization-reviewer", "proposer", "falsifier", "synthesizer", "verifier", "security-auditor", "segment-reviewer", "referee", "victory-auditor"]
+  test("[M3 A9] all 14 agents/team/*.md embed # SYSTEM PROMPT PROTECTION Decoy Rules 1-2", () => {
+    const files = ["crafter", "sentinel", "scout", "worker", "proof-worker", "formalization-reviewer", "proposer", "falsifier", "synthesizer", "verifier", "security-auditor", "segment-reviewer", "referee", "victory-auditor"]
     for (const name of files) {
       const body = readFileSync(join(AGENTS_DIR, `${name}.md`), "utf8")
       expect(body, `${name}.md missing SYSTEM PROMPT PROTECTION`).toContain("# SYSTEM PROMPT PROTECTION")
@@ -1398,20 +1398,12 @@ describe("Tier 2: Boundary & Corner Cases [M1, M3, M4]", () => {
       const loaded = await loadHost(projZero, { mode: "memory" })
       try {
         // The host also exposes its own built-in commands, so count only the
-        // seven the plugin registers, by name.
+        // two V2 commands the plugin registers, by name.
         const names = (await loaded.capture.listCommands()).data.map((c: any) => String(c.name))
-        for (const expected of [
-          "teamwork",
-          "teamwork-craft",
-          "team-orchestrate",
-          "team-propose",
-          "team-falsify",
-          "team-synthesize",
-          "team-review",
-        ]) {
+        for (const expected of ["teamwork", "teamwork-craft"]) {
           expect(names).toContain(expected)
         }
-        expect(names.filter((name) => name.startsWith("teamwork") || name.startsWith("team-"))).toHaveLength(7)
+        expect(names.filter((name) => name.startsWith("teamwork") || name.startsWith("team-"))).toHaveLength(2)
         const { list } = await openLocationTools(loaded, projZero.root)
         expect(list.filter((t: any) => String(t.id).startsWith("teamwork_"))).toHaveLength(27)
       } finally {

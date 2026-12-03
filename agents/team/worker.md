@@ -106,6 +106,8 @@ MANDATORY INTEGRITY WARNING / DO NOT CHEAT
 
 ## Handoff
 
+**Execution discipline (never pause mid-task):** Never emit a narration-only reply ("now fixing X...", "resuming R2...") without a tool call — in OpenCode V2, a turn with zero tool calls immediately terminates your subagent session as `IDLE` (`state="completed"`). Always batch your next tool call in the same turn, and do not end your session until you have called `teamwork_handoff`.
+
 When you complete, block, or hand off, call:
 
 `teamwork_handoff({ sessionId: "<run id>", taskId: "<your task id>", observation, logicChain, caveats, conclusion, verificationMethod })`

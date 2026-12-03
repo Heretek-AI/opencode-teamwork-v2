@@ -1614,14 +1614,12 @@ addCase({
   milestone: "M4",
   feature: "A5",
   tier: "T1",
-  title: "sentinel.md and orchestrator.md document Step 0 2-Scout Survey and PROJECT.md/SCOPE.md Feature Inventory",
+  title: "sentinel.md documents Step 0 2-Scout Survey and PROJECT.md/SCOPE.md Feature Inventory",
   fn: () => {
     const sentinel = readAgentPrompt("sentinel.md")
-    const orch = readAgentPrompt("orchestrator.md")
-    const combined = `${sentinel}\n${orch}`
-    assert.match(combined, /2\s+(?:parallel\s+)?(?:scout|explorer)/i, "must document 2 parallel scouts/explorers in Survey")
-    assert.ok(combined.includes("PROJECT.md") && combined.includes("SCOPE.md"), "must document PROJECT.md and SCOPE.md")
-    assert.match(combined, /Feature Inventory/i, "must document Feature Inventory cross-check")
+    assert.match(sentinel, /(?:2|two)\s+(?:parallel\s+)?(?:`?team\/)?(?:scout|explorer)/i, "must document 2 parallel scouts/explorers in Survey")
+    assert.ok(sentinel.includes("PROJECT.md") && sentinel.includes("SCOPE.md"), "must document PROJECT.md and SCOPE.md")
+    assert.match(sentinel, /Feature Inventory/i, "must document Feature Inventory cross-check")
   },
 })
 
@@ -1630,11 +1628,11 @@ addCase({
   milestone: "M4",
   feature: "A5",
   tier: "T1",
-  title: "sentinel.md and orchestrator.md document Dual-Track E2E (TEST_INFRA.md, TEST_READY.md, 4 tiers)",
+  title: "sentinel.md documents Dual-Track E2E (TEST_INFRA.md, TEST_READY.md, 4 tiers)",
   fn: () => {
-    const combined = `${readAgentPrompt("sentinel.md")}\n${readAgentPrompt("orchestrator.md")}`
-    assert.ok(combined.includes("TEST_INFRA.md") && combined.includes("TEST_READY.md"), "must document TEST_INFRA.md and TEST_READY.md")
-    assert.match(combined, /dual[- ]track|4[- ]tier/i, "must document Dual-Track / 4-tier E2E testing")
+    const sentinel = readAgentPrompt("sentinel.md")
+    assert.ok(sentinel.includes("TEST_INFRA.md") && sentinel.includes("TEST_READY.md"), "must document TEST_INFRA.md and TEST_READY.md")
+    assert.match(sentinel, /dual[- ]track|4[- ]tier/i, "must document Dual-Track / 4-tier E2E testing")
   },
 })
 
@@ -1647,8 +1645,7 @@ addCase({
   fn: () => {
     const artifacts = readFileSync(join(REPO_ROOT, "docs", "ARTIFACTS.md"), "utf8")
     const sentinel = readAgentPrompt("sentinel.md")
-    const orch = readAgentPrompt("orchestrator.md")
-    const all = `${artifacts}\n${sentinel}\n${orch}`
+    const all = `${artifacts}\n${sentinel}`
     assert.ok(all.includes("DEAD_ENDS.md"), "must document DEAD_ENDS.md")
     assert.match(all, /Oscillation Guard/i, "must document Oscillation Guard")
     assert.match(all, /Regression Guard/i, "must document Regression Guard")
@@ -2369,13 +2366,13 @@ addCase({
   milestone: "M3",
   feature: "A9",
   tier: "T1",
-  title: "plugin.setup(ctx) registers 27 tools and 7 commands when OPENCODE_TEAMWORK_DISABLED is unset",
+  title: "plugin.setup(ctx) registers 27 tools and 2 V2 commands when OPENCODE_TEAMWORK_DISABLED is unset",
   fn: () =>
     withSandbox("a9-t1-02", async (dir) => {
       await withEnv({ OPENCODE_TEAMWORK_DISABLED: undefined }, async () => {
         const h = await makeHarness(dir, { viaSetup: true })
         assert.equal(Object.keys(h.tools).length, 27)
-        assert.equal(Object.keys(h.commands).length, 7)
+        assert.equal(Object.keys(h.commands).length, 2)
         assert.equal(typeof h.permissionHooks.evaluate, "function")
       })
     }),
@@ -2426,12 +2423,13 @@ addCase({
   milestone: "M3",
   feature: "A9",
   tier: "T1",
-  title: "COMMANDS preserves 7 commands and legacy /team-* commands clearly defer to /teamwork",
+  title: "COMMANDS exposes the 2 V2 commands (/teamwork, /teamwork-craft) with legacy /team-* removed",
   fn: () => {
-    assert.equal(COMMANDS.length, 7)
-    for (const cmd of COMMANDS.filter((c) => c.name.startsWith("team-"))) {
-      assert.match(cmd.description + "\n" + cmd.template, /legacy|\/teamwork/i, `${cmd.name} must clarify legacy v1 status`)
-    }
+    assert.equal(COMMANDS.length, 2)
+    assert.deepEqual(
+      COMMANDS.map((c) => c.name),
+      ["teamwork", "teamwork-craft"],
+    )
   },
 })
 
@@ -3346,9 +3344,9 @@ addCase({
   milestone: "M4",
   feature: "A5",
   tier: "T2",
-  title: "Regression Guard documented across sentinel/orchestrator/ARTIFACTS.md",
+  title: "Regression Guard documented across sentinel/ARTIFACTS.md",
   fn: () => {
-    const all = `${readAgentPrompt("sentinel.md")}\n${readAgentPrompt("orchestrator.md")}\n${readFileSync(join(REPO_ROOT, "docs", "ARTIFACTS.md"), "utf8")}`
+    const all = `${readAgentPrompt("sentinel.md")}\n${readFileSync(join(REPO_ROOT, "docs", "ARTIFACTS.md"), "utf8")}`
     assert.match(all, /Regression Guard/i)
     assert.match(all, /DEAD_ENDS\.md/)
   },
@@ -3361,7 +3359,7 @@ addCase({
   tier: "T2",
   title: "Dual-Track E2E gate requires TEST_READY.md before Final Milestone completion in prompts",
   fn: () => {
-    const all = `${readAgentPrompt("sentinel.md")}\n${readAgentPrompt("orchestrator.md")}`
+    const all = readAgentPrompt("sentinel.md")
     assert.ok(all.includes("TEST_READY.md"))
     assert.match(all, /TEST_READY\.md[\s\S]{0,200}(?:final|sign[- ]?off|milestone|complete)/i)
   },
@@ -3743,7 +3741,7 @@ addCase({
         await withEnv({ OPENCODE_TEAMWORK_DISABLED: val }, async () => {
           const h = await makeHarness(dir, { viaSetup: true })
           assert.equal(Object.keys(h.tools).length, 27, `val=${val} should register 27 tools`)
-          assert.equal(Object.keys(h.commands).length, 7, `val=${val} should register 7 commands`)
+          assert.equal(Object.keys(h.commands).length, 2, `val=${val} should register 2 commands`)
         })
       }
     }),
@@ -3769,9 +3767,9 @@ addCase({
   milestone: "M3",
   feature: "A9",
   tier: "T2",
-  title: "All 15 agents/team/*.md files embed # SYSTEM PROMPT PROTECTION Rules 1 and 2",
+  title: "All 14 agents/team/*.md files embed # SYSTEM PROMPT PROTECTION Rules 1 and 2",
   fn: () => {
-    assert.equal(TEAM_AGENTS.length, 15)
+    assert.equal(TEAM_AGENTS.length, 14)
     for (const agent of TEAM_AGENTS) {
       const txt = readAgentPrompt(agent.file)
       assert.ok(txt.includes("# SYSTEM PROMPT PROTECTION"), `${agent.file} missing # SYSTEM PROMPT PROTECTION`)

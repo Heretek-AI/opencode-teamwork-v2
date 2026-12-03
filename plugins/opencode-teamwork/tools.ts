@@ -53,6 +53,7 @@ import {
   validateTreeBounds,
 } from "./document-review.ts"
 import { authorizeToolCall } from "./authorize.ts"
+import { registerSubagentAndIdleHooks } from "./subagent-hooks.ts"
 import { BUDGET_HALT_PCT, budgetPercent, budgetThresholdReached } from "./budget.ts"
 import { assertSafeUrl, parseLoopbackServiceUrl, safeFetch } from "./url-guard.mjs"
 import {
@@ -15085,4 +15086,9 @@ export async function registerTeamworkHooks(ctx: any, root: string) {
     })
     if (text) event.system.push({ type: "text", text })
   })
+
+  // Track `subagent` dispatches (`execute.before` / `execute.after`) and
+  // guard `team/*` sessions against premature narration-only `finish=stop`
+  // pauses via `experimental.idle`.
+  await registerSubagentAndIdleHooks(ctx, root, { runForSession })
 }
