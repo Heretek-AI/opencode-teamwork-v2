@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-03
+
+### Added
+
+- **Subagent tool hooks & `experimental.idle` anti-pause guardrail (`plugins/opencode-teamwork/subagent-hooks.ts`):**
+  - Hooks OpenCode V2.4.x `ctx.tool.hook("execute.before" | "execute.after")` on the built-in `subagent` tool to track spawned `team/*` child sessions (`childSessionID -> parentSessionID/runPath/agent`) and warn when `team/sentinel` dispatches `agent: "general"`.
+  - Hooks `ctx.session.hook("experimental.idle")` (feature-detected, strictly scoped to `team/*` agents during active non-terminal runs, never firing when `background.length > 0`, capped at `MAX_IDLE_NUDGES = 2` and reset on real tool progress):
+    - Admits a `ctx.session.synthetic(...)` continuation if a `team/*` child subagent stops without calling `teamwork_handoff`.
+    - Admits a `ctx.session.synthetic(...)` wake for `team/sentinel` if it goes idle with `background.length === 0` after a dispatched child subagent stalled without a handoff.
+  - Added L0 unit tests (`scripts/test-subagent-hooks.mjs`) and an L1/L2 OpenCode 2.4.4 runtime spec (`tests/runtime/spec/k-subagent-idle.test.ts`).
+- **Upstream OpenCode contract verification (`scripts/test-against-opencode-checkout.mjs`):**
+  - Verifies the `subagent` tool, `ToolHooks`, `SessionHooks["experimental.idle"]`, `SessionDomain`, and `PermissionHooks` contracts directly against an OpenCode git checkout, wired into `.github/workflows/host-drift.yml` (`upstream-dev-contract`) against `anomalyco/opencode` `dev`.
+
+### Changed
+
+- **OpenCode 2.4.4 runtime baseline:** Upgraded `tests/runtime/package.json` and `.github/workflows/ci.yml` from OpenCode `2.4.1` to `2.4.4` (120 passing runtime specs, 1 opt-in L4 skip).
+- **Agent anti-pause discipline:** Updated `agents/team/sentinel.md` and `agents/team/worker.md` to treat `<background-result state="completed">` as IDLE (not still running) and avoid narration-only `finish=stop` turns without tool calls.
+
+### Removed
+
+- **Legacy V1 fork debt:** Removed the 5 legacy V1 slash commands (`/team-orchestrate`, `/team-propose`, `/team-falsify`, `/team-synthesize`, `/team-review`) from `plugins/opencode-teamwork/index.ts` and removed `agents/team/orchestrator.md` (`TEAM_AGENTS` now ships the 14 V2 agents and 2 V2 commands: `/teamwork`, `/teamwork-craft`). Historical `team/orchestrator` run artifacts remain verifiable by `lib/verify.mjs`.
+- **Workspace hygiene:** Added `opencode/`, `.fallow/`, `.lane/`, `.ruff_cache/`, and `HANDOFF.md` to `.gitignore`.
+
 ## [0.20.2] - 2026-11-26
 
 ### Fixed

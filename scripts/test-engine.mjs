@@ -6981,17 +6981,12 @@ try {
       "sentinel LEMMA workflow must point both formalization reviews at ORIGINAL_REQUEST.md",
     )
 
-    const orchestrator = readFileSync(join(repoRoot, "agents/team/orchestrator.md"), "utf8")
-    const orchPlan = orchestrator.slice(orchestrator.indexOf("**Plan**"), orchestrator.indexOf("**Propose**"))
-    assert(/\brequest\b/.test(orchPlan), "orchestrator Plan step must pass the verbatim `request` to teamwork_plan")
-    assert(orchPlan.includes("ORIGINAL_REQUEST.md"), "orchestrator must state that request is recorded in ORIGINAL_REQUEST.md")
-
     const indexSrc = readFileSync(join(repoRoot, "plugins/opencode-teamwork/index.ts"), "utf8")
     const teamworkCommand = indexSrc.slice(indexSrc.indexOf('name: "teamwork"'), indexSrc.indexOf('name: "teamwork-craft"'))
     assert(/teamwork_plan/.test(teamworkCommand), "the /teamwork template must mention teamwork_plan")
     assert(/\brequest\b/.test(teamworkCommand), "the /teamwork template must tell Sentinel to pass the verbatim request")
     assert(/ORIGINAL_REQUEST\.md/.test(teamworkCommand), "the /teamwork template must name ORIGINAL_REQUEST.md")
-    console.log("✓ 9.0 sentinel/orchestrator teamwork_plan calls record the verbatim request")
+    console.log("✓ 9.0 sentinel teamwork_plan calls record the verbatim request")
   }
 
   // --- 9.0b Axiom allowlists are canonicalized by code unit, not locale.

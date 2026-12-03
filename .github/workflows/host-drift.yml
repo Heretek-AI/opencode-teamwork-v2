@@ -26,6 +26,27 @@ permissions:
   contents: read
 
 jobs:
+  upstream-dev-contract:
+    name: Audit upstream opencode dev contract (subagent & hooks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Shallow-clone upstream anomalyco/opencode (dev)
+        run: git clone --depth 1 --branch dev https://github.com/anomalyco/opencode.git "$RUNNER_TEMP/opencode-dev"
+
+      - name: Verify subagent, ToolHooks, SessionHooks, and PermissionHooks contract
+        run: node scripts/test-against-opencode-checkout.mjs "$RUNNER_TEMP/opencode-dev"
+
   probe:
     name: Resolve and test @opencode/*@latest
     runs-on: ubuntu-latest

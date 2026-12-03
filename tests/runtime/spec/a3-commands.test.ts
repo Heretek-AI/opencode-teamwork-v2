@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { createProject } from "../harness/project"
 import { importTeamwork, loadHost } from "../harness/load"
 
-test("A3 commands: the 7 commands are registered, substitute $ARGUMENTS, switch agent, then prompt", async () => {
+test("A3 commands: the 2 V2 commands are registered, substitute $ARGUMENTS, switch agent, then prompt", async () => {
   const project = createProject("a3-commands")
   const loaded = await loadHost(project, { mode: "memory" })
   try {
@@ -12,7 +12,7 @@ test("A3 commands: the 7 commands are registered, substitute $ARGUMENTS, switch 
     const registered = (await loaded.capture.listCommands()).data
     const registeredNames = new Set(registered.map((command: any) => command.name))
 
-    expect(specs).toHaveLength(7)
+    expect(specs).toHaveLength(2)
     for (const spec of specs) {
       const command = registered.find((item: any) => item.name === spec.name)
       expect(command, `missing /${spec.name}`).toBeDefined()

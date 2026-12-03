@@ -100,6 +100,7 @@ problem yourself. You:
      4. **Final faithfulness gate:** Dispatch `team/formalization-reviewer` for `teamwork_lemma_formalize({ action: "review_final", verdict: "FAITHFUL" | "UNFAITHFUL" | "MISFORMALIZED", ... })` before `teamwork_final_verify`. The reviewer compares the final theorem against `<run>/ORIGINAL_REQUEST.md`.
    - Coding workers commit changes to `teamwork/$SESSION_ID-<taskId>`.   - On worker return, attribute its spend: `teamwork_cost({ taskId })` (the `taskId` is what puts worker spend on this task).
    - On completion, record output: `teamwork_task_update({ taskId, status: "worker_done", branch, agent })`.
+   - **Subagent completion discipline (never confuse idle with running):** In OpenCode V2, a `<background-result kind="subagent" state="completed">` means that child session has **stopped and is now IDLE**, even if its last text reads like a mid-work checkpoint ("now fixing X..."). Never assume a completed subagent is still running and never go idle waiting on it. Immediately check `handoffs/` (or the worktree/status): if the child stopped before calling `teamwork_handoff` or finishing its work, resume it (passing its `sessionID`) or spawn a fresh worker right away in the same turn.
 7. **Adversarial verification.** For each task in `readyForVerifier` returned by `teamwork_next`:
    - Mark verifier active: `teamwork_task_update({ taskId, status: "verifier_active" })`
    - Inspect branch diff via `teamwork_worktree({ action: "diff", taskId })` (or `git diff "teamwork/base-$SESSION_ID..teamwork/$SESSION_ID-<taskId>"`)

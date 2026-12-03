@@ -99,6 +99,8 @@ plugin actually reads or calls.
 | `model.default` | `packages/client/src/promise/generated/client.ts:1884-1895` | Reading the host default for model assignments | `GET /api/model/default`; the editor form is `ModelEditor.default.get/set` (`packages/plugin/src/promise/model.ts:14-17`) |
 | `agent.list` | `packages/plugin/src/promise/agent.ts:14-17` | Checking that `team/*` agents are installed | `AgentApi.list` is `GET /api/agent` (OBSERVED: `packages/client/src/promise/generated/client.ts:537-549`) |
 | `app.version` | `packages/core/src/app.ts:4-19` | Version warning (§8) | May be `"unknown"` in an embedded host |
+| `tool.hook("execute.before" \| "execute.after")` | `packages/plugin/src/promise/tool.ts:51-89` | Tracking `subagent` dispatches (`childSessionID → runPath`) and `teamwork_handoff` completion (`subagent-hooks.ts`) | Verified against OpenCode 2.4.4 (`packages/core/src/tool/plugin/subagent.ts`) |
+| `session.hook("experimental.idle")` + `session.synthetic` | `packages/plugin/src/promise/session.ts:191-246` | Bounded anti-pause recovery for `team/*` subagents and `team/sentinel` when `background.length === 0` (`subagent-hooks.ts`) | Feature-detected; verified against OpenCode 2.4.4 (`packages/core/src/session/runner/llm.ts:188`) |
 
 ### 2.1 Storage is a global KV, not a per-session store
 
