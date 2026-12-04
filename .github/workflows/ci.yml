@@ -56,7 +56,7 @@ jobs:
             exit 1
           fi
           echo "OPENCODE_BIN=$bin" >> "$GITHUB_ENV"
-          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          dirname "$bin" >> "$GITHUB_PATH"
           version="$("$bin" --version | head -n 1)"
           echo "opencode --version: $version"
           case "$version" in
@@ -82,7 +82,7 @@ jobs:
           skip="$(grep -E '^[[:space:]]+[0-9]+ skip$' "$log" | tail -n 1 | awk '{print $1}')"
           fail="$(grep -E '^[[:space:]]+[0-9]+ fail$' "$log" | tail -n 1 | awk '{print $1}')"
           echo "runtime summary: pass=${pass:-?} skip=${skip:-?} fail=${fail:-?}"
-          test "$pass" = "120" || { echo "::error::expected 120 passing runtime specs, got ${pass:-none}"; exit 1; }
+          test "$pass" = "121" || { echo "::error::expected 121 passing runtime specs, got ${pass:-none}"; exit 1; }
           test "$skip" = "1" || { echo "::error::expected exactly 1 skip (L4 live), got ${skip:-none}"; exit 1; }
           test "$fail" = "0" || { echo "::error::runtime specs failed"; exit 1; }
           if grep -q '2 skip' "$log"; then
@@ -200,7 +200,7 @@ jobs:
           const miss = need.filter((n) => !paths.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const deps = Object.keys(pkg.dependencies ?? {});
-          console.log(`packed files: ${paths.length}`);
+          console.log("packed files: " + paths.length);
           if (bad.length) console.error("forbidden docs/re or tests paths:\n" + bad.join("\n"));
           if (miss.length) console.error("missing required paths:\n" + miss.join("\n"));
           if (deps.length) console.error("root dependencies must stay empty:\n" + deps.join("\n"));

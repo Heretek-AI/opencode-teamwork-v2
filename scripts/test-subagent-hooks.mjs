@@ -306,6 +306,127 @@ try {
     await mock.emitIdle({ sessionID: "ses-worker-6", background: [] })
     assert.equal(mock.syntheticCalls.length, 1 + MAX_IDLE_NUDGES)
   })
+
+  async function setupRunWithRoles(runName, parentRole, roles, prefix) {
+    const runPath = join(tmp, runName)
+    mkdirSync(runPath, { recursive: true })
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH", tasks: {} }))
+    const sessionAgents = { "ses-root": parentRole }
+    const children = roles.map((role, idx) => {
+      const childID = `${prefix}-${idx}`
+      sessionAgents[childID] = role
+      return { role, childID }
+    })
+    const mock = createMockCtx(sessionAgents)
+    const { trackedSubagents } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    return { mock, trackedSubagents, children }
+  }
+
+  await runCase("does not nudge team/scout or other non-handoff roles on idle and does not mark them stalled", async () => {
+    const nonHandoffRoles = [
+      "team/scout",
+      "team/crafter",
+      "team/formalization-reviewer",
+      "team/proposer",
+      "team/referee",
+    ]
+    const { mock, trackedSubagents, children } = await setupRunWithRoles(
+      "run-scout",
+      "team/sentinel",
+      nonHandoffRoles,
+      "ses-nonhandoff",
+    )
+
+    for (const { role, childID } of children) {
+      await mock.emitToolBefore({
+        tool: "subagent",
+        id: `call-${childID}`,
+        sessionID: "ses-root",
+        agent: "team/sentinel",
+        input: { agent: role, description: `Survey (${role})`, prompt: "Inspect workspace" },
+      })
+      await mock.emitToolAfter({
+        tool: "subagent",
+        id: `call-${childID}`,
+        sessionID: "ses-root",
+        agent: "team/sentinel",
+        status: "completed",
+        input: { agent: role, description: `Survey (${role})` },
+        result: { metadata: { sessionID: childID, status: "completed" } },
+      })
+      for (let i = 0; i < MAX_IDLE_NUDGES + 2; i += 1) {
+        await mock.emitIdle({ sessionID: childID, background: [] })
+      }
+      assert.equal(trackedSubagents.get(childID).stalled, false, `${role} must not be marked stalled`)
+    }
+
+    // Sentinel going idle after non-handoff children finish must not receive a stalled-child nudge.
+    await mock.emitIdle({ sessionID: "ses-root", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+  })
+
+  await runCase("still nudges all handoff-eligible child roles (worker, verifier, falsifier, security-auditor, victory-auditor)", async () => {
+    const guardedRoles = [
+      "team/worker",
+      "team/verifier",
+      "team/falsifier",
+      "team/security-auditor",
+      "team/victory-auditor",
+    ]
+    const { mock, children } = await setupRunWithRoles(
+      "run-guarded",
+      "team/sentinel",
+      guardedRoles,
+      "ses-guarded",
+    )
+
+    for (const { role, childID } of children) {
+      await mock.emitToolAfter({
+        tool: "subagent",
+        id: `call-${childID}`,
+        sessionID: "ses-root",
+        agent: "team/sentinel",
+        status: "completed",
+        input: { agent: role, description: `Task for ${role}` },
+        result: { metadata: { sessionID: childID } },
+      })
+      await mock.emitIdle({ sessionID: childID, background: [] })
+    }
+
+    assert.equal(mock.syntheticCalls.length, guardedRoles.length)
+    for (const [idx, { role, childID }] of children.entries()) {
+      assert.equal(mock.syntheticCalls[idx].sessionID, childID, `expected nudge for ${role}`)
+      assert.match(mock.syntheticCalls[idx].text, /teamwork_handoff/)
+    }
+  })
+
+  await runCase("does not treat a subagent-tracked team/sentinel as a handoff-required child", async () => {
+    const { mock, trackedSubagents, children } = await setupRunWithRoles(
+      "run-sentinel-child",
+      "team/orchestrator",
+      ["team/sentinel"],
+      "ses-sentinel-child",
+    )
+    const [{ childID }] = children
+
+    await mock.emitToolAfter({
+      tool: "subagent",
+      id: "call-sent",
+      sessionID: "ses-root",
+      agent: "team/orchestrator",
+      status: "completed",
+      input: { agent: "team/sentinel", description: "Coordinate wave" },
+      result: { metadata: { sessionID: childID } },
+    })
+
+    for (let i = 0; i < MAX_IDLE_NUDGES + 1; i += 1) {
+      await mock.emitIdle({ sessionID: childID, background: [] })
+    }
+    assert.equal(trackedSubagents.get(childID).stalled, false)
+    assert.equal(mock.syntheticCalls.length, 0)
+  })
 } finally {
   rmSync(tmp, { recursive: true, force: true })
 }

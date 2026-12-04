@@ -13,6 +13,7 @@ import {
   formatMissingToolchainRefusal,
   leanStatementMatches,
   LEAP_REQUIREMENT,
+  mutateLemmaNode,
   parseLeanAxiomOutput,
   parseLeanDeclarations,
   probeLemmaToolchain,
@@ -21,6 +22,7 @@ import {
   validateLemmaPolicy,
   verifyLeanFile,
 } from "../plugins/opencode-teamwork/lemma.ts"
+import { resolveAndReadDocument } from "../plugins/opencode-teamwork/document-review.ts"
 import { compareCandidates, classifyTournamentRoute, maskCodeAndQuotes, readBoundedRunFile, writeSafeRunFile } from "../plugins/opencode-teamwork/tournament.ts"
 import { clean, cleanBlock } from "../plugins/opencode-teamwork/text-utils.ts"
 import { BUDGET_HALT_PCT, budgetPercent, budgetThresholdReached } from "../plugins/opencode-teamwork/budget.ts"
@@ -5975,6 +5977,16 @@ try {
     })
     const cleanRep = readFileSync(join(docRoot, ".opencode", "teamwork", cleanRun, "DOCUMENT_REVIEW_REPORT.md"), "utf8")
     assert(!/[\u0085\u2028\u2029]/.test(cleanRep) && !cleanRep.includes("\x1b"), "Control chars must be stripped from DOCUMENT_REVIEW_REPORT.md")
+
+    // PR #72 remediation: resolveAndReadDocument must return strict ok: false on combo and fd-open errors
+    const existingDoc = join(docRoot, "existing-doc.md")
+    writeFileSync(existingDoc, "# Existing\n\nBody.\n")
+    const comboRefusal = await resolveAndReadDocument(docRoot, { path: "existing-doc.md", url: "https://example.com" })
+    assert.strictEqual(comboRefusal.ok, false, "source-combo refusal must set ok: false")
+    assert(comboRefusal.error.includes("cannot be combined"), `expected combo error, got: ${comboRefusal.error}`)
+    const missingRefusal = await resolveAndReadDocument(docRoot, { path: "nonexistent-doc.md" })
+    assert.strictEqual(missingRefusal.ok, false, "openBoundedDocumentFd refusal must set ok: false")
+
     console.log("✓ 9.7 Security (traversal, symlinks, SEGMENT_ID, sanitisation) passed")
   } finally {
     rmSync(docRoot, { recursive: true, force: true })
@@ -8357,6 +8369,15 @@ if (args.includes("doctor")) {
       const okCwdRes = await tools.teamwork_lemma_verify.execute({ sessionId: RUN, lemmaId: "root", round: 1, cwd: "lean-sub" })
       assert.strictEqual(okCwdRes.report?.status, "PASS", `valid subdir cwd must succeed: ${okCwdRes.content}`)
 
+      // PR #72 remediation: mutateLemmaNode with non-string declaration (null) must not throw TypeError
+      const nullDeclRes = mutateLemmaNode(join(rootSec, ".opencode", "teamwork", RUN), {
+        action: "update",
+        lemmaId: "root",
+        declaration: null,
+      })
+      assert.strictEqual(nullDeclRes.error, undefined, `null declaration update must not fail: ${JSON.stringify(nullDeclRes)}`)
+      assert.strictEqual(nullDeclRes.node.declaration, "t", "null declaration must leave existing declaration unchanged")
+
       console.log("✓ 9.5 security containment (LEMMA_ID, symlink, sanitization) verified")
     }
 
@@ -10180,6 +10201,15 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
     assert(!authRefused(res), `team/worker must update its task: ${res.content}`)
     res = await call("task_update", { sessionId: runId, taskId: "A1", status: "worker_done" }, verifier)
     assert(!authRefused(res), `team/verifier must be able to update the lifecycle: ${res.content}`)
+    res = await call("task_update", { sessionId: runId, taskId: "A1", status: "constructor" }, worker)
+    assert(res.content.startsWith('Error: Invalid status "constructor"'), `prototype key status must be refused without leakage: ${res.content}`)
+    // Also verify canonicalTaskStatus does not resolve an existing stored "constructor" status via Object.prototype
+    const authzStatePath = join(authzRoot, ".opencode", "teamwork", runId, "state.json")
+    const authzState = JSON.parse(readFileSync(authzStatePath, "utf8"))
+    authzState.tasks.A1.status = "constructor"
+    writeFileSync(authzStatePath, JSON.stringify(authzState, null, 2))
+    res = await call("task_update", { sessionId: runId, taskId: "A1", status: "blocked" }, worker)
+    assert(!authRefused(res) && !res.content.startsWith("Error:"), `stored "constructor" status must fall back to pending and allow transition to blocked: ${res.content}`)
 
     // security_audit: only a descendant team/security-auditor.
     res = await call("security_audit", { sessionId: runId, status: "PASS", findings: [] }, worker)
@@ -10200,6 +10230,10 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
     assert(!authRefused(res), `team/scout may log a pitfall: ${res.content}`)
     res = await call("pitfall", { sessionId: runId, pitfall: "unknown" }, unknown)
     assert(authRefused(res), `an unresolved identity must not log a pitfall: ${res.content}`)
+
+    // evidence: restricted to worker/verifier/auditor/sentinel roles; team/scout is denied.
+    res = await call("evidence", { sessionId: runId, name: "scout.txt", content: "survey" }, "ses_fixture_scout")
+    assert(authRefused(res), `team/scout must not write evidence: ${res.content}`)
 
     // document_triage / document_record: sentinel vs reviewer/synthesizer split.
     res = await call("document_triage", { sessionId: "20261123-000030-authz-doc-denied", document: { content: "# A\n\nx\n\n# B\n\ny" }, skipInterview: true }, worker)

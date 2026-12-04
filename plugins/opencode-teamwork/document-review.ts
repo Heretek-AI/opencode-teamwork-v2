@@ -1347,13 +1347,13 @@ function readFdBounded(fd: number, maxBytes: number): { ok: true; full: Buffer }
 /** Open the resolved document no-follow and validate it; closes the fd on refusal. */
 function openBoundedDocumentFd(
   resolved: string,
-): { fd: number } | { error: string } {
+): { ok: true; fd: number } | { ok: false; error: string } {
   let fd: number
   try {
     const nofollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0
     fd = openSync(resolved, fsConstants.O_RDONLY | nofollow)
   } catch (err: any) {
-    return { error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
+    return { ok: false, error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
   }
   const closeQuietly = (): void => {
     try {
@@ -1365,17 +1365,17 @@ function openBoundedDocumentFd(
     st = fstatSync(fd)
   } catch (err: any) {
     closeQuietly()
-    return { error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
+    return { ok: false, error: `refused: could not read document (${cleanDocText(err?.message || err?.code, 120)})` }
   }
   if (!st.isFile()) {
     closeQuietly()
-    return { error: "refused: document path is not a regular file" }
+    return { ok: false, error: "refused: document path is not a regular file" }
   }
   if (st.size > MAX_DOCUMENT_BYTES) {
     closeQuietly()
-    return { error: `refused: document exceeds ${MAX_DOCUMENT_BYTES} byte limit (${st.size} bytes)` }
+    return { ok: false, error: `refused: document exceeds ${MAX_DOCUMENT_BYTES} byte limit (${st.size} bytes)` }
   }
-  return { fd }
+  return { ok: true, fd }
 }
 
 function readPathDocument(
@@ -1388,7 +1388,7 @@ function readPathDocument(
   let fd: number | undefined
   try {
     const opened = openBoundedDocumentFd(check.resolved)
-    if ("error" in opened) return opened
+    if (!opened.ok) return opened
     fd = opened.fd
     const contentRes = readFdBounded(fd, MAX_DOCUMENT_BYTES)
     if (!contentRes.ok) return contentRes
@@ -1563,9 +1563,9 @@ function checkDocumentSourceCombo(
   hasPath: boolean,
   hasUrl: boolean,
   hasContent: boolean,
-): { error: string } | null {
+): { ok: false; error: string } | null {
   if (hasPath && (hasUrl || (hasContent && doc.content!.trim().length > 0))) {
-    return { error: "refused: document.path cannot be combined with document.url or document.content" }
+    return { ok: false, error: "refused: document.path cannot be combined with document.url or document.content" }
   }
   return null
 }

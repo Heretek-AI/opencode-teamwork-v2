@@ -750,15 +750,16 @@ function normalizeTournamentTask(t: any): {
 }
 
 /** Canonical task statuses for legacy short aliases (`pass`/`fail`/`running`). */
-const CANONICAL_STATUS_BY_SHORT: Record<string, string> = {
-  pass: "verified_pass",
-  fail: "verified_fail",
-  running: "worker_active",
-}
+const CANONICAL_STATUS_BY_SHORT = new Map<string, string>([
+  ["pass", "verified_pass"],
+  ["fail", "verified_fail"],
+  ["running", "worker_active"],
+])
 
 /** Legacy aliases resolve to the canonical node; unrecognised statuses stay `pending`. */
 function canonicalTaskStatus(fromStatus: string, validStatuses: Set<string>): string {
-  if (Object.hasOwn(CANONICAL_STATUS_BY_SHORT, fromStatus)) return CANONICAL_STATUS_BY_SHORT[fromStatus]
+  const short = CANONICAL_STATUS_BY_SHORT.get(fromStatus)
+  if (short !== undefined) return short
   return validStatuses.has(fromStatus) ? fromStatus : "pending"
 }
 
@@ -3557,7 +3558,8 @@ async function claimReadyTasks(args: {
         if (current?.scope === "git" && cwd) {
           const cheap = captureGitBaselineCheap(cwd, `teamwork/base-${basename(run)}`)
           drifted =
-            cheap?.headSha !== current.headSha ||
+            !cheap ||
+            cheap.headSha !== current.headSha ||
             cheap.diffHash !== current.diffHash ||
             cheap.statusHash !== current.statusHash
         }
@@ -11562,7 +11564,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         let reportEvidence: { headSha?: string; baseSha?: string; diffHash?: string } | undefined
         if (preProtocol >= CLAIM_PROTOCOL) {
           const rawStatus = clean(input.status, 32)
-          const preStatus = CANONICAL_STATUS_BY_SHORT[rawStatus] ?? rawStatus
+          const preStatus = CANONICAL_STATUS_BY_SHORT.get(rawStatus) ?? rawStatus
           if (preStatus === "worker_active" || preStatus === "verifier_active") {
             const captureTask = {
               ...(preTask ?? {}),

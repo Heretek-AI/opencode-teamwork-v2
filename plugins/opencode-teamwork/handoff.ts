@@ -76,6 +76,12 @@ const TASK_SCOPED_HANDOFF_ROLES = [
 /** These roles record run-level handoffs and must omit `taskId`. */
 const RUN_LEVEL_HANDOFF_ROLES = ["team/victory-auditor", "team/sentinel", "team/orchestrator"] as const
 
+/** Canonical list of all roles eligible to record a `teamwork_handoff`. */
+export const HANDOFF_ELIGIBLE_ROLES: readonly string[] = [
+  ...TASK_SCOPED_HANDOFF_ROLES,
+  ...RUN_LEVEL_HANDOFF_ROLES,
+]
+
 interface HandoffCite {
   path: string
   sha256: string
@@ -226,6 +232,11 @@ function isRunLevelRole(agent: string): boolean {
   return (RUN_LEVEL_HANDOFF_ROLES as readonly string[]).includes(agent)
 }
 
+/** True when `agent` is allowed to record a task-scoped or run-level handoff. */
+export function isHandoffEligibleRole(agent: string): boolean {
+  return isTaskScopedRole(agent) || isRunLevelRole(agent)
+}
+
 /**
  * Resolve the caller's trusted agent and optional task id into a handoff scope.
  * Task-scoped roles (including the security auditor's per-task strict audit)
@@ -236,7 +247,7 @@ export function resolveHandoffScope(
   agent: string,
   rawTaskId: unknown,
 ): { ok: true; taskKey: string; taskId?: string } | { ok: false; error: string } {
-  if (!isTaskScopedRole(agent) && !isRunLevelRole(agent)) {
+  if (!isHandoffEligibleRole(agent)) {
     return { ok: false, error: `refused: ${clean(agent, 64) || "this role"} may not record a handoff; nothing was written` }
   }
   const raw = typeof rawTaskId === "string" ? rawTaskId.trim() : ""

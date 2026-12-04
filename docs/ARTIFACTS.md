@@ -1045,6 +1045,8 @@ derived from the trusted caller and the scope — never supplied by the agent:
 | `team/security-auditor` | task (strict per-task audit) or run-level (pre-merge audit) | `handoffs/<taskId>-security-auditor.md` / `handoffs/_run-security-auditor.md` |
 | `team/victory-auditor`, `team/sentinel`, `team/orchestrator` | run-level only (`taskId` omitted or `_run`) | `<run>/handoffs/_run-<role>.md` |
 
+Roles outside this table — notably `team/scout` (as well as `team/crafter`, `team/formalization-reviewer`, `team/proposer`, and `team/referee`) — are not part of the continuity handoff matrix and are denied by `teamwork_handoff` (`AUTHZ_ROLE_DENIED`). A scout's `scout-report.md` and briefing serve as its continuity artifact, and the subagent idle-guard does not require a handoff from it.
+
 The tool has no `agent` input: it uses `deriveCallerAgent` plus descent from the
 plan-time `rootSessionId`. Every handoff has exactly these five headings:
 
@@ -2389,7 +2391,9 @@ and a run holds at most 32 of them. The tool returns:
 
 Cite the path from `teamwork_wave_record`; the strict gate re-hashes the file
 and FAILs if it is missing, resized, or edited. This records bytes, not a
-verdict.
+verdict. Access is restricted to worker, verifier, auditor, and sentinel roles;
+`team/scout` does not have access to `teamwork_evidence` and delivers its
+findings through `scout-report.md` and its response.
 
 ### `GATE_STATUS.md` (strict verification gate table)
 
