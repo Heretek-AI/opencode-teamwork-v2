@@ -9,6 +9,7 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -545,6 +546,250 @@ try {
   await runCase("registerPermissionHooks fails closed without ctx.permission.hook", async () => {
     await assert.rejects(registerPermissionHooks({}, () => []), /permission API unavailable/)
     await assert.rejects(registerPermissionHooks({ permission: {} }, () => []), /permission API unavailable/)
+  })
+
+  await runCase("spec-only edit denies raw '..' collapse through an intermediate symlink (no outside write)", async () => {
+    const root = mkdtempSync(join(base, "spec-dotdot-root-"))
+    mkdirSync(join(root, "src"), { recursive: true })
+    const ref = createRun(root, "dotdot collapse run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_dotdot", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // R/evil -> <root>/src, so the kernel resolves R/evil/../SPEC.md to
+    // <root>/SPEC.md even though a lexical collapse would read R/SPEC.md.
+    let linked = false
+    try {
+      symlinkSync(join(root, "src"), join(ref.runDir, "evil"), "dir")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP dotdot symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    assert.deepEqual(listTree(root), ["src"], "the fixture must only add src/")
+
+    if (linked) {
+      // Literal concatenation, never join(): join() would lexically eat the "..".
+      const raw = `${ref.runDir}/evil/../SPEC.md`
+      const missing = await evaluate("team/spec-miner", "edit", [raw])
+      console.log(`  DENY evil/../SPEC.md (missing final): ${missing.effect} — ${missing.message}`)
+      assert.equal(missing.effect, "deny")
+      if (missing.effect !== "deny") writeFileSync(join(root, "SPEC.md"), "LEAKED")
+      assert.equal(existsSync(join(root, "SPEC.md")), false, "the exploit target must not be created")
+
+      // Existing final: the pre-existing file must be left byte-identical.
+      writeFileSync(join(root, "SPEC.md"), "ORIGINAL")
+      const existing = await evaluate("team/spec-miner", "edit", [`${ref.runDir}/evil/../SPEC.md`])
+      assert.equal(existing.effect, "deny")
+      assert.equal(readFileSync(join(root, "SPEC.md"), "utf8"), "ORIGINAL")
+    }
+  })
+
+  await runCase("spec-only edit denies R/link/../BASELINE_METRICS.json", async () => {
+    const root = mkdtempSync(join(base, "spec-dotdot-metrics-root-"))
+    mkdirSync(join(root, "outside"), { recursive: true })
+    const ref = createRun(root, "dotdot metrics run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_dotdot_metrics", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    let linked = false
+    try {
+      symlinkSync(join(root, "outside"), join(ref.runDir, "link"), "dir")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP dotdot metrics fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      const ev = await evaluate("team/spec-miner", "edit", [`${ref.runDir}/link/../BASELINE_METRICS.json`])
+      assert.equal(ev.effect, "deny")
+      assert.equal(existsSync(join(root, "BASELINE_METRICS.json")), false)
+    }
+  })
+
+  await runCase("spec-only edit denies '.', '..', empty and relative raw segments", async () => {
+    const root = mkdtempSync(join(base, "spec-segments-root-"))
+    const ref = createRun(root, "raw segment run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (action, resources) => {
+      const ev = { sessionID: "ses_segments", agent: "team/spec-miner", action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const bads = [
+      `${ref.runDir}/./SPEC.md`,
+      `${ref.runDir}/sub/../SPEC.md`,
+      `${ref.runDir}//SPEC.md`,
+      `${ref.runDir}/SPEC.md/`,
+      "SPEC.md",
+      "../SPEC.md",
+    ]
+    for (const raw of bads) {
+      const ev = await evaluate("edit", [raw])
+      assert.equal(ev.effect, "deny", `expected deny for raw resource ${JSON.stringify(raw)}`)
+    }
+  })
+
+  await runCase("spec-only edit denies a symlinked active run dir", async () => {
+    const realRun = mkdtempSync(join(base, "spec-realrun-"))
+    writeFileSync(join(realRun, "SPEC.md"), "# real spec\n")
+    const linkRun = join(base, "spec-linked-run")
+    let linked = false
+    try {
+      symlinkSync(realRun, linkRun, "dir")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP symlinked run dir fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [linkRun])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_symlink_run", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    if (linked) {
+      const viaLink = await evaluate([join(linkRun, "SPEC.md")])
+      assert.equal(viaLink.effect, "deny")
+      // Even a resource naming the real path must be refused when the *active
+      // run dir* itself is supplied as a symlink.
+      const viaReal = await evaluate([join(realRun, "SPEC.md")])
+      assert.equal(viaReal.effect, "deny")
+    }
+  })
+
+  await runCase("spec-only edit denies a multi-key resource object unless every path validates", async () => {
+    const root = mkdtempSync(join(base, "spec-multikey-root-"))
+    const ref = createRun(root, "multi-key run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_multikey", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const legit = join(ref.runDir, "SPEC.md")
+    const outside = join(root, "evil.txt")
+    const ev = await evaluate([{ path: legit, uri: outside }])
+    console.log(`  DENY multi-key {path:<legit>, uri:<outside>}: ${ev.effect} — ${ev.message}`)
+    assert.equal(ev.effect, "deny")
+    if (ev.effect !== "deny") writeFileSync(outside, "LEAKED")
+    assert.equal(existsSync(outside), false, "the outside value must not be authorized")
+
+    // All path-like values inside the run dir are validated and allowed.
+    const both = await evaluate([{ path: legit, uri: join(ref.runDir, "TARGET_SPEC.json") }])
+    assert.notEqual(both.effect, "deny")
+  })
+
+  await runCase("spec-only edit allows legitimate missing and existing regular spec artifacts", async () => {
+    const root = mkdtempSync(join(base, "spec-legit-all-root-"))
+    const ref = createRun(root, "legit all run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_legit_all", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    for (const name of SPEC_ONLY_FILES) {
+      const missing = await evaluate([join(ref.runDir, name)])
+      assert.notEqual(missing.effect, "deny", `missing ${name} must be allowed`)
+    }
+
+    for (const name of SPEC_ONLY_FILES) writeFileSync(join(ref.runDir, name), `${name}\n`)
+    for (const name of SPEC_ONLY_FILES) {
+      const present = await evaluate([join(ref.runDir, name)])
+      assert.notEqual(present.effect, "deny", `existing regular ${name} must be allowed`)
+    }
+  })
+
+  await runCase("spec-only edit denies a hardlinked final target (nlink > 1)", async () => {
+    const root = mkdtempSync(join(base, "spec-hardlink-root-"))
+    const outside = mkdtempSync(join(base, "spec-hardlink-outside-"))
+    const ref = createRun(root, "hardlink run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_hardlink", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const source = join(outside, "payload.txt")
+    writeFileSync(source, "payload\n")
+    let linked = false
+    try {
+      linkSync(source, join(ref.runDir, "SPEC.md"))
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP hardlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      assert.equal(statSync(join(ref.runDir, "SPEC.md")).nlink > 1, true)
+      const ev = await evaluate([join(ref.runDir, "SPEC.md")])
+      assert.equal(ev.effect, "deny")
+    }
   })
 } finally {
   for (const [key, value] of Object.entries(savedEnv)) {

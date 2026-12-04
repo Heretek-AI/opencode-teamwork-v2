@@ -16,7 +16,7 @@
 // Erasable TypeScript only, no runtime dependencies.
 
 import { lstatSync, realpathSync, statSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { relative, resolve, sep } from "node:path"
 
 /** Fresh-context or analysis roles that must never write or delegate. */
 export const READ_ONLY_LEAF_ROLES: readonly string[] = Object.freeze([
@@ -85,45 +85,13 @@ function deny(ev: PermissionEvaluation, reason: string): void {
   ev.message = reason.startsWith("team/") ? reason : `teamwork permissions: ${reason}`
 }
 
-/** Pull string paths out of the host's `resources` shape without trusting one. */
-function resourcePaths(resources: unknown): string[] {
-  const out: string[] = []
-  const visit = (value: unknown): void => {
-    if (typeof value === "string") {
-      if (value.trim()) out.push(value)
-      return
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item)
-      return
-    }
-    if (value && typeof value === "object") {
-      for (const key of ["path", "file", "resource", "uri", "target"]) {
-        const candidate = (value as Record<string, unknown>)[key]
-        if (typeof candidate === "string" && candidate.trim()) {
-          out.push(candidate)
-          return
-        }
-      }
-    }
-  }
-  visit(resources)
-  return out
-}
-
 function isContained(child: string, parent: string): boolean {
   const rel = relative(parent, child)
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+  return rel !== "" && !rel.startsWith("..") && !rel.endsWith("/..") && !rel.startsWith(`..${sep}`)
 }
 
-/** Realpath an active run dir; `undefined` unless it resolves to a real directory. */
-function realRunDir(dir: string): string | undefined {
-  try {
-    const real = realpathSync(dir)
-    return statSync(real).isDirectory() ? real : undefined
-  } catch {
-    return undefined
-  }
+function childPath(parent: string, name: string): string {
+  return parent.endsWith(sep) ? parent + name : parent + sep + name
 }
 
 type LstatKind = "missing" | "symlink" | "other" | "unknown"
@@ -138,85 +106,211 @@ function lstatKind(target: string): LstatKind {
 }
 
 /**
- * Reject any symlink in the components from `base` down to and including
- * `targetDir`. A missing or unreadable component is rejected too (fail closed).
+ * Canonicalize an active run dir without trusting it.
+ *
+ * Requirement: a symlinked active run dir must be refused outright. We check
+ * `lstat` (the dir itself is not a link) *and* that the lexical normal form
+ * matches `realpath` (no symlinked ancestor). `undefined` denies.
  */
-function pathHasSymlink(base: string, targetDir: string): boolean {
-  if (targetDir === base) return false
-  const rel = relative(base, targetDir)
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return true
-  let current = base
-  for (const segment of rel.split(/[\\/]+/)) {
-    if (!segment) continue
-    current = join(current, segment)
-    if (lstatKind(current) !== "other") return true
+function canonicalRunDir(dir: string): string | undefined {
+  try {
+    if (lstatSync(dir).isSymbolicLink()) return undefined
+    const real = realpathSync(dir)
+    if (!statSync(real).isDirectory()) return undefined
+    if (resolve(dir) !== real) return undefined
+    return real
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Split a host-supplied resource path into raw components **without**
+ * normalizing it.
+ *
+ * This is deliberately done before any `resolve()`/`normalize()`: those
+ * collapse `..` lexically, so `R/evil/../SPEC.md` (with `evil -> repo/src`)
+ * would look like `R/SPEC.md`, the walk would see no symlink, and the kernel
+ * would still resolve `evil` first and write into the repo root. Rejecting the
+ * raw `.`/`..`/empty segments up front closes that class.
+ *
+ * Fail-closed: returns `undefined` unless the string is an absolute POSIX path
+ * with no dot, dot-dot, or empty component.
+ */
+function splitRawResource(raw: string): string[] | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined
+  if (raw.includes("\0")) return undefined
+  // POSIX absolute. A Windows drive path would be denied here (fail closed).
+  if (!raw.startsWith("/")) return undefined
+  const parts = raw.split(/[\\/]/)
+  if (parts[0] !== "") return undefined
+  const segments: string[] = []
+  for (let i = 1; i < parts.length; i += 1) {
+    const segment = parts[i]
+    if (segment === "" || segment === "." || segment === "..") return undefined
+    segments.push(segment)
+  }
+  return segments.length > 0 ? segments : undefined
+}
+
+/** Keys on a host resource object that may name another path to validate. */
+const PATH_LIKE_KEYS = new Set([
+  "path",
+  "file",
+  "filepath",
+  "filename",
+  "resource",
+  "resources",
+  "uri",
+  "url",
+  "target",
+  "dest",
+  "destination",
+  "source",
+  "src",
+  "dst",
+  "dir",
+  "directory",
+])
+
+function isPathLikeKey(key: string): boolean {
+  return PATH_LIKE_KEYS.has(key.toLowerCase())
+}
+
+type ParsedResources = { ok: boolean; paths: string[] }
+
+/**
+ * Extract *every* path-like value from the host's `resources` shape.
+ *
+ * Fail-closed for unknown/empty shapes. An object may carry several path-like
+ * keys (`path`, `uri`, ...); all of them are collected so the caller validates
+ * every one — never only the first key. Non-path string metadata (`content`,
+ * `diff`, ...) is ignored.
+ */
+function parseResourcePaths(resources: unknown): ParsedResources {
+  const paths: string[] = []
+  let ok = true
+
+  const addString = (value: string): void => {
+    if (value.trim().length === 0) {
+      ok = false
+      return
+    }
+    paths.push(value)
+  }
+
+  const visit = (value: unknown): void => {
+    if (typeof value === "string") {
+      addString(value)
+      return
+    }
+    if (Array.isArray(value)) {
+      if (value.length === 0) {
+        ok = false
+        return
+      }
+      for (const item of value) visit(item)
+      return
+    }
+    if (value && typeof value === "object") {
+      const record = value as Record<string, unknown>
+      let recognized = 0
+      for (const [key, entry] of Object.entries(record)) {
+        if (!isPathLikeKey(key)) continue
+        recognized += 1
+        if (typeof entry === "string") addString(entry)
+        else ok = false
+      }
+      if (recognized === 0) ok = false
+      return
+    }
+    ok = false
+  }
+
+  if (resources === undefined || resources === null) return { ok: false, paths }
+  visit(resources)
+  if (paths.length === 0) ok = false
+  return { ok, paths }
+}
+
+/**
+ * Whether raw components name an allowed spec artifact inside one active run
+ * dir, walking each **unresolved** component from the canonical run dir.
+ *
+ * - The raw segment prefix must equal the run dir's real segments (no lexical
+ *   `..` shortcut survives, because `splitRawResource` already rejected dots).
+ * - Every intermediate component must exist as a real directory (`lstat`).
+ * - The final component must not be a symlink. A missing final target is
+ *   allowed (it is the file about to be created) only when the parent walk
+ *   proved real and contained.
+ * - An existing final target must realpath-contain in the run dir and must not
+ *   be a hardlink (`nlink > 1`) redirecting to another file.
+ */
+function resourceAllowedInRun(rawSegments: string[], dir: string): boolean {
+  const realRun = canonicalRunDir(dir)
+  if (!realRun) return false
+
+  const runSegments = realRun.split(/[\\/]/).filter((segment) => segment.length > 0)
+  if (rawSegments.length <= runSegments.length) return false
+  for (let i = 0; i < runSegments.length; i += 1) {
+    if (rawSegments[i] !== runSegments[i]) return false
+  }
+
+  const components = rawSegments.slice(runSegments.length)
+  const finalName = components[components.length - 1]
+  if (!SPEC_ONLY_FILE_SET.has(finalName)) return false
+
+  let current = realRun
+  for (let i = 0; i < components.length; i += 1) {
+    const next = childPath(current, components[i])
+    const isFinal = i === components.length - 1
+    const kind = lstatKind(next)
+
+    if (isFinal) {
+      if (kind === "symlink" || kind === "unknown") return false
+      if (kind === "missing") return true
+
+      let info
+      try {
+        info = lstatSync(next)
+      } catch {
+        return false
+      }
+      if (info.nlink > 1) return false
+      if (!info.isFile() && !info.isDirectory()) return false
+      let realTarget: string
+      try {
+        realTarget = realpathSync(next)
+      } catch {
+        return false
+      }
+      return realTarget === realRun || isContained(realTarget, realRun)
+    }
+
+    if (kind !== "other") return false
+    try {
+      if (!statSync(next).isDirectory()) return false
+    } catch {
+      return false
+    }
+    current = next
   }
   return false
 }
 
 /**
- * Whether `logical` is an allowed spec artifact relative to one active run dir.
- *
- * Fail-closed: the run dir must realpath to a real directory; the target's
- * parent must be symlink-free and realpath-contained in the run dir; the final
- * component must not be a symlink (even one resolving inside the run dir, which
- * closes the `SPEC.md -> PEERS.md` confused-deputy case); and an existing target
- * must also realpath-contain. A *missing* target is allowed only when its real
- * parent is contained in the run dir.
- */
-function targetAllowedByRun(logical: string, dir: string): boolean {
-  const realRun = realRunDir(dir)
-  if (!realRun) return false
-
-  const targetDir = dirname(logical)
-  const logicalDir = resolve(dir)
-
-  // Walk the host-provided literal path when it is lexically under the active
-  // dir, so a symlinked component is seen even when it resolves back inside.
-  let base: string
-  if (targetDir === logicalDir || isContained(targetDir, logicalDir)) base = logicalDir
-  else if (targetDir === realRun || isContained(targetDir, realRun)) base = realRun
-  else return false
-
-  if (pathHasSymlink(base, targetDir)) return false
-
-  // Resolve the target's parent; a missing target has a real, contained parent.
-  let realParent: string
-  try {
-    realParent = realpathSync(dirname(logical))
-  } catch {
-    return false
-  }
-  if (realParent !== realRun && !isContained(realParent, realRun)) return false
-
-  const finalKind = lstatKind(logical)
-  if (finalKind === "symlink" || finalKind === "unknown") return false
-
-  // Existing target: require realpath containment as well.
-  if (finalKind === "other") {
-    let realTarget: string
-    try {
-      realTarget = realpathSync(logical)
-    } catch {
-      return false
-    }
-    if (realTarget !== realRun && !isContained(realTarget, realRun)) return false
-  }
-  return true
-}
-
-/**
- * A spec-only edit is allowed only when every target names one of the allowed
- * spec artifacts and is contained in one of the active run directories under
- * the fail-closed checks in `targetAllowedByRun`.
+ * A spec-only edit is allowed only when every path-like resource value names
+ * one of the allowed spec artifacts inside one of the active run directories,
+ * under the fail-closed raw-segment walk in `resourceAllowedInRun`.
  */
 function specEditAllowed(resources: unknown, activeRunDirs: readonly string[]): boolean {
-  const paths = resourcePaths(resources)
-  if (paths.length === 0 || activeRunDirs.length === 0) return false
-  return paths.every((resource) => {
-    const logical = resolve(resource)
-    if (!SPEC_ONLY_FILE_SET.has(basename(logical))) return false
-    return activeRunDirs.some((dir) => targetAllowedByRun(logical, dir))
+  if (activeRunDirs.length === 0) return false
+  const parsed = parseResourcePaths(resources)
+  if (!parsed.ok) return false
+  return parsed.paths.every((raw) => {
+    const segments = splitRawResource(raw)
+    if (!segments) return false
+    return activeRunDirs.some((dir) => resourceAllowedInRun(segments, dir))
   })
 }
 
