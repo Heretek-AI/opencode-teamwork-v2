@@ -5979,8 +5979,11 @@ try {
     assert(!/[\u0085\u2028\u2029]/.test(cleanRep) && !cleanRep.includes("\x1b"), "Control chars must be stripped from DOCUMENT_REVIEW_REPORT.md")
 
     // PR #72 remediation: resolveAndReadDocument must return strict ok: false on combo and fd-open errors
-    const comboRefusal = await resolveAndReadDocument(docRoot, { path: "doc.md", url: "https://example.com" })
+    const existingDoc = join(docRoot, "existing-doc.md")
+    writeFileSync(existingDoc, "# Existing\n\nBody.\n")
+    const comboRefusal = await resolveAndReadDocument(docRoot, { path: "existing-doc.md", url: "https://example.com" })
     assert.strictEqual(comboRefusal.ok, false, "source-combo refusal must set ok: false")
+    assert(comboRefusal.error.includes("cannot be combined"), `expected combo error, got: ${comboRefusal.error}`)
     const missingRefusal = await resolveAndReadDocument(docRoot, { path: "nonexistent-doc.md" })
     assert.strictEqual(missingRefusal.ok, false, "openBoundedDocumentFd refusal must set ok: false")
 
@@ -10200,6 +10203,13 @@ process.stdout.write(JSON.stringify({ receipt: "fixture-receipt:" + request.runI
     assert(!authRefused(res), `team/verifier must be able to update the lifecycle: ${res.content}`)
     res = await call("task_update", { sessionId: runId, taskId: "A1", status: "constructor" }, worker)
     assert(res.content.startsWith('Error: Invalid status "constructor"'), `prototype key status must be refused without leakage: ${res.content}`)
+    // Also verify canonicalTaskStatus does not resolve an existing stored "constructor" status via Object.prototype
+    const authzStatePath = join(authzRoot, ".opencode", "teamwork", runId, "state.json")
+    const authzState = JSON.parse(readFileSync(authzStatePath, "utf8"))
+    authzState.tasks.A1.status = "constructor"
+    writeFileSync(authzStatePath, JSON.stringify(authzState, null, 2))
+    res = await call("task_update", { sessionId: runId, taskId: "A1", status: "blocked" }, worker)
+    assert(!authRefused(res) && !res.content.startsWith("Error:"), `stored "constructor" status must fall back to pending and allow transition to blocked: ${res.content}`)
 
     // security_audit: only a descendant team/security-auditor.
     res = await call("security_audit", { sessionId: runId, status: "PASS", findings: [] }, worker)
