@@ -1,0 +1,380 @@
+// L0 unit tests for the XDG run store (run-store.ts) and the leaf-role
+// permission gate (permissions.ts).
+//
+// Hermetic: every artifact is written under a fresh temp `XDG_DATA_HOME` and a
+// fresh temp target root. HOME/XDG_CONFIG_HOME are redirected so nothing can
+// read or write the real user config. The target repo root is snapshotted and
+// must stay byte-for-byte empty of new entries.
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join, relative } from "node:path"
+import {
+  RUN_FILES,
+  RUN_ID,
+  createRun,
+  listRuns,
+  projectKey,
+  resolveRun,
+  teamworkDataDir,
+} from "../plugins/opencode-teamwork/run-store.ts"
+import {
+  READ_ONLY_LEAF_ROLES,
+  SPEC_ONLY_FILES,
+  SPEC_ONLY_ROLES,
+  registerPermissionHooks,
+} from "../plugins/opencode-teamwork/permissions.ts"
+
+const base = mkdtempSync(join(tmpdir(), "teamwork-run-store-"))
+const xdg = join(base, "xdg")
+const home = join(base, "home")
+mkdirSync(home, { recursive: true })
+
+const savedEnv = {
+  XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+  HOME: process.env.HOME,
+  USERPROFILE: process.env.USERPROFILE,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+}
+process.env.XDG_DATA_HOME = xdg
+process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.XDG_CONFIG_HOME = join(home, ".config")
+
+/** Relative paths of every entry under `dir` (files and dirs), sorted. */
+function listTree(dir) {
+  const out = []
+  const visit = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name)
+      out.push(relative(dir, full))
+      if (entry.isDirectory() && !entry.isSymbolicLink()) visit(full)
+    }
+  }
+  visit(dir)
+  return out.sort()
+}
+
+let passed = 0
+let failed = 0
+
+async function runCase(name, fn) {
+  try {
+    await fn()
+    passed += 1
+    console.log(`  PASS ${name}`)
+  } catch (err) {
+    failed += 1
+    console.error(`  FAIL ${name}: ${err?.stack || err}`)
+  }
+}
+
+try {
+  console.log("test-run-store:")
+
+  await runCase("teamworkDataDir honours XDG_DATA_HOME", () => {
+    assert.equal(teamworkDataDir(), join(xdg, "opencode", "teamwork"))
+  })
+
+  await runCase("projectKey is a stable 12-char sha256 prefix of realpathSync(root)", () => {
+    const root = mkdtempSync(join(base, "key-root-"))
+    const key = projectKey(root)
+    assert.match(key, /^[0-9a-f]{12}$/)
+    const expected = createHash("sha256").update(realpathSync(root)).digest("hex").slice(0, 12)
+    assert.equal(key, expected)
+    assert.equal(projectKey(root), key)
+
+    const other = mkdtempSync(join(base, "key-root-other-"))
+    assert.notEqual(projectKey(other), key)
+  })
+
+  await runCase("createRun writes ORIGINAL_REQUEST.md verbatim under XDG only, mode 0o700", () => {
+    const root = mkdtempSync(join(base, "run-root-"))
+    const requestText = "Milestone 3 request\nsecond line — ünïcode ✓\nno trailing change"
+    const ref = createRun(root, requestText)
+
+    assert.match(ref.runId, RUN_ID)
+    const expectedDir = join(teamworkDataDir(), projectKey(root), ref.runId)
+    assert.equal(ref.runDir, expectedDir)
+    assert.equal(ref.paths.request, join(expectedDir, RUN_FILES.request))
+    assert.equal(ref.paths.spec, join(expectedDir, RUN_FILES.spec))
+    assert.equal(ref.paths.peers, join(expectedDir, RUN_FILES.peers))
+    assert.equal(ref.paths.gateResult, join(expectedDir, RUN_FILES.gateResult))
+
+    // Bytes, not just string equality.
+    assert.deepEqual(readFileSync(ref.paths.request), Buffer.from(requestText, "utf8"))
+    assert.equal(statSync(ref.runDir).mode & 0o777, 0o700)
+
+    // Nothing may appear under the target repo root.
+    assert.deepEqual(listTree(root), [])
+  })
+
+  await runCase("createRun records the optional root session id", () => {
+    const root = mkdtempSync(join(base, "session-root-"))
+    const ref = createRun(root, "with session", "ses_root_123")
+    const meta = JSON.parse(readFileSync(join(ref.runDir, ".meta.json"), "utf8"))
+    assert.equal(meta.rootSessionId, "ses_root_123")
+    assert.equal(meta.runId, ref.runId)
+  })
+
+  await runCase("resolveRun returns the created run and refuses traversal/absolute ids", () => {
+    const root = mkdtempSync(join(base, "resolve-root-"))
+    const ref = createRun(root, "resolve me")
+    const resolved = resolveRun(root, ref.runId)
+    assert.equal(resolved.runDir, ref.runDir)
+    assert.equal(resolved.paths.request, ref.paths.request)
+
+    for (const bad of ["..", "../evil", "/etc", "20260101-000000-../evil", "not-a-run", "20260101-000000-OK"]) {
+      assert.throws(() => resolveRun(root, bad), /run-store: refused|does not exist/, `expected refusal for ${bad}`)
+    }
+  })
+
+  await runCase("resolveRun refuses a symlinked run dir and a run under another project key", () => {
+    const root = mkdtempSync(join(base, "symlink-root-"))
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    mkdirSync(projectDir, { recursive: true })
+    const outside = mkdtempSync(join(base, "outside-"))
+    const linkName = "20200101-000000-link"
+    try {
+      symlinkSync(outside, join(projectDir, linkName), "dir")
+    } catch (err) {
+      console.log(`  SKIP symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (existsSync(join(projectDir, linkName))) {
+      assert.throws(() => resolveRun(root, linkName), /symlink/)
+    }
+
+    const otherRoot = mkdtempSync(join(base, "other-root-"))
+    const other = createRun(otherRoot, "other project")
+    assert.throws(() => resolveRun(root, other.runId), /does not exist/)
+  })
+
+  await runCase("listRuns returns newest-first with SPEC/PEERS/GATE_RESULT flags", () => {
+    const root = mkdtempSync(join(base, "list-root-"))
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    mkdirSync(projectDir, { recursive: true })
+
+    const ids = [
+      "20260101-000000-aaa",
+      "20260102-000000-bbb",
+      "20260103-000000-ccc",
+      "20260104-000000-ddd",
+    ]
+    for (const id of ids) mkdirSync(join(projectDir, id), { mode: 0o700 })
+    writeFileSync(join(projectDir, ids[0], RUN_FILES.spec), "# SPEC\n")
+    writeFileSync(join(projectDir, ids[2], RUN_FILES.peers), "| peer |\n")
+    writeFileSync(join(projectDir, ids[2], RUN_FILES.gateResult), "PASS\n")
+
+    // A non-directory and a symlinked dir with run-shaped names must be skipped.
+    writeFileSync(join(projectDir, "20260105-000000-file"), "not a run")
+    const outside = mkdtempSync(join(base, "list-outside-"))
+    try {
+      symlinkSync(outside, join(projectDir, "20260106-000000-sym"), "dir")
+    } catch (err) {
+      console.log(`  SKIP list symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+
+    const runs = listRuns(root)
+    assert.deepEqual(
+      runs.map((run) => run.runId),
+      ["20260104-000000-ddd", "20260103-000000-ccc", "20260102-000000-bbb", "20260101-000000-aaa"],
+    )
+
+    const byId = new Map(runs.map((run) => [run.runId, run]))
+    assert.equal(byId.get(ids[0]).hasSpec, true)
+    assert.equal(byId.get(ids[0]).hasPeers, false)
+    assert.equal(byId.get(ids[0]).hasGateResult, false)
+    assert.equal(byId.get(ids[2]).hasSpec, false)
+    assert.equal(byId.get(ids[2]).hasPeers, true)
+    assert.equal(byId.get(ids[2]).hasGateResult, true)
+    assert.equal(byId.get(ids[1]).hasSpec, false)
+
+    const missingRoot = mkdtempSync(join(base, "list-missing-"))
+    assert.deepEqual(listRuns(missingRoot), [])
+  })
+
+  await runCase("permission maps match the brief's role lists", () => {
+    assert.deepEqual(
+      [...READ_ONLY_LEAF_ROLES].sort(),
+      [
+        "challenger",
+        "dependency",
+        "doc-reviewer",
+        "interviewer",
+        "optimizer-analyst",
+        "optimizer-critic",
+        "optimizer-victory-auditor",
+        "proposer",
+        "referee",
+        "reviewer",
+        "spec-reviewer",
+      ].sort(),
+    )
+    assert.deepEqual([...SPEC_ONLY_ROLES].sort(), ["optimizer-clarifier", "spec-miner"].sort())
+    assert.deepEqual(
+      [...SPEC_ONLY_FILES].sort(),
+      ["BASELINE_METRICS.json", "SPEC.md", "TARGET_SPEC.json"].sort(),
+    )
+  })
+
+  await runCase("permission hook denies read-only edit/subagent and allows builder edit", async () => {
+    const root = mkdtempSync(join(base, "perm-root-"))
+    const ref = createRun(root, "permission run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    const seenSessions = []
+    await registerPermissionHooks(ctx, (sessionID) => {
+      seenSessions.push(sessionID)
+      return [ref.runDir]
+    })
+
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0].name, "evaluate")
+
+    async function evaluate(agent, action, resources) {
+      const ev = { sessionID: "ses_perm", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const repoFile = join(root, "src", "index.ts")
+
+    const reviewerEdit = await evaluate("team/reviewer", "edit", [repoFile])
+    assert.equal(reviewerEdit.effect, "deny")
+    assert.match(reviewerEdit.message, /read-only/)
+
+    const reviewerSubagent = await evaluate("team/reviewer", "subagent", [])
+    assert.equal(reviewerSubagent.effect, "deny")
+
+    const bareReviewer = await evaluate("challenger", "edit", [repoFile])
+    assert.equal(bareReviewer.effect, "deny")
+
+    const builderEdit = await evaluate("team/implementer", "edit", [repoFile])
+    assert.notEqual(builderEdit.effect, "deny")
+
+    const reviewerShell = await evaluate("team/reviewer", "shell", [])
+    assert.notEqual(reviewerShell.effect, "deny")
+    assert.equal(seenSessions.length, 0, "read-only deny must not need the active run dirs")
+  })
+
+  await runCase("spec-only roles may edit the three spec files inside the run dir only", async () => {
+    const root = mkdtempSync(join(base, "spec-root-"))
+    const ref = createRun(root, "spec permission run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    const seenSessions = []
+    await registerPermissionHooks(ctx, (sessionID) => {
+      seenSessions.push(sessionID)
+      return [ref.runDir]
+    })
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_spec", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const specEdit = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "SPEC.md")])
+    assert.notEqual(specEdit.effect, "deny")
+
+    const targetEdit = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "TARGET_SPEC.json")])
+    assert.notEqual(targetEdit.effect, "deny")
+
+    const metricsEdit = await evaluate("team/optimizer-clarifier", "edit", [join(ref.runDir, "BASELINE_METRICS.json")])
+    assert.notEqual(metricsEdit.effect, "deny")
+
+    // A string resource (not an array) and a `{ path }` object are both accepted.
+    const stringResource = await evaluate("team/spec-miner", "edit", join(ref.runDir, "SPEC.md"))
+    assert.notEqual(stringResource.effect, "deny")
+    const objectResource = await evaluate("team/spec-miner", "edit", [{ path: join(ref.runDir, "SPEC.md") }])
+    assert.notEqual(objectResource.effect, "deny")
+
+    const outsideRepo = await evaluate("team/spec-miner", "edit", [join(root, "README.md")])
+    assert.equal(outsideRepo.effect, "deny")
+
+    const otherFile = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "notes.txt")])
+    assert.equal(otherFile.effect, "deny")
+
+    const subagent = await evaluate("team/spec-miner", "subagent", [])
+    assert.equal(subagent.effect, "deny")
+
+    assert.ok(seenSessions.every((id) => id === "ses_spec"))
+    assert.ok(seenSessions.length >= 1)
+  })
+
+  await runCase("spec-only edit is denied with no active run dir or a symlink escape", async () => {
+    const root = mkdtempSync(join(base, "spec-escape-root-"))
+    const ref = createRun(root, "escape run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    let activeDirs = []
+    await registerPermissionHooks(ctx, () => activeDirs)
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_escape", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    const noDirs = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "SPEC.md")])
+    assert.equal(noDirs.effect, "deny")
+
+    activeDirs = [ref.runDir]
+    const outsideFile = join(base, "secret.txt")
+    writeFileSync(outsideFile, "secret\n")
+    const link = join(ref.runDir, "SPEC.md")
+    let linked = false
+    try {
+      symlinkSync(outsideFile, link, "file")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP spec symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      const escaped = await evaluate("team/spec-miner", "edit", [link])
+      assert.equal(escaped.effect, "deny")
+    }
+  })
+
+  await runCase("registerPermissionHooks is a no-op without ctx.permission.hook", async () => {
+    await registerPermissionHooks({}, () => [])
+    await registerPermissionHooks({ permission: {} }, () => [])
+  })
+} finally {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  rmSync(base, { recursive: true, force: true })
+}
+
+console.log(`test-run-store: ${passed} passed, ${failed} failed`)
+if (failed > 0) process.exit(1)
