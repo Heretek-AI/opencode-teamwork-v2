@@ -96,6 +96,19 @@ function childPath(parent: string, name: string): string {
 
 type LstatKind = "missing" | "symlink" | "other" | "unknown"
 
+/**
+ * Split a path into components on the **platform** separator only.
+ *
+ * On POSIX a backslash is an ordinary filename character, so treating it as a
+ * separator would make the guard walk a different path than the kernel: e.g.
+ * `R/evil\SPEC.md` is one component the kernel resolves (through a symlink)
+ * while a `[\\/]` split would see `evil` + `SPEC.md` and walk a safe missing
+ * file. Node accepts both separators on Windows, so there we keep both.
+ */
+function splitPathParts(value: string): string[] {
+  return value.split(sep === "\\" ? /[\\/]/ : "/")
+}
+
 /** Classify a path with `lstat` (never follows the final component). */
 function lstatKind(target: string): LstatKind {
   try {
@@ -142,7 +155,8 @@ function splitRawResource(raw: string): string[] | undefined {
   if (raw.includes("\0")) return undefined
   // POSIX absolute. A Windows drive path would be denied here (fail closed).
   if (!raw.startsWith("/")) return undefined
-  const parts = raw.split(/[\\/]/)
+  // Platform separator only: a backslash is a real character on POSIX.
+  const parts = splitPathParts(raw)
   if (parts[0] !== "") return undefined
   const segments: string[] = []
   for (let i = 1; i < parts.length; i += 1) {
@@ -250,7 +264,7 @@ function resourceAllowedInRun(rawSegments: string[], dir: string): boolean {
   const realRun = canonicalRunDir(dir)
   if (!realRun) return false
 
-  const runSegments = realRun.split(/[\\/]/).filter((segment) => segment.length > 0)
+  const runSegments = splitPathParts(realRun).filter((segment) => segment.length > 0)
   if (rawSegments.length <= runSegments.length) return false
   for (let i = 0; i < runSegments.length; i += 1) {
     if (rawSegments[i] !== runSegments[i]) return false

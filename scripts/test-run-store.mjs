@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, relative } from "node:path"
+import { join, relative, sep } from "node:path"
 import {
   RUN_FILES,
   RUN_ID,
@@ -790,6 +790,133 @@ try {
       const ev = await evaluate([join(ref.runDir, "SPEC.md")])
       assert.equal(ev.effect, "deny")
     }
+  })
+  await runCase("spec-only edit denies a backslash-in-filename symlink (POSIX separator only)", async () => {
+    if (sep !== "/") {
+      console.log("  SKIP backslash-filename fixture only meaningful on POSIX")
+      return
+    }
+    const root = mkdtempSync(join(base, "spec-backslash-root-"))
+    const outside = mkdtempSync(join(base, "spec-backslash-outside-"))
+    const ref = createRun(root, "backslash run")
+    const outsideTarget = join(outside, "SPEC.md")
+    writeFileSync(outsideTarget, "ORIGINAL-OUTSIDE\n")
+    const before = readFileSync(outsideTarget)
+
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_backslash", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // R/evil is a real directory, and R/evil\SPEC.md is ONE filename containing
+    // a literal backslash that is a symlink to outside/SPEC.md. A [\\/] split
+    // would see "evil" + "SPEC.md" and walk a safe missing file; the kernel
+    // follows the symlink and overwrites outside/SPEC.md.
+    mkdirSync(join(ref.runDir, "evil"))
+    let linked = false
+    try {
+      symlinkSync(outsideTarget, join(ref.runDir, "evil\\SPEC.md"), "file")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP backslash symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      const raw = `${ref.runDir}/evil\\SPEC.md`
+      const ev = await evaluate([raw])
+      console.log(`  DENY backslash symlink R/evil\\SPEC.md: ${ev.effect} — ${ev.message}`)
+      assert.equal(ev.effect, "deny")
+      // Simulate the host write that would follow an "allow".
+      if (ev.effect !== "deny") writeFileSync(raw, "LEAKED\n")
+      assert.deepEqual(readFileSync(outsideTarget), before, "outside/SPEC.md must stay byte-identical")
+    }
+    assert.deepEqual(listTree(root), [], "the target repo root must stay empty")
+  })
+
+  await runCase("spec-only edit denies a raw backslash run-dir escape and creates nothing", async () => {
+    if (sep !== "/") {
+      console.log("  SKIP raw backslash run-dir fixture only meaningful on POSIX")
+      return
+    }
+    const root = mkdtempSync(join(base, "spec-raw-backslash-root-"))
+    const ref = createRun(root, "raw backslash run")
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_raw_backslash", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // R\SPEC.md joins the run dir and SPEC.md with a backslash; the kernel would
+    // create <projectDir>/<runId>\SPEC.md, a sibling of the active run dir.
+    const raw = `${ref.runDir}\\SPEC.md`
+    const ev = await evaluate([raw])
+    console.log(`  DENY raw R\\SPEC.md: ${ev.effect} — ${ev.message}`)
+    assert.equal(ev.effect, "deny")
+    if (ev.effect !== "deny") writeFileSync(raw, "LEAKED\n")
+    assert.equal(existsSync(raw), false, "no sibling file may be created outside the run dir")
+    assert.deepEqual(
+      [...readdirSync(projectDir)].sort(),
+      [ref.runId],
+      "the project dir must contain only the real run dir",
+    )
+  })
+
+  await runCase("spec-only edit treats an in-run backslash filename by basename, not as a separator", async () => {
+    if (sep !== "/") {
+      console.log("  SKIP in-run backslash filename only meaningful on POSIX")
+      return
+    }
+    const root = mkdtempSync(join(base, "spec-backslash-name-root-"))
+    const ref = createRun(root, "backslash name run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (resources) => {
+      const ev = { sessionID: "ses_backslash_name", agent: "team/spec-miner", action: "edit", resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // A real regular file named "weird\name" inside the run dir: not an allowed
+    // basename, so it must be denied (never split into "weird" + "name").
+    const weird = join(ref.runDir, "weird\\name")
+    writeFileSync(weird, "not a spec\n")
+    const denied = await evaluate([weird])
+    console.log(`  DENY in-run backslash filename R/weird\\name: ${denied.effect} — ${denied.message}`)
+    assert.equal(denied.effect, "deny")
+
+    // Legitimate SPEC.md (missing then existing) still allowed.
+    const missing = await evaluate([join(ref.runDir, "SPEC.md")])
+    assert.notEqual(missing.effect, "deny")
+    writeFileSync(join(ref.runDir, "SPEC.md"), "# SPEC\n")
+    const present = await evaluate([join(ref.runDir, "SPEC.md")])
+    assert.notEqual(present.effect, "deny")
   })
 } finally {
   for (const [key, value] of Object.entries(savedEnv)) {
