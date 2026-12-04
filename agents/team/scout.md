@@ -30,7 +30,10 @@ every downstream agent is wrong.
 
 ## Output
 
-Write to `.opencode/teamwork/<session-id>/scout-report.md`. Structure:
+Write to `.opencode/teamwork/<session-id>/scout-report.md`. `team/scout` is
+outside the continuity handoff matrix and does not have access to
+`teamwork_handoff` or `teamwork_evidence`; deliver your findings via
+`scout-report.md` and your final response. Structure:
 
 ```md
 # Scout Report

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { isHandoffEligibleRole } from "./handoff.ts"
 import { clean } from "./text-utils.ts"
 
 /**
@@ -21,7 +22,12 @@ const ACTIVE_PHASES = new Set([
   "MERGE",
 ])
 
-const HANDOFF_EXEMPT_TEAM_AGENTS = new Set(["team/sentinel", "team/crafter"])
+const ORCHESTRATOR_ROLES = new Set(["team/sentinel", "team/orchestrator"])
+
+/** True when a tracked child subagent must record a `teamwork_handoff` before going idle. */
+function requiresChildHandoff(agent: string): boolean {
+  return isHandoffEligibleRole(agent) && !ORCHESTRATOR_ROLES.has(agent)
+}
 
 type TrackedSubagent = {
   childSessionID: string
@@ -285,7 +291,7 @@ function collectStalledChildren(
 ): TrackedSubagent[] {
   const stalledChildren: TrackedSubagent[] = []
   for (const child of trackedSubagents.values()) {
-    if (child.parentSessionID !== sessionID || child.handoffRecorded) continue
+    if (child.parentSessionID !== sessionID || child.handoffRecorded || !requiresChildHandoff(child.agent)) continue
     if (child.runPath && hasRecentHandoff(child.runPath, child.agent, child.dispatchedAt, child.childSessionID)) {
       child.handoffRecorded = true
       child.stalled = false
@@ -430,7 +436,7 @@ export async function registerSubagentAndIdleHooks(
       const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, readRunPhase)
       if (!runPath) return
 
-      if (tracked && !HANDOFF_EXEMPT_TEAM_AGENTS.has(agent)) {
+      if (tracked && requiresChildHandoff(agent)) {
         await handleTrackedChildIdle(ctx, sessionID, runPath, tracked, hasRecentHandoff)
         return
       }

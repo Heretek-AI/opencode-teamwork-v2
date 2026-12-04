@@ -18,6 +18,8 @@
 //
 // Zero runtime dependencies. Erasable TypeScript only.
 
+import { HANDOFF_ELIGIBLE_ROLES } from "./handoff.ts"
+
 const INSTALLED_TEAM_ROLES = new Set([
   "team/crafter",
   "team/sentinel",
@@ -121,18 +123,7 @@ const RULES: Record<string, RoleSpec> = {
   },
   handoff: {
     actions: {
-      "*": [
-        "team/worker",
-        "team/proof-worker",
-        "team/segment-reviewer",
-        "team/synthesizer",
-        "team/verifier",
-        "team/falsifier",
-        "team/security-auditor",
-        "team/victory-auditor",
-        "team/sentinel",
-        "team/orchestrator",
-      ],
+      "*": [...HANDOFF_ELIGIBLE_ROLES],
     },
     requireRoot: true,
   },

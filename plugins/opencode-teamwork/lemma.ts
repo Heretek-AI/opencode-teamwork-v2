@@ -3094,7 +3094,7 @@ function recordLemmaAttempt(
 function resolveUpdateDeclaration(
   declaration: string | undefined,
 ): { declaration?: string | null } | { error: string } {
-  if (declaration === undefined) return {}
+  if (typeof declaration !== "string") return {}
   const decl = declaration.trim()
   if (!decl) return { declaration: null }
   if (!isSafeLeanDeclarationName(decl)) {

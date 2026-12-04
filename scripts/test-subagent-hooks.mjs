@@ -306,6 +306,128 @@ try {
     await mock.emitIdle({ sessionID: "ses-worker-6", background: [] })
     assert.equal(mock.syntheticCalls.length, 1 + MAX_IDLE_NUDGES)
   })
+
+  await runCase("does not nudge team/scout or other non-handoff roles on idle and does not mark them stalled", async () => {
+    const runPath = join(tmp, "run-scout")
+    mkdirSync(runPath, { recursive: true })
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH", tasks: {} }))
+
+    const nonHandoffRoles = [
+      "team/scout",
+      "team/crafter",
+      "team/formalization-reviewer",
+      "team/proposer",
+      "team/referee",
+    ]
+    const sessionAgents = { "ses-sentinel": "team/sentinel" }
+    for (const [idx, role] of nonHandoffRoles.entries()) {
+      sessionAgents[`ses-nonhandoff-${idx}`] = role
+    }
+
+    const mock = createMockCtx(sessionAgents)
+    const { trackedSubagents } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    for (const [idx, role] of nonHandoffRoles.entries()) {
+      const childID = `ses-nonhandoff-${idx}`
+      await mock.emitToolBefore({
+        tool: "subagent",
+        id: `call-nh-${idx}`,
+        sessionID: "ses-sentinel",
+        agent: "team/sentinel",
+        input: { agent: role, description: `Survey (${role})`, prompt: "Inspect workspace" },
+      })
+      await mock.emitToolAfter({
+        tool: "subagent",
+        id: `call-nh-${idx}`,
+        sessionID: "ses-sentinel",
+        agent: "team/sentinel",
+        status: "completed",
+        input: { agent: role, description: `Survey (${role})` },
+        result: { metadata: { sessionID: childID, status: "completed" } },
+      })
+
+      for (let i = 0; i < MAX_IDLE_NUDGES + 2; i += 1) {
+        await mock.emitIdle({ sessionID: childID, background: [] })
+      }
+      assert.equal(trackedSubagents.get(childID).stalled, false, `${role} must not be marked stalled`)
+    }
+
+    // Sentinel going idle after non-handoff children finish must not receive a stalled-child nudge.
+    await mock.emitIdle({ sessionID: "ses-sentinel", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+  })
+
+  await runCase("still nudges all handoff-eligible child roles (worker, verifier, falsifier, security-auditor, victory-auditor)", async () => {
+    const runPath = join(tmp, "run-guarded")
+    mkdirSync(runPath, { recursive: true })
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH", tasks: {} }))
+
+    const guardedRoles = [
+      "team/worker",
+      "team/verifier",
+      "team/falsifier",
+      "team/security-auditor",
+      "team/victory-auditor",
+    ]
+    const sessionAgents = { "ses-sentinel": "team/sentinel" }
+    for (const [idx, role] of guardedRoles.entries()) {
+      sessionAgents[`ses-guarded-${idx}`] = role
+    }
+
+    const mock = createMockCtx(sessionAgents)
+    await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    for (const [idx, role] of guardedRoles.entries()) {
+      const childID = `ses-guarded-${idx}`
+      await mock.emitToolAfter({
+        tool: "subagent",
+        id: `call-g-${idx}`,
+        sessionID: "ses-sentinel",
+        agent: "team/sentinel",
+        status: "completed",
+        input: { agent: role, description: `Task for ${role}` },
+        result: { metadata: { sessionID: childID } },
+      })
+      await mock.emitIdle({ sessionID: childID, background: [] })
+    }
+
+    assert.equal(mock.syntheticCalls.length, guardedRoles.length)
+    for (const [idx, role] of guardedRoles.entries()) {
+      assert.equal(mock.syntheticCalls[idx].sessionID, `ses-guarded-${idx}`, `expected nudge for ${role}`)
+      assert.match(mock.syntheticCalls[idx].text, /teamwork_handoff/)
+    }
+  })
+
+  await runCase("does not treat a subagent-tracked team/sentinel as a handoff-required child", async () => {
+    const runPath = join(tmp, "run-sentinel-child")
+    mkdirSync(runPath, { recursive: true })
+    writeFileSync(join(runPath, "state.json"), JSON.stringify({ phase: "DISPATCH", tasks: {} }))
+
+    const mock = createMockCtx({ "ses-root": "team/orchestrator", "ses-sentinel-child": "team/sentinel" })
+    const { trackedSubagents } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    await mock.emitToolAfter({
+      tool: "subagent",
+      id: "call-sent",
+      sessionID: "ses-root",
+      agent: "team/orchestrator",
+      status: "completed",
+      input: { agent: "team/sentinel", description: "Coordinate wave" },
+      result: { metadata: { sessionID: "ses-sentinel-child" } },
+    })
+
+    for (let i = 0; i < MAX_IDLE_NUDGES + 1; i += 1) {
+      await mock.emitIdle({ sessionID: "ses-sentinel-child", background: [] })
+    }
+    assert.equal(trackedSubagents.get("ses-sentinel-child").stalled, false)
+    assert.equal(mock.syntheticCalls.length, 0)
+  })
 } finally {
   rmSync(tmp, { recursive: true, force: true })
 }

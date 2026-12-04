@@ -95,3 +95,41 @@ test("K1 subagent hooks + experimental.idle guard inside OpenCode 2.4.4 runtime"
     expect(await syntheticTexts(loaded, buildSession.id)).toHaveLength(0)
   })
 })
+
+test("K2 team/scout is exempt from the experimental.idle handoff guard inside OpenCode 2.4.4 runtime", async () => {
+  await withHost("k2-scout-idle", async ({ project, loaded, root }) => {
+    const tools = await openLocationTools(loaded, project.root)
+    const runId = "20261204-000002-k2"
+    await planRun(loaded, root, {
+      sessionId: runId,
+      topology: "small-focused",
+      request: "Survey codebase",
+      tasks: [{ id: "t1", agent: "team/worker", dependsOn: [], maxRounds: 2 }],
+    })
+    const sentinelID = root.id
+
+    const subRes = await runtimeExecute(
+      tools,
+      "subagent",
+      {
+        agent: "team/scout",
+        description: "Survey module boundaries",
+        prompt: `Teamwork run ${runId}. Survey the repository and write scout-report.md.`,
+      },
+      { sessionID: sentinelID, agent: "team/sentinel", id: "call_subagent_k2" },
+    )
+    const scoutID = subRes?.metadata?.sessionID
+    expect(typeof scoutID).toBe("string")
+    expect(scoutID.length).toBeGreaterThan(0)
+
+    // Scout goes idle repeatedly without teamwork_handoff -> 0 nudges.
+    await triggerIdle(loaded, project.root, scoutID, [])
+    await triggerIdle(loaded, project.root, scoutID, [])
+    await triggerIdle(loaded, project.root, scoutID, [])
+    expect(await syntheticTexts(loaded, scoutID)).toHaveLength(0)
+
+    // Sentinel going idle afterward receives 0 stalled-child nudges.
+    await triggerIdle(loaded, project.root, sentinelID, [])
+    expect(await syntheticTexts(loaded, sentinelID)).toHaveLength(0)
+  })
+})

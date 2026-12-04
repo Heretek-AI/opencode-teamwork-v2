@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-12-04
+
+### Fixed
+
+- **Derive subagent idle-guard handoff eligibility from canonical handoff roles (#73):**
+  - Exported `HANDOFF_ELIGIBLE_ROLES` and `isHandoffEligibleRole` from
+    `plugins/opencode-teamwork/handoff.ts` and reused `HANDOFF_ELIGIBLE_ROLES`
+    in `plugins/opencode-teamwork/authorize.ts` so the handoff role list has a
+    single source of truth.
+  - Updated `plugins/opencode-teamwork/subagent-hooks.ts` to gate the
+    `experimental.idle` handoff guard and `collectStalledChildren` on
+    `isHandoffEligibleRole(agent) && !ORCHESTRATOR_ROLES.has(agent)` instead of
+    the hand-maintained `HANDOFF_EXEMPT_TEAM_AGENTS` set. `team/scout` (and
+    other non-handoff roles such as `team/crafter`,
+    `team/formalization-reviewer`, `team/proposer`, and `team/referee`) no
+    longer get nudged for `teamwork_handoff` or marked `stalled`, while
+    handoff-eligible child roles (`team/worker`, `team/verifier`,
+    `team/falsifier`, `team/security-auditor`, `team/victory-auditor`, etc.)
+    keep the guard.
+  - Clarified in `docs/ARTIFACTS.md` and `agents/team/scout.md` that
+    `team/scout` is outside the continuity handoff matrix and does not have
+    access to `teamwork_handoff` or `teamwork_evidence`.
+  - Added L0 (`scripts/test-subagent-hooks.mjs`, `scripts/test-engine.mjs`)
+    and L1/L2 runtime (`tests/runtime/spec/k-subagent-idle.test.ts` K2)
+    regression coverage.
+- **PR #72 refactor regressions:**
+  - Restored `!cheap ||` null-guard before `cheap.headSha !== current.headSha`
+    in `claimReadyTasks` (`plugins/opencode-teamwork/tools.ts`) so a failed
+    `captureGitBaselineCheap` when `current.headSha` is `undefined` marks the
+    claim `needs-inspection` instead of throwing `TypeError` inside the lock.
+  - Converted `CANONICAL_STATUS_BY_SHORT` to a `Map` (`tools.ts`) so both
+    `canonicalTaskStatus` and `teamwork_task_update` pre-capture lookups avoid
+    prototype-chain keys.
+  - Restored `ok: false` on `openBoundedDocumentFd` and
+    `checkDocumentSourceCombo` error returns in
+    `plugins/opencode-teamwork/document-review.ts`.
+  - Restored `typeof declaration !== "string"` in `resolveUpdateDeclaration`
+    (`plugins/opencode-teamwork/lemma.ts`) so direct `declaration: null`
+    updates do not throw `TypeError`.
+
 ## [0.21.1] - 2026-12-03
 
 ### Fixed
