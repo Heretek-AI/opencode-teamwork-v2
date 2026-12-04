@@ -31,7 +31,7 @@ import { collectSecurityReport, hardenedExitCode } from "../lib/security.mjs"
 import { buildTimeline, renderTimeline, timelineWarnings } from "../lib/timeline.mjs"
 import { buildExportData, renderExport } from "../lib/export.mjs"
 import { verifyRun, renderVerify, verifyExitCode, VerifyUsageError } from "../lib/verify.mjs"
-import { readRegularBounded } from "../plugins/opencode-teamwork/safe-fs.mjs"
+import { readRegularBounded } from "../lib/safe-read.mjs"
 import { fetchOidcJwks } from "../lib/oidc-fetch.mjs"
 
 // Echo a user-supplied value in an error message: control characters become "?"

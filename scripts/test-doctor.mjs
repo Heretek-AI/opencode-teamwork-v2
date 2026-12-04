@@ -9,7 +9,7 @@
 
 import { runDoctor, CHECK_NAMES, nextSteps } from "../lib/doctor.mjs"
 import { TEAM_AGENTS, PACKAGE_NAME, writeModelMap } from "../lib/team.mjs"
-import { resolveTrustedExecutable } from "../plugins/opencode-teamwork/safe-fs.mjs"
+import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"

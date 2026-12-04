@@ -10,7 +10,7 @@
 // plan tool's default $20 budget because the cost tool floors the percentage.
 
 import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
-import { resolveTrustedExecutable } from "../plugins/opencode-teamwork/safe-fs.mjs"
+import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
 import { registerTool } from "./tool-registry.mjs"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
