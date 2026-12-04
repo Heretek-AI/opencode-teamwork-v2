@@ -107,7 +107,7 @@ try {
     const ref = createRun(root, requestText)
 
     assert.match(ref.runId, RUN_ID)
-    const expectedDir = join(teamworkDataDir(), projectKey(root), ref.runId)
+    const expectedDir = join(realpathSync(teamworkDataDir()), projectKey(root), ref.runId)
     assert.equal(ref.runDir, expectedDir)
     assert.equal(ref.paths.request, join(expectedDir, RUN_FILES.request))
     assert.equal(ref.paths.spec, join(expectedDir, RUN_FILES.spec))
@@ -252,6 +252,39 @@ try {
     assert.deepEqual(listRuns(missingRoot), [])
   })
 
+  await runCase("listRuns flags ignore symlinked artifacts (non-follow, regular file only)", () => {
+    const root = mkdtempSync(join(base, "list-flags-root-"))
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    mkdirSync(projectDir, { recursive: true })
+    const outside = mkdtempSync(join(base, "list-flags-outside-"))
+    writeFileSync(join(outside, "SPEC.md"), "# outside spec\n")
+    writeFileSync(join(outside, "GATE_RESULT.md"), "PASS\n")
+
+    const id = "20260107-000000-sym"
+    mkdirSync(join(projectDir, id), { mode: 0o700 })
+    let linked = false
+    try {
+      symlinkSync(join(outside, "SPEC.md"), join(projectDir, id, RUN_FILES.spec), "file")
+      symlinkSync(join(outside, "GATE_RESULT.md"), join(projectDir, id, RUN_FILES.gateResult), "file")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP list flag symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+
+    const runs = listRuns(root)
+    const entry = runs.find((run) => run.runId === id)
+    assert.ok(entry, "the run dir itself is still listed")
+    if (linked) {
+      assert.equal(entry.hasSpec, false, "a symlinked SPEC.md must not report hasSpec")
+      assert.equal(entry.hasGateResult, false, "a symlinked GATE_RESULT.md must not report hasGateResult")
+    }
+
+    // A regular file still counts.
+    writeFileSync(join(projectDir, id, RUN_FILES.peers), "| peer |\n")
+    const refreshed = listRuns(root).find((run) => run.runId === id)
+    assert.equal(refreshed.hasPeers, true)
+  })
+
   await runCase("permission maps match the brief's role lists", () => {
     assert.deepEqual(
       [...READ_ONLY_LEAF_ROLES].sort(),
@@ -358,6 +391,13 @@ try {
     assert.notEqual(stringResource.effect, "deny")
     const objectResource = await evaluate("team/spec-miner", "edit", [{ path: join(ref.runDir, "SPEC.md") }])
     assert.notEqual(objectResource.effect, "deny")
+
+    // Defence in depth: a nested object naming a second path is denied, not ignored.
+    const nestedPath = await evaluate("team/spec-miner", "edit", [
+      { path: join(ref.runDir, "SPEC.md"), extra: { path: join(root, "README.md") } },
+    ])
+    assert.equal(nestedPath.effect, "deny")
+    assert.match(nestedPath.message, /may only edit/)
 
     const outsideRepo = await evaluate("team/spec-miner", "edit", [join(root, "README.md")])
     assert.equal(outsideRepo.effect, "deny")
@@ -535,6 +575,32 @@ try {
     try {
       assert.throws(() => createRun(root, "must not land in the repo"), /inside the target repository/)
       assert.deepEqual(listTree(root), [], "no xdg dir or run may be created under the repo")
+      assert.deepEqual(listRuns(root), [])
+      assert.throws(() => resolveRun(root, "20200101-000000-any"), /inside the target repository/)
+    } finally {
+      if (previous === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = previous
+    }
+  })
+
+  await runCase("refuses an XDG sibling '<root>/..xdg' and writes nothing under the repo", () => {
+    const root = mkdtempSync(join(base, "xdg-dotdot-root-"))
+    const dotdotXdg = join(root, "..xdg")
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = dotdotXdg
+    try {
+      let message = ""
+      try {
+        createRun(root, "must not land under the repo")
+        assert.fail("createRun must refuse an XDG dir whose name only begins with '..'")
+      } catch (err) {
+        message = err?.message || String(err)
+        assert.match(message, /inside the target repository/)
+      }
+      console.log(`  DENY XDG_DATA_HOME=${dotdotXdg}: ${message}`)
+      assert.equal(existsSync(dotdotXdg), false, "the ..xdg sibling must not be created")
+      assert.deepEqual(listTree(root), [], "the target repo tree must contain no ..xdg entry")
+      assert.deepEqual(readdirSync(root), [], "the repo root must contain no new entries")
       assert.deepEqual(listRuns(root), [])
       assert.throws(() => resolveRun(root, "20200101-000000-any"), /inside the target repository/)
     } finally {

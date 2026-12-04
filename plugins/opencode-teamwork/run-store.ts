@@ -35,7 +35,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, isAbsolute, join, relative } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { clean } from "./text-utils.ts"
 
 /** Canonical run-directory name: `YYYYMMDD-HHMMSS-<suffix>`. */
@@ -252,8 +252,20 @@ function atomicWrite(target: string, content: string, mode: number): void {
 }
 
 function isContained(child: string, parent: string): boolean {
+  // Exact boundary: a sibling component whose name merely begins with ".."
+  // (for example `<root>/..xdg`) is still inside `parent`; only the whole
+  // component `..` and a leading `../` escape.
   const rel = relative(parent, child)
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** True when `target` is an existing regular file reached without following a link. */
+function isRegularFile(target: string): boolean {
+  try {
+    return lstatSync(target).isFile()
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -338,9 +350,11 @@ export function listRuns(root: string): RunListEntry[] {
     if (!isContained(realRun, realData)) continue
     entries.push({
       ...runRef(name, runDir),
-      hasSpec: existsSync(join(runDir, RUN_FILES.spec)),
-      hasPeers: existsSync(join(runDir, RUN_FILES.peers)),
-      hasGateResult: existsSync(join(runDir, RUN_FILES.gateResult)),
+      // Non-follow flags: a symlinked SPEC.md/PEERS.md/GATE_RESULT.md is not
+      // evidence that the artifact exists, so only regular files count.
+      hasSpec: isRegularFile(join(runDir, RUN_FILES.spec)),
+      hasPeers: isRegularFile(join(runDir, RUN_FILES.peers)),
+      hasGateResult: isRegularFile(join(runDir, RUN_FILES.gateResult)),
     })
   }
 

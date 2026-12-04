@@ -16,7 +16,7 @@
 // Erasable TypeScript only, no runtime dependencies.
 
 import { lstatSync, realpathSync, statSync } from "node:fs"
-import { relative, resolve, sep } from "node:path"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 
 /** Fresh-context or analysis roles that must never write or delegate. */
 export const READ_ONLY_LEAF_ROLES: readonly string[] = Object.freeze([
@@ -87,7 +87,7 @@ function deny(ev: PermissionEvaluation, reason: string): void {
 
 function isContained(child: string, parent: string): boolean {
   const rel = relative(parent, child)
-  return rel !== "" && !rel.startsWith("..") && !rel.endsWith("/..") && !rel.startsWith(`..${sep}`)
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
 function childPath(parent: string, name: string): string {
@@ -153,13 +153,18 @@ function canonicalRunDir(dir: string): string | undefined {
 function splitRawResource(raw: string): string[] | undefined {
   if (typeof raw !== "string" || raw.length === 0) return undefined
   if (raw.includes("\0")) return undefined
-  // POSIX absolute. A Windows drive path would be denied here (fail closed).
-  if (!raw.startsWith("/")) return undefined
+  // Absolute on the host platform (POSIX `/...`, Windows `C:\...`); anything
+  // relative is refused.
+  if (!isAbsolute(raw)) return undefined
   // Platform separator only: a backslash is a real character on POSIX.
   const parts = splitPathParts(raw)
-  if (parts[0] !== "") return undefined
+  // Windows drive letter ("C:") is part of the prefix and is kept in the
+  // segments so it compares equal to the canonical run dir's split.
+  const drivePrefix = sep === "\\" && /^[A-Za-z]:$/.test(parts[0])
+  if (parts[0] !== "" && !drivePrefix) return undefined
+  const start = drivePrefix ? 0 : 1
   const segments: string[] = []
-  for (let i = 1; i < parts.length; i += 1) {
+  for (let i = start; i < parts.length; i += 1) {
     const segment = parts[i]
     if (segment === "" || segment === "." || segment === "..") return undefined
     segments.push(segment)
@@ -189,6 +194,17 @@ const PATH_LIKE_KEYS = new Set([
 
 function isPathLikeKey(key: string): boolean {
   return PATH_LIKE_KEYS.has(key.toLowerCase())
+}
+
+/** True when an object/array value names a path anywhere inside it. */
+function containsPathLikeKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsPathLikeKey)
+  if (value && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>).some(
+      ([key, entry]) => isPathLikeKey(key) || containsPathLikeKey(entry),
+    )
+  }
+  return false
 }
 
 type ParsedResources = { ok: boolean; paths: string[] }
@@ -230,10 +246,16 @@ function parseResourcePaths(resources: unknown): ParsedResources {
       const record = value as Record<string, unknown>
       let recognized = 0
       for (const [key, entry] of Object.entries(record)) {
-        if (!isPathLikeKey(key)) continue
-        recognized += 1
-        if (typeof entry === "string") addString(entry)
-        else ok = false
+        if (isPathLikeKey(key)) {
+          recognized += 1
+          if (typeof entry === "string") addString(entry)
+          else ok = false
+          continue
+        }
+        // Defence in depth: the host sends flat string arrays, so a nested
+        // object naming a path under a non-path key is never legitimate; deny
+        // rather than silently ignore a second path.
+        if (containsPathLikeKey(entry)) ok = false
       }
       if (recognized === 0) ok = false
       return
