@@ -15,8 +15,8 @@
 //
 // Erasable TypeScript only, no runtime dependencies.
 
-import { realpathSync } from "node:fs"
-import { basename, isAbsolute, relative, resolve } from "node:path"
+import { lstatSync, realpathSync, statSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 /** Fresh-context or analysis roles that must never write or delegate. */
 export const READ_ONLY_LEAF_ROLES: readonly string[] = Object.freeze([
@@ -111,23 +111,104 @@ function resourcePaths(resources: unknown): string[] {
   return out
 }
 
-function realish(path: string): string {
-  try {
-    return realpathSync(path)
-  } catch {
-    return resolve(path)
-  }
-}
-
 function isContained(child: string, parent: string): boolean {
   const rel = relative(parent, child)
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
 }
 
+/** Realpath an active run dir; `undefined` unless it resolves to a real directory. */
+function realRunDir(dir: string): string | undefined {
+  try {
+    const real = realpathSync(dir)
+    return statSync(real).isDirectory() ? real : undefined
+  } catch {
+    return undefined
+  }
+}
+
+type LstatKind = "missing" | "symlink" | "other" | "unknown"
+
+/** Classify a path with `lstat` (never follows the final component). */
+function lstatKind(target: string): LstatKind {
+  try {
+    return lstatSync(target).isSymbolicLink() ? "symlink" : "other"
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : "unknown"
+  }
+}
+
 /**
- * A spec-only edit is allowed only when every target resolves inside one of the
- * active run directories *and* names one of the allowed spec artifacts. Symlinks
- * are resolved, so a link to an outside file is denied.
+ * Reject any symlink in the components from `base` down to and including
+ * `targetDir`. A missing or unreadable component is rejected too (fail closed).
+ */
+function pathHasSymlink(base: string, targetDir: string): boolean {
+  if (targetDir === base) return false
+  const rel = relative(base, targetDir)
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return true
+  let current = base
+  for (const segment of rel.split(/[\\/]+/)) {
+    if (!segment) continue
+    current = join(current, segment)
+    if (lstatKind(current) !== "other") return true
+  }
+  return false
+}
+
+/**
+ * Whether `logical` is an allowed spec artifact relative to one active run dir.
+ *
+ * Fail-closed: the run dir must realpath to a real directory; the target's
+ * parent must be symlink-free and realpath-contained in the run dir; the final
+ * component must not be a symlink (even one resolving inside the run dir, which
+ * closes the `SPEC.md -> PEERS.md` confused-deputy case); and an existing target
+ * must also realpath-contain. A *missing* target is allowed only when its real
+ * parent is contained in the run dir.
+ */
+function targetAllowedByRun(logical: string, dir: string): boolean {
+  const realRun = realRunDir(dir)
+  if (!realRun) return false
+
+  const targetDir = dirname(logical)
+  const logicalDir = resolve(dir)
+
+  // Walk the host-provided literal path when it is lexically under the active
+  // dir, so a symlinked component is seen even when it resolves back inside.
+  let base: string
+  if (targetDir === logicalDir || isContained(targetDir, logicalDir)) base = logicalDir
+  else if (targetDir === realRun || isContained(targetDir, realRun)) base = realRun
+  else return false
+
+  if (pathHasSymlink(base, targetDir)) return false
+
+  // Resolve the target's parent; a missing target has a real, contained parent.
+  let realParent: string
+  try {
+    realParent = realpathSync(dirname(logical))
+  } catch {
+    return false
+  }
+  if (realParent !== realRun && !isContained(realParent, realRun)) return false
+
+  const finalKind = lstatKind(logical)
+  if (finalKind === "symlink" || finalKind === "unknown") return false
+
+  // Existing target: require realpath containment as well.
+  if (finalKind === "other") {
+    let realTarget: string
+    try {
+      realTarget = realpathSync(logical)
+    } catch {
+      return false
+    }
+    if (realTarget !== realRun && !isContained(realTarget, realRun)) return false
+  }
+  return true
+}
+
+/**
+ * A spec-only edit is allowed only when every target names one of the allowed
+ * spec artifacts and is contained in one of the active run directories under
+ * the fail-closed checks in `targetAllowedByRun`.
  */
 function specEditAllowed(resources: unknown, activeRunDirs: readonly string[]): boolean {
   const paths = resourcePaths(resources)
@@ -135,8 +216,7 @@ function specEditAllowed(resources: unknown, activeRunDirs: readonly string[]): 
   return paths.every((resource) => {
     const logical = resolve(resource)
     if (!SPEC_ONLY_FILE_SET.has(basename(logical))) return false
-    const realParentDirs = activeRunDirs.map((dir) => realish(dir))
-    return realParentDirs.some((dir) => isContained(realish(logical), dir))
+    return activeRunDirs.some((dir) => targetAllowedByRun(logical, dir))
   })
 }
 
@@ -171,14 +251,18 @@ async function evaluatePermission(ev: PermissionEvaluation, getActiveRunDirs: Ac
 }
 
 /**
- * Register the `evaluate` hook. Feature-detected so a host without
- * `ctx.permission.hook` continues loading; the agent prompts still carry the
- * same policy as a second layer.
+ * Register the `evaluate` hook. Fail-closed: when the host exposes no
+ * `ctx.permission.hook`, registration throws so the plugin refuses to load
+ * rather than silently dropping the leaf-role guardrail (matching `tools.ts`
+ * and `docs/GUARDRAILS.md`). The agent prompts carry the same policy as a
+ * second layer, never as the only one.
  */
 export async function registerPermissionHooks(
   ctx: PermissionContext,
   getActiveRunDirs: ActiveRunDirsProvider,
 ): Promise<void> {
-  if (typeof ctx?.permission?.hook !== "function") return
+  if (typeof ctx?.permission?.hook !== "function") {
+    throw new TypeError("teamwork: permission API unavailable — refusing to load without the read-only guardrail")
+  }
   await ctx.permission.hook("evaluate", (ev: PermissionEvaluation) => evaluatePermission(ev, getActiveRunDirs))
 }

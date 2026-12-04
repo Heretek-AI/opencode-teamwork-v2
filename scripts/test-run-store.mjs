@@ -410,9 +410,141 @@ try {
     }
   })
 
-  await runCase("registerPermissionHooks is a no-op without ctx.permission.hook", async () => {
-    await registerPermissionHooks({}, () => [])
-    await registerPermissionHooks({ permission: {} }, () => [])
+  await runCase("spec-only edit allows a legitimate missing and existing SPEC.md", async () => {
+    const root = mkdtempSync(join(base, "spec-legit-root-"))
+    const ref = createRun(root, "legit spec run")
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_legit", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // Missing spec file directly inside the active run dir is allowed.
+    const missing = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "SPEC.md")])
+    assert.notEqual(missing.effect, "deny")
+    assert.equal(existsSync(join(ref.runDir, "SPEC.md")), false)
+
+    // An existing regular spec file directly inside the run dir is allowed.
+    writeFileSync(join(ref.runDir, "SPEC.md"), "# SPEC\n")
+    const present = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "SPEC.md")])
+    assert.notEqual(present.effect, "deny")
+  })
+
+  await runCase("spec-only edit denies an intermediate symlink for a missing target (no outside write)", async () => {
+    const root = mkdtempSync(join(base, "spec-intermediate-root-"))
+    const ref = createRun(root, "intermediate symlink run")
+    const outside = mkdtempSync(join(base, "spec-intermediate-outside-"))
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_intermediate", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // R/evil -> /outside, then a *missing* R/evil/TARGET_SPEC.json.
+    let linked = false
+    try {
+      symlinkSync(outside, join(ref.runDir, "evil"), "dir")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP intermediate symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    const outsideTarget = join(outside, "TARGET_SPEC.json")
+    if (linked) {
+      const ev = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "evil", "TARGET_SPEC.json")])
+      assert.equal(ev.effect, "deny")
+      // Simulate the host write that would follow an "allow".
+      if (ev.effect !== "deny") writeFileSync(outsideTarget, "leaked\n")
+      assert.equal(existsSync(outsideTarget), false, "no file may be created outside the run dir")
+    }
+    assert.deepEqual(listTree(root), [], "the target repo root must stay empty")
+  })
+
+  await runCase("spec-only edit denies a dangling final symlink and an existing final symlink", async () => {
+    const root = mkdtempSync(join(base, "spec-final-root-"))
+    const ref = createRun(root, "final symlink run")
+    const outside = mkdtempSync(join(base, "spec-final-outside-"))
+    const registered = []
+    const ctx = {
+      permission: {
+        hook(name, fn) {
+          registered.push({ name, fn })
+        },
+      },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_final", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+
+    // Dangling final symlink: R/SPEC.md -> /outside/new.md (target does not exist).
+    let dangling = false
+    try {
+      symlinkSync(join(outside, "new.md"), join(ref.runDir, "SPEC.md"), "file")
+      dangling = true
+    } catch (err) {
+      console.log(`  SKIP dangling symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (dangling) {
+      const ev = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "SPEC.md")])
+      assert.equal(ev.effect, "deny")
+      assert.equal(existsSync(join(outside, "new.md")), false)
+    }
+
+    // Existing final symlink: R/TARGET_SPEC.json -> /outside/real.json.
+    rmSync(join(ref.runDir, "SPEC.md"), { force: true })
+    writeFileSync(join(outside, "real.json"), "{}\n")
+    let existing = false
+    try {
+      symlinkSync(join(outside, "real.json"), join(ref.runDir, "TARGET_SPEC.json"), "file")
+      existing = true
+    } catch (err) {
+      console.log(`  SKIP existing symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (existing) {
+      const ev = await evaluate("team/spec-miner", "edit", [join(ref.runDir, "TARGET_SPEC.json")])
+      assert.equal(ev.effect, "deny")
+    }
+  })
+
+  await runCase("refuses an XDG data dir inside the target repo and writes nothing", () => {
+    const root = mkdtempSync(join(base, "xdg-inside-root-"))
+    const insideXdg = join(root, "xdg-data")
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = insideXdg
+    try {
+      assert.throws(() => createRun(root, "must not land in the repo"), /inside the target repository/)
+      assert.deepEqual(listTree(root), [], "no xdg dir or run may be created under the repo")
+      assert.deepEqual(listRuns(root), [])
+      assert.throws(() => resolveRun(root, "20200101-000000-any"), /inside the target repository/)
+    } finally {
+      if (previous === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = previous
+    }
+  })
+
+  await runCase("registerPermissionHooks fails closed without ctx.permission.hook", async () => {
+    await assert.rejects(registerPermissionHooks({}, () => []), /permission API unavailable/)
+    await assert.rejects(registerPermissionHooks({ permission: {} }, () => []), /permission API unavailable/)
   })
 } finally {
   for (const [key, value] of Object.entries(savedEnv)) {

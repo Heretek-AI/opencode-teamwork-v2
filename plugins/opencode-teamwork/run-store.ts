@@ -36,6 +36,7 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
+import { clean } from "./text-utils.ts"
 
 /** Canonical run-directory name: `YYYYMMDD-HHMMSS-<suffix>`. */
 export const RUN_ID = /^[0-9]{8}-[0-9]{6}-[a-z0-9-]{1,32}$/
@@ -103,6 +104,26 @@ function lstatOrNull(target: string): ReturnType<typeof lstatSync> | undefined {
 }
 
 /**
+ * Canonical path for a target that may not exist yet: realpath the nearest
+ * existing ancestor and re-append the missing segments. Used to compare the
+ * (possibly absent) data directory against the repo root before creating it.
+ */
+function realpathAllowMissing(target: string): string {
+  try {
+    return realpathSync(target)
+  } catch {
+    const parent = dirname(target)
+    if (parent === target) return target
+    return join(realpathAllowMissing(parent), basename(target))
+  }
+}
+
+/** True when `child` is `parent` or lies beneath it. */
+function isWithin(child: string, parent: string): boolean {
+  return child === parent || isContained(child, parent)
+}
+
+/**
  * Canonicalize and validate `<realDataDir>/<projectKey(root)>`.
  *
  * `teamworkDataDir()` is the trust root: a `<projectKey>` entry that is a
@@ -112,12 +133,23 @@ function lstatOrNull(target: string): ReturnType<typeof lstatSync> | undefined {
  * otherwise a missing project dir yields `undefined`.
  */
 function canonicalProjectDir(root: string, create: boolean): string | undefined {
+  const realRoot = realpathSync(root)
   const dataDir = teamworkDataDir()
+
+  // Never write runs inside the target repository, even before `mkdir`: a
+  // redirected XDG_DATA_HOME under `root` must fail closed with zero writes.
+  if (isWithin(realpathAllowMissing(dataDir), realRoot)) {
+    throw new Error("run-store: refused data directory located inside the target repository")
+  }
+
   if (create) mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   if (!existsSync(dataDir)) return undefined
 
   // The canonical trust root: every project/run path must stay inside it.
   const realData = realpathSync(teamworkDataDir())
+  if (isWithin(realData, realRoot)) {
+    throw new Error("run-store: refused data directory located inside the target repository")
+  }
   const projectDir = join(realData, projectKey(root))
 
   const existing = lstatOrNull(projectDir)
@@ -229,30 +261,34 @@ function isContained(child: string, parent: string): boolean {
  * of `<dataDir>/<projectKey>`. Throws on any violation.
  */
 export function resolveRun(root: string, runId: string): RunRef {
+  const label = clean(runId, 40)
   if (typeof runId !== "string" || !RUN_ID.test(runId)) {
-    throw new Error(`run-store: refused invalid run id "${String(runId).slice(0, 40)}"`)
+    throw new Error(`run-store: refused invalid run id "${label}"`)
   }
   if (isAbsolute(runId) || runId.includes("..") || runId.includes("/") || runId.includes("\\") || runId.includes("\0")) {
     throw new Error("run-store: refused run id that escapes the project directory")
   }
 
   const projectDir = canonicalProjectDir(root, false)
-  if (!projectDir) throw new Error(`run-store: run "${runId}" does not exist`)
+  if (!projectDir) throw new Error(`run-store: run "${label}" does not exist`)
   const runDir = join(projectDir, runId)
 
   let stat
   try {
     stat = lstatSync(runDir)
   } catch {
-    throw new Error(`run-store: run "${runId}" does not exist`)
+    throw new Error(`run-store: run "${label}" does not exist`)
   }
   if (stat.isSymbolicLink()) throw new Error("run-store: refused run dir that is a symlink")
   if (!stat.isDirectory()) throw new Error("run-store: refused run path that is not a directory")
 
+  // Containment baseline is the canonical data dir as well as the project dir,
+  // so a run cannot escape either root even if the project dir were retargeted.
+  const realData = realpathSync(teamworkDataDir())
   const realProject = realpathSync(projectDir)
   const realRun = realpathSync(runDir)
-  if (!isContained(realRun, realProject)) {
-    throw new Error("run-store: refused run dir that escapes the project directory")
+  if (!isContained(realProject, realData) || !isContained(realRun, realProject) || !isContained(realRun, realData)) {
+    throw new Error("run-store: refused run dir that escapes the data directory")
   }
 
   return runRef(runId, runDir)
@@ -273,6 +309,15 @@ export function listRuns(root: string): RunListEntry[] {
   }
   if (!projectDir) return []
 
+  // Containment baseline for enumeration is the canonical data dir, not only
+  // the project dir, so a retargeted project dir cannot leak foreign runs.
+  let realData: string
+  try {
+    realData = realpathSync(teamworkDataDir())
+  } catch {
+    return []
+  }
+
   const entries: RunListEntry[] = []
   for (const name of readdirSync(projectDir)) {
     if (!RUN_ID.test(name)) continue
@@ -284,6 +329,13 @@ export function listRuns(root: string): RunListEntry[] {
       continue
     }
     if (!stat.isDirectory()) continue // skips symlinks and files
+    let realRun: string
+    try {
+      realRun = realpathSync(runDir)
+    } catch {
+      continue
+    }
+    if (!isContained(realRun, realData)) continue
     entries.push({
       ...runRef(name, runDir),
       hasSpec: existsSync(join(runDir, RUN_FILES.spec)),
