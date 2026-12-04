@@ -161,6 +161,52 @@ try {
     assert.throws(() => resolveRun(root, other.runId), /does not exist/)
   })
 
+  await runCase("refuses a symlinked projectKey dir pointing outside dataDir (create/resolve/list)", () => {
+    const root = mkdtempSync(join(base, "pk-symlink-root-"))
+    const outside = mkdtempSync(join(base, "pk-symlink-outside-"))
+    mkdirSync(teamworkDataDir(), { recursive: true })
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    symlinkSync(outside, projectDir, "dir")
+
+    // createRun must fail closed before traversing the planted link.
+    assert.throws(() => createRun(root, "payload"), /refused project dir/)
+    assert.deepEqual(listTree(outside), [], "nothing may be written through the symlinked project dir")
+    assert.deepEqual(listTree(root), [], "the target repo root must stay empty")
+
+    // An existing run reached through the linked project dir must be refused.
+    const outsideRunId = "20200101-000000-out"
+    mkdirSync(join(outside, outsideRunId), { mode: 0o700 })
+    writeFileSync(join(outside, outsideRunId, RUN_FILES.request), "outside\n")
+    assert.throws(() => resolveRun(root, outsideRunId), /refused project dir/)
+
+    // listRuns must never enumerate runs behind the refused project dir.
+    const runs = listRuns(root)
+    assert.equal(runs.some((run) => run.runId === outsideRunId), false)
+    assert.deepEqual(runs, [])
+  })
+
+  await runCase("refuses a projectKey symlink aimed at the target repo root", () => {
+    const root = mkdtempSync(join(base, "pk-repo-root-"))
+    mkdirSync(teamworkDataDir(), { recursive: true })
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    symlinkSync(root, projectDir, "dir")
+
+    assert.throws(() => createRun(root, "pollute the repo"), /refused project dir/)
+    assert.deepEqual(listTree(root), [], "no run dir may appear in the target repository")
+  })
+
+  await runCase("refuses a non-directory projectKey entry", () => {
+    const root = mkdtempSync(join(base, "pk-file-root-"))
+    mkdirSync(teamworkDataDir(), { recursive: true })
+    const projectDir = join(teamworkDataDir(), projectKey(root))
+    writeFileSync(projectDir, "not a directory\n")
+
+    assert.throws(() => createRun(root, "blocked"), /refused project dir/)
+    assert.throws(() => resolveRun(root, "20200101-000000-any"), /refused project dir/)
+    assert.deepEqual(listRuns(root), [])
+    assert.deepEqual(listTree(root), [])
+  })
+
   await runCase("listRuns returns newest-first with SPEC/PEERS/GATE_RESULT flags", () => {
     const root = mkdtempSync(join(base, "list-root-"))
     const projectDir = join(teamworkDataDir(), projectKey(root))

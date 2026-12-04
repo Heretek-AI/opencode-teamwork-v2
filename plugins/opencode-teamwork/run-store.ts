@@ -10,6 +10,10 @@
 // importable by Node's native type stripping.
 //
 // Security posture:
+// - `teamworkDataDir()` is the trust root. It is canonicalized with `realpath`
+//   and `<dataDir>/<projectKey>` is `lstat`-checked: a symlink or a non-directory
+//   there is refused before any run work, so a planted project-dir link cannot
+//   redefine the containment root or write through into the target repository.
 // - `RUN_ID` is a strict allowlist regex; `..`, absolute ids, and separators
 //   are refused before touching the filesystem.
 // - `resolveRun` refuses symlinked run dirs and re-checks containment with
@@ -88,6 +92,59 @@ function runRef(runId: string, runDir: string): RunRef {
   return { runId, runDir, paths: runPaths(runDir) }
 }
 
+/** `lstat` without following symlinks; `undefined` when the path is absent. */
+function lstatOrNull(target: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined
+    throw err
+  }
+}
+
+/**
+ * Canonicalize and validate `<realDataDir>/<projectKey(root)>`.
+ *
+ * `teamworkDataDir()` is the trust root: a `<projectKey>` entry that is a
+ * symlink or not a plain directory is refused (throws) rather than allowed to
+ * redefine the containment root. When `create` is true the data dir and the
+ * project dir are created here (never recursively through an existing link);
+ * otherwise a missing project dir yields `undefined`.
+ */
+function canonicalProjectDir(root: string, create: boolean): string | undefined {
+  const dataDir = teamworkDataDir()
+  if (create) mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  if (!existsSync(dataDir)) return undefined
+
+  // The canonical trust root: every project/run path must stay inside it.
+  const realData = realpathSync(teamworkDataDir())
+  const projectDir = join(realData, projectKey(root))
+
+  const existing = lstatOrNull(projectDir)
+  if (existing) {
+    if (existing.isSymbolicLink()) throw new Error("run-store: refused project dir that is a symlink")
+    if (!existing.isDirectory()) throw new Error("run-store: refused project dir that is not a directory")
+    if (!isContained(realpathSync(projectDir), realData)) {
+      throw new Error("run-store: refused project dir that escapes the data directory")
+    }
+    return projectDir
+  }
+
+  if (!create) return undefined
+
+  // Create exactly one level under the canonical data root and re-check that
+  // what appeared is a real directory still inside `<dataDir>`.
+  mkdirSync(projectDir, { mode: 0o700 })
+  const created = lstatSync(projectDir)
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error("run-store: refused project dir that is a symlink")
+  }
+  if (!isContained(realpathSync(projectDir), realData)) {
+    throw new Error("run-store: refused project dir that escapes the data directory")
+  }
+  return projectDir
+}
+
 function pad(value: number, width = 2): string {
   return String(value).padStart(width, "0")
 }
@@ -107,8 +164,8 @@ function newRunId(): string {
 export function createRun(root: string, requestText: string, sessionId?: string): RunRef {
   if (typeof requestText !== "string") throw new Error("run-store: requestText must be a string")
 
-  const projectDir = join(teamworkDataDir(), projectKey(root))
-  mkdirSync(projectDir, { recursive: true, mode: 0o700 })
+  const projectDir = canonicalProjectDir(root, true)
+  if (!projectDir) throw new Error("run-store: could not create the project directory")
 
   let runId = ""
   let runDir = ""
@@ -179,7 +236,8 @@ export function resolveRun(root: string, runId: string): RunRef {
     throw new Error("run-store: refused run id that escapes the project directory")
   }
 
-  const projectDir = join(teamworkDataDir(), projectKey(root))
+  const projectDir = canonicalProjectDir(root, false)
+  if (!projectDir) throw new Error(`run-store: run "${runId}" does not exist`)
   const runDir = join(projectDir, runId)
 
   let stat
@@ -205,8 +263,15 @@ export function resolveRun(root: string, runId: string): RunRef {
  * descending id sort is chronological. Symlinked entries are skipped.
  */
 export function listRuns(root: string): RunListEntry[] {
-  const projectDir = join(teamworkDataDir(), projectKey(root))
-  if (!existsSync(projectDir)) return []
+  let projectDir: string | undefined
+  try {
+    projectDir = canonicalProjectDir(root, false)
+  } catch {
+    // A tampered project dir (symlink, non-directory, or escape) is never
+    // enumerated; refuse to list rather than follow it.
+    return []
+  }
+  if (!projectDir) return []
 
   const entries: RunListEntry[] = []
   for (const name of readdirSync(projectDir)) {
