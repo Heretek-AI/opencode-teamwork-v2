@@ -1,0 +1,338 @@
+// tools/peer.ts — `teamwork_peer` (register | list | send | read).
+//
+// The peer directory is the durable, human-readable coordination surface for a
+// run: `<runDir>/PEERS.md` is a bounded table, and each peer has a JSONL inbox
+// at `<runDir>/peers/<peerId>.jsonl`. Both live inside the XDG run directory
+// resolved by `run-store.ts`; this module never builds a path outside it.
+//
+// Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
+//
+// Security posture:
+// - `runId` goes through `resolveRun`, which validates the id and proves the
+//   run directory is a real child of the canonical data directory.
+// - Peer ids are reduced to a single lowercase path segment. Raw `/`, `\`,
+//   `..`, absolute paths and NUL are refused before any filesystem call.
+// - `PEERS.md` and inboxes are lstat-checked: a symlinked file or directory is
+//   refused, so a peer cannot redirect a write outside the run.
+// - Every field is control-character cleaned and length-bounded. The table is
+//   capped at 100 peers and a message at 4,000 characters; a read returns at
+//   most the newest 20 messages.
+
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs"
+import { join } from "node:path"
+import { resolveRun } from "../run-store.ts"
+import { strictInput } from "../tool-schema.mjs"
+import { clean } from "../text-utils.ts"
+import { atomicWrite } from "./util.ts"
+
+const PEER_ACTIONS = ["register", "list", "send", "read"]
+const MAX_PEERS = 100
+const MAX_MESSAGE = 4000
+const MAX_OWNED_FILES = 64
+const MAX_INBOX_BYTES = 256 * 1024
+const MAX_READ_MESSAGES = 20
+
+type PeerRow = {
+  peer: string
+  role: string
+  session: string
+  owned: string
+  status: string
+  updated: string
+}
+
+const PEER_TABLE_HEADER = "| Peer | Role | Session | Owned files | Status | Updated |"
+
+function cell(value: unknown, max: number): string {
+  // `|` would split a row; replace it instead of escaping so parsing stays a
+  // simple split. Control characters are already removed by clean().
+  return clean(value, max).replaceAll("|", "/")
+}
+
+/**
+ * Reduce a raw peer identifier to one safe filename segment. Role names such as
+ * `team/implementer` are accepted and flattened to `team-implementer`; anything
+ * that could traverse the run directory is refused.
+ */
+export function peerFileId(raw: unknown): string {
+  if (typeof raw !== "string") throw new Error("peer id must be a string")
+  const value = raw.trim()
+  if (!value) throw new Error("peer id is empty")
+  if (value.includes("\0")) throw new Error("peer id contains a NUL byte")
+  if (value.includes("\\")) throw new Error("peer id contains a path separator")
+  if (value.startsWith("/") || /^[A-Za-z]:/.test(value)) throw new Error("peer id must be relative")
+  if (value.includes("..") || value.split("/").some((segment) => segment === "." || segment === "")) {
+    throw new Error("peer id escapes the run directory")
+  }
+  const id = value
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 64)
+  if (!id || id === "." || id === "..") throw new Error("invalid peer id")
+  return id
+}
+
+function parsePeers(content: string): PeerRow[] {
+  const rows: PeerRow[] = []
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) continue
+    const cells = trimmed
+      .slice(1, -1)
+      .split("|")
+      .map((part) => part.trim())
+    if (cells.length !== 6) continue
+    if (cells[0] === "Peer" && cells[1] === "Role") continue
+    if (cells.every((part) => /^-+$/.test(part))) continue
+    rows.push({
+      peer: cell(cells[0], 64),
+      role: cell(cells[1], 64),
+      session: cell(cells[2], 64),
+      owned: cell(cells[3], 400),
+      status: cell(cells[4], 32),
+      updated: cell(cells[5], 32),
+    })
+  }
+  return rows
+}
+
+function renderPeers(rows: PeerRow[]): string {
+  const sorted = [...rows].sort((a, b) => (a.peer < b.peer ? -1 : a.peer > b.peer ? 1 : 0)).slice(0, MAX_PEERS)
+  const lines = [
+    "# PEERS",
+    "",
+    PEER_TABLE_HEADER,
+    "| --- | --- | --- | --- | --- | --- |",
+    ...sorted.map(
+      (row) =>
+        `| ${cell(row.peer, 64)} | ${cell(row.role, 64)} | ${cell(row.session, 64)} | ${cell(row.owned, 400)} | ${cell(row.status, 32)} | ${cell(row.updated, 32)} |`,
+    ),
+    "",
+  ]
+  return lines.join("\n")
+}
+
+function readPeerTable(file: string): PeerRow[] {
+  if (!existsSync(file)) return []
+  const stat = lstatSync(file)
+  if (stat.isSymbolicLink()) throw new Error("refused: PEERS.md is a symlink")
+  if (!stat.isFile()) throw new Error("refused: PEERS.md is not a regular file")
+  return parsePeers(readFileSync(file, "utf8"))
+}
+
+/** Resolve `<runDir>/peers` and refuse a symlinked or non-directory entry. */
+function ensurePeersDir(runDir: string): string {
+  const dir = join(runDir, "peers")
+  if (existsSync(dir)) {
+    const stat = lstatSync(dir)
+    if (stat.isSymbolicLink()) throw new Error("refused: peers directory is a symlink")
+    if (!stat.isDirectory()) throw new Error("refused: peers path is not a directory")
+  } else {
+    mkdirSync(dir, { mode: 0o700 })
+  }
+  return dir
+}
+
+function ownedList(value: unknown): string {
+  if (value === undefined) return ""
+  if (!Array.isArray(value)) throw new Error("ownedFiles must be an array of strings")
+  if (value.length > MAX_OWNED_FILES) throw new Error(`ownedFiles is limited to ${MAX_OWNED_FILES} entries`)
+  return value
+    .map((entry) => {
+      if (typeof entry !== "string") throw new Error("ownedFiles entries must be strings")
+      return cell(entry, 200)
+    })
+    .filter(Boolean)
+    .join(", ")
+}
+
+/**
+ * Read at most the last `maxBytes` of a regular file. Bounds memory even when a
+ * peer inbox has grown large; the first (partial) line is discarded so only
+ * complete JSONL records are parsed.
+ */
+function readTail(file: string, maxBytes: number): string {
+  const fd = openSync(file, "r")
+  try {
+    const size = fstatSync(fd).size
+    const start = Math.max(0, size - maxBytes)
+    const length = size - start
+    const buffer = Buffer.alloc(length)
+    let offset = 0
+    while (offset < length) {
+      const read = readSync(fd, buffer, offset, length - offset, start + offset)
+      if (read <= 0) break
+      offset += read
+    }
+    const text = buffer.subarray(0, offset).toString("utf8")
+    // Drop a leading partial line when the window did not start at byte 0.
+    const firstBreak = text.indexOf("\n")
+    return start > 0 && firstBreak >= 0 ? text.slice(firstBreak + 1) : text
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function formatRows(rows: PeerRow[]): string {  if (rows.length === 0) return "No peers registered."
+  const lines = rows.map(
+    (row) =>
+      `  - ${row.peer} [${row.role}] session=${row.session || "-"} owned=${row.owned || "-"} status=${row.status || "-"}`,
+  )
+  return `Peers (${rows.length}):\n${lines.join("\n")}`
+}
+
+/**
+ * Register `teamwork_peer` on an editor. `deps.root` is the target repo root;
+ * every run path is resolved through `run-store.ts`.
+ */
+export function registerPeerTool(editor: any, deps: { root: string }): void {
+  editor.add({
+    name: "peer",
+    options: { namespace: "teamwork", codemode: false },
+    description:
+      "Maintain a run's PEERS.md table and per-peer JSONL inboxes: register a peer (role/session/owned files), list peers, send a bounded message, or read the newest messages for a peer.",
+    input: strictInput({
+      type: "object",
+      properties: {
+        action: { type: "string", enum: PEER_ACTIONS, description: "register | list | send | read" },
+        runId: { type: "string", description: "Run id from teamwork_run init." },
+        role: { type: "string", maxLength: 64, description: "Peer role/id (register) or sender/reader id." },
+        sessionId: { type: "string", maxLength: 64, description: "Peer OpenCode session id." },
+        ownedFiles: {
+          type: "array",
+          items: { type: "string", maxLength: 200 },
+          maxItems: MAX_OWNED_FILES,
+          description: "Files owned by the peer (register).",
+        },
+        to: { type: "string", maxLength: 64, description: "Target peer id (send)." },
+        message: { type: "string", maxLength: MAX_MESSAGE, description: "Message text (send)." },
+      },
+      required: ["action", "runId"],
+      additionalProperties: false,
+    }),
+    execute: async (input: any) => {
+      const action = clean(input?.action, 16)
+      if (!PEER_ACTIONS.includes(action)) {
+        return { content: `Error: unknown action "${action}". Allowed: ${PEER_ACTIONS.join(" | ")}` }
+      }
+
+      let ref
+      try {
+        ref = resolveRun(deps.root, typeof input?.runId === "string" ? input.runId : "")
+      } catch (err: any) {
+        return { content: `Error: ${clean(err?.message, 200)}` }
+      }
+      const peersFile = ref.paths.peers
+      const runId = ref.runId
+
+      if (action === "list") {
+        try {
+          const rows = readPeerTable(peersFile)
+          return { content: `Run ${runId}\n${formatRows(rows)}` }
+        } catch (err: any) {
+          return { content: `Error: ${clean(err?.message, 200)}` }
+        }
+      }
+
+      if (action === "register") {
+        let peer: string
+        let owned: string
+        try {
+          peer = peerFileId(input?.role)
+          owned = ownedList(input?.ownedFiles)
+        } catch (err: any) {
+          return { content: `Error: ${clean(err?.message, 200)}` }
+        }
+        try {
+          const rows = readPeerTable(peersFile)
+          const now = new Date().toISOString()
+          const row: PeerRow = {
+            peer,
+            role: cell(input?.role, 64),
+            session: cell(input?.sessionId, 64),
+            owned,
+            status: "active",
+            updated: now,
+          }
+          const existing = rows.findIndex((candidate) => candidate.peer === peer)
+          if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
+          else rows.push(row)
+          // Bound the table: keep the 100 most recently updated rows.
+          rows.sort((a, b) => (a.updated < b.updated ? -1 : a.updated > b.updated ? 1 : 0))
+          while (rows.length > MAX_PEERS) rows.shift()
+          atomicWrite(peersFile, renderPeers(rows), 0o600)
+          return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
+        } catch (err: any) {
+          return { content: `Error: ${clean(err?.message, 200)}` }
+        }
+      }
+
+      if (action === "send") {
+        let to: string
+        let from: string
+        try {
+          to = peerFileId(input?.to)
+          from = input?.role ? peerFileId(input.role) : "sentinel"
+        } catch (err: any) {
+          return { content: `Error: ${clean(err?.message, 200)}` }
+        }
+        const message = typeof input?.message === "string" ? clean(input.message, MAX_MESSAGE) : ""
+        if (!message.trim()) return { content: "Error: message is required for send." }
+        try {
+          const rows = readPeerTable(peersFile)
+          if (!rows.some((row) => row.peer === to)) {
+            return { content: `Error: unknown peer "${to}"; register it before sending.` }
+          }
+          const dir = ensurePeersDir(ref.runDir)
+          const inbox = join(dir, `${to}.jsonl`)
+          if (existsSync(inbox) && lstatSync(inbox).isSymbolicLink()) {
+            return { content: "refused: peer inbox is a symlink" }
+          }
+          const line = JSON.stringify({ from, to, message, at: new Date().toISOString() }) + "\n"
+          appendFileSync(inbox, line, { encoding: "utf8", mode: 0o600, flag: "a" })
+          return { content: `Sent message from ${from} to ${to} for run ${runId}.` }
+        } catch (err: any) {
+          return { content: `Error: ${clean(err?.message, 200)}` }
+        }
+      }
+
+      // read
+      let reader: string
+      try {
+        const source = input?.role ?? input?.sessionId
+        if (!source) return { content: "Error: role or sessionId is required for read." }
+        reader = peerFileId(source)
+      } catch (err: any) {
+        return { content: `Error: ${clean(err?.message, 200)}` }
+      }
+      try {
+        const dir = join(ref.runDir, "peers")
+        const inbox = join(dir, `${reader}.jsonl`)
+        if (!existsSync(inbox)) return { content: `No messages for peer ${reader} in run ${runId}.` }
+        const stat = lstatSync(inbox)
+        if (stat.isSymbolicLink()) return { content: "refused: peer inbox is a symlink" }
+        if (!stat.isFile()) return { content: "refused: peer inbox is not a regular file" }
+        // Bounded read: only the tail of a large inbox can matter.
+        const window = readTail(inbox, MAX_INBOX_BYTES)
+        const lines = window.split("\n").filter(Boolean)
+        const recent = lines.slice(-MAX_READ_MESSAGES)
+        const messages = recent
+          .map((line) => {
+            try {
+              const parsed = JSON.parse(line)
+              return `  - [${clean(parsed?.at, 32)}] ${clean(parsed?.from, 64)}: ${clean(parsed?.message, MAX_MESSAGE)}`
+            } catch {
+              return "  - (unparseable message)"
+            }
+          })
+          .join("\n")
+        return {
+          content: `Messages for ${reader} (${recent.length}/${lines.length}) in run ${runId}:\n${messages || "  (none)"}`,
+        }
+      } catch (err: any) {
+        return { content: `Error: ${clean(err?.message, 200)}` }
+      }
+    },
+  })
+}
