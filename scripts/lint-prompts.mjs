@@ -323,14 +323,26 @@ if (argCount < cmdCount - 1) fail(pluginFile, `only ${argCount} $ARGUMENTS for ~
 // Guardrail invariants (see docs/GUARDRAILS.md)
 if (!existsSync(join(root, "docs", "GUARDRAILS.md"))) errors.push("docs/GUARDRAILS.md is missing")
 
-const toolsFile = join(root, "plugins", "opencode-teamwork", "tools.ts")
-if (existsSync(toolsFile)) {
-  const t = read(toolsFile)
-  if (!/SESSION_ID/.test(t)) fail(toolsFile, "no session-id allowlist found")
-  if (!/relative\(/.test(t) || !/startsWith\("\.\."\)/.test(t)) fail(toolsFile, "no path-containment check found")
-  if (!/realpathSync\(/.test(t)) fail(toolsFile, "no realpath containment check (symlink escape)")
-  if (!/lstatSync\(/.test(t)) fail(toolsFile, "no lstat check (symlinked run dir)")
-  if (!/permission\?\.hook|permission\.hook/.test(t)) fail(toolsFile, "no permission hook found")
+// Containment + permission-hook invariants live in run-store.ts and
+// permissions.ts since the 1.0.0 split (tools.ts was deleted). Both files must
+// exist; a missing file is a loud failure, not a silent skip.
+const runStoreFile = join(root, "plugins", "opencode-teamwork", "run-store.ts")
+for (const required of [runStoreFile, permissionsFile]) {
+  if (!existsSync(required)) fail(required, "required 1.0.0 containment file is missing")
+}
+if (existsSync(runStoreFile)) {
+  const t = read(runStoreFile)
+  if (!/sessionId/.test(t)) fail(runStoreFile, "no session-id binding found")
+  if (!/relative\(/.test(t) || !/startsWith\(/.test(t)) fail(runStoreFile, "no path-containment check found")
+  if (!/realpathSync\(/.test(t)) fail(runStoreFile, "no realpath containment check (symlink escape)")
+  if (!/lstatSync\(/.test(t)) fail(runStoreFile, "no lstat check (symlinked run dir)")
+}
+if (existsSync(permissionsFile)) {
+  const p = read(permissionsFile)
+  if (!/relative\(/.test(p) || !/startsWith\(/.test(p)) fail(permissionsFile, "no path-containment check found")
+  if (!/realpathSync\(/.test(p)) fail(permissionsFile, "no realpath containment check (symlink escape)")
+  if (!/lstatSync\(/.test(p)) fail(permissionsFile, "no lstat check (symlinked run dir)")
+  if (!/permission\?\.hook|permission\.hook/.test(p)) fail(permissionsFile, "no permission hook found")
 }
 
 // No unquoted session-id / command substitution in a git command (injection).

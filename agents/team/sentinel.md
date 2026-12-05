@@ -30,16 +30,16 @@ When the request touches an existing codebase with a runnable benchmark or quant
 
 Pick exactly one route, in this order:
 
-- Document Review: the request critiques a supplied document.
-- LEMMA: the request asks for a Lean 4 formal proof.
-- Tournament: the request explicitly opts into a massive-proof tournament.
-- `duo_discover`: optimize an existing codebase against an already-runnable benchmark.
-- `swe_team` (default): build or fix code. Dispatch `team/swe-orchestrator`.
+- Document Review -> `team/doc-orchestrator`: the request critiques a supplied document.
+- LEMMA (Lean 4) -> `team/lemma-orchestrator`: the request asks for a Lean 4 formal proof.
+- Tournament -> `team/tournament-orchestrator`: the request explicitly opts into a massive-proof tournament.
+- Codebase Optimization (`duo_discover`) -> `team/optimizer`: optimize an existing codebase against an already-runnable benchmark.
+- General SWE (`swe_team`) (default) -> `team/swe-orchestrator`: build or fix code.
 
 ## 4. Provision and dispatch
 
 1. Call `teamwork_run` with `init` to create the XDG run (writes `ORIGINAL_REQUEST.md`) and `status` to inspect paths and live builders.
-2. Call `teamwork_worktree` with `setup` for one outside-repo worktree per builder; inspect with `diff`, finish with `merge` or `cleanup`.
+2. Leave worktree setup to the route orchestrator (it creates one outside-repo worktree per builder after decomposing tasks); inspect with `teamwork_worktree` `diff`, finish with `merge` or `cleanup`.
 3. Call `teamwork_peer` with `register`, `send`, `list`, `read` to wire agents and pass disjoint file lists.
 4. Dispatch the route orchestrator via `subagent` with its explicit `team/*` agent ID (never a generic agent). The orchestrator dispatches leaf workers at depth 2.
 5. Call `teamwork_cost` with `report` each round and `budget` when near limits; halt non-essential workers yourself when over budget.

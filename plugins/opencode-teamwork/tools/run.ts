@@ -13,7 +13,7 @@
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { existsSync, lstatSync, readFileSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs"
 import { basename, join } from "node:path"
 import { createRun, listRuns, resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -105,19 +105,46 @@ function activeTracker(deps: RunToolDeps): SubagentTracker {
   return registeredTracker ?? { snapshot: () => [] }
 }
 
+/** `.meta.json` is bounded; oversized metadata is refused, never parsed. */
+const MAX_META_BYTES = 64 * 1024
+
 function readMeta(runDir: string): RunMeta | undefined {
   const file = join(runDir, ".meta.json")
-  if (!existsSync(file)) return undefined
+  let fd: number | undefined
   try {
-    // `.meta.json` is a run artifact, never a pointer: refusing a symlink keeps
-    // a planted link from pulling an arbitrary file (or another run's metadata)
-    // into this run's budget/session binding.
-    const stat = lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
-    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    // Open by descriptor (O_NOFOLLOW) instead of lstat-then-readFile by name:
+    // a planted symlink fails closed with ELOOP instead of redirecting the
+    // read into an arbitrary file (or another run's budget/session binding).
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+  } catch {
+    // Absent (ENOENT), symlink (ELOOP), FIFO, or unreadable: no metadata.
+    return undefined
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return undefined
+    if (stat.size > MAX_META_BYTES) return undefined
+    // Cap the read even if the file grows between fstat and read.
+    const buf = Buffer.alloc(Math.min(stat.size, MAX_META_BYTES) + 1)
+    let total = 0
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null)
+      if (n === 0) break
+      total += n
+    }
+    if (total > MAX_META_BYTES) return undefined
+    const parsed = JSON.parse(Buffer.from(buf.subarray(0, total)).toString("utf8"))
     return parsed && typeof parsed === "object" ? (parsed as RunMeta) : undefined
   } catch {
     return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // best effort: the (absent) metadata is what matters
+      }
+    }
   }
 }
 

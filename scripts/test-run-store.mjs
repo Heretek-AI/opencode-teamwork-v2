@@ -18,10 +18,12 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, sep } from "node:path"
+import { spawnSync } from "node:child_process"
 import {
   RUN_FILES,
   RUN_ID,
@@ -31,6 +33,9 @@ import {
   resolveRun,
   teamworkDataDir,
 } from "../plugins/opencode-teamwork/run-store.ts"
+import { registerRunTool } from "../plugins/opencode-teamwork/tools/run.ts"
+import { peerFileId, registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
+import { registerTool } from "./tool-registry.mjs"
 import {
   READ_ONLY_LEAF_ROLES,
   SPEC_ONLY_FILES,
@@ -299,6 +304,7 @@ try {
         "interviewer",
         "optimizer-analyst",
         "optimizer-critic",
+        "optimizer-evaluator",
         "optimizer-victory-auditor",
         "proposer",
         "referee",
@@ -611,6 +617,47 @@ try {
       if (previous === undefined) delete process.env.XDG_DATA_HOME
       else process.env.XDG_DATA_HOME = previous
     }
+  })
+
+  await runCase("writable leaves deny subagent in code (ALL_LEAF_ROLES)", async () => {
+    const root = mkdtempSync(join(base, "leaf-subagent-root-"))
+    const ref = createRun(root, "leaf subagent run")
+    const { ALL_LEAF_ROLES } = await import("../plugins/opencode-teamwork/permissions.ts")
+    const registered = []
+    const ctx = { permission: { hook(name, fn) { registered.push({ name, fn }) } } }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_leaf", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+    assert.ok(ALL_LEAF_ROLES.includes("optimizer-evaluator"), "ALL_LEAF_ROLES must include optimizer-evaluator")
+    for (const leaf of ["implementer", "test-writer", "doc-synthesizer", "optimizer-bootstrapper", "optimizer-worker", "proof-worker"]) {
+      assert.ok(ALL_LEAF_ROLES.includes(leaf), `${leaf} must be in ALL_LEAF_ROLES`)
+      const ev = await evaluate(`team/${leaf}`, "subagent", [])
+      assert.equal(ev.effect, "deny", `${leaf} subagent must be denied in code`)
+    }
+    const evalDeny = await evaluate("team/optimizer-evaluator", "edit", [join(root, "src", "x.ts")])
+    assert.equal(evalDeny.effect, "deny", "optimizer-evaluator edit must be denied in code")
+    const evalSub = await evaluate("team/optimizer-evaluator", "subagent", [])
+    assert.equal(evalSub.effect, "deny", "optimizer-evaluator subagent must be denied in code")
+  })
+
+  await runCase("agent-absent evaluation falls back to ctx.session.get", async () => {
+    const root = mkdtempSync(join(base, "absent-agent-root-"))
+    const ref = createRun(root, "absent agent run")
+    const registered = []
+    const ctx = {
+      permission: { hook(name, fn) { registered.push({ name, fn }) } },
+      session: { get: async ({ sessionID }) => (sessionID === "ses_absent" ? { agent: "team/implementer" } : undefined) },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const ev = { sessionID: "ses_absent", action: "subagent", resources: [] }
+    await registered[0].fn(ev)
+    assert.equal(ev.effect, "deny", "absent agent resolving to implementer must deny subagent via fallback")
+    const unknown = { sessionID: "ses_unknown", action: "subagent", resources: [] }
+    await registered[0].fn(unknown)
+    assert.notEqual(unknown.effect, "deny", "unresolvable absent agent must not deny")
   })
 
   await runCase("registerPermissionHooks fails closed without ctx.permission.hook", async () => {
@@ -987,6 +1034,143 @@ try {
     writeFileSync(join(ref.runDir, "SPEC.md"), "# SPEC\n")
     const present = await evaluate([join(ref.runDir, "SPEC.md")])
     assert.notEqual(present.effect, "deny")
+  })
+
+  await runCase("teamwork_peer refuses a dangling inbox symlink and a dangling PEERS.md", async () => {
+    const root = mkdtempSync(join(base, "peer-dangle-root-"))
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root })
+    const ref = createRun(root, "peer dangle run")
+    const registered = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: "alice" })
+    assert.match(registered.content, /Registered peer alice/)
+    const peersDir = join(ref.runDir, "peers")
+    const inbox = join(peersDir, `${peerFileId("alice")}.jsonl`)
+
+    const hello = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, role: "sentinel", to: "alice", message: "hello" })
+    assert.match(hello.content, /Sent message/)
+
+    // Replace the real inbox with a dangling symlink: send must refuse (not
+    // follow the link and create the target) and read must refuse too.
+    rmSync(inbox, { force: true })
+    const victim = join(base, `victim-inbox-${ref.runId}.jsonl`)
+    assert.equal(existsSync(victim), false)
+    let linked = false
+    try {
+      symlinkSync(victim, inbox, "file")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP inbox symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      const denied = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, role: "sentinel", to: "alice", message: "evil" })
+      assert.match(denied.content, /refused/, `a dangling inbox symlink must be refused: ${denied.content}`)
+      assert.equal(existsSync(victim), false, "the symlink target must not be created by send")
+      const readDenied = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: "alice" })
+      assert.match(readDenied.content, /refused/, `a dangling inbox symlink must be refused on read: ${readDenied.content}`)
+      rmSync(inbox, { force: true })
+      const again = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, role: "sentinel", to: "alice", message: "back" })
+      assert.match(again.content, /Sent message/, "send must work again once the link is removed")
+    }
+
+    // A dangling PEERS.md symlink must be refused (never read as an empty table).
+    rmSync(ref.paths.peers, { force: true })
+    let peersLinked = false
+    try {
+      symlinkSync(join(base, `nope-peers-${ref.runId}.md`), ref.paths.peers, "file")
+      peersLinked = true
+    } catch (err) {
+      console.log(`  SKIP PEERS.md symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (peersLinked) {
+      const listed = await tools.teamwork_peer.execute({ action: "list", runId: ref.runId })
+      assert.match(listed.content, /refused/, `a dangling PEERS.md must be refused: ${listed.content}`)
+    }
+  })
+
+  await runCase("teamwork_peer recovers a stale lock and refuses a symlinked lock", async () => {
+    const root = mkdtempSync(join(base, "peer-lock-root-"))
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root })
+    const ref = createRun(root, "peer lock run")
+    const first = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: "bob" })
+    assert.match(first.content, /Registered peer bob/)
+    const lock = `${ref.paths.peers}.lock`
+
+    // A dead pid proves the holder is gone even if the mtime were fresh.
+    const probe = spawnSync(process.execPath, ["--eval", ""])
+    let deadPid = 123456789
+    try {
+      process.kill(probe.pid, 0)
+    } catch (err) {
+      if (err?.code === "ESRCH") deadPid = probe.pid
+    }
+    writeFileSync(lock, JSON.stringify({ pid: deadPid, createdAt: Date.now() - 60_000 }))
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lock, old, old)
+    const recovered = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: "carol" })
+    assert.match(recovered.content, /Registered peer carol/, `a stale lock must be recovered: ${recovered.content}`)
+    assert.equal(existsSync(lock), false, "the lock must be released after registration")
+    const listed = await tools.teamwork_peer.execute({ action: "list", runId: ref.runId })
+    assert.match(listed.content, /bob/)
+    assert.match(listed.content, /carol/)
+
+    // A lock path that is a symlink to a live file must be refused, never unlinked.
+    const lockTarget = join(base, `lock-target-${ref.runId}`)
+    writeFileSync(lockTarget, "live holder\n")
+    let lockLinked = false
+    try {
+      symlinkSync(lockTarget, lock, "file")
+      lockLinked = true
+    } catch (err) {
+      console.log(`  SKIP lock symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (lockLinked) {
+      const refused = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: "dave" })
+      assert.match(refused.content, /refused/, `a symlinked lock must be refused: ${refused.content}`)
+      assert.equal(existsSync(lockTarget), true, "the lock target must not be unlinked")
+      rmSync(lock, { force: true })
+    }
+  })
+
+  await runCase("run info ignores a symlinked or oversized .meta.json", async () => {
+    const root = mkdtempSync(join(base, "meta-harden-root-"))
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerRunTool(editor, { root })
+    const ref = createRun(root, "meta harden", "ses_meta_x")
+    const info = await tools.teamwork_run.execute({ action: "info", runId: ref.runId })
+    assert.match(info.content, /ses_meta_x/)
+
+    // Oversized metadata is refused (never parsed): no spoofed session or budget.
+    // NOTE: the payload is valid JSON past the 64 KiB cap, so only the size
+    // bound (not a parse error) can refuse it.
+    writeFileSync(
+      join(ref.runDir, ".meta.json"),
+      JSON.stringify({ runId: ref.runId, rootSessionId: "ses_spoofed", budgetUsd: 999, pad: "x".repeat(70 * 1024) }),
+    )
+    const capped = await tools.teamwork_run.execute({ action: "info", runId: ref.runId })
+    assert.match(capped.content, /Root session: \(none\)/, `an oversized meta must not bind a session: ${capped.content}`)
+    assert.match(capped.content, /Budget: \$20/, `an oversized meta must not bind a budget: ${capped.content}`)
+    assert.equal(capped.content.includes("ses_spoofed"), false)
+
+    // A symlinked .meta.json is refused the same way.
+    const victim = join(base, `victim-meta-${ref.runId}.json`)
+    writeFileSync(victim, JSON.stringify({ runId: ref.runId, rootSessionId: "ses_spoofed", budgetUsd: 999 }) + "\n")
+    rmSync(join(ref.runDir, ".meta.json"), { force: true })
+    let linked = false
+    try {
+      symlinkSync(victim, join(ref.runDir, ".meta.json"), "file")
+      linked = true
+    } catch (err) {
+      console.log(`  SKIP meta symlink fixture unsupported (${err?.code || err?.message}); recorded`)
+    }
+    if (linked) {
+      const spoofed = await tools.teamwork_run.execute({ action: "info", runId: ref.runId })
+      assert.match(spoofed.content, /Root session: \(none\)/, `a symlinked meta must not bind a session: ${spoofed.content}`)
+      assert.equal(spoofed.content.includes("ses_spoofed"), false)
+    }
   })
 } finally {
   for (const [key, value] of Object.entries(savedEnv)) {

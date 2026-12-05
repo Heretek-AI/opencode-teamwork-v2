@@ -18,8 +18,7 @@ change on their branches. A run is identified by a timestamped id
 The depth-0 coordinator (`team/sentinel`) that owns the run. It runs the inline
 interview, optionally runs the dependency pre-flight, chooses one of the five
 active routes, dispatches that route's orchestrator, monitors completion and
-reports the result to the user. The Sentinel does the project work itself only
-when no subagent is warranted; it does not implement route internals.
+reports the result to the user. The Sentinel routes and supervises; it does not edit task code itself.
 
 ## Route / Orchestrator
 

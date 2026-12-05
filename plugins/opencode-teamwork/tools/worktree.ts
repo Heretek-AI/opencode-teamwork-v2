@@ -199,7 +199,9 @@ function prepareTarget(target: string, runWorktreesDir: string): string | undefi
   } catch {
     return "refused: could not clear the stale worktree target"
   }
-  execGit(["worktree", "prune"], runWorktreesDir)
+  // NOTE: no `git worktree prune` here. `runWorktreesDir` is not a git cwd,
+  // so pruning against it is a no-op; the registered-but-deleted case is
+  // pruned against the repo root (`deps.root`) before `git worktree add`.
   return undefined
 }
 

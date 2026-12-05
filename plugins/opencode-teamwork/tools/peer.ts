@@ -21,7 +21,19 @@
 //   most the newest 20 messages and only the tail of a large inbox.
 
 import { createHash } from "node:crypto"
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync } from "node:fs"
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs"
 import { join } from "node:path"
 import { resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -73,18 +85,76 @@ function cell(value: unknown, max: number): string {
  */
 const PEER_LOCK_RETRIES = 500
 const PEER_LOCK_WAIT_MS = 10
+/** A registry lock older than this (or holding a dead pid) is stale. */
+const PEER_LOCK_STALE_MS = 30_000
 
 function sleepMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/**
+ * True when the lock file at `lock` is stale: older than PEER_LOCK_STALE_MS
+ * (by payload `createdAt` or filesystem mtime) or holding a pid that is no
+ * longer alive (`process.kill(pid, 0)` throwing `ESRCH`). A symlink at the
+ * lock path is refused (throws) instead of inspected or unlinked.
+ */
+function isPeerLockStale(lock: string): boolean {
+  let stat
+  try {
+    stat = lstatSync(lock)
+  } catch (err: any) {
+    // Vanished between the failed create and this inspection: not stale, the
+    // next loop iteration will win the O_EXCL create instead.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false
+    throw err
+  }
+  if (stat.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+  let payload: any
+  try {
+    payload = JSON.parse(readFileSync(lock, "utf8"))
+  } catch {
+    payload = undefined
+  }
+  const createdAt = typeof payload?.createdAt === "number" ? payload.createdAt : undefined
+  if (typeof createdAt === "number" && Date.now() - createdAt > PEER_LOCK_STALE_MS) return true
+  if (Date.now() - stat.mtimeMs > PEER_LOCK_STALE_MS) return true
+  const pid = typeof payload?.pid === "number" ? payload.pid : undefined
+  if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0)
+    } catch (err: any) {
+      // ESRCH: no such process, the holder is dead. Any other error (EPERM:
+      // alive but owned by another user) leaves the lock in place.
+      if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return true
+    }
+  }
+  return false
 }
 
 function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
   const lock = `${peersFile}.lock`
   let fd: number | undefined
   let acquired = false
+  let staleRecovered = false
   for (let attempt = 0; attempt < PEER_LOCK_RETRIES; attempt += 1) {
     try {
       fd = openSync(lock, "wx", 0o600)
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }))
+      } catch (writeErr) {
+        try {
+          closeSync(fd)
+        } catch {
+          // best effort: the lock content is what matters
+        }
+        fd = undefined
+        try {
+          unlinkSync(lock)
+        } catch {
+          // best effort: leave no half-written lock behind
+        }
+        throw writeErr
+      }
       acquired = true
       break
     } catch (err: any) {
@@ -94,6 +164,23 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
       // backoff so barrier-synchronized registrations all survive.
       const contention = ["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)
       if (!contention) return { content: `Error: ${clean(err?.message, 200)}` }
+      // Recover a stale lock once: a dead holder must not wedge the registry
+      // forever. A symlinked lock path is refused (throws) rather than unlinked.
+      if (!staleRecovered) {
+        staleRecovered = true
+        try {
+          if (isPeerLockStale(lock)) {
+            try {
+              unlinkSync(lock)
+            } catch (unlinkErr: any) {
+              if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") throw unlinkErr
+            }
+            continue
+          }
+        } catch (staleErr: any) {
+          return { content: `Error: ${clean(staleErr?.message, 200)}` }
+        }
+      }
       sleepMs(PEER_LOCK_WAIT_MS)
     }
   }
@@ -204,8 +291,17 @@ function renderPeers(rows: PeerRow[]): string {
 }
 
 function readPeerTable(file: string): PeerRow[] {
-  if (!existsSync(file)) return []
-  const stat = lstatSync(file)
+  let stat
+  try {
+    stat = lstatSync(file)
+  } catch (err: any) {
+    // Absent table reads as empty; any other error (permissions, I/O) is a
+    // refusal path in the caller, never a silent empty table. A dangling
+    // PEERS.md symlink surfaces here as a symlink (not ENOENT) and is refused
+    // below instead of reading as [].
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return []
+    throw err
+  }
   if (stat.isSymbolicLink()) throw new Error("refused: PEERS.md is a symlink")
   if (!stat.isFile()) throw new Error("refused: PEERS.md is not a regular file")
   if (stat.size > MAX_PEERS_BYTES) throw new Error("refused: PEERS.md exceeds the size bound")
@@ -236,8 +332,16 @@ function resolvePeersDir(runDir: string, create: boolean): string {
 
 /** True when `inbox` is absent or a real regular file (never a symlink or a hard link). */
 function assertInboxFile(inbox: string): string | undefined {
-  if (!existsSync(inbox)) return undefined
-  const stat = lstatSync(inbox)
+  let stat
+  try {
+    stat = lstatSync(inbox)
+  } catch (err: any) {
+    // lstat never follows symlinks, so a dangling symlink surfaces as a
+    // symlink stat (not ENOENT) and is refused below; only a truly absent path
+    // reads as "no inbox yet".
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined
+    throw err
+  }
   if (stat.isSymbolicLink()) return "refused: peer inbox is a symlink"
   if (!stat.isFile()) return "refused: peer inbox is not a regular file"
   // A hard link points at bytes outside this run's trust boundary; appending
@@ -408,7 +512,24 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
           const inboxError = assertInboxFile(inbox)
           if (inboxError) return { content: inboxError }
           const line = JSON.stringify({ from, to, message, at: new Date().toISOString() }) + "\n"
-          appendFileSync(inbox, line, { encoding: "utf8", mode: 0o600, flag: "a" })
+          // O_NOFOLLOW (plus the lstat check above) keeps a dangling symlink
+          // from resolving to its target: open fails with ELOOP instead of
+          // creating or appending to attacker-chosen bytes.
+          const inboxFlags =
+            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0)
+          let inboxFd: number | undefined
+          try {
+            inboxFd = openSync(inbox, inboxFlags, 0o600)
+            writeSync(inboxFd, line, undefined, "utf8")
+          } finally {
+            if (inboxFd !== undefined) {
+              try {
+                closeSync(inboxFd)
+              } catch {
+                // best effort: the write result is what matters
+              }
+            }
+          }
           return { content: `Sent message from ${from} to ${to} for run ${runId}.` }
         } catch (err: any) {
           return { content: `Error: ${clean(err?.message, 200)}` }
@@ -433,7 +554,16 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
         // refused rather than traversed on read either.
         const dir = resolvePeersDir(ref.runDir, false)
         const inbox = join(dir, `${peerFileId(reader)}.jsonl`)
-        if (!existsSync(inbox)) return { content: `No messages for peer ${reader} in run ${runId}.` }
+        // lstat (no follows): a dangling inbox symlink is refused by
+        // assertInboxFile below instead of reading as "no messages".
+        try {
+          lstatSync(inbox)
+        } catch (err: any) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return { content: `No messages for peer ${reader} in run ${runId}.` }
+          }
+          throw err
+        }
         const inboxError = assertInboxFile(inbox)
         if (inboxError) return { content: inboxError }
         // Bounded read: only the tail of a large inbox can matter.

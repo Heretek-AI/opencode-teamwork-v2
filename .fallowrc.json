@@ -33,7 +33,6 @@
     "tests/runtime/harness/load.ts",
     "tests/runtime/harness/preload.ts",
     "tests/runtime/harness/project.ts",
-    "tests/runtime/harness/race-child.ts",
     "tests/runtime/harness/run.ts",
     "tests/runtime/harness/tools.ts",
     "tests/runtime/live/l4-budget.ts",

@@ -182,8 +182,13 @@ const describe = (value) => {
 
 /** Validate `value` against the supported schema subset, appending issues. */
 function validateValue(schema, value, path, issues) {
-  // `undefined` is not JSON; treat it as an absent optional property.
-  if (value === undefined) return
+  // `undefined` is not JSON. Below the root it marks an absent optional
+  // property; at the root the input itself must be an object, so a bare
+  // `undefined` is rejected instead of passing every object schema.
+  if (value === undefined) {
+    if (path.length === 0) fail(issues, path, "expected object, received undefined")
+    return
+  }
 
   if (schema.enum !== undefined && !schema.enum.some((candidate) => sameValue(candidate, value))) {
     fail(issues, path, `must be one of ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`)
