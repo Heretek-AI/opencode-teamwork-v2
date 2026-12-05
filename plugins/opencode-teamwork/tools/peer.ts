@@ -167,9 +167,9 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
       // Recover a stale lock once: a dead holder must not wedge the registry
       // forever. A symlinked lock path is refused (throws) rather than unlinked.
       if (!staleRecovered) {
-        staleRecovered = true
         try {
           if (isPeerLockStale(lock)) {
+            staleRecovered = true
             try {
               unlinkSync(lock)
             } catch (unlinkErr: any) {

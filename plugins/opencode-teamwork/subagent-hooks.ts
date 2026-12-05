@@ -105,9 +105,16 @@ function isRegularNonSymlinkFile(candidate: string): boolean {
 
 /** True when `.meta.json` marks the run finished (`status: done/closed`). */
 function metaMarksRunClosed(runPath: string): boolean {
+  const metaPath = join(runPath, ".meta.json")
+  try {
+    const stat = lstatSync(metaPath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 64 * 1024) return false
+  } catch {
+    return false
+  }
   let raw: string
   try {
-    raw = readFileSync(join(runPath, ".meta.json"), "utf8")
+    raw = readFileSync(metaPath, "utf8")
   } catch {
     return false
   }

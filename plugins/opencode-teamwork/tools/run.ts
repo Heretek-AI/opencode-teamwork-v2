@@ -13,7 +13,7 @@
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs"
 import { basename, join } from "node:path"
 import { createRun, listRuns, resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -110,6 +110,15 @@ const MAX_META_BYTES = 64 * 1024
 
 function readMeta(runDir: string): RunMeta | undefined {
   const file = join(runDir, ".meta.json")
+  // Windows has no O_NOFOLLOW; refuse symlinks and non-files via lstat before opening.
+  if (!fsConstants.O_NOFOLLOW) {
+    try {
+      const lst = lstatSync(file)
+      if (lst.isSymbolicLink() || !lst.isFile()) return undefined
+    } catch {
+      return undefined
+    }
+  }
   let fd: number | undefined
   try {
     // Open by descriptor (O_NOFOLLOW) instead of lstat-then-readFile by name:
