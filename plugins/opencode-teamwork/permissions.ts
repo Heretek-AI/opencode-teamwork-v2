@@ -85,8 +85,19 @@ function deny(ev: PermissionEvaluation, reason: string): void {
   ev.message = reason.startsWith("team/") ? reason : `teamwork permissions: ${reason}`
 }
 
+function normSep(p: string): string {
+  return sep === "\\" ? p.replaceAll("/", "\\") : p
+}
+
+function samePath(a: string, b: string): boolean {
+  const x = normSep(a)
+  const y = normSep(b)
+  if (process.platform === "win32") return x.toLowerCase() === y.toLowerCase()
+  return x === y
+}
+
 function isContained(child: string, parent: string): boolean {
-  const rel = relative(parent, child)
+  const rel = relative(normSep(parent), normSep(child))
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
@@ -320,7 +331,7 @@ function resourceAllowedInRun(rawSegments: string[], dir: string): boolean {
       } catch {
         return false
       }
-      return realTarget === realRun || isContained(realTarget, realRun)
+      return samePath(realTarget, realRun) || isContained(realTarget, realRun)
     }
 
     if (kind !== "other") return false

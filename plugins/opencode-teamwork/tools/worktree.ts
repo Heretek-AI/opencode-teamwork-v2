@@ -74,7 +74,7 @@ function containmentError(parent: string, child: string): string | undefined {
 function sealedPathError(base: string, target: string): string | undefined {
   const resolvedBase = resolve(base)
   const resolvedTarget = resolve(target)
-  if (resolvedTarget !== resolvedBase && !isContained(resolvedTarget, resolvedBase)) {
+  if (!samePath(resolvedTarget, resolvedBase) && !isContained(resolvedTarget, resolvedBase)) {
     return "refused: target path escapes the worktrees base"
   }
   const rel = relative(resolvedBase, resolvedTarget)
@@ -111,7 +111,7 @@ function sealedPathError(base: string, target: string): string | undefined {
 
   const realBase = realpathAllowMissing(resolvedBase)
   const realTarget = realpathAllowMissing(resolvedTarget)
-  if (resolvedTarget !== resolvedBase && !isWithin(realTarget, realBase)) {
+  if (!samePath(resolvedTarget, resolvedBase) && !isWithin(realTarget, realBase)) {
     return "refused: target path escapes the worktrees base"
   }
   return undefined

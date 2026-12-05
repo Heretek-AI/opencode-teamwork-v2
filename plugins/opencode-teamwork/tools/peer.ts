@@ -88,7 +88,12 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
       acquired = true
       break
     } catch (err: any) {
-      if (err?.code !== "EEXIST") return { content: `Error: ${clean(err?.message, 200)}` }
+      // Windows: a contender that lost the O_EXCL create race (or the winner
+      // unlinking between attempts) surfaces EPERM/EACCES/EBUSY instead of
+      // EEXIST. Those are contention signals, not hard failures: retry with
+      // backoff so barrier-synchronized registrations all survive.
+      const contention = ["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)
+      if (!contention) return { content: `Error: ${clean(err?.message, 200)}` }
       sleepMs(PEER_LOCK_WAIT_MS)
     }
   }

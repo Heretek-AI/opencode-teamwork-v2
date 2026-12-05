@@ -118,9 +118,22 @@ function realpathAllowMissing(target: string): string {
   }
 }
 
+/** Normalize separators: Windows git emits `/`, Node realpaths use `\`. */
+function normSep(p: string): string {
+  return sep === "\\" ? p.replaceAll("/", "\\") : p
+}
+
+/** Windows case/separator-insensitive equality (git `/` vs Node `\`, 8.3 names). */
+function samePath(a: string, b: string): boolean {
+  const x = normSep(a)
+  const y = normSep(b)
+  if (process.platform === "win32") return x.toLowerCase() === y.toLowerCase()
+  return x === y
+}
+
 /** True when `child` is `parent` or lies beneath it. */
 function isWithin(child: string, parent: string): boolean {
-  return child === parent || isContained(child, parent)
+  return samePath(child, parent) || isContained(child, parent)
 }
 
 /**
@@ -255,7 +268,7 @@ function isContained(child: string, parent: string): boolean {
   // Exact boundary: a sibling component whose name merely begins with ".."
   // (for example `<root>/..xdg`) is still inside `parent`; only the whole
   // component `..` and a leading `../` escape.
-  const rel = relative(parent, child)
+  const rel = relative(normSep(parent), normSep(child))
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
