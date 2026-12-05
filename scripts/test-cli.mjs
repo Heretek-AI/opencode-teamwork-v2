@@ -25,6 +25,18 @@ import { projectKey } from "../lib/runs.mjs"
 const here = dirname(fileURLToPath(import.meta.url))
 const cliPath = join(here, "..", "bin", "opencode-teamwork.mjs")
 
+// Resolve git by absolute candidate (never a bare PATH lookup): the test env
+// PATH is hermetic, so a bare "git" would miss the stub-PATH discipline.
+const GIT_BIN = [
+  "/usr/bin/git",
+  "/bin/git",
+  "/usr/local/bin/git",
+  "/home/linuxbrew/.linuxbrew/bin/git",
+  "/opt/homebrew/bin/git",
+  "C:/Program Files/Git/bin/git.exe",
+  "C:/Program Files/Git/cmd/git.exe",
+].find((candidate) => existsSync(candidate)) ?? "git"
+
 // Root temp dir for this run; fixture dirs are tracked so they are always
 // removed, even when an assertion throws.
 const testDir = mkdtempSync(join(tmpdir(), "teamwork-cli-test-"))
@@ -91,9 +103,9 @@ function runCli(args, { cwd, env }) {
 /** A fresh temp dir that is an actual git work tree (for the doctor pass path). */
 function makeGitRepo() {
   const dir = makeTemp("teamwork-cli-git-")
-  execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" })
-  execFileSync("git", ["config", "user.email", "cli-test@example.com"], { cwd: dir, stdio: "ignore" })
-  execFileSync("git", ["config", "user.name", "cli-test"], { cwd: dir, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["init"], { cwd: dir, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["config", "user.email", "cli-test@example.com"], { cwd: dir, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["config", "user.name", "cli-test"], { cwd: dir, stdio: "ignore" })
   return dir
 }
 
@@ -382,11 +394,11 @@ try {
   // `git worktree remove --force` followed the symlink and deleted it.
   const attackRepo = makeGitRepo()
   writeFileSync(join(attackRepo, "base.txt"), "base\n")
-  execFileSync("git", ["add", "base.txt"], { cwd: attackRepo, stdio: "ignore" })
-  execFileSync("git", ["commit", "-m", "base"], { cwd: attackRepo, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["add", "base.txt"], { cwd: attackRepo, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["commit", "-m", "base"], { cwd: attackRepo, stdio: "ignore" })
   const victimParent = makeTemp("teamwork-cli-victimparent-")
   const wt1 = join(victimParent, "wt1")
-  execFileSync("git", ["worktree", "add", wt1], { cwd: attackRepo, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["worktree", "add", wt1], { cwd: attackRepo, stdio: "ignore" })
   assert(existsSync(join(wt1, "base.txt")), "sanity: nested victim worktree must exist")
   const evilId = "20261204-120002-cccc3333"
   symlinkSync(victimParent, join(worktrees, evilId))
@@ -404,7 +416,7 @@ try {
   assert.strictEqual(innerClean.status, 0, `clean must exit 0, got ${innerClean.status}: ${innerClean.stderr}`)
   assert(!existsSync(dirD), "finished entry dir must still be pruned")
   assert(existsSync(join(wt1, "base.txt")), "victim behind an inner symlink must survive")
-  execFileSync("git", ["worktree", "remove", "--force", wt1], { cwd: attackRepo, stdio: "ignore" })
+  execFileSync(GIT_BIN, ["worktree", "remove", "--force", wt1], { cwd: attackRepo, stdio: "ignore" })
   console.log("✓ symlinked entries and inner symlinks are never followed by clean")
 
   // ==========================================

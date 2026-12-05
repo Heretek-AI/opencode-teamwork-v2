@@ -23,6 +23,7 @@
 
 import { randomBytes } from "node:crypto"
 import { realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { realpathSync as realpathNativeSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
 /** Normalize separators for comparison: Windows git emits `/`, Node `\`. */
@@ -44,8 +45,9 @@ export function samePath(a: string, b: string): boolean {
     // realpathSync throws on a missing/junctioned component; fall back to the
     // nearest-existing-ancestor canonical form instead of lexical compare so
     // 8.3 short names (RUNNER~1) still expand to the long form git reports.
+    // fs.realpath.native expands 8.3 names; plain realpathSync keeps RUNNER~1.
     const canon = (v: string): string => {
-      try { return realpathSync(v) } catch { return realpathAllowMissing(v) }
+      try { return realpathNativeSync(v) } catch { return realpathAllowMissing(v) }
     }
     return canon(x).toLowerCase() === canon(y).toLowerCase()
   }
