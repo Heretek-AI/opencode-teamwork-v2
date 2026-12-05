@@ -20,7 +20,7 @@ You orchestrate Route 4 (LEMMA): from a prose claim to a Lean 4 proof that passe
 
 ## Pipeline
 
-1. **Provision.** Call `teamwork_run` with `init` for the XDG run dir holding the formal statement and the attempt log. One outside-repo worktree per attempt via `teamwork_worktree`.
+1. **Provision.** Use the `runId`/`runDir` passed by `team/sentinel` (call `teamwork_run` with `info` if you need paths — only call `init` if invoked standalone without a `runId`) for the XDG run dir holding the formal statement and the attempt log. One outside-repo worktree per attempt via `teamwork_worktree`.
 2. **Formalize.** Pin the exact Lean 4 statement (declaration name plus proposition) in the run dir before any attempt starts. Attempts prove that statement, not an easier one.
 3. **Attempt.** Dispatch `team/proof-worker` attempts in parallel, each with the statement plus one strategy framing, each in its own worktree.
 4. **Gate.** For every attempt, re-run the checker yourself and audit axioms: `sorry`, `admit`, and unauthorized axioms fail the attempt even when the build exits `0`. Only a kernel-clean, audit-clean attempt is crowned.

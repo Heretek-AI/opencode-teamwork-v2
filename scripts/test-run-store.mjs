@@ -299,6 +299,7 @@ try {
         "interviewer",
         "optimizer-analyst",
         "optimizer-critic",
+        "optimizer-evaluator",
         "optimizer-victory-auditor",
         "proposer",
         "referee",
@@ -611,6 +612,47 @@ try {
       if (previous === undefined) delete process.env.XDG_DATA_HOME
       else process.env.XDG_DATA_HOME = previous
     }
+  })
+
+  await runCase("writable leaves deny subagent in code (ALL_LEAF_ROLES)", async () => {
+    const root = mkdtempSync(join(base, "leaf-subagent-root-"))
+    const ref = createRun(root, "leaf subagent run")
+    const { ALL_LEAF_ROLES } = await import("../plugins/opencode-teamwork/permissions.ts")
+    const registered = []
+    const ctx = { permission: { hook(name, fn) { registered.push({ name, fn }) } } }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_leaf", agent, action, resources }
+      await registered[0].fn(ev)
+      return ev
+    }
+    assert.ok(ALL_LEAF_ROLES.includes("optimizer-evaluator"), "ALL_LEAF_ROLES must include optimizer-evaluator")
+    for (const leaf of ["implementer", "test-writer", "doc-synthesizer", "optimizer-bootstrapper", "optimizer-worker", "proof-worker"]) {
+      assert.ok(ALL_LEAF_ROLES.includes(leaf), `${leaf} must be in ALL_LEAF_ROLES`)
+      const ev = await evaluate(`team/${leaf}`, "subagent", [])
+      assert.equal(ev.effect, "deny", `${leaf} subagent must be denied in code`)
+    }
+    const evalDeny = await evaluate("team/optimizer-evaluator", "edit", [join(root, "src", "x.ts")])
+    assert.equal(evalDeny.effect, "deny", "optimizer-evaluator edit must be denied in code")
+    const evalSub = await evaluate("team/optimizer-evaluator", "subagent", [])
+    assert.equal(evalSub.effect, "deny", "optimizer-evaluator subagent must be denied in code")
+  })
+
+  await runCase("agent-absent evaluation falls back to ctx.session.get", async () => {
+    const root = mkdtempSync(join(base, "absent-agent-root-"))
+    const ref = createRun(root, "absent agent run")
+    const registered = []
+    const ctx = {
+      permission: { hook(name, fn) { registered.push({ name, fn }) } },
+      session: { get: async ({ sessionID }) => (sessionID === "ses_absent" ? { agent: "team/implementer" } : undefined) },
+    }
+    await registerPermissionHooks(ctx, () => [ref.runDir])
+    const ev = { sessionID: "ses_absent", action: "subagent", resources: [] }
+    await registered[0].fn(ev)
+    assert.equal(ev.effect, "deny", "absent agent resolving to implementer must deny subagent via fallback")
+    const unknown = { sessionID: "ses_unknown", action: "subagent", resources: [] }
+    await registered[0].fn(unknown)
+    assert.notEqual(unknown.effect, "deny", "unresolvable absent agent must not deny")
   })
 
   await runCase("registerPermissionHooks fails closed without ctx.permission.hook", async () => {

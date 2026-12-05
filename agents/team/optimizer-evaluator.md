@@ -5,7 +5,7 @@ model: deepseek/deepseek-flash
 permissions:
   - action: edit
     resource: "*"
-    effect: allow
+    effect: deny
   - action: subagent
     resource: "*"
     effect: deny
