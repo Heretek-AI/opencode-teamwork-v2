@@ -12,7 +12,7 @@
 // loader never has to resolve node_modules for this file. The object shape below
 // is exactly what Plugin.define({ id, setup }) produces.
 
-import { constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, closeSync } from "node:fs"
+import { constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, closeSync } from "node:fs"
 import { join } from "node:path"
 import { listRuns } from "./run-store.ts"
 import { registerPermissionHooks } from "./permissions.ts"
