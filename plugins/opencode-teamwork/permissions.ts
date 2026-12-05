@@ -85,6 +85,10 @@ function deny(ev: PermissionEvaluation, reason: string): void {
   ev.message = reason.startsWith("team/") ? reason : `teamwork permissions: ${reason}`
 }
 
+// fs.realpathSync.native expands 8.3 names; plain keeps RUNNER~1.
+const realpathNativeSync: (p: string) => string =
+  (realpathSync as unknown as { native: (p: string) => string }).native
+
 function normSep(p: string): string {
   return sep === "\\" ? p.replaceAll("/", "\\") : p
 }
@@ -93,7 +97,7 @@ function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
   const canon = (v: string): string => {
-    try { return realpathSync(v) } catch { return v }
+    try { return realpathNativeSync(v) } catch { return v }
   }
   const cx = canon(x)
   const cy = canon(y)

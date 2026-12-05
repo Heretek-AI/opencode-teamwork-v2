@@ -23,8 +23,12 @@
 
 import { randomBytes } from "node:crypto"
 import { realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { realpathSync as realpathNativeSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+
+// fs.realpathSync.native uses the OS resolver (expands 8.3 short names + junctions);
+// plain realpathSync is the JS implementation and preserves RUNNER~1.
+const realpathNativeSync: (p: string) => string =
+  (realpathSync as unknown as { native: (p: string) => string }).native
 
 /** Normalize separators for comparison: Windows git emits `/`, Node `\`. */
 function normSep(p: string): string {
