@@ -3,10 +3,15 @@ description: "Gate 2 fresh-context code reviewer. Reviews one shard of finished 
 mode: subagent
 model: deepseek/deepseek-v4-pro
 permissions:
-  edit: deny
-  subagent: deny
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Reviewer

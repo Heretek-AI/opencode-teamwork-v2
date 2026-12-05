@@ -3,10 +3,15 @@ description: "Disjoint-file builder. Implements its SPEC.md slice in its own out
 mode: subagent
 model: deepseek/deepseek-flash
 permissions:
-  edit: allow
-  subagent: deny
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Implementer

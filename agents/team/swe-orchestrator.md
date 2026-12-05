@@ -3,10 +3,15 @@ description: "Route 1 orchestrator for the swe_team loop. Takes the trivial-fix 
 mode: subagent
 model: deepseek/deepseek-v4-pro
 permissions:
-  edit: allow
-  subagent: allow
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork SWE Orchestrator

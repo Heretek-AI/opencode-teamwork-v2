@@ -3,10 +3,15 @@ description: "Pre-flight dependency and benchmark auditor. Verifies installable 
 mode: subagent
 model: deepseek/deepseek-flash
 permissions:
-  edit: deny
-  subagent: deny
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Dependency

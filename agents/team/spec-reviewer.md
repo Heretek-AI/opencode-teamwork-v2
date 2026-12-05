@@ -3,10 +3,15 @@ description: "Fresh-context SPEC.md auditor. Checks the spec against ORIGINAL_RE
 mode: subagent
 model: deepseek/deepseek-v4-pro
 permissions:
-  edit: deny
-  subagent: deny
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Spec Reviewer

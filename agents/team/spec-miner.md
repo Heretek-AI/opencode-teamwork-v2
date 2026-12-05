@@ -3,10 +3,15 @@ description: "Writes SPEC.md from the request and the repo. Read-only on the rep
 mode: subagent
 model: deepseek/deepseek-flash
 permissions:
-  edit: allow
-  subagent: deny
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Spec Miner

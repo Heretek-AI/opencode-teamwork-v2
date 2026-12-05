@@ -3,10 +3,15 @@ description: "Depth-0 router and supervisor. Triggers inline interview, runs dep
 mode: all
 model: deepseek/deepseek-v4-pro
 permissions:
-  edit: allow
-  subagent: allow
-  shell: allow
-  webfetch: allow
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
 ---
 
 # Teamwork Sentinel
