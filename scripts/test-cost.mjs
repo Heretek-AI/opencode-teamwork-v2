@@ -263,6 +263,66 @@ try {
     }
   })
 
+  await runCase("OPENCODE_CHANNEL env wins even when ctx.app.channel is unset", async () => {
+    const envXdg = join(base, "xdg-envchan")
+    const envDb = join(envXdg, "opencode", "opencode-nightly.db")
+    mkdirSync(join(envXdg, "opencode"), { recursive: true })
+    await createFixtureDatabase(envDb, [[ROOT, null, "team/sentinel", 0.75, 0, 0, 0, 0, 0]])
+    const savedXdg = process.env.XDG_DATA_HOME
+    const savedDb = process.env.OPENCODE_DB
+    delete process.env.OPENCODE_DB
+    process.env.XDG_DATA_HOME = envXdg
+    process.env.OPENCODE_CHANNEL = "nightly"
+    try {
+      const bareCtx = { app: {}, session: { get: async () => undefined } }
+      assert.equal(getOpencodeDbPath(bareCtx), envDb)
+      const tools = buildTools(bareCtx)
+      const runId = await initRun(tools, "env channel fixture")
+      const res = await tools.teamwork_cost.execute({ action: "report", runId }, { sessionID: ROOT })
+      assert(res.content.includes("spent: $0.75"), `OPENCODE_CHANNEL must select opencode-nightly.db: ${res.content}`)
+    } finally {
+      process.env.XDG_DATA_HOME = savedXdg
+      if (savedDb === undefined) delete process.env.OPENCODE_DB
+      else process.env.OPENCODE_DB = savedDb
+      delete process.env.OPENCODE_CHANNEL
+    }
+  })
+
+  await runCase("explicit sessionId from another caller excludes the caller spend", async () => {
+    const OTHER = "ses_other_target"
+    const ALIEN = "ses_alien_caller"
+    const mod = await loadNodeSqlite()
+    if (mod && typeof mod.DatabaseSync === "function") {
+      const db = new mod.DatabaseSync(dbPath)
+      try {
+        const insert = db.prepare(
+          "INSERT OR IGNORE INTO session_v2 (id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        insert.run(OTHER, null, "team/worker", 1, 10, 5, 0, 0, 0)
+        insert.run(ALIEN, null, "team/worker", 5, 50, 25, 0, 0, 0)
+      } finally {
+        db.close()
+      }
+    } else {
+      const sqliteBin = resolveTrustedExecutable("sqlite3")
+      assert(sqliteBin, "sqlite3 executable must be available for fallback test")
+      execFileSync(sqliteBin, [dbPath], {
+        encoding: "utf8",
+        timeout: 15000,
+        input: `INSERT OR IGNORE INTO session_v2 (id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('${OTHER}', NULL, 'team/worker', 1, 10, 5, 0, 0, 0);\nINSERT OR IGNORE INTO session_v2 (id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('${ALIEN}', NULL, 'team/worker', 5, 50, 25, 0, 0, 0);\n`,
+      })
+    }
+    const tools = buildTools(onlineCtx)
+    const runId = await initRun(tools, "isolation fixture")
+    // Drop the bound root session so the query is scoped by the explicit
+    // sessionId alone: the caller's own spend must not leak in.
+    const runDir = join(teamworkDataDir(), projectKey(repo), runId)
+    rmSync(join(runDir, ".meta.json"), { force: true })
+    const res = await tools.teamwork_cost.execute({ action: "report", runId, sessionId: OTHER }, { sessionID: ALIEN })
+    assert(res.content.includes("spent: $1"), `only the explicit session spend may be reported: ${res.content}`)
+    assert(!res.content.includes("spent: $6"), `the caller spend must not leak in: ${res.content}`)
+  })
+
   await runCase("manual addUsd fallback persists an honest, additive total", async () => {
     process.env.OPENCODE_DB = join(base, "does-not-exist.db")
     const tools = buildTools(offlineCtx)
