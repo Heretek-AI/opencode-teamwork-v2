@@ -20,7 +20,7 @@ You orchestrate Route 5 (Tournament): bounded candidate generation with falsific
 
 ## Pipeline
 
-1. **Provision.** Call `teamwork_run` with `init` for the XDG run dir holding the problem, the candidate set, and the scoreboard. Bound the tournament up front: max candidates, max rounds.
+1. **Provision.** Use the `runId`/`runDir` passed by `team/sentinel` (call `teamwork_run` with `info` if you need paths — only call `init` if invoked standalone without a `runId`) for the XDG run dir holding the problem, the candidate set, and the scoreboard. Bound the tournament up front: max candidates, max rounds.
 2. **Propose.** Dispatch `team/proposer` candidates in parallel, each with a different strategy framing. One proposer owns one candidate; no proposer runs twice on the same framing.
 3. **Falsify and score.** Attack every candidate (counterexamples first), keep the survivors, and rank them by soundness, completeness, and clarity.
 4. **Crown.** Dispatch `team/referee` on the survivors for the deterministic verdict. Crown only a `PASS` the referee clears; when every candidate fails, report the failure with the specific gaps instead of a winner.
