@@ -288,6 +288,39 @@ try {
   // M8: the doctor --locks/--unlock suite lived here until lib/locks-doctor.mjs
   // was deleted (M2) and the locks commands left the CLI (M8); importing it
   // threw ERR_MODULE_NOT_FOUND, so the stale section was removed.
+
+  // ==========================================
+  // Part 8: R4 — doctor finds the plugin-default worktrees dir
+  // ==========================================
+  console.log("Testing plugin-default worktrees dir...")
+  {
+    const savedWT = process.env.TEAMWORK_WORKTREES_DIR
+    const savedXDG = process.env.XDG_DATA_HOME
+    delete process.env.TEAMWORK_WORKTREES_DIR
+    const xdgDef = makeTemp("teamwork-doctor-xdgdef-")
+    process.env.XDG_DATA_HOME = xdgDef
+    try {
+      const defReport = runDoctor({ configDir: healthy.configDir, cwd: gitRepo })
+      const wtCheck = defReport.checks.find((c) => c.name === "worktrees_dir")
+      assert(wtCheck, 'worktrees_dir check must be present')
+      assert.strictEqual(wtCheck.status, "pass", `default worktrees dir must pass, got: ${wtCheck.message}`)
+      assert(
+        wtCheck.message.includes(join("opencode", "teamwork-worktrees")),
+        `doctor must resolve the plugin default opencode/teamwork-worktrees, got: ${wtCheck.message}`,
+      )
+      assert(
+        wtCheck.message.includes(xdgDef),
+        `doctor default must live under XDG_DATA_HOME, got: ${wtCheck.message}`,
+      )
+      assert(!wtCheck.message.includes("TEAMWORK_WORKTREES_DIR"), "unset override must not claim an env source")
+    } finally {
+      if (savedWT === undefined) delete process.env.TEAMWORK_WORKTREES_DIR
+      else process.env.TEAMWORK_WORKTREES_DIR = savedWT
+      if (savedXDG === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = savedXDG
+    }
+  }
+  console.log("✓ doctor finds the plugin default under XDG_DATA_HOME when TEAMWORK_WORKTREES_DIR is unset")
 } finally {
   rmSync(testDir, { recursive: true, force: true })
   for (const dir of fixtureDirs) rmSync(dir, { recursive: true, force: true })
