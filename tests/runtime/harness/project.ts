@@ -13,7 +13,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { resolveTrustedExecutable } from "../../../plugins/opencode-teamwork/safe-fs.mjs"
+import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -91,7 +91,18 @@ export function createBaseEnvironment(): string {
   return base
 }
 
-/** Create a temp project root with one git commit and a copied agent set. */
+/**
+ * The harness config body every project writes to `<configDir>/opencode.json`
+ * and passes as the embedded host's virtual `content` document. Two levels of
+ * subagent nesting (sentinel -> orchestrator -> leaf) need
+ * `experimental.subagent_depth: 2`; the host default is 1, and a top-level
+ * `subagent_depth` key is rejected by the host schema, so it must be nested
+ * under `experimental`.
+ */
+export const HARNESS_CONFIG_BASE = {
+  $schema: "https://opencode.ai/config.json",
+  experimental: { subagent_depth: 2 },
+} as const
 export function createProject(name = "project"): Project {
   const base = process.env.TEAMWORK_L1_BASE ?? createBaseEnvironment()
   const safe = name.replace(/[^a-zA-Z0-9_-]/g, "-")
@@ -128,7 +139,8 @@ export function createProject(name = "project"): Project {
     },
     writeConfig(plugins = []) {
       const config = {
-        $schema: "https://opencode.ai/config.json",
+        ...HARNESS_CONFIG_BASE,
+        experimental: { ...HARNESS_CONFIG_BASE.experimental },
         plugins,
       }
       writeFileSync(join(configDir, "opencode.json"), `${JSON.stringify(config, null, 2)}\n`)
@@ -168,7 +180,7 @@ export function openProject(root: string): Project {
       process.env.TEAMWORK_WORKTREES_DIR = worktreesDir
     },
     writeConfig(plugins = []) {
-      writeFileSync(join(configDir, "opencode.json"), `${JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins }, null, 2)}\n`)
+      writeFileSync(join(configDir, "opencode.json"), `${JSON.stringify({ ...HARNESS_CONFIG_BASE, experimental: { ...HARNESS_CONFIG_BASE.experimental }, plugins }, null, 2)}\n`)
     },
     cleanup() {
       rmSync(root, { recursive: true, force: true })

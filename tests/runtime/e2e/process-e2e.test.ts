@@ -72,6 +72,8 @@ test.skipIf(!OPENCODE_BIN)(
     const password = "e2e-local-password"
     const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
     const configContent = JSON.stringify({
+      $schema: "https://opencode.ai/config.json",
+      experimental: { subagent_depth: 2 },
       plugins: [{ package: PLUGIN_DIR }],
     })
     writeFileSync(join(configDir, "opencode.json"), configContent)

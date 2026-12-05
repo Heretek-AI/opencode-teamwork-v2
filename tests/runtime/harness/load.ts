@@ -16,7 +16,7 @@ import assert from "node:assert"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import type { Project } from "./project"
+import { HARNESS_CONFIG_BASE, type Project } from "./project"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RUNTIME_DIR = join(HERE, "..")
@@ -105,6 +105,15 @@ export async function loadHost(
   // TEAMWORK_PACKED_PACKAGE lets the T4 packed-tarball test load the installed
   // npm artifact instead of the working tree.
   const directoryPackage = process.env.TEAMWORK_PACKED_PACKAGE || project.pluginDir
+  // The virtual `content` document layers above the file config: it carries
+  // the same plugins plus `experimental.subagent_depth: 2` so two-level
+  // dispatch (sentinel -> orchestrator -> leaf) is testable. The host default
+  // is 1; a top-level `subagent_depth` key is rejected by the host schema.
+  const content = JSON.stringify({
+    ...HARNESS_CONFIG_BASE,
+    experimental: { ...HARNESS_CONFIG_BASE.experimental },
+    plugins: mode === "directory" ? [{ package: directoryPackage }] : [],
+  })
   if (mode === "directory") project.writeConfig([{ package: directoryPackage }])
   else project.writeConfig([])
 
@@ -129,7 +138,7 @@ export async function loadHost(
       // still pin their own location to project.root below.
       database: { path: options.databasePath ?? ":memory:" },
       app: { name: "opencode-l1", version: versions.core },
-      config: { directory: project.configDir, project: false, content: "{}" },
+      config: { directory: project.configDir, project: false, content },
       models: { fetch: false },
       fs: { filewatcher: false },
       plugins: promisePlugins.map((plugin) => PluginPromise.fromPromise(plugin)),
