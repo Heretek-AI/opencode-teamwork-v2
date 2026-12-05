@@ -100,8 +100,10 @@ function dedupeSessions(sessions: SessionUsageItem[]): SessionUsageItem[] {
   return out
 }
 
-/** Channel from `ctx.app.channel`; absent means the "local" build. */
+/** Channel from `OPENCODE_CHANNEL` (env wins), then `ctx.app.channel`; absent means the "local" build. */
 function opencodeChannel(ctx: any): string {
+  const fromEnv = typeof process.env.OPENCODE_CHANNEL === "string" ? process.env.OPENCODE_CHANNEL.trim() : ""
+  if (fromEnv) return fromEnv
   const channel = typeof ctx?.app?.channel === "string" ? ctx.app.channel.trim() : ""
   return channel || "local"
 }
@@ -404,12 +406,18 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
       }
 
       const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
+      // The calling session is only a query root when nothing explicit scopes
+      // the query: an explicit input.sessionId or a bound meta.rootSessionId
+      // means the caller's own spend must not leak into the reported total.
+      const hasExplicitScope =
+        (typeof input?.sessionId === "string" && input.sessionId.trim() !== "") ||
+        (typeof meta?.rootSessionId === "string" && meta.rootSessionId.trim() !== "")
       const roots: string[] = []
       if (typeof input?.sessionId === "string" && input.sessionId) roots.push(input.sessionId)
-      if (callSession) roots.push(callSession)
+      if (!hasExplicitScope && callSession) roots.push(callSession)
       if (typeof meta?.rootSessionId === "string" && meta.rootSessionId) roots.push(meta.rootSessionId)
 
-      const tree = await readSessionTreeUsage(deps.ctx, roots, callSession)
+      const tree = await readSessionTreeUsage(deps.ctx, roots, hasExplicitScope ? undefined : callSession)
       const treeSessions = tree?.sessions ?? []
       const treeCost = round4(treeSessions.reduce((sum, session) => sum + (Number(session.cost) || 0), 0))
       const tokenTotal: TokenUsage = treeSessions.reduce(

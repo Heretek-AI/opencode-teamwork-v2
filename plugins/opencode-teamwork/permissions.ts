@@ -27,6 +27,7 @@ export const READ_ONLY_LEAF_ROLES: readonly string[] = Object.freeze([
   "dependency",
   "optimizer-analyst",
   "optimizer-critic",
+  "optimizer-evaluator",
   "optimizer-victory-auditor",
   "doc-reviewer",
   "proposer",
@@ -43,9 +44,22 @@ export const SPEC_ONLY_FILES: readonly string[] = Object.freeze([
   "BASELINE_METRICS.json",
 ])
 
+/** Every depth-2 leaf role: read-only + spec-only + writable builders. */
+export const ALL_LEAF_ROLES: readonly string[] = Object.freeze([
+  ...READ_ONLY_LEAF_ROLES,
+  ...SPEC_ONLY_ROLES,
+  "implementer",
+  "test-writer",
+  "doc-synthesizer",
+  "optimizer-bootstrapper",
+  "optimizer-worker",
+  "proof-worker",
+])
+
 const READ_ONLY_SET = new Set(READ_ONLY_LEAF_ROLES)
 const SPEC_ONLY_SET = new Set(SPEC_ONLY_ROLES)
 const SPEC_ONLY_FILE_SET = new Set(SPEC_ONLY_FILES)
+const ALL_LEAF_SET = new Set(ALL_LEAF_ROLES)
 
 const DENIED_ACTIONS = new Set(["edit", "subagent"])
 
@@ -64,6 +78,9 @@ type PermissionHook = (ev: PermissionEvaluation) => unknown
 type PermissionContext = {
   permission?: {
     hook?: (name: string, fn: PermissionHook) => unknown
+  }
+  session?: {
+    get?: (args: { sessionID?: string }) => unknown | Promise<unknown>
   }
 }
 
@@ -370,9 +387,21 @@ function specEditAllowed(resources: unknown, activeRunDirs: readonly string[]): 
   })
 }
 
-async function evaluatePermission(ev: PermissionEvaluation, getActiveRunDirs: ActiveRunDirsProvider): Promise<void> {
+async function evaluatePermission(
+  ev: PermissionEvaluation,
+  getActiveRunDirs: ActiveRunDirsProvider,
+  ctx?: PermissionContext,
+): Promise<void> {
   if (!ev || typeof ev !== "object") return
-  const role = normalizeRole(ev.agent)
+  let role = normalizeRole(ev.agent)
+  if (!role && typeof ctx?.session?.get === "function" && typeof ev.sessionID === "string" && ev.sessionID) {
+    try {
+      const info = (await ctx.session.get({ sessionID: ev.sessionID })) as { agent?: unknown } | null | undefined
+      role = normalizeRole(info?.agent)
+    } catch {
+      role = undefined
+    }
+  }
   if (!role) return
   const action = typeof ev.action === "string" ? ev.action : ""
 
@@ -397,6 +426,11 @@ async function evaluatePermission(ev: PermissionEvaluation, getActiveRunDirs: Ac
         )
       }
     }
+    return
+  }
+
+  if (ALL_LEAF_SET.has(role) && action === "subagent") {
+    deny(ev, `team/${role} may not dispatch subagents.`)
   }
 }
 
@@ -414,5 +448,5 @@ export async function registerPermissionHooks(
   if (typeof ctx?.permission?.hook !== "function") {
     throw new TypeError("teamwork: permission API unavailable — refusing to load without the read-only guardrail")
   }
-  await ctx.permission.hook("evaluate", (ev: PermissionEvaluation) => evaluatePermission(ev, getActiveRunDirs))
+  await ctx.permission.hook("evaluate", (ev: PermissionEvaluation) => evaluatePermission(ev, getActiveRunDirs, ctx))
 }

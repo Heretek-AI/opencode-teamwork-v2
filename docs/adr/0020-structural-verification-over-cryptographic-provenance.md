@@ -8,8 +8,9 @@
 - **Supersedes:** the provenance half of ADR 0005, ADR 0006, ADR 0007, ADR
   0008, ADR 0011, ADR 0014, ADR 0015, ADR 0016 and ADR 0018 for the `1.0.0`
   line
-- **Related:** [ADR 0009](0009-claim-protocol-and-crash-recovery.md) (the claim
-  protocol, kept as an operational, non-cryptographic mechanism),
+- **Related:** [ADR 0009](0009-claim-protocol-and-crash-recovery.md) (the `0.21.x`
+  claim protocol, retired in `1.0.0`; worktree isolation is advisory via
+  `PEERS.md`, not a lock),
   [ADR 0021](0021-two-level-prompt-orchestration-and-minimal-gap-bridge.md)
   (the prompt-led orchestration this verification model serves)
 
@@ -65,19 +66,17 @@ tamper-evidence.
 - the legacy approval, attestation, verification, timeline, export and security
   scripts.
 
-Artifacts keep a plain `_auth` display label only where a reader already shows
-authenticity status; absence of a signature is normal, not an error. Run state
-uses an XDG store with a project key plus realpath containment, not signatures,
-to keep one project's runs from resolving another's files.
+Run state uses an XDG store with a project key plus realpath containment,
+not signatures, to keep one project's runs from resolving another's files.
 
 ### 2.3 Keep the operational guards that are not provenance
 
-The claim protocol (lease, heartbeat, fence, cross-host refusal) stays: it
-coordinates concurrent workers and prevents two dispatches from corrupting the
-same worktree. It is explicitly an operational lock, not a security boundary.
-The bounded no-follow reader and the trusted-absolute-executable resolver also
-stay, moved into `lib/safe-read.mjs` and `lib/exec-path.mjs`, because they
-prevent concrete local file and `PATH` attacks.
+The `0.21.x` claim protocol (lease, heartbeat, fence, cross-host refusal) is
+retired with the lifecycle state machine: worktree isolation is advisory via
+`PEERS.md` ownership, not a lock. The bounded no-follow reader and the
+trusted-absolute-executable resolver stay, moved into `lib/safe-read.mjs` and
+`lib/exec-path.mjs`, because they prevent concrete local file and `PATH`
+attacks.
 
 ## 3. Consequences
 
@@ -96,7 +95,6 @@ prevent concrete local file and `PATH` attacks.
 - Historical `docs/adr/0005`–`0018` documents remain as the record of the
   retired model. They describe the `0.21.x` line and do not apply to `1.0.0`
   except where this ADR explicitly keeps a named mechanism: ADR 0004
-  (bounded-read fd containment, preserved in `lib/safe-read.mjs`) and ADR 0009
-  (the claim protocol, preserved through `lib/claim-state.mjs`). The pinned-fd
-  writer of ADR 0010 is retired with the old plugin writer; the `1.0.0` run
-  store uses a simple atomic temp-and-rename.
+  (bounded-read fd containment, preserved in `lib/safe-read.mjs`). ADR 0009
+  (the claim protocol) and ADR 0010 (the pinned-fd writer) are retired; the
+  `1.0.0` run store uses a simple atomic temp-and-rename.

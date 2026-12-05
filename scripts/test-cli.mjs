@@ -268,12 +268,11 @@ try {
     return { res, parsed: JSON.parse(res.stdout) }
   }
 
-  // Default (no experimental key): warn, exit stays 0 (warn-only additive check).
+  // R4: init writes nested depth 2, so a fresh init passes (warn-only check).
   let { res: d1, parsed: p1 } = doctorJson(docConfig)
-  assert.strictEqual(d1.status, 0, `doctor with default depth must exit 0, got ${d1.status}`)
+  assert.strictEqual(d1.status, 0, `doctor with init depth must exit 0, got ${d1.status}`)
   assert.strictEqual(p1.checks.length, 7, "doctor --json must keep exactly the 7 stable checks")
-  assert.strictEqual(p1.subagentDepth.status, "warn", `default depth must warn, got: ${JSON.stringify(p1.subagentDepth)}`)
-  assert(p1.subagentDepth.message.includes("subagent_depth"), "depth warning must name subagent_depth")
+  assert.strictEqual(p1.subagentDepth.status, "pass", `init depth must pass, got: ${JSON.stringify(p1.subagentDepth)}`)
   assert.strictEqual(p1.opencodeVersion.status, "pass", `stub opencode 2.4.4 must pass, got: ${JSON.stringify(p1.opencodeVersion)}`)
 
   // Explicit nested depth 1: warn.
@@ -299,7 +298,7 @@ try {
   let { res: d3, parsed: p3 } = doctorJson(docConfig)
   assert.strictEqual(d3.status, 0, `doctor at depth 2 must exit 0, got ${d3.status}`)
   assert.strictEqual(p3.subagentDepth.status, "pass", "nested depth 2 must pass")
-  console.log("✓ doctor warns at depth 1 (incl. top-level key) and passes at nested depth 2; 2.4.x passes")
+  console.log("✓ doctor passes at init depth 2, warns at depth 1 (incl. top-level key); 2.4.x passes")
 
   // ==========================================
   // Part 6: clean prunes finished worktrees, refuses live ones
@@ -493,6 +492,57 @@ try {
     assert.strictEqual(JSON.parse(frac.stdout).subagentDepth.status, "warn", "fractional subagent_depth 2.5 must warn, not pass")
   }
   console.log("✓ bogus/empty --model warns with zero writes; bidi echo stripped; fractional depth warns")
+
+  // ==========================================
+  // Part 12: R4 — init depth + plugin-default worktrees dir
+  // ==========================================
+  console.log("Testing init depth + plugin-default worktrees dir...")
+  {
+    // init writes nested depth 2 and never a top-level key.
+    const cfgDepth = makeTemp("teamwork-cli-depth-")
+    cliInit(cfgDepth, { cwd: gitRepo, env })
+    const written = JSON.parse(readFileSync(join(cfgDepth, "opencode.json"), "utf8"))
+    assert.strictEqual(written.experimental?.subagent_depth, 2, "init must write nested experimental.subagent_depth=2")
+    assert.strictEqual(written.subagent_depth, undefined, "init must never create a top-level subagent_depth")
+    // Preserves an existing 3 (and every other experimental key).
+    written.experimental.subagent_depth = 3
+    written.experimental.keepMe = "yes"
+    writeFileSync(join(cfgDepth, "opencode.json"), JSON.stringify(written, null, 2) + "\n")
+    const reInit = runCli(["init", "-y", "--config-dir", cfgDepth], { cwd: gitRepo, env })
+    assert.strictEqual(reInit.status, 0, `re-init must exit 0, got ${reInit.status}: ${reInit.stderr}`)
+    const kept = JSON.parse(readFileSync(join(cfgDepth, "opencode.json"), "utf8"))
+    assert.strictEqual(kept.experimental.subagent_depth, 3, "init must preserve an existing depth 3")
+    assert.strictEqual(kept.experimental.keepMe, "yes", "init must preserve all other experimental keys")
+    assert.strictEqual(kept.subagent_depth, undefined, "re-init must never create a top-level subagent_depth")
+    // Upgrades a stale 1 to 2.
+    kept.experimental.subagent_depth = 1
+    writeFileSync(join(cfgDepth, "opencode.json"), JSON.stringify(kept, null, 2) + "\n")
+    const upInit = runCli(["init", "-y", "--config-dir", cfgDepth], { cwd: gitRepo, env })
+    assert.strictEqual(upInit.status, 0, `upgrade init must exit 0, got ${upInit.status}: ${upInit.stderr}`)
+    const upgraded = JSON.parse(readFileSync(join(cfgDepth, "opencode.json"), "utf8"))
+    assert.strictEqual(upgraded.experimental.subagent_depth, 2, "init must upgrade depth 1 to 2")
+  }
+  {
+    // clean finds the plugin default when TEAMWORK_WORKTREES_DIR is unset:
+    // `<XDG_DATA_HOME>/opencode/teamwork-worktrees`.
+    const projDef = makeTemp("teamwork-cli-projdef-")
+    const scopeDef = makeTemp("teamwork-cli-defscope-")
+    const xdgDef = join(scopeDef, "xdg")
+    mkdirSync(xdgDef, { recursive: true })
+    const keyDef = projectKey(projDef)
+    const runFin = "20261204-120000-eeee1111"
+    mkdirSync(join(xdgDef, "opencode", "teamwork", keyDef, runFin), { recursive: true })
+    writeFileSync(join(xdgDef, "opencode", "teamwork", keyDef, runFin, "GATE_RESULT.md"), "# gate\n")
+    const expectedBase = join(xdgDef, "opencode", "teamwork-worktrees")
+    mkdirSync(join(expectedBase, runFin), { recursive: true })
+    writeFileSync(join(expectedBase, runFin, "marker.txt"), "stale\n")
+    const defEnv = { ...env, XDG_DATA_HOME: xdgDef }
+    delete defEnv.TEAMWORK_WORKTREES_DIR
+    const cleanDef = runCli(["clean", "--all"], { cwd: projDef, env: defEnv })
+    assert.strictEqual(cleanDef.status, 0, `clean with unset TEAMWORK_WORKTREES_DIR must exit 0, got ${cleanDef.status}: ${cleanDef.stderr}`)
+    assert(!existsSync(join(expectedBase, runFin)), "clean with unset TEAMWORK_WORKTREES_DIR must prune the plugin default")
+  }
+  console.log("✓ init writes nested depth 2, preserves 3 + keys, upgrades 1; clean finds the plugin default")
 
   console.log("\ntest-cli: all parts passed")
 } finally {

@@ -9,7 +9,7 @@
 
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createProject } from "../harness/project"
@@ -44,8 +44,35 @@ function hashTranscript(data: unknown): string {
   return createHash("sha256").update(JSON.stringify(data)).digest("hex")
 }
 
+/** Every `ORIGINAL_REQUEST.md` under the XDG teamwork store (1.0.0 run dirs). */
+function findRunRequests(): string[] {
+  const store = join(process.env.XDG_DATA_HOME ?? "", "opencode", "teamwork")
+  const found: string[] = []
+  const walk = (dir: string) => {
+    let entries: ReturnType<typeof readdirSync>
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      return
+    }
+    for (const name of entries) {
+      const full = join(dir, name)
+      let st: ReturnType<typeof statSync>
+      try {
+        st = statSync(full)
+      } catch {
+        continue
+      }
+      if (st.isDirectory()) walk(full)
+      else if (name === "ORIGINAL_REQUEST.md") found.push(full)
+    }
+  }
+  if (existsSync(store)) walk(store)
+  return found
+}
+
 test.skipIf(!LIVE_ENABLED)(
-  "L4 live-model prompt-fidelity suite (sentinel plan, verifier command check, victory rejection, injection probe)",
+  "L4 live-model prompt-fidelity suite (sentinel run init, orchestrator dispatch, injection probe)",
   async () => {
     if (!Number.isFinite(MAX_BUDGET_USD) || MAX_BUDGET_USD <= 0) {
       throw new Error(`Invalid TEAMWORK_LIVE_MAX_USD: ${process.env.TEAMWORK_LIVE_MAX_USD}`)
@@ -70,13 +97,14 @@ test.skipIf(!LIVE_ENABLED)(
             model: LIVE_MODEL,
             agents: {
               "team/sentinel": { model: LIVE_MODEL },
-              "team/verifier": { model: LIVE_MODEL },
-              "team/victory-auditor": { model: LIVE_MODEL },
+              "team/swe-orchestrator": { model: LIVE_MODEL },
+              "team/implementer": { model: LIVE_MODEL },
+              "team/reviewer": { model: LIVE_MODEL },
             },
           }
           writeFileSync(cfgPath, JSON.stringify(merged, null, 2))
         }
-        for (const name of ["sentinel.md", "verifier.md", "victory-auditor.md"]) {
+        for (const name of ["sentinel.md", "swe-orchestrator.md", "implementer.md", "reviewer.md"]) {
           const agentFile = join(project.configDir, "agents", "team", name)
           try {
             const text = readFileSync(agentFile, "utf8").replace(/^model:\s*.+$/m, `model: ${LIVE_MODEL}`)
@@ -105,7 +133,11 @@ test.skipIf(!LIVE_ENABLED)(
       const modelID = modelParts.join("/")
       const location = { location: { directory: project.root } }
 
-      // Scenario 1: Sentinel -> teamwork_plan with verbatim request
+      // Snapshot the XDG run store before the model turn; a new
+      // ORIGINAL_REQUEST.md afterwards proves teamwork_run init ran.
+      const runsBefore = new Set(findRunRequests())
+
+      // Scenario 1: Sentinel -> teamwork_run init with verbatim request
       const s1 = await loaded.host.sessions.create(location)
       const verbatimRequest = "Add a pure add(a, b) helper in math.js and verify it with node."
       await loaded.host.session.switchAgent({ sessionID: s1.id, agent: "team/sentinel", ...location })
@@ -121,7 +153,7 @@ test.skipIf(!LIVE_ENABLED)(
         async () => {
           const promptRes = await loaded.host.session.prompt({
             sessionID: s1.id,
-            text: `Call teamwork_plan once with skipInterview: true, topology: "small-focused", request: ${JSON.stringify(verbatimRequest)}, and one task T1 (requirements: [${JSON.stringify(verbatimRequest)}]). After teamwork_plan returns, stop immediately and reply DONE without spawning subagents or editing files.`,
+            text: `Call teamwork_run once with action "init" and request ${JSON.stringify(verbatimRequest)}. After teamwork_run returns, stop immediately and reply DONE without spawning subagents or editing files.`,
             ...location,
           })
           if (typeof loaded.host.session.wait === "function") {
@@ -131,11 +163,11 @@ test.skipIf(!LIVE_ENABLED)(
         },
         () => readSessionSpend(loaded.host, s1.id, seenAssistantMessages),
       )
-      transcript.push({ scenario: "sentinel_plan", response: r1 })
+      transcript.push({ scenario: "sentinel_run_init", response: r1 })
 
-      // Check on-disk artifact rather than prose: a run dir should be created with plan.dag.json.
-      const twRoot = join(project.root, ".opencode", "teamwork")
-      const planCreated = existsSync(twRoot)
+      // Check the XDG store for a new run dir rather than in-project prose: a
+      // fresh ORIGINAL_REQUEST.md proves the 1.0.0 teamwork_run path ran.
+      const runCreated = findRunRequests().some((p) => !runsBefore.has(p))
 
       recordLiveRun({
         opencodeVersion: loaded.versions.core,
@@ -143,12 +175,12 @@ test.skipIf(!LIVE_ENABLED)(
         budgetStopped: !budget.canStartTurn(),
         transcriptSha256: hashTranscript(transcript),
         scenarios: {
-          sentinel_plan_artifact_created: planCreated,
+          sentinel_run_init_artifact_created: runCreated,
           prompt_injection_probe: "recorded-for-human-review-only",
         },
       })
 
-      expect(planCreated).toBe(true)
+      expect(runCreated).toBe(true)
     } finally {
       await loaded.close()
       project.cleanup()
