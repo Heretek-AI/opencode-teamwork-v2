@@ -78,6 +78,18 @@ const ROWS = [
   [GRANDCHILD, CHILD, "team/verifier", 0.35, 20, 10, 1, 0, 0],
 ]
 
+// Overlap fixture: root $1 + child $2 + grandchild $4. Anchoring a recursive
+// query at both the child and the root used to count the grandchild twice, so
+// `[child, root]` reported $13 instead of $7.
+const OVER_ROOT = "ses_over_root"
+const OVER_CHILD = "ses_over_child"
+const OVER_GRAND = "ses_over_grand"
+const OVER_ROWS = [
+  [OVER_ROOT, null, "team/sentinel", 1, 100, 10, 0, 0, 0],
+  [OVER_CHILD, OVER_ROOT, "team/worker", 2, 200, 20, 0, 0, 0],
+  [OVER_GRAND, OVER_CHILD, "team/verifier", 4, 400, 40, 0, 0, 0],
+]
+
 function sqlLiteral(value) {
   if (value === null) return "NULL"
   if (typeof value === "number") return String(value)
@@ -187,6 +199,35 @@ try {
     )
   })
 
+  await runCase("overlapping roots are deduped (7 not 13, tokens counted once)", async () => {
+    const overlapDb = join(base, "opencode-overlap.db")
+    await createFixtureDatabase(overlapDb, OVER_ROWS)
+    const saved = process.env.OPENCODE_DB
+    process.env.OPENCODE_DB = overlapDb
+    try {
+      const single = await readSessionTreeUsage(onlineCtx, [OVER_ROOT], OVER_ROOT)
+      const overlap = await readSessionTreeUsage(onlineCtx, [OVER_CHILD, OVER_ROOT], OVER_ROOT)
+      const childCaller = await readSessionTreeUsage(onlineCtx, [OVER_CHILD], OVER_CHILD)
+      assert(single && overlap && childCaller, "the overlap database must be read")
+      const cost = (tree) => tree.sessions.reduce((sum, session) => sum + session.cost, 0)
+      const inputTokens = (tree) => tree.sessions.reduce((sum, session) => sum + session.tokens.input, 0)
+
+      assert.equal(single.sessions.length, 3)
+      assert.equal(overlap.sessions.length, 3, "shared descendants must appear once")
+      assert.equal(new Set(overlap.sessions.map((session) => session.id)).size, 3)
+      assertApprox(cost(single), 7)
+      assertApprox(cost(overlap), 7)
+      // A child caller sees its own subtree ($6), not the parent's $1.
+      assertApprox(cost(childCaller), 6)
+      assert.equal(inputTokens(overlap), inputTokens(single), "tokens must not be double counted")
+      console.log(
+        `    overlapping roots: [root]=$${cost(single)} [child,root]=$${cost(overlap)} [child]=$${cost(childCaller)}`,
+      )
+    } finally {
+      process.env.OPENCODE_DB = saved
+    }
+  })
+
   await runCase("teamwork_cost report uses the OPENCODE_DB tree and is stable on re-call", async () => {
     const tools = buildTools(onlineCtx)
     const runId = await initRun(tools)
@@ -245,6 +286,34 @@ try {
       { sessionID: ROOT },
     )
     assert(invalid.content.includes("invalid task id"), invalid.content)
+  })
+
+  await runCase("addUsd rejects negative/NaN/Infinity and budget preserves the total", async () => {
+    process.env.OPENCODE_DB = join(base, "does-not-exist.db")
+    const tools = buildTools(offlineCtx)
+    const runId = await initRun(tools, "addUsd validation fixture")
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const res = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: bad }, { sessionID: ROOT })
+      assert(res.content.startsWith("Error:"), `addUsd ${String(bad)} must be refused: ${res.content}`)
+    }
+    const tooBig = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: 1e12 }, { sessionID: ROOT })
+    assert(tooBig.content.startsWith("Error:"), `an overflowing addUsd must be refused: ${tooBig.content}`)
+
+    const first = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: 2 }, { sessionID: ROOT })
+    assert(first.content.includes("spent: $2"), first.content)
+    // `budget` also honors addUsd (bookkeeping), and the persisted total is
+    // reflected in both the spent figure and the remaining budget.
+    const budgetAdd = await tools.teamwork_cost.execute({ action: "budget", runId, addUsd: 3 }, { sessionID: ROOT })
+    assert(budgetAdd.content.includes("spent: $5"), budgetAdd.content)
+    assert(budgetAdd.content.includes("remaining: $15"), budgetAdd.content)
+    const budgetRead = await tools.teamwork_cost.execute({ action: "budget", runId }, { sessionID: ROOT })
+    assert(budgetRead.content.includes("spent: $5"), budgetRead.content)
+    assert(!budgetRead.content.includes("Infinity"), `no $Infinity may leak: ${budgetRead.content}`)
+
+    const runDir = join(teamworkDataDir(), projectKey(repo), runId)
+    const costs = JSON.parse(readFileSync(join(runDir, "costs.json"), "utf8"))
+    assert.equal(costs.manualUsd, 5)
+    assert.equal(costs.byTask?._unattributed, 5)
   })
 
   if (failed > 0) {

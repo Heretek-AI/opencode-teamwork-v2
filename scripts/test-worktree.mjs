@@ -17,6 +17,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -27,6 +28,7 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
 import { createRun } from "../plugins/opencode-teamwork/run-store.ts"
+import { peerFileId, registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
 import { registerWorktreeTool, teamworkWorktreesDir } from "../plugins/opencode-teamwork/tools/worktree.ts"
 import { isWithin } from "../plugins/opencode-teamwork/tools/util.ts"
 import { registerTool } from "./tool-registry.mjs"
@@ -184,6 +186,98 @@ try {
     }
   })
 
+  await runCase("refuses a pre-planted <base>/<runId> symlink to a victim directory", async () => {
+    const ref = createRun(repo, "victim symlink")
+    const victim = join(base, "victim")
+    const victimT1 = join(victim, "T1")
+    mkdirSync(victimT1, { recursive: true })
+    const precious = join(victimT1, "precious.txt")
+    writeFileSync(precious, "do not delete\n")
+    mkdirSync(worktrees, { recursive: true })
+    const planted = join(worktrees, ref.runId)
+    rmSync(planted, { recursive: true, force: true })
+    symlinkSync(victim, planted, "dir")
+    try {
+      const tools = makeTools(repo)
+      const res = await tools.teamwork_worktree.execute({
+        action: "setup",
+        runId: ref.runId,
+        role: "worker",
+        taskId: "T1",
+      })
+      assert(res.content.includes("refused"), `expected a refusal: ${res.content}`)
+      assert(existsSync(precious), "the victim file must survive")
+      assert.equal(readFileSync(precious, "utf8"), "do not delete\n")
+    } finally {
+      rmSync(planted, { force: true })
+    }
+  })
+
+  await runCase("refuses a pre-planted <base>/<runId> symlink into the repository", async () => {
+    const ref = createRun(repo, "repo symlink")
+    mkdirSync(worktrees, { recursive: true })
+    const planted = join(worktrees, ref.runId)
+    rmSync(planted, { recursive: true, force: true })
+    symlinkSync(repo, planted, "dir")
+    const before = readdirSync(repo).sort()
+    try {
+      const tools = makeTools(repo)
+      const res = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+      assert(res.content.includes("refused"), `expected a refusal: ${res.content}`)
+      assert(!existsSync(join(repo, "sentinel")), "no worktree may appear inside the repository")
+      assert.deepEqual(readdirSync(repo).sort(), before, "the repository must be unchanged")
+    } finally {
+      rmSync(planted, { force: true })
+    }
+  })
+
+  await runCase("peer inboxes are injective (a/b, a-b, A/B do not collide)", async () => {
+    const ref = createRun(repo, "peer collision")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+
+    assert.notEqual(peerFileId("a/b"), peerFileId("a-b"))
+    assert.notEqual(peerFileId("a/b"), peerFileId("A/B"))
+    assert.notEqual(peerFileId("a-b"), peerFileId("A/B"))
+
+    const peers = [
+      ["a/b", "msg-slash"],
+      ["a-b", "msg-dash"],
+      ["A/B", "msg-upper"],
+    ]
+    for (const [id] of peers) {
+      const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: id })
+      assert(res.content.includes("Registered peer"), res.content)
+    }
+    for (const [to, message] of peers) {
+      const res = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to, message })
+      assert(res.content.includes("Sent message"), res.content)
+    }
+
+    const files = readdirSync(join(ref.runDir, "peers")).filter((name) => name.endsWith(".jsonl"))
+    assert.equal(files.length, 3, `each peer needs its own inbox: ${files.join(", ")}`)
+    for (const [reader, own] of peers) {
+      const res = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: reader })
+      assert(res.content.includes(own), `${reader} must read ${own}: ${res.content}`)
+      for (const [other, message] of peers) {
+        if (other !== reader) assert(!res.content.includes(message), `${reader} must not see ${other}'s message`)
+      }
+    }
+  })
+
+  await runCase("peer read refuses a symlinked peers directory", async () => {
+    const ref = createRun(repo, "peer symlink")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+    const victim = join(base, "peer-victim")
+    mkdirSync(victim, { recursive: true })
+    symlinkSync(victim, join(ref.runDir, "peers"), "dir")
+    const res = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: "sentinel" })
+    assert(res.content.includes("refused"), `read must refuse a symlinked peers dir: ${res.content}`)
+  })
+
   await runCase("merge only targets the run's sentinel worktree", async () => {
     const ref = createRun(repo, "merge safety")
     const tools = makeTools(repo)
@@ -229,6 +323,36 @@ try {
     const res = await tools.teamwork_worktree.execute({ action: "merge", runId: ref.runId, taskId: "T3" })
     assert(res.content.includes("MERGE CONFLICT"), `expected a reported conflict: ${res.content}`)
     assert.equal(git(sentinel, ["status", "--porcelain"]), "", "an aborted merge must leave the sentinel worktree clean")
+  })
+
+  await runCase("merge refuses when the sentinel is not on the base branch", async () => {
+    const ref = createRun(repo, "merge branch guard")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const sentinel = join(worktrees, ref.runId, "sentinel")
+    const worker = join(worktrees, ref.runId, "T5")
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T5" })
+    writeFileSync(join(worker, "t5.txt"), "t5\n")
+    git(worker, ["add", "t5.txt"])
+    git(worker, ["commit", "-q", "-m", "T5: add t5"])
+
+    git(sentinel, ["checkout", "-q", "-b", "detour"])
+    const res = await tools.teamwork_worktree.execute({ action: "merge", runId: ref.runId, taskId: "T5" })
+    assert(res.content.includes("refusing to merge"), `merge must refuse off-branch: ${res.content}`)
+    assert(!existsSync(join(sentinel, "t5.txt")), "an off-branch merge must write nothing")
+  })
+
+  await runCase("merge does not report a merge that leaves the base unmoved", async () => {
+    const ref = createRun(repo, "merge no-op")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const sentinel = join(worktrees, ref.runId, "sentinel")
+    const before = git(sentinel, ["rev-parse", "HEAD"])
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T6" })
+    const res = await tools.teamwork_worktree.execute({ action: "merge", runId: ref.runId, taskId: "T6" })
+    assert(!res.content.includes("Merged"), `a no-op merge must not be reported as merged: ${res.content}`)
+    assert(res.content.includes("No merge applied"), `a no-op merge must say so: ${res.content}`)
+    assert.equal(git(sentinel, ["rev-parse", "HEAD"]), before, "the base ref must not move for a no-op merge")
   })
 
   if (failed > 0) {

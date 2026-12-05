@@ -52,6 +52,8 @@ type RunMeta = {
 }
 
 const RUN_ACTIONS = ["init", "info", "status", "list"]
+/** ORIGINAL_REQUEST.md is bounded; refuse an oversized request before writing. */
+const MAX_REQUEST = 20_000
 
 /** Run id -> root OpenCode session id bound in this process. */
 const boundRootSessions = new Map<string, string | null>()
@@ -176,7 +178,7 @@ export function registerRunTool(editor: any, deps: RunToolDeps): void {
       properties: {
         action: { type: "string", enum: RUN_ACTIONS, description: "init | info | status | list" },
         runId: { type: "string", description: "Run id returned by init (required for info/status)." },
-        request: { type: "string", description: "Verbatim request text (required for init)." },
+        request: { type: "string", maxLength: MAX_REQUEST, description: "Verbatim request text (required for init)." },
       },
       required: ["action"],
       additionalProperties: false,
@@ -190,6 +192,9 @@ export function registerRunTool(editor: any, deps: RunToolDeps): void {
       if (action === "init") {
         const request = typeof input?.request === "string" ? input.request : ""
         if (!request.trim()) return { content: "Error: request is required for action init." }
+        if ([...request].length > MAX_REQUEST) {
+          return { content: `Error: request exceeds ${MAX_REQUEST} characters.` }
+        }
         const sessionId = typeof context?.sessionID === "string" && context.sessionID.trim() ? context.sessionID : undefined
         try {
           const ref = createRun(deps.root, request, sessionId)

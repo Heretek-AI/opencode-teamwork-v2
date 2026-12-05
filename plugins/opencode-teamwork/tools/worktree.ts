@@ -14,7 +14,7 @@
 
 import { execFileSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
 import { resolveRun, teamworkDataDir } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -57,6 +57,66 @@ function containmentError(parent: string, child: string): string | undefined {
   return undefined
 }
 
+/**
+ * Prove every existing component from `base` down to `target` is a real
+ * directory, so a pre-planted `<base>/<runId>` (or deeper) symlink cannot
+ * redirect a mkdir/rmSync/git call at a victim. Mirrors the M3
+ * `canonicalProjectDir` trust-root pattern:
+ *
+ * - `base` is the trust anchor and may itself be a symlink chosen by the
+ *   operator; it is resolved with `realpathAllowMissing`.
+ * - Every component *under* the base is lstat-checked. A symlink or a
+ *   non-directory is refused before any filesystem mutation.
+ * - Missing trailing components are allowed (they are about to be created),
+ *   but the nearest existing ancestor must have passed and the canonicalized
+ *   target must still be contained in the canonical base.
+ */
+export function sealedPathError(base: string, target: string): string | undefined {
+  const resolvedBase = resolve(base)
+  const resolvedTarget = resolve(target)
+  if (resolvedTarget !== resolvedBase && !isContained(resolvedTarget, resolvedBase)) {
+    return "refused: target path escapes the worktrees base"
+  }
+  const rel = relative(resolvedBase, resolvedTarget)
+  if (rel === "") return undefined
+  if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+    return "refused: target path escapes the worktrees base"
+  }
+
+  if (existsSync(resolvedBase)) {
+    const realBase = realpathAllowMissing(resolvedBase)
+    let baseStat
+    try {
+      baseStat = lstatSync(realBase)
+    } catch {
+      return "refused: the worktrees base is not accessible"
+    }
+    if (!baseStat.isDirectory()) return "refused: the worktrees base is not a directory"
+  }
+
+  let current = resolvedBase
+  for (const part of rel.split(sep)) {
+    if (!part) return "refused: target path has an empty component"
+    current = join(current, part)
+    let stat
+    try {
+      stat = lstatSync(current)
+    } catch {
+      // Missing from here down: it will be created beneath a verified ancestor.
+      break
+    }
+    if (stat.isSymbolicLink()) return "refused: a worktree path component is a symlink"
+    if (!stat.isDirectory()) return "refused: a worktree path component is not a directory"
+  }
+
+  const realBase = realpathAllowMissing(resolvedBase)
+  const realTarget = realpathAllowMissing(resolvedTarget)
+  if (resolvedTarget !== resolvedBase && !isWithin(realTarget, realBase)) {
+    return "refused: target path escapes the worktrees base"
+  }
+  return undefined
+}
+
 /** Prove the worktree base is outside the target repository before any write. */
 function assertBaseOutsideRoot(base: string, root: string): string | undefined {
   const realRoot = realpathSync(root)
@@ -77,8 +137,10 @@ function assertTaskId(taskId: unknown): string | undefined {
  * real git worktree root reached without a symlink. There is deliberately no
  * fallback to the user's checkout.
  */
-function verifiedSentinel(runWorktreesDir: string): { path?: string; error?: string } {
+function verifiedSentinel(base: string, runWorktreesDir: string): { path?: string; error?: string } {
   const sentinelDir = join(runWorktreesDir, "sentinel")
+  const seal = sealedPathError(base, sentinelDir)
+  if (seal) return { error: seal }
   const escape = containmentError(runWorktreesDir, sentinelDir)
   if (escape) return { error: `${escape} (sentinel worktree)` }
 
@@ -225,6 +287,12 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
         const targetEscape = containmentError(runWorktreesDir, target)
         if (targetEscape) return { content: targetEscape }
 
+        // Seal the whole chain `<base>/<runId>/<target>` before any mkdir,
+        // rmSync or `git worktree add`: a pre-planted symlink at `<base>/<runId>`
+        // (or deeper) must be refused, not followed into a victim directory.
+        const seal = sealedPathError(base, target)
+        if (seal) return { content: seal }
+
         // Provenance: the target must still resolve inside the base and outside
         // the repository before any directory is created or removed.
         const prepared = prepareTarget(target, runWorktreesDir)
@@ -273,10 +341,24 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
 
       if (action === "merge") {
         const branch = `teamwork/${runId}-${taskId}`
-        const sentinel = verifiedSentinel(runWorktreesDir)
+        const sentinel = verifiedSentinel(base, runWorktreesDir)
         if (!sentinel.path) return { content: sentinel.error }
         if (execGit(["rev-parse", "--verify", branch], deps.root).code !== 0) {
           return { content: `Error: branch "${branch}" not found.` }
+        }
+
+        // The merge must land on the run's base branch. A sentinel that was
+        // switched to another branch would otherwise take the merge commit and
+        // leave `teamwork/base-<runId>` unmoved while reporting success.
+        const sentinelBranch = execGit(["rev-parse", "--abbrev-ref", "HEAD"], sentinel.path)
+        if (sentinelBranch.code !== 0 || sentinelBranch.stdout !== baseBranch) {
+          return {
+            content: `Error: sentinel worktree is on "${sentinelBranch.stdout || "(unknown)"}", not ${baseBranch}; refusing to merge.`,
+          }
+        }
+        const beforeHead = execGit(["rev-parse", "HEAD"], sentinel.path)
+        if (beforeHead.code !== 0 || !beforeHead.stdout) {
+          return { content: "Error: could not read the sentinel worktree HEAD before merging." }
         }
 
         const mergeRes = execGit(
@@ -322,10 +404,22 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
             content: `MERGE CONFLICT for task ${taskId} into ${baseBranch}:\n${conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout}\n(The merge was aborted; the sentinel worktree is clean.)${conflictArtifact ? `\nConflict artifact: ${conflictArtifact}` : ""}`,
           }
         }
+        // `git merge --no-ff` exits 0 with "Already up to date." when the branch
+        // has no commits beyond the base. Never report a merge that left the
+        // base ref where it was.
+        const afterHead = execGit(["rev-parse", "HEAD"], sentinel.path)
+        if (afterHead.code !== 0 || !afterHead.stdout || afterHead.stdout === beforeHead.stdout) {
+          return {
+            content: `No merge applied: ${branch} is already contained in ${baseBranch} (base ref unchanged at ${beforeHead.stdout.slice(0, 12)}).`,
+          }
+        }
         return { content: `Merged ${branch} into ${baseBranch}.\n${mergeRes.stdout}` }
       }
 
-      // cleanup — bounded to `<base>/<runId>`.
+      // cleanup — bounded to `<base>/<runId>`. Seal the chain before any
+      // readdir/`git worktree remove`/rmSync touches it.
+      const cleanupSeal = sealedPathError(base, runWorktreesDir)
+      if (cleanupSeal) return { content: cleanupSeal }
       if (!existsSync(runWorktreesDir)) {
         return { content: `No worktrees to clean up for run ${runId}.` }
       }

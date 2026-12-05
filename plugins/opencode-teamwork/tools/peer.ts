@@ -10,13 +10,14 @@
 // Security posture:
 // - `runId` goes through `resolveRun`, which validates the id and proves the
 //   run directory is a real child of the canonical data directory.
-// - Peer ids are reduced to a single lowercase path segment. Raw `/`, `\`,
-//   `..`, absolute paths and NUL are refused before any filesystem call.
-// - `PEERS.md` and inboxes are lstat-checked: a symlinked file or directory is
-//   refused, so a peer cannot redirect a write outside the run.
+// - Peer identity is the raw (trimmed) id, case-sensitive; the inbox filename
+//   is an injective base64url key, so `a/b`, `a-b` and `A/B` never collide.
+// - `PEERS.md`, the `peers` directory, and inboxes are lstat-checked on both
+//   send and read: a symlink or non-directory is refused, so a peer cannot
+//   redirect a write outside the run.
 // - Every field is control-character cleaned and length-bounded. The table is
 //   capped at 100 peers and a message at 4,000 characters; a read returns at
-//   most the newest 20 messages.
+//   most the newest 20 messages and only the tail of a large inbox.
 
 import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs"
 import { join } from "node:path"
@@ -31,6 +32,13 @@ const MAX_MESSAGE = 4000
 const MAX_OWNED_FILES = 64
 const MAX_INBOX_BYTES = 256 * 1024
 const MAX_READ_MESSAGES = 20
+const MAX_PEER_ID = 128
+/**
+ * Bound for the rendered `Owned files` cell. The maximum input is 64 entries
+ * of 200 characters (plus `, ` separators) = 12,926 characters, so this keeps
+ * the full list instead of the old 400-character silent truncation.
+ */
+const MAX_OWNED_CELL = 16_384
 
 type PeerRow = {
   peer: string
@@ -50,27 +58,34 @@ function cell(value: unknown, max: number): string {
 }
 
 /**
- * Reduce a raw peer identifier to one safe filename segment. Role names such as
- * `team/implementer` are accepted and flattened to `team-implementer`; anything
- * that could traverse the run directory is refused.
+ * Validate a peer identifier while preserving it exactly. Identity is the raw
+ * (trimmed) string and is case-sensitive: `team/implementer` and
+ * `team-implementer` are different peers. Only control characters and length
+ * are constrained; encoding is handled separately for the filename.
  */
-export function peerFileId(raw: unknown): string {
+export function peerId(raw: unknown): string {
   if (typeof raw !== "string") throw new Error("peer id must be a string")
   const value = raw.trim()
   if (!value) throw new Error("peer id is empty")
-  if (value.includes("\0")) throw new Error("peer id contains a NUL byte")
-  if (value.includes("\\")) throw new Error("peer id contains a path separator")
-  if (value.startsWith("/") || /^[A-Za-z]:/.test(value)) throw new Error("peer id must be relative")
-  if (value.includes("..") || value.split("/").some((segment) => segment === "." || segment === "")) {
-    throw new Error("peer id escapes the run directory")
+  if ([...value].length > MAX_PEER_ID) throw new Error(`peer id is limited to ${MAX_PEER_ID} characters`)
+  // `|` is the PEERS.md column separator and would otherwise be rewritten,
+  // collapsing two distinct ids into one table row.
+  if (value.includes("|")) throw new Error("peer id contains the reserved '|' character")
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code < 0x20 || code === 0x7f) throw new Error("peer id contains a control character")
   }
-  const id = value
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[.-]+|[.-]+$/g, "")
-    .slice(0, 64)
-  if (!id || id === "." || id === "..") throw new Error("invalid peer id")
-  return id
+  return value
+}
+
+/**
+ * Injective, filesystem-safe inbox filename for a peer id: base64url of the
+ * raw UTF-8 bytes. Distinct ids — including `a/b`, `a-b` and `A/B` — map to
+ * distinct names, so two peers can never silently share an inbox. The raw id
+ * (not this key) is what PEERS.md and the JSONL records store.
+ */
+export function peerFileId(raw: unknown): string {
+  return Buffer.from(peerId(raw), "utf8").toString("base64url")
 }
 
 function parsePeers(content: string): PeerRow[] {
@@ -86,10 +101,10 @@ function parsePeers(content: string): PeerRow[] {
     if (cells[0] === "Peer" && cells[1] === "Role") continue
     if (cells.every((part) => /^-+$/.test(part))) continue
     rows.push({
-      peer: cell(cells[0], 64),
+      peer: cell(cells[0], MAX_PEER_ID),
       role: cell(cells[1], 64),
       session: cell(cells[2], 64),
-      owned: cell(cells[3], 400),
+      owned: cell(cells[3], MAX_OWNED_CELL),
       status: cell(cells[4], 32),
       updated: cell(cells[5], 32),
     })
@@ -106,7 +121,7 @@ function renderPeers(rows: PeerRow[]): string {
     "| --- | --- | --- | --- | --- | --- |",
     ...sorted.map(
       (row) =>
-        `| ${cell(row.peer, 64)} | ${cell(row.role, 64)} | ${cell(row.session, 64)} | ${cell(row.owned, 400)} | ${cell(row.status, 32)} | ${cell(row.updated, 32)} |`,
+        `| ${cell(row.peer, MAX_PEER_ID)} | ${cell(row.role, 64)} | ${cell(row.session, 64)} | ${cell(row.owned, MAX_OWNED_CELL)} | ${cell(row.status, 32)} | ${cell(row.updated, 32)} |`,
     ),
     "",
   ]
@@ -121,17 +136,35 @@ function readPeerTable(file: string): PeerRow[] {
   return parsePeers(readFileSync(file, "utf8"))
 }
 
-/** Resolve `<runDir>/peers` and refuse a symlinked or non-directory entry. */
-function ensurePeersDir(runDir: string): string {
+/**
+ * Resolve `<runDir>/peers` and refuse a symlinked or non-directory entry. With
+ * `create` the directory is made (and re-checked); without it a missing
+ * directory is simply returned and the caller treats it as empty. Both `send`
+ * and `read` use this so a symlinked peers directory cannot redirect either.
+ */
+function resolvePeersDir(runDir: string, create: boolean): string {
   const dir = join(runDir, "peers")
   if (existsSync(dir)) {
     const stat = lstatSync(dir)
     if (stat.isSymbolicLink()) throw new Error("refused: peers directory is a symlink")
     if (!stat.isDirectory()) throw new Error("refused: peers path is not a directory")
-  } else {
+  } else if (create) {
     mkdirSync(dir, { mode: 0o700 })
+    const created = lstatSync(dir)
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error("refused: peers directory could not be created safely")
+    }
   }
   return dir
+}
+
+/** True when `inbox` is absent or a real regular file (never a symlink). */
+function assertInboxFile(inbox: string): string | undefined {
+  if (!existsSync(inbox)) return undefined
+  const stat = lstatSync(inbox)
+  if (stat.isSymbolicLink()) return "refused: peer inbox is a symlink"
+  if (!stat.isFile()) return "refused: peer inbox is not a regular file"
+  return undefined
 }
 
 function ownedList(value: unknown): string {
@@ -174,7 +207,8 @@ function readTail(file: string, maxBytes: number): string {
   }
 }
 
-function formatRows(rows: PeerRow[]): string {  if (rows.length === 0) return "No peers registered."
+function formatRows(rows: PeerRow[]): string {
+  if (rows.length === 0) return "No peers registered."
   const lines = rows.map(
     (row) =>
       `  - ${row.peer} [${row.role}] session=${row.session || "-"} owned=${row.owned || "-"} status=${row.status || "-"}`,
@@ -239,7 +273,7 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
         let peer: string
         let owned: string
         try {
-          peer = peerFileId(input?.role)
+          peer = peerId(input?.role)
           owned = ownedList(input?.ownedFiles)
         } catch (err: any) {
           return { content: `Error: ${clean(err?.message, 200)}` }
@@ -272,8 +306,8 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
         let to: string
         let from: string
         try {
-          to = peerFileId(input?.to)
-          from = input?.role ? peerFileId(input.role) : "sentinel"
+          to = peerId(input?.to)
+          from = input?.role ? peerId(input.role) : "sentinel"
         } catch (err: any) {
           return { content: `Error: ${clean(err?.message, 200)}` }
         }
@@ -284,11 +318,10 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
           if (!rows.some((row) => row.peer === to)) {
             return { content: `Error: unknown peer "${to}"; register it before sending.` }
           }
-          const dir = ensurePeersDir(ref.runDir)
-          const inbox = join(dir, `${to}.jsonl`)
-          if (existsSync(inbox) && lstatSync(inbox).isSymbolicLink()) {
-            return { content: "refused: peer inbox is a symlink" }
-          }
+          const dir = resolvePeersDir(ref.runDir, true)
+          const inbox = join(dir, `${peerFileId(to)}.jsonl`)
+          const inboxError = assertInboxFile(inbox)
+          if (inboxError) return { content: inboxError }
           const line = JSON.stringify({ from, to, message, at: new Date().toISOString() }) + "\n"
           appendFileSync(inbox, line, { encoding: "utf8", mode: 0o600, flag: "a" })
           return { content: `Sent message from ${from} to ${to} for run ${runId}.` }
@@ -302,17 +335,18 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
       try {
         const source = input?.role ?? input?.sessionId
         if (!source) return { content: "Error: role or sessionId is required for read." }
-        reader = peerFileId(source)
+        reader = peerId(source)
       } catch (err: any) {
         return { content: `Error: ${clean(err?.message, 200)}` }
       }
       try {
-        const dir = join(ref.runDir, "peers")
-        const inbox = join(dir, `${reader}.jsonl`)
+        // Mirror send: a symlinked or non-directory `peers` path must be
+        // refused rather than traversed on read either.
+        const dir = resolvePeersDir(ref.runDir, false)
+        const inbox = join(dir, `${peerFileId(reader)}.jsonl`)
         if (!existsSync(inbox)) return { content: `No messages for peer ${reader} in run ${runId}.` }
-        const stat = lstatSync(inbox)
-        if (stat.isSymbolicLink()) return { content: "refused: peer inbox is a symlink" }
-        if (!stat.isFile()) return { content: "refused: peer inbox is not a regular file" }
+        const inboxError = assertInboxFile(inbox)
+        if (inboxError) return { content: inboxError }
         // Bounded read: only the tail of a large inbox can matter.
         const window = readTail(inbox, MAX_INBOX_BYTES)
         const lines = window.split("\n").filter(Boolean)

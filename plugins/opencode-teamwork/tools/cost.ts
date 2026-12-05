@@ -28,6 +28,8 @@ import { atomicWrite } from "./util.ts"
 
 export const BUDGET_HALT_PCT = 80
 export const DEFAULT_BUDGET_USD = 20
+/** Hard ceiling for a manual amount / total. Keeps JSON finite and honest. */
+export const MAX_USD = 1_000_000
 
 /** Only ids matching this allowlist may reach a database query. */
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/
@@ -63,13 +65,38 @@ export type TreeUsageResult = {
   source: string
 }
 
+/** Coerce a database value to a finite, non-negative number (never `Infinity`/`NaN`). */
+function finiteNumber(value: unknown): number {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : 0
+}
+
 function normalizeTokens(tokens: any): TokenUsage {
   return {
-    input: Number(tokens?.input) || 0,
-    output: Number(tokens?.output) || 0,
-    reasoning: Number(tokens?.reasoning) || 0,
-    cache: { read: Number(tokens?.cache?.read) || 0, write: Number(tokens?.cache?.write) || 0 },
+    input: finiteNumber(tokens?.input),
+    output: finiteNumber(tokens?.output),
+    reasoning: finiteNumber(tokens?.reasoning),
+    cache: { read: finiteNumber(tokens?.cache?.read), write: finiteNumber(tokens?.cache?.write) },
   }
+}
+
+/**
+ * Collapse a session list to one row per id, preserving first-seen order.
+ *
+ * A recursive CTE anchored at every id in `rootIds` returns a shared
+ * descendant once per anchor (root -> child -> grand with `[child, root]`
+ * yields the grandchild twice). Summing those rows double-counts both cost and
+ * tokens, so the union of the subtrees is materialized by id before any sum.
+ */
+export function dedupeSessions(sessions: SessionUsageItem[]): SessionUsageItem[] {
+  const seen = new Set<string>()
+  const out: SessionUsageItem[] = []
+  for (const session of sessions) {
+    if (seen.has(session.id)) continue
+    seen.add(session.id)
+    out.push(session)
+  }
+  return out
 }
 
 /** Channel from `ctx.app.channel`; absent means the "local" build. */
@@ -136,8 +163,8 @@ async function readSessionUsage(
   if (!sessionID || typeof ctx?.session?.get !== "function") return undefined
   try {
     const info = await ctx.session.get({ sessionID })
-    if (!info || typeof info.cost !== "number") return undefined
-    return { cost: info.cost, tokens: normalizeTokens(info.tokens) }
+    if (!info || typeof info.cost !== "number" || !Number.isFinite(info.cost)) return undefined
+    return { cost: finiteNumber(info.cost), tokens: normalizeTokens(info.tokens) }
   } catch {
     return undefined
   }
@@ -176,18 +203,18 @@ export async function readSessionTreeUsage(
         const rows = stmt.all(...safeIds) as any[]
         if (rows && rows.length > 0) {
           return {
-            sessions: rows.map((row) => ({
+            sessions: dedupeSessions(rows.map((row) => ({
               id: String(row.id),
               parentId: row.parent_id ? String(row.parent_id) : undefined,
               agent: row.agent ? String(row.agent) : undefined,
-              cost: Number(row.cost) || 0,
+              cost: finiteNumber(row.cost),
               tokens: {
-                input: Number(row.tokens_input) || 0,
-                output: Number(row.tokens_output) || 0,
-                reasoning: Number(row.tokens_reasoning) || 0,
-                cache: { read: Number(row.tokens_cache_read) || 0, write: Number(row.tokens_cache_write) || 0 },
+                input: finiteNumber(row.tokens_input),
+                output: finiteNumber(row.tokens_output),
+                reasoning: finiteNumber(row.tokens_reasoning),
+                cache: { read: finiteNumber(row.tokens_cache_read), write: finiteNumber(row.tokens_cache_write) },
               },
-            })),
+            }))),
             source: "opencode database (node:sqlite)",
           }
         }
@@ -217,21 +244,21 @@ export async function readSessionTreeUsage(
         const lines = raw.trim().split("\n").filter(Boolean)
         if (lines.length > 0) {
           return {
-            sessions: lines.map((line) => {
+            sessions: dedupeSessions(lines.map((line) => {
               const [id, parentId, agent, cost, inp, out, reas, cr, cw] = line.split("\t")
               return {
                 id,
                 parentId: parentId || undefined,
                 agent: agent || undefined,
-                cost: Number(cost) || 0,
+                cost: finiteNumber(cost),
                 tokens: {
-                  input: Number(inp) || 0,
-                  output: Number(out) || 0,
-                  reasoning: Number(reas) || 0,
-                  cache: { read: Number(cr) || 0, write: Number(cw) || 0 },
+                  input: finiteNumber(inp),
+                  output: finiteNumber(out),
+                  reasoning: finiteNumber(reas),
+                  cache: { read: finiteNumber(cr), write: finiteNumber(cw) },
                 },
               }
-            }),
+            })),
             source: "opencode database (sqlite3 CLI)",
           }
         }
@@ -247,7 +274,7 @@ export async function readSessionTreeUsage(
     const usage = await readSessionUsage(ctx, id)
     if (usage) fallback.push({ id, cost: usage.cost, tokens: usage.tokens })
   }
-  if (fallback.length > 0) return { sessions: fallback, source: `opencode session ${safeIds[0]}` }
+  if (fallback.length > 0) return { sessions: dedupeSessions(fallback), source: `opencode session ${safeIds[0]}` }
   return undefined
 }
 
@@ -297,9 +324,19 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         action: { type: "string", enum: ["report", "budget"], description: "report | budget" },
         runId: { type: "string", description: "Optional run id; its .meta.json supplies the root session and budget." },
         sessionId: { type: "string", description: "Optional root OpenCode session id to aggregate." },
-        addUsd: { type: "number", minimum: 0, description: "Manual spend to record when the database/client is unavailable." },
+        addUsd: {
+          type: "number",
+          minimum: 0,
+          maximum: MAX_USD,
+          description: "Manual spend to record when the database/client is unavailable (finite, 0..MAX_USD).",
+        },
         taskId: { type: "string", maxLength: 64, description: "Optional task bucket for a manual addUsd." },
-        budgetUsd: { type: "number", minimum: 0, description: "Budget override (default: run .meta.json budget, else $20)." },
+        budgetUsd: {
+          type: "number",
+          minimum: 0,
+          maximum: MAX_USD,
+          description: "Budget override (default: run .meta.json budget, else $20).",
+        },
       },
       required: ["action"],
       additionalProperties: false,
@@ -333,10 +370,18 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         return { content: `Error: invalid task id "${clean(taskId, 32)}".` }
       }
 
+      // A malformed/negative/over-large override or metadata budget falls back
+      // to the default rather than producing an infinite or nonsense percent.
       const budget =
-        typeof input?.budgetUsd === "number" && Number.isFinite(input.budgetUsd)
+        typeof input?.budgetUsd === "number" &&
+        Number.isFinite(input.budgetUsd) &&
+        input.budgetUsd >= 0 &&
+        input.budgetUsd <= MAX_USD
           ? input.budgetUsd
-          : typeof meta?.budgetUsd === "number" && Number.isFinite(meta.budgetUsd)
+          : typeof meta?.budgetUsd === "number" &&
+              Number.isFinite(meta.budgetUsd) &&
+              meta.budgetUsd >= 0 &&
+              meta.budgetUsd <= MAX_USD
             ? meta.budgetUsd
             : DEFAULT_BUDGET_USD
 
@@ -363,16 +408,37 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
       )
 
       const costs = ref ? readCostsFile(ref.runDir) : undefined
-      let manualUsd = typeof costs?.manualUsd === "number" && Number.isFinite(costs.manualUsd) ? costs.manualUsd : 0
+      const persisted =
+        typeof costs?.manualUsd === "number" && Number.isFinite(costs.manualUsd)
+          ? Math.min(Math.max(costs.manualUsd, 0), MAX_USD)
+          : 0
+      let manualUsd = persisted
       const byTask: Record<string, number> = { ...(costs?.byTask ?? {}) }
 
-      const addUsd = typeof input?.addUsd === "number" && Number.isFinite(input.addUsd) ? input.addUsd : undefined
-      if (action === "report" && addUsd !== undefined) {
-        if (addUsd < 0) return { content: "Error: addUsd must be non-negative." }
+      // addUsd is honored for both `report` and `budget` (it is bookkeeping, not
+      // a query mode). The value is validated here as well as in the schema
+      // because execute() is called directly in tests and by some hosts.
+      let addUsd: number | undefined
+      if (input?.addUsd !== undefined) {
+        if (typeof input.addUsd !== "number" || !Number.isFinite(input.addUsd)) {
+          return { content: "Error: addUsd must be a finite number." }
+        }
+        if (input.addUsd < 0) return { content: "Error: addUsd must be non-negative." }
+        if (input.addUsd > MAX_USD) {
+          return { content: `Error: addUsd exceeds the $${MAX_USD} per-call limit.` }
+        }
+        addUsd = input.addUsd
+      }
+      if (addUsd !== undefined) {
+        const next = round4(manualUsd + addUsd)
+        if (!Number.isFinite(next) || next > MAX_USD) {
+          return { content: `Error: total manual spend would exceed the $${MAX_USD} bound.` }
+        }
         if (ref) {
-          manualUsd = round4(manualUsd + addUsd)
+          manualUsd = next
           const bucket = taskId || "_unattributed"
-          byTask[bucket] = round4((byTask[bucket] || 0) + addUsd)
+          const prior = Number.isFinite(byTask[bucket]) ? byTask[bucket] : 0
+          byTask[bucket] = round4(prior + addUsd)
           try {
             atomicWrite(
               join(ref.runDir, "costs.json"),
@@ -388,7 +454,7 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
           }
         } else {
           // No run to persist into: report the amount for this call only.
-          manualUsd = round4(manualUsd + addUsd)
+          manualUsd = next
         }
       }
 
