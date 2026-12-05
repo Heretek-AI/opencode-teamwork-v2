@@ -82,7 +82,7 @@ type PendingDispatch = {
 }
 
 type SubagentHookDeps = {
-  runForSession: (ctx: any, root: string, sessionID: string | undefined) => Promise<string | undefined>
+  runForSession: (ctx: any, root: string, sessionID: string | undefined) => string | undefined | Promise<string | undefined>
   readRunPhase?: (runPath: string) => string | undefined
   hasRecentHandoff?: (runPath: string, agent: string, sinceMs: number, childSessionID?: string) => boolean
 }

@@ -39,7 +39,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { clean } from "./text-utils.ts"
 
 /** Canonical run-directory name: `YYYYMMDD-HHMMSS-<suffix>`. */
-export const RUN_ID = /^[0-9]{8}-[0-9]{6}-[a-z0-9-]{1,32}$/
+export const RUN_ID = /^\d{8}-\d{6}-[a-z0-9-]{1,32}$/
 
 /** The four run artifacts an `agy` `swe_team` run owns. */
 export const RUN_FILES = Object.freeze({
@@ -218,7 +218,7 @@ export function createRun(root: string, requestText: string, sessionId?: string)
       throw err
     }
   }
-  if (!runDir) throw new Error(`run-store: could not allocate a unique run id: ${String(lastError)}`)
+  if (!runDir) throw new Error(`run-store: could not allocate a unique run id: ${lastError instanceof Error ? lastError.message : "unknown error"}`)
 
   // mkdir mode is subject to umask; pin it explicitly.
   chmodSync(runDir, 0o700)
@@ -358,6 +358,10 @@ export function listRuns(root: string): RunListEntry[] {
     })
   }
 
-  entries.sort((a, b) => (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0))
+  entries.sort((a, b) => {
+    if (a.runId < b.runId) return 1
+    if (a.runId > b.runId) return -1
+    return 0
+  })
   return entries
 }

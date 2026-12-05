@@ -287,7 +287,7 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
       required: ["action", "runId"],
       additionalProperties: false,
     }),
-    execute: async (input: any) => {
+    execute: (input: any) => {
       const action = clean(input?.action, 16)
       if (!WORKTREE_ACTIONS.includes(action)) {
         return { content: `Error: unknown action "${action}". Allowed: ${WORKTREE_ACTIONS.join(" | ")}` }
@@ -542,7 +542,11 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           }
 
           return {
-            content: `MERGE CONFLICT for task ${taskId} into ${baseBranch}:\n${conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout}\n(The merge was aborted; ${sentinelState}.)${conflictArtifact ? `\nConflict artifact: ${conflictArtifact}` : ""}`,
+            content:
+              "MERGE CONFLICT for task " + taskId + " into " + baseBranch + ":\n" +
+              (conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout) +
+              "\n(The merge was aborted; " + sentinelState + ".)" +
+              (conflictArtifact ? "\nConflict artifact: " + conflictArtifact : ""),
           }
         }
         // `git merge --no-ff` exits 0 with "Already up to date." when the branch

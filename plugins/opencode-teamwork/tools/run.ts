@@ -140,7 +140,9 @@ function boundRootSession(runId: string, runDir: string): string | null {
 function byRun(entry: TrackedSubagentState, runId: string): boolean {
   if (typeof entry.runId === "string") return entry.runId === runId
   if (typeof entry.runPath === "string" && entry.runPath.trim()) {
-    return basename(entry.runPath.replace(/[\\/]+$/, "")) === runId
+    let trimmed = entry.runPath
+    while (trimmed.length > 0 && (trimmed.at(-1) === "/" || trimmed.at(-1) === "\\")) trimmed = trimmed.slice(0, -1)
+    return basename(trimmed) === runId
   }
   // A tracker that records neither field is assumed to belong to the single
   // in-process run; this keeps M4 useful before M5 adds runPath tagging.
@@ -188,7 +190,7 @@ export function registerRunTool(editor: any, deps: RunToolDeps): void {
       required: ["action"],
       additionalProperties: false,
     }),
-    execute: async (input: any, context: any) => {
+    execute: (input: any, context: any) => {
       const action = clean(input?.action, 16)
       if (!RUN_ACTIONS.includes(action)) {
         return { content: `Error: unknown action "${action}". Allowed: ${RUN_ACTIONS.join(" | ")}` }
@@ -230,7 +232,7 @@ export function registerRunTool(editor: any, deps: RunToolDeps): void {
               run.hasPeers ? "PEERS" : "",
               run.hasGateResult ? "GATE_RESULT" : "",
             ].filter(Boolean)
-            return `  ${run.runId}${flags.length ? ` (${flags.join(", ")})` : ""}`
+            return "  " + run.runId + (flags.length ? " (" + flags.join(", ") + ")" : "")
           })
           return { content: `Runs (${runs.length}, newest first):\n${lines.join("\n")}` }
         } catch (err: any) {

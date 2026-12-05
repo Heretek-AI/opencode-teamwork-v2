@@ -43,7 +43,7 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url))
 
 // The 1.0.0 gap-bridge tools, listed explicitly so an accidental removal or a
 // new tool both fail until the contract (and the prompt references) are updated.
-const EXPECTED_TOOLS = ["teamwork_run", "teamwork_peer", "teamwork_worktree", "teamwork_cost"]
+const EXPECTED_TOOLS = new Set(["teamwork_run", "teamwork_peer", "teamwork_worktree", "teamwork_cost"])
 
 const registered = new Map()
 {
@@ -162,7 +162,7 @@ for (const source of sources) {
 
 assert(referenced.size > 0, "the prompts must reference at least one teamwork_* tool")
 for (const [token, label] of referenced) {
-  assert(EXPECTED_TOOLS.includes(token), `${label} references ${token}, but no such tool is registered`)
+  assert(EXPECTED_TOOLS.has(token), `${label} references ${token}, but no such tool is registered`)
 }
 
 // Permission-event `resources` contract: one path key per resource object, and

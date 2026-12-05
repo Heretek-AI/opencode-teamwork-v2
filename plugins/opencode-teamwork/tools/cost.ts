@@ -317,7 +317,7 @@ function readCostsFile(runDir: string): CostsFile | undefined {
 }
 
 function budgetPercent(spent: number, budget: number): number {
-  if (!(budget > 0) || !Number.isFinite(spent)) return 0
+  if (budget <= 0 || Number.isNaN(budget) || !Number.isFinite(spent)) return 0
   return Math.floor((spent / budget) * 100)
 }
 
@@ -386,18 +386,22 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
 
       // A malformed/negative/over-large override or metadata budget falls back
       // to the default rather than producing an infinite or nonsense percent.
-      const budget =
+      let budget = DEFAULT_BUDGET_USD
+      if (
         typeof input?.budgetUsd === "number" &&
         Number.isFinite(input.budgetUsd) &&
         input.budgetUsd >= 0 &&
         input.budgetUsd <= MAX_USD
-          ? input.budgetUsd
-          : typeof meta?.budgetUsd === "number" &&
-              Number.isFinite(meta.budgetUsd) &&
-              meta.budgetUsd >= 0 &&
-              meta.budgetUsd <= MAX_USD
-            ? meta.budgetUsd
-            : DEFAULT_BUDGET_USD
+      ) {
+        budget = input.budgetUsd
+      } else if (
+        typeof meta?.budgetUsd === "number" &&
+        Number.isFinite(meta.budgetUsd) &&
+        meta.budgetUsd >= 0 &&
+        meta.budgetUsd <= MAX_USD
+      ) {
+        budget = meta.budgetUsd
+      }
 
       const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
       const roots: string[] = []
@@ -427,7 +431,7 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
           ? Math.min(Math.max(costs.manualUsd, 0), MAX_USD)
           : 0
       let manualUsd = persisted
-      const byTask: Record<string, number> = { ...(costs?.byTask ?? {}) }
+      const byTask: Record<string, number> = costs?.byTask ? { ...costs.byTask } : {}
 
       // addUsd is honored for both `report` and `budget` (it is bookkeeping, not
       // a query mode). The value is validated here as well as in the schema

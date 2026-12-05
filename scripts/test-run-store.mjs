@@ -65,7 +65,7 @@ function listTree(dir) {
     }
   }
   visit(dir)
-  return out.sort()
+  return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 }
 
 let passed = 0
@@ -116,7 +116,11 @@ try {
 
     // Bytes, not just string equality.
     assert.deepEqual(readFileSync(ref.paths.request), Buffer.from(requestText, "utf8"))
-    assert.equal(statSync(ref.runDir).mode & 0o777, 0o700)
+    // POSIX records permission bits; Windows reports ACL-derived modes, so the
+    // 0o700 assertion is only meaningful off Windows (CI containment windows).
+    if (process.platform !== "win32") {
+      assert.equal(statSync(ref.runDir).mode & 0o777, 0o700)
+    }
 
     // Nothing may appear under the target repo root.
     assert.deepEqual(listTree(root), [])
@@ -287,7 +291,7 @@ try {
 
   await runCase("permission maps match the brief's role lists", () => {
     assert.deepEqual(
-      [...READ_ONLY_LEAF_ROLES].sort(),
+      [...READ_ONLY_LEAF_ROLES].sort((a, b) => a.localeCompare(b)),
       [
         "challenger",
         "dependency",
@@ -300,12 +304,12 @@ try {
         "referee",
         "reviewer",
         "spec-reviewer",
-      ].sort(),
+      ].sort((a, b) => a.localeCompare(b)),
     )
-    assert.deepEqual([...SPEC_ONLY_ROLES].sort(), ["optimizer-clarifier", "spec-miner"].sort())
+    assert.deepEqual([...SPEC_ONLY_ROLES].sort((a, b) => a.localeCompare(b)), ["optimizer-clarifier", "spec-miner"].sort((a, b) => a.localeCompare(b)))
     assert.deepEqual(
-      [...SPEC_ONLY_FILES].sort(),
-      ["BASELINE_METRICS.json", "SPEC.md", "TARGET_SPEC.json"].sort(),
+      [...SPEC_ONLY_FILES].sort((a, b) => a.localeCompare(b)),
+      ["BASELINE_METRICS.json", "SPEC.md", "TARGET_SPEC.json"].sort((a, b) => a.localeCompare(b)),
     )
   })
 
@@ -891,15 +895,15 @@ try {
     mkdirSync(join(ref.runDir, "evil"))
     let linked = false
     try {
-      symlinkSync(outsideTarget, join(ref.runDir, "evil\\SPEC.md"), "file")
+      symlinkSync(outsideTarget, join(ref.runDir, String.raw`evil\SPEC.md`), "file")
       linked = true
     } catch (err) {
       console.log(`  SKIP backslash symlink fixture unsupported (${err?.code || err?.message}); recorded`)
     }
     if (linked) {
-      const raw = `${ref.runDir}/evil\\SPEC.md`
+      const raw = `${ref.runDir}/` + String.raw`evil\SPEC.md`
       const ev = await evaluate([raw])
-      console.log(`  DENY backslash symlink R/evil\\SPEC.md: ${ev.effect} — ${ev.message}`)
+      console.log("  DENY backslash symlink R/evil" + String.raw`\SPEC.md` + ": " + ev.effect + " — " + ev.message)
       assert.equal(ev.effect, "deny")
       // Simulate the host write that would follow an "allow".
       if (ev.effect !== "deny") writeFileSync(raw, "LEAKED\n")
@@ -934,14 +938,14 @@ try {
 
     // R\SPEC.md joins the run dir and SPEC.md with a backslash; the kernel would
     // create <projectDir>/<runId>\SPEC.md, a sibling of the active run dir.
-    const raw = `${ref.runDir}\\SPEC.md`
+    const raw = `${ref.runDir}` + String.raw`\SPEC.md`
     const ev = await evaluate([raw])
-    console.log(`  DENY raw R\\SPEC.md: ${ev.effect} — ${ev.message}`)
+    console.log("  DENY raw R" + String.raw`\SPEC.md` + ": " + ev.effect + " — " + ev.message)
     assert.equal(ev.effect, "deny")
     if (ev.effect !== "deny") writeFileSync(raw, "LEAKED\n")
     assert.equal(existsSync(raw), false, "no sibling file may be created outside the run dir")
     assert.deepEqual(
-      [...readdirSync(projectDir)].sort(),
+      [...readdirSync(projectDir)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       [ref.runId],
       "the project dir must contain only the real run dir",
     )
@@ -971,10 +975,10 @@ try {
 
     // A real regular file named "weird\name" inside the run dir: not an allowed
     // basename, so it must be denied (never split into "weird" + "name").
-    const weird = join(ref.runDir, "weird\\name")
+    const weird = join(ref.runDir, String.raw`weird\name`)
     writeFileSync(weird, "not a spec\n")
     const denied = await evaluate([weird])
-    console.log(`  DENY in-run backslash filename R/weird\\name: ${denied.effect} — ${denied.message}`)
+    console.log("  DENY in-run backslash filename R/weird" + String.raw`\name` + ": " + denied.effect + " — " + denied.message)
     assert.equal(denied.effect, "deny")
 
     // Legitimate SPEC.md (missing then existing) still allowed.

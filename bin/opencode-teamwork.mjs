@@ -116,7 +116,7 @@ function splitFlagValue(arg) {
 // side. Mirrors the picker check so `--all` is rejected before any write.
 function isProviderModelToken(value) {
   const text = String(value ?? "")
-  if (text.length < 3 || /[\s]/.test(text)) return false
+  if (text.length < 3 || /\s/.test(text)) return false
   return text.slice(1, -1).includes("/")
 }
 
@@ -128,7 +128,7 @@ function takeValue(rest, flag, inlineValue, errors) {
   const next = rest[0]
   if (next === undefined || isFlagToken(next)) {
     errors.push(
-      `Missing value for ${flag} (expected a value, got ${next === undefined ? "nothing" : `"${safeEcho(next)}"`})`,
+      "Missing value for " + flag + " (expected a value, got " + (next === undefined ? "nothing" : '"' + safeEcho(next) + '"') + ")",
     )
     return undefined
   }

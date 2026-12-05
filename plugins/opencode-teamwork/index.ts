@@ -12,7 +12,7 @@
 // loader never has to resolve node_modules for this file. The object shape below
 // is exactly what Plugin.define({ id, setup }) produces.
 
-import { lstatSync, readFileSync, realpathSync } from "node:fs"
+import { constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, closeSync } from "node:fs"
 import { join } from "node:path"
 import { listRuns } from "./run-store.ts"
 import { registerPermissionHooks } from "./permissions.ts"
@@ -112,14 +112,26 @@ export async function warnMissingAgents(configDir?: string): Promise<{ configDir
 
 /** Read `.meta.json`'s bound root session without following a symlink. */
 function readMetaRootSession(runDir: string): string | undefined {
+  const file = join(runDir, ".meta.json")
+  let fd: number | undefined
   try {
-    const file = join(runDir, ".meta.json")
-    const stat = lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
-    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    // Open by descriptor (O_NOFOLLOW) instead of lstat-then-readFile by name:
+    // the check and the read act on the same opened file, closing the
+    // check-to-use race CodeQL flags as js/file-system-race.
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+    fd = openSync(file, flags)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > 65536) return undefined
+    const buf = Buffer.alloc(stat.size)
+    readSync(fd, buf, 0, stat.size, 0)
+    const parsed = JSON.parse(buf.toString("utf8"))
     return typeof parsed?.rootSessionId === "string" ? parsed.rootSessionId : undefined
   } catch {
     return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* already closed */ }
+    }
   }
 }
 
@@ -129,7 +141,7 @@ function readMetaRootSession(runDir: string): string | undefined {
  * (e.g. a builder dispatched before `init` recorded the binding); `undefined`
  * when no runs exist. Used by the subagent/idle hooks for phase gating.
  */
-async function runForSession(_ctx: any, root: string, sessionID: string | undefined): Promise<string | undefined> {
+function runForSession(_ctx: any, root: string, sessionID: string | undefined): string | undefined {
   if (typeof sessionID !== "string" || !sessionID) return undefined
   let runs
   try {
@@ -152,7 +164,7 @@ async function runForSession(_ctx: any, root: string, sessionID: string | undefi
  * `.meta.json`, so filtering by session would deny its legitimate edits;
  * containment to an active run dir is still enforced per path.
  */
-async function getActiveRunDirs(root: string): Promise<readonly string[]> {
+function getActiveRunDirs(root: string): readonly string[] {
   let runs
   try {
     runs = listRuns(root)
@@ -235,7 +247,7 @@ export default {
     // Inject `# SYSTEM PROMPT PROTECTION` once for `team/*` agents instead of
     // duplicating it in every `agents/team/*.md` file.
     if (typeof ctx?.session?.hook === "function") {
-      await ctx.session.hook("context", async (event: any) => {
+      await ctx.session.hook("context", (event: any) => {
         if (typeof event?.agent !== "string" || !event.agent.startsWith("team/")) return
         const system = event?.system
         if (!Array.isArray(system)) return

@@ -126,15 +126,12 @@ function peerId(raw: unknown): string {
   // `|` is the PEERS.md column separator and would otherwise be rewritten,
   // collapsing two distinct ids into one table row.
   if (value.includes("|")) throw new Error("peer id contains the reserved '|' character")
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1)
-      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("peer id contains an unpaired surrogate")
-      i += 1
-      continue
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) throw new Error("peer id contains an unpaired surrogate")
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0
+    // codePointAt yields the full scalar for a valid pair (> 0xFFFF); a lone
+    // surrogate surfaces as its own D800-DFFF code point and is refused.
+    if (code > 0xffff) continue
+    if (code >= 0xd800 && code <= 0xdfff) throw new Error("peer id contains an unpaired surrogate")
     // C0, DEL, C1 and U+2028/U+2029 are exactly what clean() would rewrite to a
     // space; refusing them keeps a peer id injective in the rendered table.
     if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
@@ -180,7 +177,13 @@ function parsePeers(content: string): PeerRow[] {
 }
 
 function renderPeers(rows: PeerRow[]): string {
-  const sorted = [...rows].sort((a, b) => (a.peer < b.peer ? -1 : a.peer > b.peer ? 1 : 0)).slice(0, MAX_PEERS)
+  const sorted = [...rows]
+    .sort((a, b) => {
+      if (a.peer < b.peer) return -1
+      if (a.peer > b.peer) return 1
+      return 0
+    })
+    .slice(0, MAX_PEERS)
   const lines = [
     "# PEERS",
     "",
@@ -316,7 +319,7 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
       required: ["action", "runId"],
       additionalProperties: false,
     }),
-    execute: async (input: any) => {
+    execute: (input: any) => {
       const action = clean(input?.action, 16)
       if (!PEER_ACTIONS.includes(action)) {
         return { content: `Error: unknown action "${action}". Allowed: ${PEER_ACTIONS.join(" | ")}` }
@@ -365,7 +368,11 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
             if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
             else rows.push(row)
             // Bound the table: keep the 100 most recently updated rows.
-            rows.sort((a, b) => (a.updated < b.updated ? -1 : a.updated > b.updated ? 1 : 0))
+            rows.sort((a, b) => {
+              if (a.updated < b.updated) return -1
+              if (a.updated > b.updated) return 1
+              return 0
+            })
             while (rows.length > MAX_PEERS) rows.shift()
             atomicWrite(peersFile, renderPeers(rows), 0o600)
             return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
@@ -410,7 +417,7 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
         // session id whenever the role is missing, empty, or blank.
         const rawRole = typeof input?.role === "string" ? input.role.trim() : ""
         const rawSession = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
-        const source = rawRole ? rawRole : rawSession
+        const source = rawRole || rawSession
         if (!source) return { content: "Error: role or sessionId is required for read." }
         reader = peerId(source)
       } catch (err: any) {

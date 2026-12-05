@@ -54,7 +54,7 @@ type PermissionEvaluation = {
   agent?: string
   action?: string
   resources?: unknown
-  effect?: "allow" | "deny" | "ask" | string
+  effect?: string
   message?: string
   [key: string]: unknown
 }
@@ -293,7 +293,7 @@ function resourceAllowedInRun(rawSegments: string[], dir: string): boolean {
   }
 
   const components = rawSegments.slice(runSegments.length)
-  const finalName = components[components.length - 1]
+  const finalName = components.at(-1) ?? ""
   if (!SPEC_ONLY_FILE_SET.has(finalName)) return false
 
   let current = realRun

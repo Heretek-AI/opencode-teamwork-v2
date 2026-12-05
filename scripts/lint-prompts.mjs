@@ -180,7 +180,7 @@ const ALLOWED_TOOLS = new Set([
 // Role cohorts, parsed from permissions.ts so the linter and the hook share
 // one source of truth instead of a duplicated list.
 function parseRoleList(source, name) {
-  const m = new RegExp(`export const ${name}[^=]*=\\s*Object\\.freeze\\(\\[([\\s\\S]*?)\\]\\)`).exec(source)
+  const m = new RegExp(String.raw`export const ${name}[^=]*=\s*Object\.freeze\(\[([\s\S]*?)\]\)`).exec(source)
   if (!m) {
     errors.push(`plugins/opencode-teamwork/permissions.ts: ${name} not found`)
     return []
@@ -211,9 +211,9 @@ function parsePermissions(frontmatter) {
       entries.push(current)
       continue
     }
-    const kv = /^\s+(resource|effect):\s*"?([^"]*)"?\s*$/.exec(line)
+    const kv = /^\s+(resource|effect):\s*(\S.*)$/.exec(line)
     if (kv && current) {
-      current[kv[1]] = kv[2]
+      current[kv[1]] = kv[2].trim().replace(/^"|"$/g, "")
       continue
     }
     // Any other indented key (e.g. a map-shape `edit:` entry) is not list-shape.
@@ -294,7 +294,7 @@ for (const file of EXPECTED_AGENTS) {
   for (const line of text.split("\n")) {
     if (line.includes("→")) continue
     for (const legacy of LEGACY) {
-      if (new RegExp(`\\b${legacy}\\b`).test(line)) fail(path, `uses legacy topology '${legacy}'`)
+      if (new RegExp(String.raw`\b${legacy}\b`).test(line)) fail(path, `uses legacy topology '${legacy}'`)
     }
   }
 

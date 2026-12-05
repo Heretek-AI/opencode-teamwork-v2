@@ -108,8 +108,8 @@ try {
 
   await runCase("the builder allowlist is exactly the four builder/tester roles", async () => {
     assert.deepEqual(
-      [...BUILDER_IDLE_ROLES].sort(),
-      ["team/implementer", "team/optimizer-worker", "team/proof-worker", "team/test-writer"].sort(),
+      [...BUILDER_IDLE_ROLES].sort((a, b) => a.localeCompare(b)),
+      ["team/implementer", "team/optimizer-worker", "team/proof-worker", "team/test-writer"].sort((a, b) => a.localeCompare(b)),
     )
     for (const role of BUILDER_IDLE_ROLES) assert.equal(isIdleEligibleRole(role), true)
     for (const role of [

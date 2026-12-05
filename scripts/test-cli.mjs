@@ -52,6 +52,15 @@ function makeEnv(overrides = {}) {
   for (const dir of [home, xdgConfig, xdgData, worktrees, fakebin]) mkdirSync(dir, { recursive: true })
   writeFileSync(join(fakebin, "opencode"), '#!/bin/sh\necho "opencode 2.4.4"\n')
   chmodSync(join(fakebin, "opencode"), 0o755)
+  // Fixed system PATH only (plus the temp fakebin stub): inheriting the
+  // parent PATH would put writable entries ahead of the stub on some hosts
+  // and make the doctor probe nondeterministic. The CLI resolves git/node
+  // by absolute path or via this fixed set, never via a writable dir.
+  const sep = process.platform === "win32" ? ";" : ":"
+  const systemPath =
+    process.platform === "win32"
+      ? String.raw`C:\Windows\system32;C:\Windows;C:\Program Files\nodejs`
+      : "/usr/local/bin:/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin"
   return {
     env: {
       ...process.env,
@@ -59,7 +68,7 @@ function makeEnv(overrides = {}) {
       XDG_CONFIG_HOME: xdgConfig,
       XDG_DATA_HOME: xdgData,
       TEAMWORK_WORKTREES_DIR: worktrees,
-      PATH: `${fakebin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
+      PATH: [fakebin, systemPath].join(sep),
       OPENCODE_TEAMWORK_CONFIG: "",
       OPENCODE_CONFIG_DIR: "",
       NO_COLOR: "1",
@@ -109,8 +118,8 @@ try {
   console.log("Testing 26-agent roster...")
   assert.strictEqual(TEAM_AGENTS.length, 26, `TEAM_AGENTS must list exactly 26 agents, got ${TEAM_AGENTS.length}`)
   assert.deepStrictEqual(
-    [...new Set(TEAM_AGENTS.map((a) => a.id))].sort(),
-    TEAM_AGENTS.map((a) => a.id).sort(),
+    [...new Set(TEAM_AGENTS.map((a) => a.id))].sort((a, b) => a.localeCompare(b)),
+    TEAM_AGENTS.map((a) => a.id).sort((a, b) => a.localeCompare(b)),
     "agent ids must be unique",
   )
   console.log("✓ TEAM_AGENTS carries exactly 26 unique agents")
@@ -125,7 +134,7 @@ try {
   const help = runCli(["--help"], { cwd: gitRepo, env })
   assert.strictEqual(help.status, 0, `--help must exit 0, got ${help.status}: ${help.stderr}`)
   assert.deepStrictEqual(
-    helpCommands(help.stdout).sort(),
+    helpCommands(help.stdout).sort((a, b) => a.localeCompare(b)),
     ["clean", "doctor", "help", "init", "models", "runs"],
     `help must expose exactly init/models/runs/clean/doctor/help, got: ${helpCommands(help.stdout)}`,
   )
@@ -209,7 +218,7 @@ try {
   assert.strictEqual(runsJson.status, 0, `runs --json must exit 0, got ${runsJson.status}: ${runsJson.stderr}`)
   const listed = JSON.parse(runsJson.stdout)
   assert.deepStrictEqual(
-    listed.map((r) => r.runId).sort(),
+    listed.map((r) => r.runId).sort((a, b) => a.localeCompare(b)),
     [runA, runB],
     `runs must list exactly the XDG runs, got: ${JSON.stringify(listed.map((r) => r.runId))}`,
   )
