@@ -1,41 +1,44 @@
 {
   "ignorePatterns": ["docs/re/**"],
   "entry": [
-    "scripts/approval-driver.mjs",
-    "scripts/test-nfs.mjs",
     "postinstall.mjs"
   ],
   "supportEntry": [
+    "scripts/check-release-consistency.mjs",
+    "scripts/check-release-tag.mjs",
+    "scripts/diff-host-catalog.mjs",
+    "scripts/lint-prompts.mjs",
+    "scripts/lint-security-claims.mjs",
+    "scripts/test-against-opencode-checkout.mjs",
+    "scripts/test-catalog.mjs",
+    "scripts/test-cli.mjs",
+    "scripts/test-cost.mjs",
+    "scripts/test-doctor.mjs",
+    "scripts/test-release-consistency.mjs",
+    "scripts/test-run-store.mjs",
+    "scripts/test-subagent-hooks.mjs",
+    "scripts/test-tool-schema.mjs",
+    "scripts/test-worktree.mjs",
+    "scripts/tool-registry.mjs",
+    "tests/runtime/spec/a1-load.test.ts",
+    "tests/runtime/spec/a4-schema-rejection.test.ts",
+    "tests/runtime/spec/a5-permission-hook.test.ts",
+    "tests/runtime/spec/a7-agents.test.ts",
+    "tests/runtime/spec/a8-result-shape.test.ts",
+    "tests/runtime/spec/b-run-peer-worktree.test.ts",
+    "tests/runtime/spec/c-depth-and-idle.test.ts",
+    "tests/runtime/e2e/mock-provider.ts",
+    "tests/runtime/e2e/packed-l2.test.ts",
+    "tests/runtime/e2e/process-e2e.test.ts",
+    "tests/runtime/harness/load.ts",
     "tests/runtime/harness/preload.ts",
-    "tests/runtime/harness/race-child.ts",
-    "scripts/test-agy-parity.mjs"
+    "tests/runtime/harness/project.ts",
+    "tests/runtime/harness/run.ts",
+    "tests/runtime/harness/tools.ts",
+    "tests/runtime/live/l4-budget.ts",
+    "tests/runtime/live/l4-budget.test.ts",
+    "tests/runtime/live/l4-live.test.ts"
   ],
   "ignoreUnresolvedImports": ["/preload.js"],
-  "ignoreDependencies": ["@opencode/client"],
-  "ignoreExports": [
-    {
-      "file": "lib/approve.mjs",
-      "exports": ["readDraftDigest", "buildApprovalRequest", "writeApprovalAtomically"]
-    },
-    {
-      "file": "plugins/opencode-teamwork/auth.ts",
-      "exports": ["KEY_RING_STORAGE_KEY", "ENV_KEY", "ENV_KEY_ID", "ENV_ED25519_KEY_ID"]
-    },
-    {
-      "file": "plugins/opencode-teamwork/lemma.ts",
-      "exports": ["LEMMA_ID"]
-    },
-    {
-      "file": "plugins/opencode-teamwork/safe-fs.mjs",
-      "exports": ["setRequirePinnedWritesForTest"]
-    },
-    {
-      "file": "plugins/opencode-teamwork/tools.ts",
-      "exports": ["nextEventSeqFromFd"]
-    },
-    {
-      "file": "plugins/opencode-teamwork/url-guard.mjs",
-      "exports": ["ALLOW_LOCALHOST_ENV"]
-    }
-  ]
+  "ignoreDependencies": ["@opencode/client"]
 }

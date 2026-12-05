@@ -118,6 +118,14 @@ check("non-object root and array root are rejected", () => {
   assert.match(validate(42).issues[0].message, /expected object, received number/)
 })
 
+check("undefined root is rejected (absent optional only applies below the root)", () => {
+  const result = validate(undefined)
+  assert.deepStrictEqual(issuePaths(result), [""])
+  assert.match(result.issues[0].message, /expected object, received undefined/)
+  // Nested `undefined` still marks an absent optional property.
+  assert.deepStrictEqual(validate({ request: "x", mode: "small", count: undefined }).issues, undefined)
+})
+
 check("explicit additionalProperties: true allows extra keys", () => {
   const open = {
     type: "object",

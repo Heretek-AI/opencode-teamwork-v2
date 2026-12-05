@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-04
+
+### Changed (breaking)
+
+- **Clean-break rewrite for OpenCode `2.4.4` and `agy 1.5.24` parity.** The
+  `0.21.x` JSON state machine, signing/attestation stack and approval pipeline
+  are retired. A Teamwork run is now a prompt-driven `Sentinel -> Route
+  Orchestrator -> Leaf Worker` hierarchy (`experimental.subagent_depth: 2`)
+  plus a minimal gap bridge of `teamwork_*` tools.
+- **Run state moves outside the target repository.** All run artifacts live in
+  the XDG data directory
+  (`${XDG_DATA_HOME:-~/.local/share}/opencode/teamwork/<project-hash>/<run-id>/`),
+  and the domain model is documented in `GLOSSARY.md`.
+- **Verification is structural, not cryptographic.** Gate 1 (canonical
+  build/test), Gate 2 (fresh-context review and falsification) and an optional
+  run-level victory audit replace signed artifacts, HMAC envelopes, witnesses
+  and CI attestations (see ADR 0020).
+- **Orchestration is two-level and prompt-led.** Sentinel, route orchestrators
+  and leaf workers carry the workflow in their agent prompts; only four bridge
+  tools survive (`teamwork_run`, `teamwork_peer`, `teamwork_worktree`,
+  `teamwork_cost`) (see ADR 0021).
+
+### Removed
+
+- Retired `0.21.x` feature modules (`auth`, `attestation`, `approval-format`,
+  `authorize`, `briefing`, `claim-state`, `document-review`, `handoff`, `lemma`,
+  `locks`, `safe-fs`, `strict`, `tournament`, `victory`), CLI modules (`approve`,
+  `export`, `locks-doctor`, `oidc-fetch`, `run-common`, `security`, `timeline`,
+  `verify`), the Rust `signer/` reference implementation and their legacy
+  scripts.
+- The bounded-read and trusted-executable helpers are preserved in
+  `lib/safe-read.mjs` and `lib/exec-path.mjs` (the retired `claim-state`,
+  `url-guard` and intermediate `bounded-read` helpers have no consumers in the
+  1.0.0 tree and are not shipped).
+
+### Packaging
+
+- Root and plugin `package.json` are both `1.0.0` with an explicit
+  `"dependencies": {}`; the package keeps zero runtime dependencies and no
+  `@opencode/*` import in shipped code.
+
 ## [0.21.2] - 2026-12-04
 
 ### Fixed

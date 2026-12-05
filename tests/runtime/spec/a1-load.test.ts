@@ -1,9 +1,16 @@
+// A1 load: the 1.0.0 plugin loads from memory and from directory, exposes
+// exactly the 4 teamwork_* gap-bridge tools, and registers the /teamwork
+// command. No model, no network: the real plugin inside the real 2.4.4 host.
+
 import { expect, test } from "bun:test"
 import { createProject } from "../harness/project"
 import { loadHost } from "../harness/load"
+import { openLocationTools } from "../harness/tools"
+
+const EXPECTED_TOOLS = ["teamwork_cost", "teamwork_peer", "teamwork_run", "teamwork_worktree"].sort()
 
 for (const mode of ["memory", "directory"] as const) {
-  test(`A1 load (${mode}): plugin id, setup completes, state active, host 2.4.x`, async () => {
+  test(`A1 load (${mode}): plugin active, exactly 4 teamwork_* tools, /teamwork command`, async () => {
     const project = createProject(`a1-${mode}`)
     const loaded = await loadHost(project, { mode })
     try {
@@ -19,6 +26,20 @@ for (const mode of ["memory", "directory"] as const) {
       expect(loaded.capture.hostVersion).toBe(loaded.versions.core)
       expect(loaded.capture.app.name).toBe("opencode-l1")
       expect(loaded.capture.app.channel).toBe("unknown")
+
+      // Exactly the 4 gap-bridge tools, no v0.x leftovers.
+      const tools = await openLocationTools(loaded, project.root)
+      const teamworkIds = tools.list
+        .map((tool: any) => String(tool.id))
+        .filter((id: string) => id.startsWith("teamwork_"))
+        .sort()
+      expect(teamworkIds).toEqual(EXPECTED_TOOLS)
+
+      // The one slash command.
+      const commands = await loaded.capture.listCommands()
+      const rows = Array.isArray(commands) ? commands : ((commands as any)?.data ?? [])
+      const names = rows.map((cmd: any) => cmd?.name ?? cmd?.id ?? cmd)
+      expect(names).toContain("teamwork")
     } finally {
       await loaded.close()
       project.cleanup()

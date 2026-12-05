@@ -16,7 +16,7 @@
 // registered tool with the same host context.
 
 import type { LoadedHost } from "./load"
-import { openLocationTools, rawExecute, runtimeExecute, resultText, toolById } from "./tools"
+import { openLocationTools, rawExecute, resultText, toolById } from "./tools"
 
 export interface RunSession {
   readonly id: string
@@ -124,30 +124,6 @@ export async function execute(
       ...(options.cancel !== undefined ? { cancel: options.cancel } : {}),
     })
     return normalize(effective, raw)
-  } catch (error) {
-    return failure(effective, error)
-  }
-}
-
-/**
- * Execute through the host's snapshot executor (JSON-Schema decode, hooks,
- * result normalization). Use when the spec is about the runtime boundary.
- */
-export async function executeViaRuntime(
-  loaded: LoadedHost,
-  session: RunSession,
-  name: string,
-  input: Record<string, unknown> = {},
-): Promise<ToolResult> {
-  const effective = effectiveToolName(name)
-  try {
-    const tools = await toolsFor(loaded)
-    const result = await runtimeExecute(tools, effective, input, { sessionID: session.id, agent: session.agent })
-    return {
-      name: effective,
-      content: resultText(result),
-      ...(result?.output !== undefined ? { output: result.output } : {}),
-    }
   } catch (error) {
     return failure(effective, error)
   }

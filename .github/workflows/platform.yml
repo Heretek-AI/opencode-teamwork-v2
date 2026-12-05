@@ -31,14 +31,11 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Read containment (safe-fs)
-        run: node scripts/test-safe-fs.mjs
+      - name: XDG run-store containment
+        run: node scripts/test-run-store.mjs
 
-      - name: Write containment (safe-fs-write)
-        run: node scripts/test-safe-fs-write.mjs
+      - name: Worktree containment
+        run: node scripts/test-worktree.mjs
 
-      - name: Approval control plane
-        run: node scripts/test-approval.mjs
-
-      - name: Signer/witness SPI
-        run: node scripts/test-auth.mjs
+      - name: Doctor
+        run: node scripts/test-doctor.mjs

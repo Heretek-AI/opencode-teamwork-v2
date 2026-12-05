@@ -9,7 +9,7 @@
 
 import { runDoctor, CHECK_NAMES, nextSteps } from "../lib/doctor.mjs"
 import { TEAM_AGENTS, PACKAGE_NAME, writeModelMap } from "../lib/team.mjs"
-import { resolveTrustedExecutable } from "../plugins/opencode-teamwork/safe-fs.mjs"
+import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
@@ -285,41 +285,42 @@ try {
 
   console.log("✓ nextSteps maps the first non-pass check only; all-pass yields []")
 
-  // Issue #41: doctor --locks inventory and --unlock --confirm safety rules
-  const { inventoryLocks, unlockLock, formatLocksReport } = await import("../lib/locks-doctor.mjs")
-  const { utimesSync, existsSync } = await import("node:fs")
-  const lockRoot = join(testDir, "locks-root", "run-1")
-  mkdirSync(lockRoot, { recursive: true })
-  const stalePath = join(lockRoot, "state.json.lock")
-  const foreignPath = join(lockRoot, "costs.json.lock")
-  const livePath = join(lockRoot, "events.json.lock")
-  const tmpPath = join(lockRoot, "state.json.tmp")
-  const now = Date.now()
-  const old = new Date(now - 120_000)
-  writeFileSync(stalePath, JSON.stringify({ pid: 999999, host: "local-host", at: old.toISOString(), nonce: "n1" }))
-  utimesSync(stalePath, old, old)
-  writeFileSync(foreignPath, JSON.stringify({ pid: 999999, host: "remote-host", at: old.toISOString(), nonce: "n2" }))
-  utimesSync(foreignPath, old, old)
-  writeFileSync(livePath, JSON.stringify({ pid: process.pid, host: "local-host", at: old.toISOString(), nonce: "n3" }))
-  utimesSync(livePath, old, old)
-  writeFileSync(tmpPath, "partial")
+  // M8: the doctor --locks/--unlock suite lived here until lib/locks-doctor.mjs
+  // was deleted (M2) and the locks commands left the CLI (M8); importing it
+  // threw ERR_MODULE_NOT_FOUND, so the stale section was removed.
 
-  const inv = inventoryLocks(join(testDir, "locks-root"), { host: "local-host", now, leaseMs: 30_000, isProcessAlive: (p) => p === process.pid })
-  assert.strictEqual(inv.count, 4)
-  assert.strictEqual(inv.entries.find((e) => e.path === stalePath).classification, "stale-local-dead")
-  assert.strictEqual(inv.entries.find((e) => e.path === foreignPath).classification, "foreign-host")
-  assert.strictEqual(inv.entries.find((e) => e.path === livePath).classification, "active-local-over-lease")
-  assert.strictEqual(inv.entries.find((e) => e.path === tmpPath).artifactType, "tmp")
-  assert.match(formatLocksReport(inv), /best-effort duplicate suppression, never exactly-once/)
-
-  // --unlock requires --confirm, refuses foreign-host and live-pid, removes only stale same-host dead-pid
-  assert.strictEqual(unlockLock(stalePath, { confirm: false, host: "local-host" }).code, "CONFIRM_REQUIRED")
-  assert.strictEqual(unlockLock(foreignPath, { confirm: true, host: "local-host", now, leaseMs: 30_000, isProcessAlive: () => false }).code, "FOREIGN_LOCK_REFUSED")
-  assert.ok(existsSync(foreignPath), "foreign lock must remain untouched")
-  assert.strictEqual(unlockLock(livePath, { confirm: true, host: "local-host", now, leaseMs: 30_000, isProcessAlive: () => true }).code, "OWNER_ALIVE")
-  assert.strictEqual(unlockLock(stalePath, { confirm: true, host: "local-host", now, leaseMs: 30_000, isProcessAlive: () => false }).ok, true)
-  assert.strictEqual(existsSync(stalePath), false, "stale same-host dead-pid lock must be removed")
-  console.log("✓ doctor --locks inventory and --unlock safety rules pass")
+  // ==========================================
+  // Part 8: R4 — doctor finds the plugin-default worktrees dir
+  // ==========================================
+  console.log("Testing plugin-default worktrees dir...")
+  {
+    const savedWT = process.env.TEAMWORK_WORKTREES_DIR
+    const savedXDG = process.env.XDG_DATA_HOME
+    delete process.env.TEAMWORK_WORKTREES_DIR
+    const xdgDef = makeTemp("teamwork-doctor-xdgdef-")
+    process.env.XDG_DATA_HOME = xdgDef
+    try {
+      const defReport = runDoctor({ configDir: healthy.configDir, cwd: gitRepo })
+      const wtCheck = defReport.checks.find((c) => c.name === "worktrees_dir")
+      assert(wtCheck, 'worktrees_dir check must be present')
+      assert.strictEqual(wtCheck.status, "pass", `default worktrees dir must pass, got: ${wtCheck.message}`)
+      assert(
+        wtCheck.message.includes(join("opencode", "teamwork-worktrees")),
+        `doctor must resolve the plugin default opencode/teamwork-worktrees, got: ${wtCheck.message}`,
+      )
+      assert(
+        wtCheck.message.includes(xdgDef),
+        `doctor default must live under XDG_DATA_HOME, got: ${wtCheck.message}`,
+      )
+      assert(!wtCheck.message.includes("TEAMWORK_WORKTREES_DIR"), "unset override must not claim an env source")
+    } finally {
+      if (savedWT === undefined) delete process.env.TEAMWORK_WORKTREES_DIR
+      else process.env.TEAMWORK_WORKTREES_DIR = savedWT
+      if (savedXDG === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = savedXDG
+    }
+  }
+  console.log("✓ doctor finds the plugin default under XDG_DATA_HOME when TEAMWORK_WORKTREES_DIR is unset")
 } finally {
   rmSync(testDir, { recursive: true, force: true })
   for (const dir of fixtureDirs) rmSync(dir, { recursive: true, force: true })
