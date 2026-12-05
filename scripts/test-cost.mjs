@@ -10,7 +10,7 @@
 // The fixture tree is root -> child -> grandchild. Spend must reach 1% of the
 // default $20 budget because the cost tool floors the percentage.
 import assert from "node:assert"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { execFileSync } from "node:child_process"
@@ -119,7 +119,9 @@ async function createFixtureDatabase(file = dbPath, rows = ROWS) {
       db.close()
     }
   }
-  // Fallback for Node builds without node:sqlite.
+  // Fallback for Node builds without node:sqlite. The SQL is passed on stdin,
+  // not argv: a 5,000-row fixture exceeds the exec argv limit (E2BIG) under
+  // `node --no-experimental-sqlite`.
   const statements = [
     SCHEMA,
     ...rows.map(
@@ -131,7 +133,7 @@ async function createFixtureDatabase(file = dbPath, rows = ROWS) {
   ]
   const sqliteBin = resolveTrustedExecutable("sqlite3")
   assert(sqliteBin, "sqlite3 executable must be available for fallback test")
-  execFileSync(sqliteBin, [file, statements.join(";\n") + ";"], { encoding: "utf8", timeout: 5000 })
+  execFileSync(sqliteBin, [file], { encoding: "utf8", timeout: 15000, input: statements.join(";\n") + ";" })
 }
 
 function buildTools(ctx) {
@@ -372,6 +374,68 @@ try {
     )
     assert(res.content.includes("remaining: $0"), `remaining must clamp at zero, not go negative: ${res.content}`)
     assert(!res.content.includes("remaining: $-"), `remaining must never be negative: ${res.content}`)
+  })
+
+  await runCase("cost ignores a symlinked .meta.json ($20, not $999)", async () => {
+    process.env.OPENCODE_DB = join(base, "does-not-exist.db")
+    const tools = buildTools(offlineCtx)
+    const runId = await initRun(tools, "cost meta symlink")
+    const runDir = join(teamworkDataDir(), projectKey(repo), runId)
+    const victim = join(base, `victim-meta-${runId}.json`)
+    writeFileSync(victim, JSON.stringify({ rootSessionId: "ses_spoofed", budgetUsd: 999 }) + "\n")
+    rmSync(join(runDir, ".meta.json"), { force: true })
+    symlinkSync(victim, join(runDir, ".meta.json"))
+    const res = await tools.teamwork_cost.execute({ action: "report", runId }, { sessionID: ROOT })
+    assert(!res.content.includes("$999"), `a symlinked budget must not be followed: ${res.content}`)
+    assert(!res.content.includes("ses_spoofed"), `a symlinked session must not be followed: ${res.content}`)
+    assert(res.content.includes("Budget: $20"), `the default budget must be used: ${res.content}`)
+    console.log(`    symlinked .meta.json ignored: ${res.content.split("\n")[0]}`)
+  })
+
+  await runCase("cost does not block on a FIFO .meta.json", async () => {
+    const mkfifo = resolveTrustedExecutable("mkfifo")
+    assert(mkfifo, "a trusted mkfifo executable must be available")
+    process.env.OPENCODE_DB = join(base, "does-not-exist.db")
+    const tools = buildTools(offlineCtx)
+    const runId = await initRun(tools, "cost meta fifo")
+    const runDir = join(teamworkDataDir(), projectKey(repo), runId)
+    rmSync(join(runDir, ".meta.json"), { force: true })
+    execFileSync(mkfifo, [join(runDir, ".meta.json")], { encoding: "utf8", timeout: 5000 })
+    const started = Date.now()
+    const res = await tools.teamwork_cost.execute({ action: "report", runId }, { sessionID: ROOT })
+    const elapsed = Date.now() - started
+    assert(elapsed < 5000, `a FIFO .meta.json must not block the event loop, took ${elapsed}ms`)
+    assert(res.content.includes("Budget: $20"), `the default budget must be used: ${res.content}`)
+    console.log(`    FIFO .meta.json refused without blocking (${elapsed}ms)`)
+  })
+
+  await runCase("cost ignores a symlinked and a FIFO costs.json", async () => {
+    const mkfifo = resolveTrustedExecutable("mkfifo")
+    assert(mkfifo, "a trusted mkfifo executable must be available")
+    process.env.OPENCODE_DB = join(base, "does-not-exist.db")
+    const tools = buildTools(offlineCtx)
+    const runId = await initRun(tools, "cost costs.json safety")
+    const runDir = join(teamworkDataDir(), projectKey(repo), runId)
+    const first = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: 2 }, { sessionID: ROOT })
+    assert(first.content.includes("spent: $2"), first.content)
+    const victim = join(base, `victim-costs-${runId}.json`)
+    writeFileSync(
+      victim,
+      JSON.stringify({ runId, manualUsd: 999, byTask: {}, updatedAt: new Date().toISOString() }) + "\n",
+    )
+    rmSync(join(runDir, "costs.json"), { force: true })
+    symlinkSync(victim, join(runDir, "costs.json"))
+    const spoofed = await tools.teamwork_cost.execute({ action: "report", runId }, { sessionID: ROOT })
+    assert(!spoofed.content.includes("$999"), `a symlinked costs.json must not be followed: ${spoofed.content}`)
+    assert(spoofed.content.includes("spent: $0"), `a refused costs.json hides the total, never spoofs it: ${spoofed.content}`)
+    rmSync(join(runDir, "costs.json"), { force: true })
+    execFileSync(mkfifo, [join(runDir, "costs.json")], { encoding: "utf8", timeout: 5000 })
+    const started = Date.now()
+    const fifo = await tools.teamwork_cost.execute({ action: "report", runId }, { sessionID: ROOT })
+    const elapsed = Date.now() - started
+    assert(elapsed < 5000, `a FIFO costs.json must not block the event loop, took ${elapsed}ms`)
+    assert(!fifo.content.includes("$999"), fifo.content)
+    console.log(`    costs.json symlink + FIFO refused (${elapsed}ms for the FIFO read)`)
   })
 
   if (failed > 0) {

@@ -12,7 +12,7 @@
 //   refusal of a symlinked worktree target (never follows it);
 //   merge refuses a non-sentinel / replaced target and never writes to the repo.
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import {
   existsSync,
   mkdirSync,
@@ -475,10 +475,224 @@ try {
       ["worker", "verifier-T1"],
       ["verifier", "sentinel"],
       ["verifier", "verifier-T1"],
+      // The reservation is case-insensitive: role directories are matched
+      // without regard to case.
+      ["worker", "Sentinel"],
+      ["worker", "SENTINEL"],
+      ["worker", "Verifier-T1"],
+      ["worker", "VERIFIER-x"],
+      ["verifier", "Sentinel"],
     ]) {
       const res = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role, taskId })
       assert(res.content.includes("reserved"), `${role}/${taskId} must be refused as reserved: ${res.content}`)
     }
+  })
+
+  await runCase("verifier re-setup advances a stale detached HEAD to the worker head", async () => {
+    const ref = createRun(repo, "verifier refresh")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T10" })
+    const worker = join(worktrees, ref.runId, "T10")
+    const verifier = join(worktrees, ref.runId, "verifier-T10")
+
+    writeFileSync(join(worker, "h1.txt"), "h1\n")
+    git(worker, ["add", "h1.txt"])
+    git(worker, ["commit", "-q", "-m", "T10: h1"])
+    const h1 = git(worker, ["rev-parse", "HEAD"])
+
+    const v1 = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T10" })
+    assert(v1.content.includes("worktree ready"), v1.content)
+    assert.equal(git(verifier, ["rev-parse", "HEAD"]), h1, "the verifier starts at the worker head")
+
+    writeFileSync(join(worker, "h2.txt"), "h2\n")
+    git(worker, ["add", "h2.txt"])
+    git(worker, ["commit", "-q", "-m", "T10: h2"])
+    const h2 = git(worker, ["rev-parse", "HEAD"])
+    assert.notEqual(h2, h1, "the worker must have moved")
+    assert.equal(git(verifier, ["rev-parse", "HEAD"]), h1, "the verifier is stale before re-setup")
+
+    const v2 = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T10" })
+    assert(v2.content.includes("already ready"), v2.content)
+    assert(v2.content.includes("refreshed"), `re-setup must report the refresh: ${v2.content}`)
+    assert.equal(git(verifier, ["rev-parse", "HEAD"]), h2, "the verifier must advance to the worker head")
+    console.log(`    verifier refresh: ${h1.slice(0, 12)} -> ${h2.slice(0, 12)}`)
+  })
+
+  await runCase("verifier-first setup advances once the worker branch appears", async () => {
+    const ref = createRun(repo, "verifier first")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const verifier = join(worktrees, ref.runId, "verifier-T11")
+    const worker = join(worktrees, ref.runId, "T11")
+
+    const first = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T11" })
+    assert(first.content.includes("worktree ready"), first.content)
+    const baseHead = git(verifier, ["rev-parse", "HEAD"])
+
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T11" })
+    writeFileSync(join(worker, "w.txt"), "w\n")
+    git(worker, ["add", "w.txt"])
+    git(worker, ["commit", "-q", "-m", "T11: work"])
+    const whead = git(worker, ["rev-parse", "HEAD"])
+    assert.notEqual(whead, baseHead, "the worker head must differ from the verifier-first base")
+
+    const second = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T11" })
+    assert(second.content.includes("refreshed"), `verifier-first re-setup must advance: ${second.content}`)
+    assert.equal(git(verifier, ["rev-parse", "HEAD"]), whead, "the verifier must follow the new worker branch")
+  })
+
+  await runCase("a conflict abort reports the actual sentinel state instead of clean", async () => {
+    const ref = createRun(repo, "dirty conflict message")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const sentinel = join(worktrees, ref.runId, "sentinel")
+    writeFileSync(join(sentinel, "conflict.txt"), "base\n")
+    git(sentinel, ["add", "conflict.txt"])
+    git(sentinel, ["commit", "-q", "-m", "base conflict file"])
+
+    const worker = join(worktrees, ref.runId, "T12")
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T12" })
+    writeFileSync(join(worker, "conflict.txt"), "worker\n")
+    git(worker, ["add", "conflict.txt"])
+    git(worker, ["commit", "-q", "-m", "T12: worker change"])
+
+    writeFileSync(join(sentinel, "conflict.txt"), "sentinel\n")
+    git(sentinel, ["add", "conflict.txt"])
+    git(sentinel, ["commit", "-q", "-m", "sentinel change"])
+    // Leave the sentinel dirty: the abort must not claim it is clean.
+    writeFileSync(join(sentinel, "untracked-dirty.txt"), "dirty\n")
+
+    const res = await tools.teamwork_worktree.execute({ action: "merge", runId: ref.runId, taskId: "T12" })
+    assert(res.content.includes("MERGE CONFLICT"), `expected a reported conflict: ${res.content}`)
+    assert(!res.content.includes("is clean"), `a dirty sentinel must not be reported clean: ${res.content}`)
+    assert(res.content.includes("status after abort"), `the actual state must be reported: ${res.content}`)
+  })
+
+  await runCase("barrier-synchronized concurrent registrations all survive", async () => {
+    const ref = createRun(repo, "peer concurrency")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+
+    const N = 6
+    const goFile = join(base, `peer-go-${ref.runId}`)
+    rmSync(goFile, { force: true })
+    const childPath = join(base, `peer-child-${ref.runId}.mjs`)
+    const runStoreUrl = new URL("../plugins/opencode-teamwork/run-store.ts", import.meta.url).href
+    const peerToolUrl = new URL("../plugins/opencode-teamwork/tools/peer.ts", import.meta.url).href
+    const registryUrl = new URL("./tool-registry.mjs", import.meta.url).href
+    writeFileSync(
+      childPath,
+      [
+        `import { existsSync } from "node:fs"`,
+        `const [runId, peerName, repoRoot, goSignal] = process.argv.slice(2)`,
+        `const deadline = Date.now() + 30000`,
+        `while (!existsSync(goSignal)) {`,
+        `  if (Date.now() > deadline) break`,
+        `  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)`,
+        `}`,
+        `const { resolveRun } = await import(${JSON.stringify(runStoreUrl)})`,
+        `const { registerPeerTool } = await import(${JSON.stringify(peerToolUrl)})`,
+        `const { registerTool } = await import(${JSON.stringify(registryUrl)})`,
+        `const seen = {}`,
+        `const childEditor = { add: (tool) => registerTool(seen, tool) }`,
+        `registerPeerTool(childEditor, { root: repoRoot })`,
+        `try {`,
+        `  resolveRun(repoRoot, runId)`,
+        `  const res = await seen.teamwork_peer.execute({ action: "register", runId, role: peerName })`,
+        `  console.log(res.content)`,
+        `} catch (err) { console.log("CHILD-ERROR: " + (err?.message || err)) }`,
+        ``,
+      ].join("\n"),
+    )
+    try {
+      const kids = []
+      for (let i = 0; i < N; i += 1) {
+        const id = `racer-${i}`
+        kids.push(
+          new Promise((resolveChild, rejectChild) => {
+            const child = spawn(process.execPath, [...process.execArgv, childPath, ref.runId, id, repo, goFile], {
+              env: process.env,
+            })
+            let out = ""
+            child.stdout.on("data", (chunk) => {
+              out += chunk
+            })
+            child.stderr.on("data", (chunk) => {
+              out += chunk
+            })
+            const timer = setTimeout(() => {
+              try {
+                child.kill("SIGKILL")
+              } catch {}
+              rejectChild(new Error(`child ${id} timed out after 60s: ${out}`))
+            }, 60000)
+            child.on("error", (err) => {
+              clearTimeout(timer)
+              rejectChild(err)
+            })
+            child.on("close", (code) => {
+              clearTimeout(timer)
+              resolveChild({ id, code, out })
+            })
+          }),
+        )
+      }
+      // Let every child reach the barrier before releasing them at once.
+      await new Promise((r) => setTimeout(r, 1500))
+      writeFileSync(goFile, "go\n")
+      const results = await Promise.all(kids)
+      assert.equal(results.length, N)
+      for (const result of results) {
+        assert(result.out.includes("Registered peer"), `concurrent registration lost for ${result.id}: ${result.out}`)
+      }
+
+      // Every racer is present and addressable: send + read back per peer.
+      const list = await tools.teamwork_peer.execute({ action: "list", runId: ref.runId })
+      for (let i = 0; i < N; i += 1) {
+        assert(list.content.includes(`racer-${i}`), `peer racer-${i} must survive: ${list.content}`)
+      }
+      for (let i = 0; i < N; i += 1) {
+        const sent = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to: `racer-${i}`, message: `hello-${i}` })
+        assert(sent.content.includes("Sent message"), sent.content)
+      }
+      for (let i = 0; i < N; i += 1) {
+        const read = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: `racer-${i}` })
+        assert(read.content.includes(`hello-${i}`), `racer-${i} must be addressable: ${read.content}`)
+      }
+      console.log(`    concurrent registrations: ${N}/${N} survived and addressable`)
+    } finally {
+      rmSync(childPath, { force: true })
+      rmSync(goFile, { force: true })
+    }
+  })
+
+  await runCase("peer read falls back to sessionId when role is empty", async () => {
+    const ref = createRun(repo, "peer read fallback")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+    const reg = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: "fallback-peer", sessionId: "ses-fb" })
+    assert(reg.content.includes("Registered peer"), reg.content)
+    const sent = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to: "fallback-peer", message: "fb-hello" })
+    assert(sent.content.includes("Sent message"), sent.content)
+    const res = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: "", sessionId: "fallback-peer" })
+    assert(res.content.includes("fb-hello"), `an empty role must not shadow the sessionId: ${res.content}`)
+  })
+
+  await runCase("an astral character at the PEERS cell bound is kept whole", async () => {
+    const ref = createRun(repo, "peer astral cell")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+    const id = `${"a".repeat(127)}😀`
+    assert.equal([...id].length, 128, "the id must be exactly 128 code points")
+    const reg = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: id })
+    assert(reg.content.includes("Registered peer"), reg.content)
+    const list = await tools.teamwork_peer.execute({ action: "list", runId: ref.runId })
+    assert(list.content.includes("😀"), `the astral character must survive the cell bound: ${list.content}`)
+    assert(!list.content.includes("�"), `no replacement character may appear: ${list.content}`)
   })
 
   await runCase("run info ignores a symlinked .meta.json", async () => {

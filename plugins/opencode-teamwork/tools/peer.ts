@@ -21,7 +21,7 @@
 //   most the newest 20 messages and only the tail of a large inbox.
 
 import { createHash } from "node:crypto"
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs"
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -56,8 +56,59 @@ const PEER_TABLE_HEADER = "| Peer | Role | Session | Owned files | Status | Upda
 
 function cell(value: unknown, max: number): string {
   // `|` would split a row; replace it instead of escaping so parsing stays a
-  // simple split. Control characters are already removed by clean().
-  return clean(value, max).replaceAll("|", "/")
+  // simple split. Control characters are already removed by clean(). The bound
+  // is applied on code points (not UTF-16 units) so an astral character at the
+  // edge is dropped whole instead of leaving a lone surrogate in the cell.
+  const replaced = clean(value, Number.MAX_SAFE_INTEGER).replaceAll("|", "/")
+  const chars = [...replaced]
+  return chars.length > max ? chars.slice(0, max).join("") : replaced
+}
+
+/**
+ * Cross-process mutual exclusion for the PEERS.md read-modify-write. The
+ * lock is a `peersFile.lock` sibling created with `O_EXCL`: exactly one
+ * registrar wins, the rest retry with a bounded backoff. Without this, N
+ * barrier-synchronized registrations each read the same table and the last
+ * rename wins, silently dropping N-1 rows.
+ */
+const PEER_LOCK_RETRIES = 500
+const PEER_LOCK_WAIT_MS = 10
+
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
+  const lock = `${peersFile}.lock`
+  let fd: number | undefined
+  let acquired = false
+  for (let attempt = 0; attempt < PEER_LOCK_RETRIES; attempt += 1) {
+    try {
+      fd = openSync(lock, "wx", 0o600)
+      acquired = true
+      break
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") return { content: `Error: ${clean(err?.message, 200)}` }
+      sleepMs(PEER_LOCK_WAIT_MS)
+    }
+  }
+  if (!acquired) return { content: "Error: could not acquire the peer registry lock; retry the registration." }
+  try {
+    return fn()
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // best effort: the registration result is what matters
+      }
+    }
+    try {
+      unlinkSync(lock)
+    } catch {
+      // best effort: a stale lock only delays the next registrar's retries
+    }
+  }
 }
 
 /**
@@ -299,24 +350,26 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
           return { content: `Error: ${clean(err?.message, 200)}` }
         }
         try {
-          const rows = readPeerTable(peersFile)
-          const now = new Date().toISOString()
-          const row: PeerRow = {
-            peer,
-            role: cell(input?.role, 64),
-            session: cell(input?.sessionId, 64),
-            owned,
-            status: "active",
-            updated: now,
-          }
-          const existing = rows.findIndex((candidate) => candidate.peer === peer)
-          if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
-          else rows.push(row)
-          // Bound the table: keep the 100 most recently updated rows.
-          rows.sort((a, b) => (a.updated < b.updated ? -1 : a.updated > b.updated ? 1 : 0))
-          while (rows.length > MAX_PEERS) rows.shift()
-          atomicWrite(peersFile, renderPeers(rows), 0o600)
-          return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
+          return withPeerRegistryLock(peersFile, () => {
+            const rows = readPeerTable(peersFile)
+            const now = new Date().toISOString()
+            const row: PeerRow = {
+              peer,
+              role: cell(input?.role, 64),
+              session: cell(input?.sessionId, 64),
+              owned,
+              status: "active",
+              updated: now,
+            }
+            const existing = rows.findIndex((candidate) => candidate.peer === peer)
+            if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
+            else rows.push(row)
+            // Bound the table: keep the 100 most recently updated rows.
+            rows.sort((a, b) => (a.updated < b.updated ? -1 : a.updated > b.updated ? 1 : 0))
+            while (rows.length > MAX_PEERS) rows.shift()
+            atomicWrite(peersFile, renderPeers(rows), 0o600)
+            return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
+          })
         } catch (err: any) {
           return { content: `Error: ${clean(err?.message, 200)}` }
         }
@@ -353,7 +406,11 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
       // read
       let reader: string
       try {
-        const source = input?.role ?? input?.sessionId
+        // An empty role must not shadow a provided sessionId: fall back to the
+        // session id whenever the role is missing, empty, or blank.
+        const rawRole = typeof input?.role === "string" ? input.role.trim() : ""
+        const rawSession = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
+        const source = rawRole ? rawRole : rawSession
         if (!source) return { content: "Error: role or sessionId is required for read." }
         reader = peerId(source)
       } catch (err: any) {

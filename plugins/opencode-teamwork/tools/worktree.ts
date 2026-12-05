@@ -219,6 +219,23 @@ function addDetachedWorktree(target: string, ref: string, label: string, repoRoo
   return `Error creating ${label} worktree: ${res.stderr || res.stdout || "git worktree add --detach failed"}`
 }
 
+/**
+ * The ref a verifier worktree must be detached at: the worker branch when it
+ * exists (so the verifier reads the worker's tree), otherwise the run base
+ * (or the repo HEAD before the base branch is created).
+ */
+function resolveVerifierRef(repoRoot: string, branch: string, baseBranch: string): string {
+  if (execGit(["rev-parse", "--verify", branch], repoRoot).code === 0) return branch
+  if (execGit(["rev-parse", "--verify", baseBranch], repoRoot).code === 0) return baseBranch
+  return "HEAD"
+}
+
+/** Resolve `ref` to a commit SHA in `repoRoot`, or `undefined` when unresolvable. */
+function resolveRefSha(repoRoot: string, ref: string): string | undefined {
+  const res = execGit(["rev-parse", ref], repoRoot)
+  return res.code === 0 && res.stdout ? res.stdout : undefined
+}
+
 type ExistingWorktree = {
   branch: string
   head?: string
@@ -324,7 +341,7 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           // `sentinel` would collide with the sentinel worktree and a worker
           // target named `verifier-*` would collide with a verifier worktree,
           // so both are reserved for every non-sentinel role.
-          if (taskId === "sentinel" || taskId.startsWith("verifier-")) {
+          if (taskId.toLowerCase() === "sentinel" || taskId.toLowerCase().startsWith("verifier-")) {
             return { content: `Error: taskId "${taskId}" is reserved (it collides with a role worktree directory).` }
           }
           target = join(runWorktreesDir, role === "verifier" ? `verifier-${taskId}` : taskId)
@@ -332,13 +349,7 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           label = `${role} (${taskId})`
           if (role === "verifier") {
             expectedBranch = "detached"
-            const hasWorkerBranch = execGit(["rev-parse", "--verify", branch], deps.root).code === 0
-            if (hasWorkerBranch) {
-              detachRef = branch
-            } else {
-              const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
-              detachRef = hasBase ? baseBranch : "HEAD"
-            }
+            detachRef = resolveVerifierRef(deps.root, branch, baseBranch)
           } else {
             expectedBranch = branch
             const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
@@ -366,6 +377,13 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           return { content: `Error: could not create the worktrees directory: ${clean(err?.message, 160)}` }
         }
 
+        // A registered-but-deleted target leaves a stale worktree entry that
+        // would make `git worktree add` fail. Prune first so the target can be
+        // re-provisioned instead of erroring on a ghost registration.
+        if (!existsSync(target)) {
+          execGit(["worktree", "prune"], deps.root)
+        }
+
         if (existsSync(target)) {
           // prepareTarget leaves a real git worktree in place. Never report it
           // as ready until its branch/detached state matches the requested role:
@@ -380,6 +398,30 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
             const actual = state.detached ? "a detached HEAD" : `branch "${state.branch}"`
             const wanted = expectedBranch === "detached" ? "a detached HEAD" : `branch "${expectedBranch}"`
             return { content: `refused: ${target} already exists on ${actual}, expected ${wanted}` }
+          }
+          // A verifier is detached, so the branch check above cannot tell a
+          // stale checkout from a fresh one: compare HEAD against the ref the
+          // verifier should be detached at and advance it when the worker (or
+          // base) moved — including when the worker branch appeared after a
+          // verifier-first setup.
+          if (expectedBranch === "detached" && state.detached) {
+            const wantRef = detachRef ?? "HEAD"
+            const wantSha = resolveRefSha(deps.root, wantRef)
+            if (wantSha && state.head && state.head !== wantSha) {
+              const advanced = execGit(["checkout", "--detach", wantRef], target)
+              if (advanced.code !== 0) {
+                return {
+                  content:
+                    `refused: ${target} is detached at ${state.head} but ${wantRef} is at ${wantSha}; ` +
+                    `could not advance it: ${advanced.stderr || advanced.stdout || "git checkout --detach failed"}`,
+                }
+              }
+              return {
+                content:
+                  `${label} worktree already ready at: ${target}\n` +
+                  `Branch: ${wantRef} (detached, refreshed ${state.head.slice(0, 12)} -> ${wantSha.slice(0, 12)})`,
+              }
+            }
           }
           const shown = state.detached ? `${detachRef ?? "HEAD"} (detached)` : state.branch
           return {
@@ -463,6 +505,13 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
             .filter((line) => line.includes("CONFLICT"))
             .map((line) => clean(line.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
           execGit(["merge", "--abort"], sentinel.path)
+          // Never claim the sentinel is clean: report its actual state after
+          // the abort (a pre-existing dirty tree stays dirty).
+          const afterAbort = execGit(["status", "--porcelain"], sentinel.path)
+          const sentinelState =
+            afterAbort.code === 0 && !afterAbort.stdout
+              ? "the sentinel worktree is clean"
+              : `sentinel worktree status after abort: ${afterAbort.stdout || afterAbort.stderr || "(unreadable)"}`
 
           // Best-effort bounded conflict artifact inside the run directory.
           let conflictArtifact: string | undefined
@@ -493,7 +542,7 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           }
 
           return {
-            content: `MERGE CONFLICT for task ${taskId} into ${baseBranch}:\n${conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout}\n(The merge was aborted; the sentinel worktree is clean.)${conflictArtifact ? `\nConflict artifact: ${conflictArtifact}` : ""}`,
+            content: `MERGE CONFLICT for task ${taskId} into ${baseBranch}:\n${conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout}\n(The merge was aborted; ${sentinelState}.)${conflictArtifact ? `\nConflict artifact: ${conflictArtifact}` : ""}`,
           }
         }
         // `git merge --no-ff` exits 0 with "Already up to date." when the branch

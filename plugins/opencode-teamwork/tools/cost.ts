@@ -16,11 +16,12 @@
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { existsSync, lstatSync, readFileSync } from "node:fs"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
+import { readRegularBounded } from "../../../lib/safe-read.mjs"
 import { resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
 import { clean } from "../text-utils.ts"
@@ -289,17 +290,30 @@ type CostsFile = {
   updatedAt?: string
 }
 
-function readCostsFile(runDir: string): CostsFile | undefined {
-  const file = join(runDir, "costs.json")
-  if (!existsSync(file)) return undefined
+/** Byte cap for the small JSON run artifacts read by the cost tool. */
+const META_BYTES = 1024 * 1024
+
+/**
+ * Read a JSON run artifact without following a final-component symlink and
+ * without blocking on a FIFO: `O_NOFOLLOW` turns a symlinked `.meta.json`
+ * (or `costs.json`) into a refusal instead of a spoofed budget, and
+ * `O_NONBLOCK` + the fstat regular-file check refuses a FIFO before any byte
+ * is read. Any refusal, oversize, or unparseable content is `undefined`, so a
+ * planted artifact can only hide a total, never spoof or hang on one.
+ */
+function readJsonArtifact(file: string): any {
   try {
-    const stat = lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
-    const parsed = JSON.parse(readFileSync(file, "utf8"))
-    return parsed && typeof parsed === "object" ? (parsed as CostsFile) : undefined
+    const result = readRegularBounded(file, META_BYTES)
+    if (result.status !== "ok") return undefined
+    const parsed = JSON.parse(result.text)
+    return parsed && typeof parsed === "object" ? parsed : undefined
   } catch {
     return undefined
   }
+}
+
+function readCostsFile(runDir: string): CostsFile | undefined {
+  return readJsonArtifact(join(runDir, "costs.json"))
 }
 
 function budgetPercent(spent: number, budget: number): number {
@@ -362,11 +376,7 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
 
       let meta: any
       if (ref) {
-        try {
-          meta = JSON.parse(readFileSync(join(ref.runDir, ".meta.json"), "utf8"))
-        } catch {
-          meta = undefined
-        }
+        meta = readJsonArtifact(join(ref.runDir, ".meta.json"))
       }
 
       const taskId = typeof input?.taskId === "string" ? input.taskId : ""
