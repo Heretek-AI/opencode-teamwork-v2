@@ -210,7 +210,7 @@ function printSummary(configDir, models, install, registration, { init = false }
   if (init) {
     console.log("\nNext steps:")
     console.log("  opencode-teamwork models")
-    console.log("  /teamwork-craft  (in OpenCode)")
+    console.log("  /teamwork  (in OpenCode)")
   }
 }
 
