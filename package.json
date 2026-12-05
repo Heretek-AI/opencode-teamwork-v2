@@ -52,16 +52,15 @@
     "test:subagent-hooks": "node ./scripts/test-subagent-hooks.mjs",
     "test:tool-schema": "node ./scripts/test-tool-schema.mjs",
     "test:doctor": "node ./scripts/test-doctor.mjs",
+    "test:cli": "node ./scripts/test-cli.mjs",
     "test:release-consistency-checker": "node ./scripts/test-release-consistency.mjs",
     "test:release-consistency": "node ./scripts/check-release-consistency.mjs",
-    "test": "npm run lint:prompts && npm run lint:security && npm run test:cost && npm run test:catalog && npm run test:subagent-hooks && npm run test:tool-schema && npm run test:doctor && npm run test:release-consistency",
+    "test": "npm run lint:prompts && npm run lint:security && npm run test:cost && npm run test:catalog && npm run test:subagent-hooks && npm run test:tool-schema && npm run test:doctor && npm run test:cli && npm run test:release-consistency",
     "init": "node ./bin/opencode-teamwork.mjs init",
     "models": "node ./bin/opencode-teamwork.mjs models",
-    "status": "node ./bin/opencode-teamwork.mjs status",
     "doctor": "node ./bin/opencode-teamwork.mjs doctor",
     "runs": "node ./bin/opencode-teamwork.mjs runs",
-    "inspect": "node ./bin/opencode-teamwork.mjs inspect",
-    "prune": "node ./bin/opencode-teamwork.mjs prune"
+    "clean": "node ./bin/opencode-teamwork.mjs clean"
   },
   "dependencies": {},
   "peerDependencies": {

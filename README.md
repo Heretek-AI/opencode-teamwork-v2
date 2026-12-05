@@ -44,12 +44,9 @@ agents/team/*.md                  # 15 team agents (markdown, V2 frontmatter)
 docs/ARTIFACTS.md                 # canonical artifact layout, topologies, schemas
 lib/team.mjs                      # installer core (config dir, model map, agent files)
 lib/picker.mjs                    # interactive model picker (`opencode models`)
-lib/runs.mjs                      # run inspection, DAG visualization, worktree pruning
-lib/doctor.mjs                    # environment diagnostic health checks
-lib/timeline.mjs                  # chronological run lifecycle builder & renderer
-lib/export.mjs                    # read-only run report builder (HTML / Markdown export)
-lib/approve.mjs                   # authenticated prompt-approval producer/verifier (`approve …`)
-bin/opencode-teamwork.mjs         # CLI: init / models / install / status / doctor / runs / inspect / timeline / export / prune / approve
+lib/runs.mjs                      # XDG run-store readers (list/inspect) and worktree pruning
+lib/doctor.mjs                    # environment diagnostic health checks (7 stable + host version/depth)
+bin/opencode-teamwork.mjs         # CLI: init / models / runs / clean / doctor
 scripts/lint-prompts.mjs          # prompt linter (run in CI)
 scripts/test-cost.mjs             # session tree consumption tests
 scripts/test-engine.mjs           # DAG engine, security gate & worktree tests
