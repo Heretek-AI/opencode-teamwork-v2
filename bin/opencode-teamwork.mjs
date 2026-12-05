@@ -78,33 +78,95 @@ const VALUE_FLAGS = new Map([
 function parseModelAssignment(options, pair) {
   const eq = pair.indexOf("=")
   if (eq > 0) options.assignments[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim()
-  else console.warn(`Ignoring malformed --model "${pair}" (expected id=provider/model)`)
+  else console.warn(`Ignoring malformed --model "${safeEcho(pair)}" (expected id=provider/model)`)
+}
+
+// A token that looks like a flag is never consumed as a value: `clean --all
+// --force` leaves `--force` alone instead of swallowing it as the --all model,
+// and `clean --all --reason test` keeps `test` as the reason instead of
+// reinterpreting it as a positional --session filter.
+function isFlagToken(token) {
+  return typeof token === "string" && token.startsWith("-") && token.length > 1
+}
+
+// Split `--flag=value` into ["--flag", "value"]; bare tokens yield undefined.
+function splitFlagValue(arg) {
+  if (typeof arg === "string" && arg.startsWith("--")) {
+    const eq = arg.indexOf("=")
+    if (eq > 2) return [arg.slice(0, eq), arg.slice(eq + 1)]
+  }
+  return [arg, undefined]
+}
+
+// `provider/model` token: no whitespace and a slash with a character on each
+// side. Mirrors the picker check so `--all` is rejected before any write.
+function isProviderModelToken(value) {
+  const text = String(value ?? "")
+  if (text.length < 3 || /[\s]/.test(text)) return false
+  return text.slice(1, -1).includes("/")
+}
+
+// Take an explicit `--flag=value` or the next argv word, unless the next word
+// is missing or itself looks like a flag. Returns undefined and records an
+// exit-2 error instead of consuming the flag.
+function takeValue(rest, flag, inlineValue, errors) {
+  if (inlineValue !== undefined) return inlineValue
+  const next = rest[0]
+  if (next === undefined || isFlagToken(next)) {
+    errors.push(
+      `Missing value for ${flag} (expected a value, got ${next === undefined ? "nothing" : `"${safeEcho(next)}"`})`,
+    )
+    return undefined
+  }
+  return rest.shift()
 }
 
 function parseArgs(argv) {
-  const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, configDir: undefined, session: undefined, json: false, help: false }
+  const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, configDir: undefined, session: undefined, json: false, help: false, force: false }
+  const errors = []
   const rest = [...argv]
   options.command = rest.shift()
+  const command = options.command
   while (rest.length) {
-    const arg = rest.shift()
+    const raw = rest.shift()
+    const [arg, inlineValue] = splitFlagValue(raw)
     if (BOOLEAN_FLAGS.has(arg)) {
+      if (inlineValue !== undefined) console.warn(`Ignoring value for boolean flag "${safeEcho(arg)}"`)
       const [key, value] = BOOLEAN_FLAGS.get(arg)
       options[key] = value
     } else if (VALUE_FLAGS.has(arg)) {
-      options[VALUE_FLAGS.get(arg)] = rest.shift() ?? ""
+      const value = takeValue(rest, arg, inlineValue, errors)
+      if (value !== undefined) options[VALUE_FLAGS.get(arg)] = value
     } else if (arg === "--session") {
-      options.session = rest.shift()
+      const value = takeValue(rest, arg, inlineValue, errors)
+      if (value !== undefined) options.session = value
     } else if (arg === "--all") {
-      options.all = rest.shift() || true
+      // `clean --all` is a boolean prune switch: it never consumes the next
+      // token. `init`/`models --all` need a provider/model value instead, and
+      // a bare or malformed `--all` is an exit-2 error reported before any
+      // write (a bare boolean must never be persisted as an agent model).
+      if (command === "init" || command === "models") {
+        const value = takeValue(rest, arg, inlineValue, errors)
+        if (value === undefined) continue
+        if (!isProviderModelToken(value)) {
+          errors.push(`Invalid value for --all: "${safeEcho(value)}" (expected provider/model, e.g. anthropic/claude-sonnet-4-5)`)
+          continue
+        }
+        options.all = value
+      } else {
+        if (inlineValue !== undefined) console.warn(`Ignoring value for "${safeEcho(arg)}"`)
+        options.all = true
+      }
     } else if (arg === "--model") {
-      parseModelAssignment(options, rest.shift() || "")
-    } else if (arg && !options.session && options.command === "clean" && !arg.startsWith("-")) {
+      const pair = takeValue(rest, arg, inlineValue, errors)
+      if (pair !== undefined) parseModelAssignment(options, pair)
+    } else if (arg && !options.session && command === "clean" && !arg.startsWith("-")) {
       options.session = arg
     } else if (arg) {
-      console.warn(`Ignoring unknown argument: ${arg}`)
+      console.warn(`Ignoring unknown argument: ${safeEcho(arg)}`)
     }
   }
-  return options
+  return { options, errors }
 }
 
 function isInteractive(options) {
@@ -263,6 +325,7 @@ function doctorCommand(options) {
 
   if (options.json) {
     printSanitizedJson({
+      configDir,
       ...report,
       nextSteps: steps,
       opencodeVersion: extras[0],
@@ -277,7 +340,15 @@ function doctorCommand(options) {
 }
 
 async function main() {
-  const options = parseArgs(process.argv.slice(2))
+  const { options, errors } = parseArgs(process.argv.slice(2))
+  // Missing/invalid values are diagnosed before any command runs, so a bad
+  // `--all` can never reach a write. Exit 2 (usage error), not 1.
+  if (errors.length) {
+    for (const error of errors) console.error(`opencode-teamwork: ${error}`)
+    console.error("Run `opencode-teamwork --help` for usage.")
+    process.exitCode = 2
+    return
+  }
   let command = options.command || (options.help ? "help" : "init")
   if (command === "--help" || command === "-h") command = "help"
 
@@ -286,7 +357,7 @@ async function main() {
     return
   }
   if (!["init", "models", "runs", "clean", "doctor"].includes(command)) {
-    console.error(`Unknown command: ${command}\n`)
+    console.error(`Unknown command: ${safeEcho(command)}\n`)
     console.log(HELP)
     process.exitCode = 1
     return

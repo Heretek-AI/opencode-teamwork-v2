@@ -13,7 +13,7 @@
 
 import { spawnSync, execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -302,6 +302,122 @@ try {
   assert.strictEqual(cleanEmpty.status, 0, `empty clean must exit 0, got ${cleanEmpty.status}`)
   assert(cleanEmpty.stdout.includes("No worktrees were cleaned"), "empty clean must say so")
   console.log("✓ clean prunes finished runs, refuses live ones, honours --force")
+
+  // ==========================================
+  // Part 7: S1/S2 regressions — --all parsing never swallows flags
+  // ==========================================
+  console.log("Testing --all / missing-value regressions...")
+  // S2: bare `init --all` exits 2 before writing anything.
+  const bareDir = makeTemp("teamwork-cli-bare-")
+  const bareInit = runCli(["init", "-y", "--all", "--config-dir", bareDir], { cwd: gitRepo, env })
+  assert.strictEqual(bareInit.status, 2, `bare init --all must exit 2, got ${bareInit.status}: ${bareInit.stderr}`)
+  assert(!existsSync(join(bareDir, "teamwork.json")), "bare init --all must not write teamwork.json")
+  const bareModels = runCli(["models", "--all", "--config-dir", bareDir], { cwd: gitRepo, env })
+  assert.strictEqual(bareModels.status, 2, `bare models --all must exit 2, got ${bareModels.status}: ${bareModels.stderr}`)
+  assert(!existsSync(join(bareDir, "teamwork.json")), "bare models --all must not write teamwork.json")
+  // S2: a non provider/model --all is rejected before any write.
+  const badInit = runCli(["init", "-y", "--all", "notamodel", "--config-dir", bareDir], { cwd: gitRepo, env })
+  assert.strictEqual(badInit.status, 2, `init --all without a slash must exit 2, got ${badInit.status}: ${badInit.stderr}`)
+  assert(!existsSync(join(bareDir, "teamwork.json")), "invalid init --all must not write teamwork.json")
+  // S1: --all must not swallow a following flag as its value.
+  const flagInit = runCli(["init", "-y", "--all", "--force", "--config-dir", bareDir], { cwd: gitRepo, env })
+  assert.strictEqual(flagInit.status, 2, `init --all --force must exit 2 (missing model), got ${flagInit.status}: ${flagInit.stderr}`)
+  assert(!existsSync(join(bareDir, "teamwork.json")), "init --all swallowing --force must not write teamwork.json")
+  // Missing values are diagnosed with exit 2 instead of consuming a flag.
+  const noSession = runCli(["clean", "--session", "--force"], { cwd: project, env })
+  assert.strictEqual(noSession.status, 2, `clean --session swallowing --force must exit 2, got ${noSession.status}: ${noSession.stderr}`)
+  // --flag=value form keeps working for init --all.
+  const eqDir = makeTemp("teamwork-cli-eq-")
+  const eqInit = runCli(["init", "-y", "--all=test-provider/test-model", "--config-dir", eqDir], { cwd: gitRepo, env })
+  assert.strictEqual(eqInit.status, 0, `init --all=value must exit 0, got ${eqInit.status}: ${eqInit.stderr}`)
+  const eqMap = JSON.parse(readFileSync(join(eqDir, "teamwork.json"), "utf8"))
+  assert(
+    Object.values(eqMap.models).every((m) => m === "test-provider/test-model"),
+    "init --all=value must assign one model to every agent",
+  )
+  console.log("✓ bare/invalid/flag-swallowing --all exits 2 with no writes; missing values exit 2; --flag=value works")
+
+  // ==========================================
+  // Part 8: S1 clean flag-order regressions
+  // ==========================================
+  console.log("Testing clean --all flag order...")
+  mkdirSync(join(worktrees, runB), { recursive: true })
+  mkdirSync(join(worktrees, runA), { recursive: true })
+  writeFileSync(join(worktrees, runB, "marker.txt"), "stale\n")
+  writeFileSync(join(worktrees, runA, "marker.txt"), "live\n")
+  // clean --all --force force-cleans everything, exit 0.
+  const forceAll = runCli(["clean", "--all", "--force", "--reason", "s1-test"], { cwd: project, env })
+  assert.strictEqual(forceAll.status, 0, `clean --all --force must exit 0, got ${forceAll.status}: ${forceAll.stderr}`)
+  assert(!existsSync(join(worktrees, runA)) && !existsSync(join(worktrees, runB)), "clean --all --force must remove both entries")
+  // Rebuild: --all --reason <text> must not treat the text as a --session filter.
+  mkdirSync(join(worktrees, runB), { recursive: true })
+  mkdirSync(join(worktrees, runA), { recursive: true })
+  const reasonAll = runCli(["clean", "--all", "--reason", "s1-test"], { cwd: project, env })
+  assert.strictEqual(reasonAll.status, 1, `clean --all --reason with a live run must exit 1, got ${reasonAll.status}: ${reasonAll.stderr}`)
+  assert(!existsSync(join(worktrees, runB)), "finished entry must be pruned")
+  assert(existsSync(join(worktrees, runA)), "live entry must be refused, not filtered out by the reason text")
+  assert(reasonAll.stderr.includes(runA), "refusal must name the live run")
+  // Reversed order behaves identically.
+  mkdirSync(join(worktrees, runB), { recursive: true })
+  const forceFirst = runCli(["clean", "--force", "--all"], { cwd: project, env })
+  assert.strictEqual(forceFirst.status, 0, `clean --force --all must exit 0, got ${forceFirst.status}: ${forceFirst.stderr}`)
+  assert(!existsSync(join(worktrees, runA)) && !existsSync(join(worktrees, runB)), "reversed flags must clean both entries")
+  console.log("✓ clean --all honours --force/--reason in any order without reinterpretation")
+
+  // ==========================================
+  // Part 9: S3 symlink worktree regressions
+  // ==========================================
+  console.log("Testing symlink worktree refusal...")
+  // A live registered victim worktree behind a symlinked entry: pre-fix,
+  // `git worktree remove --force` followed the symlink and deleted it.
+  const attackRepo = makeGitRepo()
+  writeFileSync(join(attackRepo, "base.txt"), "base\n")
+  execFileSync("git", ["add", "base.txt"], { cwd: attackRepo, stdio: "ignore" })
+  execFileSync("git", ["commit", "-m", "base"], { cwd: attackRepo, stdio: "ignore" })
+  const victimParent = makeTemp("teamwork-cli-victimparent-")
+  const wt1 = join(victimParent, "wt1")
+  execFileSync("git", ["worktree", "add", wt1], { cwd: attackRepo, stdio: "ignore" })
+  assert(existsSync(join(wt1, "base.txt")), "sanity: nested victim worktree must exist")
+  const evilId = "20261204-120002-cccc3333"
+  symlinkSync(victimParent, join(worktrees, evilId))
+  // cwd is the repo that registered wt1, so a followed symlink would kill it.
+  const symClean = runCli(["clean", "--all"], { cwd: attackRepo, env })
+  assert.strictEqual(symClean.status, 0, `clean over a symlinked entry must exit 0, got ${symClean.status}: ${symClean.stderr}`)
+  assert(existsSync(join(wt1, "base.txt")), "victim worktree behind a symlinked entry must survive clean --all")
+  assert(lstatSync(join(worktrees, evilId)).isSymbolicLink(), "symlinked entry must be left in place")
+  // An inner symlink inside a real entry is not followed either.
+  const liveD = "20261204-120003-dddd4444"
+  const dirD = join(worktrees, liveD)
+  mkdirSync(dirD, { recursive: true })
+  symlinkSync(wt1, join(dirD, "linked"))
+  const innerClean = runCli(["clean", "--all"], { cwd: attackRepo, env })
+  assert.strictEqual(innerClean.status, 0, `clean must exit 0, got ${innerClean.status}: ${innerClean.stderr}`)
+  assert(!existsSync(dirD), "finished entry dir must still be pruned")
+  assert(existsSync(join(wt1, "base.txt")), "victim behind an inner symlink must survive")
+  execFileSync("git", ["worktree", "remove", "--force", wt1], { cwd: attackRepo, stdio: "ignore" })
+  console.log("✓ symlinked entries and inner symlinks are never followed by clean")
+
+  // ==========================================
+  // Part 10: minors — safeEcho, doctor configDir, --model validation
+  // ==========================================
+  console.log("Testing minors...")
+  // Unknown-command echo is sanitized (no raw ESC/CSI reaches the terminal).
+  const evil = runCli(["\x1b[2J\x9bHACK"], { cwd: gitRepo, env })
+  assert.strictEqual(evil.status, 1, `unknown command must exit 1, got ${evil.status}`)
+  assert(!evil.stderr.includes("\x1b") && !evil.stderr.includes("\x9b") && !evil.stdout.includes("\x1b"), "unknown-command echo must not emit raw escapes")
+  // doctor --json carries configDir.
+  const docRes = runCli(["doctor", "--json", "--config-dir", docConfig], { cwd: gitRepo, env })
+  assert.strictEqual(docRes.status, 0, `doctor --json must exit 0, got ${docRes.status}: ${docRes.stderr}`)
+  assert.strictEqual(JSON.parse(docRes.stdout).configDir, docConfig, "doctor --json must include configDir")
+  // Unknown --model ids warn and are skipped, never persisted.
+  const cfgU = makeTemp("teamwork-cli-unknownmodel-")
+  cliInit(cfgU, { cwd: gitRepo, env })
+  const unkRes = runCli(["models", "--model", "team/no-such-agent=test-provider/test-model", "--config-dir", cfgU], { cwd: gitRepo, env })
+  assert.strictEqual(unkRes.status, 0, `models with unknown id must exit 0, got ${unkRes.status}: ${unkRes.stderr}`)
+  assert(unkRes.stderr.includes("no-such-agent"), "unknown agent id must warn")
+  const unkMap = JSON.parse(readFileSync(join(cfgU, "teamwork.json"), "utf8"))
+  assert(!("team/no-such-agent" in unkMap.models), "unknown agent id must not be persisted")
+  console.log("✓ unknown commands are sanitized; doctor --json has configDir; unknown --model ids warn+skip")
 
   console.log("\ntest-cli: all parts passed")
 } finally {
