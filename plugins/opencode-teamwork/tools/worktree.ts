@@ -38,8 +38,16 @@ function execGit(args: string[], cwd: string): GitResult {
   const gitBin = resolveTrustedExecutable("git")
   if (!gitBin) return { stdout: "", stderr: "git executable not found", code: 1 }
   try {
+    // Canonicalize cwd: on Windows the caller passes the 8.3 short-name temp
+    // path (RUNNER~1) while git resolves its own cwd to the long name, so
+    // --show-toplevel and realpathSync(target) diverged. Realpathing the cwd
+    // up front keeps both sides in the same (long) form.
+    let gitCwd = cwd
+    if (process.platform === "win32") {
+      try { gitCwd = realpathSync(cwd) } catch { gitCwd = cwd }
+    }
     return {
-      stdout: execFileSync(gitBin, args, { cwd, encoding: "utf8", timeout: 15000, stdio: ["pipe", "pipe", "pipe"] }).trim(),
+      stdout: execFileSync(gitBin, args, { cwd: gitCwd, encoding: "utf8", timeout: 15000, stdio: ["pipe", "pipe", "pipe"] }).trim(),
       stderr: "",
       code: 0,
     }
