@@ -70,7 +70,8 @@ const SCHEMA = `CREATE TABLE session_v2 (
   tokens_reasoning INTEGER,
   tokens_cache_read INTEGER,
   tokens_cache_write INTEGER
-)`
+);
+CREATE INDEX idx_session_v2_parent ON session_v2(parent_id)`
 
 const ROWS = [
   [ROOT, null, "team/sentinel", 0, 0, 0, 0, 0, 0],
@@ -314,6 +315,63 @@ try {
     const costs = JSON.parse(readFileSync(join(runDir, "costs.json"), "utf8"))
     assert.equal(costs.manualUsd, 5)
     assert.equal(costs.byTask?._unattributed, 5)
+  })
+
+  await runCase("a cyclic session graph terminates and counts each session once", async () => {
+    const cycleDb = join(base, "opencode-cycle.db")
+    const CYCLE_A = "ses_cycle_a"
+    const CYCLE_B = "ses_cycle_b"
+    await createFixtureDatabase(cycleDb, [
+      [CYCLE_A, CYCLE_B, "team/worker", 0.25, 10, 1, 0, 0, 0],
+      [CYCLE_B, CYCLE_A, "team/verifier", 0.5, 20, 2, 0, 0, 0],
+    ])
+    const saved = process.env.OPENCODE_DB
+    process.env.OPENCODE_DB = cycleDb
+    try {
+      const started = Date.now()
+      const tree = await readSessionTreeUsage(onlineCtx, [CYCLE_A], CYCLE_A)
+      const elapsed = Date.now() - started
+      assert(tree, "the cyclic database must be read")
+      assert(elapsed < 5000, `a cyclic graph must terminate quickly, took ${elapsed}ms`)
+      assert.equal(tree.sessions.length, 2, "each session in the cycle must appear exactly once")
+      assertApprox(tree.sessions.reduce((sum, session) => sum + session.cost, 0), 0.75)
+      console.log(`    cyclic graph: 2 sessions, $0.75, terminated in ${elapsed}ms`)
+    } finally {
+      process.env.OPENCODE_DB = saved
+    }
+  })
+
+  await runCase("a 5,000-session acyclic chain is complete and bounded", async () => {
+    const chainDb = join(base, "opencode-chain.db")
+    const N = 5000
+    const ids = Array.from({ length: N }, (_, i) => `ses_chain_${String(i).padStart(4, "0")}`)
+    const rows = ids.map((id, i) => [id, i === 0 ? null : ids[i - 1], "team/worker", 0, 0, 0, 0, 0, 0])
+    await createFixtureDatabase(chainDb, rows)
+    const saved = process.env.OPENCODE_DB
+    process.env.OPENCODE_DB = chainDb
+    try {
+      const started = Date.now()
+      const tree = await readSessionTreeUsage(onlineCtx, [ids[0]], ids[0])
+      const elapsed = Date.now() - started
+      assert(tree, "the chain database must be read")
+      assert.equal(tree.sessions.length, N, `expected ${N} sessions, got ${tree.sessions?.length}`)
+      assert(elapsed < 30000, `a 5k chain must aggregate in bounded time, took ${elapsed}ms`)
+      console.log(`    acyclic chain: ${tree.sessions.length} sessions in ${elapsed}ms`)
+    } finally {
+      process.env.OPENCODE_DB = saved
+    }
+  })
+
+  await runCase("remaining budget is clamped at zero when spend exceeds it", async () => {
+    process.env.OPENCODE_DB = join(base, "does-not-exist.db")
+    const tools = buildTools(offlineCtx)
+    const runId = await initRun(tools, "over-budget fixture")
+    const res = await tools.teamwork_cost.execute(
+      { action: "budget", runId, addUsd: 25, budgetUsd: 20 },
+      { sessionID: ROOT },
+    )
+    assert(res.content.includes("remaining: $0"), `remaining must clamp at zero, not go negative: ${res.content}`)
+    assert(!res.content.includes("remaining: $-"), `remaining must never be negative: ${res.content}`)
   })
 
   if (failed > 0) {

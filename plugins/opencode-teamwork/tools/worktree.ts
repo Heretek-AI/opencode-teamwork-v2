@@ -209,6 +209,47 @@ function addWorktree(
 }
 
 /**
+ * A verifier must coexist with the worker that owns the task branch. Git
+ * refuses a second checkout of the same branch, so the verifier is attached
+ * detached at the worker branch (or at the run base before the worker exists).
+ */
+function addDetachedWorktree(target: string, ref: string, label: string, repoRoot: string): string | undefined {
+  const res = execGit(["worktree", "add", "--detach", target, ref], repoRoot)
+  if (res.code === 0) return undefined
+  return `Error creating ${label} worktree: ${res.stderr || res.stdout || "git worktree add --detach failed"}`
+}
+
+type ExistingWorktree = {
+  branch: string
+  head?: string
+  detached: boolean
+}
+
+/**
+ * Inspect a target that already exists. Returns `undefined` unless it is the
+ * root of a real git worktree, so a plain directory or a subdirectory of some
+ * other worktree is never mistaken for a ready target.
+ */
+function existingWorktreeState(target: string): ExistingWorktree | undefined {
+  const inside = execGit(["rev-parse", "--is-inside-work-tree"], target)
+  if (inside.code !== 0 || inside.stdout !== "true") return undefined
+  try {
+    const top = execGit(["rev-parse", "--show-toplevel"], target)
+    if (top.code !== 0 || realpathSync(top.stdout) !== realpathSync(target)) return undefined
+  } catch {
+    return undefined
+  }
+  const branchRes = execGit(["rev-parse", "--abbrev-ref", "HEAD"], target)
+  if (branchRes.code !== 0 || !branchRes.stdout) return undefined
+  const headRes = execGit(["rev-parse", "HEAD"], target)
+  return {
+    branch: branchRes.stdout,
+    head: headRes.code === 0 ? headRes.stdout : undefined,
+    detached: branchRes.stdout === "HEAD",
+  }
+}
+
+/**
  * Register `teamwork_worktree`. `deps.root` is the target repository root and
  * every run id is resolved through `run-store.ts`.
  */
@@ -264,24 +305,45 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
 
         let target: string
         let branch: string
+        // `"detached"` means the target must have a detached HEAD (verifier);
+        // otherwise the target must be checked out on this exact branch.
+        let expectedBranch: string
         let startPoint: string | undefined
-        let createBranch: boolean
+        let detachRef: string | undefined
         let label: string
 
         if (role === "sentinel") {
           target = join(runWorktreesDir, "sentinel")
           branch = baseBranch
-          createBranch = true
+          expectedBranch = baseBranch
           label = "sentinel"
         } else {
           const taskId = assertTaskId(input?.taskId)
           if (!taskId) return { content: "Error: taskId is required (a safe single path segment) for worker/verifier setup." }
+          // These dirs are owned by a role, not a task. A worker target named
+          // `sentinel` would collide with the sentinel worktree and a worker
+          // target named `verifier-*` would collide with a verifier worktree,
+          // so both are reserved for every non-sentinel role.
+          if (taskId === "sentinel" || taskId.startsWith("verifier-")) {
+            return { content: `Error: taskId "${taskId}" is reserved (it collides with a role worktree directory).` }
+          }
           target = join(runWorktreesDir, role === "verifier" ? `verifier-${taskId}` : taskId)
           branch = `teamwork/${runId}-${taskId}`
-          createBranch = true
-          const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
-          startPoint = hasBase ? baseBranch : "HEAD"
           label = `${role} (${taskId})`
+          if (role === "verifier") {
+            expectedBranch = "detached"
+            const hasWorkerBranch = execGit(["rev-parse", "--verify", branch], deps.root).code === 0
+            if (hasWorkerBranch) {
+              detachRef = branch
+            } else {
+              const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
+              detachRef = hasBase ? baseBranch : "HEAD"
+            }
+          } else {
+            expectedBranch = branch
+            const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
+            startPoint = hasBase ? baseBranch : "HEAD"
+          }
         }
 
         const targetEscape = containmentError(runWorktreesDir, target)
@@ -304,12 +366,42 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           return { content: `Error: could not create the worktrees directory: ${clean(err?.message, 160)}` }
         }
 
-        if (!existsSync(target)) {
-          const branchExists = execGit(["rev-parse", "--verify", branch], deps.root).code === 0
-          if (branchExists) {
-            createBranch = false
+        if (existsSync(target)) {
+          // prepareTarget leaves a real git worktree in place. Never report it
+          // as ready until its branch/detached state matches the requested role:
+          // a target left on another branch would silently make diff/merge read
+          // the wrong tree.
+          const state = existingWorktreeState(target)
+          if (!state) {
+            return { content: `refused: ${target} already exists but is not the root of a git worktree` }
           }
-          const failure = addWorktree(target, branch, createBranch, startPoint, label, deps.root)
+          const matches = expectedBranch === "detached" ? state.detached : state.branch === expectedBranch
+          if (!matches) {
+            const actual = state.detached ? "a detached HEAD" : `branch "${state.branch}"`
+            const wanted = expectedBranch === "detached" ? "a detached HEAD" : `branch "${expectedBranch}"`
+            return { content: `refused: ${target} already exists on ${actual}, expected ${wanted}` }
+          }
+          const shown = state.detached ? `${detachRef ?? "HEAD"} (detached)` : state.branch
+          return {
+            content:
+              `${label} worktree already ready at: ${target}\n` +
+              `Branch: ${shown}`,
+          }
+        }
+
+        if (expectedBranch === "detached") {
+          const failure = addDetachedWorktree(target, detachRef ?? "HEAD", label, deps.root)
+          if (failure) return { content: failure }
+          return {
+            content:
+              `${label} worktree ready at: ${target}\n` +
+              `Branch: ${detachRef ?? "HEAD"} (detached)`,
+          }
+        }
+
+        {
+          const branchExists = execGit(["rev-parse", "--verify", branch], deps.root).code === 0
+          const failure = addWorktree(target, branch, !branchExists, startPoint, label, deps.root)
           if (failure) return { content: failure }
         }
 
@@ -317,7 +409,7 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
           content:
             `${label} worktree ready at: ${target}\n` +
             `Branch: ${branch}\n` +
-            `Base ref: ${startPoint ?? "(new branch from HEAD)"}`,
+            `Base ref: ${startPoint ?? "(existing branch)"}`,
         }
       }
 

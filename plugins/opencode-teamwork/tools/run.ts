@@ -13,7 +13,7 @@
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync } from "node:fs"
 import { basename, join } from "node:path"
 import { createRun, listRuns, resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -109,6 +109,11 @@ function readMeta(runDir: string): RunMeta | undefined {
   const file = join(runDir, ".meta.json")
   if (!existsSync(file)) return undefined
   try {
+    // `.meta.json` is a run artifact, never a pointer: refusing a symlink keeps
+    // a planted link from pulling an arbitrary file (or another run's metadata)
+    // into this run's budget/session binding.
+    const stat = lstatSync(file)
+    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
     const parsed = JSON.parse(readFileSync(file, "utf8"))
     return parsed && typeof parsed === "object" ? (parsed as RunMeta) : undefined
   } catch {

@@ -185,6 +185,10 @@ export async function readSessionTreeUsage(
   const dbPath = getOpencodeDbPath(ctx)
   if (dbPath && existsSync(dbPath)) {
     // 1. node:sqlite
+    // The recursive walk uses `UNION` (distinct), not `UNION ALL`: a cyclic
+    // `session_v2` graph (or two roots sharing a descendant) reaches each
+    // identical row once, so the query terminates instead of expanding
+    // forever. `dedupeSessions` below is then belt-and-braces.
     try {
       const { DatabaseSync } = await import("node:sqlite")
       const db = new DatabaseSync(dbPath, { readOnly: true })
@@ -194,7 +198,7 @@ export async function readSessionTreeUsage(
           WITH RECURSIVE tree AS (
             SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
             FROM session_v2 WHERE id IN (${placeholders})
-            UNION ALL
+            UNION
             SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
             FROM session_v2 s JOIN tree t ON s.parent_id = t.id
           )
@@ -232,7 +236,7 @@ export async function readSessionTreeUsage(
         WITH RECURSIVE tree AS (
           SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
           FROM session_v2 WHERE id IN (${inClause})
-          UNION ALL
+          UNION
           SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
           FROM session_v2 s JOIN tree t ON s.parent_id = t.id
         )
@@ -317,7 +321,7 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
     name: "cost",
     options: { namespace: "teamwork", codemode: false },
     description:
-      "Report real spend (and optionally the budget) across an OpenCode session tree, read from the OpenCode database resolved via OPENCODE_DB / OPENCODE_CHANNEL. Falls back to a persisted manual addUsd when no database or client cost is available.",
+      "Report real spend (and optionally the budget) across an OpenCode session tree, read from the OpenCode database resolved via OPENCODE_DB / OPENCODE_CHANNEL. Falls back to a persisted manual addUsd when no database or client cost is available. Manual addUsd is additive but NOT compare-and-swap: two concurrent calls read the same base and the last writer wins, so concurrent addUsd calls can lose an increment.",
     input: strictInput({
       type: "object",
       properties: {
@@ -430,6 +434,11 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         addUsd = input.addUsd
       }
       if (addUsd !== undefined) {
+        // Read-modify-write on costs.json. Storage has no CAS, so two
+        // concurrent addUsd calls can both start from the same persisted value:
+        // the update is additive against a snapshot but the last writer wins,
+        // and one increment may be lost. Callers that need strict accounting
+        // must serialize their addUsd calls.
         const next = round4(manualUsd + addUsd)
         if (!Number.isFinite(next) || next > MAX_USD) {
           return { content: `Error: total manual spend would exceed the $${MAX_USD} bound.` }
@@ -472,7 +481,7 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         .map(([key, value]) => `    ${clean(key, 64)}: $${value}`)
         .join("\n")
       const taskLine = taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""
-      const remaining = budget > 0 ? round4(budget - spent) : 0
+      const remaining = budget > 0 ? round4(Math.max(0, budget - spent)) : 0
       const budgetLine =
         action === "budget"
           ? `Budget: $${budget} · spent: $${spent} (${pct}%) · remaining: $${remaining}`

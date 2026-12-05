@@ -29,6 +29,7 @@ import { join, relative } from "node:path"
 import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
 import { createRun } from "../plugins/opencode-teamwork/run-store.ts"
 import { peerFileId, registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
+import { registerRunTool } from "../plugins/opencode-teamwork/tools/run.ts"
 import { registerWorktreeTool, teamworkWorktreesDir } from "../plugins/opencode-teamwork/tools/worktree.ts"
 import { isWithin } from "../plugins/opencode-teamwork/tools/util.ts"
 import { registerTool } from "./tool-registry.mjs"
@@ -266,6 +267,66 @@ try {
     }
   })
 
+  await runCase("63-char CJK peer id has a fixed-length inbox key (no ENAMETOOLONG)", async () => {
+    const ref = createRun(repo, "peer cjk id")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+    const id = "队".repeat(63)
+    assert.equal([...id].length, 63)
+    assert.equal(Buffer.byteLength(id, "utf8"), 189)
+    assert.equal(peerFileId(id).length, 64, "the inbox key must be a 64-char sha256 hex")
+
+    const reg = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: id })
+    assert(reg.content.includes("Registered peer"), reg.content)
+    const sent = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to: id, message: "cjk-hello" })
+    assert(sent.content.includes("Sent message"), sent.content)
+
+    const inboxFiles = readdirSync(join(ref.runDir, "peers")).filter((name) => name.endsWith(".jsonl"))
+    assert.equal(inboxFiles.length, 1, inboxFiles.join(", "))
+    for (const name of inboxFiles) assert(name.length <= 64 + ".jsonl".length, `inbox filename too long: ${name}`)
+
+    const read = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: id })
+    assert(read.content.includes("cjk-hello"), `the CJK peer must read its own message: ${read.content}`)
+    console.log(`    cjk id: ${[...id].length} chars / ${Buffer.byteLength(id, "utf8")} bytes -> inbox key ${peerFileId(id)} (${peerFileId(id).length})`)
+  })
+
+  await runCase("unpaired surrogates are refused; U+FFFD and '! A'/'! [' stay distinct", async () => {
+    const ref = createRun(repo, "peer surrogate ids")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+
+    for (const bad of ["peer-\ud800", "peer-\udfff", "\ud83d", "x\ud800y"]) {
+      const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: bad })
+      assert(res.content.startsWith("Error:"), `unpaired surrogate must be refused: ${res.content}`)
+      assert(res.content.includes("surrogate"), res.content)
+    }
+    // A well-formed replacement character is a normal code point, distinct
+    // from every refused lone surrogate and from its own doubled form.
+    const replacement1 = "peer-\uFFFD"
+    const replacement2 = "peer-\uFFFD\uFFFD"
+    assert.notEqual(peerFileId(replacement1), peerFileId(replacement2))
+    assert.notEqual(peerFileId(replacement1), peerFileId("peer-?"))
+    // base64/hex of `! A` vs `! [` used to differ only by case (case-folding
+    // filesystems collide); sha256 hex is lowercase and distinct.
+    assert.notEqual(peerFileId("! A"), peerFileId("! ["))
+    assert.equal(peerFileId("! A"), peerFileId("! A"))
+    console.log(`    surrogate refusals: 4; '! A'=${peerFileId("! A").slice(0, 12)}… '! ['=${peerFileId("! [").slice(0, 12)}…`)
+  })
+
+  await runCase("U+2028 / U+2029 / C1 controls are refused in a peer id", async () => {
+    const ref = createRun(repo, "peer separators")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerPeerTool(editor, { root: repo })
+    for (const bad of ["line\u2028sep", "para\u2029sep", "c1-\u0085-end"]) {
+      const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: bad })
+      assert(res.content.startsWith("Error:"), `separator/control must be refused: ${res.content}`)
+      assert(res.content.includes("control character"), res.content)
+    }
+  })
+
   await runCase("peer read refuses a symlinked peers directory", async () => {
     const ref = createRun(repo, "peer symlink")
     const tools = {}
@@ -353,6 +414,86 @@ try {
     assert(!res.content.includes("Merged"), `a no-op merge must not be reported as merged: ${res.content}`)
     assert(res.content.includes("No merge applied"), `a no-op merge must say so: ${res.content}`)
     assert.equal(git(sentinel, ["rev-parse", "HEAD"]), before, "the base ref must not move for a no-op merge")
+  })
+
+  await runCase("worker and verifier worktrees coexist for the same task", async () => {
+    const ref = createRun(repo, "worker verifier coexistence")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const worker = join(worktrees, ref.runId, "T7")
+    const verifier = join(worktrees, ref.runId, "verifier-T7")
+
+    const workerRes = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T7" })
+    assert(workerRes.content.includes("worktree ready"), workerRes.content)
+    const verifierRes = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T7" })
+    assert(verifierRes.content.includes("worktree ready"), `verifier setup must succeed alongside the worker: ${verifierRes.content}`)
+    assert(existsSync(worker), "worker worktree must exist")
+    assert(existsSync(verifier), "verifier worktree must exist")
+    assert.equal(git(worker, ["rev-parse", "--abbrev-ref", "HEAD"]), `teamwork/${ref.runId}-T7`, "worker must stay on the task branch")
+    assert.equal(git(verifier, ["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD", "verifier must be detached")
+    assert.equal(
+      git(verifier, ["rev-parse", "HEAD"]),
+      git(worker, ["rev-parse", "HEAD"]),
+      "a detached verifier starts at the worker branch head",
+    )
+    console.log(
+      `    coexistence: worker=${git(worker, ["rev-parse", "--abbrev-ref", "HEAD"])} verifier=${git(verifier, ["rev-parse", "--abbrev-ref", "HEAD"])}`,
+    )
+
+    // Re-running setup is idempotent only because the role check matches.
+    const again = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T7" })
+    assert(again.content.includes("already ready"), again.content)
+  })
+
+  await runCase("refuses an existing target that is on the wrong branch", async () => {
+    const ref = createRun(repo, "wrong branch target")
+    const tools = makeTools(repo)
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "sentinel" })
+    const worker = join(worktrees, ref.runId, "T8")
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T8" })
+    git(worker, ["checkout", "-q", "-b", "detour-branch"])
+
+    const res = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T8" })
+    assert(res.content.includes("refused"), `expected a wrong-branch refusal: ${res.content}`)
+    assert(res.content.includes("detour-branch"), `the refusal must name the actual branch: ${res.content}`)
+    assert(!res.content.includes("worktree ready"), "a mismatched target must never be reported ready")
+
+    // A worker target presented as a verifier is detached-incompatible too.
+    const verifier = join(worktrees, ref.runId, "verifier-T9")
+    await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "worker", taskId: "T9" })
+    git(join(worktrees, ref.runId, "T9"), ["checkout", "-q", "-b", "detour-verifier"])
+    const verifierLike = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role: "verifier", taskId: "T9" })
+    assert(verifierLike.content.includes("worktree ready"), `a verifier has its own target: ${verifierLike.content}`)
+    assert(existsSync(verifier), "verifier target must be distinct from the worker target")
+  })
+
+  await runCase("reserved task ids are refused", async () => {
+    const ref = createRun(repo, "reserved task ids")
+    const tools = makeTools(repo)
+    for (const [role, taskId] of [
+      ["worker", "sentinel"],
+      ["worker", "verifier-T1"],
+      ["verifier", "sentinel"],
+      ["verifier", "verifier-T1"],
+    ]) {
+      const res = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role, taskId })
+      assert(res.content.includes("reserved"), `${role}/${taskId} must be refused as reserved: ${res.content}`)
+    }
+  })
+
+  await runCase("run info ignores a symlinked .meta.json", async () => {
+    const ref = createRun(repo, "meta symlink")
+    const victim = join(base, "victim-meta.json")
+    writeFileSync(victim, JSON.stringify({ rootSessionId: "ses_victim", budgetUsd: 999 }) + "\n")
+    rmSync(join(ref.runDir, ".meta.json"), { force: true })
+    symlinkSync(victim, join(ref.runDir, ".meta.json"))
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerRunTool(editor, { root: repo })
+    const res = await tools.teamwork_run.execute({ action: "info", runId: ref.runId })
+    assert(!res.content.includes("ses_victim"), `a symlinked .meta.json must not be followed: ${res.content}`)
+    assert(!res.content.includes("$999"), `a symlinked budget must not be followed: ${res.content}`)
+    assert(res.content.includes("Budget: $20"), `the default budget must be used: ${res.content}`)
   })
 
   if (failed > 0) {

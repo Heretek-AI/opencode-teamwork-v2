@@ -11,7 +11,8 @@
 // - `runId` goes through `resolveRun`, which validates the id and proves the
 //   run directory is a real child of the canonical data directory.
 // - Peer identity is the raw (trimmed) id, case-sensitive; the inbox filename
-//   is an injective base64url key, so `a/b`, `a-b` and `A/B` never collide.
+//   is a fixed-length lowercase sha256 hex key, so `a/b`, `a-b`, `A/B` and
+//   `! A` / `! [` never collide and a long CJK id cannot exceed NAME_MAX.
 // - `PEERS.md`, the `peers` directory, and inboxes are lstat-checked on both
 //   send and read: a symlink or non-directory is refused, so a peer cannot
 //   redirect a write outside the run.
@@ -19,6 +20,7 @@
 //   capped at 100 peers and a message at 4,000 characters; a read returns at
 //   most the newest 20 messages and only the tail of a large inbox.
 
+import { createHash } from "node:crypto"
 import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs"
 import { join } from "node:path"
 import { resolveRun } from "../run-store.ts"
@@ -31,6 +33,7 @@ const MAX_PEERS = 100
 const MAX_MESSAGE = 4000
 const MAX_OWNED_FILES = 64
 const MAX_INBOX_BYTES = 256 * 1024
+const MAX_PEERS_BYTES = 4 * 1024 * 1024
 const MAX_READ_MESSAGES = 20
 const MAX_PEER_ID = 128
 /**
@@ -60,8 +63,9 @@ function cell(value: unknown, max: number): string {
 /**
  * Validate a peer identifier while preserving it exactly. Identity is the raw
  * (trimmed) string and is case-sensitive: `team/implementer` and
- * `team-implementer` are different peers. Only control characters and length
- * are constrained; encoding is handled separately for the filename.
+ * `team-implementer` are different peers. Control characters, Unicode line /
+ * paragraph separators and unpaired surrogates are refused so the value is safe
+ * to render in a PEERS.md row and to encode into a filename.
  */
 export function peerId(raw: unknown): string {
   if (typeof raw !== "string") throw new Error("peer id must be a string")
@@ -71,21 +75,33 @@ export function peerId(raw: unknown): string {
   // `|` is the PEERS.md column separator and would otherwise be rewritten,
   // collapsing two distinct ids into one table row.
   if (value.includes("|")) throw new Error("peer id contains the reserved '|' character")
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code < 0x20 || code === 0x7f) throw new Error("peer id contains a control character")
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("peer id contains an unpaired surrogate")
+      i += 1
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) throw new Error("peer id contains an unpaired surrogate")
+    // C0, DEL, C1 and U+2028/U+2029 are exactly what clean() would rewrite to a
+    // space; refusing them keeps a peer id injective in the rendered table.
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      throw new Error("peer id contains a control character")
+    }
   }
   return value
 }
 
 /**
- * Injective, filesystem-safe inbox filename for a peer id: base64url of the
- * raw UTF-8 bytes. Distinct ids — including `a/b`, `a-b` and `A/B` — map to
- * distinct names, so two peers can never silently share an inbox. The raw id
- * (not this key) is what PEERS.md and the JSONL records store.
+ * Filesystem-safe inbox key for a peer id: lowercase hex sha256 of the raw
+ * UTF-8 bytes. Fixed length (64 chars, so a 128-character id can never exceed
+ * NAME_MAX), injective across distinct ids (case-sensitive output, so `! A`
+ * and `! [` never share a name), and stable on case-insensitive filesystems.
+ * The raw id (not this key) is what PEERS.md and the JSONL records store.
  */
 export function peerFileId(raw: unknown): string {
-  return Buffer.from(peerId(raw), "utf8").toString("base64url")
+  return createHash("sha256").update(peerId(raw), "utf8").digest("hex")
 }
 
 function parsePeers(content: string): PeerRow[] {
@@ -133,6 +149,7 @@ function readPeerTable(file: string): PeerRow[] {
   const stat = lstatSync(file)
   if (stat.isSymbolicLink()) throw new Error("refused: PEERS.md is a symlink")
   if (!stat.isFile()) throw new Error("refused: PEERS.md is not a regular file")
+  if (stat.size > MAX_PEERS_BYTES) throw new Error("refused: PEERS.md exceeds the size bound")
   return parsePeers(readFileSync(file, "utf8"))
 }
 
@@ -158,12 +175,15 @@ function resolvePeersDir(runDir: string, create: boolean): string {
   return dir
 }
 
-/** True when `inbox` is absent or a real regular file (never a symlink). */
+/** True when `inbox` is absent or a real regular file (never a symlink or a hard link). */
 function assertInboxFile(inbox: string): string | undefined {
   if (!existsSync(inbox)) return undefined
   const stat = lstatSync(inbox)
   if (stat.isSymbolicLink()) return "refused: peer inbox is a symlink"
   if (!stat.isFile()) return "refused: peer inbox is not a regular file"
+  // A hard link points at bytes outside this run's trust boundary; appending
+  // through it would write into the other name as well.
+  if (stat.nlink > 1) return "refused: peer inbox is hard-linked outside the run"
   return undefined
 }
 
