@@ -13,18 +13,19 @@
 // (`team/*-orchestrator`), or `team/optimizer`.
 //
 // The eligibility predicate is a local, explicit allowlist
-// (`BUILDER_IDLE_ROLES`). This module deliberately does NOT import the deleted
-// v0.x `handoff.ts`.
+// (`IDLE_ELIGIBLE_ROLES`). A run directory is active for the 1.0.0 store when
+// `ORIGINAL_REQUEST.md` or `.meta.json` exists as a regular non-symlink file
+// inside it (and `.meta.json` does not mark `status: "done"` / `"closed"`).
+// There is no `state.json` phase check and no handoff-index check in 1.0.0.
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { existsSync, readFileSync } from "node:fs"
+import { lstatSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { clean } from "./text-utils.ts"
 
 /**
  * Maximum number of synthetic continuations admitted per session before letting
- * the session go idle. Resets whenever the session completes a real tool call.
+ * the session go idle. Resets whenever the session shows real tool progress.
  */
 export const MAX_IDLE_NUDGES = 2
 
@@ -33,27 +34,20 @@ export const MAX_IDLE_NUDGES = 2
  * other `team/*` role (read-only leaves, interviewers, `team/sentinel`,
  * `team/*-orchestrator`, `team/optimizer`) is exempt by default.
  */
-export const BUILDER_IDLE_ROLES: readonly string[] = Object.freeze([
+export const IDLE_ELIGIBLE_ROLES: readonly string[] = Object.freeze([
   "team/implementer",
   "team/test-writer",
   "team/optimizer-worker",
   "team/proof-worker",
 ])
 
-const BUILDER_SET = new Set<string>(BUILDER_IDLE_ROLES)
+/** Backwards-compatible alias for the builder/tester idle allowlist. */
+export const BUILDER_IDLE_ROLES: readonly string[] = IDLE_ELIGIBLE_ROLES
+
+const BUILDER_SET = new Set<string>(IDLE_ELIGIBLE_ROLES)
 
 const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
-
-const ACTIVE_PHASES = new Set([
-  "LOAD_SPEC",
-  "WORKTREE_INIT",
-  "DAG_BUILD",
-  "DISPATCH",
-  "SECURITY_AUDIT",
-  "FINAL_VERIFICATION",
-  "MERGE",
-])
 
 /** True only for the four builder/tester roles the idle guard may nudge. */
 export function isIdleEligibleRole(agent: unknown): boolean {
@@ -68,7 +62,6 @@ type TrackedSubagent = {
   agent: string
   description: string
   dispatchedAt: number
-  handoffRecorded: boolean
   idleNudges: number
   stalled: boolean
 }
@@ -83,8 +76,7 @@ type PendingDispatch = {
 
 type SubagentHookDeps = {
   runForSession: (ctx: any, root: string, sessionID: string | undefined) => string | undefined | Promise<string | undefined>
-  readRunPhase?: (runPath: string) => string | undefined
-  hasRecentHandoff?: (runPath: string, agent: string, sinceMs: number, childSessionID?: string) => boolean
+  isActiveRun?: (runPath: string) => boolean
 }
 
 /**
@@ -94,74 +86,71 @@ type SubagentHookDeps = {
  */
 export const trackedSubagents: Map<string, TrackedSubagent> = new Map()
 
-function defaultReadRunPhase(runPath: string): string | undefined {
+/**
+ * `lstat` a candidate run file: `true` only for a regular file reached without
+ * following a symlink. A missing path (`ENOENT`) is simply absent; any other
+ * filesystem error also counts as absent (fail-closed: never nudge on doubt).
+ */
+function isRegularNonSymlinkFile(candidate: string): boolean {
+  let stat: ReturnType<typeof lstatSync> | undefined
   try {
-    const p = join(runPath, "state.json")
-    if (!existsSync(p)) return undefined
-    const parsed = JSON.parse(readFileSync(p, "utf8"))
-    return typeof parsed?.phase === "string" ? parsed.phase : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function parseEntryTimestamp(rawTs: unknown): number {
-  if (typeof rawTs === "string") return Date.parse(rawTs)
-  if (typeof rawTs === "number") return rawTs
-  return Number.NaN
-}
-
-function readHandoffEntries(runPath: string): any[] {
-  const p = join(runPath, "handoffs", "index.json")
-  if (!existsSync(p)) return []
-  const parsed = JSON.parse(readFileSync(p, "utf8"))
-  if (Array.isArray(parsed?.entries)) return parsed.entries
-  if (Array.isArray(parsed?.handoffs)) return parsed.handoffs
-  return []
-}
-
-function entryMatchesChild(entry: any, agent: string, normalizedChildId: string): boolean {
-  if (entry?.agent !== agent) return false
-  if (!normalizedChildId) return true
-  const rawId = entry.agentSessionId
-  const entrySessionId = typeof rawId === "string" ? clean(rawId, 64).trim() : ""
-  return entrySessionId === normalizedChildId
-}
-
-function defaultHasRecentHandoff(
-  runPath: string,
-  agent: string,
-  sinceMs: number,
-  childSessionID?: string,
-): boolean {
-  try {
-    const entries = readHandoffEntries(runPath)
-    const normalizedChildId = childSessionID ? clean(childSessionID, 64).trim() : ""
-    for (const entry of entries) {
-      if (!entryMatchesChild(entry, agent, normalizedChildId)) continue
-      const rawTs = entry.generatedAt ?? entry.recordedAt ?? entry.createdAt ?? entry.timestamp
-      const ts = parseEntryTimestamp(rawTs)
-      // Allow a small clock/ordering slack (5s) in case of coarse timestamps;
-      // entries without a parseable timestamp are treated conservatively as recorded.
-      if (!Number.isFinite(ts) || ts >= sinceMs - 5_000) return true
-    }
+    stat = lstatSync(candidate)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false
     return false
+  }
+  if (!stat) return false
+  return !stat.isSymbolicLink() && stat.isFile()
+}
+
+/** True when `.meta.json` marks the run finished (`status: done/closed`). */
+function metaMarksRunClosed(runPath: string): boolean {
+  let raw: string
+  try {
+    raw = readFileSync(join(runPath, ".meta.json"), "utf8")
+  } catch {
+    return false
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    const status = typeof parsed?.status === "string" ? parsed.status.trim().toLowerCase() : ""
+    return status === "done" || status === "closed"
   } catch {
     return false
   }
 }
 
-function extractResultText(result: any): string {
-  const content = result?.content
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((part: any) => (part?.type === "text" && typeof part.text === "string" ? part.text : ""))
-    .join("")
+/**
+ * 1.0.0 active-run check: the directory holds `ORIGINAL_REQUEST.md` or
+ * `.meta.json` as a regular non-symlink file, and `.meta.json` does not mark
+ * the run `done`/`closed`.
+ */
+export function isActiveRunDir(runPath: string): boolean {
+  if (typeof runPath !== "string" || !runPath) return false
+  if (metaMarksRunClosed(runPath)) return false
+  return (
+    isRegularNonSymlinkFile(join(runPath, "ORIGINAL_REQUEST.md")) ||
+    isRegularNonSymlinkFile(join(runPath, ".meta.json"))
+  )
 }
 
-function isHandoffRecordedResult(result: any): boolean {
-  return extractResultText(result).trim().startsWith("Handoff recorded:")
+/**
+ * True only for real builder progress: a completed tool call that does work or
+ * reports back. `subagent` dispatch bookkeeping never counts (it would mask a
+ * stalled parent that merely spawned a child), read-only/lifecycle
+ * `teamwork_*` queries never count, and `teamwork_peer` counts only for
+ * `action: "send"` (the 1.0.0 report-back channel).
+ */
+function isRealToolProgress(event: any): boolean {
+  if (!event || event.status !== "completed") return false
+  const tool = typeof event.tool === "string" ? event.tool : ""
+  if (!tool || tool === "subagent") return false
+  if (tool === "teamwork_peer") {
+    const action = typeof event.input?.action === "string" ? event.input.action.trim() : ""
+    return action === "send"
+  }
+  if (tool === "teamwork_run" || tool === "teamwork_cost" || tool === "teamwork_worktree") return false
+  return true
 }
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -182,30 +171,12 @@ function extractChildSessionID(event: any): string | undefined {
   return undefined
 }
 
-/** True when the completed handoff tool call was actually persisted. */
-function persistedHandoff(
-  event: any,
-  tracked: TrackedSubagent,
-  sessionID: string,
-  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
-): boolean {
-  if (event.tool !== "teamwork_handoff") return false
-  if (!isHandoffRecordedResult(event?.result)) return false
-  if (!tracked.runPath) return true
-  return hasRecentHandoff(tracked.runPath, tracked.agent, tracked.dispatchedAt, sessionID)
-}
-
-function recordToolProgress(
-  event: any,
-  sessionID: string,
-  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
-): void {
-  if (!sessionID || event?.status !== "completed") return
+function recordToolProgress(event: any, sessionID: string): void {
+  if (!sessionID || !isRealToolProgress(event)) return
   const tracked = trackedSubagents.get(sessionID)
   if (tracked) {
     tracked.idleNudges = 0
     tracked.stalled = false
-    if (persistedHandoff(event, tracked, sessionID, hasRecentHandoff)) tracked.handoffRecorded = true
   }
 }
 
@@ -224,7 +195,6 @@ function upsertTrackedSubagent(info: {
     existing.runPath = info.runPath ?? existing.runPath
     existing.description = info.description || existing.description
     existing.dispatchedAt = info.dispatchedAt
-    existing.handoffRecorded = false
     existing.idleNudges = 0
     existing.stalled = false
     return
@@ -239,7 +209,6 @@ function upsertTrackedSubagent(info: {
       agent: info.agent,
       description: info.description,
       dispatchedAt: info.dispatchedAt,
-      handoffRecorded: false,
       idleNudges: 0,
       stalled: false,
     },
@@ -264,7 +233,7 @@ async function resolveActiveRunPath(
   sessionID: string,
   tracked: TrackedSubagent | undefined,
   deps: SubagentHookDeps,
-  readRunPhase: (runPath: string) => string | undefined,
+  isActiveRun: (runPath: string) => boolean,
 ): Promise<string | undefined> {
   let runPath = tracked?.runPath
   if (!runPath) {
@@ -273,23 +242,15 @@ async function resolveActiveRunPath(
     } catch {}
   }
   if (!runPath) return undefined
-  const phase = readRunPhase(runPath)
-  if (!phase || !ACTIVE_PHASES.has(phase.toUpperCase())) return undefined
+  if (!isActiveRun(runPath)) return undefined
   return runPath
 }
 
 async function handleTrackedChildIdle(
   ctx: any,
   sessionID: string,
-  runPath: string,
   tracked: TrackedSubagent,
-  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
 ): Promise<void> {
-  if (tracked.handoffRecorded || hasRecentHandoff(runPath, tracked.agent, tracked.dispatchedAt, sessionID)) {
-    tracked.handoffRecorded = true
-    tracked.stalled = false
-    return
-  }
   if (tracked.idleNudges >= MAX_IDLE_NUDGES) {
     tracked.stalled = true
     return
@@ -313,11 +274,11 @@ async function handleTrackedChildIdle(
  * Registers OpenCode V2.4.x `subagent` tool hooks (`execute.before` /
  * `execute.after`) and the `experimental.idle` anti-pause guardrail.
  *
- * Scoped strictly to `team/*` agents during an active Teamwork run so normal
- * `build`/`plan` sessions are completely untouched. The idle guard nudges
- * ONLY the `BUILDER_IDLE_ROLES` allowlist; coordinators (`team/sentinel`,
- * `team/*-orchestrator`, `team/optimizer`) and read-only roles are never
- * nudged.
+ * Scoped strictly to `team/*` agents during an active 1.0.0 Teamwork run so
+ * normal `build`/`plan` sessions are completely untouched. The idle guard
+ * nudges ONLY the `IDLE_ELIGIBLE_ROLES` allowlist; coordinators
+ * (`team/sentinel`, `team/*-orchestrator`, `team/optimizer`) and read-only
+ * roles are never nudged.
  */
 export async function registerSubagentAndIdleHooks(
   ctx: any,
@@ -328,8 +289,7 @@ export async function registerSubagentAndIdleHooks(
 }> {
   const pendingDispatches = new Map<string, PendingDispatch>()
 
-  const readRunPhase = deps.readRunPhase ?? defaultReadRunPhase
-  const hasRecentHandoff = deps.hasRecentHandoff ?? defaultHasRecentHandoff
+  const isActiveRun = deps.isActiveRun ?? isActiveRunDir
 
   if (typeof ctx?.tool?.hook === "function") {
     await ctx.tool.hook("execute.before", (event: any) => {
@@ -366,7 +326,7 @@ export async function registerSubagentAndIdleHooks(
 
     await ctx.tool.hook("execute.after", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-      recordToolProgress(event, sessionID, hasRecentHandoff)
+      recordToolProgress(event, sessionID)
 
       if (event?.tool !== "subagent") return
       const callId = typeof event?.id === "string" ? event.id : undefined
@@ -414,11 +374,11 @@ export async function registerSubagentAndIdleHooks(
       const agent = await resolveTeamAgent(ctx, sessionID, tracked)
       if (!isIdleEligibleRole(agent)) return
 
-      const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, readRunPhase)
+      const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, isActiveRun)
       if (!runPath) return
 
       if (tracked) {
-        await handleTrackedChildIdle(ctx, sessionID, runPath, tracked, hasRecentHandoff)
+        await handleTrackedChildIdle(ctx, sessionID, tracked)
       }
     })
   }

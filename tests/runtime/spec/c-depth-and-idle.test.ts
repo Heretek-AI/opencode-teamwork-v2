@@ -8,7 +8,7 @@
 import { expect, test } from "bun:test"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { Effect } from "effect"
 import { createProject } from "../harness/project"
 import { loadHost } from "../harness/load"
@@ -63,9 +63,8 @@ test("C depth-and-idle: 2-level dispatch succeeds, L3 refused, idle nudges only 
     const runId = (init.content.match(/Initialized run (\S+) at (\S+)/) ?? [])[1]
     const runDir = (init.content.match(/Initialized run (\S+) at (\S+)/) ?? [])[2]
     expect(typeof runId).toBe("string")
-    // Coordinator checkpoint: the idle guard only nudges inside an active run
-    // phase (docs/ARTIFACTS.md: state.json is the coordinator checkpoint).
-    writeFileSync(join(runDir, "state.json"), JSON.stringify({ phase: "DISPATCH" }, null, 2) + "\n")
+    // Coordinator checkpoint: the idle guard only nudges inside an active
+    // 1.0.0 run (ORIGINAL_REQUEST.md + .meta.json written by init).
 
     const tools = await openLocationTools(loaded, project.root)
 
