@@ -145,10 +145,10 @@ jobs:
           git fetch --tags --force
           node scripts/check-release-tag.mjs
 
-      # T4 note (retired with the 0.21.x packed-tarball suite): the 1.0.0
-      # contract is covered by `npm test` above plus the `runtime-l1` job in
-      # CI. A packed-install smoke test has no surviving script and is not
-      # run here.
+      # T4 note: the packed-install smoke test (`e2e/packed-l2.test.ts`)
+      # runs in CI (`pack-t4`) against the packed tarball, so it is not
+      # repeated here. The 1.0.0 contract in this job is `npm test` above
+      # plus the release tarball build below.
 
       # Build the exact artifact the privileged job will publish. The tests
       # above can modify the worktree; `publish` re-packs a clean checkout with

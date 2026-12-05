@@ -126,7 +126,7 @@ bun run test                              # L1-L3 against the real OpenCode 2.4.
 - Never claim that a prompt proves an observation, that CI proves code
   correctness, or that containment prevents a same-UID writer.
 - The honest boundaries are documented in `SECURITY.md`, `docs/GUARDRAILS.md`
-  and ADRs 0004/0009/0020/0021.
+  and ADRs 0004/0020/0021.
 
 ## Where things live
 

@@ -79,8 +79,9 @@ so the model-facing id is `teamwork_<name>`, and each input is wrapped in
 
 Task lifecycle, rounds and verdicts are no longer engine fields. Work state is
 the artifacts a route writes (`SPEC.md`, `PEERS.md`, `GATE_RESULT.md`, peer
-inboxes) plus the agents' own conversation. Claims remain only to keep two
-workers out of the same worktree; they are not a task DAG.
+inboxes) plus the agents' own conversation. The `0.21.x` claim protocol is
+retired: worktree isolation is advisory via `PEERS.md` ownership, not a lock,
+and there is no task DAG in the engine.
 
 ## 3. Consequences
 
