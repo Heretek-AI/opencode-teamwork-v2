@@ -92,7 +92,13 @@ function normSep(p: string): string {
 function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
-  if (process.platform === "win32") return x.toLowerCase() === y.toLowerCase()
+  if (process.platform === "win32") {
+    try {
+      return realpathSync(x).toLowerCase() === realpathSync(y).toLowerCase()
+    } catch {
+      return x.toLowerCase() === y.toLowerCase()
+    }
+  }
   return x === y
 }
 

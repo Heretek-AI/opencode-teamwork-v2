@@ -61,6 +61,7 @@ function makeEnv(overrides = {}) {
     process.platform === "win32"
       ? String.raw`C:\Windows\system32;C:\Windows;C:\Program Files\nodejs`
       : "/usr/local/bin:/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin"
+  const childPath = [fakebin, systemPath].join(sep) // NOSONAR S4036: fakebin is a mkdtemp dir (0700, same-user) holding only the stub; systemPath is fixed; never the parent PATH
   return {
     env: {
       ...process.env,
@@ -68,7 +69,7 @@ function makeEnv(overrides = {}) {
       XDG_CONFIG_HOME: xdgConfig,
       XDG_DATA_HOME: xdgData,
       TEAMWORK_WORKTREES_DIR: worktrees,
-      PATH: [fakebin, systemPath].join(sep),
+      PATH: childPath,
       OPENCODE_TEAMWORK_CONFIG: "",
       OPENCODE_CONFIG_DIR: "",
       NO_COLOR: "1",

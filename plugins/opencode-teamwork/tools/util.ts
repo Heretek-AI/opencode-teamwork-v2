@@ -30,11 +30,23 @@ function normSep(p: string): string {
   return sep === "\\" ? p.replaceAll("/", "\\") : p
 }
 
-/** Windows case/separator-insensitive equality (git `/` vs Node `\`, 8.3 names). */
+/**
+ * True when two paths denote the same location. On Windows both sides are
+ * canonicalized with realpath first: git prints `/` paths while Node
+ * realpaths use `\`, and temp dirs carry 8.3 short names (`RUNNER~1`) that
+ * only realpath expands to the long form. Falls back to normalized lexical
+ * comparison when a path cannot be resolved.
+ */
 export function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
-  if (process.platform === "win32") return x.toLowerCase() === y.toLowerCase()
+  if (process.platform === "win32") {
+    try {
+      return realpathSync(x).toLowerCase() === realpathSync(y).toLowerCase()
+    } catch {
+      return x.toLowerCase() === y.toLowerCase()
+    }
+  }
   return x === y
 }
 
