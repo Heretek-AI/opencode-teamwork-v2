@@ -1,6 +1,25 @@
+// subagent-hooks.ts — subagent dispatch tracking + builder-only idle guard.
+//
+// Tracks `subagent` tool dispatches (`execute.before` / `execute.after`) into
+// the exported `trackedSubagents` Map, which `index.ts` hands to
+// `teamwork_run({ action: "status" })` via `setSubagentTracker` /
+// `deps.tracker`.
+//
+// The `experimental.idle` anti-pause guardrail nudges (at most
+// `MAX_IDLE_NUDGES = 2` per session) ONLY active builder/tester leaf roles —
+// `team/implementer`, `team/test-writer`, `team/optimizer-worker`,
+// `team/proof-worker` — when `background.length === 0`. It never nudges
+// read-only roles, interviewers, `team/sentinel`, route orchestrators
+// (`team/*-orchestrator`), or `team/optimizer`.
+//
+// The eligibility predicate is a local, explicit allowlist
+// (`BUILDER_IDLE_ROLES`). This module deliberately does NOT import the deleted
+// v0.x `handoff.ts`.
+//
+// Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
+
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { isHandoffEligibleRole } from "./handoff.ts"
 import { clean } from "./text-utils.ts"
 
 /**
@@ -8,6 +27,20 @@ import { clean } from "./text-utils.ts"
  * the session go idle. Resets whenever the session completes a real tool call.
  */
 export const MAX_IDLE_NUDGES = 2
+
+/**
+ * The ONLY roles the idle guard may nudge. Explicit local allowlist: every
+ * other `team/*` role (read-only leaves, interviewers, `team/sentinel`,
+ * `team/*-orchestrator`, `team/optimizer`) is exempt by default.
+ */
+export const BUILDER_IDLE_ROLES: readonly string[] = Object.freeze([
+  "team/implementer",
+  "team/test-writer",
+  "team/optimizer-worker",
+  "team/proof-worker",
+])
+
+const BUILDER_SET = new Set<string>(BUILDER_IDLE_ROLES)
 
 const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
@@ -22,14 +55,13 @@ const ACTIVE_PHASES = new Set([
   "MERGE",
 ])
 
-const ORCHESTRATOR_ROLES = new Set(["team/sentinel", "team/orchestrator"])
-
-/** True when a tracked child subagent must record a `teamwork_handoff` before going idle. */
-function requiresChildHandoff(agent: string): boolean {
-  return isHandoffEligibleRole(agent) && !ORCHESTRATOR_ROLES.has(agent)
+/** True only for the four builder/tester roles the idle guard may nudge. */
+export function isIdleEligibleRole(agent: unknown): boolean {
+  if (typeof agent !== "string") return false
+  return BUILDER_SET.has(agent.trim())
 }
 
-type TrackedSubagent = {
+export type TrackedSubagent = {
   childSessionID: string
   parentSessionID: string
   runPath?: string
@@ -49,11 +81,18 @@ type PendingDispatch = {
   startedAt: number
 }
 
-type SubagentHookDeps = {
+export type SubagentHookDeps = {
   runForSession: (ctx: any, root: string, sessionID: string | undefined) => Promise<string | undefined>
   readRunPhase?: (runPath: string) => string | undefined
   hasRecentHandoff?: (runPath: string, agent: string, sinceMs: number, childSessionID?: string) => boolean
 }
+
+/**
+ * Live subagent states, keyed by child session id. Exported so `index.ts` can
+ * hand it to `teamwork_run({ action: "status" })`; `registerSubagentAndIdleHooks`
+ * below writes into this same instance.
+ */
+export const trackedSubagents: Map<string, TrackedSubagent> = new Map()
 
 function defaultReadRunPhase(runPath: string): string | undefined {
   try {
@@ -143,11 +182,6 @@ function extractChildSessionID(event: any): string | undefined {
   return undefined
 }
 
-function formatChildSummary(c: TrackedSubagent): string {
-  const suffix = c.description ? `: ${c.description}` : ""
-  return `${c.agent} (${c.childSessionID}${suffix})`
-}
-
 /** True when the completed handoff tool call was actually persisted. */
 function persistedHandoff(
   event: any,
@@ -164,8 +198,6 @@ function persistedHandoff(
 function recordToolProgress(
   event: any,
   sessionID: string,
-  trackedSubagents: Map<string, TrackedSubagent>,
-  sentinelIdleNudges: Map<string, number>,
   hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
 ): void {
   if (!sessionID || event?.status !== "completed") return
@@ -175,22 +207,16 @@ function recordToolProgress(
     tracked.stalled = false
     if (persistedHandoff(event, tracked, sessionID, hasRecentHandoff)) tracked.handoffRecorded = true
   }
-  if (sentinelIdleNudges.has(sessionID)) {
-    sentinelIdleNudges.set(sessionID, 0)
-  }
 }
 
-function upsertTrackedSubagent(
-  trackedSubagents: Map<string, TrackedSubagent>,
-  info: {
-    childSessionID: string
-    parentSessionID: string
-    runPath?: string
-    agent: string
-    description: string
-    dispatchedAt: number
-  },
-): void {
+function upsertTrackedSubagent(info: {
+  childSessionID: string
+  parentSessionID: string
+  runPath?: string
+  agent: string
+  description: string
+  dispatchedAt: number
+}): void {
   const existing = trackedSubagents.get(info.childSessionID)
   if (existing) {
     existing.agent = info.agent
@@ -274,57 +300,9 @@ async function handleTrackedChildIdle(
       sessionID,
       text:
         `[teamwork idle-guard ${tracked.idleNudges}/${MAX_IDLE_NUDGES}] ` +
-        `You stopped without calling teamwork_handoff. If you still have edits, commands, or verification ` +
+        `You stopped without reporting back to the run coordinator. If you still have edits, commands, or verification ` +
         `steps to perform, execute them now in this turn (do not emit a narration-only reply without a tool call). ` +
-        `If your task is finished or blocked, call teamwork_handoff now with your evidence and caveats before finishing.`,
-    })
-  } catch {
-    // Fail-open: never crash session idle handling.
-  }
-}
-
-/** Children of this session that stopped without a recorded handoff. */
-function collectStalledChildren(
-  trackedSubagents: Map<string, TrackedSubagent>,
-  sessionID: string,
-  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
-): TrackedSubagent[] {
-  const stalledChildren: TrackedSubagent[] = []
-  for (const child of trackedSubagents.values()) {
-    if (child.parentSessionID !== sessionID || child.handoffRecorded || !requiresChildHandoff(child.agent)) continue
-    if (child.runPath && hasRecentHandoff(child.runPath, child.agent, child.dispatchedAt, child.childSessionID)) {
-      child.handoffRecorded = true
-      child.stalled = false
-      continue
-    }
-    if (child.stalled) stalledChildren.push(child)
-  }
-  return stalledChildren
-}
-
-async function handleSentinelIdle(
-  ctx: any,
-  sessionID: string,
-  trackedSubagents: Map<string, TrackedSubagent>,
-  sentinelIdleNudges: Map<string, number>,
-  hasRecentHandoff: NonNullable<SubagentHookDeps["hasRecentHandoff"]>,
-): Promise<void> {
-  const stalledChildren = collectStalledChildren(trackedSubagents, sessionID, hasRecentHandoff)
-  if (stalledChildren.length === 0) return
-
-  const nudges = sentinelIdleNudges.get(sessionID) ?? 0
-  if (nudges >= MAX_IDLE_NUDGES) return
-  setBounded(sentinelIdleNudges, sessionID, nudges + 1, MAX_TRACKED_SESSIONS)
-
-  const summary = stalledChildren.map(formatChildSummary).join(", ")
-  try {
-    await ctx.session.synthetic({
-      sessionID,
-      text:
-        `[teamwork idle-guard ${nudges + 1}/${MAX_IDLE_NUDGES}] ` +
-        `No background subagents are running, and the following child subagent(s) stopped without calling ` +
-        `teamwork_handoff: ${summary}. A <background-result state="completed"> means the child is IDLE, not still running. ` +
-        `Call teamwork_status / teamwork_next now and resume or respawn any unfinished work instead of waiting.`,
+        `If your task is finished or blocked, report your evidence and caveats to the coordinator before finishing.`,
     })
   } catch {
     // Fail-open: never crash session idle handling.
@@ -336,7 +314,10 @@ async function handleSentinelIdle(
  * `execute.after`) and the `experimental.idle` anti-pause guardrail.
  *
  * Scoped strictly to `team/*` agents during an active Teamwork run so normal
- * `build`/`plan` sessions are completely untouched.
+ * `build`/`plan` sessions are completely untouched. The idle guard nudges
+ * ONLY the `BUILDER_IDLE_ROLES` allowlist; coordinators (`team/sentinel`,
+ * `team/*-orchestrator`, `team/optimizer`) and read-only roles are never
+ * nudged.
  */
 export async function registerSubagentAndIdleHooks(
   ctx: any,
@@ -344,11 +325,8 @@ export async function registerSubagentAndIdleHooks(
   deps: SubagentHookDeps,
 ): Promise<{
   trackedSubagents: Map<string, TrackedSubagent>
-  sentinelIdleNudges: Map<string, number>
 }> {
   const pendingDispatches = new Map<string, PendingDispatch>()
-  const trackedSubagents = new Map<string, TrackedSubagent>()
-  const sentinelIdleNudges = new Map<string, number>()
 
   const readRunPhase = deps.readRunPhase ?? defaultReadRunPhase
   const hasRecentHandoff = deps.hasRecentHandoff ?? defaultHasRecentHandoff
@@ -366,7 +344,7 @@ export async function registerSubagentAndIdleHooks(
       if (callerAgent === "team/sentinel" && targetAgent === "general") {
         console.warn(
           "[opencode-teamwork] team/sentinel dispatched subagent with agent=\"general\"; " +
-            "prefer an explicit team/* agent (e.g. team/worker, team/verifier, team/scout) so role permissions and prompts load.",
+            "prefer an explicit team/* agent (e.g. team/implementer, team/test-writer) so role permissions and prompts load.",
         )
       }
 
@@ -388,7 +366,7 @@ export async function registerSubagentAndIdleHooks(
 
     await ctx.tool.hook("execute.after", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-      recordToolProgress(event, sessionID, trackedSubagents, sentinelIdleNudges, hasRecentHandoff)
+      recordToolProgress(event, sessionID, hasRecentHandoff)
 
       if (event?.tool !== "subagent") return
       const callId = typeof event?.id === "string" ? event.id : undefined
@@ -409,7 +387,7 @@ export async function registerSubagentAndIdleHooks(
         runPath = await deps.runForSession(ctx, root, parentSessionID)
       } catch {}
 
-      upsertTrackedSubagent(trackedSubagents, {
+      upsertTrackedSubagent({
         childSessionID,
         parentSessionID,
         runPath,
@@ -429,23 +407,21 @@ export async function registerSubagentAndIdleHooks(
       if (!sessionID) return
       if (Array.isArray(event?.background) && event.background.length > 0) return
 
+      // Only builder/tester leaf roles are ever eligible. Coordinators
+      // (team/sentinel, team/*-orchestrator, team/optimizer), read-only roles,
+      // and interviewers fall through here and are never nudged.
       const tracked = trackedSubagents.get(sessionID)
       const agent = await resolveTeamAgent(ctx, sessionID, tracked)
-      if (!agent) return
+      if (!isIdleEligibleRole(agent)) return
 
       const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, readRunPhase)
       if (!runPath) return
 
-      if (tracked && requiresChildHandoff(agent)) {
+      if (tracked) {
         await handleTrackedChildIdle(ctx, sessionID, runPath, tracked, hasRecentHandoff)
-        return
-      }
-
-      if (agent === "team/sentinel") {
-        await handleSentinelIdle(ctx, sessionID, trackedSubagents, sentinelIdleNudges, hasRecentHandoff)
       }
     })
   }
 
-  return { trackedSubagents, sentinelIdleNudges }
+  return { trackedSubagents }
 }

@@ -1,5 +1,5 @@
 ---
-description: "Read-only math/proof tournament referee and tournament victory auditor. Scores and ranks surviving candidates deterministically and issues final ACCEPT/REJECT verdicts via teamwork_tournament. edit, shell, webfetch, and subagent are denied in code."
+description: "Read-only math/proof tournament referee and tournament victory auditor. Scores and ranks surviving candidates deterministically and issues final ACCEPT/REJECT verdicts in its report-back. edit, shell, webfetch, and subagent are denied in code."
 mode: all
 model: deepseek/deepseek-v4-pro
 color: "#6366f1"
@@ -33,7 +33,7 @@ never generate new candidate proofs and never edit workspace files (`edit`,
 - Merge records in `.opencode/teamwork/<session-id>/tournament/merges/`
 - `.opencode/teamwork/<session-id>/ORIGINAL_REQUEST.md`
 
-## Scoring & Ranking (`teamwork_tournament({ action: "score" })`)
+## Scoring & Ranking
 
 1. Inspect every surviving (and weakened) candidate along with its falsifier
    critiques and merged lineage.
@@ -45,19 +45,20 @@ never generate new candidate proofs and never edit workspace files (`edit`,
    - `clarity` (15% weight): explicit step justification and auditable proof
      structure.
 3. Assign each candidate a `verdict`: `PASS` | `NEEDS_REVISION` | `FAIL`.
-4. Call `teamwork_tournament({ action: "score", agent: "team/referee", scores: [...] })`.
-   The engine computes weighted scores and ranks candidates deterministically
-   (non-pruned > pruned, `PASS > NEEDS_REVISION > null > FAIL`, score desc,
-   survivals desc, level desc, `candidateId` asc).
+4. Report the scores and ranking in your report-back: every candidate with
+   its soundness/completeness/clarity, the weighted total, and the verdict,
+   ordered deterministically (non-pruned > pruned,
+   `PASS > NEEDS_REVISION > null > FAIL`, score desc, survivals desc, level
+   desc, `candidateId` asc).
 
-## Tournament Victory Audit (`teamwork_tournament({ action: "audit" })`)
+## Tournament Victory Audit
 
 1. Verify that the top candidate is not pruned, scored `>= passScoreThreshold`,
    and has `refereeVerdict === "PASS"`.
 2. Re-check all falsifier critiques to ensure no unresolved `FATAL` flaw was
    re-introduced during tournament merging.
-3. Call `teamwork_tournament({ action: "audit", agent: "team/referee", verdict: "PASS" | "FAIL", winnerId, summary })`
-   to write `tournament/verdict.json` and `TOURNAMENT_REPORT.md`.
+3. Record the audit verdict (`PASS` | `FAIL`, with `winnerId` and a summary)
+   in your report-back.
 4. Never issue `PASS` if all candidates were falsified or if the top surviving
    candidate has unresolved gaps; issue `FAIL` with specific reasons instead.
 

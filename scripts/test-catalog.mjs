@@ -1,83 +1,63 @@
-// test-catalog — the tool contract the model actually sees.
+// test-catalog — the 1.0.0 tool contract the model actually sees.
 //
 // OpenCode's effective tool id is
 //   options.namespace ? namespace + "_" + name : name
 // (packages/core/src/tool/runtime.ts). A registration that forgets
-// options.namespace is called `plan`, `next`, … while every prompt calls
-// `teamwork_plan`, `teamwork_next`, …; nothing else in the suite would notice.
+// options.namespace is called `run`, `peer`, … while every prompt calls
+// `teamwork_run`, `teamwork_peer`, …; nothing else in the suite would notice.
 //
-// This test registers the real tool set through the same effective-name shim
-// the other tests use and asserts:
-//   * exactly EXPECTED_TOOLS teamwork_* ids, no bare-name registration;
+// This test registers the real 1.0.0 tool set through the same effective-name
+// shim the other tests use and asserts:
+//   * exactly the 4 bridge teamwork_* ids, no bare-name registration;
 //   * options.namespace === "teamwork" and options.codemode === false;
 //   * every input schema is the strict Standard-Schema wrapper (ADR 0019), its
 //     model-facing JSON Schema is still an object schema, and every keyword it
 //     uses is in the validator's supported set;
-//   * every teamwork_* token referenced by agents/team/**/*.md and the command
-//     templates resolves to a registered id (path literals such as
-//     ~/teamwork_projects are not tool references).
+//   * every teamwork_* token referenced by the remaining agents/team/**/*.md
+//     and the single command template resolves to a registered id;
+//   * the permission hook's `resources` contract: a resource object carries a
+//     single path key, and a multi-key object is validated on EVERY path-like
+//     value (an outside path is denied, never silently widened by a legit
+//     first key).
 //
 // It also pins the version contract: the root and vendored plugin versions stay
 // in lockstep and the optional @opencode/plugin peer is declared.
 
-import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
+import { registerRunTool } from "../plugins/opencode-teamwork/tools/run.ts"
+import { registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
+import { registerWorktreeTool } from "../plugins/opencode-teamwork/tools/worktree.ts"
+import { registerCostTool } from "../plugins/opencode-teamwork/tools/cost.ts"
+import { registerPermissionHooks } from "../plugins/opencode-teamwork/permissions.ts"
+import { createRun } from "../plugins/opencode-teamwork/run-store.ts"
 import { COMMANDS } from "../plugins/opencode-teamwork/index.ts"
 import { SUPPORTED_KEYWORDS, isStrictInput, strictInput } from "../plugins/opencode-teamwork/tool-schema.mjs"
 import { effectiveToolName } from "./tool-registry.mjs"
 import { compareStrings as cmp } from "./test-helpers.mjs"
-import { readdirSync, readFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import assert from "node:assert"
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url))
 
-// The real registrations, listed explicitly so an accidental removal or a new
-// tool both fail until the contract (and the prompt references) are updated.
-const EXPECTED_TOOLS = [
-  "teamwork_budget",
-  "teamwork_cost",
-  "teamwork_document_record",
-  "teamwork_document_triage",
-  "teamwork_document_visual_audit",
-  "teamwork_evidence",
-  "teamwork_final_verify",
-  "teamwork_handoff",
-  "teamwork_lemma_formalize",
-  "teamwork_lemma_node",
-  "teamwork_lemma_probe",
-  "teamwork_lemma_verify",
-  "teamwork_next",
-  "teamwork_pitfall",
-  "teamwork_plan",
-  "teamwork_preflight",
-  "teamwork_recover",
-  "teamwork_report",
-  "teamwork_resume",
-  "teamwork_route",
-  "teamwork_security_audit",
-  "teamwork_status",
-  "teamwork_task_update",
-  "teamwork_tournament",
-  "teamwork_victory_audit",
-  "teamwork_wave_record",
-  "teamwork_worktree",
-]
+// The 1.0.0 gap-bridge tools, listed explicitly so an accidental removal or a
+// new tool both fail until the contract (and the prompt references) are updated.
+const EXPECTED_TOOLS = ["teamwork_run", "teamwork_peer", "teamwork_worktree", "teamwork_cost"]
 
 const registered = new Map()
-await registerTeamworkTools(
-  {
-    tool: {
-      transform: async (cb) => {
-        await cb({
-          namespace: () => {},
-          add: (tool) => registered.set(effectiveToolName(tool), tool),
-        })
-      },
-    },
-  },
-  ROOT,
-)
+{
+  // Exactly the 4 tools, registered in one transform with the shared editor —
+  // the same shape `index.ts` uses.
+  const editor = {
+    namespace: () => {},
+    add: (tool) => registered.set(effectiveToolName(tool), tool),
+  }
+  registerRunTool(editor, { root: ROOT })
+  registerPeerTool(editor, { root: ROOT })
+  registerWorktreeTool(editor, { root: ROOT })
+  registerCostTool(editor, { root: ROOT, ctx: undefined })
+}
 
 const ids = [...registered.keys()].sort(cmp)
 assert.deepStrictEqual(
@@ -85,6 +65,11 @@ assert.deepStrictEqual(
   [...EXPECTED_TOOLS].sort(cmp),
   `the registered teamwork_* ids drifted.\nregistered: ${ids.join(", ")}\nexpected:   ${[...EXPECTED_TOOLS].sort(cmp).join(", ")}`,
 )
+
+// Exactly one slash command: /teamwork.
+assert.equal(COMMANDS.length, 1, `expected exactly 1 command, found ${COMMANDS.length}`)
+assert.equal(COMMANDS[0].name, "teamwork", `the single command must be /teamwork`)
+assert.match(COMMANDS[0].template, /\$ARGUMENTS/, "/teamwork must consume $ARGUMENTS")
 
 // The validator enforces exactly this subset; a schema using anything else
 // must fail registration rather than be silently under-validated. Walk the
@@ -137,20 +122,6 @@ for (const [label, candidate, pattern] of [
   assert(refused, `strictInput must refuse unsupported construct (${label})`)
 }
 
-// Verify anyOf branch-specific diagnostics on the live teamwork_document_record tool.
-{
-  const docTool = registered.get("teamwork_document_record")
-  const bad = docTool.input["~standard"].validate({
-    stage: "segment_analysis",
-    summary: "ok",
-    findings: [{ id: "F1", bogus: true }],
-  })
-  assert(Array.isArray(bad.issues) && bad.issues.length === 1, "teamwork_document_record must reject bad anyOf item")
-  assert.match(bad.issues[0].message, /branch 0 \(string\)/)
-  assert.match(bad.issues[0].message, /branch 1 \(object\): bogus: unknown property/)
-}
-
-
 function markdownFiles(dir) {
   const files = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -172,6 +143,8 @@ function toolTokens(text) {
   return tokens
 }
 
+// Only the 1.0.0 roster agents and the single command template are scanned:
+// the v0.x engine prompts were deleted in M5.
 const sources = [
   ...markdownFiles(join(ROOT, "agents", "team")).map((file) => ({
     label: file.slice(ROOT.length),
@@ -190,6 +163,50 @@ for (const source of sources) {
 assert(referenced.size > 0, "the prompts must reference at least one teamwork_* tool")
 for (const [token, label] of referenced) {
   assert(EXPECTED_TOOLS.includes(token), `${label} references ${token}, but no such tool is registered`)
+}
+
+// Permission-event `resources` contract: one path key per resource object, and
+// a multi-key object validates EVERY path-like value — an outside path is
+// denied rather than silently widened by a legitimate first key.
+{
+  const xdg = mkdtempSync(join(tmpdir(), "teamwork-catalog-xdg-"))
+  const prevXdg = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = xdg
+  try {
+    const fakeRoot = mkdtempSync(join(tmpdir(), "teamwork-catalog-root-"))
+    const ref = createRun(fakeRoot, "catalog resources contract")
+    const seen = []
+    await registerPermissionHooks({ permission: { hook: (name, fn) => seen.push({ name, fn }) } }, () => [
+      ref.runDir,
+    ])
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].name, "evaluate")
+    const evaluate = async (agent, action, resources) => {
+      const ev = { sessionID: "ses_catalog", agent, action, resources }
+      await seen[0].fn(ev)
+      return ev
+    }
+
+    const legit = join(ref.runDir, "SPEC.md")
+    const alsoLegit = join(ref.runDir, "TARGET_SPEC.json")
+    const outside = join(fakeRoot, "evil.txt")
+
+    const single = await evaluate("team/spec-miner", "edit", [legit])
+    assert.notEqual(single.effect, "deny", "a single legitimate path key must be allowed")
+
+    const mixed = await evaluate("team/spec-miner", "edit", [{ path: legit, uri: outside }])
+    assert.equal(mixed.effect, "deny", "a multi-key object with an outside path must be denied")
+
+    const mixedReversed = await evaluate("team/spec-miner", "edit", [{ path: outside, uri: legit }])
+    assert.equal(mixedReversed.effect, "deny", "key order must not smuggle an outside path past the guard")
+
+    const bothLegit = await evaluate("team/spec-miner", "edit", [{ path: legit, uri: alsoLegit }])
+    assert.notEqual(bothLegit.effect, "deny", "a multi-key object with every path inside the run dir is allowed")
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = prevXdg
+    rmSync(xdg, { recursive: true, force: true })
+  }
 }
 
 const rootPackage = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
@@ -214,5 +231,5 @@ assert(
 )
 
 console.log(
-  `✓ test-catalog passed: ${ids.length} teamwork_* tools, namespace/codemode/strict-input contract, ${referenced.size} prompt token(s) all resolve, version ${rootPackage.version}`,
+  `✓ test-catalog passed: ${ids.length} teamwork_* tools, namespace/codemode/strict-input contract, ${referenced.size} prompt token(s) all resolve, resources contract pinned, version ${rootPackage.version}`,
 )

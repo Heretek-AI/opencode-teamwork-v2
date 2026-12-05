@@ -7,7 +7,10 @@ import { createHash } from "node:crypto"
 import { writeFileSync } from "node:fs"
 import { resolve, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
-import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
+import { registerRunTool } from "../plugins/opencode-teamwork/tools/run.ts"
+import { registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
+import { registerWorktreeTool } from "../plugins/opencode-teamwork/tools/worktree.ts"
+import { registerCostTool } from "../plugins/opencode-teamwork/tools/cost.ts"
 import { COMMANDS } from "../plugins/opencode-teamwork/index.ts"
 import { effectiveToolName } from "./tool-registry.mjs"
 import { compareStrings } from "./test-helpers.mjs"
@@ -19,31 +22,26 @@ function sha256(obj) {
 }
 
 const tools = []
-await registerTeamworkTools(
-  {
-    tool: {
-      transform: async (cb) => {
-        await cb({
-          namespace: () => {},
-          add: (tool) => {
-            const schema = tool.input?.["~standard"]?.jsonSchema?.input?.({ target: "draft-2020-12" }) ?? tool.input
-            tools.push({
-              id: effectiveToolName(tool),
-              name: tool.name,
-              namespace: tool.options?.namespace ?? null,
-              codemode: tool.options?.codemode ?? null,
-              required: Array.isArray(schema?.required)
-                ? [...schema.required].sort(compareStrings)
-                : [],
-              schemaDigest: sha256(schema ?? {}),
-            })
-          },
-        })
-      },
+{
+  const editor = {
+    namespace: () => {},
+    add: (tool) => {
+      const schema = tool.input?.["~standard"]?.jsonSchema?.input?.({ target: "draft-2020-12" }) ?? tool.input
+      tools.push({
+        id: effectiveToolName(tool),
+        name: tool.name,
+        namespace: tool.options?.namespace ?? null,
+        codemode: tool.options?.codemode ?? null,
+        required: Array.isArray(schema?.required) ? [...schema.required].sort(compareStrings) : [],
+        schemaDigest: sha256(schema ?? {}),
+      })
     },
-  },
-  ROOT,
-)
+  }
+  registerRunTool(editor, { root: ROOT })
+  registerPeerTool(editor, { root: ROOT })
+  registerWorktreeTool(editor, { root: ROOT })
+  registerCostTool(editor, { root: ROOT, ctx: undefined })
+}
 tools.sort((a, b) => compareStrings(a.id, b.id))
 
 const commands = COMMANDS.map((c) => c.name).sort(compareStrings)
