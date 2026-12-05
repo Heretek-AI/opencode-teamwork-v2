@@ -419,6 +419,59 @@ try {
   assert(!("team/no-such-agent" in unkMap.models), "unknown agent id must not be persisted")
   console.log("✓ unknown commands are sanitized; doctor --json has configDir; unknown --model ids warn+skip")
 
+  // ==========================================
+  // Part 11: R2 falsifier regressions — --model values validated,
+  // bidi echo stripped, fractional depth warns
+  // ==========================================
+  console.log("Testing --model validation, bidi echo, fractional depth...")
+  // Bogus --model value warns and writes nothing (no teamwork.json entry,
+  // no frontmatter change).
+  {
+    const cfg = makeTemp("teamwork-cli-badmodel-")
+    cliInit(cfg, { cwd: gitRepo, env })
+    const mapBefore = readFileSync(join(cfg, "teamwork.json"), "utf8")
+    const frontBefore = readFileSync(join(cfg, "agents", "team", "sentinel.md"), "utf8")
+    const bad = runCli(["models", "--model", "team/sentinel=notamodel", "--config-dir", cfg], { cwd: gitRepo, env })
+    assert.strictEqual(bad.status, 0, `bogus --model value must exit 0 with warn+skip, got ${bad.status}: ${bad.stderr}`)
+    assert(bad.stderr.includes("notamodel"), "bogus --model value must warn naming the value")
+    const mapAfter = JSON.parse(readFileSync(join(cfg, "teamwork.json"), "utf8"))
+    assert(!Object.values(mapAfter.models).includes("notamodel"), "bogus --model value must never be persisted to teamwork.json")
+    assert.strictEqual(readFileSync(join(cfg, "teamwork.json"), "utf8"), mapBefore, "bogus --model must leave teamwork.json byte-identical")
+    assert.strictEqual(readFileSync(join(cfg, "agents", "team", "sentinel.md"), "utf8"), frontBefore, "bogus --model must leave installed frontmatter untouched")
+    // Empty value likewise warns and writes nothing.
+    const empty = runCli(["models", "--model", "team/sentinel=", "--config-dir", cfg], { cwd: gitRepo, env })
+    assert.strictEqual(empty.status, 0, `empty --model value must exit 0 with warn+skip, got ${empty.status}: ${empty.stderr}`)
+    assert.strictEqual(readFileSync(join(cfg, "teamwork.json"), "utf8"), mapBefore, "empty --model must leave teamwork.json byte-identical")
+    assert.strictEqual(readFileSync(join(cfg, "agents", "team", "sentinel.md"), "utf8"), frontBefore, "empty --model must leave installed frontmatter untouched")
+    // Inline form is validated identically.
+    const inlineBad = runCli(["models", "--model=team/sentinel=notamodel", "--config-dir", cfg], { cwd: gitRepo, env })
+    assert.strictEqual(inlineBad.status, 0, `inline bogus --model must exit 0 with warn+skip, got ${inlineBad.status}: ${inlineBad.stderr}`)
+    assert.strictEqual(readFileSync(join(cfg, "teamwork.json"), "utf8"), mapBefore, "inline bogus --model must leave teamwork.json byte-identical")
+    // A valid override still applies after the skips.
+    const good = runCli(["models", "--model", "team/sentinel=test-provider/test-model", "--config-dir", cfg], { cwd: gitRepo, env })
+    assert.strictEqual(good.status, 0, `valid --model must exit 0, got ${good.status}: ${good.stderr}`)
+    const goodMap = JSON.parse(readFileSync(join(cfg, "teamwork.json"), "utf8"))
+    assert.strictEqual(goodMap.models["team/sentinel"], "test-provider/test-model", "valid --model must persist the provider/model value")
+  }
+  // Bidi/directional overrides are stripped from unknown-command echoes.
+  {
+    const bidi = runCli(["\u202Eevil"], { cwd: gitRepo, env })
+    assert.strictEqual(bidi.status, 1, `bidi unknown command must exit 1, got ${bidi.status}`)
+    assert(!bidi.stderr.includes("\u202E") && !bidi.stdout.includes("\u202E"), "unknown-command echo must not emit a raw U+202E override")
+  }
+  // Fractional depth 2.5 warns instead of passing.
+  {
+    const cfgFrac = makeTemp("teamwork-cli-fracdepth-")
+    cliInit(cfgFrac, { cwd: gitRepo, env })
+    const cfg = JSON.parse(readFileSync(join(cfgFrac, "opencode.json"), "utf8"))
+    cfg.experimental = { subagent_depth: 2.5 }
+    writeFileSync(join(cfgFrac, "opencode.json"), JSON.stringify(cfg, null, 2) + "\n")
+    const frac = runCli(["doctor", "--json", "--config-dir", cfgFrac], { cwd: gitRepo, env })
+    assert.strictEqual(frac.status, 0, `doctor at fractional depth must exit 0 (warn-only), got ${frac.status}`)
+    assert.strictEqual(JSON.parse(frac.stdout).subagentDepth.status, "warn", "fractional subagent_depth 2.5 must warn, not pass")
+  }
+  console.log("✓ bogus/empty --model warns with zero writes; bidi echo stripped; fractional depth warns")
+
   console.log("\ntest-cli: all parts passed")
 } finally {
   rmSync(testDir, { recursive: true, force: true })

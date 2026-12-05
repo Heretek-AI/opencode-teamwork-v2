@@ -21,10 +21,11 @@ import { detectAvailableModels, pickModels, applyOverrides } from "../lib/picker
 import { listTeamworkRuns, pruneTeamworkWorktrees } from "../lib/runs.mjs"
 import { runDoctor, nextSteps, checkOpencodeVersion, checkSubagentDepth } from "../lib/doctor.mjs"
 
-// Echo a user-supplied value in an error message: control characters become "?"
-// and the value is capped, so a hostile argv cannot inject escapes or bloat stderr.
+// Echo a user-supplied value in an error message: control characters and
+// Unicode bidi/directional overrides become "?", and the value is capped, so
+// a hostile argv cannot inject escapes, reorder text, or bloat stderr.
 function safeEcho(value, max = 64) {
-  const shown = String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, "?")
+  const shown = String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\ufeff]/g, "?")
   return shown.length > max ? `${shown.slice(0, max)}...` : shown
 }
 
@@ -77,8 +78,21 @@ const VALUE_FLAGS = new Map([
 
 function parseModelAssignment(options, pair) {
   const eq = pair.indexOf("=")
-  if (eq > 0) options.assignments[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim()
-  else console.warn(`Ignoring malformed --model "${safeEcho(pair)}" (expected id=provider/model)`)
+  if (eq <= 0) {
+    console.warn(`Ignoring malformed --model "${safeEcho(pair)}" (expected id=provider/model)`)
+    return
+  }
+  const id = pair.slice(0, eq).trim()
+  const value = pair.slice(eq + 1).trim()
+  if (!value) {
+    console.warn(`Ignoring --model "${safeEcho(id)}" with an empty value (expected id=provider/model)`)
+    return
+  }
+  if (!isProviderModelToken(value)) {
+    console.warn(`Ignoring invalid --model value "${safeEcho(value)}" for "${safeEcho(id)}" (expected provider/model, e.g. anthropic/claude-sonnet-4-5)`)
+    return
+  }
+  options.assignments[id] = value
 }
 
 // A token that looks like a flag is never consumed as a value: `clean --all
