@@ -94,6 +94,77 @@ jobs:
             exit 1
           fi
 
+  # 1.0.0 parity gate (restored after the M2 clean-break deleted the v0.x
+  # agy-parity suite): the machine-checked contract is the 4-tool catalog,
+  # the 26-agent prompt lint, and release consistency. Nothing here needs bun.
+  l0-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: L0 parity gate (catalog + prompts + release consistency)
+        run: |
+          node scripts/test-catalog.mjs
+          npm run lint:prompts
+          node scripts/check-release-consistency.mjs
+
+  # T4: pack the tarball, verify the whitelist, unpack it, and run the
+  # packed-l2 spec against the installed tree through the real host.
+  pack-t4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install runtime harness dependencies (T4)
+        working-directory: tests/runtime
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Pack, verify whitelist, unpack, and run packed L2 (T4)
+        env:
+          PACKED_DIR: ${{ runner.temp }}/packed-install
+        run: |
+          set -euo pipefail
+          npm pack --pack-destination "$RUNNER_TEMP"
+          tarball="$(find "$RUNNER_TEMP" -maxdepth 1 -name '*.tgz' -print -quit)"
+          echo "tarball: $tarball"
+          mkdir -p "$PACKED_DIR"
+          tar -xzf "$tarball" -C "$PACKED_DIR"
+          test -f "$PACKED_DIR/package/package.json" || { echo "::error::unpack shape wrong (expected package/ root)"; exit 1; }
+          if tar -tzf "$tarball" | grep -Eq '^(package/)?(tests/|docs/re/|signer/)|(^|/)docs/NOTES\.md$'; then
+            echo "::error::forbidden paths shipped in tarball"
+            tar -tzf "$tarball" | grep -E '^(package/)?(tests/|docs/re/|signer/)|(^|/)docs/NOTES\.md$'
+            exit 1
+          fi
+          node -e 'const p=require(process.env.PACKED_DIR + "/package/package.json"); if (Object.keys(p.dependencies ?? {}).length) { console.error("root dependencies must stay empty"); process.exit(1) } console.log("packed dependencies: {}")'
+          cd tests/runtime
+          TEAMWORK_PACKED_PACKAGE="$PACKED_DIR/package" bun test e2e/packed-l2.test.ts --timeout 30000 2>&1 | tee "$RUNNER_TEMP/packed-l2.log"
+          if ! grep -Fq "[packed-l2] inited a run" "$RUNNER_TEMP/packed-l2.log"; then
+            echo "::error::packed L2 success marker missing; the spec did not run"
+            exit 1
+          fi
+          if grep -Fq "0 pass" "$RUNNER_TEMP/packed-l2.log"; then
+            echo "::error::packed L2 registered no test (TEAMWORK_PACKED_PACKAGE unset?)"
+            exit 1
+          fi
+
   # The root package, the plugin package and the changelog must name the same
   # release. On a tag build the ref must be exactly v<version>.
   release-consistency:
