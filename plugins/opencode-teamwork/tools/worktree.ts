@@ -19,7 +19,7 @@ import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
 import { resolveRun, teamworkDataDir } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
 import { clean } from "../text-utils.ts"
-import { atomicWrite, isContained, isWithin, realpathAllowMissing } from "./util.ts"
+import { atomicWrite, isContained, isWithin, realpathAllowMissing, samePath } from "./util.ts"
 
 const WORKTREE_ACTIONS = ["setup", "diff", "merge", "cleanup"]
 const ROLES = ["sentinel", "worker", "verifier"]
@@ -158,7 +158,7 @@ function verifiedSentinel(base: string, runWorktreesDir: string): { path?: strin
     const sentinelReal = realpathSync(sentinelDir)
     if (!isContained(sentinelReal, baseReal)) return { error: "refused: sentinel worktree escapes the worktrees base" }
     const top = execGit(["rev-parse", "--show-toplevel"], sentinelDir)
-    if (top.code !== 0 || realpathSync(top.stdout) !== sentinelReal) {
+    if (top.code !== 0 || !samePath(realpathSync(top.stdout), sentinelReal)) {
       return { error: "refused: sentinel worktree path is not the worktree root" }
     }
   } catch {
@@ -252,7 +252,7 @@ function existingWorktreeState(target: string): ExistingWorktree | undefined {
   if (inside.code !== 0 || inside.stdout !== "true") return undefined
   try {
     const top = execGit(["rev-parse", "--show-toplevel"], target)
-    if (top.code !== 0 || realpathSync(top.stdout) !== realpathSync(target)) return undefined
+    if (top.code !== 0 || !samePath(realpathSync(top.stdout), realpathSync(target))) return undefined
   } catch {
     return undefined
   }

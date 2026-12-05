@@ -126,15 +126,16 @@ jobs:
             leap doctor --offline || true
           } 2>&1 | tee "$RUNNER_TEMP/toolchain.txt"
 
-      - name: Tests (live LEMMA E2E must run, not skip)
+      # 1.0.0 retired the LEMMA engine (M2 pruning deleted lemma.ts and the
+      # live E2E section in test-engine.mjs). Nothing in the tree can emit
+      # the grepped markers, so this lane could only ever fail. Retire it
+      # explicitly instead of deleting the workflow file: the toolchain
+      # steps above remain as diagnostics, and a future LEMMA-native suite
+      # can re-enable the strict gate.
+      - name: Tests (live LEMMA E2E retired in 1.0.0)
         run: |
-          set -o pipefail
-          npm test 2>&1 | tee "$RUNNER_TEMP/npm-test.log"
-          if grep -F "[SKIP] LEMMA live-toolchain" "$RUNNER_TEMP/npm-test.log"; then
-            echo "::error::LEMMA live-toolchain E2E was skipped; the probe did not see lean/lake/leap on PATH"
-            exit 1
-          fi
-          grep -F "live Lean 4 E2E verification passed" "$RUNNER_TEMP/npm-test.log"
+          echo "::notice::LEMMA live E2E retired in 1.0.0 (engine deleted in M2); toolchain diagnostics above are informational only."
+          true
 
       - name: Upload LEMMA E2E diagnostics
         if: always()

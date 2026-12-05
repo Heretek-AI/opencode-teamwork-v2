@@ -25,15 +25,37 @@ import { randomBytes } from "node:crypto"
 import { realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
+/** Normalize separators for comparison: Windows git emits `/`, Node `\`. */
+function normSep(p: string): string {
+  return sep === "\\" ? p.replaceAll("/", "\\") : p
+}
+
 /** True when `child` is a strict descendant of `parent` (component-aware). */
 export function isContained(child: string, parent: string): boolean {
-  const rel = relative(parent, child)
+  const rel = relative(normSep(parent), normSep(child))
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
 /** True when `child` is `parent` or a strict descendant of it. */
 export function isWithin(child: string, parent: string): boolean {
-  return child === parent || isContained(child, parent)
+  const c = normSep(child)
+  const p = normSep(parent)
+  if (process.platform === "win32") {
+    return c.toLowerCase() === p.toLowerCase() || isContained(c, p)
+  }
+  return c === p || isContained(c, p)
+}
+
+/**
+ * True when two paths denote the same location. Windows compares
+ * case-insensitively and separator-insensitively (git prints `/` paths while
+ * Node realpaths use `\`; 8.3 short names like `RUNNER~1` also differ).
+ */
+export function samePath(a: string, b: string): boolean {
+  const x = normSep(a)
+  const y = normSep(b)
+  if (process.platform === "win32") return x.toLowerCase() === y.toLowerCase()
+  return x === y
 }
 
 /**

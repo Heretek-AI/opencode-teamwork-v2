@@ -1,8 +1,0 @@
-# CodeQL default setup: this tree ships no Rust (signer/ removed in 1.0.0).
-# Analyzing rust with zero .rs files fatals ("could not process any code").
-# Keep only languages that exist: JavaScript/TypeScript and Actions.
-languages:
-  - javascript-typescript
-  - actions
-queries:
-  - uses: security-and-quality
