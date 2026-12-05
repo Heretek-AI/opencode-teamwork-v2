@@ -49,7 +49,7 @@ const SPEC_ONLY_FILE_SET = new Set(SPEC_ONLY_FILES)
 
 const DENIED_ACTIONS = new Set(["edit", "subagent"])
 
-export type PermissionEvaluation = {
+type PermissionEvaluation = {
   sessionID?: string
   agent?: string
   action?: string
@@ -59,16 +59,16 @@ export type PermissionEvaluation = {
   [key: string]: unknown
 }
 
-export type PermissionHook = (ev: PermissionEvaluation) => unknown
+type PermissionHook = (ev: PermissionEvaluation) => unknown
 
-export type PermissionContext = {
+type PermissionContext = {
   permission?: {
     hook?: (name: string, fn: PermissionHook) => unknown
   }
 }
 
 /** Returns the run directories the session may write spec artifacts into. */
-export type ActiveRunDirsProvider = (
+type ActiveRunDirsProvider = (
   sessionID: string | undefined,
 ) => readonly string[] | undefined | Promise<readonly string[] | undefined>
 

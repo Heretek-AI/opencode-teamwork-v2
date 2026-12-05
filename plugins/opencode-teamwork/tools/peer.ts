@@ -118,7 +118,7 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
  * paragraph separators and unpaired surrogates are refused so the value is safe
  * to render in a PEERS.md row and to encode into a filename.
  */
-export function peerId(raw: unknown): string {
+function peerId(raw: unknown): string {
   if (typeof raw !== "string") throw new Error("peer id must be a string")
   const value = raw.trim()
   if (!value) throw new Error("peer id is empty")

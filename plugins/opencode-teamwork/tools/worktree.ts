@@ -71,7 +71,7 @@ function containmentError(parent: string, child: string): string | undefined {
  *   but the nearest existing ancestor must have passed and the canonicalized
  *   target must still be contained in the canonical base.
  */
-export function sealedPathError(base: string, target: string): string | undefined {
+function sealedPathError(base: string, target: string): string | undefined {
   const resolvedBase = resolve(base)
   const resolvedTarget = resolve(target)
   if (resolvedTarget !== resolvedBase && !isContained(resolvedTarget, resolvedBase)) {

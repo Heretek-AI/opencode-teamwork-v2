@@ -35,7 +35,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `verify`), the Rust `signer/` reference implementation and their legacy
   scripts.
 - The bounded-read and trusted-executable helpers are preserved in
-  `lib/safe-read.mjs`, `lib/exec-path.mjs` and `lib/claim-state.mjs`.
+  `lib/safe-read.mjs` and `lib/exec-path.mjs` (the retired `claim-state`,
+  `url-guard` and intermediate `bounded-read` helpers have no consumers in the
+  1.0.0 tree and are not shipped).
 
 ### Packaging
 

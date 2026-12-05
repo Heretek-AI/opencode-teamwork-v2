@@ -27,33 +27,33 @@ import { strictInput } from "../tool-schema.mjs"
 import { clean } from "../text-utils.ts"
 import { atomicWrite } from "./util.ts"
 
-export const BUDGET_HALT_PCT = 80
-export const DEFAULT_BUDGET_USD = 20
+const BUDGET_HALT_PCT = 80
+const DEFAULT_BUDGET_USD = 20
 /** Hard ceiling for a manual amount / total. Keeps JSON finite and honest. */
-export const MAX_USD = 1_000_000
+const MAX_USD = 1_000_000
 
 /** Only ids matching this allowlist may reach a database query. */
-export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/
+const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
-export function validSessionId(id: unknown): id is string {
+function validSessionId(id: unknown): id is string {
   return typeof id === "string" && SESSION_ID.test(id)
 }
 
-export function safeSessionIds(ids: unknown[]): string[] {
+function safeSessionIds(ids: unknown[]): string[] {
   const out: string[] = []
   for (const id of ids) if (validSessionId(id) && !out.includes(id)) out.push(id)
   return out
 }
 
-export type TokenUsage = {
+type TokenUsage = {
   input: number
   output: number
   reasoning: number
   cache: { read: number; write: number }
 }
 
-export type SessionUsageItem = {
+type SessionUsageItem = {
   id: string
   parentId?: string
   agent?: string
@@ -61,7 +61,7 @@ export type SessionUsageItem = {
   tokens: TokenUsage
 }
 
-export type TreeUsageResult = {
+type TreeUsageResult = {
   sessions: SessionUsageItem[]
   source: string
 }
@@ -89,7 +89,7 @@ function normalizeTokens(tokens: any): TokenUsage {
  * yields the grandchild twice). Summing those rows double-counts both cost and
  * tokens, so the union of the subtrees is materialized by id before any sum.
  */
-export function dedupeSessions(sessions: SessionUsageItem[]): SessionUsageItem[] {
+function dedupeSessions(sessions: SessionUsageItem[]): SessionUsageItem[] {
   const seen = new Set<string>()
   const out: SessionUsageItem[] = []
   for (const session of sessions) {
@@ -101,7 +101,7 @@ export function dedupeSessions(sessions: SessionUsageItem[]): SessionUsageItem[]
 }
 
 /** Channel from `ctx.app.channel`; absent means the "local" build. */
-export function opencodeChannel(ctx: any): string {
+function opencodeChannel(ctx: any): string {
   const channel = typeof ctx?.app?.channel === "string" ? ctx.app.channel.trim() : ""
   return channel || "local"
 }
@@ -113,7 +113,7 @@ function channelSafe(value: string): string {
 }
 
 /** `packages/cli/src/database-path.ts` databasePath(). */
-export function opencodeDatabaseFilename(channel: string): string {
+function opencodeDatabaseFilename(channel: string): string {
   const disable =
     process.env.OPENCODE_DISABLE_CHANNEL_DB === "1" || process.env.OPENCODE_DISABLE_CHANNEL_DB === "true"
   return UNSCOPED_CHANNELS.has(channel) || disable ? "opencode.db" : `opencode-${channelSafe(channel)}.db`

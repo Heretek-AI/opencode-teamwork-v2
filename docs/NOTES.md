@@ -1,5 +1,9 @@
 # OpenCode 2.4.4 Spike & Baseline Notes
 
+> Descriptive, not normative: this file records how Milestone 1 explored the
+> host. It is excluded from the npm tarball and is not part of the 1.0.0
+> contract; `AGENTS.md`, `README.md` and `CHANGELOG.md` are authoritative.
+
 Milestone 1 of the `1.0.0` rewrite. Everything below was observed against the
 pinned `tests/runtime` toolchain (`@opencode/core@2.4.4`, `@opencode/sdk@2.4.4`,
 `@opencode/plugin@2.4.4`, `@opencode/ai@2.4.4`, `effect@4.1.0`) through the real

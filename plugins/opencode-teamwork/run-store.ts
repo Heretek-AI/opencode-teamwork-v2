@@ -49,20 +49,20 @@ export const RUN_FILES = Object.freeze({
   gateResult: "GATE_RESULT.md",
 })
 
-export type RunPaths = {
+type RunPaths = {
   request: string
   spec: string
   peers: string
   gateResult: string
 }
 
-export type RunRef = {
+type RunRef = {
   runId: string
   runDir: string
   paths: RunPaths
 }
 
-export type RunListEntry = RunRef & {
+type RunListEntry = RunRef & {
   hasSpec: boolean
   hasPeers: boolean
   hasGateResult: boolean

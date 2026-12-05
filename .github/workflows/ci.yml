@@ -94,52 +94,6 @@ jobs:
             exit 1
           fi
 
-  # L0 parity is a distinct required check: `npm test` does not run it, and a
-  # failure here must be attributable to the parity suite rather than the
-  # engine/catalog suites.
-  l0-parity:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: L0 parity and audit regression suite
-        run: node scripts/test-agy-parity.mjs
-
-  # T4: pack the tarball, install it into a clean project, verify sha256 and
-  # file whitelist, then run the L1 load/catalog/commands specs plus the packed
-  # L2 plan smoke against the installed tree. A1's directory mode is the load
-  # proof; A2/A3 run in memory mode (working tree), so this job does not claim
-  # every L2/L3 scenario is exercised from the tarball.
-  pack-t4:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-
-      - name: Install runtime harness dependencies (T4)
-        working-directory: tests/runtime
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: Packed-tarball install test (T4)
-        run: node scripts/test-packed-tarball.mjs
-
   # The root package, the plugin package and the changelog must name the same
   # release. On a tag build the ref must be exactly v<version>.
   release-consistency:
@@ -156,15 +110,6 @@ jobs:
 
       - name: Check package/changelog/tag consistency
         run: node scripts/check-release-consistency.mjs
-
-  signer:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Test reference non-oracle signer (Rust)
-        run: cargo test --manifest-path signer/Cargo.toml
 
   test:
     runs-on: ubuntu-latest
@@ -186,8 +131,9 @@ jobs:
       - name: Test
         run: npm test
 
-      # Guards the npm `files` whitelist: docs/re must never ship, and the
-      # published package must still contain the shipped docs and plugin entry.
+      # Guards the npm `files` whitelist: tests/, docs/re/, signer/ and
+      # docs/NOTES.md must never ship, and the published package must still
+      # contain the shipped docs and plugin entry.
       - name: Packaging guard
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
@@ -195,13 +141,13 @@ jobs:
           const fs = require("fs");
           const p = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/pack.json", "utf8"));
           const paths = p[0].files.map((f) => f.path);
-          const bad = paths.filter((x) => x === "docs/re" || x.startsWith("docs/re/") || x === "tests" || x.startsWith("tests/") || x === "signer" || x.startsWith("signer/"));
-          const need = ["docs/ARTIFACTS.md", "docs/GUARDRAILS.md", "docs/ADMIN-HARDENING.md", "docs/SIGNER-PROTOCOL.md", "docs/adr/0005-artifact-authenticity.md", "docs/adr/0008-signer-spi-and-trust-levels.md", "docs/adr/0014-verifiable-witness-and-signer-v2.md", "docs/adr/0015-offline-verification.md", "docs/adr/0018-ci-attestation.md", "SECURITY.md", "scripts/hardening-check.sh", "scripts/attest-sign.mjs", "plugins/opencode-teamwork/index.ts", "plugins/opencode-teamwork/auth.ts", "plugins/opencode-teamwork/attestation.mjs", "plugins/opencode-teamwork/authorize.ts", "plugins/opencode-teamwork/url-guard.mjs", "plugins/opencode-teamwork/strict.ts", "plugins/opencode-teamwork/briefing.ts", "plugins/opencode-teamwork/victory.ts", "plugins/opencode-teamwork/safe-fs.mjs", "lib/verify.mjs", "scripts/test-verify.mjs", "agents/team/victory-auditor.md", "docs/RELEASE-RUNBOOK.md", "scripts/check-release-consistency.mjs", "scripts/test-release-consistency.mjs"];
+          const bad = paths.filter((x) => x === "docs/re" || x.startsWith("docs/re/") || x === "tests" || x.startsWith("tests/") || x === "signer" || x.startsWith("signer/") || x === "docs/NOTES.md");
+          const need = ["docs/ARTIFACTS.md", "docs/GUARDRAILS.md", "docs/ADMIN-HARDENING.md", "docs/RELEASE-RUNBOOK.md", "docs/adr/0004-intermediate-symlink-races.md", "docs/adr/0009-claim-protocol-and-crash-recovery.md", "docs/adr/0017-opencode-plugin-contract-and-test-strategy.md", "docs/adr/0020-structural-verification-over-cryptographic-provenance.md", "docs/adr/0021-two-level-prompt-orchestration-and-minimal-gap-bridge.md", "SECURITY.md", "README.md", "LICENSE", "plugins/opencode-teamwork/index.ts", "plugins/opencode-teamwork/package.json", "plugins/opencode-teamwork/tools/run.ts", "plugins/opencode-teamwork/tools/peer.ts", "plugins/opencode-teamwork/tools/worktree.ts", "plugins/opencode-teamwork/tools/cost.ts", "plugins/opencode-teamwork/run-store.ts", "plugins/opencode-teamwork/permissions.ts", "plugins/opencode-teamwork/subagent-hooks.ts", "plugins/opencode-teamwork/tool-schema.mjs", "plugins/opencode-teamwork/text-utils.ts", "lib/team.mjs", "lib/runs.mjs", "lib/doctor.mjs", "lib/picker.mjs", "lib/safe-read.mjs", "lib/exec-path.mjs", "bin/opencode-teamwork.mjs", "postinstall.mjs", "agents/team/sentinel.md", "scripts/check-release-consistency.mjs", "scripts/test-catalog.mjs"];
           const miss = need.filter((n) => !paths.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const deps = Object.keys(pkg.dependencies ?? {});
           console.log("packed files: " + paths.length);
-          if (bad.length) console.error("forbidden docs/re or tests paths:\n" + bad.join("\n"));
+          if (bad.length) console.error("forbidden paths:\n" + bad.join("\n"));
           if (miss.length) console.error("missing required paths:\n" + miss.join("\n"));
           if (deps.length) console.error("root dependencies must stay empty:\n" + deps.join("\n"));
           process.exit(bad.length + miss.length + deps.length ? 1 : 0);

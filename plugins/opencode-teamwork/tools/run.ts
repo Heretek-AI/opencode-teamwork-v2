@@ -21,7 +21,7 @@ import { clean } from "../text-utils.ts"
 import { atomicWrite } from "./util.ts"
 
 /** One live subagent as reported to `teamwork_run status`. */
-export type TrackedSubagentState = {
+type TrackedSubagentState = {
   id: string
   agent?: string
   status?: string
@@ -33,11 +33,11 @@ export type TrackedSubagentState = {
 }
 
 /** Minimal tracker the status action consumes. */
-export type SubagentTracker = {
+type SubagentTracker = {
   snapshot: () => TrackedSubagentState[]
 }
 
-export type RunToolDeps = {
+type RunToolDeps = {
   root: string
   /** Injected tracker, or the Map exported by `subagent-hooks.ts` (M5). */
   tracker?: SubagentTracker | Map<string, Record<string, unknown>>
