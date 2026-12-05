@@ -166,8 +166,11 @@ function verifiedSentinel(base: string, runWorktreesDir: string): { path?: strin
     const sentinelReal = realpathSync(sentinelDir)
     if (!isContained(sentinelReal, baseReal)) return { error: "refused: sentinel worktree escapes the worktrees base" }
     const top = execGit(["rev-parse", "--show-toplevel"], sentinelDir)
-    if (top.code !== 0 || !samePath(realpathSync(top.stdout), sentinelReal)) {
-      return { error: "refused: sentinel worktree path is not the worktree root" }
+    if (top.code !== 0) {
+      return { error: `refused: sentinel worktree root check failed: ${top.stderr || top.stdout || "git rev-parse failed"}` }
+    }
+    if (!samePath(top.stdout, sentinelReal)) {
+      return { error: `refused: sentinel worktree path is not the worktree root (git: ${top.stdout}, expected: ${sentinelReal})` }
     }
   } catch {
     return { error: "refused: sentinel worktree path is not resolvable" }
@@ -260,7 +263,7 @@ function existingWorktreeState(target: string): ExistingWorktree | undefined {
   if (inside.code !== 0 || inside.stdout !== "true") return undefined
   try {
     const top = execGit(["rev-parse", "--show-toplevel"], target)
-    if (top.code !== 0 || !samePath(realpathSync(top.stdout), realpathSync(target))) return undefined
+    if (top.code !== 0 || !samePath(top.stdout, target)) return undefined
   } catch {
     return undefined
   }

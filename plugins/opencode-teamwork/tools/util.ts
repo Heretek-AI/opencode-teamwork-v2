@@ -41,11 +41,13 @@ export function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
   if (process.platform === "win32") {
-    try {
-      return realpathSync(x).toLowerCase() === realpathSync(y).toLowerCase()
-    } catch {
-      return x.toLowerCase() === y.toLowerCase()
+    // realpathSync throws on a missing/junctioned component; fall back to the
+    // nearest-existing-ancestor canonical form instead of lexical compare so
+    // 8.3 short names (RUNNER~1) still expand to the long form git reports.
+    const canon = (v: string): string => {
+      try { return realpathSync(v) } catch { return realpathAllowMissing(v) }
     }
+    return canon(x).toLowerCase() === canon(y).toLowerCase()
   }
   return x === y
 }
