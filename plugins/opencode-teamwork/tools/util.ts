@@ -41,17 +41,17 @@ function normSep(p: string): string {
 export function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
-  if (process.platform === "win32") {
-    // realpathSync throws on a missing/junctioned component; fall back to the
-    // nearest-existing-ancestor canonical form instead of lexical compare so
-    // 8.3 short names (RUNNER~1) still expand to the long form git reports.
-    // fs.realpath.native expands 8.3 names; plain realpathSync keeps RUNNER~1.
-    const canon = (v: string): string => {
-      try { return realpathNativeSync(v) } catch { return realpathAllowMissing(v) }
-    }
-    return canon(x).toLowerCase() === canon(y).toLowerCase()
+  // Canonicalize both sides on every platform: macOS temp dirs are symlinked
+  // (/var -> /private/var) and Windows carries 8.3 short names (RUNNER~1), so
+  // git's --show-toplevel (canonical) never string-matches a lexical target.
+  // fs.realpath.native expands short names where plain realpathSync keeps them.
+  const canon = (v: string): string => {
+    try { return realpathNativeSync(v) } catch { return realpathAllowMissing(v) }
   }
-  return x === y
+  const cx = canon(x)
+  const cy = canon(y)
+  if (process.platform === "win32") return cx.toLowerCase() === cy.toLowerCase()
+  return cx === cy
 }
 
 /** True when `child` is a strict descendant of `parent` (component-aware). */

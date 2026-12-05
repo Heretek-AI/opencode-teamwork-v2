@@ -127,13 +127,13 @@ function normSep(p: string): string {
 function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
-  if (process.platform === "win32") {
-    const canon = (v: string): string => {
-      try { return realpathSync(v) } catch { return realpathAllowMissing(v) }
-    }
-    return canon(x).toLowerCase() === canon(y).toLowerCase()
+  const canon = (v: string): string => {
+    try { return realpathSync(v) } catch { return realpathAllowMissing(v) }
   }
-  return x === y
+  const cx = canon(x)
+  const cy = canon(y)
+  if (process.platform === "win32") return cx.toLowerCase() === cy.toLowerCase()
+  return cx === cy
 }
 
 /** True when `child` is `parent` or lies beneath it. */

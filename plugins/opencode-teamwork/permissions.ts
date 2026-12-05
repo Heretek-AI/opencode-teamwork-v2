@@ -92,14 +92,13 @@ function normSep(p: string): string {
 function samePath(a: string, b: string): boolean {
   const x = normSep(a)
   const y = normSep(b)
-  if (process.platform === "win32") {
-    try {
-      return realpathSync(x).toLowerCase() === realpathSync(y).toLowerCase()
-    } catch {
-      return x.toLowerCase() === y.toLowerCase()
-    }
+  const canon = (v: string): string => {
+    try { return realpathSync(v) } catch { return v }
   }
-  return x === y
+  const cx = canon(x)
+  const cy = canon(y)
+  if (process.platform === "win32") return cx.toLowerCase() === cy.toLowerCase()
+  return cx === cy
 }
 
 function isContained(child: string, parent: string): boolean {
