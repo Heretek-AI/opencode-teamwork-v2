@@ -101,29 +101,16 @@ jobs:
           process.exit(bad.length + miss.length ? 1 : 0);
           '
 
-      # Trusted publishing (OIDC) needs npm >= 11.5.1. Prefer the latest npm but
-      # fall back to the newest 11.x if the latest requires a newer Node.
-      # Both jobs pin the same npm version so `npm pack` is byte-identical.
-      # The pin lives in `.github/tools/npm/package-lock.json` and is installed
-      # with the lockfile-aware `npm ci` (no ad-hoc registry install).
-      #
-      # Run from a clean temp directory: npm reads `.npmrc` relative to the
-      # working directory, and the consistency guard rejects a committed
-      # `.npmrc`. The empty user config keeps this install independent of any
-      # file in the checkout.
+      # Trusted publishing (OIDC) needs npm >= 11.5.1. Node 24 bundles npm 11.x;
+      # verify the pre-installed npm version directly without installing an
+      # extra copy from the registry.
       - name: Ensure recent npm
         env:
           NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-userconfig
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
-          mkdir -p "$RUNNER_TEMP/npm-clean" "$RUNNER_TEMP/npm-pin"
-          cd "$RUNNER_TEMP/npm-clean"
-          cp "$GITHUB_WORKSPACE/.github/tools/npm/package.json" \
-             "$GITHUB_WORKSPACE/.github/tools/npm/package-lock.json" "$RUNNER_TEMP/npm-pin/"
-          npm ci --prefix "$RUNNER_TEMP/npm-pin" --ignore-scripts --registry=https://registry.npmjs.org
-          echo "$RUNNER_TEMP/npm-pin/node_modules/.bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/npm-pin/node_modules/.bin/npm" --version
-          node -e "const v=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(v[0]<11||(v[0]===11&&v[1]<5)){console.error('npm too old for OIDC:',v.join('.'));process.exit(1)}"
+          npm --version
+          node -e "const [M,m,p]=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(M<11||(M===11&&(m<5||(m===5&&p<1)))){console.error('npm too old for OIDC:',[M,m,p].join('.'));process.exit(1)}"
 
       - name: Sanity check
         run: |
@@ -232,20 +219,14 @@ jobs:
           node-version: "24"
           package-manager-cache: false # never cache in release builds
 
-      # Run npm from a clean temp directory with an empty user config so no
-      # `.npmrc` can reach the install, the pack or the publish.
+      # Verify Node 24's bundled npm >= 11.5.1 for OIDC trusted publishing.
       - name: Ensure recent npm
         env:
           NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-userconfig
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
-          mkdir -p "$RUNNER_TEMP/npm-clean" "$RUNNER_TEMP/npm-pin"
-          cd "$RUNNER_TEMP/npm-clean"
-          cp "$GITHUB_WORKSPACE/.github/tools/npm/package.json" \
-             "$GITHUB_WORKSPACE/.github/tools/npm/package-lock.json" "$RUNNER_TEMP/npm-pin/"
-          npm ci --prefix "$RUNNER_TEMP/npm-pin" --ignore-scripts --registry=https://registry.npmjs.org
-          echo "$RUNNER_TEMP/npm-pin/node_modules/.bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/npm-pin/node_modules/.bin/npm" --version
+          npm --version
+          node -e "const [M,m,p]=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(M<11||(M===11&&(m<5||(m===5&&p<1)))){console.error('npm too old for OIDC:',[M,m,p].join('.'));process.exit(1)}"
 
       - name: Download the release tarball
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
