@@ -408,31 +408,32 @@ const MAX_REQUEST_FILE_BYTES = 200 * 1024
  * Validate and stat attached input files (e.g. large spec/prompt files).
  * Resolves relative paths against `root`, refuses symlinks and non-files.
  */
+function inspectSingleInput(realRoot: string, raw: unknown): AttachedInput {
+  if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) {
+    throw new Error("run-store: invalid attached input path")
+  }
+  const trimmed = raw.trim()
+  const candidate = isAbsolute(trimmed) ? trimmed : resolve(realRoot, trimmed)
+  const st = lstatOrNull(candidate)
+  if (!st) throw new Error(`run-store: attached input not found: ${clean(raw, 80)}`)
+  if (st.isSymbolicLink()) throw new Error(`run-store: refused symlinked input: ${clean(raw, 80)}`)
+  if (!st.isFile()) throw new Error(`run-store: attached input is not a regular file: ${clean(raw, 80)}`)
+  const real = realpathSync(candidate)
+  let lines = 0
+  if (st.size <= 2 * 1024 * 1024) {
+    const content = readFileSync(real, "utf8")
+    lines = content.length === 0 ? 0 : content.split("\n").length
+  }
+  return { path: trimmed, resolvedPath: real, bytes: st.size, lines }
+}
+
 export function inspectAttachedInputs(root: string, inputs: readonly string[]): AttachedInput[] {
   if (!Array.isArray(inputs) || inputs.length === 0) return []
   if (inputs.length > MAX_ATTACHED_INPUTS) {
     throw new Error(`run-store: at most ${MAX_ATTACHED_INPUTS} attached inputs allowed`)
   }
   const realRoot = realpathSync(root)
-  const out: AttachedInput[] = []
-  for (const raw of inputs) {
-    if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) {
-      throw new Error("run-store: invalid attached input path")
-    }
-    const candidate = isAbsolute(raw.trim()) ? raw.trim() : resolve(realRoot, raw.trim())
-    const st = lstatOrNull(candidate)
-    if (!st) throw new Error(`run-store: attached input not found: ${clean(raw, 80)}`)
-    if (st.isSymbolicLink()) throw new Error(`run-store: refused symlinked input: ${clean(raw, 80)}`)
-    if (!st.isFile()) throw new Error(`run-store: attached input is not a regular file: ${clean(raw, 80)}`)
-    const real = realpathSync(candidate)
-    let lines = 0
-    if (st.size <= 2 * 1024 * 1024) {
-      const content = readFileSync(real, "utf8")
-      lines = content.length === 0 ? 0 : content.split("\n").length
-    }
-    out.push({ path: raw.trim(), resolvedPath: real, bytes: st.size, lines })
-  }
-  return out
+  return inputs.map((raw) => inspectSingleInput(realRoot, raw))
 }
 
 export function formatAttachedInputsBlock(inputs: readonly AttachedInput[]): string {

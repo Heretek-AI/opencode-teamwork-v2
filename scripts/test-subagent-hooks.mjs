@@ -517,8 +517,8 @@ try {
       childID: "ses-impl-noop",
       role: "team/implementer",
     })
-    for (let i = 0; i < MAX_NOOP_STREAK; i += 1) {
-      await mock.emitToolAfter({
+    const emitNoop = (i) =>
+      mock.emitToolAfter({
         tool: "shell",
         id: `call-noop-${i}`,
         sessionID: "ses-impl-noop",
@@ -527,7 +527,7 @@ try {
         input: { command: "cd /tmp/wt && true" },
         result: { content: "" },
       })
-    }
+    await Promise.all([0, 1, 2].slice(0, MAX_NOOP_STREAK).map((i) => emitNoop(i)))
     const entry = map.get("ses-impl-noop")
     assert.equal(entry.stalled, true)
     assert.equal(entry.status, "stalled")

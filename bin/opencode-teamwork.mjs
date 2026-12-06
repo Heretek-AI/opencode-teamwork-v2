@@ -192,13 +192,22 @@ function isInteractive(options) {
   return !options.yes && Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)
 }
 
-function printSummary(configDir, models, install, registration, { init = false, prune, hygiene } = {}) {
-  const changed = install.created.length + install.updated.length
-  console.log("")
-  console.log(`Config dir : ${configDir}`)
-  console.log(`Agents     : ${TEAM_AGENTS.length} (${install.created.length} created, ${install.updated.length} updated, ${install.unchanged.length} unchanged)`)
-  if (install.backupDir) console.log(`Backups    : ${install.backupDir}`)
-  if (install.missing.length) console.log(`Missing    : ${install.missing.join(", ")}`)
+function printRegistrationSummary(registration) {
+  if (!registration) return
+  if (registration.status === "added") {
+    console.log(`Plugin     : added "${registration.entry}" to ${registration.file}`)
+  } else if (registration.status === "already") {
+    console.log(`Plugin     : already configured (${registration.entry}) in ${registration.file}`)
+  } else if (registration.status === "commented") {
+    console.log(`Plugin     : ${registration.file} has comments — not rewriting it. Add "${PACKAGE_NAME}" to "plugins" manually.`)
+  } else if (registration.status === "symlink") {
+    console.log(`Plugin     : ${registration.file} is a symlink — refusing to rewrite it. Add "${PACKAGE_NAME}" to "plugins" manually.`)
+  } else if (registration.status === "unparsed") {
+    console.log(`Plugin     : could not parse ${registration.file} — add "${PACKAGE_NAME}" to "plugins" manually`)
+  }
+}
+
+function printHygieneSummary(prune, hygiene) {
   if (prune?.pruned?.length) {
     console.log(`Pruned     : ${prune.pruned.length} legacy v0.x agent(s): ${prune.pruned.join(", ")}`)
     if (prune.backupDir) console.log(`Prune bak  : ${prune.backupDir}`)
@@ -211,15 +220,17 @@ function printSummary(configDir, models, install, registration, { init = false, 
       `Warning    : ${hygiene.stalePrompts.length} installed agent prompt(s) still reference removed v0.x tools (${hygiene.stalePrompts.map((s) => s.file).join(", ")}). Run \`opencode-teamwork init --refresh --prune\`.`,
     )
   }
-  if (registration) {
-    if (registration.status === "added") console.log(`Plugin     : added "${registration.entry}" to ${registration.file}`)
-    else if (registration.status === "already") console.log(`Plugin     : already configured (${registration.entry}) in ${registration.file}`)
-    else if (registration.status === "commented")
-      console.log(`Plugin     : ${registration.file} has comments — not rewriting it. Add "${PACKAGE_NAME}" to "plugins" manually.`)
-    else if (registration.status === "symlink")
-      console.log(`Plugin     : ${registration.file} is a symlink — refusing to rewrite it. Add "${PACKAGE_NAME}" to "plugins" manually.`)
-    else if (registration.status === "unparsed") console.log(`Plugin     : could not parse ${registration.file} — add "${PACKAGE_NAME}" to "plugins" manually`)
-  }
+}
+
+function printSummary(configDir, models, install, registration, { init = false, prune, hygiene } = {}) {
+  const changed = install.created.length + install.updated.length
+  console.log("")
+  console.log(`Config dir : ${configDir}`)
+  console.log(`Agents     : ${TEAM_AGENTS.length} (${install.created.length} created, ${install.updated.length} updated, ${install.unchanged.length} unchanged)`)
+  if (install.backupDir) console.log(`Backups    : ${install.backupDir}`)
+  if (install.missing.length) console.log(`Missing    : ${install.missing.join(", ")}`)
+  printHygieneSummary(prune, hygiene)
+  printRegistrationSummary(registration)
   console.log("\nModel assignment:")
   for (const agent of TEAM_AGENTS) console.log(`  ${agent.id.padEnd(20)} ${models[agent.id]}`)
   if (changed === 0 && !registration) console.log("\nNothing changed.")
@@ -234,7 +245,7 @@ function printSummary(configDir, models, install, registration, { init = false, 
 async function run(options, { register, init = false }) {
   const configDir = resolveConfigDir(options.configDir)
   const priorVersion = readModelMapVersion(configDir)
-  const isPreV1Upgrade = typeof priorVersion === "string" && /^0\./.test(priorVersion)
+  const isPreV1Upgrade = typeof priorVersion === "string" && priorVersion.startsWith("0.")
   const current = currentModels(configDir)
 
   let models = current

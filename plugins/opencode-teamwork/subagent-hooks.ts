@@ -52,7 +52,17 @@ const MAX_PENDING_DISPATCHES = 128
 const MAX_FENCED_SESSIONS = 512
 export const MAX_NOOP_STREAK = 3
 
-const NOOP_SHELL_RE = /^\s*(?:cd\s+[^&;\n]+\s*&&\s*)?(?:true|:)\s*$/
+function isNoopCommandText(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed === "true" || trimmed === ":") return true
+  const ampIdx = trimmed.indexOf("&&")
+  if (ampIdx === -1) return false
+  const left = trimmed.slice(0, ampIdx).trim()
+  const right = trimmed.slice(ampIdx + 2).trim()
+  if (right !== "true" && right !== ":") return false
+  if (!left.startsWith("cd ") || left.includes(";") || left.includes("&") || left.includes("\n")) return false
+  return left.slice(3).trim().length > 0
+}
 
 /** True only for the four builder/tester roles the idle guard may nudge. */
 export function isIdleEligibleRole(agent: unknown): boolean {
@@ -220,52 +230,54 @@ function isNoopShellEvent(event: any): boolean {
   const tool = typeof event?.tool === "string" ? event.tool : ""
   if (tool !== "shell" && tool !== "bash") return false
   const cmd = typeof event?.input?.command === "string" ? event.input.command : ""
-  return NOOP_SHELL_RE.test(cmd)
+  return isNoopCommandText(cmd)
+}
+
+function handleFencedActivity(sessionID: string, tracked: TrackedSubagent | undefined, ctx: any): void {
+  if (tracked) {
+    tracked.status = "stop-unresponsive"
+    tracked.stalled = true
+    tracked.idleNudges = MAX_IDLE_NUDGES
+  }
+  if (typeof ctx?.session?.interrupt === "function") {
+    Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => {})
+  }
+}
+
+function handleNoopActivity(tracked: TrackedSubagent | undefined): void {
+  if (!tracked) return
+  tracked.noopStreak += 1
+  if (tracked.noopStreak >= MAX_NOOP_STREAK) {
+    tracked.stalled = true
+    tracked.status = "stalled"
+    tracked.idleNudges = MAX_IDLE_NUDGES
+  }
 }
 
 function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
   if (!sessionID) return
   const tracked = trackedSubagents.get(sessionID)
-  const now = Date.now()
-  if (tracked) tracked.lastActivityAt = now
+  if (tracked) tracked.lastActivityAt = Date.now()
 
-  // A fenced/stopped session that keeps calling tools is stop-unresponsive.
   if (isSessionFenced(sessionID)) {
-    if (tracked) {
-      tracked.status = "stop-unresponsive"
-      tracked.stalled = true
-      tracked.idleNudges = MAX_IDLE_NUDGES
-    }
-    if (typeof ctx?.session?.interrupt === "function") {
-      Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => {})
-    }
+    handleFencedActivity(sessionID, tracked, ctx)
     return
   }
-
   if (isNoopShellEvent(event)) {
-    if (tracked) {
-      tracked.noopStreak += 1
-      if (tracked.noopStreak >= MAX_NOOP_STREAK) {
-        tracked.stalled = true
-        tracked.status = "stalled"
-        tracked.idleNudges = MAX_IDLE_NUDGES
-      }
-    }
+    handleNoopActivity(tracked)
     return
   }
+  if (!tracked || !isRealToolProgress(event)) return
 
-  if (!isRealToolProgress(event)) return
-  if (tracked) {
-    tracked.idleNudges = 0
-    tracked.stalled = false
-    tracked.noopStreak = 0
-    if (tracked.status === "idle" || tracked.status === "stalled") {
-      tracked.status = "running"
-    }
-    const tool = typeof event.tool === "string" ? event.tool : ""
-    if (tool === "edit" || (tool === "teamwork_peer" && event?.input?.action === "send")) {
-      tracked.hadArtifactWrite = true
-    }
+  tracked.idleNudges = 0
+  tracked.stalled = false
+  tracked.noopStreak = 0
+  if (tracked.status === "idle" || tracked.status === "stalled") {
+    tracked.status = "running"
+  }
+  const tool = typeof event.tool === "string" ? event.tool : ""
+  if (tool === "edit" || (tool === "teamwork_peer" && event?.input?.action === "send")) {
+    tracked.hadArtifactWrite = true
   }
 }
 
@@ -381,6 +393,43 @@ async function handleTrackedChildIdle(
  * (`team/sentinel`, `team/*-orchestrator`, `team/optimizer`) and read-only
  * roles are never nudged.
  */
+async function handleSubagentDispatchAfter(
+  event: any,
+  sessionID: string,
+  pendingDispatches: Map<string, PendingDispatch>,
+  ctx: any,
+  root: string,
+  deps: SubagentHookDeps,
+): Promise<void> {
+  if (event?.tool !== "subagent") return
+  const callId = typeof event?.id === "string" ? event.id : undefined
+  const pending = callId ? pendingDispatches.get(callId) : undefined
+  if (callId) pendingDispatches.delete(callId)
+
+  const childSessionID = extractChildSessionID(event)
+  if (!childSessionID) return
+
+  const inputAgent = typeof event?.input?.agent === "string" ? event.input.agent.trim() : ""
+  const targetAgent = pending?.targetAgent || inputAgent
+  if (!targetAgent.startsWith("team/")) return
+
+  const parentSessionID = pending?.parentSessionID || sessionID
+  let runPath: string | undefined
+  try {
+    runPath = await deps.runForSession(ctx, root, parentSessionID)
+  } catch {}
+
+  upsertTrackedSubagent({
+    childSessionID,
+    parentSessionID,
+    runPath,
+    agent: targetAgent,
+    description: pending?.description ?? "",
+    dispatchedAt: pending?.startedAt ?? Date.now(),
+    status: event?.status === "completed" ? "running" : "failed",
+  })
+}
+
 export async function registerSubagentAndIdleHooks(
   ctx: any,
   root: string,
@@ -439,35 +488,7 @@ export async function registerSubagentAndIdleHooks(
     await ctx.tool.hook("execute.after", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
       recordToolProgress(event, sessionID, ctx)
-
-      if (event?.tool !== "subagent") return
-      const callId = typeof event?.id === "string" ? event.id : undefined
-      const pending = callId ? pendingDispatches.get(callId) : undefined
-      if (callId) pendingDispatches.delete(callId)
-
-      const childSessionID = extractChildSessionID(event)
-      if (!childSessionID) return
-      const failed = event?.status !== "completed"
-
-      const inputAgent = typeof event?.input?.agent === "string" ? event.input.agent.trim() : ""
-      const targetAgent = pending?.targetAgent || inputAgent
-      if (!targetAgent.startsWith("team/")) return
-
-      const parentSessionID = pending?.parentSessionID || sessionID
-      let runPath: string | undefined
-      try {
-        runPath = await deps.runForSession(ctx, root, parentSessionID)
-      } catch {}
-
-      upsertTrackedSubagent({
-        childSessionID,
-        parentSessionID,
-        runPath,
-        agent: targetAgent,
-        description: pending?.description ?? "",
-        dispatchedAt: pending?.startedAt ?? Date.now(),
-        status: failed ? "failed" : "running",
-      })
+      await handleSubagentDispatchAfter(event, sessionID, pendingDispatches, ctx, root, deps)
     })
   }
 
