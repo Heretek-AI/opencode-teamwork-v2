@@ -42,10 +42,10 @@ jobs:
           package-manager-cache: false
 
       - name: Shallow-clone upstream anomalyco/opencode (dev)
-        run: git clone --depth 1 --branch dev https://github.com/anomalyco/opencode.git "$RUNNER_TEMP/opencode-dev"
+        run: git clone --depth 1 --branch dev https://github.com/anomalyco/opencode.git opencode
 
       - name: Verify subagent, ToolHooks, SessionHooks, and PermissionHooks contract
-        run: node scripts/test-against-opencode-checkout.mjs "$RUNNER_TEMP/opencode-dev"
+        run: node scripts/test-against-opencode-checkout.mjs opencode
 
   probe:
     name: Resolve and test @opencode/*@latest
@@ -140,7 +140,7 @@ jobs:
             const versions = {};
             for (const dep of ["@opencode/ai", "@opencode/core", "@opencode/plugin", "@opencode/sdk", "effect"]) {
               try {
-                versions[dep] = JSON.parse(fs.readFileSync(`${base}/${dep}/package.json`, "utf8")).version;
+                versions[dep] = JSON.parse(fs.readFileSync(base + "/" + dep + "/package.json", "utf8")).version;
               } catch { versions[dep] = "missing"; }
             }
             fs.writeFileSync(process.env.RUNNER_TEMP + "/host-versions.json", JSON.stringify(versions, null, 2) + "\n");

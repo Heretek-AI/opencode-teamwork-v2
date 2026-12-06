@@ -11,12 +11,26 @@
 
 import assert from "node:assert/strict"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 function isWithin(root, target) {
   const rel = relative(root, target)
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+function safePathWithin(baseDir, rawTarget) {
+  const candidate = resolve(baseDir, rawTarget)
+  if (candidate !== baseDir && !candidate.startsWith(baseDir + sep)) {
+    throw new Error("ERROR: OpenCode checkout path must stay within the repository root")
+  }
+  const resolved = realpathSync(candidate)
+  if (resolved !== baseDir && !resolved.startsWith(baseDir + sep)) {
+    throw new Error("ERROR: OpenCode checkout symlink escapes the repository root")
+  }
+  if (!statSync(resolved).isDirectory()) {
+    throw new Error("ERROR: OpenCode checkout directory not found")
+  }
+  return resolved
 }
 
 const repoRootReal = realpathSync(process.cwd())
@@ -26,41 +40,12 @@ if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
   process.exit(2)
 }
 
-const runnerTempRoot = process.env.RUNNER_TEMP
-  ? (() => {
-      try {
-        return realpathSync(process.env.RUNNER_TEMP)
-      } catch {
-        return resolve(process.env.RUNNER_TEMP)
-      }
-    })()
-  : null
-const systemTmpRoot = realpathSync(tmpdir())
-
-const candidateDir = resolve(repoRootReal, rawArg)
-if (
-  candidateDir !== repoRootReal &&
-  !candidateDir.startsWith(repoRootReal + sep) &&
-  !candidateDir.startsWith(systemTmpRoot + sep) &&
-  !(runnerTempRoot !== null && (candidateDir === runnerTempRoot || candidateDir.startsWith(runnerTempRoot + sep)))
-) {
-  console.error("ERROR: OpenCode checkout path must stay within the repository or runner temp root")
-  process.exit(2)
-}
-if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
-  console.error("ERROR: OpenCode checkout directory not found")
+let opencodeDir
+try {
+  opencodeDir = safePathWithin(repoRootReal, rawArg)
+} catch (err) {
+  console.error(err instanceof Error ? err.message : "ERROR: OpenCode checkout directory not found")
   console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
-  process.exit(2)
-}
-
-const opencodeDir = realpathSync(candidateDir)
-if (
-  opencodeDir !== repoRootReal &&
-  !opencodeDir.startsWith(repoRootReal + sep) &&
-  !opencodeDir.startsWith(systemTmpRoot + sep) &&
-  !(runnerTempRoot !== null && (opencodeDir === runnerTempRoot || opencodeDir.startsWith(runnerTempRoot + sep)))
-) {
-  console.error("ERROR: OpenCode checkout symlink escapes the allowed roots")
   process.exit(2)
 }
 const pkgPath = join(opencodeDir, "package.json")
