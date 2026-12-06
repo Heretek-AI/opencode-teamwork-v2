@@ -214,13 +214,11 @@ function tryRecoverStalePeerLock(lock: string): boolean {
   return true
 }
 
-function cleanupPeerLock(fd: number | undefined, lock: string): void {
-  if (fd !== undefined) {
-    try {
-      closeSync(fd)
-    } catch {
-      // best effort: the registration result is what matters
-    }
+function cleanupPeerLock(fd: number, lock: string): void {
+  try {
+    closeSync(fd)
+  } catch {
+    // best effort: the registration result is what matters
   }
   try {
     unlinkSync(lock)
