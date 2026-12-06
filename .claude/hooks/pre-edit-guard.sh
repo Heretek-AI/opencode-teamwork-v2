@@ -27,7 +27,7 @@ target="$(extract_path)" || {
   exit 2
 }
 
-[ -z "$target" ] && exit 0
+[[ -z "$target" ]] && exit 0
 
 block() {
   echo "BLOCKED by Heretek-AI pre-edit-guard: $1" >&2
@@ -58,11 +58,9 @@ fi
 
 # 4. Protect fleet-managed read-only configs in downstream repos (allowed in Heretek-AI/.github itself)
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
-if [ ! -f "$project_dir/fleet-manifest.json" ]; then
-  if [[ "$base" == "lefthook.yml" || "$base" == ".editorconfig" || "$base" == ".gitattributes" || "$target" == *".claude/settings.json" || "$target" == *".claude/hooks/"* ]]; then
-    if [ -f "$target" ] && grep -qF "Managed by Heretek-AI/.github fleet-sync" "$target" 2>/dev/null; then
-      block "'$target' is managed by Heretek-AI/.github fleet-sync. Put local overrides in 'lefthook-local.yml' or '.claude/settings.local.json'."
-    fi
+if [[ ! -f "$project_dir/fleet-manifest.json" ]] && [[ "$base" == "lefthook.yml" || "$base" == ".editorconfig" || "$base" == ".gitattributes" || "$target" == *".claude/settings.json" || "$target" == *".claude/hooks/"* ]]; then
+  if [[ -f "$target" ]] && grep -qF "Managed by Heretek-AI/.github fleet-sync" "$target" 2>/dev/null; then
+    block "'$target' is managed by Heretek-AI/.github fleet-sync. Put local overrides in 'lefthook-local.yml' or '.claude/settings.local.json'."
   fi
 fi
 

@@ -11,15 +11,25 @@
 
 import assert from "node:assert/strict"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve } from "node:path"
 
+function isWithin(root, target) {
+  const rel = relative(root, target)
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+}
+
+const repoRootReal = realpathSync(process.cwd())
 const rawArg = process.argv[2] || process.env.OPENCODE_SRC_DIR || "opencode"
 if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
   console.error("ERROR: Invalid OpenCode checkout path")
   process.exit(2)
 }
 
-const candidateDir = resolve(process.cwd(), rawArg)
+const candidateDir = resolve(repoRootReal, rawArg)
+if (!isWithin(repoRootReal, candidateDir)) {
+  console.error("ERROR: OpenCode checkout path must stay within the repository root")
+  process.exit(2)
+}
 if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
   console.error("ERROR: OpenCode checkout directory not found")
   console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
@@ -27,9 +37,13 @@ if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
 }
 
 const opencodeDir = realpathSync(candidateDir)
+if (!isWithin(repoRootReal, opencodeDir)) {
+  console.error("ERROR: OpenCode checkout symlink escapes the repository root")
+  process.exit(2)
+}
 const pkgPath = join(opencodeDir, "package.json")
-if (!existsSync(pkgPath)) {
-  console.error("ERROR: Missing package.json in OpenCode checkout")
+if (!existsSync(pkgPath) || !isWithin(opencodeDir, realpathSync(pkgPath))) {
+  console.error("ERROR: Missing or invalid package.json in OpenCode checkout")
   process.exit(2)
 }
 
@@ -39,12 +53,15 @@ const safeVersion = versionMatch ? versionMatch[0] : "unknown"
 
 function readGitHeadShort(repoDir) {
   try {
-    const headRaw = readFileSync(join(repoDir, ".git", "HEAD"), "utf8").trim()
+    const gitDir = join(repoDir, ".git")
+    const headFile = join(gitDir, "HEAD")
+    if (!existsSync(headFile) || !isWithin(repoDir, realpathSync(headFile))) return "unknown"
+    const headRaw = readFileSync(headFile, "utf8").trim()
     if (headRaw.startsWith("ref: ")) {
       const refRel = headRaw.slice(5).trim()
-      if (!refRel.includes("..") && !refRel.includes("\0")) {
-        const refPath = join(repoDir, ".git", refRel)
-        if (existsSync(refPath)) {
+      if (/^refs\/[A-Za-z0-9_./-]+$/.test(refRel) && !refRel.includes("..")) {
+        const refPath = join(gitDir, refRel)
+        if (existsSync(refPath) && isWithin(gitDir, realpathSync(refPath))) {
           const sha = readFileSync(refPath, "utf8").trim()
           const m = /^[0-9a-f]{7,40}$/i.exec(sha)
           if (m) return m[0].slice(0, 10)
@@ -73,6 +90,7 @@ function readReq(rel) {
   assert.ok(EXPECTED_FILES.has(rel), `unexpected relative path: ${rel}`)
   const full = join(opencodeDir, rel)
   assert.ok(existsSync(full), `missing expected upstream file: ${rel}`)
+  assert.ok(isWithin(opencodeDir, realpathSync(full)), `symlink escape in upstream file: ${rel}`)
   return readFileSync(full, "utf8")
 }
 

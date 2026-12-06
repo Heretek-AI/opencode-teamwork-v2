@@ -21,8 +21,8 @@ except Exception:
 }
 
 target="$(extract_path)"
-[ -z "$target" ] && exit 0
-[ -f "$target" ] || exit 0
+[[ -z "$target" ]] && exit 0
+[[ -f "$target" ]] || exit 0
 
 case "$target" in
   *.py | *.pyi)
@@ -37,7 +37,7 @@ case "$target" in
   *.js | *.jsx | *.ts | *.tsx | *.mjs | *.cjs | *.json | *.jsonc | *.css)
     if command -v biome >/dev/null 2>&1; then
       biome check --write --no-errors-on-unmatched "$target" >/dev/null 2>&1 || true
-    elif command -v bunx >/dev/null 2>&1 && { [ -f "${CLAUDE_PROJECT_DIR:-.}/biome.jsonc" ] || [ -f "${CLAUDE_PROJECT_DIR:-.}/biome.json" ]; }; then
+    elif command -v bunx >/dev/null 2>&1 && { [[ -f "${CLAUDE_PROJECT_DIR:-.}/biome.jsonc" ]] || [[ -f "${CLAUDE_PROJECT_DIR:-.}/biome.json" ]]; }; then
       bunx --bun @biomejs/biome check --write --no-errors-on-unmatched "$target" >/dev/null 2>&1 || true
     elif command -v node >/dev/null 2>&1; then
       if [[ "$target" == *.json || "$target" == *.jsonc ]]; then
