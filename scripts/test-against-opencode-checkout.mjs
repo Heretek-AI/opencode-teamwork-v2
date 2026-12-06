@@ -21,24 +21,14 @@ function isWithin(root, target) {
 function safePathWithin(baseDir, rawTarget) {
   const candidate = resolve(baseDir, rawTarget)
   if (candidate !== baseDir && !candidate.startsWith(baseDir + sep)) {
-    console.error("ERROR: OpenCode checkout path must stay within the repository root")
-    process.exit(2)
+    throw new Error("ERROR: OpenCode checkout path must stay within the repository root")
   }
-  let resolved
-  try {
-    resolved = realpathSync(candidate)
-  } catch {
-    console.error("ERROR: OpenCode checkout directory not found")
-    console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
-    process.exit(2)
-  }
+  const resolved = realpathSync(candidate)
   if (resolved !== baseDir && !resolved.startsWith(baseDir + sep)) {
-    console.error("ERROR: OpenCode checkout symlink escapes the repository root")
-    process.exit(2)
+    throw new Error("ERROR: OpenCode checkout symlink escapes the repository root")
   }
   if (!statSync(resolved).isDirectory()) {
-    console.error("ERROR: OpenCode checkout directory not found")
-    process.exit(2)
+    throw new Error("ERROR: OpenCode checkout directory not found")
   }
   return resolved
 }
@@ -50,7 +40,14 @@ if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
   process.exit(2)
 }
 
-const opencodeDir = safePathWithin(repoRootReal, rawArg)
+let opencodeDir
+try {
+  opencodeDir = safePathWithin(repoRootReal, rawArg)
+} catch (err) {
+  console.error(err instanceof Error ? err.message : "ERROR: OpenCode checkout directory not found")
+  console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
+  process.exit(2)
+}
 const pkgPath = join(opencodeDir, "package.json")
 if (!existsSync(pkgPath) || !realpathSync(pkgPath).startsWith(opencodeDir + sep)) {
   console.error("ERROR: Missing or invalid package.json in OpenCode checkout")
