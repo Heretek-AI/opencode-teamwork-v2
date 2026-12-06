@@ -103,28 +103,35 @@ function resolveActivityMs(record: Record<string, unknown>): number | undefined 
   return undefined
 }
 
+function resolveTrackerStatus(record: Record<string, unknown>): string | undefined {
+  if (record.handoffRecorded === true) return "handoff"
+  if (typeof record.status === "string") return record.status
+  if (typeof record.stalled === "boolean") return record.stalled ? "stalled" : "active"
+  return undefined
+}
+
+function optStr(val: unknown): string | undefined {
+  return typeof val === "string" ? val : undefined
+}
+
 function mapTrackerEntry(key: string, value: Record<string, unknown>): TrackedSubagentState {
   const record = value && typeof value === "object" ? value : {}
-  const child = typeof record.childSessionID === "string" ? record.childSessionID : undefined
-  const session = typeof record.sessionId === "string" ? record.sessionId : undefined
+  const child = optStr(record.childSessionID)
+  const session = optStr(record.sessionId)
   const activityMs = resolveActivityMs(record)
-  let status = typeof record.status === "string" ? record.status : undefined
-  if (!status && typeof record.stalled === "boolean") {
-    status = record.stalled ? "stalled" : "active"
-  }
-  if (record.handoffRecorded === true) status = "handoff"
+  const status = resolveTrackerStatus(record)
   return {
     id: child || session || key,
-    ...(typeof record.agent === "string" ? { agent: record.agent } : {}),
+    ...(optStr(record.agent) ? { agent: optStr(record.agent) } : {}),
     ...(status ? { status } : {}),
     ...(child ? { sessionId: child } : {}),
-    ...(typeof record.parentSessionID === "string" ? { parentSessionId: record.parentSessionID } : {}),
-    ...(typeof record.runId === "string" ? { runId: record.runId } : {}),
-    ...(typeof record.runPath === "string" ? { runPath: record.runPath } : {}),
+    ...(optStr(record.parentSessionID) ? { parentSessionId: optStr(record.parentSessionID) } : {}),
+    ...(optStr(record.runId) ? { runId: optStr(record.runId) } : {}),
+    ...(optStr(record.runPath) ? { runPath: optStr(record.runPath) } : {}),
     ...(activityMs ? { updatedAt: new Date(activityMs).toISOString() } : {}),
     ...(typeof record.hadArtifactWrite === "boolean" ? { hadArtifactWrite: record.hadArtifactWrite } : {}),
     ...(typeof record.stopRequestedAt === "number" ? { stopRequestedAt: record.stopRequestedAt } : {}),
-    ...(typeof record.supersededBy === "string" ? { supersededBy: record.supersededBy } : {}),
+    ...(optStr(record.supersededBy) ? { supersededBy: optStr(record.supersededBy) } : {}),
   }
 }
 

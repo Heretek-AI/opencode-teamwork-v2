@@ -26,18 +26,28 @@ if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
   process.exit(2)
 }
 
-const allowedRoots = [repoRootReal, process.env.RUNNER_TEMP, tmpdir()]
-  .filter(Boolean)
-  .map((p) => {
-    try {
-      return realpathSync(p)
-    } catch {
-      return resolve(p)
-    }
-  })
+const runnerTempRoot = process.env.RUNNER_TEMP
+  ? (() => {
+      try {
+        return realpathSync(process.env.RUNNER_TEMP)
+      } catch {
+        return resolve(process.env.RUNNER_TEMP)
+      }
+    })()
+  : null
+const systemTmpRoot = realpathSync(tmpdir())
+
+function startsWithAllowedRoot(target) {
+  return (
+    target === repoRootReal ||
+    target.startsWith(repoRootReal + sep) ||
+    target.startsWith(systemTmpRoot + sep) ||
+    (runnerTempRoot !== null && (target === runnerTempRoot || target.startsWith(runnerTempRoot + sep)))
+  )
+}
 
 const candidateDir = resolve(repoRootReal, rawArg)
-if (!allowedRoots.some((root) => isWithin(root, candidateDir))) {
+if (!startsWithAllowedRoot(candidateDir)) {
   console.error("ERROR: OpenCode checkout path must stay within the repository or runner temp root")
   process.exit(2)
 }
@@ -48,12 +58,12 @@ if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
 }
 
 const opencodeDir = realpathSync(candidateDir)
-if (!allowedRoots.some((root) => isWithin(root, opencodeDir))) {
+if (!startsWithAllowedRoot(opencodeDir)) {
   console.error("ERROR: OpenCode checkout symlink escapes the allowed roots")
   process.exit(2)
 }
 const pkgPath = join(opencodeDir, "package.json")
-if (!existsSync(pkgPath) || !isWithin(opencodeDir, realpathSync(pkgPath))) {
+if (!existsSync(pkgPath) || !realpathSync(pkgPath).startsWith(opencodeDir + sep)) {
   console.error("ERROR: Missing or invalid package.json in OpenCode checkout")
   process.exit(2)
 }

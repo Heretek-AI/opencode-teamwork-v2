@@ -104,6 +104,18 @@ function assertSupportedKeywordsAndMeta(schema, path) {
   }
 }
 
+function assertSupportedRequired(schema, path) {
+  if (schema.required === undefined) return
+  if (!Array.isArray(schema.required) || schema.required.some((name) => typeof name !== "string")) {
+    throw new Error(`strictInput: "required" at ${pathText(path)} must be an array of strings`)
+  }
+  for (const name of schema.required) {
+    if (schema.properties !== undefined && !Object.hasOwn(schema.properties, name)) {
+      throw new Error(`strictInput: required property "${name}" at ${pathText(path)} is not declared in properties`)
+    }
+  }
+}
+
 function assertSupportedObjectSchema(schema, path) {
   if (schema.properties !== undefined) {
     if (!isRecord(schema.properties)) throw new Error(`strictInput: "properties" at ${pathText(path)} must be an object`)
@@ -111,16 +123,7 @@ function assertSupportedObjectSchema(schema, path) {
       assertSupportedSchema(child, [...path, name])
     }
   }
-  if (schema.required !== undefined) {
-    if (!Array.isArray(schema.required) || schema.required.some((name) => typeof name !== "string")) {
-      throw new Error(`strictInput: "required" at ${pathText(path)} must be an array of strings`)
-    }
-    for (const name of schema.required) {
-      if (schema.properties !== undefined && !Object.hasOwn(schema.properties, name)) {
-        throw new Error(`strictInput: required property "${name}" at ${pathText(path)} is not declared in properties`)
-      }
-    }
-  }
+  assertSupportedRequired(schema, path)
   if (schema.type === "object" && schema.properties === undefined && schema.additionalProperties === undefined) {
     throw new Error(
       `strictInput: object schema at ${pathText(path)} must declare "properties" or "additionalProperties"; ` +

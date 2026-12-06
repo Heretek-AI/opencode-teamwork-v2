@@ -227,17 +227,15 @@ function cleanupPeerLock(fd: number, lock: string): void {
   }
 }
 
-function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
-  const lock = `${peersFile}.lock`
-  let fd: number | undefined
+function acquirePeerLockFd(lock: string): { fd?: number; error?: string } {
   let staleRecovered = false
   for (let attempt = 0; attempt < PEER_LOCK_RETRIES; attempt += 1) {
     try {
-      fd = tryCreatePeerLock(lock)
-      break
+      return { fd: tryCreatePeerLock(lock) }
     } catch (err: any) {
-      const contention = ["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)
-      if (!contention) return { content: `Error: ${clean(err?.message, 200)}` }
+      if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)) {
+        return { error: `Error: ${clean(err?.message, 200)}` }
+      }
       if (!staleRecovered) {
         try {
           if (tryRecoverStalePeerLock(lock)) {
@@ -245,17 +243,23 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
             continue
           }
         } catch (staleErr: any) {
-          return { content: `Error: ${clean(staleErr?.message, 200)}` }
+          return { error: `Error: ${clean(staleErr?.message, 200)}` }
         }
       }
       sleepMs(PEER_LOCK_WAIT_MS)
     }
   }
-  if (fd === undefined) return { content: "Error: could not acquire the peer registry lock; retry the registration." }
+  return { error: "Error: could not acquire the peer registry lock; retry the registration." }
+}
+
+function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
+  const lock = `${peersFile}.lock`
+  const acquired = acquirePeerLockFd(lock)
+  if (acquired.fd === undefined) return { content: acquired.error! }
   try {
     return fn()
   } finally {
-    cleanupPeerLock(fd, lock)
+    cleanupPeerLock(acquired.fd, lock)
   }
 }
 

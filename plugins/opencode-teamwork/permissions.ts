@@ -488,6 +488,24 @@ async function resolveCallerRole(ev: PermissionEvaluation, ctx?: PermissionConte
   }
 }
 
+async function evaluateSpecOnlyRole(
+  ev: PermissionEvaluation,
+  role: string,
+  action: string,
+  getActiveRunDirs: ActiveRunDirsProvider,
+): Promise<void> {
+  if (action === "subagent") {
+    deny(ev, `team/${role} may not dispatch subagents.`)
+    return
+  }
+  if (action === "edit") {
+    const activeRunDirs = (await getActiveRunDirs(ev.sessionID)) ?? []
+    if (!specEditAllowed(ev.resources, activeRunDirs)) {
+      deny(ev, `team/${role} may only edit ${SPEC_ONLY_FILES.join(", ")} inside the active run directory.`)
+    }
+  }
+}
+
 async function evaluatePermission(
   ev: PermissionEvaluation,
   getActiveRunDirs: ActiveRunDirsProvider,
@@ -503,29 +521,13 @@ async function evaluatePermission(
   if (!role) return
 
   if (READ_ONLY_SET.has(role)) {
-    if (DENIED_ACTIONS.has(action)) {
-      deny(ev, `team/${role} is read-only and may not use "${action}".`)
-    }
+    if (DENIED_ACTIONS.has(action)) deny(ev, `team/${role} is read-only and may not use "${action}".`)
     return
   }
-
   if (SPEC_ONLY_SET.has(role)) {
-    if (action === "subagent") {
-      deny(ev, `team/${role} may not dispatch subagents.`)
-      return
-    }
-    if (action === "edit") {
-      const activeRunDirs = (await getActiveRunDirs(ev.sessionID)) ?? []
-      if (!specEditAllowed(ev.resources, activeRunDirs)) {
-        deny(
-          ev,
-          `team/${role} may only edit ${SPEC_ONLY_FILES.join(", ")} inside the active run directory.`,
-        )
-      }
-    }
+    await evaluateSpecOnlyRole(ev, role, action, getActiveRunDirs)
     return
   }
-
   if (ALL_LEAF_SET.has(role) && action === "subagent") {
     deny(ev, `team/${role} may not dispatch subagents.`)
   }
