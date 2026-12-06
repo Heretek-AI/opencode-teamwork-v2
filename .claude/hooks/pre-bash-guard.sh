@@ -26,7 +26,7 @@ cmd="$(extract_command)" || {
   exit 2
 }
 
-[ -z "$cmd" ] && exit 0
+[[ -z "$cmd" ]] && exit 0
 
 block() {
   echo "BLOCKED by Heretek-AI pre-bash-guard: $1" >&2

@@ -8,7 +8,7 @@ payload="$(cat)"
 
 # Prevent infinite Stop hook loops per Claude Code specification
 stop_active="false"
-if [ -n "$payload" ]; then
+if [[ -n "$payload" ]]; then
   if command -v jq >/dev/null 2>&1; then
     stop_active="$(printf '%s' "$payload" | jq -r '.stop_hook_active // false' 2>/dev/null || echo "false")"
   elif command -v python3 >/dev/null 2>&1; then
@@ -19,7 +19,7 @@ except Exception:
     print("false")')"
   fi
 fi
-[ "$stop_active" = "true" ] && exit 0
+[[ "$stop_active" = "true" ]] && exit 0
 
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
 if ! git -C "$project_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -79,18 +79,20 @@ except Exception:
   ) || true
 fi
 
-[ "${#changed_files[@]}" -eq 0 ] && exit 0
+[[ "${#changed_files[@]}" -eq 0 ]] && exit 0
 
 LOCAL_PATH_RE='file:///(home|Users|root)/|/(home|Users)/[^/[:space:]"'"'"'`<>]+/(Projects|Documents|Desktop|Downloads|\.gemini|\.claude|\.codex|\.cursor)(/|[^A-Za-z0-9_-]|$)'
 DEBUG_RE='(^|[[:space:];])(breakpoint\(\)|pdb\.set_trace\(\)|debugger;)([[:space:];]|$)'
 
 issues=()
 for rel in "${changed_files[@]}"; do
-  [ -f "$project_dir/$rel" ] || continue
+  [[ -f "$project_dir/$rel" ]] || continue
   # Skip evidence/report directories and hook scripts themselves
   case "$rel" in
     docs/evidence/* | docs/reports/* | .omo/* | .claude/hooks/* | templates/claude/hooks/*)
       continue
+      ;;
+    *)
       ;;
   esac
   if grep -nIE "$LOCAL_PATH_RE" "$project_dir/$rel" >/dev/null 2>&1; then
@@ -102,10 +104,12 @@ for rel in "${changed_files[@]}"; do
         issues+=("leftover debug breakpoint in $rel")
       fi
       ;;
+    *)
+      ;;
   esac
 done
 
-if [ "${#issues[@]}" -gt 0 ]; then
+if [[ "${#issues[@]}" -gt 0 ]]; then
   echo "BLOCKED by Heretek-AI stop-verify-gate: Clean up these hygiene issues before finishing:" >&2
   for item in "${issues[@]}"; do
     echo "  - $item" >&2
