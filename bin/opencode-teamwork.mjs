@@ -140,50 +140,66 @@ function takeValue(rest, flag, inlineValue, errors) {
   return rest.shift()
 }
 
+function handleAllFlag(options, command, rest, arg, inlineValue, errors) {
+  // `clean --all` is a boolean prune switch: it never consumes the next
+  // token. `init`/`models --all` need a provider/model value instead, and
+  // a bare or malformed `--all` is an exit-2 error reported before any
+  // write (a bare boolean must never be persisted as an agent model).
+  if (command !== "init" && command !== "models") {
+    if (inlineValue !== undefined) console.warn(`Ignoring value for "${safeEcho(arg)}"`)
+    options.all = true
+    return
+  }
+  const value = takeValue(rest, arg, inlineValue, errors)
+  if (value === undefined) return
+  if (!isProviderModelToken(value)) {
+    errors.push(`Invalid value for --all: "${safeEcho(value)}" (expected provider/model, e.g. anthropic/claude-sonnet-4-5)`)
+    return
+  }
+  options.all = value
+}
+
+function handleFlagToken(options, command, rest, raw, errors) {
+  const [arg, inlineValue] = splitFlagValue(raw)
+  if (BOOLEAN_FLAGS.has(arg)) {
+    if (inlineValue !== undefined) console.warn(`Ignoring value for boolean flag "${safeEcho(arg)}"`)
+    const [key, value] = BOOLEAN_FLAGS.get(arg)
+    options[key] = value
+    return
+  }
+  if (VALUE_FLAGS.has(arg)) {
+    const value = takeValue(rest, arg, inlineValue, errors)
+    if (value !== undefined) options[VALUE_FLAGS.get(arg)] = value
+    return
+  }
+  if (arg === "--session") {
+    const value = takeValue(rest, arg, inlineValue, errors)
+    if (value !== undefined) options.session = value
+    return
+  }
+  if (arg === "--all") {
+    handleAllFlag(options, command, rest, arg, inlineValue, errors)
+    return
+  }
+  if (arg === "--model") {
+    const pair = takeValue(rest, arg, inlineValue, errors)
+    if (pair !== undefined) parseModelAssignment(options, pair)
+    return
+  }
+  if (arg && !options.session && command === "clean" && !arg.startsWith("-")) {
+    options.session = arg
+    return
+  }
+  if (arg) console.warn(`Ignoring unknown argument: ${safeEcho(arg)}`)
+}
+
 function parseArgs(argv) {
   const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, prune: false, configDir: undefined, session: undefined, json: false, help: false, force: false }
   const errors = []
   const rest = [...argv]
   options.command = rest.shift()
-  const command = options.command
   while (rest.length) {
-    const raw = rest.shift()
-    const [arg, inlineValue] = splitFlagValue(raw)
-    if (BOOLEAN_FLAGS.has(arg)) {
-      if (inlineValue !== undefined) console.warn(`Ignoring value for boolean flag "${safeEcho(arg)}"`)
-      const [key, value] = BOOLEAN_FLAGS.get(arg)
-      options[key] = value
-    } else if (VALUE_FLAGS.has(arg)) {
-      const value = takeValue(rest, arg, inlineValue, errors)
-      if (value !== undefined) options[VALUE_FLAGS.get(arg)] = value
-    } else if (arg === "--session") {
-      const value = takeValue(rest, arg, inlineValue, errors)
-      if (value !== undefined) options.session = value
-    } else if (arg === "--all") {
-      // `clean --all` is a boolean prune switch: it never consumes the next
-      // token. `init`/`models --all` need a provider/model value instead, and
-      // a bare or malformed `--all` is an exit-2 error reported before any
-      // write (a bare boolean must never be persisted as an agent model).
-      if (command === "init" || command === "models") {
-        const value = takeValue(rest, arg, inlineValue, errors)
-        if (value === undefined) continue
-        if (!isProviderModelToken(value)) {
-          errors.push(`Invalid value for --all: "${safeEcho(value)}" (expected provider/model, e.g. anthropic/claude-sonnet-4-5)`)
-          continue
-        }
-        options.all = value
-      } else {
-        if (inlineValue !== undefined) console.warn(`Ignoring value for "${safeEcho(arg)}"`)
-        options.all = true
-      }
-    } else if (arg === "--model") {
-      const pair = takeValue(rest, arg, inlineValue, errors)
-      if (pair !== undefined) parseModelAssignment(options, pair)
-    } else if (arg && !options.session && command === "clean" && !arg.startsWith("-")) {
-      options.session = arg
-    } else if (arg) {
-      console.warn(`Ignoring unknown argument: ${safeEcho(arg)}`)
-    }
+    handleFlagToken(options, options.command, rest, rest.shift(), errors)
   }
   return { options, errors }
 }

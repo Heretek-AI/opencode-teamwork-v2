@@ -173,6 +173,92 @@ async function readSessionUsage(
   }
 }
 
+async function queryTreeViaNodeSqlite(dbPath: string, safeIds: string[]): Promise<TreeUsageResult | undefined> {
+  try {
+    const { DatabaseSync } = await import("node:sqlite")
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const placeholders = safeIds.map(() => "?").join(", ")
+      const stmt = db.prepare(`
+        WITH RECURSIVE tree AS (
+          SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
+          FROM session_v2 WHERE id IN (${placeholders})
+          UNION
+          SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
+          FROM session_v2 s JOIN tree t ON s.parent_id = t.id
+        )
+        SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
+      `)
+      const rows = stmt.all(...safeIds) as any[]
+      if (!rows || rows.length === 0) return undefined
+      return {
+        sessions: dedupeSessions(
+          rows.map((row) => ({
+            id: String(row.id),
+            parentId: row.parent_id ? String(row.parent_id) : undefined,
+            agent: row.agent ? String(row.agent) : undefined,
+            cost: finiteNumber(row.cost),
+            tokens: {
+              input: finiteNumber(row.tokens_input),
+              output: finiteNumber(row.tokens_output),
+              reasoning: finiteNumber(row.tokens_reasoning),
+              cache: { read: finiteNumber(row.tokens_cache_read), write: finiteNumber(row.tokens_cache_write) },
+            },
+          })),
+        ),
+        source: "opencode database (node:sqlite)",
+      }
+    } finally {
+      db.close()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function queryTreeViaSqliteCli(dbPath: string, safeIds: string[]): TreeUsageResult | undefined {
+  try {
+    const inClause = safeIds.map((id) => `'${id.replaceAll("'", "''")}'`).join(", ")
+    const sql = `
+      WITH RECURSIVE tree AS (
+        SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
+        FROM session_v2 WHERE id IN (${inClause})
+        UNION
+        SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
+        FROM session_v2 s JOIN tree t ON s.parent_id = t.id
+      )
+      SELECT id, coalesce(parent_id, ''), coalesce(agent, ''), cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
+    `
+    const sqliteBin = resolveTrustedExecutable("sqlite3")
+    if (!sqliteBin) return undefined
+    const raw = execFileSync(sqliteBin, [dbPath, "-separator", "\t", sql], { encoding: "utf8", timeout: 5000 })
+    const lines = raw.trim().split("\n").filter(Boolean)
+    if (lines.length === 0) return undefined
+    return {
+      sessions: dedupeSessions(
+        lines.map((line) => {
+          const [id, parentId, agent, cost, inp, out, reas, cr, cw] = line.split("\t")
+          return {
+            id,
+            parentId: parentId || undefined,
+            agent: agent || undefined,
+            cost: finiteNumber(cost),
+            tokens: {
+              input: finiteNumber(inp),
+              output: finiteNumber(out),
+              reasoning: finiteNumber(reas),
+              cache: { read: finiteNumber(cr), write: finiteNumber(cw) },
+            },
+          }
+        }),
+      ),
+      source: "opencode database (sqlite3 CLI)",
+    }
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Read cumulative cost + tokens for a root session and every descendant.
  * Returns `undefined` when no channel can answer.
@@ -187,92 +273,10 @@ export async function readSessionTreeUsage(
 
   const dbPath = getOpencodeDbPath(ctx)
   if (dbPath && existsSync(dbPath)) {
-    // 1. node:sqlite
-    // The recursive walk uses `UNION` (distinct), not `UNION ALL`: a cyclic
-    // `session_v2` graph (or two roots sharing a descendant) reaches each
-    // identical row once, so the query terminates instead of expanding
-    // forever. `dedupeSessions` below is then belt-and-braces.
-    try {
-      const { DatabaseSync } = await import("node:sqlite")
-      const db = new DatabaseSync(dbPath, { readOnly: true })
-      try {
-        const placeholders = safeIds.map(() => "?").join(", ")
-        const stmt = db.prepare(`
-          WITH RECURSIVE tree AS (
-            SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
-            FROM session_v2 WHERE id IN (${placeholders})
-            UNION
-            SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
-            FROM session_v2 s JOIN tree t ON s.parent_id = t.id
-          )
-          SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
-        `)
-        const rows = stmt.all(...safeIds) as any[]
-        if (rows && rows.length > 0) {
-          return {
-            sessions: dedupeSessions(rows.map((row) => ({
-              id: String(row.id),
-              parentId: row.parent_id ? String(row.parent_id) : undefined,
-              agent: row.agent ? String(row.agent) : undefined,
-              cost: finiteNumber(row.cost),
-              tokens: {
-                input: finiteNumber(row.tokens_input),
-                output: finiteNumber(row.tokens_output),
-                reasoning: finiteNumber(row.tokens_reasoning),
-                cache: { read: finiteNumber(row.tokens_cache_read), write: finiteNumber(row.tokens_cache_write) },
-              },
-            }))),
-            source: "opencode database (node:sqlite)",
-          }
-        }
-      } finally {
-        db.close()
-      }
-    } catch {
-      // fall through to the CLI
-    }
-
-    // 2. sqlite3 CLI
-    try {
-      const inClause = safeIds.map((id) => `'${id.replaceAll("'", "''")}'`).join(", ")
-      const sql = `
-        WITH RECURSIVE tree AS (
-          SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
-          FROM session_v2 WHERE id IN (${inClause})
-          UNION
-          SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
-          FROM session_v2 s JOIN tree t ON s.parent_id = t.id
-        )
-        SELECT id, coalesce(parent_id, ''), coalesce(agent, ''), cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
-      `
-      const sqliteBin = resolveTrustedExecutable("sqlite3")
-      if (sqliteBin) {
-        const raw = execFileSync(sqliteBin, [dbPath, "-separator", "\t", sql], { encoding: "utf8", timeout: 5000 })
-        const lines = raw.trim().split("\n").filter(Boolean)
-        if (lines.length > 0) {
-          return {
-            sessions: dedupeSessions(lines.map((line) => {
-              const [id, parentId, agent, cost, inp, out, reas, cr, cw] = line.split("\t")
-              return {
-                id,
-                parentId: parentId || undefined,
-                agent: agent || undefined,
-                cost: finiteNumber(cost),
-                tokens: {
-                  input: finiteNumber(inp),
-                  output: finiteNumber(out),
-                  reasoning: finiteNumber(reas),
-                  cache: { read: finiteNumber(cr), write: finiteNumber(cw) },
-                },
-              }
-            })),
-            source: "opencode database (sqlite3 CLI)",
-          }
-        }
-      }
-    } catch {
-      // fall through to the client
-    }
+    const viaNode = await queryTreeViaNodeSqlite(dbPath, safeIds)
+    if (viaNode) return viaNode
+    const viaCli = queryTreeViaSqliteCli(dbPath, safeIds)
+    if (viaCli) return viaCli
   }
 
   // 3. ctx.session.get single-session fallback
@@ -329,6 +333,126 @@ function round4(value: number): number {
   return Math.round(value * 1e4) / 1e4
 }
 
+function isValidUsdBound(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_USD
+}
+
+function resolveCostBudget(input: any, meta: any): number {
+  if (isValidUsdBound(input?.budgetUsd)) return input.budgetUsd
+  if (isValidUsdBound(meta?.budgetUsd)) return meta.budgetUsd
+  return DEFAULT_BUDGET_USD
+}
+
+function resolveCostRoots(input: any, meta: any, callSession: string | undefined): { roots: string[]; hasExplicitScope: boolean } {
+  const hasExplicitScope =
+    (typeof input?.sessionId === "string" && input.sessionId.trim() !== "") ||
+    (typeof meta?.rootSessionId === "string" && meta.rootSessionId.trim() !== "")
+  const roots: string[] = []
+  if (typeof input?.sessionId === "string" && input.sessionId) roots.push(input.sessionId)
+  if (!hasExplicitScope && callSession) roots.push(callSession)
+  if (typeof meta?.rootSessionId === "string" && meta.rootSessionId) roots.push(meta.rootSessionId)
+  return { roots, hasExplicitScope }
+}
+
+function sumTreeTokens(treeSessions: readonly SessionUsageItem[]): TokenUsage {
+  return treeSessions.reduce(
+    (sum, session) => ({
+      input: sum.input + session.tokens.input,
+      output: sum.output + session.tokens.output,
+      reasoning: sum.reasoning + session.tokens.reasoning,
+      cache: {
+        read: sum.cache.read + session.tokens.cache.read,
+        write: sum.cache.write + session.tokens.cache.write,
+      },
+    }),
+    { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  )
+}
+
+function applyManualAddUsd(
+  rawAddUsd: unknown,
+  ref: { runId: string; runDir: string } | undefined,
+  taskId: string,
+  manualUsd: number,
+  byTask: Record<string, number>,
+): { manualUsd: number; error?: string } {
+  if (rawAddUsd === undefined) return { manualUsd }
+  if (typeof rawAddUsd !== "number" || !Number.isFinite(rawAddUsd)) {
+    return { manualUsd, error: "Error: addUsd must be a finite number." }
+  }
+  if (rawAddUsd < 0) return { manualUsd, error: "Error: addUsd must be non-negative." }
+  if (rawAddUsd > MAX_USD) return { manualUsd, error: `Error: addUsd exceeds the $${MAX_USD} per-call limit.` }
+
+  const next = round4(manualUsd + rawAddUsd)
+  if (!Number.isFinite(next) || next > MAX_USD) {
+    return { manualUsd, error: `Error: total manual spend would exceed the $${MAX_USD} bound.` }
+  }
+  if (!ref) return { manualUsd: next }
+
+  const bucket = taskId || "_unattributed"
+  const prior = Number.isFinite(byTask[bucket]) ? byTask[bucket] : 0
+  byTask[bucket] = round4(prior + rawAddUsd)
+  try {
+    atomicWrite(
+      join(ref.runDir, "costs.json"),
+      JSON.stringify({ runId: ref.runId, manualUsd: next, byTask, updatedAt: new Date().toISOString() }, null, 2) + "\n",
+      0o600,
+    )
+  } catch (err: any) {
+    return { manualUsd, error: `Error: could not persist manual cost: ${clean(err?.message, 160)}` }
+  }
+  return { manualUsd: next }
+}
+
+function formatCostReport(params: {
+  action: string
+  budget: number
+  spent: number
+  tree: TreeUsageResult | undefined
+  treeSessions: readonly SessionUsageItem[]
+  tokenTotal: TokenUsage
+  byTask: Record<string, number>
+}): string {
+  const { action, budget, spent, tree, treeSessions, tokenTotal, byTask } = params
+  const pct = budgetPercent(spent, budget)
+  const source = tree ? `opencode session tree (${treeSessions.length} sessions, via ${tree.source})` : "manual (client unavailable)"
+  const unpricedSessions = treeSessions.filter((session) => {
+    const totalTok =
+      session.tokens.input +
+      session.tokens.output +
+      session.tokens.reasoning +
+      session.tokens.cache.read +
+      session.tokens.cache.write
+    return session.cost === 0 && totalTok > 0
+  })
+
+  const shouldHalt = budget > 0 && spent >= (budget * BUDGET_HALT_PCT) / 100
+  const warn = shouldHalt ? `\n⚠ ${pct}% of budget used — advisory: halt non-essential workers and ask the user.` : ""
+  const unpricedNote =
+    unpricedSessions.length > 0
+      ? `\nNote: ${unpricedSessions.length} session(s) had non-zero tokens at $0 reported cost (unpriced/free model or routing group) — 80% USD budget warning is unavailable for unpriced sessions.`
+      : ""
+  const taskBreakdown = Object.entries(byTask)
+    .map(([key, value]) => `    ${clean(key, 64)}: $${value}`)
+    .join("\n")
+  const taskLine = taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""
+  const remaining = budget > 0 ? round4(Math.max(0, budget - spent)) : 0
+  const spentSummary =
+    unpricedSessions.length > 0
+      ? `$${spent} priced + ${unpricedSessions.length} unpriced session(s) (${tokenTotal.input} in / ${tokenTotal.output} out tokens)`
+      : `$${spent} (${pct}%)`
+  const budgetLine =
+    action === "budget"
+      ? `Budget: $${budget} · spent: ${spentSummary} · remaining: $${remaining}`
+      : `Budget: $${budget} · spent: ${spentSummary}`
+  const tokenLine =
+    treeSessions.length > 0
+      ? `\nTokens: input ${tokenTotal.input}, output ${tokenTotal.output}, reasoning ${tokenTotal.reasoning}, cache read ${tokenTotal.cache.read}, cache write ${tokenTotal.cache.write}`
+      : ""
+  return `${budgetLine}${warn}${unpricedNote}${taskLine}\n(source: ${source})${tokenLine}`
+}
+
+
 /**
  * Register `teamwork_cost`. `deps.root` is the repo root used to resolve an
  * optional `runId`; `deps.ctx` is the plugin context used for `ctx.app.channel`
@@ -378,163 +502,31 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         }
       }
 
-      let meta: any
-      if (ref) {
-        meta = readJsonArtifact(join(ref.runDir, ".meta.json"))
-      }
-
+      const meta = ref ? readJsonArtifact(join(ref.runDir, ".meta.json")) : undefined
       const taskId = typeof input?.taskId === "string" ? input.taskId : ""
       if (taskId && (!TASK_ID.test(taskId) || taskId.includes(".."))) {
         return { content: `Error: invalid task id "${clean(taskId, 32)}".` }
       }
 
-      // A malformed/negative/over-large override or metadata budget falls back
-      // to the default rather than producing an infinite or nonsense percent.
-      let budget = DEFAULT_BUDGET_USD
-      if (
-        typeof input?.budgetUsd === "number" &&
-        Number.isFinite(input.budgetUsd) &&
-        input.budgetUsd >= 0 &&
-        input.budgetUsd <= MAX_USD
-      ) {
-        budget = input.budgetUsd
-      } else if (
-        typeof meta?.budgetUsd === "number" &&
-        Number.isFinite(meta.budgetUsd) &&
-        meta.budgetUsd >= 0 &&
-        meta.budgetUsd <= MAX_USD
-      ) {
-        budget = meta.budgetUsd
-      }
-
+      const budget = resolveCostBudget(input, meta)
       const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
-      // The calling session is only a query root when nothing explicit scopes
-      // the query: an explicit input.sessionId or a bound meta.rootSessionId
-      // means the caller's own spend must not leak into the reported total.
-      const hasExplicitScope =
-        (typeof input?.sessionId === "string" && input.sessionId.trim() !== "") ||
-        (typeof meta?.rootSessionId === "string" && meta.rootSessionId.trim() !== "")
-      const roots: string[] = []
-      if (typeof input?.sessionId === "string" && input.sessionId) roots.push(input.sessionId)
-      if (!hasExplicitScope && callSession) roots.push(callSession)
-      if (typeof meta?.rootSessionId === "string" && meta.rootSessionId) roots.push(meta.rootSessionId)
-
+      const { roots, hasExplicitScope } = resolveCostRoots(input, meta, callSession)
       const tree = await readSessionTreeUsage(deps.ctx, roots, hasExplicitScope ? undefined : callSession)
       const treeSessions = tree?.sessions ?? []
       const treeCost = round4(treeSessions.reduce((sum, session) => sum + (Number(session.cost) || 0), 0))
-      const tokenTotal: TokenUsage = treeSessions.reduce(
-        (sum, session) => ({
-          input: sum.input + session.tokens.input,
-          output: sum.output + session.tokens.output,
-          reasoning: sum.reasoning + session.tokens.reasoning,
-          cache: {
-            read: sum.cache.read + session.tokens.cache.read,
-            write: sum.cache.write + session.tokens.cache.write,
-          },
-        }),
-        { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      )
+      const tokenTotal = sumTreeTokens(treeSessions)
 
       const costs = ref ? readCostsFile(ref.runDir) : undefined
       const persisted =
         typeof costs?.manualUsd === "number" && Number.isFinite(costs.manualUsd)
           ? Math.min(Math.max(costs.manualUsd, 0), MAX_USD)
           : 0
-      let manualUsd = persisted
       const byTask: Record<string, number> = costs?.byTask ? { ...costs.byTask } : {}
+      const updated = applyManualAddUsd(input?.addUsd, ref, taskId, persisted, byTask)
+      if (updated.error) return { content: updated.error }
 
-      // addUsd is honored for both `report` and `budget` (it is bookkeeping, not
-      // a query mode). The value is validated here as well as in the schema
-      // because execute() is called directly in tests and by some hosts.
-      let addUsd: number | undefined
-      if (input?.addUsd !== undefined) {
-        if (typeof input.addUsd !== "number" || !Number.isFinite(input.addUsd)) {
-          return { content: "Error: addUsd must be a finite number." }
-        }
-        if (input.addUsd < 0) return { content: "Error: addUsd must be non-negative." }
-        if (input.addUsd > MAX_USD) {
-          return { content: `Error: addUsd exceeds the $${MAX_USD} per-call limit.` }
-        }
-        addUsd = input.addUsd
-      }
-      if (addUsd !== undefined) {
-        // Read-modify-write on costs.json. Storage has no CAS, so two
-        // concurrent addUsd calls can both start from the same persisted value:
-        // the update is additive against a snapshot but the last writer wins,
-        // and one increment may be lost. Callers that need strict accounting
-        // must serialize their addUsd calls.
-        const next = round4(manualUsd + addUsd)
-        if (!Number.isFinite(next) || next > MAX_USD) {
-          return { content: `Error: total manual spend would exceed the $${MAX_USD} bound.` }
-        }
-        if (ref) {
-          manualUsd = next
-          const bucket = taskId || "_unattributed"
-          const prior = Number.isFinite(byTask[bucket]) ? byTask[bucket] : 0
-          byTask[bucket] = round4(prior + addUsd)
-          try {
-            atomicWrite(
-              join(ref.runDir, "costs.json"),
-              JSON.stringify(
-                { runId: ref.runId, manualUsd, byTask, updatedAt: new Date().toISOString() },
-                null,
-                2,
-              ) + "\n",
-              0o600,
-            )
-          } catch (err: any) {
-            return { content: `Error: could not persist manual cost: ${clean(err?.message, 160)}` }
-          }
-        } else {
-          // No run to persist into: report the amount for this call only.
-          manualUsd = next
-        }
-      }
-
-      const spent = round4(treeCost + manualUsd)
-      const pct = budgetPercent(spent, budget)
-      const source = tree
-        ? `opencode session tree (${treeSessions.length} sessions, via ${tree.source})`
-        : "manual (client unavailable)"
-
-      const unpricedSessions = treeSessions.filter((session) => {
-        const totalTok =
-          session.tokens.input +
-          session.tokens.output +
-          session.tokens.reasoning +
-          session.tokens.cache.read +
-          session.tokens.cache.write
-        return session.cost === 0 && totalTok > 0
-      })
-
-      const shouldHalt = budget > 0 && spent >= (budget * BUDGET_HALT_PCT) / 100
-      const warn = shouldHalt
-        ? `\n⚠ ${pct}% of budget used — advisory: halt non-essential workers and ask the user.`
-        : ""
-      const unpricedNote =
-        unpricedSessions.length > 0
-          ? `\nNote: ${unpricedSessions.length} session(s) had non-zero tokens at $0 reported cost (unpriced/free model or routing group) — 80% USD budget warning is unavailable for unpriced sessions.`
-          : ""
-      const taskBreakdown = Object.entries(byTask)
-        .map(([key, value]) => `    ${clean(key, 64)}: $${value}`)
-        .join("\n")
-      const taskLine = taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""
-      const remaining = budget > 0 ? round4(Math.max(0, budget - spent)) : 0
-      const spentSummary =
-        unpricedSessions.length > 0
-          ? `$${spent} priced + ${unpricedSessions.length} unpriced session(s) (${tokenTotal.input} in / ${tokenTotal.output} out tokens)`
-          : `$${spent} (${pct}%)`
-      const budgetLine =
-        action === "budget"
-          ? `Budget: $${budget} · spent: ${spentSummary} · remaining: $${remaining}`
-          : `Budget: $${budget} · spent: ${spentSummary}`
-
-      const tokenLine =
-        treeSessions.length > 0
-          ? `\nTokens: input ${tokenTotal.input}, output ${tokenTotal.output}, reasoning ${tokenTotal.reasoning}, cache read ${tokenTotal.cache.read}, cache write ${tokenTotal.cache.write}`
-          : ""
-
-      return { content: `${budgetLine}${warn}${unpricedNote}${taskLine}\n(source: ${source})${tokenLine}` }
+      const spent = round4(treeCost + updated.manualUsd)
+      return { content: formatCostReport({ action, budget, spent, tree, treeSessions, tokenTotal, byTask }) }
     },
   })
 }
