@@ -11,11 +11,11 @@
 
 import assert from "node:assert/strict"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { isAbsolute, join, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 function isWithin(root, target) {
   const rel = relative(root, target)
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 const repoRootReal = realpathSync(process.cwd())
@@ -26,10 +26,6 @@ if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
 }
 
 const candidateDir = resolve(repoRootReal, rawArg)
-if (!isWithin(repoRootReal, candidateDir)) {
-  console.error("ERROR: OpenCode checkout path must stay within the repository root")
-  process.exit(2)
-}
 if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
   console.error("ERROR: OpenCode checkout directory not found")
   console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
@@ -37,7 +33,7 @@ if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
 }
 
 const opencodeDir = realpathSync(candidateDir)
-if (!isWithin(repoRootReal, opencodeDir)) {
+if (!isAbsolute(rawArg) && !isWithin(repoRootReal, opencodeDir)) {
   console.error("ERROR: OpenCode checkout symlink escapes the repository root")
   process.exit(2)
 }
@@ -59,7 +55,7 @@ function readGitHeadShort(repoDir) {
     const headRaw = readFileSync(headFile, "utf8").trim()
     if (headRaw.startsWith("ref: ")) {
       const refRel = headRaw.slice(5).trim()
-      if (/^refs\/[A-Za-z0-9_./-]+$/.test(refRel) && !refRel.includes("..")) {
+      if (/^refs\/[A-Za-z0-9_.+/=@-]+$/.test(refRel) && !refRel.includes("..")) {
         const refPath = join(gitDir, refRel)
         if (existsSync(refPath) && isWithin(gitDir, realpathSync(refPath))) {
           const sha = readFileSync(refPath, "utf8").trim()
