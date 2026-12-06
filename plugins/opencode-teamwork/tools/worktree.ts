@@ -354,6 +354,25 @@ function buildSetupPlan(
   }
 }
 
+function advanceDetachedVerifier(plan: SetupPlan, state: { head?: string }, root: string): { content: string } | undefined {
+  const wantRef = plan.detachRef ?? "HEAD"
+  const wantSha = resolveRefSha(root, wantRef)
+  if (!wantSha || !state.head || state.head === wantSha) return undefined
+  const advanced = execGit(["checkout", "--detach", wantRef], plan.target)
+  if (advanced.code !== 0) {
+    return {
+      content:
+        `refused: ${plan.target} is detached at ${state.head} but ${wantRef} is at ${wantSha}; ` +
+        `could not advance it: ${advanced.stderr || advanced.stdout || "git checkout --detach failed"}`,
+    }
+  }
+  return {
+    content:
+      `${plan.label} worktree already ready at: ${plan.target}\n` +
+      `Branch: ${wantRef} (detached, refreshed ${state.head.slice(0, 12)} -> ${wantSha.slice(0, 12)})`,
+  }
+}
+
 function handleExistingWorktree(plan: SetupPlan, root: string): { content: string } {
   const state = existingWorktreeState(plan.target)
   if (!state) {
@@ -366,23 +385,8 @@ function handleExistingWorktree(plan: SetupPlan, root: string): { content: strin
     return { content: `refused: ${plan.target} already exists on ${actual}, expected ${wanted}` }
   }
   if (plan.expectedBranch === "detached" && state.detached) {
-    const wantRef = plan.detachRef ?? "HEAD"
-    const wantSha = resolveRefSha(root, wantRef)
-    if (wantSha && state.head && state.head !== wantSha) {
-      const advanced = execGit(["checkout", "--detach", wantRef], plan.target)
-      if (advanced.code !== 0) {
-        return {
-          content:
-            `refused: ${plan.target} is detached at ${state.head} but ${wantRef} is at ${wantSha}; ` +
-            `could not advance it: ${advanced.stderr || advanced.stdout || "git checkout --detach failed"}`,
-        }
-      }
-      return {
-        content:
-          `${plan.label} worktree already ready at: ${plan.target}\n` +
-          `Branch: ${wantRef} (detached, refreshed ${state.head.slice(0, 12)} -> ${wantSha.slice(0, 12)})`,
-      }
-    }
+    const advancedResult = advanceDetachedVerifier(plan, state, root)
+    if (advancedResult) return advancedResult
   }
   const shown = state.detached ? `${plan.detachRef ?? "HEAD"} (detached)` : state.branch
   return { content: `${plan.label} worktree already ready at: ${plan.target}\nBranch: ${shown}` }

@@ -458,6 +458,18 @@ function formatCostReport(params: {
  * optional `runId`; `deps.ctx` is the plugin context used for `ctx.app.channel`
  * and the `ctx.session.get` fallback.
  */
+function resolveOptionalRun(
+  root: string,
+  runId: unknown,
+): { ref?: { runId: string; runDir: string; paths: any }; error?: string } {
+  if (typeof runId !== "string" || !runId) return {}
+  try {
+    return { ref: resolveRun(root, runId) }
+  } catch (err: any) {
+    return { error: `Error: ${clean(err?.message, 200)}` }
+  }
+}
+
 export function registerCostTool(editor: any, deps: { root: string; ctx?: any }): void {
   editor.add({
     name: "cost",
@@ -492,15 +504,9 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
       if (action !== "report" && action !== "budget") {
         return { content: `Error: unknown action "${action}". Allowed: report | budget` }
       }
-
-      let ref: { runId: string; runDir: string; paths: any } | undefined
-      if (typeof input?.runId === "string" && input.runId) {
-        try {
-          ref = resolveRun(deps.root, input.runId)
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-      }
+      const resolved = resolveOptionalRun(deps.root, input?.runId)
+      if (resolved.error) return { content: resolved.error }
+      const ref = resolved.ref
 
       const meta = ref ? readJsonArtifact(join(ref.runDir, ".meta.json")) : undefined
       const taskId = typeof input?.taskId === "string" ? input.taskId : ""

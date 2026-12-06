@@ -159,6 +159,11 @@ function handleAllFlag(options, command, rest, arg, inlineValue, errors) {
   options.all = value
 }
 
+function applyValueFlag(options, arg, rest, inlineValue, errors) {
+  const value = takeValue(rest, arg, inlineValue, errors)
+  if (value !== undefined) options[VALUE_FLAGS.get(arg)] = value
+}
+
 function handleFlagToken(options, command, rest, raw, errors) {
   const [arg, inlineValue] = splitFlagValue(raw)
   if (BOOLEAN_FLAGS.has(arg)) {
@@ -168,22 +173,18 @@ function handleFlagToken(options, command, rest, raw, errors) {
     return
   }
   if (VALUE_FLAGS.has(arg)) {
-    const value = takeValue(rest, arg, inlineValue, errors)
-    if (value !== undefined) options[VALUE_FLAGS.get(arg)] = value
+    applyValueFlag(options, arg, rest, inlineValue, errors)
     return
   }
-  if (arg === "--session") {
-    const value = takeValue(rest, arg, inlineValue, errors)
-    if (value !== undefined) options.session = value
+  if (arg === "--session" || arg === "--model") {
+    const val = takeValue(rest, arg, inlineValue, errors)
+    if (val === undefined) return
+    if (arg === "--session") options.session = val
+    else parseModelAssignment(options, val)
     return
   }
   if (arg === "--all") {
     handleAllFlag(options, command, rest, arg, inlineValue, errors)
-    return
-  }
-  if (arg === "--model") {
-    const pair = takeValue(rest, arg, inlineValue, errors)
-    if (pair !== undefined) parseModelAssignment(options, pair)
     return
   }
   if (arg && !options.session && command === "clean" && !arg.startsWith("-")) {
