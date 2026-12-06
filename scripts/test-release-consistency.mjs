@@ -21,7 +21,8 @@ function check(name, condition, detail) {
     console.log(`ok  ${name}`)
   } else {
     failed += 1
-    console.error(`FAIL  ${name}${detail ? `: ${detail}` : ""}`)
+    const suffix = detail ? `: ${detail}` : ""
+    console.error(`FAIL  ${name}${suffix}`)
   }
 }
 

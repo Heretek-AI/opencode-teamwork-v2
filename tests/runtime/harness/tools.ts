@@ -67,7 +67,7 @@ export function toolById(tools: LocationTools, id: string) {
 }
 
 /** Call a tool exactly as the host's snapshot executor would (runtime validation included). */
-export async function runtimeExecute(
+export function runtimeExecute(
   tools: LocationTools,
   id: string,
   input: unknown,
@@ -82,7 +82,7 @@ export async function runtimeExecute(
 }
 
 /** Call the registered executor directly; returns the plugin's raw result object. */
-export async function rawExecute(tool: any, input: unknown, target: ToolTarget): Promise<any> {
+export function rawExecute(tool: any, input: unknown, target: ToolTarget): Promise<any> {
   return Effect.runPromise(
     tool.execute(input, {
       ...context(target),

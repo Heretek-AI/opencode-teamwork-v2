@@ -93,12 +93,27 @@ function normalize(name: string, raw: any): ToolResult {
   }
 }
 
+function formatUnknownError(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`
+  if (typeof error === "string") return error
+  if (typeof error === "number" || typeof error === "boolean" || typeof error === "bigint") {
+    return `${error}`
+  }
+  if (error === null) return "null"
+  if (error === undefined) return "undefined"
+  try {
+    return JSON.stringify(error) ?? Object.prototype.toString.call(error)
+  } catch {
+    return Object.prototype.toString.call(error)
+  }
+}
+
 function failure(name: string, error: unknown): ToolResult {
   return {
     name,
     status: "ERROR",
     content: "",
-    error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    error: formatUnknownError(error),
   }
 }
 

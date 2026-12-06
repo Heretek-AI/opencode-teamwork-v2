@@ -202,7 +202,7 @@ export function isActiveRunDir(runPath: string): boolean {
  * `action: "send"` (the 1.0.0 report-back channel).
  */
 function isRealToolProgress(event: any): boolean {
-  if (!event || event.status !== "completed") return false
+  if (event?.status !== "completed") return false
   const tool = typeof event.tool === "string" ? event.tool : ""
   if (!tool || tool === "subagent") return false
   if (tool === "teamwork_peer") {

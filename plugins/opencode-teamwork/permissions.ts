@@ -93,7 +93,7 @@ type PermissionContext = {
     hook?: (name: string, fn: PermissionHook) => unknown
   }
   session?: {
-    get?: (args: { sessionID?: string }) => unknown | Promise<unknown>
+    get?: (args: { sessionID?: string }) => unknown
   }
 }
 

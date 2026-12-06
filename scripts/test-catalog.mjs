@@ -108,10 +108,10 @@ for (const [id, tool] of registered) {
 
 // The guard itself must be able to fail: unsupported constructs (format, $ref,
 // oneOf) are refused loudly at registration time, not treated as annotations.
-for (const [label, candidate, pattern] of [
-  ["format", { type: "object", properties: { x: { type: "string", format: "email" } }, additionalProperties: false }, /unsupported keyword "format"/],
-  ["$ref", { type: "object", properties: { x: { $ref: "#/$defs/x" } }, additionalProperties: false }, /unsupported keyword "\$ref"/],
-  ["oneOf", { type: "object", oneOf: [{ type: "object", properties: {}, additionalProperties: false }] }, /unsupported keyword "oneOf"/],
+for (const { label, candidate, pattern } of [
+  { label: "format", candidate: { type: "object", properties: { x: { type: "string", format: "email" } }, additionalProperties: false }, pattern: /unsupported keyword "format"/ },
+  { label: "$ref", candidate: { type: "object", properties: { x: { $ref: "#/$defs/x" } }, additionalProperties: false }, pattern: /unsupported keyword "\$ref"/ },
+  { label: "oneOf", candidate: { type: "object", oneOf: [{ type: "object", properties: {}, additionalProperties: false }] }, pattern: /unsupported keyword "oneOf"/ },
 ]) {
   let refused = false
   try {
