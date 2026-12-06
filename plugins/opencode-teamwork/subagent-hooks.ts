@@ -51,6 +51,7 @@ const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
 const MAX_FENCED_SESSIONS = 512
 export const MAX_NOOP_STREAK = 3
+export const MAX_NO_PROGRESS_TURNS = 10
 
 function isNoopCommandText(raw: string): boolean {
   const trimmed = raw.trim()
@@ -93,6 +94,7 @@ type TrackedSubagent = {
   idleNudges: number
   stalled: boolean
   noopStreak: number
+  noProgressTurns: number
   hadArtifactWrite: boolean
   stopRequestedAt?: number
   supersededBy?: string
@@ -254,14 +256,43 @@ function handleFencedActivity(sessionID: string, tracked: TrackedSubagent | unde
   }
 }
 
-function handleNoopActivity(tracked: TrackedSubagent | undefined): void {
+function isEmptyOutputShellEvent(event: any): boolean {
+  const tool = typeof event?.tool === "string" ? event.tool : ""
+  if (tool !== "shell" && tool !== "bash") return false
+  const out = typeof event?.result?.content === "string" ? event.result.content.trim() : ""
+  return out.length === 0
+}
+
+function tripDeadlockGuard(
+  sessionID: string,
+  tracked: TrackedSubagent,
+  ctx: any,
+  reason: string,
+): void {
+  tracked.stalled = true
+  tracked.status = "stalled"
+  tracked.idleNudges = MAX_IDLE_NUDGES
+  console.warn(`[opencode-teamwork] session ${sessionID} (${tracked.agent}) stalled: ${reason}`)
+  if (typeof ctx?.session?.interrupt === "function") {
+    Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => {})
+  }
+}
+
+function handleNoopActivity(sessionID: string, tracked: TrackedSubagent | undefined, ctx: any): void {
   if (!tracked) return
   tracked.noopStreak += 1
+  tracked.noProgressTurns += 1
   if (tracked.noopStreak >= MAX_NOOP_STREAK) {
-    tracked.stalled = true
-    tracked.status = "stalled"
-    tracked.idleNudges = MAX_IDLE_NUDGES
+    tripDeadlockGuard(sessionID, tracked, ctx, `noopStreak=${tracked.noopStreak}`)
+  } else if (tracked.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
+    tripDeadlockGuard(sessionID, tracked, ctx, `noProgressTurns=${tracked.noProgressTurns}`)
   }
+}
+
+function isArtifactModifyingTool(tool: string, event: any): boolean {
+  if (tool === "edit" || tool === "write") return true
+  if (tool === "teamwork_peer" && event?.input?.action === "send") return true
+  return (tool === "shell" || tool === "bash") && !isEmptyOutputShellEvent(event)
 }
 
 function markParentArtifactWrite(parentSessionID: string | undefined): void {
@@ -283,28 +314,29 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
     handleFencedActivity(sessionID, tracked, ctx)
     return
   }
-  if (isNoopShellEvent(event)) {
-    handleNoopActivity(tracked)
+  if (isNoopShellEvent(event) || isEmptyOutputShellEvent(event)) {
+    handleNoopActivity(sessionID, tracked, ctx)
     return
   }
   if (!tracked || !isRealToolProgress(event)) return
 
   tracked.idleNudges = 0
-  tracked.stalled = false
   tracked.noopStreak = 0
-  if (tracked.status === "idle" || tracked.status === "stalled") {
-    tracked.status = "running"
-  }
   const tool = typeof event.tool === "string" ? event.tool : ""
-  const isArtifactTool =
-    tool === "edit" ||
-    tool === "write" ||
-    tool === "shell" ||
-    tool === "bash" ||
-    (tool === "teamwork_peer" && event?.input?.action === "send")
-  if (isArtifactTool) {
+  if (isArtifactModifyingTool(tool, event)) {
+    tracked.stalled = false
+    tracked.noProgressTurns = 0
+    if (tracked.status === "idle" || tracked.status === "stalled") {
+      tracked.status = "running"
+    }
     tracked.hadArtifactWrite = true
     markParentArtifactWrite(tracked.parentSessionID)
+    return
+  }
+
+  tracked.noProgressTurns += 1
+  if (tracked.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
+    tripDeadlockGuard(sessionID, tracked, ctx, `noProgressTurns=${tracked.noProgressTurns}`)
   }
 }
 
@@ -329,6 +361,7 @@ function upsertTrackedSubagent(info: {
     existing.idleNudges = 0
     existing.stalled = false
     existing.noopStreak = 0
+    existing.noProgressTurns = 0
     return
   }
   setBounded(
@@ -346,6 +379,7 @@ function upsertTrackedSubagent(info: {
       idleNudges: 0,
       stalled: false,
       noopStreak: 0,
+      noProgressTurns: 0,
       hadArtifactWrite: false,
     },
     MAX_TRACKED_SESSIONS,

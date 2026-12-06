@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-06
+
+### Fixed
+
+- **Broadened no-progress deadlock guard (`#83`).** `subagent-hooks.ts` now
+  tracks both empty-output `shell`/`bash` commands (counted toward
+  `MAX_NOOP_STREAK = 3`) and consecutive non-artifact turns (`MAX_NO_PROGRESS_TURNS = 10`
+  without `edit`, `write`, non-empty `shell`, or `teamwork_peer send`), tripping
+  `stalled`, logging diagnostics, and invoking `ctx.session.interrupt`.
+
 ## [1.0.1] - 2026-12-06
 
 ### Added

@@ -20,6 +20,7 @@ import {
   IDLE_ELIGIBLE_ROLES,
   MAX_IDLE_NUDGES,
   MAX_NOOP_STREAK,
+  MAX_NO_PROGRESS_TURNS,
   fenceSession,
   fencedSessions,
   isActiveRunDir,
@@ -563,6 +564,74 @@ try {
     assert.equal(mock.interruptCalls.length, 1)
     assert.equal(mock.interruptCalls[0].sessionID, "ses-impl-fenced")
     fencedSessions.delete("ses-impl-fenced")
+  })
+
+  await runCase("empty-output shell commands trip stalled + interrupt after MAX_NOOP_STREAK", async () => {
+    const runPath = makeRun("run-empty-shell")
+    const mock = createMockCtx({ "ses-impl-empty-sh": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-empty-sh",
+      role: "team/implementer",
+    })
+    const emitEmpty = (i) =>
+      mock.emitToolAfter({
+        tool: "shell",
+        id: `call-empty-${i}`,
+        sessionID: "ses-impl-empty-sh",
+        agent: "team/implementer",
+        status: "completed",
+        input: { command: "pwd >/dev/null" },
+        result: { content: "   " },
+      })
+    await Promise.all([0, 1, 2].map((i) => emitEmpty(i)))
+    const entry = map.get("ses-impl-empty-sh")
+    assert.equal(entry.stalled, true)
+    assert.equal(entry.status, "stalled")
+    assert.equal(mock.interruptCalls.length, 1)
+  })
+
+  await runCase("extended non-artifact turns trip stalled + interrupt at MAX_NO_PROGRESS_TURNS", async () => {
+    const runPath = makeRun("run-noprogress")
+    const mock = createMockCtx({ "ses-impl-np": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-np",
+      role: "team/implementer",
+    })
+    const reads = Array.from({ length: MAX_NO_PROGRESS_TURNS - 1 }, (_, i) =>
+      mock.emitToolAfter({
+        tool: "read",
+        id: `call-read-${i}`,
+        sessionID: "ses-impl-np",
+        agent: "team/implementer",
+        status: "completed",
+        result: { content: "ok" },
+      }),
+    )
+    await Promise.all(reads)
+    assert.equal(map.get("ses-impl-np").stalled, false)
+    assert.equal(mock.interruptCalls.length, 0)
+
+    await mock.emitToolAfter({
+      tool: "read",
+      id: "call-read-last",
+      sessionID: "ses-impl-np",
+      agent: "team/implementer",
+      status: "completed",
+      result: { content: "ok" },
+    })
+    assert.equal(map.get("ses-impl-np").stalled, true)
+    assert.equal(map.get("ses-impl-np").status, "stalled")
+    assert.equal(mock.interruptCalls.length, 1)
   })
 } finally {
   rmSync(tmp, { recursive: true, force: true })
