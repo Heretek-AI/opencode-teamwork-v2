@@ -54,39 +54,7 @@ if (!existsSync(pkgPath) || !realpathSync(pkgPath).startsWith(opencodeDir + sep)
   process.exit(2)
 }
 
-const pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
-const versionMatch = typeof pkg?.version === "string" ? /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(pkg.version.trim()) : null
-const safeVersion = versionMatch ? versionMatch[0] : "unknown"
-
-function parseShortSha(text) {
-  const m = /^[0-9a-f]{7,40}$/i.exec(text)
-  return m ? m[0].slice(0, 10) : "unknown"
-}
-
-function resolveGitRefSha(gitDir, refRel) {
-  if (!/^refs\/[A-Za-z0-9_.+/=@-]+$/.test(refRel) || refRel.includes("..")) return "unknown"
-  const refPath = join(gitDir, refRel)
-  if (!existsSync(refPath) || !isWithin(gitDir, realpathSync(refPath))) return "unknown"
-  return parseShortSha(readFileSync(refPath, "utf8").trim())
-}
-
-function readGitHeadShort(repoDir) {
-  try {
-    const gitDir = join(repoDir, ".git")
-    const headFile = join(gitDir, "HEAD")
-    if (!existsSync(headFile) || !isWithin(repoDir, realpathSync(headFile))) return "unknown"
-    const headRaw = readFileSync(headFile, "utf8").trim()
-    if (headRaw.startsWith("ref: ")) {
-      return resolveGitRefSha(gitDir, headRaw.slice(5).trim())
-    }
-    return parseShortSha(headRaw)
-  } catch {
-    return "unknown"
-  }
-}
-
-const head = readGitHeadShort(opencodeDir)
-console.log(`Checking OpenCode checkout (v${safeVersion}, commit ${head})`)
+console.log("Checking OpenCode checkout")
 
 const EXPECTED_FILES = new Set([
   "packages/core/src/tool/plugin/subagent.ts",
@@ -150,4 +118,4 @@ check("Session runner triggers experimental.idle with { sessionID, background }"
   assert.match(src, /hooks\.trigger\(["']session["'],\s*["']experimental\.idle["'],\s*\{\s*sessionID,\s*background\s*\}\)/, "llm runner no longer triggers session experimental.idle with { sessionID, background }")
 })
 
-console.log(`test-against-opencode-checkout: ${passed}/${passed} contract checks passed (OpenCode v${safeVersion} @ ${head})`)
+console.log(`test-against-opencode-checkout: ${passed}/${passed} contract checks passed`)
