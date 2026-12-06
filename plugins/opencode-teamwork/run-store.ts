@@ -25,17 +25,23 @@
 import { createHash, randomBytes } from "node:crypto"
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { clean } from "./text-utils.ts"
 
 /** Canonical run-directory name: `YYYYMMDD-HHMMSS-<suffix>`. */
@@ -386,4 +392,103 @@ export function listRuns(root: string): RunListEntry[] {
     return 0
   })
   return entries
+}
+
+type AttachedInput = {
+  path: string
+  resolvedPath: string
+  bytes: number
+  lines: number
+}
+
+const MAX_ATTACHED_INPUTS = 20
+const MAX_REQUEST_FILE_BYTES = 200 * 1024
+
+/**
+ * Validate and stat attached input files (e.g. large spec/prompt files).
+ * Resolves relative paths against `root`, refuses symlinks and non-files.
+ */
+export function inspectAttachedInputs(root: string, inputs: readonly string[]): AttachedInput[] {
+  if (!Array.isArray(inputs) || inputs.length === 0) return []
+  if (inputs.length > MAX_ATTACHED_INPUTS) {
+    throw new Error(`run-store: at most ${MAX_ATTACHED_INPUTS} attached inputs allowed`)
+  }
+  const realRoot = realpathSync(root)
+  const out: AttachedInput[] = []
+  for (const raw of inputs) {
+    if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) {
+      throw new Error("run-store: invalid attached input path")
+    }
+    const candidate = isAbsolute(raw.trim()) ? raw.trim() : resolve(realRoot, raw.trim())
+    const st = lstatOrNull(candidate)
+    if (!st) throw new Error(`run-store: attached input not found: ${clean(raw, 80)}`)
+    if (st.isSymbolicLink()) throw new Error(`run-store: refused symlinked input: ${clean(raw, 80)}`)
+    if (!st.isFile()) throw new Error(`run-store: attached input is not a regular file: ${clean(raw, 80)}`)
+    const real = realpathSync(candidate)
+    let lines = 0
+    if (st.size <= 2 * 1024 * 1024) {
+      const content = readFileSync(real, "utf8")
+      lines = content.length === 0 ? 0 : content.split("\n").length
+    }
+    out.push({ path: raw.trim(), resolvedPath: real, bytes: st.size, lines })
+  }
+  return out
+}
+
+export function formatAttachedInputsBlock(inputs: readonly AttachedInput[]): string {
+  if (inputs.length === 0) return ""
+  const rows = inputs.map((item) => `- \`${item.resolvedPath}\` (${item.bytes} bytes, ${item.lines} lines)`)
+  return `\n\n## Attached Inputs\n\n${rows.join("\n")}`
+}
+
+/**
+ * Append a timestamped follow-up section to `ORIGINAL_REQUEST.md` without
+ * modifying the original request text above it. Uses `O_NOFOLLOW` +
+ * `atomicWrite` and enforces a 200 KB file cap.
+ */
+export function appendFollowUp(
+  runDir: string,
+  text: string,
+  inputs: readonly AttachedInput[] = [],
+): { bytes: number; timestamp: string } {
+  const target = join(runDir, RUN_FILES.request)
+  if (!fsConstants.O_NOFOLLOW) {
+    const st = lstatOrNull(target)
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      throw new Error("run-store: ORIGINAL_REQUEST.md is missing or a symlink")
+    }
+  }
+  let fd: number | undefined
+  let existing = ""
+  try {
+    fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error("run-store: ORIGINAL_REQUEST.md is not a regular file")
+    if (stat.size > MAX_REQUEST_FILE_BYTES) {
+      throw new Error("run-store: ORIGINAL_REQUEST.md exceeds 200 KB cap")
+    }
+    const buf = Buffer.alloc(stat.size)
+    let total = 0
+    while (total < stat.size) {
+      const n = readSync(fd, buf, total, stat.size - total, null)
+      if (n === 0) break
+      total += n
+    }
+    existing = buf.subarray(0, total).toString("utf8")
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+
+  const stamp = new Date().toISOString()
+  const block = `\n\n---\n\n## Follow-up (${stamp})\n\n${text.trim()}${formatAttachedInputsBlock(inputs)}\n`
+  const next = existing.trimEnd() + block
+  if (Buffer.byteLength(next, "utf8") > MAX_REQUEST_FILE_BYTES) {
+    throw new Error("run-store: ORIGINAL_REQUEST.md would exceed 200 KB cap")
+  }
+  atomicWrite(target, next, 0o600)
+  return { bytes: Buffer.byteLength(next, "utf8"), timestamp: stamp }
 }

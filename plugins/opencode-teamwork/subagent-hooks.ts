@@ -22,6 +22,7 @@
 
 import { lstatSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import type { FencedSessionInfo } from "./permissions.ts"
 
 /**
  * Maximum number of synthetic continuations admitted per session before letting
@@ -48,12 +49,27 @@ const BUILDER_SET = new Set<string>(IDLE_ELIGIBLE_ROLES)
 
 const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
+const MAX_FENCED_SESSIONS = 512
+export const MAX_NOOP_STREAK = 3
+
+const NOOP_SHELL_RE = /^\s*(?:cd\s+[^&;\n]+\s*&&\s*)?(?:true|:)\s*$/
 
 /** True only for the four builder/tester roles the idle guard may nudge. */
 export function isIdleEligibleRole(agent: unknown): boolean {
   if (typeof agent !== "string") return false
   return BUILDER_SET.has(agent.trim())
 }
+
+type TrackedSubagentStatus =
+  | "running"
+  | "idle"
+  | "completed"
+  | "failed"
+  | "stalled"
+  | "stop-requested"
+  | "cancelled"
+  | "stop-unresponsive"
+  | "superseded"
 
 type TrackedSubagent = {
   childSessionID: string
@@ -62,8 +78,14 @@ type TrackedSubagent = {
   agent: string
   description: string
   dispatchedAt: number
+  lastActivityAt: number
+  status: TrackedSubagentStatus
   idleNudges: number
   stalled: boolean
+  noopStreak: number
+  hadArtifactWrite: boolean
+  stopRequestedAt?: number
+  supersededBy?: string
 }
 
 type PendingDispatch = {
@@ -85,6 +107,22 @@ type SubagentHookDeps = {
  * below writes into this same instance.
  */
 export const trackedSubagents: Map<string, TrackedSubagent> = new Map()
+
+/**
+ * Sessions stopped or superseded by a run coordinator. Checked by
+ * `permissions.ts` to hard-deny edits/shell/webfetch/subagent calls.
+ */
+export const fencedSessions: Map<string, FencedSessionInfo> = new Map()
+
+export function fenceSession(sessionID: string, info: FencedSessionInfo): void {
+  if (!sessionID) return
+  setBounded(fencedSessions, sessionID, info, MAX_FENCED_SESSIONS)
+}
+
+export function isSessionFenced(sessionID: string): FencedSessionInfo | undefined {
+  if (!sessionID) return undefined
+  return fencedSessions.get(sessionID)
+}
 
 /**
  * `lstat` a candidate run file: `true` only for a regular file reached without
@@ -178,12 +216,56 @@ function extractChildSessionID(event: any): string | undefined {
   return undefined
 }
 
-function recordToolProgress(event: any, sessionID: string): void {
-  if (!sessionID || !isRealToolProgress(event)) return
+function isNoopShellEvent(event: any): boolean {
+  const tool = typeof event?.tool === "string" ? event.tool : ""
+  if (tool !== "shell" && tool !== "bash") return false
+  const cmd = typeof event?.input?.command === "string" ? event.input.command : ""
+  return NOOP_SHELL_RE.test(cmd)
+}
+
+function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
+  if (!sessionID) return
   const tracked = trackedSubagents.get(sessionID)
+  const now = Date.now()
+  if (tracked) tracked.lastActivityAt = now
+
+  // A fenced/stopped session that keeps calling tools is stop-unresponsive.
+  if (isSessionFenced(sessionID)) {
+    if (tracked) {
+      tracked.status = "stop-unresponsive"
+      tracked.stalled = true
+      tracked.idleNudges = MAX_IDLE_NUDGES
+    }
+    if (typeof ctx?.session?.interrupt === "function") {
+      Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => {})
+    }
+    return
+  }
+
+  if (isNoopShellEvent(event)) {
+    if (tracked) {
+      tracked.noopStreak += 1
+      if (tracked.noopStreak >= MAX_NOOP_STREAK) {
+        tracked.stalled = true
+        tracked.status = "stalled"
+        tracked.idleNudges = MAX_IDLE_NUDGES
+      }
+    }
+    return
+  }
+
+  if (!isRealToolProgress(event)) return
   if (tracked) {
     tracked.idleNudges = 0
     tracked.stalled = false
+    tracked.noopStreak = 0
+    if (tracked.status === "idle" || tracked.status === "stalled") {
+      tracked.status = "running"
+    }
+    const tool = typeof event.tool === "string" ? event.tool : ""
+    if (tool === "edit" || (tool === "teamwork_peer" && event?.input?.action === "send")) {
+      tracked.hadArtifactWrite = true
+    }
   }
 }
 
@@ -194,6 +276,7 @@ function upsertTrackedSubagent(info: {
   agent: string
   description: string
   dispatchedAt: number
+  status?: TrackedSubagentStatus
 }): void {
   const existing = trackedSubagents.get(info.childSessionID)
   if (existing) {
@@ -202,8 +285,11 @@ function upsertTrackedSubagent(info: {
     existing.runPath = info.runPath ?? existing.runPath
     existing.description = info.description || existing.description
     existing.dispatchedAt = info.dispatchedAt
+    existing.lastActivityAt = info.dispatchedAt
+    existing.status = info.status ?? "running"
     existing.idleNudges = 0
     existing.stalled = false
+    existing.noopStreak = 0
     return
   }
   setBounded(
@@ -216,8 +302,12 @@ function upsertTrackedSubagent(info: {
       agent: info.agent,
       description: info.description,
       dispatchedAt: info.dispatchedAt,
+      lastActivityAt: info.dispatchedAt,
+      status: info.status ?? "running",
       idleNudges: 0,
       stalled: false,
+      noopStreak: 0,
+      hadArtifactWrite: false,
     },
     MAX_TRACKED_SESSIONS,
   )
@@ -258,8 +348,12 @@ async function handleTrackedChildIdle(
   sessionID: string,
   tracked: TrackedSubagent,
 ): Promise<void> {
+  if (isSessionFenced(sessionID) || tracked.status === "cancelled" || tracked.status === "superseded") {
+    return
+  }
   if (tracked.idleNudges >= MAX_IDLE_NUDGES) {
     tracked.stalled = true
+    tracked.status = "stalled"
     return
   }
   tracked.idleNudges += 1
@@ -300,6 +394,17 @@ export async function registerSubagentAndIdleHooks(
 
   if (typeof ctx?.tool?.hook === "function") {
     await ctx.tool.hook("execute.before", (event: any) => {
+      const callerSessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
+      if (callerSessionID && isSessionFenced(callerSessionID)) {
+        const tracked = trackedSubagents.get(callerSessionID)
+        if (tracked) {
+          tracked.status = "stop-unresponsive"
+          tracked.lastActivityAt = Date.now()
+        }
+        if (typeof ctx?.session?.interrupt === "function") {
+          Promise.resolve(ctx.session.interrupt({ sessionID: callerSessionID })).catch(() => {})
+        }
+      }
       if (event?.tool !== "subagent") return
       const input = event?.input
       if (!input || typeof input !== "object") return
@@ -333,16 +438,16 @@ export async function registerSubagentAndIdleHooks(
 
     await ctx.tool.hook("execute.after", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-      recordToolProgress(event, sessionID)
+      recordToolProgress(event, sessionID, ctx)
 
       if (event?.tool !== "subagent") return
       const callId = typeof event?.id === "string" ? event.id : undefined
       const pending = callId ? pendingDispatches.get(callId) : undefined
       if (callId) pendingDispatches.delete(callId)
 
-      if (event?.status !== "completed") return
       const childSessionID = extractChildSessionID(event)
       if (!childSessionID) return
+      const failed = event?.status !== "completed"
 
       const inputAgent = typeof event?.input?.agent === "string" ? event.input.agent.trim() : ""
       const targetAgent = pending?.targetAgent || inputAgent
@@ -361,6 +466,7 @@ export async function registerSubagentAndIdleHooks(
         agent: targetAgent,
         description: pending?.description ?? "",
         dispatchedAt: pending?.startedAt ?? Date.now(),
+        status: failed ? "failed" : "running",
       })
     })
   }
@@ -378,6 +484,15 @@ export async function registerSubagentAndIdleHooks(
       // (team/sentinel, team/*-orchestrator, team/optimizer), read-only roles,
       // and interviewers fall through here and are never nudged.
       const tracked = trackedSubagents.get(sessionID)
+      if (tracked) {
+        tracked.lastActivityAt = Date.now()
+        if (
+          tracked.status === "running" ||
+          tracked.status === "stop-requested"
+        ) {
+          tracked.status = tracked.stopRequestedAt ? "cancelled" : "idle"
+        }
+      }
       const agent = await resolveTeamAgent(ctx, sessionID, tracked)
       if (!isIdleEligibleRole(agent)) return
 

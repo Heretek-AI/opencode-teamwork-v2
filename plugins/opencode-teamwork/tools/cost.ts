@@ -495,26 +495,44 @@ export function registerCostTool(editor: any, deps: { root: string; ctx?: any })
         ? `opencode session tree (${treeSessions.length} sessions, via ${tree.source})`
         : "manual (client unavailable)"
 
+      const unpricedSessions = treeSessions.filter((session) => {
+        const totalTok =
+          session.tokens.input +
+          session.tokens.output +
+          session.tokens.reasoning +
+          session.tokens.cache.read +
+          session.tokens.cache.write
+        return session.cost === 0 && totalTok > 0
+      })
+
       const shouldHalt = budget > 0 && spent >= (budget * BUDGET_HALT_PCT) / 100
       const warn = shouldHalt
         ? `\n⚠ ${pct}% of budget used — advisory: halt non-essential workers and ask the user.`
         : ""
+      const unpricedNote =
+        unpricedSessions.length > 0
+          ? `\nNote: ${unpricedSessions.length} session(s) had non-zero tokens at $0 reported cost (unpriced/free model or routing group) — 80% USD budget warning is unavailable for unpriced sessions.`
+          : ""
       const taskBreakdown = Object.entries(byTask)
         .map(([key, value]) => `    ${clean(key, 64)}: $${value}`)
         .join("\n")
       const taskLine = taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""
       const remaining = budget > 0 ? round4(Math.max(0, budget - spent)) : 0
+      const spentSummary =
+        unpricedSessions.length > 0
+          ? `$${spent} priced + ${unpricedSessions.length} unpriced session(s) (${tokenTotal.input} in / ${tokenTotal.output} out tokens)`
+          : `$${spent} (${pct}%)`
       const budgetLine =
         action === "budget"
-          ? `Budget: $${budget} · spent: $${spent} (${pct}%) · remaining: $${remaining}`
-          : `Budget: $${budget} · spent: $${spent} (${pct}%)`
+          ? `Budget: $${budget} · spent: ${spentSummary} · remaining: $${remaining}`
+          : `Budget: $${budget} · spent: ${spentSummary}`
 
       const tokenLine =
         treeSessions.length > 0
           ? `\nTokens: input ${tokenTotal.input}, output ${tokenTotal.output}, reasoning ${tokenTotal.reasoning}, cache read ${tokenTotal.cache.read}, cache write ${tokenTotal.cache.write}`
           : ""
 
-      return { content: `${budgetLine}${warn}${taskLine}\n(source: ${source})${tokenLine}` }
+      return { content: `${budgetLine}${warn}${unpricedNote}${taskLine}\n(source: ${source})${tokenLine}` }
     },
   })
 }

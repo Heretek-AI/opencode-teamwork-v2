@@ -498,6 +498,37 @@ try {
     console.log(`    costs.json symlink + FIFO refused (${elapsed}ms for the FIFO read)`)
   })
 
+  await runCase("unpriced sessions with tokens are reported explicitly instead of silent $0", async () => {
+    const unpricedDb = join(base, "unpriced.db")
+    const UNPRICED_ROOT = "ses_unpriced_root"
+    const UNPRICED_CHILD = "ses_unpriced_child"
+    await createFixtureDatabase(unpricedDb, [
+      [UNPRICED_ROOT, null, "team/sentinel", 0, 50000, 1200, 0, 0, 0],
+      [UNPRICED_CHILD, UNPRICED_ROOT, "team/implementer", 0, 40000, 800, 0, 0, 0],
+    ])
+    process.env.OPENCODE_DB = unpricedDb
+    const tools = buildTools(offlineCtx)
+    const res = await tools.teamwork_cost.execute({ action: "budget", sessionId: UNPRICED_ROOT }, { sessionID: UNPRICED_ROOT })
+    assert(res.content.includes("$0 priced + 2 unpriced session(s)"), res.content)
+    assert(res.content.includes("90000 in / 2000 out tokens"), res.content)
+    assert(res.content.includes("80% USD budget warning is unavailable for unpriced sessions"), res.content)
+  })
+
+  await runCase("mixed priced and unpriced sessions surface both priced total and unpriced count", async () => {
+    const mixedDb = join(base, "mixed.db")
+    const MIX_ROOT = "ses_mix_root"
+    const MIX_CHILD = "ses_mix_child"
+    await createFixtureDatabase(mixedDb, [
+      [MIX_ROOT, null, "team/sentinel", 1.5, 1000, 200, 0, 0, 0],
+      [MIX_CHILD, MIX_ROOT, "team/implementer", 0, 5000, 300, 0, 0, 0],
+    ])
+    process.env.OPENCODE_DB = mixedDb
+    const tools = buildTools(offlineCtx)
+    const res = await tools.teamwork_cost.execute({ action: "report", sessionId: MIX_ROOT }, { sessionID: MIX_ROOT })
+    assert(res.content.includes("$1.5 priced + 1 unpriced session(s)"), res.content)
+    assert(res.content.includes("6000 in / 500 out tokens"), res.content)
+  })
+
   if (failed > 0) {
     console.error(`\n✗ test-cost: ${failed} failed, ${passed} passed`)
     process.exitCode = 1

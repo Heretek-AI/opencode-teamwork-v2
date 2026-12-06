@@ -7,10 +7,10 @@
 //
 // Run with plain Node (no test framework): an uncaught assertion exits non-zero.
 
-import { runDoctor, CHECK_NAMES, nextSteps } from "../lib/doctor.mjs"
-import { TEAM_AGENTS, PACKAGE_NAME, writeModelMap } from "../lib/team.mjs"
+import { runDoctor, CHECK_NAMES, nextSteps, checkAgentHygiene } from "../lib/doctor.mjs"
+import { TEAM_AGENTS, PACKAGE_NAME, writeModelMap, inspectInstalledAgents, pruneLegacyAgents } from "../lib/team.mjs"
 import { resolveTrustedExecutable } from "../lib/exec-path.mjs"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -321,6 +321,34 @@ try {
     }
   }
   console.log("✓ doctor finds the plugin default under XDG_DATA_HOME when TEAMWORK_WORKTREES_DIR is unset")
+
+  // ==========================================
+  // Part 9: W1 — agent hygiene & legacy pruning
+  // ==========================================
+  console.log("Testing agent hygiene and legacy pruning...")
+  {
+    const hygieneFixture = makeHealthyConfig()
+    assert.strictEqual(checkAgentHygiene(hygieneFixture.configDir).status, "pass")
+
+    writeFileSync(join(hygieneFixture.agentsDir, "scout.md"), "---\nname: scout\n---\nLegacy scout\n")
+    writeFileSync(join(hygieneFixture.agentsDir, "sentinel.md"), "---\nmode: all\n---\nCall teamwork_plan and teamwork_next.\n")
+
+    const dirty = inspectInstalledAgents(hygieneFixture.configDir)
+    assert.deepStrictEqual(dirty.legacy, ["scout.md"])
+    assert.strictEqual(dirty.stalePrompts.length, 1)
+    assert.deepStrictEqual(dirty.stalePrompts[0].removedTools, ["teamwork_next", "teamwork_plan"])
+
+    const hygieneWarn = checkAgentHygiene(hygieneFixture.configDir)
+    assert.strictEqual(hygieneWarn.status, "warn")
+    assert(hygieneWarn.message.includes("scout.md"))
+    assert(hygieneWarn.message.includes("sentinel.md"))
+
+    const pruned = pruneLegacyAgents({ configDir: hygieneFixture.configDir })
+    assert.deepStrictEqual(pruned.pruned, ["scout.md"])
+    assert(pruned.backupDir && existsSync(join(pruned.backupDir, "scout.md")))
+    assert(!existsSync(join(hygieneFixture.agentsDir, "scout.md")))
+  }
+  console.log("✓ agent hygiene detects legacy/stale prompts and pruneLegacyAgents backs up + removes them")
 } finally {
   rmSync(testDir, { recursive: true, force: true })
   for (const dir of fixtureDirs) rmSync(dir, { recursive: true, force: true })

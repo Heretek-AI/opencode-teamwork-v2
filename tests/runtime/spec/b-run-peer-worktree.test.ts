@@ -74,6 +74,12 @@ test("B run/peer/worktree/cost: XDG run, peer inbox, isolated diff/merge, persis
     const status = await execute(loaded, root, "run", { action: "status", runId })
     expect(status.content).toContain(runId)
     expect(status.content).toContain(runDir)
+    expect(status.content).toContain("ORIGINAL_REQUEST.md (exists)")
+    expect(status.content).toContain("SPEC.md (planned)")
+
+    const follow = await execute(loaded, root, "run", { action: "followUp", runId, request: "B follow-up goal" })
+    expect(follow.content).toContain("Appended follow-up")
+    expect(readFileSync(join(runDir, "ORIGINAL_REQUEST.md"), "utf8")).toContain("B follow-up goal")
 
     // 2. Peer register/send/read through the run's inbox.
     const worker = await createSession(loaded, { agent: "team/implementer", parent: root })
@@ -134,6 +140,11 @@ test("B run/peer/worktree/cost: XDG run, peer inbox, isolated diff/merge, persis
     const cleaned = await execute(loaded, root, "worktree", { action: "cleanup", runId })
     expect(cleaned.content).toContain("Cleaned up 2 worktree(s)")
     expect(existsSync(workerPath)).toBe(false)
+
+    // 6. Run-scoped stop interrupts/fences a descendant session.
+    const stopped = await execute(loaded, root, "run", { action: "stop", runId, sessionId: worker.id, reason: "done" })
+    expect(stopped.content).toContain("Stopped/fenced 1 session(s)")
+    expect(stopped.content).toContain(worker.id)
   } finally {
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key]

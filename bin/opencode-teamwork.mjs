@@ -16,10 +16,13 @@ import {
   installAgents,
   registerPlugin,
   currentModels,
+  readModelMapVersion,
+  inspectInstalledAgents,
+  pruneLegacyAgents,
 } from "../lib/team.mjs"
 import { detectAvailableModels, pickModels, applyOverrides } from "../lib/picker.mjs"
 import { listTeamworkRuns, pruneTeamworkWorktrees } from "../lib/runs.mjs"
-import { runDoctor, nextSteps, checkOpencodeVersion, checkSubagentDepth } from "../lib/doctor.mjs"
+import { runDoctor, nextSteps, checkOpencodeVersion, checkSubagentDepth, checkAgentHygiene } from "../lib/doctor.mjs"
 
 // Echo a user-supplied value in an error message: control characters and
 // Unicode bidi/directional overrides become "?", and the value is capped, so
@@ -52,6 +55,7 @@ Options:
       --no-register      Don't touch opencode.json(c)
       --refresh          Overwrite agent prompt bodies with the shipped versions
                          (keeps your model choices; backs up the old files)
+      --prune            Back up and remove legacy v0.x agent files
       --config-dir <dir> Override the OpenCode config directory
       --dry-run          Print what would change without writing files
   -h, --help             Show this help
@@ -64,6 +68,7 @@ const BOOLEAN_FLAGS = new Map([
   ["--no-register", ["register", false]],
   ["--dry-run", ["dryRun", true]],
   ["--refresh", ["refresh", true]],
+  ["--prune", ["prune", true]],
   ["--json", ["json", true]],
   ["--force", ["force", true]],
   ["-h", ["help", true]],
@@ -136,7 +141,7 @@ function takeValue(rest, flag, inlineValue, errors) {
 }
 
 function parseArgs(argv) {
-  const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, configDir: undefined, session: undefined, json: false, help: false, force: false }
+  const options = { command: undefined, yes: false, all: undefined, assignments: {}, register: true, dryRun: false, refresh: false, prune: false, configDir: undefined, session: undefined, json: false, help: false, force: false }
   const errors = []
   const rest = [...argv]
   options.command = rest.shift()
@@ -187,13 +192,25 @@ function isInteractive(options) {
   return !options.yes && Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)
 }
 
-function printSummary(configDir, models, install, registration, { init = false } = {}) {
+function printSummary(configDir, models, install, registration, { init = false, prune, hygiene } = {}) {
   const changed = install.created.length + install.updated.length
   console.log("")
   console.log(`Config dir : ${configDir}`)
   console.log(`Agents     : ${TEAM_AGENTS.length} (${install.created.length} created, ${install.updated.length} updated, ${install.unchanged.length} unchanged)`)
   if (install.backupDir) console.log(`Backups    : ${install.backupDir}`)
   if (install.missing.length) console.log(`Missing    : ${install.missing.join(", ")}`)
+  if (prune?.pruned?.length) {
+    console.log(`Pruned     : ${prune.pruned.length} legacy v0.x agent(s): ${prune.pruned.join(", ")}`)
+    if (prune.backupDir) console.log(`Prune bak  : ${prune.backupDir}`)
+  }
+  if (hygiene?.legacy?.length) {
+    console.warn(`Warning    : ${hygiene.legacy.length} legacy v0.x agent file(s) remain in ${hygiene.targetDir}: ${hygiene.legacy.join(", ")}. Run \`opencode-teamwork init --prune\`.`)
+  }
+  if (hygiene?.stalePrompts?.length) {
+    console.warn(
+      `Warning    : ${hygiene.stalePrompts.length} installed agent prompt(s) still reference removed v0.x tools (${hygiene.stalePrompts.map((s) => s.file).join(", ")}). Run \`opencode-teamwork init --refresh --prune\`.`,
+    )
+  }
   if (registration) {
     if (registration.status === "added") console.log(`Plugin     : added "${registration.entry}" to ${registration.file}`)
     else if (registration.status === "already") console.log(`Plugin     : already configured (${registration.entry}) in ${registration.file}`)
@@ -216,6 +233,8 @@ function printSummary(configDir, models, install, registration, { init = false }
 
 async function run(options, { register, init = false }) {
   const configDir = resolveConfigDir(options.configDir)
+  const priorVersion = readModelMapVersion(configDir)
+  const isPreV1Upgrade = typeof priorVersion === "string" && /^0\./.test(priorVersion)
   const current = currentModels(configDir)
 
   let models = current
@@ -227,9 +246,12 @@ async function run(options, { register, init = false }) {
 
   if (!options.dryRun) writeModelMap(configDir, models)
   const install = installAgents({ configDir, models, dryRun: options.dryRun, refresh: options.refresh === true })
+  const shouldPrune = options.prune === true || isPreV1Upgrade
+  const prune = shouldPrune ? pruneLegacyAgents({ configDir, dryRun: options.dryRun }) : undefined
+  const hygiene = inspectInstalledAgents(configDir)
   const registration = register ? registerPlugin({ configDir, dryRun: options.dryRun }) : undefined
 
-  printSummary(configDir, models, install, registration, { init })
+  printSummary(configDir, models, install, registration, { init, prune, hygiene })
 }
 
 // JSON.stringify escapes C0 only; escape DEL and C1 (incl. 0x9b CSI) too so
@@ -333,9 +355,10 @@ function doctorCommand(options) {
   const configDir = resolveConfigDir(options.configDir)
   const report = runDoctor({ configDir, cwd: process.cwd() })
   const steps = nextSteps(report.checks)
-  // Additive M8 checks: host 2.4.x lineage and nested experimental.subagent_depth.
+  // Additive M8+ checks: host 2.4.x lineage, nested experimental.subagent_depth,
+  // and agent hygiene (legacy v0.x files / stale prompt tool tokens).
   // Warn-only by design — they never change the seven-check exit contract.
-  const extras = [checkOpencodeVersion(), checkSubagentDepth(configDir)]
+  const extras = [checkOpencodeVersion(), checkSubagentDepth(configDir), checkAgentHygiene(configDir)]
 
   if (options.json) {
     printSanitizedJson({
@@ -344,6 +367,7 @@ function doctorCommand(options) {
       nextSteps: steps,
       opencodeVersion: extras[0],
       subagentDepth: extras[1],
+      agentHygiene: extras[2],
     })
     process.exitCode = report.ok ? 0 : 1
     return

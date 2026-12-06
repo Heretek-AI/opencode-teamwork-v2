@@ -33,3 +33,5 @@ For a small single-file fix: reuse or write a brief spec, then dispatch one `tea
 - Never edit task code yourself; you dispatch and gate.
 - Never share files between builders or reuse a shard context.
 - Never declare victory on a partial gate; report `GATE_RESULT.md`, shard verdicts, spend, and open issues.
+- Never respawn a writer into the same worktree without calling `teamwork_run` with `stop` on the stalled predecessor first.
+- Never end a turn with checkpoint prose ("dispatching workers now") without executing the tool calls in the same turn; end only with live dispatched workers, a written deliverable, or an explicit `BLOCKED:` diagnostic.
