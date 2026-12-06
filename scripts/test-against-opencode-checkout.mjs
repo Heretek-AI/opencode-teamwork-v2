@@ -37,17 +37,13 @@ const runnerTempRoot = process.env.RUNNER_TEMP
   : null
 const systemTmpRoot = realpathSync(tmpdir())
 
-function startsWithAllowedRoot(target) {
-  return (
-    target === repoRootReal ||
-    target.startsWith(repoRootReal + sep) ||
-    target.startsWith(systemTmpRoot + sep) ||
-    (runnerTempRoot !== null && (target === runnerTempRoot || target.startsWith(runnerTempRoot + sep)))
-  )
-}
-
 const candidateDir = resolve(repoRootReal, rawArg)
-if (!startsWithAllowedRoot(candidateDir)) {
+if (
+  candidateDir !== repoRootReal &&
+  !candidateDir.startsWith(repoRootReal + sep) &&
+  !candidateDir.startsWith(systemTmpRoot + sep) &&
+  !(runnerTempRoot !== null && (candidateDir === runnerTempRoot || candidateDir.startsWith(runnerTempRoot + sep)))
+) {
   console.error("ERROR: OpenCode checkout path must stay within the repository or runner temp root")
   process.exit(2)
 }
@@ -58,7 +54,12 @@ if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
 }
 
 const opencodeDir = realpathSync(candidateDir)
-if (!startsWithAllowedRoot(opencodeDir)) {
+if (
+  opencodeDir !== repoRootReal &&
+  !opencodeDir.startsWith(repoRootReal + sep) &&
+  !opencodeDir.startsWith(systemTmpRoot + sep) &&
+  !(runnerTempRoot !== null && (opencodeDir === runnerTempRoot || opencodeDir.startsWith(runnerTempRoot + sep)))
+) {
   console.error("ERROR: OpenCode checkout symlink escapes the allowed roots")
   process.exit(2)
 }
