@@ -394,42 +394,72 @@ async function isDescendantOf(
   return false
 }
 
+async function discoverLiveChildren(parent: string, ctx: any): Promise<string[]> {
+  if (typeof ctx?.session?.list !== "function") return []
+  try {
+    const listed = await withTimeout(Promise.resolve(ctx.session.list({ parentID: parent })))
+    const rawItems = Array.isArray(listed) ? listed : (listed as any)?.items
+    const items = Array.isArray(rawItems) ? rawItems : []
+    return items
+      .map((item: any) => (typeof item?.id === "string" ? item.id : undefined))
+      .filter((cid: string | undefined): cid is string => Boolean(cid))
+  } catch {
+    return []
+  }
+}
+
+function collectManifestChildren(
+  frontier: readonly string[],
+  entries: readonly TrackedSubagentState[],
+  seen: Set<string>,
+  result: string[],
+  nextFrontier: string[],
+): void {
+  for (const parent of frontier) {
+    for (const entry of entries) {
+      const child = entry.sessionId || entry.id
+      if (child && !seen.has(child) && entry.parentSessionId === parent) {
+        seen.add(child)
+        result.push(child)
+        nextFrontier.push(child)
+      }
+    }
+  }
+}
+
+async function expandDescendantLevel(
+  frontier: string[],
+  entries: readonly TrackedSubagentState[],
+  ctx: any,
+  seen: Set<string>,
+  result: string[],
+): Promise<void> {
+  if (frontier.length === 0 || result.length >= 128) return
+  const nextFrontier: string[] = []
+  collectManifestChildren(frontier, entries, seen, result, nextFrontier)
+  const liveLists = await Promise.all(frontier.map((parent) => discoverLiveChildren(parent, ctx)))
+  for (const ids of liveLists) {
+    for (const cid of ids) {
+      if (!seen.has(cid) && result.length < 128) {
+        seen.add(cid)
+        result.push(cid)
+        nextFrontier.push(cid)
+      }
+    }
+  }
+  if (nextFrontier.length > 0 && result.length < 128) {
+    await expandDescendantLevel(nextFrontier, entries, ctx, seen, result)
+  }
+}
+
 async function collectAllDescendants(
   rootTarget: string,
   entries: TrackedSubagentState[],
   ctx: any,
 ): Promise<string[]> {
   const result = [rootTarget]
-  const queue = [rootTarget]
   const seen = new Set<string>(result)
-  while (queue.length > 0 && result.length < 128) {
-    const parent = queue.shift()!
-    for (const entry of entries) {
-      const child = entry.sessionId || entry.id
-      if (child && !seen.has(child) && entry.parentSessionId === parent) {
-        seen.add(child)
-        result.push(child)
-        queue.push(child)
-      }
-    }
-    if (typeof ctx?.session?.list === "function") {
-      try {
-        const listed = await withTimeout(Promise.resolve(ctx.session.list({ parentID: parent })))
-        const rawItems = Array.isArray(listed) ? listed : (listed as any)?.items
-        const items = Array.isArray(rawItems) ? rawItems : []
-        for (const item of items) {
-          const cid = typeof item?.id === "string" ? item.id : undefined
-          if (cid && !seen.has(cid)) {
-            seen.add(cid)
-            result.push(cid)
-            queue.push(cid)
-          }
-        }
-      } catch {
-        // best effort live child discovery
-      }
-    }
-  }
+  await expandDescendantLevel([rootTarget], entries, ctx, seen, result)
   return result
 }
 

@@ -27,6 +27,12 @@ import {
   trackedSubagents,
 } from "../plugins/opencode-teamwork/subagent-hooks.ts"
 
+async function runSequential(items, fn, index = 0) {
+  if (index >= items.length) return
+  await fn(items[index], index)
+  return runSequential(items, fn, index + 1)
+}
+
 function createMockCtx(sessionAgents = {}) {
   const toolHooks = { "execute.before": [], "execute.after": [] }
   const sessionHooks = { "experimental.idle": [] }
@@ -227,7 +233,7 @@ try {
     const mock = createMockCtx(sessionAgents)
     await registerSubagentAndIdleHooks(mock.ctx, tmp, { runForSession: async () => runPath })
 
-    for (const [idx, role] of roles.entries()) {
+    await runSequential(roles, async (role, idx) => {
       await dispatchChild(mock, {
         parentID: "ses-root",
         parentAgent: "team/sentinel",
@@ -235,7 +241,7 @@ try {
         role,
       })
       await mock.emitIdle({ sessionID: `ses-builder-${idx}`, background: [] })
-    }
+    })
 
     assert.equal(mock.syntheticCalls.length, roles.length)
     for (const [idx, role] of roles.entries()) {
@@ -272,18 +278,18 @@ try {
       runForSession: async () => runPath,
     })
 
-    for (const [idx, role] of exempt.entries()) {
+    await runSequential(exempt, async (role, idx) => {
       await dispatchChild(mock, {
         parentID: "ses-root",
         parentAgent: "team/sentinel",
         childID: `ses-exempt-${idx}`,
         role,
       })
-      for (let i = 0; i < MAX_IDLE_NUDGES + 2; i += 1) {
+      await runSequential(Array.from({ length: MAX_IDLE_NUDGES + 2 }), async () => {
         await mock.emitIdle({ sessionID: `ses-exempt-${idx}`, background: [] })
-      }
+      })
       assert.equal(map.get(`ses-exempt-${idx}`).stalled, false, `${role} must not be marked stalled`)
-    }
+    })
     assert.equal(mock.syntheticCalls.length, 0)
   })
 
@@ -300,9 +306,9 @@ try {
       childID: "ses-impl",
       role: "team/implementer",
     })
-    for (let i = 0; i < MAX_IDLE_NUDGES + 1; i += 1) {
+    await runSequential(Array.from({ length: MAX_IDLE_NUDGES + 1 }), async () => {
       await mock.emitIdle({ sessionID: "ses-impl", background: [] })
-    }
+    })
     assert.equal(map.get("ses-impl").stalled, true)
 
     // The coordinator going idle with a stalled child is never nudged itself.

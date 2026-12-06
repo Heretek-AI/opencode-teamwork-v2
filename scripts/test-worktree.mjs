@@ -34,6 +34,12 @@ import { registerWorktreeTool, teamworkWorktreesDir } from "../plugins/opencode-
 import { isWithin } from "../plugins/opencode-teamwork/tools/util.ts"
 import { registerTool } from "./tool-registry.mjs"
 
+async function runSequential(items, fn, index = 0) {
+  if (index >= items.length) return
+  await fn(items[index], index)
+  return runSequential(items, fn, index + 1)
+}
+
 const base = mkdtempSync(join(tmpdir(), "teamwork-worktree-"))
 const repo = join(base, "repo")
 const xdg = join(base, "xdg")
@@ -247,24 +253,24 @@ try {
       ["a-b", "msg-dash"],
       ["A/B", "msg-upper"],
     ]
-    for (const [id] of peers) {
+    await runSequential(peers, async ([id]) => {
       const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: id })
       assert(res.content.includes("Registered peer"), res.content)
-    }
-    for (const [to, message] of peers) {
+    })
+    await runSequential(peers, async ([to, message]) => {
       const res = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to, message })
       assert(res.content.includes("Sent message"), res.content)
-    }
+    })
 
     const files = readdirSync(join(ref.runDir, "peers")).filter((name) => name.endsWith(".jsonl"))
     assert.equal(files.length, 3, `each peer needs its own inbox: ${files.join(", ")}`)
-    for (const [reader, own] of peers) {
+    await runSequential(peers, async ([reader, own]) => {
       const res = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: reader })
       assert(res.content.includes(own), `${reader} must read ${own}: ${res.content}`)
       for (const [other, message] of peers) {
         if (other !== reader) assert(!res.content.includes(message), `${reader} must not see ${other}'s message`)
       }
-    }
+    })
   })
 
   await runCase("63-char CJK peer id has a fixed-length inbox key (no ENAMETOOLONG)", async () => {
@@ -297,11 +303,11 @@ try {
     const editor = { add: (tool) => registerTool(tools, tool) }
     registerPeerTool(editor, { root: repo })
 
-    for (const bad of ["peer-\ud800", "peer-\udfff", "\ud83d", "x\ud800y"]) {
+    await runSequential(["peer-\ud800", "peer-\udfff", "\ud83d", "x\ud800y"], async (bad) => {
       const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: bad })
       assert(res.content.startsWith("Error:"), `unpaired surrogate must be refused: ${res.content}`)
       assert(res.content.includes("surrogate"), res.content)
-    }
+    })
     // A well-formed replacement character is a normal code point, distinct
     // from every refused lone surrogate and from its own doubled form.
     const replacement1 = "peer-\uFFFD"
@@ -320,11 +326,11 @@ try {
     const tools = {}
     const editor = { add: (tool) => registerTool(tools, tool) }
     registerPeerTool(editor, { root: repo })
-    for (const bad of ["line\u2028sep", "para\u2029sep", "c1-\u0085-end"]) {
+    await runSequential(["line\u2028sep", "para\u2029sep", "c1-\u0085-end"], async (bad) => {
       const res = await tools.teamwork_peer.execute({ action: "register", runId: ref.runId, role: bad })
       assert(res.content.startsWith("Error:"), `separator/control must be refused: ${res.content}`)
       assert(res.content.includes("control character"), res.content)
-    }
+    })
   })
 
   await runCase("peer read refuses a symlinked peers directory", async () => {
@@ -470,7 +476,7 @@ try {
   await runCase("reserved task ids are refused", async () => {
     const ref = createRun(repo, "reserved task ids")
     const tools = makeTools(repo)
-    for (const [role, taskId] of [
+    const reservedCases = [
       ["worker", "sentinel"],
       ["worker", "verifier-T1"],
       ["verifier", "sentinel"],
@@ -482,10 +488,11 @@ try {
       ["worker", "Verifier-T1"],
       ["worker", "VERIFIER-x"],
       ["verifier", "Sentinel"],
-    ]) {
+    ]
+    await runSequential(reservedCases, async ([role, taskId]) => {
       const res = await tools.teamwork_worktree.execute({ action: "setup", runId: ref.runId, role, taskId })
       assert(res.content.includes("reserved"), `${role}/${taskId} must be refused as reserved: ${res.content}`)
-    }
+    })
   })
 
   await runCase("verifier re-setup advances a stale detached HEAD to the worker head", async () => {
@@ -653,14 +660,15 @@ try {
       for (let i = 0; i < N; i += 1) {
         assert(list.content.includes(`racer-${i}`), `peer racer-${i} must survive: ${list.content}`)
       }
-      for (let i = 0; i < N; i += 1) {
+      const indices = Array.from({ length: N }, (_, i) => i)
+      await runSequential(indices, async (i) => {
         const sent = await tools.teamwork_peer.execute({ action: "send", runId: ref.runId, to: `racer-${i}`, message: `hello-${i}` })
         assert(sent.content.includes("Sent message"), sent.content)
-      }
-      for (let i = 0; i < N; i += 1) {
+      })
+      await runSequential(indices, async (i) => {
         const read = await tools.teamwork_peer.execute({ action: "read", runId: ref.runId, role: `racer-${i}` })
         assert(read.content.includes(`hello-${i}`), `racer-${i} must be addressable: ${read.content}`)
-      }
+      })
       console.log(`    concurrent registrations: ${N}/${N} survived and addressable`)
     } finally {
       rmSync(childPath, { force: true })
