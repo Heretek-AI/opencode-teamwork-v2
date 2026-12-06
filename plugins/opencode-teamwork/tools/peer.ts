@@ -227,26 +227,36 @@ function cleanupPeerLock(fd: number, lock: string): void {
   }
 }
 
+function handleLockAttemptError(
+  err: any,
+  lock: string,
+  state: { staleRecovered: boolean },
+): { retry: boolean; error?: string } {
+  if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)) {
+    return { retry: false, error: `Error: ${clean(err?.message, 200)}` }
+  }
+  if (!state.staleRecovered) {
+    try {
+      if (tryRecoverStalePeerLock(lock)) {
+        state.staleRecovered = true
+        return { retry: true }
+      }
+    } catch (staleErr: any) {
+      return { retry: false, error: `Error: ${clean(staleErr?.message, 200)}` }
+    }
+  }
+  sleepMs(PEER_LOCK_WAIT_MS)
+  return { retry: true }
+}
+
 function acquirePeerLockFd(lock: string): { fd?: number; error?: string } {
-  let staleRecovered = false
+  const state = { staleRecovered: false }
   for (let attempt = 0; attempt < PEER_LOCK_RETRIES; attempt += 1) {
     try {
       return { fd: tryCreatePeerLock(lock) }
     } catch (err: any) {
-      if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)) {
-        return { error: `Error: ${clean(err?.message, 200)}` }
-      }
-      if (!staleRecovered) {
-        try {
-          if (tryRecoverStalePeerLock(lock)) {
-            staleRecovered = true
-            continue
-          }
-        } catch (staleErr: any) {
-          return { error: `Error: ${clean(staleErr?.message, 200)}` }
-        }
-      }
-      sleepMs(PEER_LOCK_WAIT_MS)
+      const next = handleLockAttemptError(err, lock, state)
+      if (!next.retry) return { error: next.error }
     }
   }
   return { error: "Error: could not acquire the peer registry lock; retry the registration." }
