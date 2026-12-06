@@ -120,7 +120,7 @@ function cliInit(configDir, { cwd, env }, extraArgs = []) {
 function helpCommands(stdout) {
   return stdout
     .split("\n")
-    .map((line) => (/^  ([a-z-]+) {2,}\S/.exec(line) || [])[1])
+    .map((line) => (/^ {2}([a-z-]+) {2,}\S/.exec(line) || [])[1])
     .filter(Boolean)
 }
 

@@ -270,7 +270,7 @@ async function run(options, { register, init = false }) {
 function printSanitizedJson(value) {
   const json = JSON.stringify(value, null, 2).replace(
     /[\x7f-\x9f]/g,
-    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+    (c) => String.raw`\u` + (c.codePointAt(0) ?? 0).toString(16).padStart(4, "0"),
   )
   console.log(json)
 }

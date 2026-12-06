@@ -60,6 +60,12 @@ process.env.HOME = home
 process.env.USERPROFILE = home
 process.env.XDG_CONFIG_HOME = join(home, ".config")
 
+function compareLex(a, b) {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
+
 /** Relative paths of every entry under `dir` (files and dirs), sorted. */
 function listTree(dir) {
   const out = []
@@ -71,7 +77,7 @@ function listTree(dir) {
     }
   }
   visit(dir)
-  return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  return out.sort(compareLex)
 }
 
 let passed = 0
@@ -993,7 +999,7 @@ try {
     if (ev.effect !== "deny") writeFileSync(raw, "LEAKED\n")
     assert.equal(existsSync(raw), false, "no sibling file may be created outside the run dir")
     assert.deepEqual(
-      [...readdirSync(projectDir)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      [...readdirSync(projectDir)].sort(compareLex),
       [ref.runId],
       "the project dir must contain only the real run dir",
     )

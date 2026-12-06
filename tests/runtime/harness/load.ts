@@ -76,12 +76,13 @@ export async function importTeamwork(project: Project) {
 
 const probePlugin = (capture: Capture) => ({
   id: "l1-probe",
-  async setup(ctx: any) {
+  setup(ctx: any) {
     capture.app = ctx.app
     capture.hostVersion = ctx.app.version
     capture.listCommands = () => ctx.command.list()
     capture.assertPermission = (input: any) => ctx.permission.assert(input)
     capture.storage = ctx.storage
+    return Promise.resolve()
   },
 })
 

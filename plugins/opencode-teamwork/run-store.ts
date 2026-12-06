@@ -458,7 +458,7 @@ export function inspectAttachedInputs(root: string, inputs: readonly string[]): 
 }
 
 function sanitizeMarkdownCodePath(value: string): string {
-  return value.replace(/[\r\n`\\\x00-\x1f\x7f]/g, (ch) => (ch === "`" ? "'" : " "))
+  return value.replace(/[`\\\x00-\x1f\x7f]/g, (ch) => (ch === "`" ? "'" : " "))
 }
 
 export function formatAttachedInputsBlock(inputs: readonly AttachedInput[]): string {

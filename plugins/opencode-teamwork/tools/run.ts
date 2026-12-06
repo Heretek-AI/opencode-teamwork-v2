@@ -415,7 +415,8 @@ async function collectAllDescendants(
     if (typeof ctx?.session?.list === "function") {
       try {
         const listed = await withTimeout(Promise.resolve(ctx.session.list({ parentID: parent })))
-        const items = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.items) ? (listed as any).items : []
+        const rawItems = Array.isArray(listed) ? listed : (listed as any)?.items
+        const items = Array.isArray(rawItems) ? rawItems : []
         for (const item of items) {
           const cid = typeof item?.id === "string" ? item.id : undefined
           if (cid && !seen.has(cid)) {

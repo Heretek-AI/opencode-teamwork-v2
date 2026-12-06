@@ -20,7 +20,7 @@ test("a $0.01 cap records the first turn and prevents the second prompt", async 
   const run = await runBudgetedTurns(tracker, turns)
 
   expect(prompts).toEqual(["first"])
-  expect(run.results.length).toBe(1)
+  expect(run.results).toHaveLength(1)
   expect(run.stopped).toBe(true)
   expect(tracker.spentUsd).toBeCloseTo(0.01, 8)
 })
