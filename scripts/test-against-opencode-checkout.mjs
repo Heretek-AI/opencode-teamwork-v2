@@ -24,14 +24,20 @@ function safePathWithin(baseDir, rawTarget) {
     console.error("ERROR: OpenCode checkout path must stay within the repository root")
     process.exit(2)
   }
-  if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
+  let resolved
+  try {
+    resolved = realpathSync(candidate)
+  } catch {
     console.error("ERROR: OpenCode checkout directory not found")
     console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
     process.exit(2)
   }
-  const resolved = realpathSync(candidate)
   if (resolved !== baseDir && !resolved.startsWith(baseDir + sep)) {
     console.error("ERROR: OpenCode checkout symlink escapes the repository root")
+    process.exit(2)
+  }
+  if (!statSync(resolved).isDirectory()) {
+    console.error("ERROR: OpenCode checkout directory not found")
     process.exit(2)
   }
   return resolved
