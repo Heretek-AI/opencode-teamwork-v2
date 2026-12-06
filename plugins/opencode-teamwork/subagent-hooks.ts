@@ -50,8 +50,8 @@ const BUILDER_SET = new Set<string>(IDLE_ELIGIBLE_ROLES)
 const MAX_TRACKED_SESSIONS = 256
 const MAX_PENDING_DISPATCHES = 128
 const MAX_FENCED_SESSIONS = 512
-export const MAX_NOOP_STREAK = 3
-export const MAX_NO_PROGRESS_TURNS = 10
+const MAX_NOOP_STREAK = 3
+const MAX_NO_PROGRESS_TURNS = 10
 
 function isNoopCommandText(raw: string): boolean {
   const trimmed = raw.trim()
@@ -95,6 +95,8 @@ type TrackedSubagent = {
   stalled: boolean
   noopStreak: number
   noProgressTurns: number
+  progressEpoch: number
+  lastTurnMessageId?: string
   hadArtifactWrite: boolean
   stopRequestedAt?: number
   supersededBy?: string
@@ -256,43 +258,61 @@ function handleFencedActivity(sessionID: string, tracked: TrackedSubagent | unde
   }
 }
 
-function isEmptyOutputShellEvent(event: any): boolean {
-  const tool = typeof event?.tool === "string" ? event.tool : ""
-  if (tool !== "shell" && tool !== "bash") return false
-  const out = typeof event?.result?.content === "string" ? event.result.content.trim() : ""
-  return out.length === 0
-}
-
 function tripDeadlockGuard(
   sessionID: string,
   tracked: TrackedSubagent,
   ctx: any,
   reason: string,
 ): void {
+  const epoch = tracked.progressEpoch
   tracked.stalled = true
   tracked.status = "stalled"
   tracked.idleNudges = MAX_IDLE_NUDGES
   console.warn(`[opencode-teamwork] session ${sessionID} (${tracked.agent}) stalled: ${reason}`)
-  if (typeof ctx?.session?.interrupt === "function") {
-    Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => {})
+  if (typeof ctx?.session?.interrupt === "function" && tracked.progressEpoch === epoch) {
+    Promise.resolve(ctx.session.interrupt({ sessionID })).catch((err) => {
+      console.warn(
+        `[opencode-teamwork] interrupt failed for stalled session ${sessionID}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
   }
 }
 
-function handleNoopActivity(sessionID: string, tracked: TrackedSubagent | undefined, ctx: any): void {
-  if (!tracked) return
-  tracked.noopStreak += 1
+function advanceNoProgressTurn(
+  sessionID: string,
+  tracked: TrackedSubagent,
+  ctx: any,
+  event: any,
+): void {
+  const msgId = typeof event?.messageID === "string" && event.messageID ? event.messageID : undefined
+  if (msgId && tracked.lastTurnMessageId === msgId) return
+  if (msgId) tracked.lastTurnMessageId = msgId
   tracked.noProgressTurns += 1
-  if (tracked.noopStreak >= MAX_NOOP_STREAK) {
-    tripDeadlockGuard(sessionID, tracked, ctx, `noopStreak=${tracked.noopStreak}`)
-  } else if (tracked.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
+  if (tracked.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
     tripDeadlockGuard(sessionID, tracked, ctx, `noProgressTurns=${tracked.noProgressTurns}`)
   }
 }
 
+function handleNoopActivity(sessionID: string, tracked: TrackedSubagent | undefined, ctx: any, event: any): void {
+  if (!tracked) return
+  tracked.noopStreak += 1
+  if (tracked.noopStreak >= MAX_NOOP_STREAK) {
+    tripDeadlockGuard(sessionID, tracked, ctx, `noopStreak=${tracked.noopStreak}`)
+    return
+  }
+  advanceNoProgressTurn(sessionID, tracked, ctx, event)
+}
+
+function isSuccessfulPeerSend(event: any): boolean {
+  if (event?.input?.action !== "send") return false
+  const out = typeof event?.result?.content === "string" ? event.result.content.trim() : ""
+  return !out.startsWith("Error:") && !out.startsWith("refused:")
+}
+
 function isArtifactModifyingTool(tool: string, event: any): boolean {
   if (tool === "edit" || tool === "write") return true
-  if (tool === "teamwork_peer" && event?.input?.action === "send") return true
-  return (tool === "shell" || tool === "bash") && !isEmptyOutputShellEvent(event)
+  if (tool === "teamwork_peer") return isSuccessfulPeerSend(event)
+  return tool === "shell" || tool === "bash"
 }
 
 function markParentArtifactWrite(parentSessionID: string | undefined): void {
@@ -314,18 +334,23 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
     handleFencedActivity(sessionID, tracked, ctx)
     return
   }
-  if (isNoopShellEvent(event) || isEmptyOutputShellEvent(event)) {
-    handleNoopActivity(sessionID, tracked, ctx)
+  if (isNoopShellEvent(event)) {
+    handleNoopActivity(sessionID, tracked, ctx, event)
     return
   }
-  if (!tracked || !isRealToolProgress(event)) return
+  if (!tracked || event?.status !== "completed") return
 
-  tracked.idleNudges = 0
-  tracked.noopStreak = 0
+  const realProgress = isRealToolProgress(event)
+  if (realProgress) {
+    tracked.idleNudges = 0
+    tracked.noopStreak = 0
+  }
+
   const tool = typeof event.tool === "string" ? event.tool : ""
-  if (isArtifactModifyingTool(tool, event)) {
+  if (realProgress && isArtifactModifyingTool(tool, event)) {
     tracked.stalled = false
     tracked.noProgressTurns = 0
+    tracked.progressEpoch += 1
     if (tracked.status === "idle" || tracked.status === "stalled") {
       tracked.status = "running"
     }
@@ -334,10 +359,7 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
     return
   }
 
-  tracked.noProgressTurns += 1
-  if (tracked.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
-    tripDeadlockGuard(sessionID, tracked, ctx, `noProgressTurns=${tracked.noProgressTurns}`)
-  }
+  advanceNoProgressTurn(sessionID, tracked, ctx, event)
 }
 
 function upsertTrackedSubagent(info: {
@@ -362,6 +384,8 @@ function upsertTrackedSubagent(info: {
     existing.stalled = false
     existing.noopStreak = 0
     existing.noProgressTurns = 0
+    existing.progressEpoch += 1
+    existing.lastTurnMessageId = undefined
     return
   }
   setBounded(
@@ -380,6 +404,7 @@ function upsertTrackedSubagent(info: {
       stalled: false,
       noopStreak: 0,
       noProgressTurns: 0,
+      progressEpoch: 0,
       hadArtifactWrite: false,
     },
     MAX_TRACKED_SESSIONS,
