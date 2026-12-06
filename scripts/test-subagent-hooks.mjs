@@ -19,7 +19,6 @@ import {
   BUILDER_IDLE_ROLES,
   IDLE_ELIGIBLE_ROLES,
   MAX_IDLE_NUDGES,
-  MAX_NOOP_STREAK,
   fenceSession,
   fencedSessions,
   isActiveRunDir,
@@ -527,7 +526,9 @@ try {
         input: { command: "cd /tmp/wt && true" },
         result: { content: "" },
       })
-    await Promise.all([0, 1, 2].slice(0, MAX_NOOP_STREAK).map((i) => emitNoop(i)))
+    await Promise.all([0, 1].map((i) => emitNoop(i)))
+    assert.equal(map.get("ses-impl-noop").stalled, false)
+    await emitNoop(2)
     const entry = map.get("ses-impl-noop")
     assert.equal(entry.stalled, true)
     assert.equal(entry.status, "stalled")
@@ -563,6 +564,105 @@ try {
     assert.equal(mock.interruptCalls.length, 1)
     assert.equal(mock.interruptCalls[0].sessionID, "ses-impl-fenced")
     fencedSessions.delete("ses-impl-fenced")
+  })
+
+  await runCase("silent mutating shell commands are not misclassified as no-op and failed peer sends do not reset progress", async () => {
+    const runPath = makeRun("run-silent-shell")
+    const mock = createMockCtx({ "ses-impl-silent": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-silent",
+      role: "team/implementer",
+    })
+    // Failed peer send should advance noProgressTurns rather than resetting it
+    await mock.emitToolAfter({
+      tool: "teamwork_peer",
+      id: "call-peer-err",
+      sessionID: "ses-impl-silent",
+      agent: "team/implementer",
+      status: "completed",
+      input: { action: "send" },
+      result: { content: "Error: recipient not found" },
+    })
+    assert.equal(map.get("ses-impl-silent").noProgressTurns, 1)
+
+    // 3 silent mutating shell commands (touch) must not trip noopStreak
+    const emitTouch = (i) =>
+      mock.emitToolAfter({
+        tool: "shell",
+        id: `call-touch-${i}`,
+        sessionID: "ses-impl-silent",
+        agent: "team/implementer",
+        status: "completed",
+        input: { command: `touch file-${i}.txt` },
+        result: { content: "" },
+      })
+    await Promise.all([0, 1, 2].map((i) => emitTouch(i)))
+    const entry = map.get("ses-impl-silent")
+    assert.equal(entry.stalled, false)
+    assert.equal(entry.noProgressTurns, 0)
+    assert.equal(mock.interruptCalls.length, 0)
+  })
+
+  await runCase("no-op shell commands do not stall on 2 calls and trip at 3; non-artifact turns pin to 10 (deduped by messageID)", async () => {
+    const runPath = makeRun("run-noprogress-pinned")
+    const mock = createMockCtx({ "ses-impl-np": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-np",
+      role: "team/implementer",
+    })
+    // Multiple read calls sharing one messageID count as 1 turn
+    await Promise.all([0, 1, 2].map((i) =>
+      mock.emitToolAfter({
+        tool: "read",
+        id: `call-same-turn-${i}`,
+        messageID: "msg-turn-1",
+        sessionID: "ses-impl-np",
+        agent: "team/implementer",
+        status: "completed",
+        result: { content: "ok" },
+      }),
+    ))
+    assert.equal(map.get("ses-impl-np").noProgressTurns, 1)
+
+    // Remaining 8 distinct non-artifact turns (total 9 < 10) must not stall
+    const reads = Array.from({ length: 8 }, (_, i) =>
+      mock.emitToolAfter({
+        tool: "read",
+        id: `call-read-${i}`,
+        messageID: `msg-turn-${i + 2}`,
+        sessionID: "ses-impl-np",
+        agent: "team/implementer",
+        status: "completed",
+        result: { content: "ok" },
+      }),
+    )
+    await Promise.all(reads)
+    assert.equal(map.get("ses-impl-np").stalled, false)
+    assert.equal(mock.interruptCalls.length, 0)
+
+    // 10th turn (even an excluded teamwork_run query) trips stalled + interrupt
+    await mock.emitToolAfter({
+      tool: "teamwork_run",
+      id: "call-run-last",
+      messageID: "msg-turn-10",
+      sessionID: "ses-impl-np",
+      agent: "team/implementer",
+      status: "completed",
+      result: { content: "status" },
+    })
+    assert.equal(map.get("ses-impl-np").stalled, true)
+    assert.equal(map.get("ses-impl-np").status, "stalled")
+    assert.equal(mock.interruptCalls.length, 1)
   })
 } finally {
   rmSync(tmp, { recursive: true, force: true })
