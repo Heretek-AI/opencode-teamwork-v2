@@ -110,7 +110,7 @@ jobs:
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
           npm --version
-          node -e "const v=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(v[0]<11||(v[0]===11&&v[1]<5)){console.error('npm too old for OIDC:',v.join('.'));process.exit(1)}"
+          node -e "const [M,m,p]=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(M<11||(M===11&&(m<5||(m===5&&p<1)))){console.error('npm too old for OIDC:',[M,m,p].join('.'));process.exit(1)}"
 
       - name: Sanity check
         run: |
@@ -226,7 +226,7 @@ jobs:
         run: |
           : > "$NPM_CONFIG_USERCONFIG"
           npm --version
-          node -e "const v=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(v[0]<11||(v[0]===11&&v[1]<5)){console.error('npm too old for OIDC:',v.join('.'));process.exit(1)}"
+          node -e "const [M,m,p]=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if(M<11||(M===11&&(m<5||(m===5&&p<1)))){console.error('npm too old for OIDC:',[M,m,p].join('.'));process.exit(1)}"
 
       - name: Download the release tarball
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

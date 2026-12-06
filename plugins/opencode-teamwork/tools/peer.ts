@@ -98,30 +98,74 @@ function sleepMs(ms: number): void {
  * longer alive (`process.kill(pid, 0)` throwing `ESRCH`). A symlink at the
  * lock path is refused (throws) instead of inspected or unlinked.
  */
-function isPeerLockStale(lock: string): boolean {
-  let fd: number | undefined
-  let stat: ReturnType<typeof fstatSync>
-  let raw = ""
+function readLockPayloadFd(fd: number, size: number): any {
+  const cap = Math.min(size, 16 * 1024)
+  if (cap <= 0) return undefined
+  const buf = Buffer.alloc(cap)
+  let total = 0
+  while (total < cap) {
+    const n = readSync(fd, buf, total, cap - total, null)
+    if (n === 0) break
+    total += n
+  }
   try {
-    fd = openSync(lock, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
-    stat = fstatSync(fd)
+    return JSON.parse(buf.subarray(0, total).toString("utf8"))
+  } catch {
+    return undefined
+  }
+}
+
+function isPayloadOrMtimeStale(mtimeMs: number, payload: any): boolean {
+  const createdAt = typeof payload?.createdAt === "number" ? payload.createdAt : undefined
+  if (typeof createdAt === "number" && Date.now() - createdAt > PEER_LOCK_STALE_MS) return true
+  if (Date.now() - mtimeMs > PEER_LOCK_STALE_MS) return true
+  const pid = typeof payload?.pid === "number" ? payload.pid : undefined
+  if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0)
+    } catch (err: any) {
+      if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return true
+    }
+  }
+  return false
+}
+
+function inspectStalePeerLock(lock: string): { stale: boolean; dev?: number; ino?: number } {
+  if (!fsConstants.O_NOFOLLOW) {
+    let pre
+    try {
+      pre = lstatSync(lock)
+    } catch (err: any) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { stale: false }
+      throw err
+    }
+    if (pre.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+  }
+
+  let fd: number | undefined
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+    fd = openSync(lock, flags)
+    const stat = fstatSync(fd)
     if (stat.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
-    if (!stat.isFile()) return false
-    const cap = Math.min(stat.size, 16 * 1024)
-    if (cap > 0) {
-      const buf = Buffer.alloc(cap)
-      let total = 0
-      while (total < cap) {
-        const n = readSync(fd, buf, total, cap - total, null)
-        if (n === 0) break
-        total += n
-      }
-      raw = buf.subarray(0, total).toString("utf8")
+    if (!stat.isFile()) return { stale: false }
+    const payload = readLockPayloadFd(fd, stat.size)
+    return {
+      stale: isPayloadOrMtimeStale(stat.mtimeMs, payload),
+      dev: stat.dev,
+      ino: stat.ino,
     }
   } catch (err: any) {
     const code = (err as NodeJS.ErrnoException)?.code
-    if (code === "ENOENT") return false
+    if (code === "ENOENT") return { stale: false }
     if (code === "ELOOP" || code === "EMLINK") throw new Error("refused: peer registry lock is a symlink")
+    if (code === "EACCES" || code === "EPERM") {
+      // Unreadable lock: fall back to lstat mtime so abandoned locks still recover.
+      const st = lstatSync(lock)
+      if (st.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+      if (!st.isFile()) return { stale: false }
+      return { stale: Date.now() - st.mtimeMs > PEER_LOCK_STALE_MS, dev: st.dev, ino: st.ino }
+    }
     throw err
   } finally {
     if (fd !== undefined) {
@@ -130,26 +174,6 @@ function isPeerLockStale(lock: string): boolean {
       } catch {}
     }
   }
-  let payload: any
-  try {
-    payload = raw ? JSON.parse(raw) : undefined
-  } catch {
-    payload = undefined
-  }
-  const createdAt = typeof payload?.createdAt === "number" ? payload.createdAt : undefined
-  if (typeof createdAt === "number" && Date.now() - createdAt > PEER_LOCK_STALE_MS) return true
-  if (Date.now() - stat.mtimeMs > PEER_LOCK_STALE_MS) return true
-  const pid = typeof payload?.pid === "number" ? payload.pid : undefined
-  if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
-    try {
-      process.kill(pid, 0)
-    } catch (err: any) {
-      // ESRCH: no such process, the holder is dead. Any other error (EPERM:
-      // alive but owned by another user) leaves the lock in place.
-      if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return true
-    }
-  }
-  return false
 }
 
 function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
@@ -189,10 +213,15 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
       // forever. A symlinked lock path is refused (throws) rather than unlinked.
       if (!staleRecovered) {
         try {
-          if (isPeerLockStale(lock)) {
+          const info = inspectStalePeerLock(lock)
+          if (info.stale) {
             staleRecovered = true
             try {
-              unlinkSync(lock)
+              const cur = lstatSync(lock)
+              if (cur.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+              const sameFile =
+                info.ino === undefined || info.ino === 0 || (cur.ino === info.ino && cur.dev === info.dev)
+              if (sameFile) unlinkSync(lock)
             } catch (unlinkErr: any) {
               if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") throw unlinkErr
             }
