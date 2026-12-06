@@ -20,8 +20,9 @@
 //
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
-import { lstatSync, readFileSync } from "node:fs"
+import { lstatSync } from "node:fs"
 import { join } from "node:path"
+import { readRegularBounded } from "../../lib/safe-read.mjs"
 import type { FencedSessionInfo } from "./permissions.ts"
 
 /**
@@ -168,20 +169,10 @@ function isRegularNonSymlinkFile(candidate: string): boolean {
 /** True when `.meta.json` marks the run finished (`status: done/closed`). */
 function metaMarksRunClosed(runPath: string): boolean {
   const metaPath = join(runPath, ".meta.json")
+  const res = readRegularBounded(metaPath, 64 * 1024)
+  if (res.status !== "ok") return false
   try {
-    const stat = lstatSync(metaPath)
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 64 * 1024) return false
-  } catch {
-    return false
-  }
-  let raw: string
-  try {
-    raw = readFileSync(metaPath, "utf8")
-  } catch {
-    return false
-  }
-  try {
-    const parsed = JSON.parse(raw)
+    const parsed = JSON.parse(res.text)
     const status = typeof parsed?.status === "string" ? parsed.status.trim().toLowerCase() : ""
     return status === "done" || status === "closed"
   } catch {

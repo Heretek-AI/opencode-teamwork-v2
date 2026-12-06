@@ -29,12 +29,12 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   unlinkSync,
   writeSync,
 } from "node:fs"
 import { join } from "node:path"
+import { readRegularBounded } from "../../../lib/safe-read.mjs"
 import { resolveRun } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
 import { clean } from "../text-utils.ts"
@@ -99,19 +99,40 @@ function sleepMs(ms: number): void {
  * lock path is refused (throws) instead of inspected or unlinked.
  */
 function isPeerLockStale(lock: string): boolean {
-  let stat
+  let fd: number | undefined
+  let stat: ReturnType<typeof fstatSync>
+  let raw = ""
   try {
-    stat = lstatSync(lock)
+    fd = openSync(lock, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+    stat = fstatSync(fd)
+    if (stat.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+    if (!stat.isFile()) return false
+    const cap = Math.min(stat.size, 16 * 1024)
+    if (cap > 0) {
+      const buf = Buffer.alloc(cap)
+      let total = 0
+      while (total < cap) {
+        const n = readSync(fd, buf, total, cap - total, null)
+        if (n === 0) break
+        total += n
+      }
+      raw = buf.subarray(0, total).toString("utf8")
+    }
   } catch (err: any) {
-    // Vanished between the failed create and this inspection: not stale, the
-    // next loop iteration will win the O_EXCL create instead.
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === "ENOENT") return false
+    if (code === "ELOOP" || code === "EMLINK") throw new Error("refused: peer registry lock is a symlink")
     throw err
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
-  if (stat.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
   let payload: any
   try {
-    payload = JSON.parse(readFileSync(lock, "utf8"))
+    payload = raw ? JSON.parse(raw) : undefined
   } catch {
     payload = undefined
   }
@@ -291,21 +312,14 @@ function renderPeers(rows: PeerRow[]): string {
 }
 
 function readPeerTable(file: string): PeerRow[] {
-  let stat
-  try {
-    stat = lstatSync(file)
-  } catch (err: any) {
-    // Absent table reads as empty; any other error (permissions, I/O) is a
-    // refusal path in the caller, never a silent empty table. A dangling
-    // PEERS.md symlink surfaces here as a symlink (not ENOENT) and is refused
-    // below instead of reading as [].
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return []
-    throw err
+  const res = readRegularBounded(file, MAX_PEERS_BYTES)
+  if (res.status === "absent") return []
+  if (res.status === "oversize") throw new Error("refused: PEERS.md exceeds the size bound")
+  if (res.status === "refused") throw new Error(res.message || "refused: PEERS.md could not be read safely")
+  if (res.status !== "ok" || typeof res.text !== "string") {
+    throw new Error("refused: PEERS.md could not be read")
   }
-  if (stat.isSymbolicLink()) throw new Error("refused: PEERS.md is a symlink")
-  if (!stat.isFile()) throw new Error("refused: PEERS.md is not a regular file")
-  if (stat.size > MAX_PEERS_BYTES) throw new Error("refused: PEERS.md exceeds the size bound")
-  return parsePeers(readFileSync(file, "utf8"))
+  return parsePeers(res.text)
 }
 
 /**

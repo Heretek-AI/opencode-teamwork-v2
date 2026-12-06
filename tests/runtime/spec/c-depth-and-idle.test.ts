@@ -63,6 +63,7 @@ test("C depth-and-idle: 2-level dispatch succeeds, L3 refused, idle nudges only 
     const runId = (init.content.match(/Initialized run (\S+) at (\S+)/) ?? [])[1]
     const runDir = (init.content.match(/Initialized run (\S+) at (\S+)/) ?? [])[2]
     expect(typeof runId).toBe("string")
+    expect(typeof runDir).toBe("string")
     // Coordinator checkpoint: the idle guard only nudges inside an active
     // 1.0.0 run (ORIGINAL_REQUEST.md + .meta.json written by init).
 
