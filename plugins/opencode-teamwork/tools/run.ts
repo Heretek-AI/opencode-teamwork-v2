@@ -408,48 +408,39 @@ async function discoverLiveChildren(parent: string, ctx: any): Promise<string[]>
   }
 }
 
-function collectManifestChildren(
-  frontier: readonly string[],
-  entries: readonly TrackedSubagentState[],
+function appendUniqueChild(
+  cid: string | undefined,
   seen: Set<string>,
   result: string[],
-  nextFrontier: string[],
+  queue: string[],
 ): void {
-  for (const parent of frontier) {
-    for (const entry of entries) {
-      const child = entry.sessionId || entry.id
-      if (child && !seen.has(child) && entry.parentSessionId === parent) {
-        seen.add(child)
-        result.push(child)
-        nextFrontier.push(child)
-      }
-    }
-  }
+  if (!cid || seen.has(cid) || result.length >= 128) return
+  seen.add(cid)
+  result.push(cid)
+  queue.push(cid)
 }
 
-async function expandDescendantLevel(
-  frontier: string[],
+async function expandDescendantQueue(
+  queue: string[],
   entries: readonly TrackedSubagentState[],
   ctx: any,
   seen: Set<string>,
   result: string[],
 ): Promise<void> {
-  if (frontier.length === 0 || result.length >= 128) return
-  const nextFrontier: string[] = []
-  collectManifestChildren(frontier, entries, seen, result, nextFrontier)
-  const liveLists = await Promise.all(frontier.map((parent) => discoverLiveChildren(parent, ctx)))
-  for (const ids of liveLists) {
-    for (const cid of ids) {
-      if (!seen.has(cid) && result.length < 128) {
-        seen.add(cid)
-        result.push(cid)
-        nextFrontier.push(cid)
-      }
+  if (queue.length === 0 || result.length >= 128) return
+  const parent = queue.shift()!
+  for (const entry of entries) {
+    if (result.length >= 128) break
+    if (entry.parentSessionId === parent) {
+      appendUniqueChild(entry.sessionId || entry.id, seen, result, queue)
     }
   }
-  if (nextFrontier.length > 0 && result.length < 128) {
-    await expandDescendantLevel(nextFrontier, entries, ctx, seen, result)
+  const liveIds = await discoverLiveChildren(parent, ctx)
+  for (const cid of liveIds) {
+    if (result.length >= 128) break
+    appendUniqueChild(cid, seen, result, queue)
   }
+  await expandDescendantQueue(queue, entries, ctx, seen, result)
 }
 
 async function collectAllDescendants(
@@ -459,7 +450,7 @@ async function collectAllDescendants(
 ): Promise<string[]> {
   const result = [rootTarget]
   const seen = new Set<string>(result)
-  await expandDescendantLevel([rootTarget], entries, ctx, seen, result)
+  await expandDescendantQueue([rootTarget], entries, ctx, seen, result)
   return result
 }
 
