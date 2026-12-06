@@ -70,6 +70,7 @@ const RUN_ACTIONS = ["init", "info", "status", "list", "followUp", "stop"]
 const MAX_REQUEST = 20_000
 const MAX_INPUTS = 20
 const STOP_UNRESPONSIVE_MS = 15_000
+const SESSION_LOOKUP_TIMEOUT_MS = 3_000
 const WRITER_ROLES = new Set([
   "team/implementer",
   "team/test-writer",
@@ -311,12 +312,33 @@ function deriveReconciledStatus(
   return entry.status
 }
 
+function withTimeout<T>(promise: Promise<T>, ms = SESSION_LOOKUP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("session lookup timed out")), ms)
+    promise.then(
+      (val) => {
+        clearTimeout(timer)
+        resolve(val)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
+async function safeSessionGet(ctx: any, sessionID: string): Promise<any> {
+  if (typeof ctx?.session?.get !== "function") return undefined
+  return withTimeout(Promise.resolve(ctx.session.get({ sessionID })))
+}
+
 async function reconcileSingleEntry(ctx: any, entry: TrackedSubagentState): Promise<TrackedSubagentState> {
   const sid = entry.sessionId || entry.id
   if (!sid) return entry
   let info: any
   try {
-    info = await ctx.session.get({ sessionID: sid })
+    info = await safeSessionGet(ctx, sid)
   } catch {
     return entry
   }
@@ -342,9 +364,8 @@ async function resolveParentSessionId(
 ): Promise<string | undefined> {
   const tracked = entries.find((e) => (e.sessionId || e.id) === current)
   if (tracked?.parentSessionId) return tracked.parentSessionId
-  if (typeof ctx?.session?.get !== "function") return undefined
   try {
-    const info = await ctx.session.get({ sessionID: current })
+    const info = await safeSessionGet(ctx, current)
     if (typeof info?.parentID === "string" && info.parentID) return info.parentID
     if (typeof info?.fork?.sessionID === "string" && info.fork.sessionID) return info.fork.sessionID
   } catch {
@@ -373,19 +394,38 @@ async function isDescendantOf(
   return false
 }
 
-function collectTrackedDescendants(rootTarget: string, entries: TrackedSubagentState[]): string[] {
+async function collectAllDescendants(
+  rootTarget: string,
+  entries: TrackedSubagentState[],
+  ctx: any,
+): Promise<string[]> {
   const result = [rootTarget]
   const queue = [rootTarget]
   const seen = new Set<string>(result)
-  while (queue.length > 0) {
+  while (queue.length > 0 && result.length < 128) {
     const parent = queue.shift()!
     for (const entry of entries) {
       const child = entry.sessionId || entry.id
-      if (!child || seen.has(child)) continue
-      if (entry.parentSessionId === parent) {
+      if (child && !seen.has(child) && entry.parentSessionId === parent) {
         seen.add(child)
         result.push(child)
         queue.push(child)
+      }
+    }
+    if (typeof ctx?.session?.list === "function") {
+      try {
+        const listed = await withTimeout(Promise.resolve(ctx.session.list({ parentID: parent })))
+        const items = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.items) ? (listed as any).items : []
+        for (const item of items) {
+          const cid = typeof item?.id === "string" ? item.id : undefined
+          if (cid && !seen.has(cid)) {
+            seen.add(cid)
+            result.push(cid)
+            queue.push(cid)
+          }
+        }
+      } catch {
+        // best effort live child discovery
       }
     }
   }
@@ -443,32 +483,51 @@ function handleListAction(deps: RunToolDeps): { content: string } {
 
 function handleFollowUpAction(
   input: any,
+  context: any,
   deps: RunToolDeps,
   ref: { runId: string; runDir: string; paths: { request: string; spec: string; peers: string; gateResult: string } },
   meta: RunMeta | undefined,
   rootSession: string | null,
 ): { content: string } {
+  const callerId = typeof context?.sessionID === "string" && context.sessionID.trim() ? context.sessionID.trim() : undefined
+  if (rootSession && callerId && callerId !== rootSession) {
+    return {
+      content: `Error: followUp may only be called by the run root session (${clean(rootSession, 64)}), not ${clean(callerId, 64)}.`,
+    }
+  }
   const request = typeof input?.request === "string" ? input.request : ""
   if (!request.trim()) return { content: "Error: request is required for action followUp." }
   if ([...request].length > MAX_REQUEST) {
     return { content: `Error: request exceeds ${MAX_REQUEST} characters.` }
   }
   const rawInputs = Array.isArray(input?.inputs) ? input.inputs : []
+  let attached
   try {
-    const attached = inspectAttachedInputs(deps.root, rawInputs)
-    const appended = appendFollowUp(ref.runDir, request, attached)
+    attached = inspectAttachedInputs(deps.root, rawInputs)
+  } catch (err: any) {
+    return { content: `Error: invalid attached inputs: ${clean(err?.message, 200)}` }
+  }
+  let appended
+  try {
+    appended = appendFollowUp(ref.runDir, request, attached)
+  } catch (err: any) {
+    return { content: `Error: could not append follow-up: ${clean(err?.message, 200)}` }
+  }
+  let metaWarning = ""
+  try {
     const mergedInputs = [...new Set([...(meta?.inputs ?? []), ...attached.map((i) => i.resolvedPath)])]
     writeMeta(ref.runDir, ref.runId, rootSession, meta?.createdAt, {
       inputs: mergedInputs,
       budgetUsd: meta?.budgetUsd,
     })
-    return {
-      content:
-        `Appended follow-up to ${ref.paths.request} at ${appended.timestamp} (${appended.bytes} bytes)` +
-        (attached.length > 0 ? ` with ${attached.length} attached input(s).` : "."),
-    }
   } catch (err: any) {
-    return { content: `Error: could not append follow-up: ${clean(err?.message, 200)}` }
+    metaWarning = ` (warning: .meta.json update failed: ${clean(err?.message, 120)})`
+  }
+  return {
+    content:
+      `Appended follow-up to ${ref.paths.request} at ${appended.timestamp} (${appended.bytes} bytes)` +
+      (attached.length > 0 ? ` with ${attached.length} attached input(s)` : "") +
+      `.${metaWarning}`,
   }
 }
 
@@ -500,9 +559,8 @@ async function interruptAndFenceOne(
     live.stopRequestedAt = now
     live.lastActivityAt = now
     if (supersedeBy) live.supersededBy = supersedeBy
-    if (supersedeBy) live.status = "superseded"
-    else if (didInterrupt) live.status = "cancelled"
-    else live.status = "stop-requested"
+    // Keep stop-requested until reconcileTrackedEntries observes idle/interrupted.
+    live.status = supersedeBy ? "superseded" : "stop-requested"
   }
   return { sid, didInterrupt }
 }
@@ -539,17 +597,31 @@ async function handleStopAction(
   const reason = typeof input?.reason === "string" && input.reason.trim() ? clean(input.reason.trim(), 200) : undefined
   const supersedeBy =
     typeof input?.supersedeBy === "string" && input.supersedeBy.trim() ? clean(input.supersedeBy.trim(), 128) : undefined
-  const targets = collectTrackedDescendants(targetSessionId, runEntries)
+  const targets = await collectAllDescendants(targetSessionId, runEntries, deps.ctx)
   const now = Date.now()
   const outcomes = await Promise.all(
     targets.map((sid) => interruptAndFenceOne(sid, runId, now, reason, supersedeBy, deps.ctx)),
   )
-  const interrupted = outcomes.filter((o) => o.didInterrupt).map((o) => o.sid)
-  const fencedOnly = outcomes.filter((o) => !o.didInterrupt).map((o) => o.sid)
+
+  // Re-check once for any child dispatched while the stop was in flight.
+  const freshEntries = activeTracker(deps)
+    .snapshot()
+    .filter((entry) => byRun(entry, runId))
+  const lateTargets = (await collectAllDescendants(targetSessionId, freshEntries, deps.ctx)).filter(
+    (sid) => !targets.includes(sid),
+  )
+  const lateOutcomes =
+    lateTargets.length > 0
+      ? await Promise.all(lateTargets.map((sid) => interruptAndFenceOne(sid, runId, now, reason, supersedeBy, deps.ctx)))
+      : []
+  const allOutcomes = [...outcomes, ...lateOutcomes]
+  const allTargets = [...targets, ...lateTargets]
+  const interrupted = allOutcomes.filter((o) => o.didInterrupt).map((o) => o.sid)
+  const fencedOnly = allOutcomes.filter((o) => !o.didInterrupt).map((o) => o.sid)
 
   return {
     content:
-      `Stopped/fenced ${targets.length} session(s) in run ${runId}: ${targets.join(", ")}` +
+      `Stopped/fenced ${allTargets.length} session(s) in run ${runId}: ${allTargets.join(", ")}` +
       (interrupted.length ? `\n  interrupted: ${interrupted.join(", ")}` : "") +
       (fencedOnly.length ? `\n  fenced (interrupt unavailable/completed): ${fencedOnly.join(", ")}` : "") +
       (supersedeBy ? `\n  supersededBy: ${supersedeBy}` : ""),
@@ -615,7 +687,7 @@ export function registerRunTool(editor: any, deps: RunToolDeps): void {
             `Paths:\n${pathsLine(ref.paths)}`,
         }
       }
-      if (action === "followUp") return handleFollowUpAction(input, deps, ref, meta, rootSession)
+      if (action === "followUp") return handleFollowUpAction(input, context, deps, ref, meta, rootSession)
 
       const runEntries = activeTracker(deps)
         .snapshot()

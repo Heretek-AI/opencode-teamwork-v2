@@ -549,12 +549,16 @@ try {
       role: "team/implementer",
     })
     fenceSession("ses-impl-fenced", { runId: "20261206-000000-test", stoppedAt: Date.now(), reason: "superseded" })
-    await mock.emitToolBefore({
-      tool: "shell",
-      id: "call-late",
-      sessionID: "ses-impl-fenced",
-      agent: "team/implementer",
-    })
+    await assert.rejects(
+      () =>
+        mock.emitToolBefore({
+          tool: "shell",
+          id: "call-late",
+          sessionID: "ses-impl-fenced",
+          agent: "team/implementer",
+        }),
+      /fenced/,
+    )
     assert.equal(map.get("ses-impl-fenced").status, "stop-unresponsive")
     assert.equal(mock.interruptCalls.length, 1)
     assert.equal(mock.interruptCalls[0].sessionID, "ses-impl-fenced")

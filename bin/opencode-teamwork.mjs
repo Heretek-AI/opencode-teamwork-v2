@@ -255,10 +255,10 @@ async function run(options, { register, init = false }) {
   }
   models = applyOverrides(models, { all: options.all, assignments: options.assignments })
 
-  if (!options.dryRun) writeModelMap(configDir, models)
   const install = installAgents({ configDir, models, dryRun: options.dryRun, refresh: options.refresh === true })
   const shouldPrune = options.prune === true || isPreV1Upgrade
   const prune = shouldPrune ? pruneLegacyAgents({ configDir, dryRun: options.dryRun }) : undefined
+  if (!options.dryRun) writeModelMap(configDir, models)
   const hygiene = inspectInstalledAgents(configDir)
   const registration = register ? registerPlugin({ configDir, dryRun: options.dryRun }) : undefined
 

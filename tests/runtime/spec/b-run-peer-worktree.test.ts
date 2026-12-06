@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { createProject } from "../harness/project"
 import { loadHost } from "../harness/load"
 import { createSession, execute } from "../harness/run"
+import { fencedSessions, isSessionFenced } from "../../../plugins/opencode-teamwork/subagent-hooks.ts"
 
 function git(cwd: string, args: string[]) {
   execFileSync("git", args, {
@@ -145,6 +146,8 @@ test("B run/peer/worktree/cost: XDG run, peer inbox, isolated diff/merge, persis
     const stopped = await execute(loaded, root, "run", { action: "stop", runId, sessionId: worker.id, reason: "done" })
     expect(stopped.content).toContain("Stopped/fenced 1 session(s)")
     expect(stopped.content).toContain(worker.id)
+    expect(isSessionFenced(worker.id)?.runId).toBe(runId)
+    fencedSessions.delete(worker.id)
   } finally {
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key]

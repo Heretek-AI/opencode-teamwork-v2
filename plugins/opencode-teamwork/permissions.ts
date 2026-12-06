@@ -452,6 +452,21 @@ async function evaluatePermission(
     }
   }
 
+  if (action === "subagent") {
+    for (const target of collectResourceStrings(ev.resources)) {
+      if (target.startsWith("team/")) {
+        const targetRole = target.slice("team/".length)
+        if (!VALID_TEAM_SET.has(targetRole)) {
+          deny(
+            ev,
+            `unknown/legacy agent "${target}" is not in the v1.0.0 roster; run "opencode-teamwork init --refresh --prune" and restart OpenCode.`,
+          )
+          return
+        }
+      }
+    }
+  }
+
   let role = normalizeRole(ev.agent)
   if (!role && typeof ctx?.session?.get === "function" && typeof ev.sessionID === "string" && ev.sessionID) {
     try {
@@ -489,22 +504,6 @@ async function evaluatePermission(
 
   if (ALL_LEAF_SET.has(role) && action === "subagent") {
     deny(ev, `team/${role} may not dispatch subagents.`)
-    return
-  }
-
-  if (action === "subagent" && VALID_TEAM_SET.has(role)) {
-    for (const target of collectResourceStrings(ev.resources)) {
-      if (target.startsWith("team/")) {
-        const targetRole = target.slice("team/".length)
-        if (!VALID_TEAM_SET.has(targetRole)) {
-          deny(
-            ev,
-            `unknown/legacy agent "${target}" is not in the v1.0.0 roster; run "opencode-teamwork init --refresh --prune" and restart OpenCode.`,
-          )
-          return
-        }
-      }
-    }
   }
 }
 

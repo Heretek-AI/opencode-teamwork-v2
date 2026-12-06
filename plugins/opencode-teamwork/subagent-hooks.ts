@@ -126,7 +126,17 @@ export const fencedSessions: Map<string, FencedSessionInfo> = new Map()
 
 export function fenceSession(sessionID: string, info: FencedSessionInfo): void {
   if (!sessionID) return
-  setBounded(fencedSessions, sessionID, info, MAX_FENCED_SESSIONS)
+  if (fencedSessions.has(sessionID)) fencedSessions.delete(sessionID)
+  fencedSessions.set(sessionID, info)
+  if (fencedSessions.size <= MAX_FENCED_SESSIONS) return
+  // Evict only terminal sessions so active fenced sessions never lose their fence.
+  for (const key of fencedSessions.keys()) {
+    if (fencedSessions.size <= MAX_FENCED_SESSIONS) break
+    const t = trackedSubagents.get(key)
+    if (!t || t.status === "cancelled" || t.status === "completed" || t.status === "failed") {
+      fencedSessions.delete(key)
+    }
+  }
 }
 
 export function isSessionFenced(sessionID: string): FencedSessionInfo | undefined {
@@ -254,6 +264,16 @@ function handleNoopActivity(tracked: TrackedSubagent | undefined): void {
   }
 }
 
+function markParentArtifactWrite(parentSessionID: string | undefined): void {
+  let current = parentSessionID
+  for (let depth = 0; depth < 8 && current; depth += 1) {
+    const parent = trackedSubagents.get(current)
+    if (!parent) break
+    parent.hadArtifactWrite = true
+    current = parent.parentSessionID
+  }
+}
+
 function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
   if (!sessionID) return
   const tracked = trackedSubagents.get(sessionID)
@@ -276,8 +296,15 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
     tracked.status = "running"
   }
   const tool = typeof event.tool === "string" ? event.tool : ""
-  if (tool === "edit" || (tool === "teamwork_peer" && event?.input?.action === "send")) {
+  const isArtifactTool =
+    tool === "edit" ||
+    tool === "write" ||
+    tool === "shell" ||
+    tool === "bash" ||
+    (tool === "teamwork_peer" && event?.input?.action === "send")
+  if (isArtifactTool) {
     tracked.hadArtifactWrite = true
+    markParentArtifactWrite(tracked.parentSessionID)
   }
 }
 
@@ -414,10 +441,12 @@ async function handleSubagentDispatchAfter(
   if (!targetAgent.startsWith("team/")) return
 
   const parentSessionID = pending?.parentSessionID || sessionID
-  let runPath: string | undefined
-  try {
-    runPath = await deps.runForSession(ctx, root, parentSessionID)
-  } catch {}
+  let runPath = trackedSubagents.get(parentSessionID)?.runPath
+  if (!runPath) {
+    try {
+      runPath = await deps.runForSession(ctx, root, parentSessionID)
+    } catch {}
+  }
 
   upsertTrackedSubagent({
     childSessionID,
@@ -428,6 +457,22 @@ async function handleSubagentDispatchAfter(
     dispatchedAt: pending?.startedAt ?? Date.now(),
     status: event?.status === "completed" ? "running" : "failed",
   })
+}
+
+const MUTATING_TEAMWORK_ACTIONS: Record<string, ReadonlySet<string>> = {
+  teamwork_run: new Set(["init", "followUp", "stop"]),
+  teamwork_peer: new Set(["register", "send"]),
+  teamwork_worktree: new Set(["setup", "merge", "cleanup"]),
+}
+
+function isMutatingToolCall(tool: string, input: any): boolean {
+  if (tool === "edit" || tool === "write" || tool === "shell" || tool === "bash" || tool === "webfetch" || tool === "subagent") {
+    return true
+  }
+  const allowed = MUTATING_TEAMWORK_ACTIONS[tool]
+  if (!allowed) return false
+  const action = typeof input?.action === "string" ? input.action.trim() : ""
+  return allowed.has(action)
 }
 
 export async function registerSubagentAndIdleHooks(
@@ -452,6 +497,10 @@ export async function registerSubagentAndIdleHooks(
         }
         if (typeof ctx?.session?.interrupt === "function") {
           Promise.resolve(ctx.session.interrupt({ sessionID: callerSessionID })).catch(() => {})
+        }
+        const toolName = typeof event?.tool === "string" ? event.tool : ""
+        if (isMutatingToolCall(toolName, event?.input)) {
+          throw new Error(`teamwork: session ${callerSessionID} is fenced; mutating tool "${toolName}" refused.`)
         }
       }
       if (event?.tool !== "subagent") return
@@ -499,21 +548,18 @@ export async function registerSubagentAndIdleHooks(
     await ctx.session.hook("experimental.idle", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
       if (!sessionID) return
-      if (Array.isArray(event?.background) && event.background.length > 0) return
 
-      // Only builder/tester leaf roles are ever eligible. Coordinators
-      // (team/sentinel, team/*-orchestrator, team/optimizer), read-only roles,
-      // and interviewers fall through here and are never nudged.
+      // Update tracked status before returning for background work so idle
+      // orchestrators/parents do not stay marked "running".
       const tracked = trackedSubagents.get(sessionID)
       if (tracked) {
         tracked.lastActivityAt = Date.now()
-        if (
-          tracked.status === "running" ||
-          tracked.status === "stop-requested"
-        ) {
+        if (tracked.status === "running" || tracked.status === "stop-requested") {
           tracked.status = tracked.stopRequestedAt ? "cancelled" : "idle"
         }
       }
+      if (Array.isArray(event?.background) && event.background.length > 0) return
+
       const agent = await resolveTeamAgent(ctx, sessionID, tracked)
       if (!isIdleEligibleRole(agent)) return
 
