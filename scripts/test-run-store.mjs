@@ -35,6 +35,7 @@ import {
 } from "../plugins/opencode-teamwork/run-store.ts"
 import { registerRunTool } from "../plugins/opencode-teamwork/tools/run.ts"
 import { peerFileId, registerPeerTool } from "../plugins/opencode-teamwork/tools/peer.ts"
+import { fencedSessions, isSessionFenced } from "../plugins/opencode-teamwork/subagent-hooks.ts"
 import { registerTool } from "./tool-registry.mjs"
 import {
   READ_ONLY_LEAF_ROLES,
@@ -1171,6 +1172,114 @@ try {
       assert.match(spoofed.content, /Root session: \(none\)/, `a symlinked meta must not bind a session: ${spoofed.content}`)
       assert.equal(spoofed.content.includes("ses_spoofed"), false)
     }
+  })
+
+  await runCase("W2: pathsLine marks planned vs exists, init attaches inputs, followUp appends safely", async () => {
+    const root = mkdtempSync(join(base, "w2-root-"))
+    const specFile = join(root, "LARGE_SPEC.md")
+    writeFileSync(specFile, "# Large Spec\nline 2\nline 3\n")
+    const tools = {}
+    registerRunTool({ add: (spec) => registerTool(tools, spec) }, { root })
+
+    const initRes = await tools.teamwork_run.execute(
+      { action: "init", request: "Initial goal", inputs: ["LARGE_SPEC.md"] },
+      { sessionID: "ses_root_w2" },
+    )
+    const runId = initRes.content.match(/Initialized run (\S+)/)[1]
+    assert.match(initRes.content, /ORIGINAL_REQUEST\.md \(exists\)/)
+    assert.match(initRes.content, /SPEC\.md \(planned\)/)
+    assert.match(initRes.content, /PEERS\.md \(planned\)/)
+    assert.match(initRes.content, /GATE_RESULT\.md \(planned\)/)
+
+    const followRes = await tools.teamwork_run.execute(
+      { action: "followUp", runId, request: "Mid-run addition" },
+      { sessionID: "ses_root_w2" },
+    )
+    assert.match(followRes.content, /Appended follow-up/)
+
+    const ref = resolveRun(root, runId)
+    const reqText = readFileSync(ref.paths.request, "utf8")
+    assert(reqText.includes("Initial goal"))
+    assert(reqText.includes("LARGE_SPEC.md"))
+    assert(reqText.includes("## Follow-up ("))
+    assert(reqText.includes("Mid-run addition"))
+  })
+
+  await runCase("W4: status reconciles live session state and stop interrupts + fences grandchildren", async () => {
+    const root = mkdtempSync(join(base, "w4-root-"))
+    const interrupts = []
+    const sessions = {
+      ses_root: { id: "ses_root", agent: "team/sentinel", time: { busy: 1000, updated: 2000 } },
+      ses_orch: { id: "ses_orch", parentID: "ses_root", agent: "team/swe-orchestrator", time: { busy: 1000, idle: 3000, updated: 3000 }, outcome: "succeeded" },
+      ses_grand_old: { id: "ses_grand_old", parentID: "ses_orch", agent: "team/implementer", time: { busy: 1000, updated: 2500 } },
+      ses_grand_new: { id: "ses_grand_new", parentID: "ses_orch", agent: "team/implementer", time: { busy: 2600, updated: 2700 } },
+      ses_dead: { id: "ses_dead", parentID: "ses_root", agent: "team/reviewer", time: { busy: 1000, idle: 1500, updated: 1500 }, outcome: "failed" },
+      ses_unrelated: { id: "ses_unrelated", agent: "team/sentinel", time: { busy: 1000, updated: 1000 } },
+    }
+    const mockCtx = {
+      session: {
+        get: async ({ sessionID }) => sessions[sessionID],
+        interrupt: async ({ sessionID }) => {
+          interrupts.push(sessionID)
+        },
+      },
+    }
+
+    const trackerEntries = [
+      { id: "ses_orch", sessionId: "ses_orch", parentSessionId: "ses_root", agent: "team/swe-orchestrator", status: "running", hadArtifactWrite: false },
+      { id: "ses_grand_old", sessionId: "ses_grand_old", parentSessionId: "ses_orch", agent: "team/implementer", status: "running" },
+      { id: "ses_grand_new", sessionId: "ses_grand_new", parentSessionId: "ses_orch", agent: "team/implementer", status: "running" },
+      { id: "ses_dead", sessionId: "ses_dead", parentSessionId: "ses_root", agent: "team/reviewer", status: "running" },
+    ]
+    const tools = {}
+    registerRunTool(
+      { add: (spec) => registerTool(tools, spec) },
+      { root, tracker: { snapshot: () => trackerEntries }, ctx: mockCtx },
+    )
+
+    const initRes = await tools.teamwork_run.execute({ action: "init", request: "W4 test" }, { sessionID: "ses_root" })
+    const runId = initRes.content.match(/Initialized run (\S+)/)[1]
+
+    const statusRes = await tools.teamwork_run.execute({ action: "status", runId }, { sessionID: "ses_root" })
+    assert.match(statusRes.content, /\[team\/swe-orchestrator\] completed \[no-artifact-progress\]/)
+    assert.match(statusRes.content, /\[team\/reviewer\] failed/)
+    assert.match(statusRes.content, /Warning: 2 writer sessions currently running/)
+
+    // Refuses stopping root or unrelated session
+    const stopRoot = await tools.teamwork_run.execute({ action: "stop", runId, sessionId: "ses_root" }, { sessionID: "ses_root" })
+    assert.match(stopRoot.content, /Error: cannot stop the run's root session/)
+    const stopUnrel = await tools.teamwork_run.execute({ action: "stop", runId, sessionId: "ses_unrelated" }, { sessionID: "ses_root" })
+    assert.match(stopUnrel.content, /Error: session ses_unrelated is not a descendant/)
+
+    // Root sentinel stops grandchild ses_grand_old directly
+    const stopGrand = await tools.teamwork_run.execute(
+      { action: "stop", runId, sessionId: "ses_grand_old", supersedeBy: "ses_grand_new", reason: "stalled" },
+      { sessionID: "ses_root" },
+    )
+    assert.match(stopGrand.content, /Stopped\/fenced 1 session\(s\)/)
+    assert.deepStrictEqual(interrupts, ["ses_grand_old"])
+
+    // Permission hook denies fenced session and legacy team/scout dispatch
+    let permHook
+    await registerPermissionHooks(
+      {
+        permission: { hook: (_name, fn) => { permHook = fn } },
+        session: mockCtx.session,
+      },
+      () => [],
+      { isSessionFenced },
+    )
+    const fencedEv = { sessionID: "ses_grand_old", agent: "team/implementer", action: "edit", resources: [join(root, "x.ts")] }
+    await permHook(fencedEv)
+    assert.equal(fencedEv.effect, "deny")
+    assert.match(fencedEv.message, /fenced/)
+
+    const legacyEv = { sessionID: "ses_root", agent: "team/sentinel", action: "subagent", resources: ["team/scout"] }
+    await permHook(legacyEv)
+    assert.equal(legacyEv.effect, "deny")
+    assert.match(legacyEv.message, /not in the v1\.0\.0 roster/)
+
+    fencedSessions.delete("ses_grand_old")
   })
 } finally {
   for (const [key, value] of Object.entries(savedEnv)) {

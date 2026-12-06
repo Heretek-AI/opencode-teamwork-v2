@@ -544,6 +544,26 @@ try {
   }
   console.log("✓ init writes nested depth 2, preserves 3 + keys, upgrades 1; clean finds the plugin default")
 
+  // ==========================================
+  // Part 14: W1 — auto-prune legacy v0.x agents on < 1.0.0 upgrade & --prune
+  // ==========================================
+  console.log("Testing init legacy pruning on v0.x upgrade...")
+  {
+    const cfgUpgrade = makeTemp("teamwork-cli-upgrade-")
+    const agentsUpgrade = join(cfgUpgrade, "agents", "team")
+    mkdirSync(agentsUpgrade, { recursive: true })
+    writeFileSync(join(cfgUpgrade, "teamwork.json"), JSON.stringify({ version: "0.21.2", models: {} }, null, 2))
+    writeFileSync(join(agentsUpgrade, "scout.md"), "---\nname: scout\n---\nLegacy scout\n")
+    writeFileSync(join(agentsUpgrade, "worker.md"), "---\nname: worker\n---\nLegacy worker\n")
+
+    const up = runCli(["init", "-y", "--no-register", "--config-dir", cfgUpgrade], { cwd: gitRepo, env })
+    assert.strictEqual(up.status, 0, `upgrade init must exit 0, got ${up.status}: ${up.stderr}`)
+    assert(!existsSync(join(agentsUpgrade, "scout.md")), "scout.md must be auto-pruned on < 1.0.0 upgrade")
+    assert(!existsSync(join(agentsUpgrade, "worker.md")), "worker.md must be auto-pruned on < 1.0.0 upgrade")
+    assert(up.stdout.includes("Pruned     : 2 legacy v0.x agent(s)"), up.stdout)
+  }
+  console.log("✓ init auto-prunes legacy v0.x agent files on < 1.0.0 upgrade")
+
   console.log("\ntest-cli: all parts passed")
 } finally {
   rmSync(testDir, { recursive: true, force: true })

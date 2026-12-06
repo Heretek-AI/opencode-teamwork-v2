@@ -16,7 +16,7 @@ import { constants as fsConstants, fstatSync, lstatSync, openSync, readSync, rea
 import { join } from "node:path"
 import { listRuns } from "./run-store.ts"
 import { registerPermissionHooks } from "./permissions.ts"
-import { registerSubagentAndIdleHooks, trackedSubagents } from "./subagent-hooks.ts"
+import { registerSubagentAndIdleHooks, trackedSubagents, isSessionFenced } from "./subagent-hooks.ts"
 import { registerRunTool, setSubagentTracker } from "./tools/run.ts"
 import { registerPeerTool } from "./tools/peer.ts"
 import { registerWorktreeTool } from "./tools/worktree.ts"
@@ -40,7 +40,7 @@ export const COMMANDS: CommandSpec[] = [
 You are team/sentinel, the run-time coordinator. You do not solve the problem yourself.
 
 1. If the task text above is empty, ask the user what task they would like to run; do not plan until they answer.
-2. Create a run with teamwork_run ({ action: "init", request }) — it writes ORIGINAL_REQUEST.md under the XDG run dir and binds this session. Use teamwork_run ({ action: "status", runId }) to inspect run paths and live tracked subagents, and teamwork_run ({ action: "list" }) to list runs.
+2. Create a run with teamwork_run ({ action: "init", request, inputs? }) — it writes ORIGINAL_REQUEST.md under the XDG run dir and binds this session. Use teamwork_run ({ action: "followUp", runId, request, inputs? }) to append mid-run additions, teamwork_run ({ action: "status", runId }) to inspect run paths and live tracked subagents, teamwork_run ({ action: "stop", runId, sessionId }) to interrupt and fence a stalled/superseded descendant, and teamwork_run ({ action: "list" }) to list runs.
 3. Coordinate peer agents through teamwork_peer ({ action: "register" | "list" | "send" | "read", runId, ... }) and coordinate git work through teamwork_worktree ({ action: "setup" | "diff" | "merge" | "cleanup", ... }) — worktrees live outside the repo. Track spend with teamwork_cost ({ action: "report" | "budget", ... }).
 4. Choose the single route (swe_team -> team/swe-orchestrator, duo_discover -> team/optimizer, Document Review -> team/doc-orchestrator, LEMMA -> team/lemma-orchestrator, Tournament -> team/tournament-orchestrator) and dispatch that route orchestrator via subagent with the runId and runDir (never agent "general"). Report evidence and caveats back, then present the final result with paths, spend, and open issues.`,
   },
@@ -101,6 +101,18 @@ export async function warnMissingAgents(configDir?: string): Promise<{ configDir
       console.warn(
         `[opencode-teamwork] ${result.missing.length}/${lib.TEAM_AGENTS.length} team agent file(s) missing in ${result.targetDir}: ${result.missing.join(", ")}. ` +
           "Run `npx @heretek-ai/opencode-teamwork-v2 init` (or reinstall the package) and restart OpenCode: agents are loaded when the config is read, so this plugin cannot install them mid-session.",
+      )
+    }
+    const hygiene = configDir ? lib.inspectInstalledAgents(configDir) : lib.inspectInstalledAgents()
+    if (hygiene.legacy.length > 0 || hygiene.stalePrompts.length > 0) {
+      const details: string[] = []
+      if (hygiene.legacy.length > 0) details.push(`legacy v0.x files: ${hygiene.legacy.join(", ")}`)
+      if (hygiene.stalePrompts.length > 0) {
+        details.push(`stale prompts referencing removed tools: ${hygiene.stalePrompts.map((s: any) => s.file).join(", ")}`)
+      }
+      console.warn(
+        `[opencode-teamwork] Installed agent hygiene warning in ${hygiene.targetDir} (${details.join("; ")}). ` +
+          "Run `npx @heretek-ai/opencode-teamwork-v2 init --refresh --prune` and restart OpenCode.",
       )
     }
     return result
@@ -215,7 +227,7 @@ export default {
     // Fail-closed: when the host exposes no `ctx.permission.hook`, registration
     // throws and the plugin refuses to load rather than silently dropping the
     // read-only leaf-role guardrail. Never wrapped in a swallowing catch.
-    await registerPermissionHooks(ctx, () => getActiveRunDirs(root))
+    await registerPermissionHooks(ctx, () => getActiveRunDirs(root), { isSessionFenced })
     await registerSubagentAndIdleHooks(ctx, root, { runForSession })
     setSubagentTracker(trackedSubagents)
     // Exactly the 4 gap-bridge tools, registered in one transform with the
@@ -223,7 +235,7 @@ export default {
     // codemode: false }`, a `strictInput(...)` schema, and `{ content }`-only
     // results (no undeclared `output`).
     await ctx.tool.transform((editor: any) => {
-      registerRunTool(editor, { root, tracker: trackedSubagents })
+      registerRunTool(editor, { root, tracker: trackedSubagents, ctx })
       registerPeerTool(editor, { root })
       registerWorktreeTool(editor, { root })
       registerCostTool(editor, { root, ctx })

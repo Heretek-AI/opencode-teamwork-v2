@@ -56,12 +56,25 @@ export const ALL_LEAF_ROLES: readonly string[] = Object.freeze([
   "proof-worker",
 ])
 
+/** All 26 valid v1.0.0 `team/*` agent names (without the `team/` prefix). */
+const VALID_TEAM_ROLES: readonly string[] = Object.freeze([
+  ...ALL_LEAF_ROLES,
+  "sentinel",
+  "swe-orchestrator",
+  "optimizer",
+  "doc-orchestrator",
+  "lemma-orchestrator",
+  "tournament-orchestrator",
+])
+
 const READ_ONLY_SET = new Set(READ_ONLY_LEAF_ROLES)
 const SPEC_ONLY_SET = new Set(SPEC_ONLY_ROLES)
 const SPEC_ONLY_FILE_SET = new Set(SPEC_ONLY_FILES)
 const ALL_LEAF_SET = new Set(ALL_LEAF_ROLES)
+const VALID_TEAM_SET = new Set(VALID_TEAM_ROLES)
 
 const DENIED_ACTIONS = new Set(["edit", "subagent"])
+const FENCED_ACTIONS = new Set(["edit", "shell", "webfetch", "subagent"])
 
 type PermissionEvaluation = {
   sessionID?: string
@@ -88,6 +101,17 @@ type PermissionContext = {
 type ActiveRunDirsProvider = (
   sessionID: string | undefined,
 ) => readonly string[] | undefined | Promise<readonly string[] | undefined>
+
+export type FencedSessionInfo = {
+  runId: string
+  stoppedAt: number
+  reason?: string
+  supersededBy?: string
+}
+
+type PermissionHookOptions = {
+  isSessionFenced?: (sessionID: string) => FencedSessionInfo | undefined
+}
 
 /** `team/reviewer` and `reviewer` both map to `reviewer`. */
 function normalizeRole(agent: unknown): string | undefined {
@@ -387,12 +411,62 @@ function specEditAllowed(resources: unknown, activeRunDirs: readonly string[]): 
   })
 }
 
+function collectResourceStrings(resources: unknown): string[] {
+  const out: string[] = []
+  const visit = (val: unknown): void => {
+    if (typeof val === "string") {
+      if (val.trim()) out.push(val.trim())
+    } else if (Array.isArray(val)) {
+      for (const item of val) visit(item)
+    } else if (val && typeof val === "object") {
+      for (const entry of Object.values(val as Record<string, unknown>)) {
+        if (typeof entry === "string" && entry.trim()) out.push(entry.trim())
+      }
+    }
+  }
+  visit(resources)
+  return out
+}
+
 async function evaluatePermission(
   ev: PermissionEvaluation,
   getActiveRunDirs: ActiveRunDirsProvider,
   ctx?: PermissionContext,
+  options?: PermissionHookOptions,
 ): Promise<void> {
   if (!ev || typeof ev !== "object") return
+  const action = typeof ev.action === "string" ? ev.action : ""
+  if (
+    typeof ev.sessionID === "string" &&
+    ev.sessionID &&
+    FENCED_ACTIONS.has(action) &&
+    typeof options?.isSessionFenced === "function"
+  ) {
+    const fenced = options.isSessionFenced(ev.sessionID)
+    if (fenced) {
+      const detail = fenced.supersededBy
+        ? `superseded by ${fenced.supersededBy}`
+        : fenced.reason || "stopped by run coordinator"
+      deny(ev, `session ${ev.sessionID} is fenced (${detail}); "${action}" is denied.`)
+      return
+    }
+  }
+
+  if (action === "subagent") {
+    for (const target of collectResourceStrings(ev.resources)) {
+      if (target.startsWith("team/")) {
+        const targetRole = target.slice("team/".length)
+        if (!VALID_TEAM_SET.has(targetRole)) {
+          deny(
+            ev,
+            `unknown/legacy agent "${target}" is not in the v1.0.0 roster; run "opencode-teamwork init --refresh --prune" and restart OpenCode.`,
+          )
+          return
+        }
+      }
+    }
+  }
+
   let role = normalizeRole(ev.agent)
   if (!role && typeof ctx?.session?.get === "function" && typeof ev.sessionID === "string" && ev.sessionID) {
     try {
@@ -403,7 +477,6 @@ async function evaluatePermission(
     }
   }
   if (!role) return
-  const action = typeof ev.action === "string" ? ev.action : ""
 
   if (READ_ONLY_SET.has(role)) {
     if (DENIED_ACTIONS.has(action)) {
@@ -444,9 +517,12 @@ async function evaluatePermission(
 export async function registerPermissionHooks(
   ctx: PermissionContext,
   getActiveRunDirs: ActiveRunDirsProvider,
+  options?: PermissionHookOptions,
 ): Promise<void> {
   if (typeof ctx?.permission?.hook !== "function") {
     throw new TypeError("teamwork: permission API unavailable — refusing to load without the read-only guardrail")
   }
-  await ctx.permission.hook("evaluate", (ev: PermissionEvaluation) => evaluatePermission(ev, getActiveRunDirs, ctx))
+  await ctx.permission.hook("evaluate", (ev: PermissionEvaluation) =>
+    evaluatePermission(ev, getActiveRunDirs, ctx, options),
+  )
 }

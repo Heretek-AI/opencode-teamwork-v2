@@ -19,6 +19,9 @@ import {
   BUILDER_IDLE_ROLES,
   IDLE_ELIGIBLE_ROLES,
   MAX_IDLE_NUDGES,
+  MAX_NOOP_STREAK,
+  fenceSession,
+  fencedSessions,
   isActiveRunDir,
   isIdleEligibleRole,
   registerSubagentAndIdleHooks,
@@ -29,6 +32,7 @@ function createMockCtx(sessionAgents = {}) {
   const toolHooks = { "execute.before": [], "execute.after": [] }
   const sessionHooks = { "experimental.idle": [] }
   const syntheticCalls = []
+  const interruptCalls = []
 
   const ctx = {
     tool: {
@@ -49,12 +53,16 @@ function createMockCtx(sessionAgents = {}) {
       async synthetic(payload) {
         syntheticCalls.push(payload)
       },
+      async interrupt(payload) {
+        interruptCalls.push(payload)
+      },
     },
   }
 
   return {
     ctx,
     syntheticCalls,
+    interruptCalls,
     async emitToolBefore(event) {
       await Promise.all(toolHooks["execute.before"].map((fn) => fn(event)))
     },
@@ -476,6 +484,85 @@ try {
     await mock.emitIdle({ sessionID: "ses-impl-reset", background: [] })
     await mock.emitIdle({ sessionID: "ses-impl-reset", background: [] })
     assert.equal(mock.syntheticCalls.length, 1 + MAX_IDLE_NUDGES)
+  })
+
+  await runCase("experimental.idle marks non-builder tracked roles idle without nudging", async () => {
+    const runPath = makeRun("run-orch-idle")
+    const mock = createMockCtx({ "ses-orch-1": "team/swe-orchestrator" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-orch-1",
+      role: "team/swe-orchestrator",
+    })
+    assert.equal(map.get("ses-orch-1").status, "running")
+    await mock.emitIdle({ sessionID: "ses-orch-1", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+    assert.equal(map.get("ses-orch-1").status, "idle")
+  })
+
+  await runCase("no-op shell streak (cd && true) trips stalled after MAX_NOOP_STREAK", async () => {
+    const runPath = makeRun("run-noop-streak")
+    const mock = createMockCtx({ "ses-impl-noop": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-noop",
+      role: "team/implementer",
+    })
+    const emitNoop = (i) =>
+      mock.emitToolAfter({
+        tool: "shell",
+        id: `call-noop-${i}`,
+        sessionID: "ses-impl-noop",
+        agent: "team/implementer",
+        status: "completed",
+        input: { command: "cd /tmp/wt && true" },
+        result: { content: "" },
+      })
+    await Promise.all([0, 1, 2].slice(0, MAX_NOOP_STREAK).map((i) => emitNoop(i)))
+    const entry = map.get("ses-impl-noop")
+    assert.equal(entry.stalled, true)
+    assert.equal(entry.status, "stalled")
+    // Suppressed from further idle nudges
+    await mock.emitIdle({ sessionID: "ses-impl-noop", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+  })
+
+  await runCase("fenced session attempting tool calls escalates to stop-unresponsive and interrupts", async () => {
+    const runPath = makeRun("run-fenced-escalate")
+    const mock = createMockCtx({ "ses-impl-fenced": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-fenced",
+      role: "team/implementer",
+    })
+    fenceSession("ses-impl-fenced", { runId: "20261206-000000-test", stoppedAt: Date.now(), reason: "superseded" })
+    await assert.rejects(
+      () =>
+        mock.emitToolBefore({
+          tool: "shell",
+          id: "call-late",
+          sessionID: "ses-impl-fenced",
+          agent: "team/implementer",
+        }),
+      /fenced/,
+    )
+    assert.equal(map.get("ses-impl-fenced").status, "stop-unresponsive")
+    assert.equal(mock.interruptCalls.length, 1)
+    assert.equal(mock.interruptCalls[0].sessionID, "ses-impl-fenced")
+    fencedSessions.delete("ses-impl-fenced")
   })
 } finally {
   rmSync(tmp, { recursive: true, force: true })

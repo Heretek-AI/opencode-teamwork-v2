@@ -38,7 +38,7 @@ Pick exactly one route, in this order:
 
 ## 4. Provision and dispatch
 
-1. Call `teamwork_run` with `init` to create the XDG run (writes `ORIGINAL_REQUEST.md`) and `status` to inspect paths and live builders.
+1. Call `teamwork_run` with `init` to create the XDG run (writes `ORIGINAL_REQUEST.md`, optionally with `inputs`) and `status` to inspect paths and live builders. Use `followUp` to append mid-run additions, and `stop` (`sessionId`, optional `supersedeBy`) to interrupt and fence a stalled or superseded descendant before respawning a replacement.
 2. Leave worktree setup to the route orchestrator (it creates one outside-repo worktree per builder after decomposing tasks); inspect with `teamwork_worktree` `diff`, finish with `merge` or `cleanup`.
 3. Call `teamwork_peer` with `register`, `send`, `list`, `read` to wire agents and pass disjoint file lists.
 4. Dispatch the route orchestrator via `subagent` with its explicit `team/*` agent ID (never a generic agent). The orchestrator dispatches leaf workers at depth 2.
@@ -49,3 +49,5 @@ Pick exactly one route, in this order:
 - Never edit task code yourself; builders do that in their own worktrees.
 - Never merge work you have not inspected via `teamwork_worktree` diff plus the gate result.
 - Never present a partial result as complete; report paths, spend, and open issues.
+- Never respawn a writer into the same worktree without calling `teamwork_run` with `stop` on the stalled predecessor first.
+- Never end a turn with checkpoint prose alone: execute the dispatch/tool calls in the same turn, or end with a written report or `BLOCKED:` diagnostic.

@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-06
+
+### Added
+
+- **Upgrade hygiene & legacy pruning (`#77`, `#80`).** `lib/team.mjs` exports
+  `LEGACY_AGENT_FILES`, `SHIPPED_TOOL_NAMES`, `inspectInstalledAgents()`, and
+  `pruneLegacyAgents()`; `opencode-teamwork init`/`models` adds `--prune` (and
+  auto-prunes legacy v0.x agent files when upgrading from `teamwork.json`
+  `< 1.0.0`); `doctor` adds `checkAgentHygiene()`; plugin `setup()` warns on
+  stale/legacy agent files; `permissions.ts` denies dispatching unknown or
+  legacy `team/*` agents not in the 26-agent v1.0.0 roster.
+- **`teamwork_run` `followUp`, `inputs`, and `stop` (`#78`, `#82`, `#83`).**
+  `teamwork_run` adds `followUp` (timestamped append to `ORIGINAL_REQUEST.md`
+  via `O_NOFOLLOW` + atomic write), `inputs` on `init`/`followUp` (attaches
+  large spec file references with byte/line counts), and `stop` (run-scoped
+  descendant authorization + `ctx.session.interrupt` + permission fencing via
+  `fencedSessions`).
+
+### Changed
+
+- **`teamwork_run` path honesty and live session status (`#78`, `#80`, `#81`).**
+  `pathsLine()` marks each artifact path `(exists)` or `(planned)` instead of
+  advertising uncreated files as present; `status` reconciles tracked subagents
+  against live `ctx.session.get` state (`running`/`idle`/`completed`/`failed`/
+  `cancelled`/`stop-unresponsive`/`superseded`), surfaces `[no-artifact-progress]`
+  and duplicate-writer warnings, and `experimental.idle` updates non-builder
+  tracked roles to `idle`.
+- **`teamwork_cost` unpriced-session reporting (`#79`).** Separates priced USD
+  spend from unpriced sessions with non-zero tokens (`$0 priced + N unpriced
+  session(s)`) and notes when the 80% USD budget warning is unavailable.
+- **No-op shell loop guard and orchestrator completion discipline (`#81`, `#83`).**
+  `subagent-hooks.ts` trips `stalled` after 3 consecutive no-op shell commands
+  (`cd ... && true`) and escalates fenced sessions that continue calling tools
+  to `stop-unresponsive` + `ctx.session.interrupt`; `sentinel.md` and route
+  orchestrator prompts require same-turn tool execution or a deliverable/`BLOCKED:`
+  diagnostic and `teamwork_run stop` before respawning into a shared worktree.
+
 ## [1.0.0] - 2026-12-04
 
 ### Changed (breaking)

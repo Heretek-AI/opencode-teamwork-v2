@@ -146,6 +146,4 @@ bun run test                              # L1-L3 against the real OpenCode 2.4.
 
 ## Open work
 
-Open GitHub issues: #38 (L4 live-model suite), #40 (admin hardening applied on a
-real host), #48 (remaining Document Review/PDF corpus), #51 (document-review
-visual audit) and #52 (per-dispatch model override).
+Open GitHub issues: #38 (L4 live-model suite), #51 (document-review visual audit), #52 (per-dispatch model override), and field-test remediation #77–#83 (addressed in 1.0.1).
