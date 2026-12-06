@@ -278,6 +278,28 @@ type ParsedResources = { ok: boolean; paths: string[] }
  * every one — never only the first key. Non-path string metadata (`content`,
  * `diff`, ...) is ignored.
  */
+function visitResourceObject(
+  record: Record<string, unknown>,
+  addString: (value: string) => void,
+  markBad: () => void,
+): void {
+  let recognized = 0
+  for (const [key, entry] of Object.entries(record)) {
+    if (isPathLikeKey(key)) {
+      recognized += 1
+      if (typeof entry === "string") addString(entry)
+      else markBad()
+      continue
+    }
+    // Defence in depth: the host sends flat string arrays, so a nested
+    // object naming a path under a non-path key is never legitimate; deny
+    // rather than silently ignore a second path.
+    if (containsPathLikeKey(entry)) markBad()
+  }
+  if (recognized === 0) markBad()
+}
+
+
 function parseResourcePaths(resources: unknown): ParsedResources {
   const paths: string[] = []
   let ok = true
@@ -304,21 +326,9 @@ function parseResourcePaths(resources: unknown): ParsedResources {
       return
     }
     if (value && typeof value === "object") {
-      const record = value as Record<string, unknown>
-      let recognized = 0
-      for (const [key, entry] of Object.entries(record)) {
-        if (isPathLikeKey(key)) {
-          recognized += 1
-          if (typeof entry === "string") addString(entry)
-          else ok = false
-          continue
-        }
-        // Defence in depth: the host sends flat string arrays, so a nested
-        // object naming a path under a non-path key is never legitimate; deny
-        // rather than silently ignore a second path.
-        if (containsPathLikeKey(entry)) ok = false
-      }
-      if (recognized === 0) ok = false
+      visitResourceObject(value as Record<string, unknown>, addString, () => {
+        ok = false
+      })
       return
     }
     ok = false
@@ -343,56 +353,55 @@ function parseResourcePaths(resources: unknown): ParsedResources {
  * - An existing final target must realpath-contain in the run dir and must not
  *   be a hardlink (`nlink > 1`) redirecting to another file.
  */
+function isAllowedFinalSpecTarget(next: string, realRun: string): boolean {
+  const kind = lstatKind(next)
+  if (kind === "symlink" || kind === "unknown") return false
+  if (kind === "missing") return true
+
+  let info
+  try {
+    info = lstatSync(next)
+  } catch {
+    return false
+  }
+  if (info.nlink > 1) return false
+  if (!info.isFile() && !info.isDirectory()) return false
+  try {
+    const realTarget = realpathSync(next)
+    return samePath(realTarget, realRun) || isContained(realTarget, realRun)
+  } catch {
+    return false
+  }
+}
+
+function isRealDirectorySegment(next: string): boolean {
+  if (lstatKind(next) !== "other") return false
+  try {
+    return statSync(next).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 function resourceAllowedInRun(rawSegments: string[], dir: string): boolean {
   const realRun = canonicalRunDir(dir)
   if (!realRun) return false
 
   const runSegments = splitPathParts(realRun).filter((segment) => segment.length > 0)
   if (rawSegments.length <= runSegments.length) return false
-  for (let i = 0; i < runSegments.length; i += 1) {
-    if (rawSegments[i] !== runSegments[i]) return false
-  }
+  if (runSegments.some((seg, i) => rawSegments[i] !== seg)) return false
 
   const components = rawSegments.slice(runSegments.length)
   const finalName = components.at(-1) ?? ""
   if (!SPEC_ONLY_FILE_SET.has(finalName)) return false
 
   let current = realRun
-  for (let i = 0; i < components.length; i += 1) {
-    const next = childPath(current, components[i])
-    const isFinal = i === components.length - 1
-    const kind = lstatKind(next)
-
-    if (isFinal) {
-      if (kind === "symlink" || kind === "unknown") return false
-      if (kind === "missing") return true
-
-      let info
-      try {
-        info = lstatSync(next)
-      } catch {
-        return false
-      }
-      if (info.nlink > 1) return false
-      if (!info.isFile() && !info.isDirectory()) return false
-      let realTarget: string
-      try {
-        realTarget = realpathSync(next)
-      } catch {
-        return false
-      }
-      return samePath(realTarget, realRun) || isContained(realTarget, realRun)
-    }
-
-    if (kind !== "other") return false
-    try {
-      if (!statSync(next).isDirectory()) return false
-    } catch {
-      return false
-    }
+  for (const segment of components.slice(0, -1)) {
+    const next = childPath(current, segment)
+    if (!isRealDirectorySegment(next)) return false
     current = next
   }
-  return false
+  return isAllowedFinalSpecTarget(childPath(current, finalName), realRun)
 }
 
 /**
@@ -428,6 +437,57 @@ function collectResourceStrings(resources: unknown): string[] {
   return out
 }
 
+function checkFencedPermission(
+  ev: PermissionEvaluation,
+  action: string,
+  options?: PermissionHookOptions,
+): boolean {
+  if (
+    typeof ev.sessionID !== "string" ||
+    !ev.sessionID ||
+    !FENCED_ACTIONS.has(action) ||
+    typeof options?.isSessionFenced !== "function"
+  ) {
+    return false
+  }
+  const fenced = options.isSessionFenced(ev.sessionID)
+  if (!fenced) return false
+  const detail = fenced.supersededBy
+    ? `superseded by ${fenced.supersededBy}`
+    : fenced.reason || "stopped by run coordinator"
+  deny(ev, `session ${ev.sessionID} is fenced (${detail}); "${action}" is denied.`)
+  return true
+}
+
+function denyUnknownTeamSubagent(ev: PermissionEvaluation): boolean {
+  for (const target of collectResourceStrings(ev.resources)) {
+    if (!target.startsWith("team/")) continue
+    const targetRole = target.slice("team/".length)
+    if (!VALID_TEAM_SET.has(targetRole)) {
+      deny(
+        ev,
+        `unknown/legacy agent "${target}" is not in the v1.0.0 roster; run "opencode-teamwork init --refresh --prune" and restart OpenCode.`,
+      )
+      return true
+    }
+  }
+  return false
+}
+
+async function resolveCallerRole(ev: PermissionEvaluation, ctx?: PermissionContext): Promise<string | undefined> {
+  const direct = normalizeRole(ev.agent)
+  if (direct) return direct
+  if (typeof ctx?.session?.get !== "function" || typeof ev.sessionID !== "string" || !ev.sessionID) {
+    return undefined
+  }
+  try {
+    const info = (await ctx.session.get({ sessionID: ev.sessionID })) as { agent?: unknown } | null | undefined
+    return normalizeRole(info?.agent)
+  } catch {
+    return undefined
+  }
+}
+
 async function evaluatePermission(
   ev: PermissionEvaluation,
   getActiveRunDirs: ActiveRunDirsProvider,
@@ -436,46 +496,10 @@ async function evaluatePermission(
 ): Promise<void> {
   if (!ev || typeof ev !== "object") return
   const action = typeof ev.action === "string" ? ev.action : ""
-  if (
-    typeof ev.sessionID === "string" &&
-    ev.sessionID &&
-    FENCED_ACTIONS.has(action) &&
-    typeof options?.isSessionFenced === "function"
-  ) {
-    const fenced = options.isSessionFenced(ev.sessionID)
-    if (fenced) {
-      const detail = fenced.supersededBy
-        ? `superseded by ${fenced.supersededBy}`
-        : fenced.reason || "stopped by run coordinator"
-      deny(ev, `session ${ev.sessionID} is fenced (${detail}); "${action}" is denied.`)
-      return
-    }
-  }
+  if (checkFencedPermission(ev, action, options)) return
+  if (action === "subagent" && denyUnknownTeamSubagent(ev)) return
 
-  if (action === "subagent") {
-    for (const target of collectResourceStrings(ev.resources)) {
-      if (target.startsWith("team/")) {
-        const targetRole = target.slice("team/".length)
-        if (!VALID_TEAM_SET.has(targetRole)) {
-          deny(
-            ev,
-            `unknown/legacy agent "${target}" is not in the v1.0.0 roster; run "opencode-teamwork init --refresh --prune" and restart OpenCode.`,
-          )
-          return
-        }
-      }
-    }
-  }
-
-  let role = normalizeRole(ev.agent)
-  if (!role && typeof ctx?.session?.get === "function" && typeof ev.sessionID === "string" && ev.sessionID) {
-    try {
-      const info = (await ctx.session.get({ sessionID: ev.sessionID })) as { agent?: unknown } | null | undefined
-      role = normalizeRole(info?.agent)
-    } catch {
-      role = undefined
-    }
-  }
+  const role = await resolveCallerRole(ev, ctx)
   if (!role) return
 
   if (READ_ONLY_SET.has(role)) {

@@ -86,6 +86,7 @@ case "$target" in
       rumdl check --fix "$target" >/dev/null 2>&1 || true
     fi
     ;;
+  *) ;;
 esac
 
 # Advisory machine-local path warning on the edited file

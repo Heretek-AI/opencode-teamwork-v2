@@ -103,36 +103,35 @@ function resolveActivityMs(record: Record<string, unknown>): number | undefined 
   return undefined
 }
 
+function mapTrackerEntry(key: string, value: Record<string, unknown>): TrackedSubagentState {
+  const record = value && typeof value === "object" ? value : {}
+  const child = typeof record.childSessionID === "string" ? record.childSessionID : undefined
+  const session = typeof record.sessionId === "string" ? record.sessionId : undefined
+  const activityMs = resolveActivityMs(record)
+  let status = typeof record.status === "string" ? record.status : undefined
+  if (!status && typeof record.stalled === "boolean") {
+    status = record.stalled ? "stalled" : "active"
+  }
+  if (record.handoffRecorded === true) status = "handoff"
+  return {
+    id: child || session || key,
+    ...(typeof record.agent === "string" ? { agent: record.agent } : {}),
+    ...(status ? { status } : {}),
+    ...(child ? { sessionId: child } : {}),
+    ...(typeof record.parentSessionID === "string" ? { parentSessionId: record.parentSessionID } : {}),
+    ...(typeof record.runId === "string" ? { runId: record.runId } : {}),
+    ...(typeof record.runPath === "string" ? { runPath: record.runPath } : {}),
+    ...(activityMs ? { updatedAt: new Date(activityMs).toISOString() } : {}),
+    ...(typeof record.hadArtifactWrite === "boolean" ? { hadArtifactWrite: record.hadArtifactWrite } : {}),
+    ...(typeof record.stopRequestedAt === "number" ? { stopRequestedAt: record.stopRequestedAt } : {}),
+    ...(typeof record.supersededBy === "string" ? { supersededBy: record.supersededBy } : {}),
+  }
+}
+
 function normalizeTracker(source: SubagentTracker | Map<string, Record<string, unknown>>): SubagentTracker {
   if (source instanceof Map) {
     return {
-      snapshot: () =>
-        [...source.entries()].map(([key, value]) => {
-          const record = value && typeof value === "object" ? value : {}
-          const child = typeof record.childSessionID === "string" ? record.childSessionID : undefined
-          const session = typeof record.sessionId === "string" ? record.sessionId : undefined
-          const activityMs = resolveActivityMs(record)
-          let status = typeof record.status === "string" ? record.status : undefined
-          if (!status && typeof record.stalled === "boolean") {
-            status = record.stalled ? "stalled" : "active"
-          }
-          if (typeof record.handoffRecorded === "boolean" && record.handoffRecorded) {
-            status = "handoff"
-          }
-          return {
-            id: child || session || key,
-            ...(typeof record.agent === "string" ? { agent: record.agent } : {}),
-            ...(status ? { status } : {}),
-            ...(child ? { sessionId: child } : {}),
-            ...(typeof record.parentSessionID === "string" ? { parentSessionId: record.parentSessionID } : {}),
-            ...(typeof record.runId === "string" ? { runId: record.runId } : {}),
-            ...(typeof record.runPath === "string" ? { runPath: record.runPath } : {}),
-            ...(activityMs ? { updatedAt: new Date(activityMs).toISOString() } : {}),
-            ...(typeof record.hadArtifactWrite === "boolean" ? { hadArtifactWrite: record.hadArtifactWrite } : {}),
-            ...(typeof record.stopRequestedAt === "number" ? { stopRequestedAt: record.stopRequestedAt } : {}),
-            ...(typeof record.supersededBy === "string" ? { supersededBy: record.supersededBy } : {}),
-          }
-        }),
+      snapshot: () => [...source.entries()].map(([key, value]) => mapTrackerEntry(key, value)),
     }
   }
   if (typeof source.snapshot === "function") {
@@ -154,8 +153,7 @@ function activeTracker(deps: RunToolDeps): SubagentTracker {
 /** `.meta.json` is bounded; oversized metadata is refused, never parsed. */
 const MAX_META_BYTES = 64 * 1024
 
-function readMeta(runDir: string): RunMeta | undefined {
-  const file = join(runDir, ".meta.json")
+function openMetaFd(file: string): number | undefined {
   // Windows has no O_NOFOLLOW; refuse symlinks and non-files via lstat before opening.
   if (!fsConstants.O_NOFOLLOW) {
     try {
@@ -165,40 +163,41 @@ function readMeta(runDir: string): RunMeta | undefined {
       return undefined
     }
   }
-  let fd: number | undefined
   try {
-    // Open by descriptor (O_NOFOLLOW) instead of lstat-then-readFile by name:
-    // a planted symlink fails closed with ELOOP instead of redirecting the
-    // read into an arbitrary file (or another run's budget/session binding).
-    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+    return openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
   } catch {
-    // Absent (ENOENT), symlink (ELOOP), FIFO, or unreadable: no metadata.
     return undefined
   }
+}
+
+function readBoundedFd(fd: number, statSize: number): Buffer | undefined {
+  const buf = Buffer.alloc(Math.min(statSize, MAX_META_BYTES) + 1)
+  let total = 0
+  while (total < buf.length) {
+    const n = readSync(fd, buf, total, buf.length - total, null)
+    if (n === 0) break
+    total += n
+  }
+  return total > MAX_META_BYTES ? undefined : Buffer.from(buf.subarray(0, total))
+}
+
+function readMeta(runDir: string): RunMeta | undefined {
+  const fd = openMetaFd(join(runDir, ".meta.json"))
+  if (fd === undefined) return undefined
   try {
     const stat = fstatSync(fd)
-    if (!stat.isFile()) return undefined
-    if (stat.size > MAX_META_BYTES) return undefined
-    // Cap the read even if the file grows between fstat and read.
-    const buf = Buffer.alloc(Math.min(stat.size, MAX_META_BYTES) + 1)
-    let total = 0
-    while (total < buf.length) {
-      const n = readSync(fd, buf, total, buf.length - total, null)
-      if (n === 0) break
-      total += n
-    }
-    if (total > MAX_META_BYTES) return undefined
-    const parsed = JSON.parse(Buffer.from(buf.subarray(0, total)).toString("utf8"))
+    if (!stat.isFile() || stat.size > MAX_META_BYTES) return undefined
+    const raw = readBoundedFd(fd, stat.size)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw.toString("utf8"))
     return parsed && typeof parsed === "object" ? (parsed as RunMeta) : undefined
   } catch {
     return undefined
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {
-        // best effort: the (absent) metadata is what matters
-      }
+    try {
+      closeSync(fd)
+    } catch {
+      // best effort: the (absent) metadata is what matters
     }
   }
 }
@@ -292,6 +291,13 @@ function toIsoTime(value: unknown): string | undefined {
   return undefined
 }
 
+function deriveOutcomeStatus(outcome: unknown, isBusy: boolean): string | undefined {
+  if (outcome === "failed") return "failed"
+  if (outcome === "interrupted") return "cancelled"
+  if (outcome === "succeeded") return isBusy ? "running" : "completed"
+  return undefined
+}
+
 function deriveReconciledStatus(
   entry: TrackedSubagentState,
   info: any,
@@ -304,9 +310,8 @@ function deriveReconciledStatus(
     if (isBusy && stopTimedOut) return "stop-unresponsive"
     return isBusy ? entry.status : "cancelled"
   }
-  if (info.outcome === "failed") return "failed"
-  if (info.outcome === "interrupted") return "cancelled"
-  if (info.outcome === "succeeded") return isBusy ? "running" : "completed"
+  const byOutcome = deriveOutcomeStatus(info.outcome, isBusy)
+  if (byOutcome) return byOutcome
   if (isBusy) return "running"
   if (hasIdle && (entry.status === "running" || entry.status === "active" || !entry.status)) return "idle"
   return entry.status
@@ -587,6 +592,36 @@ async function interruptAndFenceOne(
   return { sid, didInterrupt }
 }
 
+function optionalCleanString(raw: unknown, maxLen: number): string | undefined {
+  return typeof raw === "string" && raw.trim() ? clean(raw.trim(), maxLen) : undefined
+}
+
+async function authorizeStopTarget(
+  input: any,
+  context: any,
+  deps: RunToolDeps,
+  rootSession: string | null,
+  runEntries: TrackedSubagentState[],
+): Promise<{ targetSessionId?: string; error?: string }> {
+  const targetSessionId = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
+  if (!targetSessionId) return { error: "Error: sessionId is required for action stop." }
+  if (!rootSession) return { error: "Error: run has no bound rootSessionId; cannot authorize descendant stop." }
+  if (targetSessionId === rootSession) return { error: "Error: cannot stop the run's root session itself." }
+
+  if (!(await isDescendantOf(targetSessionId, rootSession, deps.ctx, runEntries))) {
+    return {
+      error: `Error: session ${clean(targetSessionId, 64)} is not a descendant of run root ${clean(rootSession, 64)}.`,
+    }
+  }
+  const callerId = typeof context?.sessionID === "string" && context.sessionID.trim() ? context.sessionID.trim() : undefined
+  if (callerId && callerId !== rootSession && !(await isDescendantOf(targetSessionId, callerId, deps.ctx, runEntries))) {
+    return {
+      error: `Error: caller ${clean(callerId, 64)} is neither the run root nor an ancestor of ${clean(targetSessionId, 64)}.`,
+    }
+  }
+  return { targetSessionId }
+}
+
 async function handleStopAction(
   input: any,
   context: any,
@@ -595,30 +630,12 @@ async function handleStopAction(
   rootSession: string | null,
   runEntries: TrackedSubagentState[],
 ): Promise<{ content: string }> {
-  const targetSessionId = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
-  if (!targetSessionId) return { content: "Error: sessionId is required for action stop." }
-  if (!rootSession) return { content: "Error: run has no bound rootSessionId; cannot authorize descendant stop." }
-  if (targetSessionId === rootSession) return { content: "Error: cannot stop the run's root session itself." }
+  const auth = await authorizeStopTarget(input, context, deps, rootSession, runEntries)
+  if (!auth.targetSessionId) return { content: auth.error! }
+  const targetSessionId = auth.targetSessionId
 
-  const isRunDescendant = await isDescendantOf(targetSessionId, rootSession, deps.ctx, runEntries)
-  if (!isRunDescendant) {
-    return {
-      content: `Error: session ${clean(targetSessionId, 64)} is not a descendant of run root ${clean(rootSession, 64)}.`,
-    }
-  }
-  const callerId = typeof context?.sessionID === "string" && context.sessionID.trim() ? context.sessionID.trim() : undefined
-  if (callerId && callerId !== rootSession) {
-    const callerIsAncestor = await isDescendantOf(targetSessionId, callerId, deps.ctx, runEntries)
-    if (!callerIsAncestor) {
-      return {
-        content: `Error: caller ${clean(callerId, 64)} is neither the run root nor an ancestor of ${clean(targetSessionId, 64)}.`,
-      }
-    }
-  }
-
-  const reason = typeof input?.reason === "string" && input.reason.trim() ? clean(input.reason.trim(), 200) : undefined
-  const supersedeBy =
-    typeof input?.supersedeBy === "string" && input.supersedeBy.trim() ? clean(input.supersedeBy.trim(), 128) : undefined
+  const reason = optionalCleanString(input?.reason, 200)
+  const supersedeBy = optionalCleanString(input?.supersedeBy, 128)
   const targets = await collectAllDescendants(targetSessionId, runEntries, deps.ctx)
   const now = Date.now()
   const outcomes = await Promise.all(

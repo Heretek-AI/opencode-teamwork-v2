@@ -130,17 +130,35 @@ function isPayloadOrMtimeStale(mtimeMs: number, payload: any): boolean {
   return false
 }
 
-function inspectStalePeerLock(lock: string): { stale: boolean; dev?: number; ino?: number } {
-  if (!fsConstants.O_NOFOLLOW) {
-    let pre
-    try {
-      pre = lstatSync(lock)
-    } catch (err: any) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { stale: false }
-      throw err
-    }
-    if (pre.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+function precheckLockNonFollow(lock: string): boolean {
+  if (fsConstants.O_NOFOLLOW) return true
+  let pre
+  try {
+    pre = lstatSync(lock)
+  } catch (err: any) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false
+    throw err
   }
+  if (pre.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+  return true
+}
+
+function inspectLockOpenError(err: any, lock: string): { stale: boolean; dev?: number; ino?: number } {
+  const code = (err as NodeJS.ErrnoException)?.code
+  if (code === "ENOENT") return { stale: false }
+  if (code === "ELOOP" || code === "EMLINK") throw new Error("refused: peer registry lock is a symlink")
+  if (code === "EACCES" || code === "EPERM") {
+    // Unreadable lock: fall back to lstat mtime so abandoned locks still recover.
+    const st = lstatSync(lock)
+    if (st.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+    if (!st.isFile()) return { stale: false }
+    return { stale: Date.now() - st.mtimeMs > PEER_LOCK_STALE_MS, dev: st.dev, ino: st.ino }
+  }
+  throw err
+}
+
+function inspectStalePeerLock(lock: string): { stale: boolean; dev?: number; ino?: number } {
+  if (!precheckLockNonFollow(lock)) return { stale: false }
 
   let fd: number | undefined
   try {
@@ -150,23 +168,9 @@ function inspectStalePeerLock(lock: string): { stale: boolean; dev?: number; ino
     if (stat.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
     if (!stat.isFile()) return { stale: false }
     const payload = readLockPayloadFd(fd, stat.size)
-    return {
-      stale: isPayloadOrMtimeStale(stat.mtimeMs, payload),
-      dev: stat.dev,
-      ino: stat.ino,
-    }
+    return { stale: isPayloadOrMtimeStale(stat.mtimeMs, payload), dev: stat.dev, ino: stat.ino }
   } catch (err: any) {
-    const code = (err as NodeJS.ErrnoException)?.code
-    if (code === "ENOENT") return { stale: false }
-    if (code === "ELOOP" || code === "EMLINK") throw new Error("refused: peer registry lock is a symlink")
-    if (code === "EACCES" || code === "EPERM") {
-      // Unreadable lock: fall back to lstat mtime so abandoned locks still recover.
-      const st = lstatSync(lock)
-      if (st.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
-      if (!st.isFile()) return { stale: false }
-      return { stale: Date.now() - st.mtimeMs > PEER_LOCK_STALE_MS, dev: st.dev, ino: st.ino }
-    }
-    throw err
+    return inspectLockOpenError(err, lock)
   } finally {
     if (fd !== undefined) {
       try {
@@ -176,55 +180,68 @@ function inspectStalePeerLock(lock: string): { stale: boolean; dev?: number; ino
   }
 }
 
+function tryCreatePeerLock(lock: string): number {
+  const fd = openSync(lock, "wx", 0o600)
+  try {
+    writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }))
+    return fd
+  } catch (writeErr) {
+    try {
+      closeSync(fd)
+    } catch {
+      // best effort: the lock content is what matters
+    }
+    try {
+      unlinkSync(lock)
+    } catch {
+      // best effort: leave no half-written lock behind
+    }
+    throw writeErr
+  }
+}
+
+function tryRecoverStalePeerLock(lock: string): boolean {
+  const info = inspectStalePeerLock(lock)
+  if (!info.stale) return false
+  try {
+    const cur = lstatSync(lock)
+    if (cur.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
+    const sameFile = info.ino === undefined || info.ino === 0 || (cur.ino === info.ino && cur.dev === info.dev)
+    if (sameFile) unlinkSync(lock)
+  } catch (unlinkErr: any) {
+    if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") throw unlinkErr
+  }
+  return true
+}
+
+function cleanupPeerLock(fd: number, lock: string): void {
+  try {
+    closeSync(fd)
+  } catch {
+    // best effort: the registration result is what matters
+  }
+  try {
+    unlinkSync(lock)
+  } catch {
+    // best effort: a stale lock only delays the next registrar's retries
+  }
+}
+
 function withPeerRegistryLock(peersFile: string, fn: () => { content: string }): { content: string } {
   const lock = `${peersFile}.lock`
   let fd: number | undefined
-  let acquired = false
   let staleRecovered = false
   for (let attempt = 0; attempt < PEER_LOCK_RETRIES; attempt += 1) {
     try {
-      fd = openSync(lock, "wx", 0o600)
-      try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }))
-      } catch (writeErr) {
-        try {
-          closeSync(fd)
-        } catch {
-          // best effort: the lock content is what matters
-        }
-        fd = undefined
-        try {
-          unlinkSync(lock)
-        } catch {
-          // best effort: leave no half-written lock behind
-        }
-        throw writeErr
-      }
-      acquired = true
+      fd = tryCreatePeerLock(lock)
       break
     } catch (err: any) {
-      // Windows: a contender that lost the O_EXCL create race (or the winner
-      // unlinking between attempts) surfaces EPERM/EACCES/EBUSY instead of
-      // EEXIST. Those are contention signals, not hard failures: retry with
-      // backoff so barrier-synchronized registrations all survive.
       const contention = ["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err?.code)
       if (!contention) return { content: `Error: ${clean(err?.message, 200)}` }
-      // Recover a stale lock once: a dead holder must not wedge the registry
-      // forever. A symlinked lock path is refused (throws) rather than unlinked.
       if (!staleRecovered) {
         try {
-          const info = inspectStalePeerLock(lock)
-          if (info.stale) {
+          if (tryRecoverStalePeerLock(lock)) {
             staleRecovered = true
-            try {
-              const cur = lstatSync(lock)
-              if (cur.isSymbolicLink()) throw new Error("refused: peer registry lock is a symlink")
-              const sameFile =
-                info.ino === undefined || info.ino === 0 || (cur.ino === info.ino && cur.dev === info.dev)
-              if (sameFile) unlinkSync(lock)
-            } catch (unlinkErr: any) {
-              if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") throw unlinkErr
-            }
             continue
           }
         } catch (staleErr: any) {
@@ -234,22 +251,11 @@ function withPeerRegistryLock(peersFile: string, fn: () => { content: string }):
       sleepMs(PEER_LOCK_WAIT_MS)
     }
   }
-  if (!acquired) return { content: "Error: could not acquire the peer registry lock; retry the registration." }
+  if (fd === undefined) return { content: "Error: could not acquire the peer registry lock; retry the registration." }
   try {
     return fn()
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {
-        // best effort: the registration result is what matters
-      }
-    }
-    try {
-      unlinkSync(lock)
-    } catch {
-      // best effort: a stale lock only delays the next registrar's retries
-    }
+    cleanupPeerLock(fd, lock)
   }
 }
 
@@ -446,6 +452,144 @@ function formatRows(rows: PeerRow[]): string {
  * Register `teamwork_peer` on an editor. `deps.root` is the target repo root;
  * every run path is resolved through `run-store.ts`.
  */
+function handlePeerList(peersFile: string, runId: string): { content: string } {
+  try {
+    const rows = readPeerTable(peersFile)
+    return { content: `Run ${runId}\n${formatRows(rows)}` }
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+}
+
+function handlePeerRegister(input: any, peersFile: string, runId: string): { content: string } {
+  let peer: string
+  let owned: string
+  try {
+    peer = peerId(input?.role)
+    owned = ownedList(input?.ownedFiles)
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+  try {
+    return withPeerRegistryLock(peersFile, () => {
+      const rows = readPeerTable(peersFile)
+      const now = new Date().toISOString()
+      const row: PeerRow = {
+        peer,
+        role: cell(input?.role, 64),
+        session: cell(input?.sessionId, 64),
+        owned,
+        status: "active",
+        updated: now,
+      }
+      const existing = rows.findIndex((candidate) => candidate.peer === peer)
+      if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
+      else rows.push(row)
+      rows.sort((a, b) => {
+        if (a.updated < b.updated) return -1
+        if (a.updated > b.updated) return 1
+        return 0
+      })
+      while (rows.length > MAX_PEERS) rows.shift()
+      atomicWrite(peersFile, renderPeers(rows), 0o600)
+      return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
+    })
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+}
+
+function appendInboxLine(inbox: string, line: string): void {
+  const inboxFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0)
+  let inboxFd: number | undefined
+  try {
+    inboxFd = openSync(inbox, inboxFlags, 0o600)
+    writeSync(inboxFd, line, undefined, "utf8")
+  } finally {
+    if (inboxFd !== undefined) {
+      try {
+        closeSync(inboxFd)
+      } catch {
+        // best effort: the write result is what matters
+      }
+    }
+  }
+}
+
+function handlePeerSend(input: any, ref: { runId: string; runDir: string; paths: { peers: string } }): { content: string } {
+  let to: string
+  let from: string
+  try {
+    to = peerId(input?.to)
+    from = input?.role ? peerId(input.role) : "sentinel"
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+  const message = typeof input?.message === "string" ? clean(input.message, MAX_MESSAGE) : ""
+  if (!message.trim()) return { content: "Error: message is required for send." }
+  try {
+    const rows = readPeerTable(ref.paths.peers)
+    if (!rows.some((row) => row.peer === to)) {
+      return { content: `Error: unknown peer "${to}"; register it before sending.` }
+    }
+    const dir = resolvePeersDir(ref.runDir, true)
+    const inbox = join(dir, `${peerFileId(to)}.jsonl`)
+    const inboxError = assertInboxFile(inbox)
+    if (inboxError) return { content: inboxError }
+    const line = JSON.stringify({ from, to, message, at: new Date().toISOString() }) + "\n"
+    appendInboxLine(inbox, line)
+    return { content: `Sent message from ${from} to ${to} for run ${ref.runId}.` }
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+}
+
+function formatInboxLine(line: string): string {
+  try {
+    const parsed = JSON.parse(line)
+    return `  - [${clean(parsed?.at, 32)}] ${clean(parsed?.from, 64)}: ${clean(parsed?.message, MAX_MESSAGE)}`
+  } catch {
+    return "  - (unparseable message)"
+  }
+}
+
+function handlePeerRead(input: any, ref: { runId: string; runDir: string }): { content: string } {
+  let reader: string
+  try {
+    const rawRole = typeof input?.role === "string" ? input.role.trim() : ""
+    const rawSession = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
+    const source = rawRole || rawSession
+    if (!source) return { content: "Error: role or sessionId is required for read." }
+    reader = peerId(source)
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+  try {
+    const dir = resolvePeersDir(ref.runDir, false)
+    const inbox = join(dir, `${peerFileId(reader)}.jsonl`)
+    try {
+      lstatSync(inbox)
+    } catch (err: any) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { content: `No messages for peer ${reader} in run ${ref.runId}.` }
+      }
+      throw err
+    }
+    const inboxError = assertInboxFile(inbox)
+    if (inboxError) return { content: inboxError }
+    const lines = readTail(inbox, MAX_INBOX_BYTES).split("\n").filter(Boolean)
+    const recent = lines.slice(-MAX_READ_MESSAGES)
+    const messages = recent.map(formatInboxLine).join("\n")
+    return {
+      content: `Messages for ${reader} (${recent.length}/${lines.length}) in run ${ref.runId}:\n${messages || "  (none)"}`,
+    }
+  } catch (err: any) {
+    return { content: `Error: ${clean(err?.message, 200)}` }
+  }
+}
+
+
 export function registerPeerTool(editor: any, deps: { root: string }): void {
   editor.add({
     name: "peer",
@@ -476,159 +620,16 @@ export function registerPeerTool(editor: any, deps: { root: string }): void {
       if (!PEER_ACTIONS.includes(action)) {
         return { content: `Error: unknown action "${action}". Allowed: ${PEER_ACTIONS.join(" | ")}` }
       }
-
       let ref
       try {
         ref = resolveRun(deps.root, typeof input?.runId === "string" ? input.runId : "")
       } catch (err: any) {
         return { content: `Error: ${clean(err?.message, 200)}` }
       }
-      const peersFile = ref.paths.peers
-      const runId = ref.runId
-
-      if (action === "list") {
-        try {
-          const rows = readPeerTable(peersFile)
-          return { content: `Run ${runId}\n${formatRows(rows)}` }
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-      }
-
-      if (action === "register") {
-        let peer: string
-        let owned: string
-        try {
-          peer = peerId(input?.role)
-          owned = ownedList(input?.ownedFiles)
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-        try {
-          return withPeerRegistryLock(peersFile, () => {
-            const rows = readPeerTable(peersFile)
-            const now = new Date().toISOString()
-            const row: PeerRow = {
-              peer,
-              role: cell(input?.role, 64),
-              session: cell(input?.sessionId, 64),
-              owned,
-              status: "active",
-              updated: now,
-            }
-            const existing = rows.findIndex((candidate) => candidate.peer === peer)
-            if (existing >= 0) rows[existing] = { ...rows[existing], ...row }
-            else rows.push(row)
-            // Bound the table: keep the 100 most recently updated rows.
-            rows.sort((a, b) => {
-              if (a.updated < b.updated) return -1
-              if (a.updated > b.updated) return 1
-              return 0
-            })
-            while (rows.length > MAX_PEERS) rows.shift()
-            atomicWrite(peersFile, renderPeers(rows), 0o600)
-            return { content: `Registered peer ${peer} for run ${runId} (${rows.length}/${MAX_PEERS} peers).` }
-          })
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-      }
-
-      if (action === "send") {
-        let to: string
-        let from: string
-        try {
-          to = peerId(input?.to)
-          from = input?.role ? peerId(input.role) : "sentinel"
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-        const message = typeof input?.message === "string" ? clean(input.message, MAX_MESSAGE) : ""
-        if (!message.trim()) return { content: "Error: message is required for send." }
-        try {
-          const rows = readPeerTable(peersFile)
-          if (!rows.some((row) => row.peer === to)) {
-            return { content: `Error: unknown peer "${to}"; register it before sending.` }
-          }
-          const dir = resolvePeersDir(ref.runDir, true)
-          const inbox = join(dir, `${peerFileId(to)}.jsonl`)
-          const inboxError = assertInboxFile(inbox)
-          if (inboxError) return { content: inboxError }
-          const line = JSON.stringify({ from, to, message, at: new Date().toISOString() }) + "\n"
-          // O_NOFOLLOW (plus the lstat check above) keeps a dangling symlink
-          // from resolving to its target: open fails with ELOOP instead of
-          // creating or appending to attacker-chosen bytes.
-          const inboxFlags =
-            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0)
-          let inboxFd: number | undefined
-          try {
-            inboxFd = openSync(inbox, inboxFlags, 0o600)
-            writeSync(inboxFd, line, undefined, "utf8")
-          } finally {
-            if (inboxFd !== undefined) {
-              try {
-                closeSync(inboxFd)
-              } catch {
-                // best effort: the write result is what matters
-              }
-            }
-          }
-          return { content: `Sent message from ${from} to ${to} for run ${runId}.` }
-        } catch (err: any) {
-          return { content: `Error: ${clean(err?.message, 200)}` }
-        }
-      }
-
-      // read
-      let reader: string
-      try {
-        // An empty role must not shadow a provided sessionId: fall back to the
-        // session id whenever the role is missing, empty, or blank.
-        const rawRole = typeof input?.role === "string" ? input.role.trim() : ""
-        const rawSession = typeof input?.sessionId === "string" ? input.sessionId.trim() : ""
-        const source = rawRole || rawSession
-        if (!source) return { content: "Error: role or sessionId is required for read." }
-        reader = peerId(source)
-      } catch (err: any) {
-        return { content: `Error: ${clean(err?.message, 200)}` }
-      }
-      try {
-        // Mirror send: a symlinked or non-directory `peers` path must be
-        // refused rather than traversed on read either.
-        const dir = resolvePeersDir(ref.runDir, false)
-        const inbox = join(dir, `${peerFileId(reader)}.jsonl`)
-        // lstat (no follows): a dangling inbox symlink is refused by
-        // assertInboxFile below instead of reading as "no messages".
-        try {
-          lstatSync(inbox)
-        } catch (err: any) {
-          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            return { content: `No messages for peer ${reader} in run ${runId}.` }
-          }
-          throw err
-        }
-        const inboxError = assertInboxFile(inbox)
-        if (inboxError) return { content: inboxError }
-        // Bounded read: only the tail of a large inbox can matter.
-        const window = readTail(inbox, MAX_INBOX_BYTES)
-        const lines = window.split("\n").filter(Boolean)
-        const recent = lines.slice(-MAX_READ_MESSAGES)
-        const messages = recent
-          .map((line) => {
-            try {
-              const parsed = JSON.parse(line)
-              return `  - [${clean(parsed?.at, 32)}] ${clean(parsed?.from, 64)}: ${clean(parsed?.message, MAX_MESSAGE)}`
-            } catch {
-              return "  - (unparseable message)"
-            }
-          })
-          .join("\n")
-        return {
-          content: `Messages for ${reader} (${recent.length}/${lines.length}) in run ${runId}:\n${messages || "  (none)"}`,
-        }
-      } catch (err: any) {
-        return { content: `Error: ${clean(err?.message, 200)}` }
-      }
+      if (action === "list") return handlePeerList(ref.paths.peers, ref.runId)
+      if (action === "register") return handlePeerRegister(input, ref.paths.peers, ref.runId)
+      if (action === "send") return handlePeerSend(input, ref)
+      return handlePeerRead(input, ref)
     },
   })
 }

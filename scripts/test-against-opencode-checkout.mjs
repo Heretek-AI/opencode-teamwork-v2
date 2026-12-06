@@ -11,6 +11,7 @@
 
 import assert from "node:assert/strict"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 function isWithin(root, target) {
@@ -25,7 +26,21 @@ if (rawArg.includes("\0") || rawArg.split(/[\\/]/).includes("..")) {
   process.exit(2)
 }
 
+const allowedRoots = [repoRootReal, process.env.RUNNER_TEMP, tmpdir()]
+  .filter(Boolean)
+  .map((p) => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  })
+
 const candidateDir = resolve(repoRootReal, rawArg)
+if (!allowedRoots.some((root) => isWithin(root, candidateDir))) {
+  console.error("ERROR: OpenCode checkout path must stay within the repository or runner temp root")
+  process.exit(2)
+}
 if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
   console.error("ERROR: OpenCode checkout directory not found")
   console.error("Usage: node scripts/test-against-opencode-checkout.mjs <path-to-opencode-checkout>")
@@ -33,8 +48,8 @@ if (!existsSync(candidateDir) || !statSync(candidateDir).isDirectory()) {
 }
 
 const opencodeDir = realpathSync(candidateDir)
-if (!isAbsolute(rawArg) && !isWithin(repoRootReal, opencodeDir)) {
-  console.error("ERROR: OpenCode checkout symlink escapes the repository root")
+if (!allowedRoots.some((root) => isWithin(root, opencodeDir))) {
+  console.error("ERROR: OpenCode checkout symlink escapes the allowed roots")
   process.exit(2)
 }
 const pkgPath = join(opencodeDir, "package.json")
@@ -47,6 +62,18 @@ const pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
 const versionMatch = typeof pkg?.version === "string" ? /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(pkg.version.trim()) : null
 const safeVersion = versionMatch ? versionMatch[0] : "unknown"
 
+function parseShortSha(text) {
+  const m = /^[0-9a-f]{7,40}$/i.exec(text)
+  return m ? m[0].slice(0, 10) : "unknown"
+}
+
+function resolveGitRefSha(gitDir, refRel) {
+  if (!/^refs\/[A-Za-z0-9_.+/=@-]+$/.test(refRel) || refRel.includes("..")) return "unknown"
+  const refPath = join(gitDir, refRel)
+  if (!existsSync(refPath) || !isWithin(gitDir, realpathSync(refPath))) return "unknown"
+  return parseShortSha(readFileSync(refPath, "utf8").trim())
+}
+
 function readGitHeadShort(repoDir) {
   try {
     const gitDir = join(repoDir, ".git")
@@ -54,21 +81,12 @@ function readGitHeadShort(repoDir) {
     if (!existsSync(headFile) || !isWithin(repoDir, realpathSync(headFile))) return "unknown"
     const headRaw = readFileSync(headFile, "utf8").trim()
     if (headRaw.startsWith("ref: ")) {
-      const refRel = headRaw.slice(5).trim()
-      if (/^refs\/[A-Za-z0-9_.+/=@-]+$/.test(refRel) && !refRel.includes("..")) {
-        const refPath = join(gitDir, refRel)
-        if (existsSync(refPath) && isWithin(gitDir, realpathSync(refPath))) {
-          const sha = readFileSync(refPath, "utf8").trim()
-          const m = /^[0-9a-f]{7,40}$/i.exec(sha)
-          if (m) return m[0].slice(0, 10)
-        }
-      }
-    } else {
-      const m = /^[0-9a-f]{7,40}$/i.exec(headRaw)
-      if (m) return m[0].slice(0, 10)
+      return resolveGitRefSha(gitDir, headRaw.slice(5).trim())
     }
-  } catch {}
-  return "unknown"
+    return parseShortSha(headRaw)
+  } catch {
+    return "unknown"
+  }
 }
 
 const head = readGitHeadShort(opencodeDir)

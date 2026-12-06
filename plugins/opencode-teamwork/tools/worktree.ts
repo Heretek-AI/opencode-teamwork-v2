@@ -79,6 +79,35 @@ function containmentError(parent: string, child: string): string | undefined {
  *   but the nearest existing ancestor must have passed and the canonicalized
  *   target must still be contained in the canonical base.
  */
+function validateBaseDirectory(resolvedBase: string): string | undefined {
+  if (!existsSync(resolvedBase)) return undefined
+  const realBase = realpathAllowMissing(resolvedBase)
+  let baseStat
+  try {
+    baseStat = lstatSync(realBase)
+  } catch {
+    return "refused: the worktrees base is not accessible"
+  }
+  return baseStat.isDirectory() ? undefined : "refused: the worktrees base is not a directory"
+}
+
+function validateRelativeComponents(resolvedBase: string, rel: string): string | undefined {
+  let current = resolvedBase
+  for (const part of rel.split(sep)) {
+    if (!part) return "refused: target path has an empty component"
+    current = join(current, part)
+    let stat
+    try {
+      stat = lstatSync(current)
+    } catch {
+      return undefined
+    }
+    if (stat.isSymbolicLink()) return "refused: a worktree path component is a symlink"
+    if (!stat.isDirectory()) return "refused: a worktree path component is not a directory"
+  }
+  return undefined
+}
+
 function sealedPathError(base: string, target: string): string | undefined {
   const resolvedBase = resolve(base)
   const resolvedTarget = resolve(target)
@@ -91,35 +120,14 @@ function sealedPathError(base: string, target: string): string | undefined {
     return "refused: target path escapes the worktrees base"
   }
 
-  if (existsSync(resolvedBase)) {
-    const realBase = realpathAllowMissing(resolvedBase)
-    let baseStat
-    try {
-      baseStat = lstatSync(realBase)
-    } catch {
-      return "refused: the worktrees base is not accessible"
-    }
-    if (!baseStat.isDirectory()) return "refused: the worktrees base is not a directory"
-  }
-
-  let current = resolvedBase
-  for (const part of rel.split(sep)) {
-    if (!part) return "refused: target path has an empty component"
-    current = join(current, part)
-    let stat
-    try {
-      stat = lstatSync(current)
-    } catch {
-      // Missing from here down: it will be created beneath a verified ancestor.
-      break
-    }
-    if (stat.isSymbolicLink()) return "refused: a worktree path component is a symlink"
-    if (!stat.isDirectory()) return "refused: a worktree path component is not a directory"
-  }
+  const baseErr = validateBaseDirectory(resolvedBase)
+  if (baseErr) return baseErr
+  const compErr = validateRelativeComponents(resolvedBase, rel)
+  if (compErr) return compErr
 
   const realBase = realpathAllowMissing(resolvedBase)
   const realTarget = realpathAllowMissing(resolvedTarget)
-  if (!samePath(resolvedTarget, resolvedBase) && !isWithin(realTarget, realBase)) {
+  if (!isWithin(realTarget, realBase)) {
     return "refused: target path escapes the worktrees base"
   }
   return undefined
@@ -283,6 +291,300 @@ function existingWorktreeState(target: string): ExistingWorktree | undefined {
  * Register `teamwork_worktree`. `deps.root` is the target repository root and
  * every run id is resolved through `run-store.ts`.
  */
+type SetupPlan = {
+  target: string
+  branch: string
+  expectedBranch: string
+  startPoint?: string
+  detachRef?: string
+  label: string
+}
+
+function buildSetupPlan(
+  input: any,
+  root: string,
+  runId: string,
+  runWorktreesDir: string,
+  baseBranch: string,
+): { plan?: SetupPlan; error?: string } {
+  const role = typeof input?.role === "string" ? clean(input.role, 16).toLowerCase() : "worker"
+  if (!ROLES.includes(role)) return { error: `Error: role must be one of ${ROLES.join(" | ")}.` }
+
+  if (role === "sentinel") {
+    return {
+      plan: {
+        target: join(runWorktreesDir, "sentinel"),
+        branch: baseBranch,
+        expectedBranch: baseBranch,
+        label: "sentinel",
+      },
+    }
+  }
+
+  const taskId = assertTaskId(input?.taskId)
+  if (!taskId) return { error: "Error: taskId is required (a safe single path segment) for worker/verifier setup." }
+  if (taskId.toLowerCase() === "sentinel" || taskId.toLowerCase().startsWith("verifier-")) {
+    return { error: `Error: taskId "${taskId}" is reserved (it collides with a role worktree directory).` }
+  }
+
+  const target = join(runWorktreesDir, role === "verifier" ? `verifier-${taskId}` : taskId)
+  const branch = `teamwork/${runId}-${taskId}`
+  const label = `${role} (${taskId})`
+  if (role === "verifier") {
+    return {
+      plan: {
+        target,
+        branch,
+        expectedBranch: "detached",
+        detachRef: resolveVerifierRef(root, branch, baseBranch),
+        label,
+      },
+    }
+  }
+
+  const hasBase = execGit(["rev-parse", "--verify", baseBranch], root).code === 0
+  return {
+    plan: {
+      target,
+      branch,
+      expectedBranch: branch,
+      startPoint: hasBase ? baseBranch : "HEAD",
+      label,
+    },
+  }
+}
+
+function handleExistingWorktree(plan: SetupPlan, root: string): { content: string } {
+  const state = existingWorktreeState(plan.target)
+  if (!state) {
+    return { content: `refused: ${plan.target} already exists but is not the root of a git worktree` }
+  }
+  const matches = plan.expectedBranch === "detached" ? state.detached : state.branch === plan.expectedBranch
+  if (!matches) {
+    const actual = state.detached ? "a detached HEAD" : `branch "${state.branch}"`
+    const wanted = plan.expectedBranch === "detached" ? "a detached HEAD" : `branch "${plan.expectedBranch}"`
+    return { content: `refused: ${plan.target} already exists on ${actual}, expected ${wanted}` }
+  }
+  if (plan.expectedBranch === "detached" && state.detached) {
+    const wantRef = plan.detachRef ?? "HEAD"
+    const wantSha = resolveRefSha(root, wantRef)
+    if (wantSha && state.head && state.head !== wantSha) {
+      const advanced = execGit(["checkout", "--detach", wantRef], plan.target)
+      if (advanced.code !== 0) {
+        return {
+          content:
+            `refused: ${plan.target} is detached at ${state.head} but ${wantRef} is at ${wantSha}; ` +
+            `could not advance it: ${advanced.stderr || advanced.stdout || "git checkout --detach failed"}`,
+        }
+      }
+      return {
+        content:
+          `${plan.label} worktree already ready at: ${plan.target}\n` +
+          `Branch: ${wantRef} (detached, refreshed ${state.head.slice(0, 12)} -> ${wantSha.slice(0, 12)})`,
+      }
+    }
+  }
+  const shown = state.detached ? `${plan.detachRef ?? "HEAD"} (detached)` : state.branch
+  return { content: `${plan.label} worktree already ready at: ${plan.target}\nBranch: ${shown}` }
+}
+
+function handleWorktreeSetup(
+  input: any,
+  root: string,
+  runId: string,
+  base: string,
+  runWorktreesDir: string,
+  baseBranch: string,
+): { content: string } {
+  const built = buildSetupPlan(input, root, runId, runWorktreesDir, baseBranch)
+  if (!built.plan) return { content: built.error! }
+  const plan = built.plan
+
+  const guardErr =
+    containmentError(runWorktreesDir, plan.target) ||
+    sealedPathError(base, plan.target) ||
+    prepareTarget(plan.target, runWorktreesDir)
+  if (guardErr) return { content: guardErr }
+
+  try {
+    mkdirSync(dirname(plan.target), { recursive: true, mode: 0o700 })
+  } catch (err: any) {
+    return { content: `Error: could not create the worktrees directory: ${clean(err?.message, 160)}` }
+  }
+
+  if (!existsSync(plan.target)) execGit(["worktree", "prune"], root)
+  if (existsSync(plan.target)) return handleExistingWorktree(plan, root)
+
+  if (plan.expectedBranch === "detached") {
+    const failure = addDetachedWorktree(plan.target, plan.detachRef ?? "HEAD", plan.label, root)
+    if (failure) return { content: failure }
+    return { content: `${plan.label} worktree ready at: ${plan.target}\nBranch: ${plan.detachRef ?? "HEAD"} (detached)` }
+  }
+
+  const branchExists = execGit(["rev-parse", "--verify", plan.branch], root).code === 0
+  const failure = addWorktree(plan.target, plan.branch, !branchExists, plan.startPoint, plan.label, root)
+  if (failure) return { content: failure }
+  return {
+    content:
+      `${plan.label} worktree ready at: ${plan.target}\n` +
+      `Branch: ${plan.branch}\n` +
+      `Base ref: ${plan.startPoint ?? "(existing branch)"}`,
+  }
+}
+
+function handleWorktreeDiff(root: string, runId: string, taskId: string, baseBranch: string): { content: string } {
+  const branch = `teamwork/${runId}-${taskId}`
+  if (execGit(["rev-parse", "--verify", branch], root).code !== 0) {
+    return { content: `Error: branch "${branch}" not found.` }
+  }
+  const hasBase = execGit(["rev-parse", "--verify", baseBranch], root).code === 0
+  const baseRef = hasBase ? baseBranch : "HEAD"
+  const stat = execGit(["diff", "--stat", `${baseRef}..${branch}`], root).stdout
+  const diff = execGit(["diff", "--no-color", `${baseRef}..${branch}`], root).stdout
+  const bounded = diff.length > 200000 ? diff.slice(0, 200000) + "\n…(diff truncated)" : diff
+  return { content: `Diff for ${taskId} (${baseRef}..${branch}):\n${stat || "No changes."}\n\n${bounded}` }
+}
+
+function writeConflictArtifact(
+  runDir: string,
+  taskId: string,
+  runId: string,
+  baseBranch: string,
+  branch: string,
+  conflictingFiles: string[],
+): string | undefined {
+  try {
+    const synthesisDir = join(runDir, "synthesis")
+    if (!existsSync(synthesisDir)) mkdirSync(synthesisDir, { mode: 0o700 })
+    if (lstatSync(synthesisDir).isSymbolicLink()) return undefined
+    const conflictArtifact = join(synthesisDir, `conflict-${taskId}.json`)
+    atomicWrite(
+      conflictArtifact,
+      JSON.stringify(
+        {
+          taskId,
+          runId,
+          baseBranch,
+          incomingBranch: branch,
+          conflictingFiles: conflictingFiles.slice(0, 64),
+          timestamp: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + "\n",
+      0o600,
+    )
+    return conflictArtifact
+  } catch {
+    return undefined
+  }
+}
+
+function handleMergeConflict(
+  mergeRes: { stdout: string; stderr: string },
+  sentinelPath: string,
+  runDir: string,
+  taskId: string,
+  runId: string,
+  baseBranch: string,
+  branch: string,
+): { content: string } {
+  const conflictingFiles = mergeRes.stdout
+    .split("\n")
+    .filter((line) => line.includes("CONFLICT"))
+    .map((line) => clean(line.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
+  execGit(["merge", "--abort"], sentinelPath)
+  const afterAbort = execGit(["status", "--porcelain"], sentinelPath)
+  const sentinelState =
+    afterAbort.code === 0 && !afterAbort.stdout
+      ? "the sentinel worktree is clean"
+      : `sentinel worktree status after abort: ${afterAbort.stdout || afterAbort.stderr || "(unreadable)"}`
+  const conflictArtifact = writeConflictArtifact(runDir, taskId, runId, baseBranch, branch, conflictingFiles)
+  return {
+    content:
+      "MERGE CONFLICT for task " + taskId + " into " + baseBranch + ":\n" +
+      (conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout) +
+      "\n(The merge was aborted; " + sentinelState + ".)" +
+      (conflictArtifact ? "\nConflict artifact: " + conflictArtifact : ""),
+  }
+}
+
+function handleWorktreeMerge(
+  root: string,
+  ref: { runId: string; runDir: string },
+  base: string,
+  runWorktreesDir: string,
+  taskId: string,
+  baseBranch: string,
+): { content: string } {
+  const branch = `teamwork/${ref.runId}-${taskId}`
+  const sentinel = verifiedSentinel(base, runWorktreesDir)
+  if (!sentinel.path) return { content: sentinel.error }
+  if (execGit(["rev-parse", "--verify", branch], root).code !== 0) {
+    return { content: `Error: branch "${branch}" not found.` }
+  }
+  const sentinelBranch = execGit(["rev-parse", "--abbrev-ref", "HEAD"], sentinel.path)
+  if (sentinelBranch.code !== 0 || sentinelBranch.stdout !== baseBranch) {
+    return {
+      content: `Error: sentinel worktree is on "${sentinelBranch.stdout || "(unknown)"}", not ${baseBranch}; refusing to merge.`,
+    }
+  }
+  const beforeHead = execGit(["rev-parse", "HEAD"], sentinel.path)
+  if (beforeHead.code !== 0 || !beforeHead.stdout) {
+    return { content: "Error: could not read the sentinel worktree HEAD before merging." }
+  }
+  const mergeRes = execGit(["merge", "--no-ff", branch, "-m", `Merge task ${taskId} (${branch})`], sentinel.path)
+  if (mergeRes.code !== 0) {
+    return handleMergeConflict(mergeRes, sentinel.path, ref.runDir, taskId, ref.runId, baseBranch, branch)
+  }
+  const afterHead = execGit(["rev-parse", "HEAD"], sentinel.path)
+  if (afterHead.code !== 0 || !afterHead.stdout || afterHead.stdout === beforeHead.stdout) {
+    return {
+      content: `No merge applied: ${branch} is already contained in ${baseBranch} (base ref unchanged at ${beforeHead.stdout.slice(0, 12)}).`,
+    }
+  }
+  return { content: `Merged ${branch} into ${baseBranch}.\n${mergeRes.stdout}` }
+}
+
+function removeRunWorktreeEntry(entry: string, runWorktreesDir: string, root: string): boolean {
+  const target = join(runWorktreesDir, entry)
+  if (containmentError(runWorktreesDir, target)) return false
+  let stat
+  try {
+    stat = lstatSync(target)
+  } catch {
+    return false
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return false
+  return execGit(["worktree", "remove", "--force", target], root).code === 0
+}
+
+function handleWorktreeCleanup(root: string, runId: string, base: string, runWorktreesDir: string): { content: string } {
+  const cleanupSeal = sealedPathError(base, runWorktreesDir)
+  if (cleanupSeal) return { content: cleanupSeal }
+  if (!existsSync(runWorktreesDir)) return { content: `No worktrees to clean up for run ${runId}.` }
+  const runDirStat = lstatSync(runWorktreesDir)
+  if (runDirStat.isSymbolicLink()) return { content: "refused: the run's worktrees directory is a symlink" }
+  if (!runDirStat.isDirectory()) return { content: "refused: the run's worktrees path is not a directory" }
+
+  execGit(["worktree", "prune"], root)
+  let removed = 0
+  for (const entry of readdirSync(runWorktreesDir)) {
+    if (removeRunWorktreeEntry(entry, runWorktreesDir, root)) removed += 1
+  }
+  execGit(["worktree", "prune"], root)
+
+  if (!containmentError(base, runWorktreesDir)) {
+    try {
+      rmSync(runWorktreesDir, { recursive: true, force: true })
+    } catch {
+      // leaving an empty directory is harmless; the worktrees are gone
+    }
+  }
+  return { content: `Cleaned up ${removed} worktree(s) for run ${runId} at ${runWorktreesDir}.` }
+}
+
+
 export function registerWorktreeTool(editor: any, deps: { root: string }): void {
   editor.add({
     name: "worktree",
@@ -328,289 +630,13 @@ export function registerWorktreeTool(editor: any, deps: { root: string }): void 
       if (escape) return { content: escape }
 
       const baseBranch = `teamwork/base-${runId}`
-
-      if (action === "setup") {
-        const role = typeof input?.role === "string" ? clean(input.role, 16).toLowerCase() : "worker"
-        if (!ROLES.includes(role)) return { content: `Error: role must be one of ${ROLES.join(" | ")}.` }
-
-        let target: string
-        let branch: string
-        // `"detached"` means the target must have a detached HEAD (verifier);
-        // otherwise the target must be checked out on this exact branch.
-        let expectedBranch: string
-        let startPoint: string | undefined
-        let detachRef: string | undefined
-        let label: string
-
-        if (role === "sentinel") {
-          target = join(runWorktreesDir, "sentinel")
-          branch = baseBranch
-          expectedBranch = baseBranch
-          label = "sentinel"
-        } else {
-          const taskId = assertTaskId(input?.taskId)
-          if (!taskId) return { content: "Error: taskId is required (a safe single path segment) for worker/verifier setup." }
-          // These dirs are owned by a role, not a task. A worker target named
-          // `sentinel` would collide with the sentinel worktree and a worker
-          // target named `verifier-*` would collide with a verifier worktree,
-          // so both are reserved for every non-sentinel role.
-          if (taskId.toLowerCase() === "sentinel" || taskId.toLowerCase().startsWith("verifier-")) {
-            return { content: `Error: taskId "${taskId}" is reserved (it collides with a role worktree directory).` }
-          }
-          target = join(runWorktreesDir, role === "verifier" ? `verifier-${taskId}` : taskId)
-          branch = `teamwork/${runId}-${taskId}`
-          label = `${role} (${taskId})`
-          if (role === "verifier") {
-            expectedBranch = "detached"
-            detachRef = resolveVerifierRef(deps.root, branch, baseBranch)
-          } else {
-            expectedBranch = branch
-            const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
-            startPoint = hasBase ? baseBranch : "HEAD"
-          }
-        }
-
-        const targetEscape = containmentError(runWorktreesDir, target)
-        if (targetEscape) return { content: targetEscape }
-
-        // Seal the whole chain `<base>/<runId>/<target>` before any mkdir,
-        // rmSync or `git worktree add`: a pre-planted symlink at `<base>/<runId>`
-        // (or deeper) must be refused, not followed into a victim directory.
-        const seal = sealedPathError(base, target)
-        if (seal) return { content: seal }
-
-        // Provenance: the target must still resolve inside the base and outside
-        // the repository before any directory is created or removed.
-        const prepared = prepareTarget(target, runWorktreesDir)
-        if (prepared) return { content: prepared }
-
-        try {
-          mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-        } catch (err: any) {
-          return { content: `Error: could not create the worktrees directory: ${clean(err?.message, 160)}` }
-        }
-
-        // A registered-but-deleted target leaves a stale worktree entry that
-        // would make `git worktree add` fail. Prune first so the target can be
-        // re-provisioned instead of erroring on a ghost registration.
-        if (!existsSync(target)) {
-          execGit(["worktree", "prune"], deps.root)
-        }
-
-        if (existsSync(target)) {
-          // prepareTarget leaves a real git worktree in place. Never report it
-          // as ready until its branch/detached state matches the requested role:
-          // a target left on another branch would silently make diff/merge read
-          // the wrong tree.
-          const state = existingWorktreeState(target)
-          if (!state) {
-            return { content: `refused: ${target} already exists but is not the root of a git worktree` }
-          }
-          const matches = expectedBranch === "detached" ? state.detached : state.branch === expectedBranch
-          if (!matches) {
-            const actual = state.detached ? "a detached HEAD" : `branch "${state.branch}"`
-            const wanted = expectedBranch === "detached" ? "a detached HEAD" : `branch "${expectedBranch}"`
-            return { content: `refused: ${target} already exists on ${actual}, expected ${wanted}` }
-          }
-          // A verifier is detached, so the branch check above cannot tell a
-          // stale checkout from a fresh one: compare HEAD against the ref the
-          // verifier should be detached at and advance it when the worker (or
-          // base) moved — including when the worker branch appeared after a
-          // verifier-first setup.
-          if (expectedBranch === "detached" && state.detached) {
-            const wantRef = detachRef ?? "HEAD"
-            const wantSha = resolveRefSha(deps.root, wantRef)
-            if (wantSha && state.head && state.head !== wantSha) {
-              const advanced = execGit(["checkout", "--detach", wantRef], target)
-              if (advanced.code !== 0) {
-                return {
-                  content:
-                    `refused: ${target} is detached at ${state.head} but ${wantRef} is at ${wantSha}; ` +
-                    `could not advance it: ${advanced.stderr || advanced.stdout || "git checkout --detach failed"}`,
-                }
-              }
-              return {
-                content:
-                  `${label} worktree already ready at: ${target}\n` +
-                  `Branch: ${wantRef} (detached, refreshed ${state.head.slice(0, 12)} -> ${wantSha.slice(0, 12)})`,
-              }
-            }
-          }
-          const shown = state.detached ? `${detachRef ?? "HEAD"} (detached)` : state.branch
-          return {
-            content:
-              `${label} worktree already ready at: ${target}\n` +
-              `Branch: ${shown}`,
-          }
-        }
-
-        if (expectedBranch === "detached") {
-          const failure = addDetachedWorktree(target, detachRef ?? "HEAD", label, deps.root)
-          if (failure) return { content: failure }
-          return {
-            content:
-              `${label} worktree ready at: ${target}\n` +
-              `Branch: ${detachRef ?? "HEAD"} (detached)`,
-          }
-        }
-
-        {
-          const branchExists = execGit(["rev-parse", "--verify", branch], deps.root).code === 0
-          const failure = addWorktree(target, branch, !branchExists, startPoint, label, deps.root)
-          if (failure) return { content: failure }
-        }
-
-        return {
-          content:
-            `${label} worktree ready at: ${target}\n` +
-            `Branch: ${branch}\n` +
-            `Base ref: ${startPoint ?? "(existing branch)"}`,
-        }
-      }
+      if (action === "setup") return handleWorktreeSetup(input, deps.root, runId, base, runWorktreesDir, baseBranch)
+      if (action === "cleanup") return handleWorktreeCleanup(deps.root, runId, base, runWorktreesDir)
 
       const taskId = assertTaskId(input?.taskId)
-      if (action === "diff" || action === "merge") {
-        if (!taskId) return { content: `Error: taskId is required for ${action}.` }
-      }
-
-      if (action === "diff") {
-        const branch = `teamwork/${runId}-${taskId}`
-        if (execGit(["rev-parse", "--verify", branch], deps.root).code !== 0) {
-          return { content: `Error: branch "${branch}" not found.` }
-        }
-        const hasBase = execGit(["rev-parse", "--verify", baseBranch], deps.root).code === 0
-        const baseRef = hasBase ? baseBranch : "HEAD"
-        const stat = execGit(["diff", "--stat", `${baseRef}..${branch}`], deps.root).stdout
-        const diff = execGit(["diff", "--no-color", `${baseRef}..${branch}`], deps.root).stdout
-        const bounded = diff.length > 200000 ? diff.slice(0, 200000) + "\n…(diff truncated)" : diff
-        return { content: `Diff for ${taskId} (${baseRef}..${branch}):\n${stat || "No changes."}\n\n${bounded}` }
-      }
-
-      if (action === "merge") {
-        const branch = `teamwork/${runId}-${taskId}`
-        const sentinel = verifiedSentinel(base, runWorktreesDir)
-        if (!sentinel.path) return { content: sentinel.error }
-        if (execGit(["rev-parse", "--verify", branch], deps.root).code !== 0) {
-          return { content: `Error: branch "${branch}" not found.` }
-        }
-
-        // The merge must land on the run's base branch. A sentinel that was
-        // switched to another branch would otherwise take the merge commit and
-        // leave `teamwork/base-<runId>` unmoved while reporting success.
-        const sentinelBranch = execGit(["rev-parse", "--abbrev-ref", "HEAD"], sentinel.path)
-        if (sentinelBranch.code !== 0 || sentinelBranch.stdout !== baseBranch) {
-          return {
-            content: `Error: sentinel worktree is on "${sentinelBranch.stdout || "(unknown)"}", not ${baseBranch}; refusing to merge.`,
-          }
-        }
-        const beforeHead = execGit(["rev-parse", "HEAD"], sentinel.path)
-        if (beforeHead.code !== 0 || !beforeHead.stdout) {
-          return { content: "Error: could not read the sentinel worktree HEAD before merging." }
-        }
-
-        const mergeRes = execGit(
-          ["merge", "--no-ff", branch, "-m", `Merge task ${taskId} (${branch})`],
-          sentinel.path,
-        )
-        if (mergeRes.code !== 0) {
-          const conflictingFiles = mergeRes.stdout
-            .split("\n")
-            .filter((line) => line.includes("CONFLICT"))
-            .map((line) => clean(line.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
-          execGit(["merge", "--abort"], sentinel.path)
-          // Never claim the sentinel is clean: report its actual state after
-          // the abort (a pre-existing dirty tree stays dirty).
-          const afterAbort = execGit(["status", "--porcelain"], sentinel.path)
-          const sentinelState =
-            afterAbort.code === 0 && !afterAbort.stdout
-              ? "the sentinel worktree is clean"
-              : `sentinel worktree status after abort: ${afterAbort.stdout || afterAbort.stderr || "(unreadable)"}`
-
-          // Best-effort bounded conflict artifact inside the run directory.
-          let conflictArtifact: string | undefined
-          try {
-            const synthesisDir = join(ref.runDir, "synthesis")
-            if (!existsSync(synthesisDir)) mkdirSync(synthesisDir, { mode: 0o700 })
-            if (!lstatSync(synthesisDir).isSymbolicLink()) {
-              conflictArtifact = join(synthesisDir, `conflict-${taskId}.json`)
-              atomicWrite(
-                conflictArtifact,
-                JSON.stringify(
-                  {
-                    taskId,
-                    runId,
-                    baseBranch,
-                    incomingBranch: branch,
-                    conflictingFiles: conflictingFiles.slice(0, 64),
-                    timestamp: new Date().toISOString(),
-                  },
-                  null,
-                  2,
-                ) + "\n",
-                0o600,
-              )
-            }
-          } catch {
-            conflictArtifact = undefined
-          }
-
-          return {
-            content:
-              "MERGE CONFLICT for task " + taskId + " into " + baseBranch + ":\n" +
-              (conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout) +
-              "\n(The merge was aborted; " + sentinelState + ".)" +
-              (conflictArtifact ? "\nConflict artifact: " + conflictArtifact : ""),
-          }
-        }
-        // `git merge --no-ff` exits 0 with "Already up to date." when the branch
-        // has no commits beyond the base. Never report a merge that left the
-        // base ref where it was.
-        const afterHead = execGit(["rev-parse", "HEAD"], sentinel.path)
-        if (afterHead.code !== 0 || !afterHead.stdout || afterHead.stdout === beforeHead.stdout) {
-          return {
-            content: `No merge applied: ${branch} is already contained in ${baseBranch} (base ref unchanged at ${beforeHead.stdout.slice(0, 12)}).`,
-          }
-        }
-        return { content: `Merged ${branch} into ${baseBranch}.\n${mergeRes.stdout}` }
-      }
-
-      // cleanup — bounded to `<base>/<runId>`. Seal the chain before any
-      // readdir/`git worktree remove`/rmSync touches it.
-      const cleanupSeal = sealedPathError(base, runWorktreesDir)
-      if (cleanupSeal) return { content: cleanupSeal }
-      if (!existsSync(runWorktreesDir)) {
-        return { content: `No worktrees to clean up for run ${runId}.` }
-      }
-      const runDirStat = lstatSync(runWorktreesDir)
-      if (runDirStat.isSymbolicLink()) return { content: "refused: the run's worktrees directory is a symlink" }
-      if (!runDirStat.isDirectory()) return { content: "refused: the run's worktrees path is not a directory" }
-
-      execGit(["worktree", "prune"], deps.root)
-      let removed = 0
-      for (const entry of readdirSync(runWorktreesDir)) {
-        const target = join(runWorktreesDir, entry)
-        if (containmentError(runWorktreesDir, target)) continue
-        let stat
-        try {
-          stat = lstatSync(target)
-        } catch {
-          continue
-        }
-        if (stat.isSymbolicLink() || !stat.isDirectory()) continue
-        const res = execGit(["worktree", "remove", "--force", target], deps.root)
-        if (res.code === 0) removed += 1
-      }
-      execGit(["worktree", "prune"], deps.root)
-
-      // Remove the now-empty run directory only after re-proving containment.
-      if (!containmentError(base, runWorktreesDir)) {
-        try {
-          rmSync(runWorktreesDir, { recursive: true, force: true })
-        } catch {
-          // leaving an empty directory is harmless; the worktrees are gone
-        }
-      }
-      return { content: `Cleaned up ${removed} worktree(s) for run ${runId} at ${runWorktreesDir}.` }
+      if (!taskId) return { content: `Error: taskId is required for ${action}.` }
+      if (action === "diff") return handleWorktreeDiff(deps.root, runId, taskId, baseBranch)
+      return handleWorktreeMerge(deps.root, ref, base, runWorktreesDir, taskId, baseBranch)
     },
   })
 }

@@ -525,6 +525,86 @@ function isMutatingToolCall(tool: string, input: any): boolean {
   return allowed.has(action)
 }
 
+function enforceFencedSession(callerSessionID: string, event: any, ctx: any): void {
+  if (!callerSessionID || !isSessionFenced(callerSessionID)) return
+  const tracked = trackedSubagents.get(callerSessionID)
+  if (tracked) {
+    tracked.status = "stop-unresponsive"
+    tracked.lastActivityAt = Date.now()
+  }
+  if (typeof ctx?.session?.interrupt === "function") {
+    Promise.resolve(ctx.session.interrupt({ sessionID: callerSessionID })).catch(() => {})
+  }
+  const toolName = typeof event?.tool === "string" ? event.tool : ""
+  if (isMutatingToolCall(toolName, event?.input)) {
+    throw new Error(`teamwork: session ${callerSessionID} is fenced; mutating tool "${toolName}" refused.`)
+  }
+}
+
+function handleBeforeExecuteHook(event: any, pendingDispatches: Map<string, PendingDispatch>, ctx: any): void {
+  const parentSessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
+  enforceFencedSession(parentSessionID, event, ctx)
+  if (event?.tool !== "subagent") return
+  const input = event?.input
+  if (!input || typeof input !== "object") return
+  const targetAgent = typeof input.agent === "string" ? input.agent.trim() : ""
+  const callerAgent = typeof event?.agent === "string" ? event.agent.trim() : ""
+  const callId = typeof event?.id === "string" ? event.id : undefined
+
+  if (callerAgent === "team/sentinel" && targetAgent === "general") {
+    console.warn(
+      "[opencode-teamwork] team/sentinel dispatched subagent with agent=\"general\"; " +
+        "prefer an explicit team/* agent (e.g. team/implementer, team/test-writer) so role permissions and prompts load.",
+    )
+  }
+
+  if (callId && parentSessionID && targetAgent) {
+    setBounded(
+      pendingDispatches,
+      callId,
+      {
+        parentSessionID,
+        callerAgent,
+        targetAgent,
+        description: typeof input.description === "string" ? input.description : "",
+        startedAt: Date.now(),
+      },
+      MAX_PENDING_DISPATCHES,
+    )
+  }
+}
+
+async function handleIdleHook(
+  event: any,
+  ctx: any,
+  root: string,
+  deps: SubagentHookDeps,
+  isActiveRun: (dir: string) => boolean,
+): Promise<void> {
+  const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
+  if (!sessionID) return
+
+  // Update tracked status before returning for background work so idle
+  // orchestrators/parents do not stay marked "running".
+  const tracked = trackedSubagents.get(sessionID)
+  if (tracked) {
+    tracked.lastActivityAt = Date.now()
+    if (tracked.status === "running" || tracked.status === "stop-requested") {
+      tracked.status = tracked.stopRequestedAt ? "cancelled" : "idle"
+    }
+  }
+  if (Array.isArray(event?.background) && event.background.length > 0) return
+
+  const agent = await resolveTeamAgent(ctx, sessionID, tracked)
+  if (!isIdleEligibleRole(agent)) return
+
+  const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, isActiveRun)
+  if (!runPath || !tracked) return
+
+  await handleTrackedChildIdle(ctx, sessionID, tracked)
+}
+
+
 export async function registerSubagentAndIdleHooks(
   ctx: any,
   root: string,
@@ -537,53 +617,7 @@ export async function registerSubagentAndIdleHooks(
   const isActiveRun = deps.isActiveRun ?? isActiveRunDir
 
   if (typeof ctx?.tool?.hook === "function") {
-    await ctx.tool.hook("execute.before", (event: any) => {
-      const callerSessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-      if (callerSessionID && isSessionFenced(callerSessionID)) {
-        const tracked = trackedSubagents.get(callerSessionID)
-        if (tracked) {
-          tracked.status = "stop-unresponsive"
-          tracked.lastActivityAt = Date.now()
-        }
-        if (typeof ctx?.session?.interrupt === "function") {
-          Promise.resolve(ctx.session.interrupt({ sessionID: callerSessionID })).catch(() => {})
-        }
-        const toolName = typeof event?.tool === "string" ? event.tool : ""
-        if (isMutatingToolCall(toolName, event?.input)) {
-          throw new Error(`teamwork: session ${callerSessionID} is fenced; mutating tool "${toolName}" refused.`)
-        }
-      }
-      if (event?.tool !== "subagent") return
-      const input = event?.input
-      if (!input || typeof input !== "object") return
-      const targetAgent = typeof input.agent === "string" ? input.agent.trim() : ""
-      const callerAgent = typeof event?.agent === "string" ? event.agent.trim() : ""
-      const callId = typeof event?.id === "string" ? event.id : undefined
-      const parentSessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-
-      if (callerAgent === "team/sentinel" && targetAgent === "general") {
-        console.warn(
-          "[opencode-teamwork] team/sentinel dispatched subagent with agent=\"general\"; " +
-            "prefer an explicit team/* agent (e.g. team/implementer, team/test-writer) so role permissions and prompts load.",
-        )
-      }
-
-      if (callId && parentSessionID && targetAgent) {
-        setBounded(
-          pendingDispatches,
-          callId,
-          {
-            parentSessionID,
-            callerAgent,
-            targetAgent,
-            description: typeof input.description === "string" ? input.description : "",
-            startedAt: Date.now(),
-          },
-          MAX_PENDING_DISPATCHES,
-        )
-      }
-    })
-
+    await ctx.tool.hook("execute.before", (event: any) => handleBeforeExecuteHook(event, pendingDispatches, ctx))
     await ctx.tool.hook("execute.after", async (event: any) => {
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
       recordToolProgress(event, sessionID, ctx)
@@ -595,31 +629,9 @@ export async function registerSubagentAndIdleHooks(
   // Feature-detected so hosts without `experimental.idle` or `session.synthetic`
   // continue loading cleanly.
   if (typeof ctx?.session?.hook === "function" && typeof ctx?.session?.synthetic === "function") {
-    await ctx.session.hook("experimental.idle", async (event: any) => {
-      const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
-      if (!sessionID) return
-
-      // Update tracked status before returning for background work so idle
-      // orchestrators/parents do not stay marked "running".
-      const tracked = trackedSubagents.get(sessionID)
-      if (tracked) {
-        tracked.lastActivityAt = Date.now()
-        if (tracked.status === "running" || tracked.status === "stop-requested") {
-          tracked.status = tracked.stopRequestedAt ? "cancelled" : "idle"
-        }
-      }
-      if (Array.isArray(event?.background) && event.background.length > 0) return
-
-      const agent = await resolveTeamAgent(ctx, sessionID, tracked)
-      if (!isIdleEligibleRole(agent)) return
-
-      const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, isActiveRun)
-      if (!runPath) return
-
-      if (tracked) {
-        await handleTrackedChildIdle(ctx, sessionID, tracked)
-      }
-    })
+    await ctx.session.hook("experimental.idle", (event: any) =>
+      handleIdleHook(event, ctx, root, deps, isActiveRun),
+    )
   }
 
   return { trackedSubagents }

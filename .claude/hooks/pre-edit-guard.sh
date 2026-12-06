@@ -49,6 +49,7 @@ case "$base" in
   *.pem | *.key | *.p12 | *.pfx | id_rsa | id_ed25519 | id_ecdsa | *credentials*.json | *secrets*.yaml | *secrets*.yml)
     block "Direct edits to key/credential file '$target' are prohibited."
     ;;
+  *) ;;
 esac
 
 # 3. Protect .git internals
@@ -58,10 +59,11 @@ fi
 
 # 4. Protect fleet-managed read-only configs in downstream repos (allowed in Heretek-AI/.github itself)
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
-if [[ ! -f "$project_dir/fleet-manifest.json" ]] && [[ "$base" == "lefthook.yml" || "$base" == ".editorconfig" || "$base" == ".gitattributes" || "$target" == *".claude/settings.json" || "$target" == *".claude/hooks/"* ]]; then
-  if [[ -f "$target" ]] && grep -qF "Managed by Heretek-AI/.github fleet-sync" "$target" 2>/dev/null; then
-    block "'$target' is managed by Heretek-AI/.github fleet-sync. Put local overrides in 'lefthook-local.yml' or '.claude/settings.local.json'."
-  fi
+if [[ ! -f "$project_dir/fleet-manifest.json" ]] \
+  && [[ "$base" == "lefthook.yml" || "$base" == ".editorconfig" || "$base" == ".gitattributes" || "$target" == *".claude/settings.json" || "$target" == *".claude/hooks/"* ]] \
+  && [[ -f "$target" ]] \
+  && grep -qF "Managed by Heretek-AI/.github fleet-sync" "$target" 2>/dev/null; then
+  block "'$target' is managed by Heretek-AI/.github fleet-sync. Put local overrides in 'lefthook-local.yml' or '.claude/settings.local.json'."
 fi
 
 exit 0

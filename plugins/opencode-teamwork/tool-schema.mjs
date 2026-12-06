@@ -81,8 +81,7 @@ const pathText = (path) => path.reduce((text, segment) => segmentText(text, segm
  * each keyword has the shape the validator expects. Throws on the first
  * unsupported construct so a registration failure is loud and locatable.
  */
-function assertSupportedSchema(schema, path = []) {
-  if (!isRecord(schema)) throw new Error(`strictInput: schema at ${pathText(path)} must be an object`)
+function assertSupportedKeywordsAndMeta(schema, path) {
   for (const key of Object.keys(schema)) {
     if (!SUPPORTED_KEYWORDS.includes(key)) {
       throw new Error(
@@ -91,7 +90,6 @@ function assertSupportedSchema(schema, path = []) {
       )
     }
   }
-
   if (schema.type !== undefined && !TYPES.has(schema.type)) {
     throw new Error(`strictInput: unsupported type ${JSON.stringify(schema.type)} at ${pathText(path)}`)
   }
@@ -104,7 +102,9 @@ function assertSupportedSchema(schema, path = []) {
   if (schema.const !== undefined && schema.enum !== undefined) {
     throw new Error(`strictInput: "const" and "enum" cannot both appear at ${pathText(path)}`)
   }
+}
 
+function assertSupportedObjectSchema(schema, path) {
   if (schema.properties !== undefined) {
     if (!isRecord(schema.properties)) throw new Error(`strictInput: "properties" at ${pathText(path)} must be an object`)
     for (const [name, child] of Object.entries(schema.properties)) {
@@ -127,15 +127,15 @@ function assertSupportedSchema(schema, path = []) {
         `an unconstrained object cannot be validated strictly`,
     )
   }
-  if (schema.additionalProperties !== undefined) {
-    if (typeof schema.additionalProperties === "boolean") {
-      // fine
-    } else if (isRecord(schema.additionalProperties)) {
-      assertSupportedSchema(schema.additionalProperties, [...path, "*"])
-    } else {
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") {
+    if (!isRecord(schema.additionalProperties)) {
       throw new Error(`strictInput: "additionalProperties" at ${pathText(path)} must be a boolean or a schema`)
     }
+    assertSupportedSchema(schema.additionalProperties, [...path, "*"])
   }
+}
+
+function assertSupportedArrayAndUnion(schema, path) {
   if (schema.items !== undefined) {
     if (!isRecord(schema.items)) throw new Error(`strictInput: "items" at ${pathText(path)} must be a schema object`)
     assertSupportedSchema(schema.items, [...path, "[]"])
@@ -149,7 +149,9 @@ function assertSupportedSchema(schema, path = []) {
     }
     schema.anyOf.forEach((child, index) => assertSupportedSchema(child, [...path, `anyOf[${index}]`]))
   }
+}
 
+function assertSupportedBounds(schema, path) {
   for (const key of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
     if (schema[key] !== undefined && (typeof schema[key] !== "number" || !Number.isFinite(schema[key]))) {
       throw new Error(`strictInput: "${key}" at ${pathText(path)} must be a finite number`)
@@ -163,6 +165,14 @@ function assertSupportedSchema(schema, path = []) {
   if (schema.pattern !== undefined && typeof schema.pattern !== "string") {
     throw new Error(`strictInput: "pattern" at ${pathText(path)} must be a string`)
   }
+}
+
+function assertSupportedSchema(schema, path = []) {
+  if (!isRecord(schema)) throw new Error(`strictInput: schema at ${pathText(path)} must be an object`)
+  assertSupportedKeywordsAndMeta(schema, path)
+  assertSupportedObjectSchema(schema, path)
+  assertSupportedArrayAndUnion(schema, path)
+  assertSupportedBounds(schema, path)
   return schema
 }
 
@@ -180,6 +190,123 @@ const describe = (value) => {
   return typeof value
 }
 
+function validateAnyOf(schema, value, path, issues) {
+  const branchFailures = []
+  const matches = schema.anyOf.some((child, index) => {
+    const nested = []
+    validateValue(child, value, path, nested)
+    if (nested.length === 0) return true
+    const label = child.title || child.type || `branch[${index}]`
+    // Name every failing field in the branch (up to 4), not just the first:
+    // a conditional schema such as teamwork_plan's plan/follow-up pair must
+    // tell the caller that BOTH topology and tasks are missing.
+    const detail = nested
+      .slice(0, 4)
+      .map((issue) => {
+        const relPath = issue.path.slice(path.length)
+        const loc = relPath.length > 0 ? `${pathText(relPath)}: ` : ""
+        return `${loc}${issue.message}`
+      })
+      .join(", ")
+    const more = nested.length > 4 ? `, ...and ${nested.length - 4} more` : ""
+    branchFailures.push(`branch ${index} (${label}): ${detail}${more}`)
+    return false
+  })
+  if (!matches) {
+    const detail = branchFailures.slice(0, 4).join("; ")
+    const more = branchFailures.length > 4 ? `; ...and ${branchFailures.length - 4} more branch(es)` : ""
+    fail(issues, path, `must match one of the allowed shapes (${detail}${more})`)
+    return false
+  }
+  return true
+}
+
+function validateObjectValue(schema, value, path, issues) {
+  if (!isRecord(value)) {
+    fail(issues, path, `expected object, received ${describe(value)}`)
+    return
+  }
+  for (const name of schema.required ?? []) {
+    if (!Object.hasOwn(value, name) || value[name] === undefined) {
+      fail(issues, [...path, name], "required property is missing")
+    }
+  }
+  for (const [name, item] of Object.entries(value)) {
+    if (item === undefined) continue
+    if (schema.properties && Object.hasOwn(schema.properties, name)) {
+      validateValue(schema.properties[name], item, [...path, name], issues)
+      continue
+    }
+    if (schema.additionalProperties === true) continue
+    if (isRecord(schema.additionalProperties)) {
+      validateValue(schema.additionalProperties, item, [...path, name], issues)
+      continue
+    }
+    // `false` or absent (with `properties`) is strict.
+    fail(issues, [...path, name], "unknown property")
+  }
+}
+
+function validateArrayValue(schema, value, path, issues) {
+  if (!Array.isArray(value)) {
+    fail(issues, path, `expected array, received ${describe(value)}`)
+    return
+  }
+  if (schema.minItems !== undefined && value.length < schema.minItems) {
+    fail(issues, path, `must contain at least ${schema.minItems} item(s)`)
+  }
+  if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+    fail(issues, path, `must contain at most ${schema.maxItems} item(s)`)
+  }
+  if (schema.uniqueItems === true) {
+    const seen = new Set()
+    for (const item of value) {
+      const key = JSON.stringify(item)
+      if (seen.has(key)) fail(issues, path, "items must be unique")
+      seen.add(key)
+    }
+  }
+  if (schema.items !== undefined) {
+    value.forEach((item, index) => validateValue(schema.items, item, [...path, index], issues))
+  }
+}
+
+function validateStringValue(schema, value, path, issues) {
+  if (typeof value !== "string") {
+    fail(issues, path, `expected string, received ${describe(value)}`)
+    return
+  }
+  const length = [...value].length
+  if (schema.minLength !== undefined && length < schema.minLength) {
+    fail(issues, path, `must be at least ${schema.minLength} character(s)`)
+  }
+  if (schema.maxLength !== undefined && length > schema.maxLength) {
+    fail(issues, path, `must be at most ${schema.maxLength} character(s)`)
+  }
+  if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
+    fail(issues, path, `must match pattern ${schema.pattern}`)
+  }
+}
+
+function validateNumberValue(schema, value, path, issues) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    fail(issues, path, `expected ${schema.type}, received ${describe(value)}`)
+    return
+  }
+  if (schema.type === "integer" && !Number.isInteger(value)) {
+    fail(issues, path, "expected integer")
+    return
+  }
+  if (schema.minimum !== undefined && value < schema.minimum) fail(issues, path, `must be >= ${schema.minimum}`)
+  if (schema.maximum !== undefined && value > schema.maximum) fail(issues, path, `must be <= ${schema.maximum}`)
+  if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) {
+    fail(issues, path, `must be > ${schema.exclusiveMinimum}`)
+  }
+  if (schema.exclusiveMaximum !== undefined && value >= schema.exclusiveMaximum) {
+    fail(issues, path, `must be < ${schema.exclusiveMaximum}`)
+  }
+}
+
 /** Validate `value` against the supported schema subset, appending issues. */
 function validateValue(schema, value, path, issues) {
   // `undefined` is not JSON. Below the root it marks an absent optional
@@ -189,7 +316,6 @@ function validateValue(schema, value, path, issues) {
     if (path.length === 0) fail(issues, path, "expected object, received undefined")
     return
   }
-
   if (schema.enum !== undefined && !schema.enum.some((candidate) => sameValue(candidate, value))) {
     fail(issues, path, `must be one of ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`)
     return
@@ -198,137 +324,28 @@ function validateValue(schema, value, path, issues) {
     fail(issues, path, `must equal ${JSON.stringify(schema.const)}`)
     return
   }
-  if (schema.anyOf !== undefined) {
-    const branchFailures = []
-    const matches = schema.anyOf.some((child, index) => {
-      const nested = []
-      validateValue(child, value, path, nested)
-      if (nested.length === 0) return true
-      const label = child.title || child.type || `branch[${index}]`
-      // Name every failing field in the branch (up to 4), not just the first:
-      // a conditional schema such as teamwork_plan's plan/follow-up pair must
-      // tell the caller that BOTH topology and tasks are missing.
-      const detail = nested
-        .slice(0, 4)
-        .map((issue) => {
-          const relPath = issue.path.slice(path.length)
-          const loc = relPath.length > 0 ? `${pathText(relPath)}: ` : ""
-          return `${loc}${issue.message}`
-        })
-        .join(", ")
-      const more = nested.length > 4 ? `, ...and ${nested.length - 4} more` : ""
-      branchFailures.push(`branch ${index} (${label}): ${detail}${more}`)
-      return false
-    })
-    if (!matches) {
-      const detail = branchFailures.slice(0, 4).join("; ")
-      const more = branchFailures.length > 4 ? `; ...and ${branchFailures.length - 4} more branch(es)` : ""
-      fail(issues, path, `must match one of the allowed shapes (${detail}${more})`)
-      return
-    }
-  }
+  if (schema.anyOf !== undefined && !validateAnyOf(schema, value, path, issues)) return
 
   switch (schema.type) {
-    case "object": {
-      if (!isRecord(value)) {
-        fail(issues, path, `expected object, received ${describe(value)}`)
-        return
-      }
-      for (const name of schema.required ?? []) {
-        if (!Object.hasOwn(value, name) || value[name] === undefined) {
-          fail(issues, [...path, name], "required property is missing")
-        }
-      }
-      for (const [name, item] of Object.entries(value)) {
-        if (item === undefined) continue
-        const declared = schema.properties && Object.hasOwn(schema.properties, name)
-        if (declared) {
-          validateValue(schema.properties[name], item, [...path, name], issues)
-          continue
-        }
-        if (schema.additionalProperties === true) continue
-        if (isRecord(schema.additionalProperties)) {
-          validateValue(schema.additionalProperties, item, [...path, name], issues)
-          continue
-        }
-        // `false` or absent (with `properties`) is strict.
-        fail(issues, [...path, name], "unknown property")
-      }
+    case "object":
+      validateObjectValue(schema, value, path, issues)
       return
-    }
-    case "array": {
-      if (!Array.isArray(value)) {
-        fail(issues, path, `expected array, received ${describe(value)}`)
-        return
-      }
-      if (schema.minItems !== undefined && value.length < schema.minItems) {
-        fail(issues, path, `must contain at least ${schema.minItems} item(s)`)
-      }
-      if (schema.maxItems !== undefined && value.length > schema.maxItems) {
-        fail(issues, path, `must contain at most ${schema.maxItems} item(s)`)
-      }
-      if (schema.uniqueItems === true) {
-        const seen = new Set()
-        for (const item of value) {
-          const key = JSON.stringify(item)
-          if (seen.has(key)) fail(issues, path, "items must be unique")
-          seen.add(key)
-        }
-      }
-      if (schema.items !== undefined) {
-        value.forEach((item, index) => validateValue(schema.items, item, [...path, index], issues))
-      }
+    case "array":
+      validateArrayValue(schema, value, path, issues)
       return
-    }
-    case "string": {
-      if (typeof value !== "string") {
-        fail(issues, path, `expected string, received ${describe(value)}`)
-        return
-      }
-      const length = [...value].length
-      if (schema.minLength !== undefined && length < schema.minLength) {
-        fail(issues, path, `must be at least ${schema.minLength} character(s)`)
-      }
-      if (schema.maxLength !== undefined && length > schema.maxLength) {
-        fail(issues, path, `must be at most ${schema.maxLength} character(s)`)
-      }
-      if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
-        fail(issues, path, `must match pattern ${schema.pattern}`)
-      }
+    case "string":
+      validateStringValue(schema, value, path, issues)
       return
-    }
     case "number":
-    case "integer": {
-      if (typeof value !== "number" || !Number.isFinite(value)) {
-        fail(issues, path, `expected ${schema.type}, received ${describe(value)}`)
-        return
-      }
-      if (schema.type === "integer" && !Number.isInteger(value)) {
-        fail(issues, path, "expected integer")
-        return
-      }
-      if (schema.minimum !== undefined && value < schema.minimum) {
-        fail(issues, path, `must be >= ${schema.minimum}`)
-      }
-      if (schema.maximum !== undefined && value > schema.maximum) {
-        fail(issues, path, `must be <= ${schema.maximum}`)
-      }
-      if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) {
-        fail(issues, path, `must be > ${schema.exclusiveMinimum}`)
-      }
-      if (schema.exclusiveMaximum !== undefined && value >= schema.exclusiveMaximum) {
-        fail(issues, path, `must be < ${schema.exclusiveMaximum}`)
-      }
+    case "integer":
+      validateNumberValue(schema, value, path, issues)
       return
-    }
-    case "boolean": {
+    case "boolean":
       if (typeof value !== "boolean") fail(issues, path, `expected boolean, received ${describe(value)}`)
       return
-    }
-    case "null": {
+    case "null":
       if (value !== null) fail(issues, path, `expected null, received ${describe(value)}`)
       return
-    }
     default:
       return
   }

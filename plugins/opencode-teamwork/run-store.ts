@@ -469,6 +469,19 @@ export function formatAttachedInputsBlock(inputs: readonly AttachedInput[]): str
   return `\n\n## Attached Inputs\n\n${rows.join("\n")}`
 }
 
+function handleLockContention(lockPath: string, deadline: number): void {
+  const st = lstatOrNull(lockPath)
+  if (st?.isSymbolicLink()) throw new Error("run-store: refused symlinked request lock")
+  if (st && Date.now() - st.mtimeMs > 10_000) {
+    try {
+      rmSync(lockPath, { force: true })
+      return
+    } catch {}
+  }
+  if (Date.now() >= deadline) throw new Error("run-store: timed out waiting for request lock")
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+}
+
 function acquireRequestLock(lockPath: string): void {
   const deadline = Date.now() + 2000
   while (true) {
@@ -478,16 +491,7 @@ function acquireRequestLock(lockPath: string): void {
       return
     } catch (err: any) {
       if (err?.code !== "EEXIST") throw err
-      const st = lstatOrNull(lockPath)
-      if (st?.isSymbolicLink()) throw new Error("run-store: refused symlinked request lock")
-      if (st && Date.now() - st.mtimeMs > 10_000) {
-        try {
-          rmSync(lockPath, { force: true })
-          continue
-        } catch {}
-      }
-      if (Date.now() >= deadline) throw new Error("run-store: timed out waiting for request lock")
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      handleLockContention(lockPath, deadline)
     }
   }
 }
