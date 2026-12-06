@@ -355,10 +355,12 @@ try {
     process.env.OPENCODE_DB = join(base, "does-not-exist.db")
     const tools = buildTools(offlineCtx)
     const runId = await initRun(tools, "addUsd validation fixture")
-    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-      const res = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: bad }, { sessionID: ROOT })
-      assert(res.content.startsWith("Error:"), `addUsd ${String(bad)} must be refused: ${res.content}`)
-    }
+    await Promise.all(
+      [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].map(async (bad) => {
+        const res = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: bad }, { sessionID: ROOT })
+        assert(res.content.startsWith("Error:"), `addUsd ${String(bad)} must be refused: ${res.content}`)
+      }),
+    )
     const tooBig = await tools.teamwork_cost.execute({ action: "report", runId, addUsd: 1e12 }, { sessionID: ROOT })
     assert(tooBig.content.startsWith("Error:"), `an overflowing addUsd must be refused: ${tooBig.content}`)
 

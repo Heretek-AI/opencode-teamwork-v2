@@ -276,11 +276,13 @@ export async function readSessionTreeUsage(
   }
 
   // 3. ctx.session.get single-session fallback
-  const fallback: SessionUsageItem[] = []
-  for (const id of safeIds) {
-    const usage = await readSessionUsage(ctx, id)
-    if (usage) fallback.push({ id, cost: usage.cost, tokens: usage.tokens })
-  }
+  const rawFallbacks = await Promise.all(
+    safeIds.map(async (id) => {
+      const usage = await readSessionUsage(ctx, id)
+      return usage ? { id, cost: usage.cost, tokens: usage.tokens } : undefined
+    }),
+  )
+  const fallback: SessionUsageItem[] = rawFallbacks.filter((x): x is SessionUsageItem => x !== undefined)
   if (fallback.length > 0) return { sessions: dedupeSessions(fallback), source: `opencode session ${safeIds[0]}` }
   return undefined
 }

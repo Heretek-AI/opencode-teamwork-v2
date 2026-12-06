@@ -66,6 +66,12 @@ function compareLex(a, b) {
   return 0
 }
 
+async function runSequential(items, fn, index = 0) {
+  if (index >= items.length) return
+  await fn(items[index], index)
+  return runSequential(items, fn, index + 1)
+}
+
 /** Relative paths of every entry under `dir` (files and dirs), sorted. */
 function listTree(dir) {
   const out = []
@@ -639,11 +645,14 @@ try {
       return ev
     }
     assert.ok(ALL_LEAF_ROLES.includes("optimizer-evaluator"), "ALL_LEAF_ROLES must include optimizer-evaluator")
-    for (const leaf of ["implementer", "test-writer", "doc-synthesizer", "optimizer-bootstrapper", "optimizer-worker", "proof-worker"]) {
-      assert.ok(ALL_LEAF_ROLES.includes(leaf), `${leaf} must be in ALL_LEAF_ROLES`)
-      const ev = await evaluate(`team/${leaf}`, "subagent", [])
-      assert.equal(ev.effect, "deny", `${leaf} subagent must be denied in code`)
-    }
+    await runSequential(
+      ["implementer", "test-writer", "doc-synthesizer", "optimizer-bootstrapper", "optimizer-worker", "proof-worker"],
+      async (leaf) => {
+        assert.ok(ALL_LEAF_ROLES.includes(leaf), `${leaf} must be in ALL_LEAF_ROLES`)
+        const ev = await evaluate(`team/${leaf}`, "subagent", [])
+        assert.equal(ev.effect, "deny", `${leaf} subagent must be denied in code`)
+      },
+    )
     const evalDeny = await evaluate("team/optimizer-evaluator", "edit", [join(root, "src", "x.ts")])
     assert.equal(evalDeny.effect, "deny", "optimizer-evaluator edit must be denied in code")
     const evalSub = await evaluate("team/optimizer-evaluator", "subagent", [])
@@ -778,10 +787,10 @@ try {
       "SPEC.md",
       "../SPEC.md",
     ]
-    for (const raw of bads) {
+    await runSequential(bads, async (raw) => {
       const ev = await evaluate("edit", [raw])
       assert.equal(ev.effect, "deny", `expected deny for raw resource ${JSON.stringify(raw)}`)
-    }
+    })
   })
 
   await runCase("spec-only edit denies a symlinked active run dir", async () => {
@@ -869,16 +878,16 @@ try {
       return ev
     }
 
-    for (const name of SPEC_ONLY_FILES) {
+    await runSequential(SPEC_ONLY_FILES, async (name) => {
       const missing = await evaluate([join(ref.runDir, name)])
       assert.notEqual(missing.effect, "deny", `missing ${name} must be allowed`)
-    }
+    })
 
     for (const name of SPEC_ONLY_FILES) writeFileSync(join(ref.runDir, name), `${name}\n`)
-    for (const name of SPEC_ONLY_FILES) {
+    await runSequential(SPEC_ONLY_FILES, async (name) => {
       const present = await evaluate([join(ref.runDir, name)])
       assert.notEqual(present.effect, "deny", `existing regular ${name} must be allowed`)
-    }
+    })
   })
 
   await runCase("spec-only edit denies a hardlinked final target (nlink > 1)", async () => {
