@@ -473,7 +473,7 @@ function resolveOptionalRun(
 export function registerCostTool(editor: any, deps: { root: string; ctx?: any }): void {
   editor.add({
     name: "cost",
-    options: { namespace: "teamwork", codemode: false },
+    options: { namespace: "teamwork", codemode: { pinned: true } },
     description:
       "Report real spend (and optionally the budget) across an OpenCode session tree, read from the OpenCode database resolved via OPENCODE_DB / OPENCODE_CHANNEL. Falls back to a persisted manual addUsd when no database or client cost is available. Manual addUsd is additive but NOT compare-and-swap: two concurrent calls read the same base and the last writer wins, so concurrent addUsd calls can lose an increment.",
     input: strictInput({

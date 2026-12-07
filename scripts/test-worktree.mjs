@@ -718,6 +718,81 @@ try {
     assert(res.content.includes("Budget: $20"), `the default budget must be used: ${res.content}`)
   })
 
+  await runCase("worktree setup applies declarative .opencode/teamwork-worktree.json safely and idempotently", async () => {
+    const bootRepo = join(base, "boot-repo")
+    mkdirSync(join(bootRepo, ".opencode"), { recursive: true })
+    mkdirSync(join(bootRepo, "assets"), { recursive: true })
+    mkdirSync(join(bootRepo, "cache"), { recursive: true })
+    writeFileSync(join(bootRepo, "README.md"), "boot\n")
+    writeFileSync(join(bootRepo, "assets", "sprite.txt"), "sprite\n")
+    writeFileSync(join(bootRepo, "cache", "meta.txt"), "meta\n")
+    git(bootRepo, ["init"])
+    git(bootRepo, ["config", "user.email", "test@example.com"])
+    git(bootRepo, ["config", "user.name", "Test"])
+    git(bootRepo, ["add", "README.md"])
+    git(bootRepo, ["commit", "-m", "init"])
+
+    const outsideSecret = join(base, "outside-secret.txt")
+    writeFileSync(outsideSecret, "secret\n")
+    symlinkSync(outsideSecret, join(bootRepo, "escaped-link.txt"))
+
+    writeFileSync(
+      join(bootRepo, ".opencode", "teamwork-worktree.json"),
+      JSON.stringify({
+        symlinks: ["assets", "../evil", "escaped-link.txt"],
+        copies: ["cache"],
+      }),
+    )
+
+    const ref = createRun(bootRepo, "bootstrap test")
+    const tools = {}
+    const editor = { add: (tool) => registerTool(tools, tool) }
+    registerWorktreeTool(editor, { root: bootRepo })
+
+    const res = await tools.teamwork_worktree.execute({
+      action: "setup",
+      runId: ref.runId,
+      role: "worker",
+      taskId: "boot1",
+    })
+    assert(res.content.includes("Bootstrap: 2 applied"), res.content)
+    assert(res.content.includes("refused invalid symlinks path: ../evil"), res.content)
+    assert(res.content.includes("escapes repository root"), res.content)
+
+    const wtDir = join(teamworkWorktreesDir(), ref.runId, "boot1")
+    assert.equal(readFileSync(join(wtDir, "assets", "sprite.txt"), "utf8"), "sprite\n")
+    assert.equal(readFileSync(join(wtDir, "cache", "meta.txt"), "utf8"), "meta\n")
+    assert(!existsSync(join(wtDir, "escaped-link.txt")))
+
+    // Re-running setup is idempotent
+    const res2 = await tools.teamwork_worktree.execute({
+      action: "setup",
+      runId: ref.runId,
+      role: "worker",
+      taskId: "boot1",
+    })
+    assert(res2.content.includes("Bootstrap: 0 applied, 2 existing"), res2.content)
+
+    // Nested symlink pointing outside repoRoot inside a copies directory is refused
+    mkdirSync(join(bootRepo, "badcopy"), { recursive: true })
+    symlinkSync(outsideSecret, join(bootRepo, "badcopy", "leak.txt"))
+    writeFileSync(
+      join(bootRepo, ".opencode", "teamwork-worktree.json"),
+      JSON.stringify({ copies: ["badcopy", "cache"] }),
+    )
+    const res3 = await tools.teamwork_worktree.execute({
+      action: "setup",
+      runId: ref.runId,
+      role: "worker",
+      taskId: "boot2",
+    })
+    assert(res3.content.includes("nested symlink resolves outside repository root"), res3.content)
+    assert(res3.content.includes("Bootstrap: 1 applied"), res3.content)
+    const wtDir2 = join(teamworkWorktreesDir(), ref.runId, "boot2")
+    assert(!existsSync(join(wtDir2, "badcopy")))
+    assert.equal(readFileSync(join(wtDir2, "cache", "meta.txt"), "utf8"), "meta\n")
+  })
+
   if (failed > 0) {
     console.error(`\n✗ test-worktree: ${failed} failed, ${passed} passed`)
     process.exitCode = 1

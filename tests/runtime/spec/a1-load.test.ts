@@ -27,13 +27,31 @@ for (const mode of ["memory", "directory"] as const) {
       expect(loaded.capture.app.name).toBe("opencode-l1")
       expect(loaded.capture.app.channel).toBe("unknown")
 
-      // Exactly the 4 gap-bridge tools, no v0.x leftovers.
+      // Exactly the 4 gap-bridge tools, no v0.x leftovers, and pinned in Code Mode when active.
       const tools = await openLocationTools(loaded, project.root)
-      const teamworkIds = tools.list
-        .map((tool: any) => String(tool.id))
-        .filter((id: string) => id.startsWith("teamwork_"))
-        .sort()
+      const teamworkTools = tools.list.filter((tool: any) => String(tool.id).startsWith("teamwork_"))
+      const teamworkIds = teamworkTools.map((tool: any) => String(tool.id)).sort()
       expect(teamworkIds).toEqual(EXPECTED_TOOLS)
+      for (const tool of teamworkTools) {
+        expect(tool.options?.codemode).toEqual({ pinned: true })
+      }
+      if (tools.snapshot.codeModeCatalog) {
+        const ns = (tools.snapshot.codeModeCatalog.tools ?? []).find(
+          (entry: any) => entry?.type === "namespace" && entry?.name === "teamwork",
+        )
+        expect(ns).toBeDefined()
+        const catalogNames = (ns.tools ?? []).map((t: any) => t.name).sort()
+        expect(catalogNames).toEqual(["cost", "peer", "run", "worktree"])
+        for (const entry of ns.tools ?? []) {
+          expect(entry.pinned).toBe(true)
+        }
+      } else {
+        const directNames = (tools.snapshot.definitions ?? [])
+          .map((def: any) => def?.name)
+          .filter((name: string) => typeof name === "string" && name.startsWith("teamwork_"))
+          .sort()
+        expect(directNames).toEqual(EXPECTED_TOOLS)
+      }
 
       // The one slash command.
       const commands = await loaded.capture.listCommands()

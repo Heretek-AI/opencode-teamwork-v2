@@ -353,7 +353,7 @@ All ten rows are fixed in the shipped tree:
 
 | # | Current state | Guard |
 | --- | --- | --- |
-| 1, 2 | Every `editor.add` passes `options: { namespace: "teamwork", codemode: false }`; effective ids are `teamwork_*` and the tools stay direct. | `scripts/test-catalog.mjs` (26 ids, options, `strictInput`, prompt tokens); `tests/runtime/spec/a2-catalog.test.ts` against the real host |
+| 1, 2 | Every `editor.add` passes `options: { namespace: "teamwork", codemode: { pinned: true } }`; effective ids are `teamwork_*` (and pinned `teamwork.*` in Code Mode `search()`). | `scripts/test-catalog.mjs` (4 ids, options, `strictInput`, prompt tokens); `tests/runtime/spec/a1-load.test.ts` against the real host |
 | 3 | The merge-conflict return carries `content` and `mergeOutput`; it no longer sets an undeclared `output` key (merge-conflict branch in `tools.ts`). | The merge-conflict case in `scripts/test-engine.mjs` |
 | 4 | Database resolution honors `OPENCODE_DB`, then channel-specific `opencode-<channel>.db`, then `opencode.db`; service lookup follows the same channel names (`tools.ts:312-347`). | `scripts/test-cost.mjs` |
 | 5 | The session-tree walk follows `cursor.next` with a bounded loop (`tools.ts:435-465`). | The paginated child-list case in `scripts/test-engine.mjs` |
@@ -486,7 +486,7 @@ large generated blob:
 
 - `scripts/test-catalog.mjs` (L0) registers the real tools through the same
   effective-name shim and asserts the exact 26 `teamwork_*` ids, the
-  `{ namespace: "teamwork", codemode: false }` options, the `strictInput`
+  `{ namespace: "teamwork", codemode: { pinned: true } }` options, the `strictInput`
   wrapper, the supported JSON-Schema keyword set, and that every tool token in
   the shipped prompts resolves to a registered id.
 - `tests/runtime/spec/a2-catalog.test.ts` (L1) repeats the id/options contract

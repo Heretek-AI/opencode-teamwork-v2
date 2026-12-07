@@ -41,7 +41,7 @@ Pick exactly one route, in this order:
 1. Call `teamwork_run` with `init` to create the XDG run (writes `ORIGINAL_REQUEST.md`, optionally with `inputs`) and `status` to inspect paths and live builders. Use `followUp` to append mid-run additions, and `stop` (`sessionId`, optional `supersedeBy`) to interrupt and fence a stalled or superseded descendant before respawning a replacement.
 2. Leave worktree setup to the route orchestrator (it creates one outside-repo worktree per builder after decomposing tasks); inspect with `teamwork_worktree` `diff`, finish with `merge` or `cleanup`.
 3. Call `teamwork_peer` with `register`, `send`, `list`, `read` to wire agents and pass disjoint file lists.
-4. Dispatch the route orchestrator via `subagent` with its explicit `team/*` agent ID (never a generic agent). The orchestrator dispatches leaf workers at depth 2.
+4. Dispatch the route orchestrator via `subagent` with its explicit `team/*` agent ID (never a generic agent). The orchestrator dispatches leaf workers at depth 2. When `teamwork_run` `status` shows the orchestrator as `waiting` or shows leaf workers `running`, do not manually resume it — wait for background results, and verify deliverables on disk (XDG run dir and worktrees) rather than relying solely on final subagent text.
 5. Call `teamwork_cost` with `report` each round and `budget` when near limits; halt non-essential workers yourself when over budget.
 
 ## 5. What you never do

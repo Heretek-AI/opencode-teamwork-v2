@@ -34,8 +34,8 @@ Sentinel (depth 0)
   the XDG store), `teamwork_peer` (peer messaging), `teamwork_worktree` (git
   worktree setup/diff/merge/cleanup) and `teamwork_cost` (spend reporting).
   Every registration passes
-  `options: { namespace: "teamwork", codemode: false }`; the model-facing id is
-  `teamwork_<name>`.
+  `options: { namespace: "teamwork", codemode: { pinned: true } }`; the model-facing id is
+  `teamwork_<name>` (and `teamwork.<name>` in Code Mode).
 - **XDG run store.** All run artifacts live outside the target repository at
   `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/`
   (`plugins/opencode-teamwork/run-store.ts`, mirrored for plain Node in
@@ -63,8 +63,8 @@ These are not style preferences; breaking them breaks the product.
    `package.json` carries an optional peer `@opencode/plugin: ^2.4`; `setup`
    warns on a non-2.4 `ctx.app.version`.
 2. **Tools register under effective names.** Every `editor.add` must pass
-   `options: { namespace: "teamwork", codemode: false }`. The model-facing id is
-   `teamwork_<name>`; `editor.namespace()` alone is catalog metadata and does not
+   `options: { namespace: "teamwork", codemode: { pinned: true } }`. The model-facing id is
+   `teamwork_<name>` (and `teamwork.<name>` in Code Mode); `editor.namespace()` alone is catalog metadata and does not
    prefix anything. Prompts and commands must reference the same names.
    `scripts/test-catalog.mjs` fails on a bare registration or an unresolved token.
 3. **No `output` key without an output schema.** OpenCode only surfaces
