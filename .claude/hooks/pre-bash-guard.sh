@@ -26,7 +26,7 @@ cmd="$(extract_command)" || {
   exit 2
 }
 
-[[ -z "$cmd" ]] && exit 0
+[ -z "$cmd" ] && exit 0
 
 block() {
   echo "BLOCKED by Heretek-AI pre-bash-guard: $1" >&2
@@ -39,14 +39,13 @@ if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])rm[[:space:]]+-[A-Za-z]*([rR
   block "Destructive 'rm -rf' targeting root, home, current/parent directory, or wildcard is prohibited."
 fi
 
-# 2. Force-pushing to git (allow --force-with-lease on non-default branches only)
+# 2. Force-pushing or pushing directly to default branches (allow --force-with-lease on feature branches only)
 if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+push([[:space:]]|$)'; then
   if printf '%s' "$cmd" | grep -Eq '([[:space:]]|^)(--force|-f)([[:space:]]|$)'; then
     block "Force-pushing with 'git push --force' / '-f' is prohibited. Use '--force-with-lease' on a feature branch."
   fi
-  if printf '%s' "$cmd" | grep -Eq -- '--force-with-lease' &&
-    printf '%s' "$cmd" | grep -Eq '([[:space:]])(main|master)([[:space:]]|$)'; then
-    block "Force-pushing to 'main' or 'master' is prohibited."
+  if printf '%s' "$cmd" | grep -Eq '(^|[[:space:]])(origin[[:space:]]+)?([^[:space:]:]+:)?(refs/heads/)?(main|master)([[:space:]]|$)'; then
+    block "Pushing directly to 'main' or 'master' is prohibited. Push a topic branch and open a pull request."
   fi
 fi
 
@@ -59,8 +58,22 @@ if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+clean[[:space
 fi
 
 # 4. Bypassing git/lefthook quality gates
-if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+(commit|push|merge)([[:space:]].*)?[[:space:]]--no-verify([[:space:]]|$)'; then
+if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+(commit|push|merge|rebase|cherry-pick)([[:space:]].*)?[[:space:]]--no-verify([[:space:]]|$)'; then
   block "Bypassing git/Lefthook checks with '--no-verify' is prohibited."
+fi
+if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])(LEFTHOOK=0|LEFTHOOK_EXCLUDE=)'; then
+  block "Bypassing Lefthook with 'LEFTHOOK=0' or 'LEFTHOOK_EXCLUDE=' is prohibited. Fix the underlying lint/test failure instead."
+fi
+if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+.*-c[[:space:]]+core\.hooksPath='; then
+  block "Overriding 'core.hooksPath' to bypass repository git hooks is prohibited."
+fi
+
+# 4b. Broad git staging and ephemeral /tmp worktrees
+if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+add[[:space:]]+(-[A-Za-z]*A|--all|\.[[:space:]]*$|\.[[:space:]]*[;&|])'; then
+  block "Broad staging ('git add -A' / '--all' / '.') is prohibited. Stage explicit repo-relative file paths instead."
+fi
+if printf '%s' "$cmd" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+worktree[[:space:]]+add([[:space:]]+[^;&|]+)*[[:space:]]+(/tmp|/var/tmp)(/|[[:space:]]|$)'; then
+  block "Creating git worktrees inside '/tmp' or '/var/tmp' risks losing work across reboots. Use a persistent sibling worktree directory."
 fi
 
 # 5. Unsafe permissions or remote-pipe shell execution

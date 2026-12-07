@@ -97,6 +97,25 @@ pre-commit:
         fi
         rumdl check --fix {staged_files}
 
+    - name: agent-config-agnix
+      glob: "{AGENTS.md,CLAUDE.md,GEMINI.md,**/SKILL.md,.claude/settings*.json}"
+      run: |
+        if command -v agnix >/dev/null 2>&1; then
+          cmd="agnix"
+        elif command -v uvx >/dev/null 2>&1; then
+          cmd="uvx --no-build agnix@0.65.1"
+        else
+          echo "WARN: agnix/uvx not installed; skipping agent config lint."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        # Advisory by default. Set AGNIX_BLOCKING=1 to ratchet to a hard gate.
+        if [ "${AGNIX_BLOCKING:-0}" = "1" ]; then
+          $cmd {staged_files}
+        else
+          $cmd {staged_files} || echo "WARN: agnix reported agent-config findings (advisory)."
+        fi
+
     - name: shellcheck
       glob: "*.sh"
       run: |
