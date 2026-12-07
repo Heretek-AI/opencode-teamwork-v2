@@ -50,9 +50,11 @@ reason.
 4. **Re-run to zero.** Repeat step 1 until the stderr count reads
    `unresolved_threads=0`.
 
-5. **Wait for the incremental OCR re-run and re-check.** Pushing fixes
-   triggers OCR again in incremental mode, which may post new threads. Run
-   step 1 once more after the re-run finishes.
+5. **Wait for all asynchronous review waves and re-check.** Pushing fixes
+   triggers OCR again in incremental mode, and companion bots (CodeRabbit,
+   Sourcery, CodeQL) may post new threads after initial CI checks turn green.
+   Re-run step 1 once all review checks settle, and repeat until
+   `unresolved_threads=0` holds after the final push.
 
 ## Gotchas
 
