@@ -613,7 +613,11 @@ function updateTrackedStatusOnIdle(tracked: TrackedSubagent | undefined, hasBack
   if (!tracked) return
   tracked.lastActivityAt = Date.now()
   if (tracked.status !== "running" && tracked.status !== "stop-requested" && tracked.status !== "waiting") return
-  tracked.status = tracked.stopRequestedAt ? "cancelled" : hasBackground ? "waiting" : "idle"
+  if (tracked.stopRequestedAt) {
+    tracked.status = "cancelled"
+    return
+  }
+  tracked.status = hasBackground ? "waiting" : "idle"
 }
 
 async function handleIdleHook(
