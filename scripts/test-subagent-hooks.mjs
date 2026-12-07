@@ -788,7 +788,7 @@ try {
 
   await runCase("totalIdleNudges lifetime cap holds across edit streak resets and idle parent becomes waiting", async () => {
     const { mock, map } = await setupImplementerCase("run-lifetime-cap", "ses-impl-cap")
-    for (let i = 0; i < MAX_TOTAL_IDLE_NUDGES; i += 1) {
+    await runSequential(Array.from({ length: MAX_TOTAL_IDLE_NUDGES }), async (_, i) => {
       await mock.emitToolAfter({
         tool: "edit",
         id: `call-edit-cap-${i}`,
@@ -798,7 +798,7 @@ try {
         result: { content: "edited" },
       })
       await mock.emitIdle({ sessionID: "ses-impl-cap", background: [] })
-    }
+    })
     assert.equal(mock.syntheticCalls.length, MAX_TOTAL_IDLE_NUDGES)
 
     // Edit-only progress resets idleNudges streak, but lifetime cap still blocks a 4th nudge
