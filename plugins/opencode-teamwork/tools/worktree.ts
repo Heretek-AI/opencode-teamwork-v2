@@ -398,7 +398,8 @@ function formatBootstrapSummary(result: { applied: number; skipped: number; warn
     parts.push(`Bootstrap: ${result.applied} applied, ${result.skipped} existing`)
   }
   if (result.warnings.length > 0) {
-    parts.push(`Bootstrap warnings:\n${result.warnings.map((w) => `  - ${w}`).join("\n")}`)
+    const warningLines = result.warnings.map((w) => `  - ${w}`).join("\n")
+    parts.push(`Bootstrap warnings:\n${warningLines}`)
   }
   return `\n${parts.join("\n")}`
 }
@@ -533,6 +534,28 @@ function checkDestAncestors(worktreeTarget: string, rel: string): string | undef
   return undefined
 }
 
+function checkExistingBootstrapDest(
+  kind: "symlink" | "copy",
+  rel: string,
+  realSrc: string,
+  dest: string,
+): { exists: boolean; skipped?: boolean; warning?: string } {
+  let existingStat: ReturnType<typeof lstatSync>
+  try {
+    existingStat = lstatSync(dest)
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { exists: false }
+    return { exists: true, warning: `refused bootstrap destination "${rel}": stat failed` }
+  }
+  if (kind === "symlink" && existingStat.isSymbolicLink()) {
+    try {
+      if (samePath(readlinkSync(dest), realSrc)) return { exists: true, skipped: true }
+    } catch { /* fall through */ }
+  }
+  if (kind === "copy") return { exists: true, skipped: true }
+  return { exists: true, warning: `skipped bootstrap ${kind} "${rel}": destination already exists` }
+}
+
 function applySingleBootstrapEntry(
   kind: "symlink" | "copy",
   rel: string,
@@ -551,22 +574,8 @@ function applySingleBootstrapEntry(
     return { warning: `refused bootstrap destination "${rel}": escapes worktree` }
   }
 
-  let existingStat: ReturnType<typeof lstatSync> | undefined
-  try {
-    existingStat = lstatSync(dest)
-  } catch (err: any) {
-    if (err?.code !== "ENOENT") return { warning: `refused bootstrap destination "${rel}": stat failed` }
-  }
-
-  if (existingStat) {
-    if (kind === "symlink" && existingStat.isSymbolicLink()) {
-      try {
-        if (samePath(readlinkSync(dest), src.realSrc)) return { skipped: true }
-      } catch { /* fall through */ }
-    }
-    if (kind === "copy") return { skipped: true }
-    return { warning: `skipped bootstrap ${kind} "${rel}": destination already exists` }
-  }
+  const existing = checkExistingBootstrapDest(kind, rel, src.realSrc, dest)
+  if (existing.exists) return { skipped: existing.skipped, warning: existing.warning }
 
   mkdirSync(dirname(dest), { recursive: true })
   if (kind === "symlink") {

@@ -262,9 +262,10 @@ function formatTracked(entries: TrackedSubagentState[]): string {
     const status = entry.status ? clean(entry.status, 32) : "unknown"
     const session = entry.sessionId ? clean(entry.sessionId, 64) : entry.id
     const when = entry.updatedAt ? ` @ ${clean(entry.updatedAt, 32)}` : ""
+    const childNoun = entry.activeChildren === 1 ? "child" : "children"
     const waitingDetail =
       status === "waiting" && typeof entry.activeChildren === "number" && entry.activeChildren > 0
-        ? ` (${entry.activeChildren} active ${entry.activeChildren === 1 ? "child" : "children"})`
+        ? ` (${entry.activeChildren} active ${childNoun})`
         : ""
     const note =
       (status === "idle" || status === "completed") &&

@@ -321,6 +321,19 @@ function markParentArtifactWrite(parentSessionID: string | undefined): void {
   }
 }
 
+function updateProgressCounters(tracked: TrackedSubagent, tool: string, realProgress: boolean, peerSend: boolean): void {
+  if (realProgress) {
+    tracked.noopStreak = 0
+    // Only reset idleNudges on actual file edits or peer completion reports,
+    // not on read-only checks or shell verification commands.
+    if (tool === "edit" || tool === "write" || peerSend) {
+      tracked.idleNudges = 0
+    }
+  }
+  if (tool === "edit" || tool === "write") tracked.hadCodeOrFileEdit = true
+  if (peerSend) tracked.reportedPeerSend = true
+}
+
 function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
   if (!sessionID) return
   const tracked = trackedSubagents.get(sessionID)
@@ -339,16 +352,7 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
   const realProgress = isRealToolProgress(event)
   const tool = typeof event.tool === "string" ? event.tool : ""
   const peerSend = tool === "teamwork_peer" && isSuccessfulPeerSend(event)
-  if (realProgress) {
-    tracked.noopStreak = 0
-    // Only reset idleNudges on actual file edits or peer completion reports,
-    // not on read-only checks or shell verification commands.
-    if (tool === "edit" || tool === "write" || peerSend) {
-      tracked.idleNudges = 0
-    }
-  }
-  if (tool === "edit" || tool === "write") tracked.hadCodeOrFileEdit = true
-  if (peerSend) tracked.reportedPeerSend = true
+  updateProgressCounters(tracked, tool, realProgress, peerSend)
 
   if (realProgress && isArtifactModifyingTool(tool, event)) {
     tracked.stalled = false
@@ -605,6 +609,13 @@ function hasActiveTrackedChildren(parentSessionID: string): boolean {
   return false
 }
 
+function updateTrackedStatusOnIdle(tracked: TrackedSubagent | undefined, hasBackground: boolean): void {
+  if (!tracked) return
+  tracked.lastActivityAt = Date.now()
+  if (tracked.status !== "running" && tracked.status !== "stop-requested" && tracked.status !== "waiting") return
+  tracked.status = tracked.stopRequestedAt ? "cancelled" : hasBackground ? "waiting" : "idle"
+}
+
 async function handleIdleHook(
   event: any,
   ctx: any,
@@ -622,16 +633,7 @@ async function handleIdleHook(
 
   // Update tracked status before returning for background work so parents
   // awaiting live children are marked "waiting" rather than "idle"/"running".
-  if (tracked) {
-    tracked.lastActivityAt = Date.now()
-    if (tracked.status === "running" || tracked.status === "stop-requested" || tracked.status === "waiting") {
-      if (tracked.stopRequestedAt) {
-        tracked.status = "cancelled"
-      } else {
-        tracked.status = hasBackground ? "waiting" : "idle"
-      }
-    }
-  }
+  updateTrackedStatusOnIdle(tracked, hasBackground)
   if (hasBackground) return
 
   if (!isIdleEligibleRole(agent)) return

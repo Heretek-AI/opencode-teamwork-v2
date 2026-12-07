@@ -672,6 +672,21 @@ try {
     assert.equal(mock.interruptCalls.length, 1)
   })
 
+  async function setupImplementerCase(runName, sessionID) {
+    const runPath = makeRun(runName)
+    const mock = createMockCtx({ [sessionID]: "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: sessionID,
+      role: "team/implementer",
+    })
+    return { mock, map }
+  }
+
   await runCase("parent session going idle with active children is marked waiting without nudging", async () => {
     const runPath = makeRun("run-parent-waiting")
     const mock = createMockCtx({ "ses-orch-wait": "team/swe-orchestrator", "ses-leaf-run": "team/implementer" })
@@ -698,18 +713,7 @@ try {
   })
 
   await runCase("shell checks do not reset idleNudges and total nudges are capped at MAX_TOTAL_IDLE_NUDGES", async () => {
-    const runPath = makeRun("run-shell-no-reset")
-    const mock = createMockCtx({ "ses-impl-shell": "team/implementer" })
-    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
-      runForSession: async () => runPath,
-    })
-
-    await dispatchChild(mock, {
-      parentID: "ses-sentinel",
-      parentAgent: "team/sentinel",
-      childID: "ses-impl-shell",
-      role: "team/implementer",
-    })
+    const { mock, map } = await setupImplementerCase("run-shell-no-reset", "ses-impl-shell")
 
     await mock.emitIdle({ sessionID: "ses-impl-shell", background: [] })
     assert.equal(mock.syntheticCalls.length, 1)
@@ -733,18 +737,7 @@ try {
   })
 
   await runCase("builder with file edit and peer send is not nudged on idle", async () => {
-    const runPath = makeRun("run-edit-and-send")
-    const mock = createMockCtx({ "ses-impl-done": "team/implementer" })
-    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
-      runForSession: async () => runPath,
-    })
-
-    await dispatchChild(mock, {
-      parentID: "ses-sentinel",
-      parentAgent: "team/sentinel",
-      childID: "ses-impl-done",
-      role: "team/implementer",
-    })
+    const { mock, map } = await setupImplementerCase("run-edit-and-send", "ses-impl-done")
 
     await mock.emitToolAfter({
       tool: "edit",
