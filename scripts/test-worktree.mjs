@@ -772,6 +772,25 @@ try {
       taskId: "boot1",
     })
     assert(res2.content.includes("Bootstrap: 0 applied, 2 existing"), res2.content)
+
+    // Nested symlink pointing outside repoRoot inside a copies directory is refused
+    mkdirSync(join(bootRepo, "badcopy"), { recursive: true })
+    symlinkSync(outsideSecret, join(bootRepo, "badcopy", "leak.txt"))
+    writeFileSync(
+      join(bootRepo, ".opencode", "teamwork-worktree.json"),
+      JSON.stringify({ copies: ["badcopy", "cache"] }),
+    )
+    const res3 = await tools.teamwork_worktree.execute({
+      action: "setup",
+      runId: ref.runId,
+      role: "worker",
+      taskId: "boot2",
+    })
+    assert(res3.content.includes("nested symlink resolves outside repository root"), res3.content)
+    assert(res3.content.includes("Bootstrap: 1 applied"), res3.content)
+    const wtDir2 = join(teamworkWorktreesDir(), ref.runId, "boot2")
+    assert(!existsSync(join(wtDir2, "badcopy")))
+    assert.equal(readFileSync(join(wtDir2, "cache", "meta.txt"), "utf8"), "meta\n")
   })
 
   if (failed > 0) {

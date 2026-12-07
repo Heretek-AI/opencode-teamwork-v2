@@ -13,6 +13,7 @@
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
 import { execFileSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import {
   closeSync,
   constants as fsConstants,
@@ -26,10 +27,11 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
 } from "node:fs"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
 import { resolveRun, teamworkDataDir } from "../run-store.ts"
 import { strictInput } from "../tool-schema.mjs"
@@ -419,6 +421,15 @@ function normalizeManifestRelPath(raw: unknown): string | undefined {
   return parts.join("/")
 }
 
+function formatRejectedManifestItem(item: unknown): string {
+  if (typeof item === "string") return item
+  try {
+    return JSON.stringify(item) ?? typeof item
+  } catch {
+    return typeof item
+  }
+}
+
 function parseBootstrapList(raw: unknown, label: string, warnings: string[]): string[] {
   if (raw === undefined) return []
   if (!Array.isArray(raw)) {
@@ -432,7 +443,7 @@ function parseBootstrapList(raw: unknown, label: string, warnings: string[]): st
   for (const item of raw.slice(0, MAX_BOOTSTRAP_ENTRIES)) {
     const norm = normalizeManifestRelPath(item)
     if (!norm) {
-      warnings.push(`refused invalid ${label} path: ${clean(String(item), 64)}`)
+      warnings.push(`refused invalid ${label} path: ${clean(formatRejectedManifestItem(item), 64)}`)
       continue
     }
     out.push(norm)
@@ -457,7 +468,7 @@ function readWorktreeBootstrap(repoRoot: string): { manifest?: BootstrapManifest
   let fd: number | undefined
   let rawText: string
   try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
     fd = openSync(manifestPath, flags)
     const st = fstatSync(fd)
     if (!st.isFile()) return { warnings: ["refused: .opencode/teamwork-worktree.json is not a regular file"] }
@@ -556,6 +567,52 @@ function checkExistingBootstrapDest(
   return { exists: true, warning: `skipped bootstrap ${kind} "${rel}": destination already exists` }
 }
 
+function checkNestedCopySymlink(entryPath: string, realRepoRoot: string, rel: string): string | undefined {
+  try {
+    const resolved = realpathSync.native(entryPath)
+    if (!isWithin(resolved, realRepoRoot)) {
+      return `refused bootstrap copy "${rel}": nested symlink resolves outside repository root`
+    }
+    return undefined
+  } catch {
+    return `refused bootstrap copy "${rel}": unresolvable nested symlink`
+  }
+}
+
+function validateCopyTreeSymlinks(srcPath: string, realRepoRoot: string, rel: string): string | undefined {
+  let st
+  try {
+    st = lstatSync(srcPath)
+  } catch {
+    return `refused bootstrap copy "${rel}": source unreadable`
+  }
+  if (st.isSymbolicLink()) return checkNestedCopySymlink(srcPath, realRepoRoot, rel)
+  if (!st.isDirectory()) return undefined
+  for (const entry of readdirSync(srcPath, { withFileTypes: true })) {
+    const childPath = join(srcPath, entry.name)
+    if (entry.isSymbolicLink()) {
+      const err = checkNestedCopySymlink(childPath, realRepoRoot, rel)
+      if (err) return err
+    } else if (entry.isDirectory()) {
+      const err = validateCopyTreeSymlinks(childPath, realRepoRoot, rel)
+      if (err) return err
+    }
+  }
+  return undefined
+}
+
+function copyAtomically(realSrc: string, dest: string, rel: string): string | undefined {
+  const tmp = join(dirname(dest), `.${basename(dest)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+  try {
+    cpSync(realSrc, tmp, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true })
+    renameSync(tmp, dest)
+    return undefined
+  } catch (err: any) {
+    try { rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    return `failed bootstrap copy "${rel}": ${clean(err?.message, 120)}`
+  }
+}
+
 function applySingleBootstrapEntry(
   kind: "symlink" | "copy",
   rel: string,
@@ -569,6 +626,11 @@ function applySingleBootstrapEntry(
   const ancestorErr = checkDestAncestors(worktreeTarget, rel)
   if (ancestorErr) return { warning: ancestorErr }
 
+  if (kind === "copy") {
+    const nestedErr = validateCopyTreeSymlinks(src.realSrc, realRepoRoot, rel)
+    if (nestedErr) return { warning: nestedErr }
+  }
+
   const dest = join(worktreeTarget, ...rel.split("/"))
   if (!isContained(dest, realTarget) && !isContained(dest, worktreeTarget)) {
     return { warning: `refused bootstrap destination "${rel}": escapes worktree` }
@@ -580,9 +642,10 @@ function applySingleBootstrapEntry(
   mkdirSync(dirname(dest), { recursive: true })
   if (kind === "symlink") {
     symlinkSync(src.realSrc, dest)
-  } else {
-    cpSync(src.realSrc, dest, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true })
+    return { applied: true }
   }
+  const copyErr = copyAtomically(src.realSrc, dest, rel)
+  if (copyErr) return { warning: copyErr }
   return { applied: true }
 }
 

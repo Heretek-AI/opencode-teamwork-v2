@@ -384,6 +384,9 @@ function applyParentWaitingStatus(entries: TrackedSubagentState[]): TrackedSubag
     if (activeChildren > 0 && (entry.status === "idle" || entry.status === "completed")) {
       return { ...entry, status: "waiting", activeChildren }
     }
+    if (activeChildren === 0 && entry.status === "waiting") {
+      return { ...entry, status: "idle" }
+    }
     return activeChildren > 0 ? { ...entry, activeChildren } : entry
   })
 }

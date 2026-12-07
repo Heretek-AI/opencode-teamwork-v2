@@ -330,7 +330,10 @@ function updateProgressCounters(tracked: TrackedSubagent, tool: string, realProg
       tracked.idleNudges = 0
     }
   }
-  if (tool === "edit" || tool === "write") tracked.hadCodeOrFileEdit = true
+  if (tool === "edit" || tool === "write") {
+    tracked.hadCodeOrFileEdit = true
+    tracked.reportedPeerSend = false
+  }
   if (peerSend) tracked.reportedPeerSend = true
 }
 
@@ -388,7 +391,6 @@ function upsertTrackedSubagent(info: {
     existing.lastActivityAt = info.dispatchedAt
     existing.status = info.status ?? "running"
     existing.idleNudges = 0
-    existing.totalIdleNudges = 0
     existing.stalled = false
     existing.noopStreak = 0
     existing.noProgressTurns = 0
@@ -612,7 +614,8 @@ function hasActiveTrackedChildren(parentSessionID: string): boolean {
 function updateTrackedStatusOnIdle(tracked: TrackedSubagent | undefined, hasBackground: boolean): void {
   if (!tracked) return
   tracked.lastActivityAt = Date.now()
-  if (tracked.status !== "running" && tracked.status !== "stop-requested" && tracked.status !== "waiting") return
+  const st = tracked.status
+  if (st !== "running" && st !== "stop-requested" && st !== "waiting" && st !== "idle") return
   if (tracked.stopRequestedAt) {
     tracked.status = "cancelled"
     return

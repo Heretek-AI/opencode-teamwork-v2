@@ -760,6 +760,76 @@ try {
     await mock.emitIdle({ sessionID: "ses-impl-done", background: [] })
     assert.equal(mock.syntheticCalls.length, 0)
     assert.equal(map.get("ses-impl-done").status, "idle")
+
+    // New edit invalidates prior peer send; subsequent peer send re-enables exemption
+    await mock.emitToolAfter({
+      tool: "edit",
+      id: "call-edit-again",
+      sessionID: "ses-impl-done",
+      agent: "team/implementer",
+      status: "completed",
+      result: { content: "edited again" },
+    })
+    await mock.emitIdle({ sessionID: "ses-impl-done", background: [] })
+    assert.equal(mock.syntheticCalls.length, 1)
+
+    await mock.emitToolAfter({
+      tool: "teamwork_peer",
+      id: "call-send-again",
+      sessionID: "ses-impl-done",
+      agent: "team/implementer",
+      status: "completed",
+      input: { action: "send", message: "round 2 complete" },
+      result: { content: "Sent message" },
+    })
+    await mock.emitIdle({ sessionID: "ses-impl-done", background: [] })
+    assert.equal(mock.syntheticCalls.length, 1)
+  })
+
+  await runCase("totalIdleNudges lifetime cap holds across edit streak resets and idle parent becomes waiting", async () => {
+    const { mock, map } = await setupImplementerCase("run-lifetime-cap", "ses-impl-cap")
+    for (let i = 0; i < MAX_TOTAL_IDLE_NUDGES; i += 1) {
+      await mock.emitToolAfter({
+        tool: "edit",
+        id: `call-edit-cap-${i}`,
+        sessionID: "ses-impl-cap",
+        agent: "team/implementer",
+        status: "completed",
+        result: { content: "edited" },
+      })
+      await mock.emitIdle({ sessionID: "ses-impl-cap", background: [] })
+    }
+    assert.equal(mock.syntheticCalls.length, MAX_TOTAL_IDLE_NUDGES)
+
+    // Edit-only progress resets idleNudges streak, but lifetime cap still blocks a 4th nudge
+    await mock.emitToolAfter({
+      tool: "edit",
+      id: "call-edit-cap-extra",
+      sessionID: "ses-impl-cap",
+      agent: "team/implementer",
+      status: "completed",
+      result: { content: "edited" },
+    })
+    await mock.emitIdle({ sessionID: "ses-impl-cap", background: [] })
+    assert.equal(mock.syntheticCalls.length, MAX_TOTAL_IDLE_NUDGES)
+    assert.equal(map.get("ses-impl-cap").status, "stalled")
+
+    // An idle parent transitions to waiting when background work becomes active
+    const runPath = makeRun("run-idle-to-waiting")
+    const mockParent = createMockCtx({ "ses-orch-idle": "team/swe-orchestrator" })
+    const { trackedSubagents: pMap } = await registerSubagentAndIdleHooks(mockParent.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+    await dispatchChild(mockParent, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-orch-idle",
+      role: "team/swe-orchestrator",
+    })
+    await mockParent.emitIdle({ sessionID: "ses-orch-idle", background: [] })
+    assert.equal(pMap.get("ses-orch-idle").status, "idle")
+    await mockParent.emitIdle({ sessionID: "ses-orch-idle", background: ["ses-child-bg"] })
+    assert.equal(pMap.get("ses-orch-idle").status, "waiting")
   })
 } finally {
   rmSync(tmp, { recursive: true, force: true })

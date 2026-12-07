@@ -1260,6 +1260,22 @@ try {
     assert.match(statusRes.content, /\[team\/reviewer\] failed/)
     assert.match(statusRes.content, /Warning: 2 writer sessions currently running/)
 
+    // A parent marked waiting with zero active children restores to idle
+    const staleWaitingTools = {}
+    registerRunTool(
+      { add: (spec) => registerTool(staleWaitingTools, spec) },
+      {
+        root,
+        tracker: {
+          snapshot: () => [
+            { id: "ses_stale_wait", sessionId: "ses_stale_wait", parentSessionId: "ses_root", agent: "team/swe-orchestrator", status: "waiting" },
+          ],
+        },
+      },
+    )
+    const staleStatus = await staleWaitingTools.teamwork_run.execute({ action: "status", runId }, { sessionID: "ses_root" })
+    assert.match(staleStatus.content, /\[team\/swe-orchestrator\] idle/)
+
     // Refuses stopping root or unrelated session
     const stopRoot = await tools.teamwork_run.execute({ action: "stop", runId, sessionId: "ses_root" }, { sessionID: "ses_root" })
     assert.match(stopRoot.content, /Error: cannot stop the run's root session/)

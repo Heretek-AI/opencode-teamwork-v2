@@ -35,6 +35,23 @@ for (const mode of ["memory", "directory"] as const) {
       for (const tool of teamworkTools) {
         expect(tool.options?.codemode).toEqual({ pinned: true })
       }
+      if (tools.snapshot.codeModeCatalog) {
+        const ns = (tools.snapshot.codeModeCatalog.tools ?? []).find(
+          (entry: any) => entry?.type === "namespace" && entry?.name === "teamwork",
+        )
+        expect(ns).toBeDefined()
+        const catalogNames = (ns.tools ?? []).map((t: any) => t.name).sort()
+        expect(catalogNames).toEqual(["cost", "peer", "run", "worktree"])
+        for (const entry of ns.tools ?? []) {
+          expect(entry.pinned).toBe(true)
+        }
+      } else {
+        const directNames = (tools.snapshot.definitions ?? [])
+          .map((def: any) => def?.name)
+          .filter((name: string) => typeof name === "string" && name.startsWith("teamwork_"))
+          .sort()
+        expect(directNames).toEqual(EXPECTED_TOOLS)
+      }
 
       // The one slash command.
       const commands = await loaded.capture.listCommands()
