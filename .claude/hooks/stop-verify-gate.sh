@@ -8,7 +8,7 @@ payload="$(cat)"
 
 # Prevent infinite Stop hook loops per Claude Code specification
 stop_active="false"
-if [[ -n "$payload" ]]; then
+if [ -n "$payload" ]; then
   if command -v jq >/dev/null 2>&1; then
     stop_active="$(printf '%s' "$payload" | jq -r '.stop_hook_active // false' 2>/dev/null || echo "false")"
   elif command -v python3 >/dev/null 2>&1; then
@@ -19,7 +19,7 @@ except Exception:
     print("false")')"
   fi
 fi
-[[ "$stop_active" = "true" ]] && exit 0
+[ "$stop_active" = "true" ] && exit 0
 
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
 if ! git -C "$project_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -79,20 +79,28 @@ except Exception:
   ) || true
 fi
 
-[[ "${#changed_files[@]}" -eq 0 ]] && exit 0
+[ "${#changed_files[@]}" -eq 0 ] && exit 0
 
 LOCAL_PATH_RE='file:///(home|Users|root)/|/(home|Users)/[^/[:space:]"'"'"'`<>]+/(Projects|Documents|Desktop|Downloads|\.gemini|\.claude|\.codex|\.cursor)(/|[^A-Za-z0-9_-]|$)'
 DEBUG_RE='(^|[[:space:];])(breakpoint\(\)|pdb\.set_trace\(\)|debugger;)([[:space:];]|$)'
+NOSONAR_RE='NOSONAR'
+TEST_SKIP_RE='(\b(test|it|describe|suite)\.(skip|only)[[:space:]]*\(|\b(xit|xdescribe)[[:space:]]*\(|@(pytest\.mark\.skip|unittest\.skip)\b)'
+
+added_diff_lines() {
+  local rel="$1"
+  {
+    git -C "$project_dir" diff --unified=0 -- "$rel" 2>/dev/null || true
+    git -C "$project_dir" diff --cached --unified=0 -- "$rel" 2>/dev/null || true
+  } | grep -E '^\+[^+]' | sed 's/^+//' || true
+}
 
 issues=()
 for rel in "${changed_files[@]}"; do
-  [[ -f "$project_dir/$rel" ]] || continue
-  # Skip evidence/report directories and hook scripts themselves
+  [ -f "$project_dir/$rel" ] || continue
+  # Skip evidence/report directories, docs, and hook/test-harness scripts themselves
   case "$rel" in
-    docs/evidence/* | docs/reports/* | .omo/* | .claude/hooks/* | templates/claude/hooks/*)
+    docs/evidence/* | docs/reports/* | .omo/* | .claude/hooks/* | templates/claude/hooks/* | scripts/test/*)
       continue
-      ;;
-    *)
       ;;
   esac
   if grep -nIE "$LOCAL_PATH_RE" "$project_dir/$rel" >/dev/null 2>&1; then
@@ -104,12 +112,29 @@ for rel in "${changed_files[@]}"; do
         issues+=("leftover debug breakpoint in $rel")
       fi
       ;;
+  esac
+  # Diff-only checks on newly added lines (never trip on pre-existing lines)
+  case "$rel" in
+    *.md | docs/*) ;;
     *)
+      added="$(added_diff_lines "$rel")"
+      if [ -n "$added" ]; then
+        if printf '%s\n' "$added" | grep -qE "$NOSONAR_RE"; then
+          issues+=("newly added NOSONAR suppression in $rel (fix root cause instead)")
+        fi
+        case "$rel" in
+          *test* | *.spec.*)
+            if printf '%s\n' "$added" | grep -qE "$TEST_SKIP_RE"; then
+              issues+=("newly added skipped/focused test in $rel")
+            fi
+            ;;
+        esac
+      fi
       ;;
   esac
 done
 
-if [[ "${#issues[@]}" -gt 0 ]]; then
+if [ "${#issues[@]}" -gt 0 ]; then
   echo "BLOCKED by Heretek-AI stop-verify-gate: Clean up these hygiene issues before finishing:" >&2
   for item in "${issues[@]}"; do
     echo "  - $item" >&2
