@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-06
+
+### Fixed
+
+- **Code Mode pinned tool discovery (`#95`).** Switched all 4 gap-bridge tools
+  (`teamwork_run`, `teamwork_peer`, `teamwork_worktree`, `teamwork_cost`) from
+  `codemode: false` to `codemode: { pinned: true }` and registered the
+  `teamwork` namespace description in `index.ts`. Tools now appear in the
+  Code Mode catalog and `search()`, bypass Magpie `fn_*` direct-tool hashing,
+  and still expose direct `teamwork_*` tools when Code Mode is disabled.
+- **Parent `waiting` lifecycle status (`#95`).** `subagent-hooks.ts` and
+  `tools/run.ts` (`teamwork_run status`) now report an idle/completed parent
+  session with active tracked descendants as `waiting` (e.g.
+  `waiting (2 active children)`) instead of `idle`/`completed`, and `sentinel.md`
+  / `/teamwork` instruct `team/sentinel` not to manually resume a `waiting`
+  orchestrator.
+- **Builder idle-guard loop & decoy false positive (`#95`).** `subagent-hooks.ts`
+  no longer resets `idleNudges` on read-only or `shell`/`bash` checks (only
+  `edit`, `write`, or `teamwork_peer send`), caps total per-session nudges at
+  `MAX_TOTAL_IDLE_NUDGES = 3`, skips nudging once a builder has both edited
+  files and sent a peer report, and updates `SYSTEM_PROMPT_PROTECTION` Rule 2
+  so coordination/idle-guard messages do not trigger the Rule 1 decoy output.
+- **Declarative worktree bootstrap (`#95`).** `teamwork_worktree setup` now
+  reads optional `<repoRoot>/.opencode/teamwork-worktree.json`
+  (`{ symlinks, copies }`) via `O_NOFOLLOW` + `fstatSync` and applies
+  repo-contained symlinks/copies idempotently without shell execution.
+
 ## [1.0.3] - 2026-12-06
 
 ### Security & Code Quality

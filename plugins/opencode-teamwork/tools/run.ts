@@ -41,6 +41,7 @@ type TrackedSubagentState = {
   hadArtifactWrite?: boolean
   stopRequestedAt?: number
   supersededBy?: string
+  activeChildren?: number
 }
 
 /** Minimal tracker the status action consumes. */
@@ -261,6 +262,10 @@ function formatTracked(entries: TrackedSubagentState[]): string {
     const status = entry.status ? clean(entry.status, 32) : "unknown"
     const session = entry.sessionId ? clean(entry.sessionId, 64) : entry.id
     const when = entry.updatedAt ? ` @ ${clean(entry.updatedAt, 32)}` : ""
+    const waitingDetail =
+      status === "waiting" && typeof entry.activeChildren === "number" && entry.activeChildren > 0
+        ? ` (${entry.activeChildren} active ${entry.activeChildren === 1 ? "child" : "children"})`
+        : ""
     const note =
       (status === "idle" || status === "completed") &&
       entry.hadArtifactWrite === false &&
@@ -268,7 +273,7 @@ function formatTracked(entries: TrackedSubagentState[]): string {
       DELIVERABLE_ROLES.has(entry.agent)
         ? " [no-artifact-progress]"
         : ""
-    return `  - ${clean(entry.id, 64)} [${agent}] ${status}${note}: ${session}${when}`
+    return `  - ${clean(entry.id, 64)} [${agent}] ${status}${waitingDetail}${note}: ${session}${when}`
   })
   const runningWriters = entries.filter(
     (entry) => entry.agent && WRITER_ROLES.has(entry.agent) && entry.status === "running",
@@ -364,9 +369,31 @@ async function reconcileSingleEntry(ctx: any, entry: TrackedSubagentState): Prom
   return { ...entry, status, ...(updated ? { updatedAt: updated } : {}) }
 }
 
+const ACTIVE_CHILD_STATUSES = new Set(["running", "active", "waiting"])
+
+function applyParentWaitingStatus(entries: TrackedSubagentState[]): TrackedSubagentState[] {
+  const childCounts = new Map<string, number>()
+  for (const entry of entries) {
+    if (!entry.parentSessionId || !entry.status || !ACTIVE_CHILD_STATUSES.has(entry.status)) continue
+    childCounts.set(entry.parentSessionId, (childCounts.get(entry.parentSessionId) ?? 0) + 1)
+  }
+  return entries.map((entry) => {
+    const sid = entry.sessionId || entry.id
+    const activeChildren = sid ? childCounts.get(sid) ?? 0 : 0
+    if (activeChildren > 0 && (entry.status === "idle" || entry.status === "completed")) {
+      return { ...entry, status: "waiting", activeChildren }
+    }
+    return activeChildren > 0 ? { ...entry, activeChildren } : entry
+  })
+}
+
 async function reconcileTrackedEntries(ctx: any, entries: TrackedSubagentState[]): Promise<TrackedSubagentState[]> {
-  if (typeof ctx?.session?.get !== "function" || entries.length === 0) return entries
-  return Promise.all(entries.map((entry) => reconcileSingleEntry(ctx, entry)))
+  if (entries.length === 0) return entries
+  const reconciled =
+    typeof ctx?.session?.get === "function"
+      ? await Promise.all(entries.map((entry) => reconcileSingleEntry(ctx, entry)))
+      : entries
+  return applyParentWaitingStatus(reconciled)
 }
 
 async function resolveParentSessionId(
@@ -681,7 +708,7 @@ async function handleStopAction(
 export function registerRunTool(editor: any, deps: RunToolDeps): void {
   editor.add({
     name: "run",
-    options: { namespace: "teamwork", codemode: false },
+    options: { namespace: "teamwork", codemode: { pinned: true } },
     description:
       "Manage a Teamwork run's XDG directory: init (create ORIGINAL_REQUEST.md and bind the root session), info (paths + metadata), status (paths + live tracked subagents), list (runs newest-first), followUp (append timestamped section to ORIGINAL_REQUEST.md), stop (run-scoped interrupt + fence for a descendant session).",
     input: strictInput({

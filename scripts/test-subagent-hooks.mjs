@@ -19,6 +19,7 @@ import {
   BUILDER_IDLE_ROLES,
   IDLE_ELIGIBLE_ROLES,
   MAX_IDLE_NUDGES,
+  MAX_TOTAL_IDLE_NUDGES,
   fenceSession,
   fencedSessions,
   isActiveRunDir,
@@ -669,6 +670,103 @@ try {
     assert.equal(map.get("ses-impl-np").stalled, true)
     assert.equal(map.get("ses-impl-np").status, "stalled")
     assert.equal(mock.interruptCalls.length, 1)
+  })
+
+  await runCase("parent session going idle with active children is marked waiting without nudging", async () => {
+    const runPath = makeRun("run-parent-waiting")
+    const mock = createMockCtx({ "ses-orch-wait": "team/swe-orchestrator", "ses-leaf-run": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-orch-wait",
+      role: "team/swe-orchestrator",
+    })
+    await dispatchChild(mock, {
+      parentID: "ses-orch-wait",
+      parentAgent: "team/swe-orchestrator",
+      childID: "ses-leaf-run",
+      role: "team/implementer",
+    })
+
+    await mock.emitIdle({ sessionID: "ses-orch-wait", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+    assert.equal(map.get("ses-orch-wait").status, "waiting")
+  })
+
+  await runCase("shell checks do not reset idleNudges and total nudges are capped at MAX_TOTAL_IDLE_NUDGES", async () => {
+    const runPath = makeRun("run-shell-no-reset")
+    const mock = createMockCtx({ "ses-impl-shell": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-shell",
+      role: "team/implementer",
+    })
+
+    await mock.emitIdle({ sessionID: "ses-impl-shell", background: [] })
+    assert.equal(mock.syntheticCalls.length, 1)
+
+    // Defensive shell verification must NOT reset idleNudges
+    await mock.emitToolAfter({
+      tool: "shell",
+      id: "call-shell-check",
+      sessionID: "ses-impl-shell",
+      agent: "team/implementer",
+      status: "completed",
+      input: { command: "git status --short" },
+      result: { content: "clean" },
+    })
+
+    await mock.emitIdle({ sessionID: "ses-impl-shell", background: [] })
+    await mock.emitIdle({ sessionID: "ses-impl-shell", background: [] })
+    assert.equal(mock.syntheticCalls.length, MAX_IDLE_NUDGES)
+    assert.equal(map.get("ses-impl-shell").status, "stalled")
+    assert.ok(mock.syntheticCalls.length <= MAX_TOTAL_IDLE_NUDGES)
+  })
+
+  await runCase("builder with file edit and peer send is not nudged on idle", async () => {
+    const runPath = makeRun("run-edit-and-send")
+    const mock = createMockCtx({ "ses-impl-done": "team/implementer" })
+    const { trackedSubagents: map } = await registerSubagentAndIdleHooks(mock.ctx, tmp, {
+      runForSession: async () => runPath,
+    })
+
+    await dispatchChild(mock, {
+      parentID: "ses-sentinel",
+      parentAgent: "team/sentinel",
+      childID: "ses-impl-done",
+      role: "team/implementer",
+    })
+
+    await mock.emitToolAfter({
+      tool: "edit",
+      id: "call-edit-done",
+      sessionID: "ses-impl-done",
+      agent: "team/implementer",
+      status: "completed",
+      result: { content: "edited" },
+    })
+    await mock.emitToolAfter({
+      tool: "teamwork_peer",
+      id: "call-send-done",
+      sessionID: "ses-impl-done",
+      agent: "team/implementer",
+      status: "completed",
+      input: { action: "send", message: "complete" },
+      result: { content: "Sent message" },
+    })
+
+    await mock.emitIdle({ sessionID: "ses-impl-done", background: [] })
+    assert.equal(mock.syntheticCalls.length, 0)
+    assert.equal(map.get("ses-impl-done").status, "idle")
   })
 } finally {
   rmSync(tmp, { recursive: true, force: true })

@@ -96,8 +96,8 @@ for (const [id, tool] of registered) {
   assert(id.startsWith("teamwork_"), `bare-name registration "${id}" — add options.namespace`)
   assert.deepStrictEqual(
     tool.options,
-    { namespace: "teamwork", codemode: false },
-    `${id} must declare options {namespace:"teamwork", codemode:false}`,
+    { namespace: "teamwork", codemode: { pinned: true } },
+    `${id} must declare options {namespace:"teamwork", codemode:{pinned:true}}`,
   )
   assert(isStrictInput(tool.input), `${id} input must be wrapped in strictInput (ADR 0019)`)
   const jsonSchema = tool.input["~standard"].jsonSchema.input({ target: "draft-2020-12" })

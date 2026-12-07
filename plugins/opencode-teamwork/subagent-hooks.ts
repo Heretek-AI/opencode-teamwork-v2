@@ -30,6 +30,7 @@ import type { FencedSessionInfo } from "./permissions.ts"
  * the session go idle. Resets whenever the session shows real tool progress.
  */
 export const MAX_IDLE_NUDGES = 2
+export const MAX_TOTAL_IDLE_NUDGES = 3
 
 /**
  * The ONLY roles the idle guard may nudge. Explicit local allowlist: every
@@ -74,6 +75,7 @@ export function isIdleEligibleRole(agent: unknown): boolean {
 
 type TrackedSubagentStatus =
   | "running"
+  | "waiting"
   | "idle"
   | "completed"
   | "failed"
@@ -93,12 +95,15 @@ type TrackedSubagent = {
   lastActivityAt: number
   status: TrackedSubagentStatus
   idleNudges: number
+  totalIdleNudges: number
   stalled: boolean
   noopStreak: number
   noProgressTurns: number
   progressEpoch: number
   lastTurnMessageId?: string
   hadArtifactWrite: boolean
+  hadCodeOrFileEdit: boolean
+  reportedPeerSend: boolean
   stopRequestedAt?: number
   supersededBy?: string
 }
@@ -332,17 +337,24 @@ function recordToolProgress(event: any, sessionID: string, ctx?: any): void {
   if (!tracked || event?.status !== "completed") return
 
   const realProgress = isRealToolProgress(event)
-  if (realProgress) {
-    tracked.idleNudges = 0
-    tracked.noopStreak = 0
-  }
-
   const tool = typeof event.tool === "string" ? event.tool : ""
+  const peerSend = tool === "teamwork_peer" && isSuccessfulPeerSend(event)
+  if (realProgress) {
+    tracked.noopStreak = 0
+    // Only reset idleNudges on actual file edits or peer completion reports,
+    // not on read-only checks or shell verification commands.
+    if (tool === "edit" || tool === "write" || peerSend) {
+      tracked.idleNudges = 0
+    }
+  }
+  if (tool === "edit" || tool === "write") tracked.hadCodeOrFileEdit = true
+  if (peerSend) tracked.reportedPeerSend = true
+
   if (realProgress && isArtifactModifyingTool(tool, event)) {
     tracked.stalled = false
     tracked.noProgressTurns = 0
     tracked.progressEpoch += 1
-    if (tracked.status === "idle" || tracked.status === "stalled") {
+    if (tracked.status === "idle" || tracked.status === "stalled" || tracked.status === "waiting") {
       tracked.status = "running"
     }
     tracked.hadArtifactWrite = true
@@ -372,11 +384,14 @@ function upsertTrackedSubagent(info: {
     existing.lastActivityAt = info.dispatchedAt
     existing.status = info.status ?? "running"
     existing.idleNudges = 0
+    existing.totalIdleNudges = 0
     existing.stalled = false
     existing.noopStreak = 0
     existing.noProgressTurns = 0
     existing.progressEpoch += 1
     existing.lastTurnMessageId = undefined
+    existing.hadCodeOrFileEdit = false
+    existing.reportedPeerSend = false
     return
   }
   setBounded(
@@ -392,11 +407,14 @@ function upsertTrackedSubagent(info: {
       lastActivityAt: info.dispatchedAt,
       status: info.status ?? "running",
       idleNudges: 0,
+      totalIdleNudges: 0,
       stalled: false,
       noopStreak: 0,
       noProgressTurns: 0,
       progressEpoch: 0,
       hadArtifactWrite: false,
+      hadCodeOrFileEdit: false,
+      reportedPeerSend: false,
     },
     MAX_TRACKED_SESSIONS,
   )
@@ -440,20 +458,25 @@ async function handleTrackedChildIdle(
   if (isSessionFenced(sessionID) || tracked.status === "cancelled" || tracked.status === "superseded") {
     return
   }
-  if (tracked.idleNudges >= MAX_IDLE_NUDGES) {
+  if (tracked.hadCodeOrFileEdit && tracked.reportedPeerSend) {
+    tracked.status = "idle"
+    return
+  }
+  if (tracked.idleNudges >= MAX_IDLE_NUDGES || tracked.totalIdleNudges >= MAX_TOTAL_IDLE_NUDGES) {
     tracked.stalled = true
     tracked.status = "stalled"
     return
   }
   tracked.idleNudges += 1
+  tracked.totalIdleNudges += 1
   try {
     await ctx.session.synthetic({
       sessionID,
       text:
         `[teamwork idle-guard ${tracked.idleNudges}/${MAX_IDLE_NUDGES}] ` +
-        `You stopped without reporting back to the run coordinator. If you still have edits, commands, or verification ` +
-        `steps to perform, execute them now in this turn (do not emit a narration-only reply without a tool call). ` +
-        `If your task is finished or blocked, report your evidence and caveats to the coordinator before finishing.`,
+        `If you still have edits, commands, or verification steps to perform, execute them now in this turn ` +
+        `(do not emit a narration-only reply without a tool call). ` +
+        `If your task is already finished or blocked, report your concise completion summary (files changed, check results, caveats) and finish.`,
     })
   } catch {
     // Fail-open: never crash session idle handling.
@@ -574,6 +597,14 @@ function handleBeforeExecuteHook(event: any, pendingDispatches: Map<string, Pend
   }
 }
 
+function hasActiveTrackedChildren(parentSessionID: string): boolean {
+  for (const entry of trackedSubagents.values()) {
+    if (entry.parentSessionID !== parentSessionID) continue
+    if (entry.status === "running" || entry.status === "waiting") return true
+  }
+  return false
+}
+
 async function handleIdleHook(
   event: any,
   ctx: any,
@@ -584,18 +615,25 @@ async function handleIdleHook(
   const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
   if (!sessionID) return
 
-  // Update tracked status before returning for background work so idle
-  // orchestrators/parents do not stay marked "running".
   const tracked = trackedSubagents.get(sessionID)
+  const agent = await resolveTeamAgent(ctx, sessionID, tracked)
+  const hasHostBackground = Array.isArray(event?.background) && event.background.length > 0
+  const hasBackground = hasHostBackground || (!isIdleEligibleRole(agent) && hasActiveTrackedChildren(sessionID))
+
+  // Update tracked status before returning for background work so parents
+  // awaiting live children are marked "waiting" rather than "idle"/"running".
   if (tracked) {
     tracked.lastActivityAt = Date.now()
-    if (tracked.status === "running" || tracked.status === "stop-requested") {
-      tracked.status = tracked.stopRequestedAt ? "cancelled" : "idle"
+    if (tracked.status === "running" || tracked.status === "stop-requested" || tracked.status === "waiting") {
+      if (tracked.stopRequestedAt) {
+        tracked.status = "cancelled"
+      } else {
+        tracked.status = hasBackground ? "waiting" : "idle"
+      }
     }
   }
-  if (Array.isArray(event?.background) && event.background.length > 0) return
+  if (hasBackground) return
 
-  const agent = await resolveTeamAgent(ctx, sessionID, tracked)
   if (!isIdleEligibleRole(agent)) return
 
   const runPath = await resolveActiveRunPath(ctx, root, sessionID, tracked, deps, isActiveRun)

@@ -13,7 +13,22 @@
 // Erasable TypeScript only (no enums/namespaces), no runtime dependencies.
 
 import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs"
+import {
+  closeSync,
+  constants as fsConstants,
+  cpSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { resolveTrustedExecutable } from "../../../lib/exec-path.mjs"
 import { resolveRun, teamworkDataDir } from "../run-store.ts"
@@ -24,6 +39,9 @@ import { atomicWrite, isContained, isWithin, realpathAllowMissing, samePath } fr
 const WORKTREE_ACTIONS = ["setup", "diff", "merge", "cleanup"]
 const ROLES = ["sentinel", "worker", "verifier"]
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const MAX_BOOTSTRAP_BYTES = 16_384
+const MAX_BOOTSTRAP_ENTRIES = 32
+const MAX_BOOTSTRAP_PATH_LEN = 256
 
 /** Worktree base: env override, else `<xdgData>/opencode/teamwork-worktrees`. */
 export function teamworkWorktreesDir(): string {
@@ -373,6 +391,214 @@ function advanceDetachedVerifier(plan: SetupPlan, state: { head?: string }, root
   }
 }
 
+function formatBootstrapSummary(result: { applied: number; skipped: number; warnings: string[] }): string {
+  if (result.applied === 0 && result.skipped === 0 && result.warnings.length === 0) return ""
+  const parts: string[] = []
+  if (result.applied > 0 || result.skipped > 0) {
+    parts.push(`Bootstrap: ${result.applied} applied, ${result.skipped} existing`)
+  }
+  if (result.warnings.length > 0) {
+    parts.push(`Bootstrap warnings:\n${result.warnings.map((w) => `  - ${w}`).join("\n")}`)
+  }
+  return `\n${parts.join("\n")}`
+}
+
+type BootstrapManifest = {
+  symlinks: string[]
+  copies: string[]
+}
+
+function normalizeManifestRelPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_BOOTSTRAP_PATH_LEN) return undefined
+  if (trimmed.includes("\0") || trimmed.includes("\\") || trimmed.startsWith("/")) return undefined
+  const parts = trimmed.split("/")
+  if (parts.some((p) => !p || p === "." || p === "..")) return undefined
+  return parts.join("/")
+}
+
+function parseBootstrapList(raw: unknown, label: string, warnings: string[]): string[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    warnings.push(`${label} must be an array`)
+    return []
+  }
+  if (raw.length > MAX_BOOTSTRAP_ENTRIES) {
+    warnings.push(`${label} exceeds ${MAX_BOOTSTRAP_ENTRIES} entries; truncating`)
+  }
+  const out: string[] = []
+  for (const item of raw.slice(0, MAX_BOOTSTRAP_ENTRIES)) {
+    const norm = normalizeManifestRelPath(item)
+    if (!norm) {
+      warnings.push(`refused invalid ${label} path: ${clean(String(item), 64)}`)
+      continue
+    }
+    out.push(norm)
+  }
+  return out
+}
+
+function readWorktreeBootstrap(repoRoot: string): { manifest?: BootstrapManifest; warnings: string[] } {
+  const warnings: string[] = []
+  const dotOpencode = join(repoRoot, ".opencode")
+  try {
+    const dirStat = lstatSync(dotOpencode)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return { warnings: ["refused: .opencode must be a regular directory to read teamwork-worktree.json"] }
+    }
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { warnings }
+    return { warnings: [`refused: could not stat .opencode (${clean(err?.message, 80)})`] }
+  }
+
+  const manifestPath = join(dotOpencode, "teamwork-worktree.json")
+  let fd: number | undefined
+  let rawText: string
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+    fd = openSync(manifestPath, flags)
+    const st = fstatSync(fd)
+    if (!st.isFile()) return { warnings: ["refused: .opencode/teamwork-worktree.json is not a regular file"] }
+    if (st.size > MAX_BOOTSTRAP_BYTES) {
+      return { warnings: [`refused: .opencode/teamwork-worktree.json exceeds ${MAX_BOOTSTRAP_BYTES} bytes`] }
+    }
+    const buf = Buffer.alloc(st.size)
+    readSync(fd, buf, 0, st.size, 0)
+    rawText = buf.toString("utf8")
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { warnings }
+    return { warnings: [`refused: could not read .opencode/teamwork-worktree.json (${clean(err?.message, 80)})`] }
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* already closed */ }
+    }
+  }
+
+  let parsed: any
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    return { warnings: ["refused: .opencode/teamwork-worktree.json is not valid JSON"] }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { warnings: ["refused: .opencode/teamwork-worktree.json must be a JSON object"] }
+  }
+  const unknown = Object.keys(parsed).filter((k) => k !== "symlinks" && k !== "copies")
+  if (unknown.length > 0) {
+    warnings.push(`ignored unknown teamwork-worktree.json key(s): ${unknown.join(", ")}`)
+  }
+  const symlinks = parseBootstrapList(parsed.symlinks, "symlinks", warnings)
+  const copies = parseBootstrapList(parsed.copies, "copies", warnings)
+  return { manifest: { symlinks, copies }, warnings }
+}
+
+function resolveContainedSource(repoRoot: string, realRepoRoot: string, rel: string): { realSrc?: string; error?: string } {
+  let current = repoRoot
+  for (const part of rel.split("/")) {
+    current = join(current, part)
+    try {
+      lstatSync(current)
+    } catch {
+      return { error: `missing bootstrap source "${rel}"` }
+    }
+  }
+  try {
+    const realSrc = realpathSync.native(current)
+    if (!isContained(realSrc, realRepoRoot)) {
+      return { error: `refused bootstrap source "${rel}": escapes repository root` }
+    }
+    return { realSrc }
+  } catch {
+    return { error: `unresolvable bootstrap source "${rel}"` }
+  }
+}
+
+function checkDestAncestors(worktreeTarget: string, rel: string): string | undefined {
+  const parts = rel.split("/")
+  let current = worktreeTarget
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part)
+    let st
+    try {
+      st = lstatSync(current)
+    } catch (err: any) {
+      if (err?.code === "ENOENT") return undefined
+      return `refused bootstrap destination "${rel}": ancestor unreadable`
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return `refused bootstrap destination "${rel}": ancestor is a symlink or non-directory`
+    }
+  }
+  return undefined
+}
+
+function applySingleBootstrapEntry(
+  kind: "symlink" | "copy",
+  rel: string,
+  repoRoot: string,
+  realRepoRoot: string,
+  worktreeTarget: string,
+  realTarget: string,
+): { applied?: boolean; skipped?: boolean; warning?: string } {
+  const src = resolveContainedSource(repoRoot, realRepoRoot, rel)
+  if (!src.realSrc) return { warning: src.error }
+  const ancestorErr = checkDestAncestors(worktreeTarget, rel)
+  if (ancestorErr) return { warning: ancestorErr }
+
+  const dest = join(worktreeTarget, ...rel.split("/"))
+  if (!isContained(dest, realTarget) && !isContained(dest, worktreeTarget)) {
+    return { warning: `refused bootstrap destination "${rel}": escapes worktree` }
+  }
+
+  let existingStat: ReturnType<typeof lstatSync> | undefined
+  try {
+    existingStat = lstatSync(dest)
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") return { warning: `refused bootstrap destination "${rel}": stat failed` }
+  }
+
+  if (existingStat) {
+    if (kind === "symlink" && existingStat.isSymbolicLink()) {
+      try {
+        if (samePath(readlinkSync(dest), src.realSrc)) return { skipped: true }
+      } catch { /* fall through */ }
+    }
+    if (kind === "copy") return { skipped: true }
+    return { warning: `skipped bootstrap ${kind} "${rel}": destination already exists` }
+  }
+
+  mkdirSync(dirname(dest), { recursive: true })
+  if (kind === "symlink") {
+    symlinkSync(src.realSrc, dest)
+  } else {
+    cpSync(src.realSrc, dest, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true })
+  }
+  return { applied: true }
+}
+
+function applyWorktreeBootstrap(repoRoot: string, worktreeTarget: string): { applied: number; skipped: number; warnings: string[] } {
+  const { manifest, warnings } = readWorktreeBootstrap(repoRoot)
+  if (!manifest) return { applied: 0, skipped: 0, warnings }
+  const realRepoRoot = realpathSync.native(repoRoot)
+  const realTarget = realpathSync.native(worktreeTarget)
+  let applied = 0
+  let skipped = 0
+  for (const rel of manifest.symlinks) {
+    const res = applySingleBootstrapEntry("symlink", rel, repoRoot, realRepoRoot, worktreeTarget, realTarget)
+    if (res.applied) applied += 1
+    if (res.skipped) skipped += 1
+    if (res.warning) warnings.push(res.warning)
+  }
+  for (const rel of manifest.copies) {
+    const res = applySingleBootstrapEntry("copy", rel, repoRoot, realRepoRoot, worktreeTarget, realTarget)
+    if (res.applied) applied += 1
+    if (res.skipped) skipped += 1
+    if (res.warning) warnings.push(res.warning)
+  }
+  return { applied, skipped, warnings }
+}
+
 function handleExistingWorktree(plan: SetupPlan, root: string): { content: string } {
   const state = existingWorktreeState(plan.target)
   if (!state) {
@@ -386,10 +612,14 @@ function handleExistingWorktree(plan: SetupPlan, root: string): { content: strin
   }
   if (plan.expectedBranch === "detached" && state.detached) {
     const advancedResult = advanceDetachedVerifier(plan, state, root)
-    if (advancedResult) return advancedResult
+    if (advancedResult) {
+      const boot = formatBootstrapSummary(applyWorktreeBootstrap(root, plan.target))
+      return { content: `${advancedResult.content}${boot}` }
+    }
   }
   const shown = state.detached ? `${plan.detachRef ?? "HEAD"} (detached)` : state.branch
-  return { content: `${plan.label} worktree already ready at: ${plan.target}\nBranch: ${shown}` }
+  const boot = formatBootstrapSummary(applyWorktreeBootstrap(root, plan.target))
+  return { content: `${plan.label} worktree already ready at: ${plan.target}\nBranch: ${shown}${boot}` }
 }
 
 function handleWorktreeSetup(
@@ -422,17 +652,20 @@ function handleWorktreeSetup(
   if (plan.expectedBranch === "detached") {
     const failure = addDetachedWorktree(plan.target, plan.detachRef ?? "HEAD", plan.label, root)
     if (failure) return { content: failure }
-    return { content: `${plan.label} worktree ready at: ${plan.target}\nBranch: ${plan.detachRef ?? "HEAD"} (detached)` }
+    const boot = formatBootstrapSummary(applyWorktreeBootstrap(root, plan.target))
+    return { content: `${plan.label} worktree ready at: ${plan.target}\nBranch: ${plan.detachRef ?? "HEAD"} (detached)${boot}` }
   }
 
   const branchExists = execGit(["rev-parse", "--verify", plan.branch], root).code === 0
   const failure = addWorktree(plan.target, plan.branch, !branchExists, plan.startPoint, plan.label, root)
   if (failure) return { content: failure }
+  const boot = formatBootstrapSummary(applyWorktreeBootstrap(root, plan.target))
   return {
     content:
       `${plan.label} worktree ready at: ${plan.target}\n` +
       `Branch: ${plan.branch}\n` +
-      `Base ref: ${plan.startPoint ?? "(existing branch)"}`,
+      `Base ref: ${plan.startPoint ?? "(existing branch)"}` +
+      boot,
   }
 }
 
@@ -592,7 +825,7 @@ function handleWorktreeCleanup(root: string, runId: string, base: string, runWor
 export function registerWorktreeTool(editor: any, deps: { root: string }): void {
   editor.add({
     name: "worktree",
-    options: { namespace: "teamwork", codemode: false },
+    options: { namespace: "teamwork", codemode: { pinned: true } },
     description:
       "Create, diff, merge and clean up run worktrees outside the repository. Setup creates a sentinel base worktree or isolated worker/verifier worktrees; merge only ever writes into the run's sentinel worktree; cleanup is bounded to the run's directory.",
     input: strictInput({

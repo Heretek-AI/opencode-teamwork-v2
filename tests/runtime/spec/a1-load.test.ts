@@ -27,13 +27,14 @@ for (const mode of ["memory", "directory"] as const) {
       expect(loaded.capture.app.name).toBe("opencode-l1")
       expect(loaded.capture.app.channel).toBe("unknown")
 
-      // Exactly the 4 gap-bridge tools, no v0.x leftovers.
+      // Exactly the 4 gap-bridge tools, no v0.x leftovers, and pinned in Code Mode when active.
       const tools = await openLocationTools(loaded, project.root)
-      const teamworkIds = tools.list
-        .map((tool: any) => String(tool.id))
-        .filter((id: string) => id.startsWith("teamwork_"))
-        .sort()
+      const teamworkTools = tools.list.filter((tool: any) => String(tool.id).startsWith("teamwork_"))
+      const teamworkIds = teamworkTools.map((tool: any) => String(tool.id)).sort()
       expect(teamworkIds).toEqual(EXPECTED_TOOLS)
+      for (const tool of teamworkTools) {
+        expect(tool.options?.codemode).toEqual({ pinned: true })
+      }
 
       // The one slash command.
       const commands = await loaded.capture.listCommands()

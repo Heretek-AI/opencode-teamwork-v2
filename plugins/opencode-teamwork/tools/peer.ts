@@ -607,7 +607,7 @@ function handlePeerRead(input: any, ref: { runId: string; runDir: string }): { c
 export function registerPeerTool(editor: any, deps: { root: string }): void {
   editor.add({
     name: "peer",
-    options: { namespace: "teamwork", codemode: false },
+    options: { namespace: "teamwork", codemode: { pinned: true } },
     description:
       "Maintain a run's PEERS.md table and per-peer JSONL inboxes: register a peer (role/session/owned files), list peers, send a bounded message, or read the newest messages for a peer.",
     input: strictInput({

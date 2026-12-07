@@ -1256,7 +1256,7 @@ try {
     const runId = initRes.content.match(/Initialized run (\S+)/)[1]
 
     const statusRes = await tools.teamwork_run.execute({ action: "status", runId }, { sessionID: "ses_root" })
-    assert.match(statusRes.content, /\[team\/swe-orchestrator\] completed \[no-artifact-progress\]/)
+    assert.match(statusRes.content, /\[team\/swe-orchestrator\] waiting \(2 active children\)/)
     assert.match(statusRes.content, /\[team\/reviewer\] failed/)
     assert.match(statusRes.content, /Warning: 2 writer sessions currently running/)
 
