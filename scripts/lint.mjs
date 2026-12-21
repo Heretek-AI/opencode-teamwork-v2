@@ -6,10 +6,13 @@
  *  3. no fail-open empty catch blocks (`catch {}`) in src/
  * Exits 1 listing every violation; otherwise prints a one-line summary.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+// fileURLToPath decodes %20 etc.; URL.pathname keeps escapes and breaks
+// scans on spaced checkout paths (CodeRabbit #111).
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SOURCE_DIRS = ["src", "tests"];
 const SKIP_TEST = /\.skip\(|\.only\(|\bxit\(|\bxdescribe\(/;
 const LEGACY_REF = /legacy_quarantine/;
@@ -35,11 +38,11 @@ function check(path) {
 }
 
 for (const dir of SOURCE_DIRS) {
-  try {
-    walk(join(ROOT, dir));
-  } catch {
-    // Directory created later in the milestone layout; nothing to lint yet.
-  }
+  const target = join(ROOT, dir);
+  // Only an absent top-level dir is tolerated; traversal errors inside an
+  // existing tree propagate and fail lint (CodeRabbit #111).
+  if (!existsSync(target)) continue;
+  walk(target);
 }
 
 if (violations.length > 0) {

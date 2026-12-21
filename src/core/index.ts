@@ -33,6 +33,8 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
+  fstatSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -511,8 +513,11 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
 
   try {
     assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
-    writeJsonAtomic(join(runDir, "run.json"), record);
+    // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
+    // run.json exists the run is discoverable/loadable, and a concurrent
+    // post must never be erased by creator board initialization.
     writeTextAtomic(join(runDir, "board.jsonl"), "");
+    writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     try {
       rmSync(runDir, { recursive: true, force: true });
@@ -722,30 +727,96 @@ export function appendBoardMessage(
   for (const mention of input.mentions ?? []) addMention(mention);
   for (const mention of mentionsFromText(input.text)) addMention(mention);
 
-  const existing = readBoard(dir, 0, options);
-  const last = existing.at(-1);
-  const message: BoardMessage = {
-    seq: last === undefined ? 1 : last.seq + 1,
-    from,
-    text: input.text,
-    mentions,
-    kind,
-  };
-
   const boardPath = join(dir, "board.jsonl");
   assertFileSafe(boardPath);
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
-  let fd: number | undefined;
-  try {
-    fd = openSync(boardPath, flags);
-    writeSync(fd, `${JSON.stringify(message)}\n`);
-  } catch (error) {
-    fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+  // Cross-process lock across read-allocate-append (CodeRabbit #111 Majors;
+  // audit F7): O_APPEND alone does not protect seq allocation — two
+  // processes could mint the same seq and brick the board for later reads.
+  // Exclusive-create lockfile spin with bounded wait; stale locks (>30s)
+  // are reclaimed only after removing via rename+unlink (no follow).
+  const lockPath = `${boardPath}.lock`;
+  const lockDeadline = Date.now() + 10_000;
+  let lockFd: number | undefined;
+  for (;;) {
+    try {
+      lockFd = openSync(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow);
+      break;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") {
+        fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
+      }
+      let stale = false;
+      try {
+        stale = Date.now() - lstatSync(lockPath).mtimeMs > 30_000;
+      } catch (statError) {
+        if (errorCode(statError) === "ENOENT") continue;
+        stale = false;
+      }
+      if (stale) {
+        try {
+          const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomBytes(6).toString("hex")}`;
+          renameSync(lockPath, reclaimPath);
+          rmSync(reclaimPath, { force: true });
+          continue;
+        } catch {
+          // Another process reclaimed it first; fall through to bounded wait.
+        }
+      }
+      if (Date.now() > lockDeadline) {
+        fail("io", `timed out acquiring board lock ${lockPath}`);
+      }
+      const spinUntil = Date.now() + 10;
+      while (Date.now() < spinUntil) {
+        // Bounded busy-wait (<=10s total via lockDeadline) instead of
+        // Atomics.wait, which is unavailable on some host threads.
+      }
+    }
   }
-  return message;
+  try {
+    const existing = readBoard(dir, 0, options);
+    const last = existing.at(-1);
+    const message: BoardMessage = {
+      seq: last === undefined ? 1 : last.seq + 1,
+      from,
+      text: input.text,
+      mentions,
+      kind,
+    };
+    let fd: number | undefined;
+    let originalSize: number | undefined;
+    try {
+      fd = openSync(boardPath, flags);
+      originalSize = fstatSync(fd).size;
+      const encoded = Buffer.from(`${JSON.stringify(message)}\n`, "utf8");
+      // Complete-write loop (CodeRabbit #111): writeSync may return short
+      // counts without throwing; success requires every byte written.
+      let written = 0;
+      while (written < encoded.length) {
+        const n = writeSync(fd, encoded, written, encoded.length - written);
+        if (n <= 0) throw new Error(`writeSync returned ${n} at offset ${written}`);
+        written += n;
+      }
+    } catch (error) {
+      // Roll back a partial append under the lock so the board never keeps
+      // a torn record (later reads fail closed on invalid JSON).
+      if (fd !== undefined && originalSize !== undefined) {
+        try {
+          ftruncateSync(fd, originalSize);
+        } catch {
+          // Best-effort rollback; the io error below still fails closed.
+        }
+      }
+      fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    return message;
+  } finally {
+    if (lockFd !== undefined) closeSync(lockFd);
+    rmSync(lockPath, { force: true });
+  }
 }
 
 /** Messages with `seq > sinceSeq` (default 0 = all), in board order. */

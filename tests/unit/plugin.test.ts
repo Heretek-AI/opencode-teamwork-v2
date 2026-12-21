@@ -260,7 +260,9 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expect(planResult.ok).toBe(true);
 
     // Invalid shapes are core's call: fail closed with ERROR content.
-    expectError(await toolByName(tools, "view_write").execute({ runId, view: {} }));
+    // Authorize first (narrator) so this exercises core validation, not the
+    // agent gate (CodeRabbit #111); unknown-agent denial is tested below.
+    expectError(await toolByName(tools, "view_write").execute({ runId, view: {} }, { agent: "narrator" }));
     expectError(await toolByName(tools, "plan_write").execute({ runId, plan: {} }));
   });
 });

@@ -5,10 +5,19 @@ Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room
 
 One Teamwork run mirrors the `agy` 1.6.1 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
-**workers** via a shared board (`@name` doorbell, `#seq` references), and
-workers report back with `@coordinator [done] …`. Standing roles:
-**narrator** (writes `view.json` only), **monitor** (stall detection),
-**verifier** (tests/regressions only, never edits product files).
+**workers** via a shared board (`@name` doorbell semantics, `#seq`
+references), and workers report back with `@coordinator [done] …`.
+Standing roles: **narrator** (writes `view.json` only), **monitor**
+(stall detection), **verifier** (tests/regressions only, never edits
+product files).
+
+> **Wake semantics (honest limit):** `board_post` only appends a message
+> and `board_wait` returns immediately — neither wakes a worker that has
+> stopped waiting. `@name` is a *matching rule* (`board_read --member` /
+> `board_wait` filter), not a delivery mechanism. Delivering briefs to a
+> live worker requires polling `teamwork_board_wait` or host-level session
+> messaging on top of this board; do not assume a post alone resumes a
+> stopped session (see issue #112).
 
 Verified against **OpenCode v2.6.6** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
@@ -46,14 +55,19 @@ Requires bun ≥1.4 and OpenCode v2.6.6. In your project `opencode.json`:
 { "experimental": { "todo": true, "subagent_depth": 2 } }
 ```
 
-Install the plugin into `.opencode/plugins/` (bundle it):
+Install into your **target project** (commands below run in this package
+checkout; `$TARGET` is your project root — using relative paths here would
+install into this repo instead):
 
 ```sh
-bun build src/plugin/index.ts --target bun --outfile .opencode/plugins/teamwork.js
-cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md .opencode/agents/
+TARGET=/path/to/your-project
+mkdir -p "$TARGET/.opencode/plugins" "$TARGET/.opencode/agents"
+bun build src/plugin/index.ts --target bun --outfile "$TARGET/.opencode/plugins/teamwork.js"
+cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$TARGET/.opencode/agents/"
 ```
 
-Then ask the coordinator agent to create a run and brief workers.
+Then, in the target project, ask the coordinator agent to create a run
+and brief workers.
 
 ## Develop
 
