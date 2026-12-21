@@ -262,8 +262,14 @@ describe("run + board roundtrip (temp XDG store)", () => {
     // Invalid shapes are core's call: fail closed with ERROR content.
     // Authorize first (narrator) so this exercises core validation, not the
     // agent gate (CodeRabbit #111); unknown-agent denial is tested below.
-    expectError(await toolByName(tools, "view_write").execute({ runId, view: {} }, { agent: "narrator" }));
-    expectError(await toolByName(tools, "plan_write").execute({ runId, plan: {} }));
+    const invalidViewText = expectError(
+      await toolByName(tools, "view_write").execute({ runId, view: {} }, { agent: "narrator" }),
+    );
+    // Prove core validation (not the agent gate) rejected it: exact message.
+    expect(invalidViewText).toBe('ERROR: view is missing required key "version"');
+    expect(invalidViewText).not.toContain("view_write denied");
+    const invalidPlanText = expectError(await toolByName(tools, "plan_write").execute({ runId, plan: {} }));
+    expect(invalidPlanText).toContain("plan is missing required key");
   });
 });
 

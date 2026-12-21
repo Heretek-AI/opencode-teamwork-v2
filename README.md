@@ -13,8 +13,9 @@ product files).
 
 > **Wake semantics (honest limit):** `board_post` only appends a message
 > and `board_wait` returns immediately — neither wakes a worker that has
-> stopped waiting. `@name` is a *matching rule* (`board_read --member` /
-> `board_wait` filter), not a delivery mechanism. Delivering briefs to a
+> stopped waiting. `@name` is a *matching rule* (the `member` field of
+> `teamwork_board_read`, or `opencode-teamwork board <runId> --member <name>`),
+> not a delivery mechanism. Delivering briefs to a
 > live worker requires polling `teamwork_board_wait` or host-level session
 > messaging on top of this board; do not assume a post alone resumes a
 > stopped session (see issue #112).

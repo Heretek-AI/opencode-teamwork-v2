@@ -814,74 +814,102 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   return { from, text: input.text, kind, mentions: collectMentions(input) };
 }
 
-type BoardLockStaleState = "stale" | "fresh" | "missing";
-
-function boardLockStaleState(lockPath: string): BoardLockStaleState {
-  try {
-    return Date.now() - lstatSync(lockPath).mtimeMs > 30_000 ? "stale" : "fresh";
-  } catch (statError) {
-    if (errorCode(statError) === "ENOENT") return "missing";
-    return "fresh";
-  }
+// Cross-process board lock (CodeRabbit #111 Majors; audit F7). O_APPEND
+// alone does not protect seq allocation: two processes could mint the same
+// seq and brick the board for later reads. The lock is an exclusive-create
+// file carrying a random ownership token; contenders wait (yielding the
+// CPU via Atomics.wait where available) up to the deadline and then fail
+// closed. There is deliberately NO age-based stale reclamation: lock age
+// cannot prove the owner exited (a paused owner resuming later would
+// double-allocate), and rename-based reclaim is not replacement-safe
+// (a second contender can rename a fresh lock). A crashed owner's lock
+// therefore blocks appends until an operator removes it — fail-closed
+// beats corrupt.
+// Ownership token written into our lock file; release verifies it before
+// unlinking so we never delete another process's fresh lock.
+interface BoardLock {
+  fd: number;
+  token: string;
 }
 
-function tryReclaimStaleLock(lockPath: string): boolean {
-  try {
-    const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomBytes(6).toString("hex")}`;
-    renameSync(lockPath, reclaimPath);
-    rmSync(reclaimPath, { force: true });
-    return true;
-  } catch {
-    // Another process reclaimed it first; fall through to bounded wait.
-    return false;
-  }
+function boardLockToken(): string {
+  return `${process.pid}:${randomBytes(16).toString("hex")}`;
 }
+
+const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 
 function spinBoardLockWait(): void {
-  // Bounded busy-wait (<=10s total via lockDeadline) instead of
-  // Atomics.wait, which is unavailable on some host threads.
-  const spinUntil = Date.now() + 10;
-  while (Date.now() < spinUntil) {
-    // Intentionally empty spin body; deadline bounds the loop.
-  }
-}
-
-function handleBoardLockContention(lockPath: string, lockDeadline: number): boolean {
-  const stale = boardLockStaleState(lockPath);
-  if (stale === "missing") return true;
-  if (stale === "stale" && tryReclaimStaleLock(lockPath)) return true;
-  if (Date.now() > lockDeadline) {
-    fail("io", `timed out acquiring board lock ${lockPath}`);
-  }
-  spinBoardLockWait();
-  return false;
-}
-
-function acquireBoardLock(lockPath: string, noFollow: number): number {
-  // Cross-process lock across read-allocate-append (CodeRabbit #111 Majors;
-  // audit F7): O_APPEND alone does not protect seq allocation — two
-  // processes could mint the same seq and brick the board for later reads.
-  // Exclusive-create lockfile spin with bounded wait; stale locks (>30s)
-  // are reclaimed only after removing via rename+unlink (no follow).
-  const lockDeadline = Date.now() + 10_000;
-  for (;;) {
-    try {
-      return openSync(
-        lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
-      );
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") {
-        fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
-      }
-      if (handleBoardLockContention(lockPath, lockDeadline)) continue;
+  // Yield ~10ms without busy-spinning (CodeRabbit #111). Atomics.wait is
+  // unavailable on some host threads (e.g. Bun main thread restrictions);
+  // fall back to a short bounded spin there. Either way the acquire
+  // deadline bounds total wait.
+  try {
+    Atomics.wait(LOCK_WAIT_CELL, 0, 0, 10);
+  } catch {
+    const spinUntil = Date.now() + 10;
+    while (Date.now() < spinUntil) {
+      // Intentionally empty spin body; deadline bounds the loop.
     }
   }
 }
 
-function releaseBoardLock(lockFd: number, lockPath: string): void {
-  closeSync(lockFd);
-  rmSync(lockPath, { force: true });
+function handleBoardLockContention(lockPath: string, lockDeadline: number): void {
+  if (Date.now() > lockDeadline) {
+    fail("io", `timed out acquiring board lock ${lockPath}`);
+  }
+  spinBoardLockWait();
+}
+
+function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
+  const lockDeadline = Date.now() + 10_000;
+  for (;;) {
+    const token = boardLockToken();
+    try {
+      const fd = openSync(
+        lockPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      );
+      try {
+        writeFileSync(fd, token);
+      } catch (writeError) {
+        closeSync(fd);
+        rmSync(lockPath, { force: true });
+        fail("io", `cannot write board lock ${lockPath}: ${errorMessage(writeError)}`);
+      }
+      return { fd, token };
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      if (errorCode(error) !== "EEXIST") {
+        fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
+      }
+      handleBoardLockContention(lockPath, lockDeadline);
+    }
+  }
+}
+
+function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
+  // Ownership check before append (CodeRabbit #111): if our lock file was
+  // removed/replaced underneath us, appending would race another writer.
+  let current: string;
+  try {
+    current = readFileSync(lockPath, "utf8");
+  } catch (error) {
+    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+  }
+  if (current !== lock.token) {
+    fail("io", `board lock ownership lost before append: ${lockPath}`);
+  }
+}
+
+function releaseBoardLock(lock: BoardLock, lockPath: string): void {
+  closeSync(lock.fd);
+  // Unlink only if the file still carries our token; never delete a
+  // successor's fresh lock.
+  try {
+    if (readFileSync(lockPath, "utf8") === lock.token) rmSync(lockPath, { force: true });
+  } catch {
+    // Lock already gone (operator cleanup); nothing to release.
+  }
 }
 
 function writeAllSync(fd: number, encoded: Buffer): void {
@@ -926,8 +954,14 @@ function appendUnderLock(
   boardPath: string,
   flags: number,
   validated: ValidatedBoardInput,
-  options?: StoreOptions,
+  options: StoreOptions | undefined,
+  lock: BoardLock,
+  lockPath: string,
 ): BoardMessage {
+  // Re-verify ownership immediately before allocating the seq and writing:
+  // if the lock file was removed/replaced while we waited, fail closed
+  // instead of racing the successor (CodeRabbit #111 Major).
+  assertBoardLockOwned(lock, lockPath);
   const existing = readBoard(dir, 0, options);
   const last = existing.at(-1);
   const message: BoardMessage = {
@@ -959,11 +993,11 @@ export function appendBoardMessage(
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
   const lockPath = `${boardPath}.lock`;
-  const lockFd = acquireBoardLock(lockPath, noFollow);
+  const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return appendUnderLock(dir, boardPath, flags, validated, options);
+    return appendUnderLock(dir, boardPath, flags, validated, options, lock, lockPath);
   } finally {
-    releaseBoardLock(lockFd, lockPath);
+    releaseBoardLock(lock, lockPath);
   }
 }
 
