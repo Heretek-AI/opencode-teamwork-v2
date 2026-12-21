@@ -8,6 +8,22 @@
     "url": "git+https://github.com/Heretek-AI/opencode-teamwork-v2.git"
   },
   "type": "module",
+  "files": [
+    "src/core/index.ts",
+    "src/plugin/index.ts",
+    "src/cli/index.ts",
+    "agents/coordinator.md",
+    "agents/worker.md",
+    "agents/narrator.md",
+    "agents/monitor.md",
+    "agents/verifier.md",
+    "docs/GROUND_TRUTH.md",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "AGENTS.md"
+  ],
   "exports": {
     ".": "./src/plugin/index.ts"
   },

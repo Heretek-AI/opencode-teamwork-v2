@@ -19,13 +19,8 @@ opencode/
 HANDOFF.md
 
 # local reverse-engineering scratch data
-.re-scratch/
-docs/re/_scratch/
 
 # compiled re tool binaries (sources stay tracked)
-docs/re/tools/pclntab/pclntab
-docs/re/tools/strhdr/strhdr
-signer/target/
 
 # Local Claude Code overrides (never synced by fleet-sync)
 .claude/settings.local.json
@@ -33,5 +28,4 @@ logs_*.zip
 
 # Greenfield clean-room rebuild (M0)
 .scratch/
-legacy_quarantine/
 coverage/
