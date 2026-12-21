@@ -112,6 +112,15 @@ typechecks, lints, and tests green today. No legacy code read/copied (quarantine
   `test:unit` (`bun test tests/unit`), `test:e2e` (`bun test tests/e2e` — M2 asserts plugin
   load + `{id,setup}` shape only; M4 replaces with real-runtime E2E), `check` = typecheck+lint+test:unit.
 - `.gitignore`: added `coverage/` (`dist/`, `.scratch/`, `legacy_quarantine/` already present).
-## M3 — (pending)
-## M4 — (pending)
+## M3 — Parallel implementation (commits 96d31e8 scaffold, 8ecb821)
+
+Three Depth-1 teams on disjoint paths + Depth-2 workers. `bun run check` exit 0: tsc clean, lint ok, 75 unit tests (core 51 incl. containment/wake/view-plan validation, plugin 12 fake-ctx, cli 12).
+
+## M4 — Real-runtime E2E + adversarial sabotage (a47e671)
+
+Team A E2E: `.scratch/spike`-proven layout replicated — `bun build` bundle at `.opencode/plugins/teamwork.js`, `git init` tmp project, real `opencode run --standalone --auto --format json`, `XDG_DATA_HOME` isolation for core store. 4 pass/0 fail twice: agents parse via `opencode debug agents`; model drives `teamwork_run_create → board_post (seq1 @parser) → board_read` with `run.json`+`board.jsonl` persisted; depth-2 `general` calls `teamwork_ping` → `pong:depth2` relayed (host streams root parts only). Attempt1 failures were harness-only (`plugin list` truncation poll, child-part assumption) and fixed honestly.
+
+Team B audit (`.scratch/sabotage/REPORT.md`): 2 HIGH, 9 MEDIUM, 4 LOW. Fixed at Depth 0 (a47e671): F2 `view_write` unknown-agent fail-open → denied; F4 token-substring allow → exact match (`worker-coordinator` rejected); F5 CLI `--member` author-filter → §4.1 wake filter; F11 plan title 4-8 words enforced. Remaining MEDIUMs documented, not fixed: F1 hook fail-open/mutation unverified on live host, F3 prompt-only role boundaries, F6 no-opts containment tail-only, F7 racy seq append, F8 semantic swallows, F9 monitor no mechanism, F10 silent zero-tool setup. +3 regression tests → 78 unit pass.
+
+Sabotage (disposable sibling worktree @8ecb821/a47e671, removed after): S1 remove `board_post.required` → unit fail `plugin.test.ts:124` (74/1); S2 neuter shell-deny → unit fail `plugin.test.ts:299` (74/1). E2E sabotage at Depth 0: S1 schema-only → E2E still 4/0 (execute re-validation + model supplies fields — correct robustness, recorded); `editor.namespace()` rename → E2E still 4/0 because `editor.add` `options.namespace` wins the effective id; options-namespace rename (8 tools) → E2E FAIL `expected completed tool_use for teamwork_run_create; observed tools: [{"tool":"teamwork-broken_run_create",…}]` 3 pass/1 fail exit 1. Clean HEAD re-verified: check 0 (78 tests), e2e 0 (4 pass).
 ## M5 — (pending)
