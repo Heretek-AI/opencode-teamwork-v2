@@ -34,3 +34,4 @@ logs_*.zip
 # Greenfield clean-room rebuild (M0)
 .scratch/
 legacy_quarantine/
+coverage/

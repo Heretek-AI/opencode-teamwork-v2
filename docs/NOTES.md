@@ -81,7 +81,37 @@ Worker (a) first write truncated at §3, repaired (165 lines, END-OF-WORKER-A) r
 Team B (spike): `.scratch/spike/RESULTS.md` (399 lines). PROVEN on real opencode v2.6.6: flat + directory plugins auto-load; `{id,setup(ctx)}` (callable default fails, WARN only at `--log-level debug --print-logs`); `ctx.tool.transform` + `editor.add` → model called `spike_echo` → `SPIKE_ECHO:SPIKE_PING_106`; hooks tool.execute.before/after, session.prompt, permission.evaluate (fires subagent/shell/assert only), shell.create.before; `todo:false` 35→34 tools; depth-2 chain executed. Host default subagent_depth = 2 (binary `?? 2`), NOT 1. NOT proven: codemode:true, permission deny/ask, Effect form, V1 server().
 
 Synthesis: `docs/GROUND_TRUTH.md` written by coordinator from both. M1 #106 ready to close after commit.
-## M2 — (pending)
+## M2 — Greenfield architecture scaffold (#107, 2026-12-21)
+
+Design target: GROUND_TRUTH §11 simplest faithful port (one plugin, thin CLI, minimal agents,
+XDG/local store, fail-closed guards, real-runtime E2E) — built as the smallest scaffold that
+typechecks, lints, and tests green today. No legacy code read/copied (quarantine untouched).
+
+### Decisions
+- **Layout**: `src/core/` (pure domain helpers), `src/plugin/` (OpenCode plugin entry),
+  `src/cli/` (thin CLI), `agents/` (M3 fills coordinator/narrator/monitor/verifier per §4),
+  `tests/unit/` + `tests/e2e/` (bun:test), `scripts/lint.mjs`. `src/core/index.ts` exports only
+  `VERSION` + `isValidRunId` (§8 id regex `^[a-z0-9-]{1,40}$`) — no fake `createRun` success.
+- **Zero runtime deps** (`"dependencies": {}` kept): bun builtins + local structural types for the
+  plugin context, so `src/` never imports `@opencode/*`. Only devDeps: `typescript` + `@types/bun`
+  (typecheck/tests only). Host resolves plugin types itself at discovery time (§9).
+- **Plugin** (`src/plugin/index.ts`): §9-proven plain-object `{id:"opencode-teamwork", setup(ctx)}`;
+  `ctx.tool.transform` + `editor.namespace` + one no-op `teamwork_ping` with
+  `options:{namespace:"teamwork", codemode:false}` (codemode:true unproven, §9 — not claimed).
+  The exact `content` item shape is a local type until M4 verifies it on the live host.
+- **CLI** (`src/cli/index.ts`, bun shebang): `doctor` only — opencode/bun/node versions +
+  `experimental.todo`/`experimental.subagent_depth` read (never assumed, §9) from
+  `$XDG_CONFIG_HOME/opencode/opencode.json` or `~/.config/opencode/opencode.json`;
+  anything else prints usage + exit 2. `status`/`run` are M4 (§11 names them, not scaffolded here).
+- **Package**: single clean `package.json` (`type:"module"`, `exports["."]` → plugin entry,
+  `bin` → CLI), version reset to `0.1.0` for the rebuild. Publishing/packaging shape
+  (`.opencode/plugins/<dir>/index.js` bundling per §9) is deferred to M4/M5 — not faked in M2.
+- **Toolchain scripts**: `typecheck` (`tsc --noEmit`, strict ES2022/bundler resolution,
+  excludes quarantine/scratch/node_modules/dist), `lint` (zero-dep `scripts/lint.mjs`: no
+  legacy_quarantine refs in src/tests, no `.skip/.only/xit/xdescribe`, no empty catch in src/),
+  `test:unit` (`bun test tests/unit`), `test:e2e` (`bun test tests/e2e` — M2 asserts plugin
+  load + `{id,setup}` shape only; M4 replaces with real-runtime E2E), `check` = typecheck+lint+test:unit.
+- `.gitignore`: added `coverage/` (`dist/`, `.scratch/`, `legacy_quarantine/` already present).
 ## M3 — (pending)
 ## M4 — (pending)
 ## M5 — (pending)
