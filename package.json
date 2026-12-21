@@ -1,83 +1,45 @@
 {
   "name": "@heretek-ai/opencode-teamwork-v2",
-  "version": "1.0.5",
-  "description": "Antigravity-style multi-agent orchestration for OpenCode V2 — 26 agents, 1 command, prompt-led Sentinel -> route orchestrator -> leaf worker hierarchy.",
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "opencode-v2",
-    "agents",
-    "multi-agent",
-    "orchestration",
-    "teamwork",
-    "deepseek"
-  ],
+  "version": "0.1.0",
+  "description": "Greenfield clean-room rebuild: Antigravity-style swarm orchestration for OpenCode (M2 scaffold).",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Heretek-AI/opencode-teamwork-v2.git"
   },
-  "homepage": "https://github.com/Heretek-AI/opencode-teamwork-v2#readme",
-  "bugs": {
-    "url": "https://github.com/Heretek-AI/opencode-teamwork-v2/issues"
-  },
   "type": "module",
-  "exports": {
-    ".": "./plugins/opencode-teamwork/index.ts"
-  },
-  "main": "./plugins/opencode-teamwork/index.ts",
-  "bin": {
-    "opencode-teamwork": "bin/opencode-teamwork.mjs",
-    "opencode-teamwork-v2": "bin/opencode-teamwork.mjs"
-  },
   "files": [
-    "agents",
-    "plugins",
-    "lib",
-    "bin",
-    "docs",
-    "!docs/re/**",
-    "!docs/NOTES.md",
-    "scripts",
-    "postinstall.mjs",
+    "src/core/index.ts",
+    "src/plugin/index.ts",
+    "src/cli/index.ts",
+    "agents/coordinator.md",
+    "agents/worker.md",
+    "agents/narrator.md",
+    "agents/monitor.md",
+    "agents/verifier.md",
+    "docs/GROUND_TRUTH.md",
     "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
     "SECURITY.md",
-    "LICENSE"
+    "AGENTS.md"
   ],
+  "exports": {
+    ".": "./src/plugin/index.ts"
+  },
+  "bin": {
+    "opencode-teamwork": "./src/cli/index.ts"
+  },
   "scripts": {
-    "postinstall": "node ./postinstall.mjs",
-    "lint:prompts": "node ./scripts/lint-prompts.mjs",
-    "lint:security": "node ./scripts/lint-security-claims.mjs",
-    "test:cost": "node ./scripts/test-cost.mjs",
-    "test:catalog": "node ./scripts/test-catalog.mjs",
-    "test:subagent-hooks": "node ./scripts/test-subagent-hooks.mjs",
-    "test:tool-schema": "node ./scripts/test-tool-schema.mjs",
-    "test:doctor": "node ./scripts/test-doctor.mjs",
-    "test:run-store": "node ./scripts/test-run-store.mjs",
-    "test:worktree": "node ./scripts/test-worktree.mjs",
-    "test:cli": "node ./scripts/test-cli.mjs",
-    "test:release-consistency-checker": "node ./scripts/test-release-consistency.mjs",
-    "test:release-consistency": "node ./scripts/check-release-consistency.mjs",
-    "test": "npm run lint:prompts && npm run lint:security && npm run test:cost && npm run test:catalog && npm run test:subagent-hooks && npm run test:tool-schema && npm run test:doctor && npm run test:run-store && npm run test:worktree && npm run test:cli && npm run test:release-consistency",
-    "init": "node ./bin/opencode-teamwork.mjs init",
-    "models": "node ./bin/opencode-teamwork.mjs models",
-    "doctor": "node ./bin/opencode-teamwork.mjs doctor",
-    "runs": "node ./bin/opencode-teamwork.mjs runs",
-    "clean": "node ./bin/opencode-teamwork.mjs clean"
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint.mjs",
+    "test:unit": "bun test tests/unit",
+    "test:e2e": "bun test tests/e2e",
+    "check": "bun run typecheck && bun run lint && bun run test:unit"
   },
   "dependencies": {},
-  "peerDependencies": {
-    "@opencode/plugin": "^2.4"
-  },
-  "peerDependenciesMeta": {
-    "@opencode/plugin": {
-      "optional": true
-    }
-  },
-  "engines": {
-    "node": ">=18"
-  },
-  "publishConfig": {
-    "access": "public"
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
   }
 }

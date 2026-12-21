@@ -1,283 +1,132 @@
-# OpenCode 2.4.4 Spike & Baseline Notes
+# NOTES — Greenfield Clean-Room Rebuild (empirical log)
 
-> Descriptive, not normative: this file records how Milestone 1 explored the
-> host. It is excluded from the npm tarball and is not part of the 1.0.0
-> contract; `AGENTS.md`, `README.md` and `CHANGELOG.md` are authoritative.
+> Source of truth alongside GitHub Epic #105. No secrets from `~/.gemini/` are recorded here.
+> Legacy code is quarantined in `legacy_quarantine/` (gitignored) and must NOT be read/copied during M1–M4.
 
-Milestone 1 of the `1.0.0` rewrite. Everything below was observed against the
-pinned `tests/runtime` toolchain (`@opencode/core@2.4.4`, `@opencode/sdk@2.4.4`,
-`@opencode/plugin@2.4.4`, `@opencode/ai@2.4.4`, `effect@4.1.0`) through the real
-embedded host in `tests/runtime/harness/load.ts`. No host source was modified.
+## M0 — Quarantine, fresh agy, GitHub tracking (2026-12-21)
 
-## 1. How the spike was run
+Branch: `greenfield/clean-rebuild` (from `main` @ `ecb8432`)
 
-A throwaway Bun script lived at `/tmp/spike-m1.ts` (outside the repository),
-imported `tests/runtime/harness/{project,load,tools}.ts`, and registered one
-extra plugin with a `permission.hook("evaluate")` and a
-`session.hook("context")`. It was run with:
-
-```sh
-cd tests/runtime
-bun /tmp/spike-m1.ts
-# exit 0
+### Toolchain (verbatim)
+```
+$ opencode --version
+opencode v2.6.6
+$ bun --version
+1.4.4
+$ node --version
+v26.15.1
+$ gh --version
+gh version 2.104.0 (2026-11-16)
+$ git --version
+git version 2.56.1
+$ gh auth status
+✓ Logged in to github.com account BillyOutlast
+(token redacted)
 ```
 
-The host line printed by `load.ts` for every boot:
-
-```text
-[l1] @opencode/core=2.4.4 sdk=2.4.4 plugin=2.4.4 ai=2.4.4 effect=4.1.0 host=2.4.4 mode=memory
-```
-
-The spike file was deleted after the run and is not part of any commit.
-`tests/runtime/node_modules` is not present in a fresh worktree; install it first
-with `cd tests/runtime && bun install --frozen-lockfile`.
-
-## 2. `ctx.permission.hook("evaluate")`
-
-Verified against
-`tests/runtime/node_modules/@opencode/plugin/dist/promise/permission.d.ts:7-16`:
-
-```ts
-export interface PermissionEvaluation {
-  readonly sessionID: Session.ID;
-  readonly agent?: Agent.ID;
-  readonly action: string;
-  readonly resources: ReadonlyArray<string>;
-  readonly metadata?: Record<string, unknown>;
-  readonly source?: Permission.Source;
-  effect: Permission.Effect;          // "allow" | "deny" | "ask"
-  message?: string;
-}
-```
-
-Observed event shape (the spike logged `Object.keys(ev)`; `metadata` and
-`source` are present as keys but `undefined` when the host has none, and
-`message` is absent until a hook sets it):
-
+`~/.config/opencode/opencode.json` contains:
 ```json
-{"keys":["sessionID","agent","action","resources","metadata","source","effect"],
- "agent":"m1/leaf","action":"edit","resources":["src/index.ts"],"effect":"allow"}
+"experimental": { "todo": true, "subagent_depth": 2, "location_idle_timeout": "4 hours" }
 ```
+Also registers MCP server `rea` (`rea mcp` via bunx cache) — REA is available headless via MCP without `npx rea-agents setup`.
 
-The spike hook set `ev.effect = "deny"` and `ev.message = "..."` for a leaf
-role (`m1/leaf`) on `edit` and `subagent`. Results through
-`ctx.permission.assert(...)` (the same path `a5-permission-hook.test.ts` uses;
-the session was first set to `[{ action: "*", resource: "*", effect: "allow" }]`
-so the outcome is the hook's, not the agent markdown's own rule):
-
-```text
-spike leaf edit: REJECTED: m1 spike: leaf role is read-only
-spike leaf subagent: REJECTED: m1 spike: leaf role is read-only
-spike leaf shell (control): RESOLVED (allowed)
-team/verifier edit (teamwork hook): REJECTED: team/verifier is restricted during a Teamwork run (edit denied).
-team/verifier subagent (teamwork hook): REJECTED: team/verifier is restricted during a Teamwork run (subagent denied).
-team/worker edit (control): RESOLVED (allowed)
+### Fresh agy vs installed agy
+Fresh download (prompt said "zip"; Linux release asset is tar.gz — recorded as-is):
 ```
-
-Conclusion: setting `ev.effect = "deny"` on the `evaluate` event blocks `edit`
-and `subagent` for a leaf role; `shell` on the same role and `edit` on a
-non-read-only role remain allowed. Denying is observable to the caller as a
-rejection carrying `ev.message`.
-
-## 3. `ctx.session.hook("context")`
-
-Verified against
-`tests/runtime/node_modules/@opencode/plugin/dist/promise/session.d.ts:37-43`:
-
-```ts
-export interface SessionContext extends SessionRequest {
-  readonly agent: Agent.ID;
-  tools: Record<string, { description: string; input: JsonSchema.JsonSchema }>;
-}
+URL: https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz
+sha256(tar.gz): 773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
+  .scratch/agy-fresh/agy_cli_linux_x64.tar.gz
+contains: antigravity (352.8M ELF x86-64, stripped)
+$ sha256sum .scratch/agy-fresh/antigravity /home/john/.local/bin/agy
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  .scratch/agy-fresh/antigravity
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  /home/john/.local/bin/agy
+$ .scratch/agy-fresh/antigravity --version  ->  1.6.1
+$ cmp .scratch/agy-fresh/antigravity /home/john/.local/bin/agy -> IDENTICAL
 ```
+Installed binary `--help` lists subcommands: `acp, agent(s), agentview, changelog, conversations, install, login/logout, mcp, mic-serve, models, plugin(s), remote-control, server, update, usage` and print-mode flags (`--print/-p, --output-format text|json|stream-json, --input-format, --json-schema, --model, --effort none|low|medium|high|xhigh|max, --mode accept-edits|auto|plan, --sandbox, --dangerously-skip-permissions`).
+`agy models` (verbatim, truncated): gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-helium-*, gemini-4-hydrogen-*, gemini-pro-orchestrator(-neon), claude-opus-5-5-*, claude-sonnet-5-5-*.
 
-(`SessionRequest` carries `sessionID`, `model`, `system: Array<SystemPart>`,
-`messages`, `options`.)
-
-Observed hook event keys from the live run:
-`sessionID, model, system, messages, options, agent, tools` — i.e. the `draft`
-plus `agent` and `tools`, exactly the shape `SessionContext` declares.
-
-### 3.1 Appending a system part
-
-The spike hook appended `{ type: "text", text: "M1 SPIKE SYSTEM PART: ..." }` to
-`event.system` when `event.agent` starts with `team/`, then the spike called the
-host's real `SessionModelRequest.primary(...)` (the service the session runner
-calls at `rpc-qd412hrd.js:320`) and inspected the prepared request:
-
-```text
-event.system after hook (team/worker): [
-  {"type":"text","text":"# Your Model\n- Name: Seaglass Alpha Free\n- Provider ID: opencode\n- Model ID: seaglass-alpha-free"},
-  {"type":"text","text":"M1 SPIKE SYSTEM PART: injected once for team/* agents."}
-]
-request.system has spike part: true
+### morluto/rea
 ```
-
-So a `team/*` context hook can append a `SystemPart`, and the host carries the
-mutated `system` array into the prepared model request. The first part in the
-list is the host's own `# Your Model` block; the spike part is second.
-
-### 3.2 Does mutating `req.tools` filter tools? — YES
-
-The spike passed two fake tool definitions (`m1_visible`, `m1_hidden`) into
-`primary()`. For agent `m1/leaf-filter` the context hook deleted
-`event.tools["m1_hidden"]`; for the control run it did not:
-
-```text
-event.tools keys: m1_visible,m1_hidden
-request.tools names (no filter): m1_visible,m1_hidden
-
-event.tools keys after delete (m1/leaf-filter): m1_visible
-request.tools names (filtered): m1_visible
+$ git clone https://github.com/morluto/rea .scratch/rea
+$ git -C .scratch/rea rev-parse HEAD
+a90e564fc44998762247aed9d9cc8d7e35eeb6db
 ```
+README: MCP or terminal analysis; setup via `npx rea-agents setup` (already satisfied by rea MCP in opencode config).
 
-Observed result: deleting a key from `event.tools` removes that tool from the
-prepared model request. This matches the host implementation:
-`PluginHooks.trigger` returns the same event object it passes to callbacks after
-awaiting every callback (`rpc-r35yy75s.js:47-54`), and
-`SessionModelRequest.prepare` builds its tool list from
-`Object.entries(shaped.tools ?? {})` (`rpc-dtc70r11.js:206-214`) and its system
-from `shaped.system` (`rpc-dtc70r11.js:239`). Therefore a context hook may
-replace `event.tools` with a filtered record and the host honours it; it does
-not have to keep every exposed tool. (The 1.0.0 bridge tools can still stay
-small either way.)
-
-Caveats: this probe called the host's request-preparation service directly; it
-did not make a network/model call. The prepared request object is the same one
-the session runner hands to the transport.
-
-## 4. `experimental.subagent_depth`
-
-Source citations verified in the installed tree:
-
-- Default is `1`:
-  `tests/runtime/node_modules/@opencode/core/dist/chunks/rpc-25tap7yr.js:16`
-  `const limit = latest2(yield* config.entries(), "experimental")?.subagent_depth ?? 1;`
-- Top-level `subagent_depth` is rejected/ignored; it must be nested under
-  `experimental`: `tests/runtime/node_modules/@opencode/core/dist/chunks/rpc-898wxm5r.js:62`
-  `var unsupportedTopLevel = ["logLevel", "server", "subagent_depth", "layout"];`
-- The exact refusal string:
-  `tests/runtime/node_modules/@opencode/core/dist/chunks/rpc-cqxwbxrg.js:108`
-  `` `Subagent depth limit reached (${limit}). Increase "experimental.subagent_depth" to allow nested subagents.` ``
-
-Live check: the spike created a depth-0 session and a depth-1 child
-(`parentID` set), then invoked the real built-in `subagent` tool from the child
-through `tests/runtime/harness/tools.ts` `runtimeExecute`. The host config was
-written to `<configDir>/opencode.json` before boot (the harness reads that file;
-`harness/project.ts:129-135` and `harness/load.ts:125-137`).
-
-Default (no `experimental` key):
-
-```text
-[default] config={ "$schema": "https://opencode.ai/config.json", "plugins": [] }
-[default] depth-1 session=ses_... parent=ses_...
-[default] dispatch from depth-1 session: REJECTED: Subagent depth limit reached (1). Increase "experimental.subagent_depth" to allow nested subagents.
+### ~/.gemini/ layout (non-sensitive directory listing only, read-only)
 ```
-
-With `"experimental": { "subagent_depth": 2 }`:
-
-```text
-[depth2] config={ "$schema": "https://opencode.ai/config.json", "plugins": [], "experimental": { "subagent_depth": 2 } }
-[depth2] depth-1 session=ses_... parent=ses_...
-[depth2] dispatch from depth-1 session: RESOLVED metadata={"sessionID":"ses_...","status":"running"}
+~/.gemini/{GEMINI.md, settings.json, config/, antigravity/, antigravity-cli/, extensions/, history/, skills/, tmp/, projects.json}
+~/.gemini/antigravity-cli/{builtin/{contrib,plugins,skills}, brain/<uuid>/{scratch,.system_generated,.user_uploaded}, cache, conversations, daemon, knowledge, log, mcp, plugin_data, ...}
+~/.gemini/antigravity-cli/builtin/plugins/swarm/ (+ sidecars/swarm_board/)
+~/.gemini/antigravity-cli/builtin/skills/{native_swarm, agy-customizations, antigravity_guide, automation, conversations?, memory, run-workflow, swarm_*, ...}
+~/.gemini/config/{plugins, projects, skills, GEMINI.md, config.json, hooks.json, mcp_config.json, import_manifest.json}
 ```
+Files named `antigravity-oauth-token`, `settings.json*`, `mcp_config.json*` exist and were NOT opened/copied/logged. `du`: antigravity-cli 8.2G (mostly brain/caches), config 796K, extensions 6.9M. Details via REA in M1 using paths only.
 
-So the default rejects the second level of
-`Sentinel (0) -> Orchestrator (1) -> Worker (2)` with the exact message above;
-`experimental.subagent_depth: 2` allows it. Dispatching from depth 0 still
-works with the default (that is what the existing `k-subagent-idle` suite does).
+### Quarantine
+Moved to `legacy_quarantine/` (gitignored, toolchain-excluded): `plugins/ lib/ bin/ agents/ scripts/ tests/ postinstall.mjs docs/adr/ docs/{ARTIFACTS,GUARDRAILS,ADMIN-HARDENING,SIGNER-PROTOCOL,OPENCODE-COMPATIBILITY,AUDIT-REMEDIATION-2026-11}.md docs/re/antigravity-teamwork/`
+Added to `.gitignore`: `.scratch/`, `legacy_quarantine/`
 
-Read-only observation of the current machine config: `~/.config/opencode/opencode.json`
-contains
+### GitHub tracking issues
+- Epic: #105 `[Epic] Greenfield Rebuild of opencode-teamwork-v2`
+- M1: #106, M2: #107, M3: #108, M4: #109, M5: #110
 
-```json
-"experimental": {
-  "todo": true,
-  "subagent_depth": 1,
-  "location_idle_timeout": "4 hours"
-}
-```
+## M1 — Parallel RE + runtime spikes (2026-12-21)
 
-That file was **not** modified by this milestone. On this host a two-level
-dispatch would currently fail until the user sets `subagent_depth` to `2`.
+Team A (REA): `.scratch/re-work/RE_FINDINGS.md` (475 lines) + workers a/b/c. REA deep provider NOT bound (verbatim `provider_unavailable: "No analysis tool that can open this file is set up on this computer yet."` — ghidra JDK25 ENOENT, hopper missing, ida/kuna unconfigured). Fallbacks used: Go/ELF/objdump/Rizin inspectors. `inspect_file_strings` refused (>32768 strings); `/x jetski` >10MiB MCP budget. Binary = Go `google3/third_party/jetski/cmd/cli/cli` go1.28-RC00 stripped PIE.
+Findings: 19 commands; `--mode accept-edits|auto|plan`, `--effort …|max`; `agy agent(s)` empty here; native swarm (board, `@name` wakeup, `[done]`, inherit/share/branch, narrator/monitor/verifiers) + dynamic workflow (`agent/parallel/pipeline/phase`, required schema+`finish`, `with_budget`); 23 live models vs binary picker (Argon/Max) mismatch unresolved; 1 builtin plugin `swarm` (no version), 21 builtin skills (3× `name: swarm`), swarm_board sidecar schema `allows_user_interactions:false`; automation grants verified-prefix only, start DISABLED.
+Worker (a) first write truncated at §3, repaired (165 lines, END-OF-WORKER-A) reusing prior REA ids only.
 
-## 5. Baseline at 0.21.2 (recorded, not fixed here)
+Team B (spike): `.scratch/spike/RESULTS.md` (399 lines). PROVEN on real opencode v2.6.6: flat + directory plugins auto-load; `{id,setup(ctx)}` (callable default fails, WARN only at `--log-level debug --print-logs`); `ctx.tool.transform` + `editor.add` → model called `spike_echo` → `SPIKE_ECHO:SPIKE_PING_106`; hooks tool.execute.before/after, session.prompt, permission.evaluate (fires subagent/shell/assert only), shell.create.before; `todo:false` 35→34 tools; depth-2 chain executed. Host default subagent_depth = 2 (binary `?? 2`), NOT 1. NOT proven: codemode:true, permission deny/ask, Effect form, V1 server().
 
-### 5.1 Typecheck (the brief's exact command)
+Synthesis: `docs/GROUND_TRUTH.md` written by coordinator from both. M1 #106 ready to close after commit.
+## M2 — Greenfield architecture scaffold (#107, 2026-12-21)
 
-```sh
-cd tests/runtime && bunx tsc --noEmit --strictNullChecks --allowImportingTsExtensions --moduleResolution bundler --module esnext --target esnext --skipLibCheck ../../plugins/opencode-teamwork/index.ts
-```
+Design target: GROUND_TRUTH §11 simplest faithful port (one plugin, thin CLI, minimal agents,
+XDG/local store, fail-closed guards, real-runtime E2E) — built as the smallest scaffold that
+typechecks, lints, and tests green today. No legacy code read/copied (quarantine untouched).
 
-Result: `exit 2`, **45 errors** total (not fixed in this milestone; the 1.0.0
-rewrite owns them). Breakdown by code:
+### Decisions
+- **Layout**: `src/core/` (pure domain helpers), `src/plugin/` (OpenCode plugin entry),
+  `src/cli/` (thin CLI), `agents/` (M3 fills coordinator/narrator/monitor/verifier per §4),
+  `tests/unit/` + `tests/e2e/` (bun:test), `scripts/lint.mjs`. `src/core/index.ts` exports only
+  `VERSION` + `isValidRunId` (§8 id regex `^[a-z0-9-]{1,40}$`) — no fake `createRun` success.
+- **Zero runtime deps** (`"dependencies": {}` kept): bun builtins + local structural types for the
+  plugin context, so `src/` never imports `@opencode/*`. Only devDeps: `typescript` + `@types/bun`
+  (typecheck/tests only). Host resolves plugin types itself at discovery time (§9).
+- **Plugin** (`src/plugin/index.ts`): §9-proven plain-object `{id:"opencode-teamwork", setup(ctx)}`;
+  `ctx.tool.transform` + `editor.namespace` + one no-op `teamwork_ping` with
+  `options:{namespace:"teamwork", codemode:false}` (codemode:true unproven, §9 — not claimed).
+  The exact `content` item shape is a local type until M4 verifies it on the live host.
+- **CLI** (`src/cli/index.ts`, bun shebang): `doctor` only — opencode/bun/node versions +
+  `experimental.todo`/`experimental.subagent_depth` read (never assumed, §9) from
+  `$XDG_CONFIG_HOME/opencode/opencode.json` or `~/.config/opencode/opencode.json`;
+  anything else prints usage + exit 2. `status`/`run` are M4 (§11 names them, not scaffolded here).
+- **Package**: single clean `package.json` (`type:"module"`, `exports["."]` → plugin entry,
+  `bin` → CLI), version reset to `0.1.0` for the rebuild. Publishing/packaging shape
+  (`.opencode/plugins/<dir>/index.js` bundling per §9) is deferred to M4/M5 — not faked in M2.
+- **Toolchain scripts**: `typecheck` (`tsc --noEmit`, strict ES2022/bundler resolution,
+  excludes quarantine/scratch/node_modules/dist), `lint` (zero-dep `scripts/lint.mjs`: no
+  legacy_quarantine refs in src/tests, no `.skip/.only/xit/xdescribe`, no empty catch in src/),
+  `test:unit` (`bun test tests/unit`), `test:e2e` (`bun test tests/e2e` — M2 asserts plugin
+  load + `{id,setup}` shape only; M4 replaces with real-runtime E2E), `check` = typecheck+lint+test:unit.
+- `.gitignore`: added `coverage/` (`dist/`, `.scratch/`, `legacy_quarantine/` already present).
+## M3 — Parallel implementation (commits 96d31e8 scaffold, 8ecb821)
 
-| TS code | Count |
-|---|---|
-| TS2322 | 25 |
-| TS2345 | 7 |
-| TS2571 | 3 |
-| TS2454 | 2 |
-| TS2339 | 2 |
-| TS2305 | 2 |
-| TS18048 | 2 |
-| TS2724 | 1 |
-| TS2304 | 1 |
+Three Depth-1 teams on disjoint paths + Depth-2 workers. `bun run check` exit 0: tsc clean, lint ok, 75 unit tests (core 51 incl. containment/wake/view-plan validation, plugin 12 fake-ctx, cli 12).
 
-By file: `plugins/opencode-teamwork/tools.ts` 29,
-`plugins/opencode-teamwork/victory.ts` 10,
-`plugins/opencode-teamwork/lemma.ts` 3,
-`plugins/opencode-teamwork/tournament.ts` 1,
-`plugins/opencode-teamwork/locks.ts` 1,
-`plugins/opencode-teamwork/briefing.ts` 1.
+## M4 — Real-runtime E2E + adversarial sabotage (a47e671)
 
-First lines of output:
+Team A E2E: `.scratch/spike`-proven layout replicated — `bun build` bundle at `.opencode/plugins/teamwork.js`, `git init` tmp project, real `opencode run --standalone --auto --format json`, `XDG_DATA_HOME` isolation for core store. 4 pass/0 fail twice: agents parse via `opencode debug agents`; model drives `teamwork_run_create → board_post (seq1 @parser) → board_read` with `run.json`+`board.jsonl` persisted; depth-2 `general` calls `teamwork_ping` → `pong:depth2` relayed (host streams root parts only). Attempt1 failures were harness-only (`plugin list` truncation poll, child-part assumption) and fixed honestly.
 
-```text
-../../plugins/opencode-teamwork/briefing.ts(312,30): error TS2345: Argument of type 'string' is not assignable to parameter of type 'VictoryAuditMode'.
-../../plugins/opencode-teamwork/lemma.ts(3060,56): error TS2322: Type 'string | undefined' is not assignable to type 'string'.
-```
+Team B audit (`.scratch/sabotage/REPORT.md`): 2 HIGH, 9 MEDIUM, 4 LOW. Fixed at Depth 0 (a47e671): F2 `view_write` unknown-agent fail-open → denied; F4 token-substring allow → exact match (`worker-coordinator` rejected); F5 CLI `--member` author-filter → §4.1 wake filter; F11 plan title 4-8 words enforced. Remaining MEDIUMs documented, not fixed: F1 hook fail-open/mutation unverified on live host, F3 prompt-only role boundaries, F6 no-opts containment tail-only, F7 racy seq append, F8 semantic swallows, F9 monitor no mechanism, F10 silent zero-tool setup. +3 regression tests → 78 unit pass.
 
-### 5.2 Runtime suite
+Sabotage (disposable sibling worktree @8ecb821/a47e671, removed after): S1 remove `board_post.required` → unit fail `plugin.test.ts:124` (74/1); S2 neuter shell-deny → unit fail `plugin.test.ts:299` (74/1). E2E sabotage at Depth 0: S1 schema-only → E2E still 4/0 (execute re-validation + model supplies fields — correct robustness, recorded); `editor.namespace()` rename → E2E still 4/0 because `editor.add` `options.namespace` wins the effective id; options-namespace rename (8 tools) → E2E FAIL `expected completed tool_use for teamwork_run_create; observed tools: [{"tool":"teamwork-broken_run_create",…}]` 3 pass/1 fail exit 1. Clean HEAD re-verified: check 0 (78 tests), e2e 0 (4 pass).
+## M5 — Quarantine deletion, docs & PR (branch greenfield/clean-rebuild)
 
-```sh
-cd tests/runtime && bun run test
-# exit 0
- 121 pass
- 1 skip
- 0 fail
- 1272 expect() calls
-Ran 122 tests across 26 files. [24.32s]
-```
-
-### 5.3 `npm test`
-
-```sh
-npm test
-# exit 0
-```
-
-18 script suites (after the outer `test` runner line):
-`lint:prompts`, `lint:security`, `test:cost`, `test:catalog`,
-`test:subagent-hooks`, `test:tool-schema`, `test:engine`, `test:doctor`,
-`test:timeline`, `test:safe-fs`, `test:safe-fs-write`, `test:export`,
-`test:auth`, `test:approval`, `test:verify`, `test:attest-input`,
-`test:release-consistency`, `test:security`.
-
-Note for later milestones: the first `npm test` run hit a single flaky failure
-in `test:safe-fs-write` (`race: append log under a swapped intermediate never
-writes outside` -> `inside append log is missing after normalisation`,
-48 passed / 1 failed). That suite then passed 3/3 standalone and the full
-`npm test` rerun exited 0 with 49/49 in `test:safe-fs-write`. Treat it as a
-pre-existing race-test flake, not a 1.0.0 regression.
-
-## 6. Implications for later milestones
-
-- `ctx.permission.hook("evaluate")` is a working code-level guard for `edit` and
-  `subagent`; set `ev.effect`/`ev.message` from a role table.
-- `ctx.session.hook("context")` can append a system part once for `team/*`
-  agents; `SystemPart` is `{ type: "text", text }`.
-- Mutating `event.tools` really does filter the model's tool list, so a
-  filtered bridge-tool view is possible; keep the bridge surface small anyway.
-- `experimental.subagent_depth` must be `2` and must be nested under
-  `experimental`; the default `1` blocks the two-level hierarchy.
+- `legacy_quarantine/` deleted (`rm -rf`); removed from `.gitignore` + `tsconfig.json` exclude.
+- Rewrote `README.md`, `AGENTS.md`, `CHANGELOG.md` (0.1.0), `SECURITY.md` (honest boundaries, F1 unverified deny), `.fallowrc.json` (new entries), `.github/workflows/ci.yml` (bun check + pack guard).
+- Removed old-product-only surface: GLOSSARY, sonar config, `docs/{RELEASE-RUNBOOK,TEST_INFRA,TEST_READY}`, `docs/re`, `docs/spikes`, 8 stale workflows (host-drift/live-l4/platform/lemma-e2e/lint-prompts/publish/release-dry-run/attest). Fleet-managed `.agents/.claude/.opencode` skills and `contrib/` left untouched.
+- `package.json` gained `files` whitelist (16 packed files; tests/, .scratch/, docs/NOTES.md excluded) after pack-guard dry-run caught them shipping.
+- Full suite verbatim: `bun run check` → tsc clean, lint ok, 78 pass/0 fail; `bun run test:e2e` → 4 pass/0 fail (real opencode v2.6.6); `doctor` exit 0.

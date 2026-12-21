@@ -1,0 +1,621 @@
+/**
+ * OpenCode plugin entry — proven shape from GROUND_TRUTH §9:
+ * default export is a plain object `{ id, setup(ctx) }` (never a callable),
+ * tools register via `ctx.tool.transform(editor => …)` with
+ * `editor.add({ name, description, input, options, execute })`.
+ * Effective tool id = `<namespace>_<name>` (`teamwork_ping`, `teamwork_board_post`, …).
+ * Types are local/minimal on purpose: zero runtime deps, no `@opencode/*` import.
+ *
+ * Core seam (Team1, `src/core/index.ts`): this module imports the store API
+ * positionally — `createRun(projectDir, { goal? })`, `listRuns(projectDir)`,
+ * `loadRun(runDir)`, `resolveRunDir(projectDir, runId)`,
+ * `appendBoardMessage(runDir, { from, text })`, `readBoard(runDir, sinceSeq)`,
+ * `messagesFor(member, runDir, sinceSeq)`, `writeView(runDir, view)`,
+ * `writePlan(runDir, plan)`, plus `RunError` / `isValidRunId`. If Team1's
+ * exports change shape, only the call sites wrapped by `runDirFor` and the
+ * tool bodies below need reconciliation.
+ *
+ * Failure posture: every tool `execute` validates its input (the host strips
+ * unknown properties, so schema `additionalProperties: false` alone is not
+ * enough) and converts any failure — invalid input, `RunError`, or an
+ * unexpected throw — into `{ content: [{ type: "text", text: "ERROR: …" }] }`
+ * instead of throwing into the host.
+ *
+ * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
+ * registered best-effort at every registrar shape the host may expose, each
+ * guarded so a registration failure cannot break `setup`. Deny here is a
+ * best-effort mutation (`effect: "deny"` / `denied: true`) on the event
+ * object; whether the live host honours that mutation is unverified and is
+ * proven in M4 (GROUND_TRUTH §9: deny mutation not exercised in the spike).
+ */
+import {
+  appendBoardMessage,
+  createRun,
+  isValidRunId,
+  listRuns,
+  loadRun,
+  messagesFor,
+  readBoard,
+  readBoardForMember,
+  resolveRunDir,
+  RunError,
+  writePlan,
+  writeView,
+} from "../core/index.js";
+
+export interface PingInput {
+  message?: string;
+}
+
+export interface ToolContent {
+  type: "text";
+  text: string;
+}
+
+export interface ToolResult {
+  content: ToolContent[];
+}
+
+/** Optional context the host may pass as the second `execute` argument (§9). */
+export interface ToolCallContext {
+  agent?: unknown;
+  sessionID?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  input: {
+    type: "object";
+    properties: Record<string, { type: string; description?: string }>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+  options: { namespace: string; codemode: boolean };
+  execute: (input: Record<string, unknown>, callCtx?: ToolCallContext) => Promise<ToolResult>;
+}
+
+export interface ToolEditor {
+  namespace: (ns: { name: string; description: string }) => void;
+  add: (tool: ToolDefinition) => void;
+}
+
+/** Event objects handed to the hook handlers (§9 key lists); all keys optional. */
+export type HookEvent = Record<string, unknown>;
+
+export type HookHandler = (event: HookEvent) => void;
+
+export interface PluginContext {
+  location?: { directory?: unknown; cwd?: unknown };
+  cwd?: unknown;
+  tool: {
+    transform: (fn: (editor: ToolEditor) => void) => void;
+    execute?: { before?: unknown };
+    hook?: unknown;
+  };
+  permission?: { hook?: unknown };
+  hook?: unknown;
+}
+
+/** Cleanup returned from `setup`; also carries the handlers for hosts that read hooks off the return value. */
+export interface SetupCleanup {
+  (): string[];
+  hooks: Record<string, HookHandler>;
+}
+
+const READ_ONLY_SHELL_AGENTS: ReadonlySet<string> = new Set(["narrator", "monitor"]);
+const VIEW_WRITE_AGENTS: ReadonlySet<string> = new Set(["narrator", "coordinator"]);
+
+class InputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function textResult(text: string): ToolResult {
+  return { content: [{ type: "text", text }] };
+}
+
+function jsonResult(value: unknown): ToolResult {
+  return textResult(JSON.stringify(value));
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof RunError) return error.message;
+  if (error instanceof Error) return error.message;
+  return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
+}
+
+function errorResult(error: unknown): ToolResult {
+  const message = errorMessage(error);
+  return textResult(message.startsWith("ERROR:") ? message : `ERROR: ${message}`);
+}
+
+/** Run `fn`, converting any throw into fail-closed ERROR content (never throws into the host). */
+async function guard(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+  try {
+    return await fn();
+  } catch (error) {
+    return errorResult(error);
+  }
+}
+
+function requireInputObject(input: unknown): Record<string, unknown> {
+  if (!isRecord(input)) throw new InputError("input must be an object");
+  return input;
+}
+
+function assertAllowedKeys(input: Record<string, unknown>, allowed: readonly string[]): void {
+  for (const key of Object.keys(input).sort((a, b) => a.localeCompare(b))) {
+    if (!allowed.includes(key)) throw new InputError(`unexpected input field: ${key}`);
+  }
+}
+
+function requireRunId(input: Record<string, unknown>): string {
+  const runId = input["runId"];
+  if (!isValidRunId(runId)) throw new InputError(`invalid runId: ${String(runId)}`);
+  return runId;
+}
+
+function requireNonEmptyString(input: Record<string, unknown>, field: string): string {
+  const value = input[field];
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new InputError(`${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function optionalString(input: Record<string, unknown>, field: string): string | undefined {
+  const value = input[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new InputError(`${field} must be a string`);
+  return value;
+}
+
+function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): number {
+  const value = input[field];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new InputError(`${field} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function optionalSinceSeq(input: Record<string, unknown>): number | undefined {
+  if (input["sinceSeq"] === undefined) return undefined;
+  return requireSinceSeq(input);
+}
+
+function requireObjectField(input: Record<string, unknown>, field: string): Record<string, unknown> {
+  const value = input[field];
+  if (!isRecord(value)) throw new InputError(`${field} must be an object`);
+  return value;
+}
+
+/** Project dir for store calls: `ctx.location.directory` first, then fallbacks. */
+function resolveCwd(ctx: PluginContext): string {
+  const candidates: unknown[] = [
+    ctx.location?.directory,
+    ctx.location?.cwd,
+    ctx.cwd,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() !== "") return candidate;
+  }
+  return process.cwd();
+}
+
+/** Resolve + load a run dir for `runId` under the ctx project (fail-closed via core). */
+function runDirFor(ctx: PluginContext, runId: string): string {
+  const runDir = resolveRunDir(resolveCwd(ctx), runId);
+  loadRun(runDir);
+  return runDir;
+}
+
+function asString(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value !== "") return value;
+  }
+  return "";
+}
+
+/** Best-effort agent string from an event / call context of unknown shape. */
+function agentOf(source: unknown): string {
+  if (!isRecord(source)) return "";
+  const info = source["info"];
+  return asString(
+    source["agent"],
+    isRecord(info) ? info["agent"] : undefined,
+  );
+}
+
+/** Best-effort tool name from a `tool.execute.before` event (§9 keys). */
+function toolNameOf(event: HookEvent): string {
+  const info = event["info"];
+  const tool = event["tool"];
+  return asString(
+    typeof tool === "string" ? tool : undefined,
+    isRecord(tool) ? asString(tool["name"], tool["id"]) : undefined,
+    event["name"],
+    isRecord(info) ? asString(info["name"], info["tool"], info["id"]) : undefined,
+  );
+}
+
+function agentTokens(agent: string): string[] {
+  return agent
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token !== "");
+}
+
+/**
+ * Allow-gate for view_write: exact (case-insensitive) agent match only.
+ * Token-substring matching (F4 audit) let e.g. `worker-coordinator` pass.
+ * Deny paths (read-only shell) keep token matching in the safe direction.
+ */
+function isViewWriteAgent(agent: string): boolean {
+  return VIEW_WRITE_AGENTS.has(agent.trim().toLowerCase());
+}
+
+/** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. */
+function markDenied(event: HookEvent, notes: string[], reason: string): void {
+  if (!Object.isExtensible(event)) {
+    notes.push(`deny not applied (event not mutable): ${reason}`);
+    return;
+  }
+  try {
+    event["effect"] = "deny";
+    event["denied"] = true;
+    notes.push(`deny marked: ${reason}`);
+  } catch (error) {
+    notes.push(`deny failed (${errorMessage(error)}): ${reason}`);
+  }
+}
+
+function registerTools(ctx: PluginContext, editor: ToolEditor): void {
+  editor.namespace({
+    name: "teamwork",
+    description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
+  });
+
+  editor.add({
+    name: "ping",
+    description: "No-op scaffold tool: replies pong.",
+    input: {
+      type: "object",
+      properties: {
+        message: { type: "string", description: "Optional message to echo after pong." },
+      },
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["message"]);
+        const message = optionalString(record, "message");
+        return textResult(message ? `pong:${message}` : "pong");
+      }),
+  });
+
+  editor.add({
+    name: "run_create",
+    description: "Create a teamwork run for the current project. Returns { runId, path } as JSON.",
+    input: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Optional run goal recorded in run.json." },
+      },
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["goal"]);
+        const goal = optionalString(record, "goal");
+        const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
+        return jsonResult({ runId: handle.runId, path: handle.runDir });
+      }),
+  });
+
+  editor.add({
+    name: "run_list",
+    description: "List runs for the current project. Returns a JSON array of run records.",
+    input: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, []);
+        return jsonResult(listRuns(resolveCwd(ctx)));
+      }),
+  });
+
+  editor.add({
+    name: "board_post",
+    description: "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell.",
+    input: {
+      type: "object",
+      properties: {
+        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
+        from: { type: "string", description: "Author member name." },
+        text: { type: "string", description: "Message text (non-empty)." },
+      },
+      required: ["runId", "from", "text"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "from", "text"]);
+        const runId = requireRunId(record);
+        const from = requireNonEmptyString(record, "from");
+        const text = requireNonEmptyString(record, "text");
+        const message = appendBoardMessage(runDirFor(ctx, runId), { from, text });
+        return jsonResult(message);
+      }),
+  });
+
+  editor.add({
+    name: "board_read",
+    description: "Read board messages after sinceSeq (default 0 = all) as JSON. With member, only messages that wake that member.",
+    input: {
+      type: "object",
+      properties: {
+        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
+        sinceSeq: { type: "integer", description: "Only messages with seq > sinceSeq." },
+        member: { type: "string", description: "Optional member name; wake-filter the read to this member." },
+      },
+      required: ["runId"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "sinceSeq", "member"]);
+        const runId = requireRunId(record);
+        const sinceSeq = optionalSinceSeq(record) ?? 0;
+        const member = optionalString(record, "member");
+        const runDir = runDirFor(ctx, runId);
+        const messages =
+          member === undefined || member.trim() === ""
+            ? readBoard(runDir, sinceSeq)
+            : readBoardForMember(runDir, member, sinceSeq);
+        return jsonResult(messages);
+      }),
+  });
+
+  editor.add({
+    name: "board_wait",
+    description:
+      "Non-blocking wait: returns messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all, never own posts). Blocking wait is a host session concern, not this tool.",
+    input: {
+      type: "object",
+      properties: {
+        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
+        member: { type: "string", description: "Waiting member name." },
+        sinceSeq: { type: "integer", description: "Only wake on messages with seq > sinceSeq." },
+      },
+      required: ["runId", "member", "sinceSeq"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq"]);
+        const runId = requireRunId(record);
+        const member = requireNonEmptyString(record, "member");
+        const sinceSeq = requireSinceSeq(record);
+        return jsonResult(messagesFor(member, runDirFor(ctx, runId), sinceSeq));
+      }),
+  });
+
+  editor.add({
+    name: "view_write",
+    description: "Write the narrator view.json (§8) for a run. Validation is delegated to core; invalid views fail closed.",
+    input: {
+      type: "object",
+      properties: {
+        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
+        view: { type: "object", description: "Narrator view artifact (§8 shape)." },
+      },
+      required: ["runId", "view"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "view"]);
+        const runId = requireRunId(record);
+        const view = requireObjectField(record, "view");
+        const agent = agentOf(callCtx);
+        // Fail closed (audit F2): unknown/empty agent is denied, matching the
+        // tool.execute.before hook — the tool itself must not depend on it.
+        if (!isViewWriteAgent(agent)) {
+          throw new InputError(`view_write denied for agent: ${agent === "" ? "<unknown>" : agent}`);
+        }
+        writeView(runDirFor(ctx, runId), view);
+        return jsonResult({ ok: true, runId });
+      }),
+  });
+
+  editor.add({
+    name: "plan_write",
+    description: "Write the coordinator plan.json (§8) for a run. Validation is delegated to core; invalid plans fail closed.",
+    input: {
+      type: "object",
+      properties: {
+        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
+        plan: { type: "object", description: "Coordinator plan artifact (§8 shape)." },
+      },
+      required: ["runId", "plan"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "plan"]);
+        const runId = requireRunId(record);
+        const plan = requireObjectField(record, "plan");
+        writePlan(runDirFor(ctx, runId), plan);
+        return jsonResult({ ok: true, runId });
+      }),
+  });
+}
+
+function permissionEvaluateHandler(notes: string[]): HookHandler {
+  return (event) => {
+    const agent = agentOf(event);
+    const action = asString(event["action"]).toLowerCase();
+    const readOnly = agentTokens(agent).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+    if (readOnly && action === "shell") {
+      markDenied(event, notes, `permission shell denied for read-only agent ${agent}`);
+    }
+  };
+}
+
+function toolExecuteBeforeHandler(notes: string[]): HookHandler {
+  return (event) => {
+    const toolName = toolNameOf(event);
+    if (toolName !== "view_write" && toolName !== "teamwork_view_write" && !toolName.endsWith("_view_write")) {
+      return;
+    }
+    const agent = agentOf(event);
+    if (!isViewWriteAgent(agent)) {
+      markDenied(
+        event,
+        notes,
+        `view_write requires narrator/coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+      );
+    }
+  };
+}
+
+/**
+ * Register hooks at every guarded registrar shape the host may expose.
+ * Each attempt is isolated: a throwing/missing registrar only records a
+ * note and never breaks `setup` (fail-closed, non-crashing).
+ */
+function registerHooks(ctx: PluginContext, notes: string[]): Record<string, HookHandler> {
+  const permissionEvaluate = permissionEvaluateHandler(notes);
+  const toolExecuteBefore = toolExecuteBeforeHandler(notes);
+  const attempts: Array<{ label: string; run: () => void }> = [];
+
+  const permissionHook = ctx.permission?.hook;
+  if (typeof permissionHook === "function") {
+    attempts.push({
+      label: "permission hook (evaluate)",
+      run: () => {
+        (permissionHook as (name: string, handler: HookHandler) => unknown).call(
+          ctx.permission,
+          "evaluate",
+          permissionEvaluate,
+        );
+      },
+    });
+  }
+
+  const toolBefore = ctx.tool.execute?.before;
+  if (typeof toolBefore === "function") {
+    attempts.push({
+      label: "tool.execute.before hook",
+      run: () => {
+        (toolBefore as (handler: HookHandler) => unknown).call(ctx.tool.execute, toolExecuteBefore);
+      },
+    });
+  }
+
+  const toolHook = ctx.tool.hook;
+  if (typeof toolHook === "function") {
+    attempts.push({
+      label: "tool hook (tool.execute.before)",
+      run: () => {
+        (toolHook as (name: string, handler: HookHandler) => unknown).call(
+          ctx.tool,
+          "tool.execute.before",
+          toolExecuteBefore,
+        );
+      },
+    });
+  }
+
+  const genericHook = ctx.hook;
+  if (typeof genericHook === "function") {
+    attempts.push(
+      {
+        label: "permission hook (evaluate)",
+        run: () => {
+          (genericHook as (name: string, handler: HookHandler) => unknown).call(
+            ctx,
+            "permission.evaluate",
+            permissionEvaluate,
+          );
+        },
+      },
+      {
+        label: "tool hook (tool.execute.before)",
+        run: () => {
+          (genericHook as (name: string, handler: HookHandler) => unknown).call(
+            ctx,
+            "tool.execute.before",
+            toolExecuteBefore,
+          );
+        },
+      },
+    );
+  }
+
+  for (const attempt of attempts) {
+    try {
+      attempt.run();
+      notes.push(`registered: ${attempt.label}`);
+    } catch (error) {
+      notes.push(`hook registration failed (${attempt.label}): ${errorMessage(error)}`);
+    }
+  }
+
+  return {
+    "permission.evaluate": permissionEvaluate,
+    "tool.execute.before": toolExecuteBefore,
+  };
+}
+
+const plugin = {
+  id: "opencode-teamwork",
+  setup(ctx: PluginContext): SetupCleanup {
+    const notes: string[] = [];
+    let hooks: Record<string, HookHandler> = {};
+    const tool = ctx.tool;
+    if (tool && typeof tool.transform === "function") {
+      tool.transform((editor) => registerTools(ctx, editor));
+    } else {
+      notes.push("tool.transform unavailable; no tools registered");
+    }
+    hooks = registerHooks(ctx, notes);
+    const cleanup: SetupCleanup = Object.assign(
+      (): string[] => {
+        notes.push("cleanup: plugin unloaded");
+        return [...notes];
+      },
+      { hooks },
+    );
+    return cleanup;
+  },
+};
+
+export default plugin;

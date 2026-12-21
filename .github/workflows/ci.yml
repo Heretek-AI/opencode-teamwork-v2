@@ -9,15 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # L1/L2: the real plugin inside the real OpenCode 2.4.4 runtime, with no model
-  # call and no network at test time. Dependencies are pinned in
-  # tests/runtime/package.json; the root package stays dependency-free.
-  #
-  # The pinned CLI is a dev-only global install (scripts are allowed: its
-  # postinstall selects the platform binary). The process E2E spec is skipped
-  # when `which opencode` fails, so the skip assertion below is what makes the
-  # install a gate rather than a suggestion.
-  runtime-l1:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,192 +20,21 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: Install harness dependencies
-        working-directory: tests/runtime
+      - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Install the pinned OpenCode 2.4.4 CLI
-        # The pinned host CLI needs its own postinstall to materialize the
-        # tested binary. This is a dev-only CI tool, not a package dependency.
-        run: npm install --global --no-audit --no-fund @opencode/cli@2.4.4 # NOSONAR (S6505): required postinstall for the pinned dev-only host CLI
+      - name: Typecheck, lint, unit tests
+        run: bun run check
 
-      # The harness looks up `opencode` with `which`; OPENCODE_BIN is the
-      # harness's explicit override when a global bin directory is not on PATH.
-      - name: Verify the OpenCode host
-        run: |
-          set -euo pipefail
-          bin="$(command -v opencode || true)"
-          if [ -z "$bin" ]; then
-            bin="$(npm prefix -g)/bin/opencode"
-          fi
-          if [ ! -x "$bin" ]; then
-            echo "::error::opencode is not executable after installing @opencode/cli@2.4.4"
-            exit 1
-          fi
-          echo "OPENCODE_BIN=$bin" >> "$GITHUB_ENV"
-          dirname "$bin" >> "$GITHUB_PATH"
-          version="$("$bin" --version | head -n 1)"
-          echo "opencode --version: $version"
-          case "$version" in
-            "opencode v2.4.4"|"2.4.4") ;;
-            *)
-              echo "::error::expected OpenCode 2.4.4, got: $version"
-              exit 1
-              ;;
-          esac
-
-      - name: L1/L2/L3 runtime suite (process E2E included)
-        working-directory: tests/runtime
-        run: |
-          set -o pipefail
-          bun test --timeout 30000 2>&1 | tee "$RUNNER_TEMP/runtime.log"
-
-      - name: Assert the only skipped spec is L4 live
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/runtime.log"
-          test -s "$log" || { echo "::error::runtime log is missing"; exit 1; }
-          pass="$(grep -E '^[[:space:]]+[0-9]+ pass$' "$log" | tail -n 1 | awk '{print $1}')"
-          skip="$(grep -E '^[[:space:]]+[0-9]+ skip$' "$log" | tail -n 1 | awk '{print $1}')"
-          fail="$(grep -E '^[[:space:]]+[0-9]+ fail$' "$log" | tail -n 1 | awk '{print $1}')"
-          echo "runtime summary: pass=${pass:-?} skip=${skip:-?} fail=${fail:-?}"
-          test "$pass" = "33" || { echo "::error::expected 33 passing runtime specs, got ${pass:-none}"; exit 1; }
-          test "$skip" = "1" || { echo "::error::expected exactly 1 skip (L4 live), got ${skip:-none}"; exit 1; }
-          test "$fail" = "0" || { echo "::error::runtime specs failed"; exit 1; }
-          if grep -q '2 skip' "$log"; then
-            echo "::error::process E2E skipped; the pinned opencode CLI was not usable"
-            exit 1
-          fi
-          if ! grep -q '\[process-e2e\]' "$log"; then
-            echo "::error::process E2E success marker missing; the spec did not run"
-            exit 1
-          fi
-
-  # 1.0.0 parity gate (restored after the M2 clean-break deleted the v0.x
-  # agy-parity suite): the machine-checked contract is the 4-tool catalog,
-  # the 26-agent prompt lint, and release consistency. Nothing here needs bun.
-  l0-parity:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: L0 parity gate (catalog + prompts + release consistency)
-        run: |
-          node scripts/test-catalog.mjs
-          npm run lint:prompts
-          node scripts/check-release-consistency.mjs
-
-  # T4: pack the tarball, verify the whitelist, unpack it, and run the
-  # packed-l2 spec against the installed tree through the real host.
-  pack-t4:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-
-      - name: Install runtime harness dependencies (T4)
-        working-directory: tests/runtime
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: Pack, verify whitelist, unpack, and run packed L2 (T4)
-        env:
-          PACKED_DIR: ${{ runner.temp }}/packed-install
-        run: |
-          set -euo pipefail
-          npm pack --pack-destination "$RUNNER_TEMP"
-          tarball="$(find "$RUNNER_TEMP" -maxdepth 1 -name '*.tgz' -print -quit)"
-          echo "tarball: $tarball"
-          mkdir -p "$PACKED_DIR"
-          tar -xzf "$tarball" -C "$PACKED_DIR"
-          test -f "$PACKED_DIR/package/package.json" || { echo "::error::unpack shape wrong (expected package/ root)"; exit 1; }
-          if tar -tzf "$tarball" | grep -Eq '^(package/)?(tests/|docs/re/|signer/)|(^|/)docs/NOTES\.md$'; then
-            echo "::error::forbidden paths shipped in tarball"
-            tar -tzf "$tarball" | grep -E '^(package/)?(tests/|docs/re/|signer/)|(^|/)docs/NOTES\.md$'
-            exit 1
-          fi
-          node -e 'const p=require(process.env.PACKED_DIR + "/package/package.json"); if (Object.keys(p.dependencies ?? {}).length) { console.error("root dependencies must stay empty"); process.exit(1) } console.log("packed dependencies: {}")'
-          cd tests/runtime
-          TEAMWORK_PACKED_PACKAGE="$PACKED_DIR/package" bun test e2e/packed-l2.test.ts --timeout 30000 2>&1 | tee "$RUNNER_TEMP/packed-l2.log"
-          if ! grep -Fq "[packed-l2] inited a run" "$RUNNER_TEMP/packed-l2.log"; then
-            echo "::error::packed L2 success marker missing; the spec did not run"
-            exit 1
-          fi
-          if grep -Fq "0 pass" "$RUNNER_TEMP/packed-l2.log"; then
-            echo "::error::packed L2 registered no test (TEAMWORK_PACKED_PACKAGE unset?)"
-            exit 1
-          fi
-
-  # The root package, the plugin package and the changelog must name the same
-  # release. On a tag build the ref must be exactly v<version>.
-  release-consistency:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: Check package/changelog/tag consistency
-        run: node scripts/check-release-consistency.mjs
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ["22", "24"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      # The package has no dependencies; every script uses Node built-ins only.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: ${{ matrix.node-version }}
-          package-manager-cache: false
-
-      - name: Test
-        run: npm test
-
-      # Guards the npm `files` whitelist: tests/, docs/re/, signer/ and
-      # docs/NOTES.md must never ship, and the published package must still
-      # contain the shipped docs and plugin entry.
-      - name: Packaging guard
+      - name: Packaging guard (tests/ and NOTES must not ship; deps stay empty)
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
           node -e '
           const fs = require("fs");
           const p = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/pack.json", "utf8"));
           const paths = p[0].files.map((f) => f.path);
-          const bad = paths.filter((x) => x === "docs/re" || x.startsWith("docs/re/") || x === "tests" || x.startsWith("tests/") || x === "signer" || x.startsWith("signer/") || x === "docs/NOTES.md");
-          const need = ["docs/ARTIFACTS.md", "docs/GUARDRAILS.md", "docs/ADMIN-HARDENING.md", "docs/RELEASE-RUNBOOK.md", "docs/adr/0004-intermediate-symlink-races.md", "docs/adr/0009-claim-protocol-and-crash-recovery.md", "docs/adr/0017-opencode-plugin-contract-and-test-strategy.md", "docs/adr/0020-structural-verification-over-cryptographic-provenance.md", "docs/adr/0021-two-level-prompt-orchestration-and-minimal-gap-bridge.md", "SECURITY.md", "README.md", "LICENSE", "plugins/opencode-teamwork/index.ts", "plugins/opencode-teamwork/package.json", "plugins/opencode-teamwork/tools/run.ts", "plugins/opencode-teamwork/tools/peer.ts", "plugins/opencode-teamwork/tools/worktree.ts", "plugins/opencode-teamwork/tools/cost.ts", "plugins/opencode-teamwork/run-store.ts", "plugins/opencode-teamwork/permissions.ts", "plugins/opencode-teamwork/subagent-hooks.ts", "plugins/opencode-teamwork/tool-schema.mjs", "plugins/opencode-teamwork/text-utils.ts", "lib/team.mjs", "lib/runs.mjs", "lib/doctor.mjs", "lib/picker.mjs", "lib/safe-read.mjs", "lib/exec-path.mjs", "bin/opencode-teamwork.mjs", "postinstall.mjs", "agents/team/sentinel.md", "scripts/check-release-consistency.mjs", "scripts/test-catalog.mjs"];
+          const bad = paths.filter((x) => x === "tests" || x.startsWith("tests/") || x === ".scratch" || x.startsWith(".scratch/") || x === "docs/NOTES.md");
+          const need = ["package.json", "README.md", "LICENSE", "src/core/index.ts", "src/plugin/index.ts", "src/cli/index.ts", "docs/GROUND_TRUTH.md", "agents/coordinator.md", "agents/worker.md", "agents/narrator.md", "agents/monitor.md", "agents/verifier.md"];
           const miss = need.filter((n) => !paths.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const deps = Object.keys(pkg.dependencies ?? {});
