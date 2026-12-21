@@ -522,37 +522,56 @@ interface ParsedBoardArgs {
   member: string | undefined;
 }
 
+interface BoardFlagValues {
+  since: number | undefined;
+  member: string | undefined;
+}
+
+// One token step of board-flag parsing. Returns undefined on usage error;
+// `consumed` holds indices of value tokens (`--since 1` spans two tokens)
+// that the S2310-safe caller loop must skip without mutating its counter.
+type BoardFlagStep =
+  | { status: "error" }
+  | { status: "ok"; since?: number; member?: string; consumed: number[] };
+
+function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFlagStep {
+  const sinceResult = parseSinceFlag(arg, rest, index);
+  if (sinceResult?.status === "error") return { status: "error" };
+  if (sinceResult?.status === "ok") {
+    return { status: "ok", since: sinceResult.since, consumed: consumedIndices(arg, "--since", index) };
+  }
+  const memberResult = parseMemberFlag(arg, rest, index);
+  if (memberResult?.status === "error") return { status: "error" };
+  if (memberResult?.status === "ok") {
+    return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
+  }
+  return { status: "error" };
+}
+
+// Indices beyond `index` consumed by this flag occurrence (value token for
+// the `--flag value` form; none for `--flag=value`).
+function consumedIndices(arg: string, flag: string, index: number): number[] {
+  const consumed: number[] = [];
+  for (let skipped = 1; skipped < flagWidth(arg, flag); skipped += 1) consumed.push(index + skipped);
+  return consumed;
+}
+
 function parseBoardArgs(args: string[]): ParsedBoardArgs | undefined {
   const runId = args[0];
   if (runId === undefined || !isValidRunId(runId)) return undefined;
   const { projectDir, rest, error } = takeProjectFlag(args.slice(1));
   if (error) return undefined;
-  let since: number | undefined;
-  let member: string | undefined;
-  // S2310 forbids mutating the loop counter in the body. Consumed flag
-  // values (`--since 1` spans two tokens) are tracked in a handled set so
-  // the value token is skipped without touching `index`.
+  const values: BoardFlagValues = { since: undefined, member: undefined };
   const handled = new Set<number>();
   for (let index = 0; index < rest.length; index += 1) {
     if (handled.has(index)) continue;
-    const arg = rest[index] as string;
-    const sinceResult = parseSinceFlag(arg, rest, index);
-    if (sinceResult?.status === "error") return undefined;
-    if (sinceResult?.status === "ok") {
-      since = sinceResult.since;
-      for (let skipped = 1; skipped < flagWidth(arg, "--since"); skipped += 1) handled.add(index + skipped);
-      continue;
-    }
-    const memberResult = parseMemberFlag(arg, rest, index);
-    if (memberResult?.status === "error") return undefined;
-    if (memberResult?.status === "ok") {
-      member = memberResult.member;
-      for (let skipped = 1; skipped < flagWidth(arg, "--member"); skipped += 1) handled.add(index + skipped);
-      continue;
-    }
-    return undefined;
+    const step = parseBoardFlagStep(rest[index] as string, rest, index);
+    if (step.status === "error") return undefined;
+    if (step.since !== undefined) values.since = step.since;
+    if (step.member !== undefined) values.member = step.member;
+    for (const consumed of step.consumed) handled.add(consumed);
   }
-  return { runId, projectDir, since, member };
+  return { runId, projectDir, since: values.since, member: values.member };
 }
 
 async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
