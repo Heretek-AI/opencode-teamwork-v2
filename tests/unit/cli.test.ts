@@ -1,10 +1,48 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   doctorLines,
   main,
   parseExperimentalConfig,
+  type CliIO,
+  type CoreSeam,
   type DoctorInfo,
 } from "../../src/cli/index.ts";
+
+const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
+
+function captureIO(extra: CliIO = {}): { io: CliIO; out: string[]; err: string[] } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { io: { stdout: (l) => out.push(l), stderr: (l) => err.push(l), ...extra }, out, err };
+}
+
+/** In-memory fake of the Team 1 core seam (coordinator swaps in the real store at integration). */
+function fakeCore(seedGoal = "ship it"): { core: CoreSeam; lastEnv?: Record<string, string | undefined> } {
+  const boards = new Map<string, { seq: number; from: string; text: string }[]>();
+  const created: { runId: string; createdAt: string }[] = [];
+  const holder: { core: CoreSeam; lastEnv?: Record<string, string | undefined> } = {
+    core: {
+      createRun: (input) => {
+        holder.lastEnv = input.env;
+        const runId = "run-fake";
+        boards.set(runId, [
+          { seq: 1, from: "coordinator", text: input.goal || seedGoal },
+          { seq: 2, from: "worker", text: "working" },
+          { seq: 3, from: "worker", text: "done" },
+        ]);
+        created.push({ runId, createdAt: "2026-12-21T00:00:00.000Z" });
+        return { runId, path: `/fake/${runId}` };
+      },
+      listRuns: () =>
+        created.map((c) => ({ ...c, messages: boards.get(c.runId) ?? [] })),
+      readBoard: (runId) => boards.get(runId) ?? [],
+    },
+  };
+  return holder;
+}
 
 describe("cli scaffold", () => {
   test("parseExperimentalConfig reads experimental todo/subagent_depth (§9)", () => {
@@ -42,5 +80,134 @@ describe("cli scaffold", () => {
     expect(await main([], (line) => seen.push(line))).toBe(2);
     expect(await main(["bogus"], (line) => seen.push(line))).toBe(2);
     expect(seen.every((line) => line.startsWith("Usage:"))).toBe(true);
+  });
+});
+
+describe("cli doctor (injected probe/io, no real shell)", () => {
+  test("doctor exits 0 and reports plugin + WARN for missing config", async () => {
+    const missingConfig = join(mkdtempSync(join(tmpdir(), "tw-cli-")), "nope", "opencode.json");
+    const { io, out, err } = captureIO({
+      probeVersion: () => "opencode v9.9.9-test",
+      bunVersion: "1.4.4",
+      nodeVersion: "v26.15.1",
+      configPath: missingConfig,
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out[0]).toBe("opencode: opencode v9.9.9-test");
+    expect(out.some((l) => l.startsWith("plugin:") && l.includes("(found)"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN:"))).toBe(true);
+    expect(out).toContain("experimental.subagent_depth: unknown");
+  });
+
+  test("doctor exits 0 with WARN even when the opencode probe throws", async () => {
+    const { io, out } = captureIO({
+      probeVersion: () => {
+        throw new Error("spawn ENOENT");
+      },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-cli-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out[0]).toBe("opencode: not found");
+    expect(out.some((l) => l.startsWith("WARN: opencode not found"))).toBe(true);
+  });
+});
+
+describe("cli status/run/board against injected core seam", () => {
+  test("unknown command goes to stderr (stdout empty), exit 2", async () => {
+    const { io, out, err } = captureIO({ core: fakeCore().core });
+    expect(await main(["bogus"], io)).toBe(2);
+    expect(out).toEqual([]);
+    expect(err.length).toBe(1);
+    expect(err[0]).toStartWith("Usage:");
+  });
+
+  test("status with no runs prints 'no runs'", async () => {
+    const empty: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [],
+    };
+    const { io, out } = captureIO({ core: empty });
+    expect(await main(["status"], io)).toBe(0);
+    expect(out).toEqual(["no runs"]);
+  });
+
+  test("run create -> board roundtrip (fake core, temp XDG env plumbed through)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-xdg-"));
+    const fake = fakeCore();
+    const env = { ...process.env, XDG_DATA_HOME: xdg };
+    const c1 = captureIO({ core: fake.core, env, projectDir: "/tmp/proj" });
+    expect(await main(["run", "create", "ship", "it"], c1.io)).toBe(0);
+    expect(c1.out[0]).toBe("runId: run-fake");
+    expect(fake.lastEnv?.["XDG_DATA_HOME"]).toBe(xdg);
+
+    const c2 = captureIO({ core: fake.core, env, projectDir: "/tmp/proj" });
+    expect(await main(["board", "run-fake"], c2.io)).toBe(0);
+    expect(c2.out).toEqual([
+      "#1 coordinator: ship it",
+      "#2 worker: working",
+      "#3 worker: done",
+    ]);
+
+    const c3 = captureIO({ core: fake.core, env, projectDir: "/tmp/proj" });
+    expect(await main(["status"], c3.io)).toBe(0);
+    expect(c3.out[0]).toContain("run-fake");
+    expect(c3.out[0]).toContain("createdAt=2026-12-21T00:00:00.000Z");
+    expect(c3.out[0]).toContain("messages=3");
+  });
+
+  test("board --since/--member filtering is applied CLI-side", async () => {
+    const fake = fakeCore();
+    const setup = captureIO({ core: fake.core });
+    expect(await main(["run", "create", "goal"], setup.io)).toBe(0);
+
+    const since = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since", "1"], since.io)).toBe(0);
+    expect(since.out).toEqual(["#2 worker: working", "#3 worker: done"]);
+
+    const member = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--member", "worker"], member.io)).toBe(0);
+    expect(member.out).toEqual(["#2 worker: working", "#3 worker: done"]);
+
+    const both = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since=2", "--member=worker"], both.io)).toBe(0);
+    expect(both.out).toEqual(["#3 worker: done"]);
+
+    const none = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since", "1", "--member", "coordinator"], none.io)).toBe(0);
+    expect(none.out).toEqual([]);
+  });
+
+  test("board with invalid run id exits 2; run create without goal exits 2", async () => {
+    const fake = fakeCore();
+    const b = captureIO({ core: fake.core });
+    expect(await main(["board", "Bad_ID"], b.io)).toBe(2);
+    expect(b.err[0]).toStartWith("Usage:");
+
+    const r = captureIO({ core: fake.core });
+    expect(await main(["run", "create"], r.io)).toBe(2);
+  });
+});
+
+describe("cli integration against the real core store (Team 1 seam)", () => {
+  test("run create -> board roundtrip in a temp XDG dir", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const created = captureIO({ env, projectDir: xdg });
+    expect(await main(["run", "create", "real", "goal"], created.io)).toBe(0);
+    const runLine = created.out.find((l) => l.startsWith("runId: "));
+    expect(runLine).toBeDefined();
+    const runId = (runLine as string).slice("runId: ".length).trim();
+    expect(runId).toMatch(/^[a-z0-9-]{1,40}$/);
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", runId], board.io)).toBe(0);
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(0);
+    expect(status.out.join("\n")).toContain(runId);
   });
 });
