@@ -480,31 +480,39 @@ async function runCreate(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
-type SinceParse =
-  | { status: "not-flag" }
-  | { status: "error" }
-  | { status: "ok"; since: number; nextIndex: number };
-
-function parseSinceFlag(arg: string, rest: string[], i: number): SinceParse {
-  if (arg !== "--since" && !arg.startsWith("--since=")) return { status: "not-flag" };
-  const value = arg === "--since" ? rest[i + 1] : arg.slice("--since=".length);
-  const nextIndex = arg === "--since" ? i + 1 : i;
-  const n = value === undefined ? Number.NaN : Number(value);
-  if (!Number.isInteger(n) || n < 0) return { status: "error" };
-  return { status: "ok", since: n, nextIndex };
+/** Value of a `--flag value` / `--flag=value` token, or undefined when the token is not that flag. */
+function flagValue(arg: string, rest: string[], index: number, flag: string): string | undefined {
+  if (arg === flag) return rest[index + 1];
+  if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+  return undefined;
 }
 
-type MemberParse =
-  | { status: "not-flag" }
-  | { status: "error" }
-  | { status: "ok"; member: string; nextIndex: number };
+/** Tokens consumed by a flag occurrence: 2 for `--flag value`, 1 for `--flag=value`. */
+function flagWidth(arg: string, flag: string): number {
+  return arg === flag ? 2 : 1;
+}
 
-function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse {
-  if (arg !== "--member" && !arg.startsWith("--member=")) return { status: "not-flag" };
-  const value = arg === "--member" ? rest[i + 1] : arg.slice("--member=".length);
-  const nextIndex = arg === "--member" ? i + 1 : i;
+function isFlagPresent(arg: string, flag: string): boolean {
+  return arg === flag || arg.startsWith(`${flag}=`);
+}
+
+type SinceParse = { status: "error" } | { status: "ok"; since: number };
+
+function parseSinceFlag(arg: string, rest: string[], i: number): SinceParse | undefined {
+  if (!isFlagPresent(arg, "--since")) return undefined;
+  const value = flagValue(arg, rest, i, "--since");
+  const n = value === undefined ? Number.NaN : Number(value);
+  if (!Number.isInteger(n) || n < 0) return { status: "error" };
+  return { status: "ok", since: n };
+}
+
+type MemberParse = { status: "error" } | { status: "ok"; member: string };
+
+function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | undefined {
+  if (!isFlagPresent(arg, "--member")) return undefined;
+  const value = flagValue(arg, rest, i, "--member");
   if (value === undefined || value.length === 0) return { status: "error" };
-  return { status: "ok", member: value, nextIndex };
+  return { status: "ok", member: value };
 }
 
 interface ParsedBoardArgs {
@@ -521,20 +529,25 @@ function parseBoardArgs(args: string[]): ParsedBoardArgs | undefined {
   if (error) return undefined;
   let since: number | undefined;
   let member: string | undefined;
-  for (let i = 0; i < rest.length; i += 1) {
-    const arg = rest[i] as string;
-    const sinceResult = parseSinceFlag(arg, rest, i);
-    if (sinceResult.status === "error") return undefined;
-    if (sinceResult.status === "ok") {
+  // S2310 forbids mutating the loop counter in the body. Consumed flag
+  // values (`--since 1` spans two tokens) are tracked in a handled set so
+  // the value token is skipped without touching `index`.
+  const handled = new Set<number>();
+  for (let index = 0; index < rest.length; index += 1) {
+    if (handled.has(index)) continue;
+    const arg = rest[index] as string;
+    const sinceResult = parseSinceFlag(arg, rest, index);
+    if (sinceResult?.status === "error") return undefined;
+    if (sinceResult?.status === "ok") {
       since = sinceResult.since;
-      i = sinceResult.nextIndex;
+      for (let skipped = 1; skipped < flagWidth(arg, "--since"); skipped += 1) handled.add(index + skipped);
       continue;
     }
-    const memberResult = parseMemberFlag(arg, rest, i);
-    if (memberResult.status === "error") return undefined;
-    if (memberResult.status === "ok") {
+    const memberResult = parseMemberFlag(arg, rest, index);
+    if (memberResult?.status === "error") return undefined;
+    if (memberResult?.status === "ok") {
       member = memberResult.member;
-      i = memberResult.nextIndex;
+      for (let skipped = 1; skipped < flagWidth(arg, "--member"); skipped += 1) handled.add(index + skipped);
       continue;
     }
     return undefined;
@@ -568,7 +581,7 @@ export async function main(
   const io = resolveIO(ioOrPrint);
   const [command, ...rest] = argv;
   try {
-    if (command === "doctor" && rest.length === 0) return await runDoctor(io);
+    if (command === "doctor" && rest.length === 0) return runDoctor(io);
     if (command === "status") return await runStatus(rest, io);
     if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
     if (command === "board") return await runBoard(rest, io);

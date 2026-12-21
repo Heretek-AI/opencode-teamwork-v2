@@ -20,6 +20,42 @@ function isCatchWhitespace(ch) {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
 }
 
+function skipCatchWhitespace(text, i) {
+  let at = i;
+  while (at < text.length && isCatchWhitespace(text[at])) at += 1;
+  return at;
+}
+
+// Index just past the matching ")" for the "(" at `start`, or -1 if unclosed.
+function catchParenEnd(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    if (text[i] === "(") depth += 1;
+    else if (text[i] === ")") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+// Index of the "{" opening a catch body at/after `start` (after an optional
+// parenthesized binding), or -1 when the shape does not match.
+function catchBodyStart(text, start) {
+  let i = skipCatchWhitespace(text, start);
+  if (text[i] === "(") {
+    const end = catchParenEnd(text, i);
+    if (end === -1) return -1;
+    i = skipCatchWhitespace(text, end);
+  }
+  return text[i] === "{" ? i : -1;
+}
+
+function isEmptyCatchBody(text, braceAt) {
+  const i = skipCatchWhitespace(text, braceAt + 1);
+  return text[i] === "}";
+}
+
 // Linear scanner for empty catch blocks: find "catch", skip whitespace,
 // optionally skip a parenthesized binding (to its matching close paren),
 // skip whitespace, then expect "{" + whitespace + "}".
@@ -28,31 +64,8 @@ function hasEmptyCatch(text) {
   for (;;) {
     const at = text.indexOf("catch", from);
     if (at === -1) return false;
-    let i = at + "catch".length;
-    while (i < text.length && isCatchWhitespace(text[i])) i += 1;
-    if (text[i] === "(") {
-      let depth = 0;
-      let closed = false;
-      while (i < text.length) {
-        if (text[i] === "(") depth += 1;
-        else if (text[i] === ")") {
-          depth -= 1;
-          if (depth === 0) {
-            i += 1;
-            closed = true;
-            break;
-          }
-        }
-        i += 1;
-      }
-      if (!closed) return false;
-      while (i < text.length && isCatchWhitespace(text[i])) i += 1;
-    }
-    if (text[i] === "{") {
-      i += 1;
-      while (i < text.length && isCatchWhitespace(text[i])) i += 1;
-      if (text[i] === "}") return true;
-    }
+    const braceAt = catchBodyStart(text, at + "catch".length);
+    if (braceAt !== -1 && isEmptyCatchBody(text, braceAt)) return true;
     from = at + "catch".length;
   }
 }
