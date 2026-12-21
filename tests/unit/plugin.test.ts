@@ -245,7 +245,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
       reel: { frames: ["first", "second"] },
     };
     const viewResult = parseJsonText(
-      await toolByName(tools, "view_write").execute({ runId, view }),
+      await toolByName(tools, "view_write").execute({ runId, view }, { agent: "narrator" }),
     ) as { ok?: unknown };
     expect(viewResult.ok).toBe(true);
 
@@ -338,6 +338,40 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
     const workerPost: Record<string, unknown> = { tool: "board_post", agent: "alice", effect: "allow" };
     handler(workerPost);
     expect(workerPost["effect"]).toBe("allow");
+  });
+
+  test("view_write fails closed for unknown/lookalike agents (F2/F4 regression)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "gate" }),
+    ) as { runId: string };
+    const view = {
+      version: 1,
+      as_of_seq: 1,
+      updated_at: "2026-12-21T00:00:00.000Z",
+      headline: "gate check",
+      phase: { label: "build", index: 1, total: 1 },
+      attention: [],
+      workstreams: [],
+      milestones: [],
+      risks: [],
+      goal: "ship it",
+      running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }],
+      reel: { frames: ["first", "second"] },
+    };
+    const viewWrite = toolByName(tools, "view_write");
+    // No call context at all (agent unknown): previously allowed, now denied.
+    expectError(await viewWrite.execute({ runId: created.runId, view }));
+    // Lookalike agent names must not pass the exact-match allow gate.
+    expectError(await viewWrite.execute({ runId: created.runId, view }, { agent: "worker-coordinator" }));
+    expectError(await viewWrite.execute({ runId: created.runId, view }, { agent: "alice" }));
+    // Exact narrator/coordinator identities still pass.
+    const ok = parseJsonText(
+      await viewWrite.execute({ runId: created.runId, view }, { agent: "narrator" }),
+    ) as { ok?: unknown };
+    expect(ok.ok).toBe(true);
   });
 
   test("a throwing permission registrar does not break setup; cleanup returns notes", () => {

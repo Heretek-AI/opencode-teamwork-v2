@@ -168,17 +168,48 @@ describe("cli status/run/board against injected core seam", () => {
     expect(await main(["board", "run-fake", "--since", "1"], since.io)).toBe(0);
     expect(since.out).toEqual(["#2 worker: working", "#3 worker: done"]);
 
+    // §4.1 wake semantics (audit F5): worker authored #2/#3 but wakes on none
+    // of them (own posts excluded, no @worker mention); coordinator authored #1.
     const member = captureIO({ core: fake.core });
     expect(await main(["board", "run-fake", "--member", "worker"], member.io)).toBe(0);
-    expect(member.out).toEqual(["#2 worker: working", "#3 worker: done"]);
+    expect(member.out).toEqual([]);
 
     const both = captureIO({ core: fake.core });
     expect(await main(["board", "run-fake", "--since=2", "--member=worker"], both.io)).toBe(0);
-    expect(both.out).toEqual(["#3 worker: done"]);
+    expect(both.out).toEqual([]);
 
     const none = captureIO({ core: fake.core });
     expect(await main(["board", "run-fake", "--since", "1", "--member", "coordinator"], none.io)).toBe(0);
     expect(none.out).toEqual([]);
+  });
+
+  test("board --member wakes on @all/exact/@prefix, excludes own posts (F5 regression)", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [
+        { seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] },
+        { seq: 2, from: "coordinator", text: "@all heads up", mentions: ["all"] },
+        { seq: 3, from: "parser", text: "@coordinator status", mentions: ["coordinator"] },
+        { seq: 4, from: "coordinator", text: "@parser-2 shard task", mentions: ["parser-2"] },
+      ],
+    };
+    const parsed = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "parser"], parsed.io)).toBe(0);
+    expect(parsed.out).toEqual(["#1 coordinator: @parser brief", "#2 coordinator: @all heads up"]);
+
+    const shard = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "parser-2"], shard.io)).toBe(0);
+    // parser-2 also wakes on @parser (prefix shard, §4.1) plus @all and @parser-2.
+    expect(shard.out).toEqual([
+      "#1 coordinator: @parser brief",
+      "#2 coordinator: @all heads up",
+      "#4 coordinator: @parser-2 shard task",
+    ]);
+
+    const self = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "coordinator"], self.io)).toBe(0);
+    expect(self.out).toEqual(["#3 parser: @coordinator status"]);
   });
 
   test("board with invalid run id exits 2; run create without goal exits 2", async () => {

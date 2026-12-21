@@ -1102,8 +1102,8 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
 }
 
 /**
- * Validate a §8 coordinator plan: `goal.title` a non-empty string of at most
- * 8 words (the §8 4-8 word guide is enforced lightly: no minimum), `goal.line`
+ * Validate a §8 coordinator plan: `goal.title` a non-empty string of 4-8 words
+ * (§8 verbatim title range; audit F11), `goal.line`
  * at most 12 words, `tasks` a member->string record, and `threads[1-6]` each
  * with a §8-valid `id`, non-empty `title`/`goal`, and `tasks`. Throws
  * {@link RunError} `invalid_plan` fail-closed; returns the typed plan.
@@ -1116,7 +1116,10 @@ export function validatePlan(plan: unknown): Plan {
   if (!isRecord(goal)) fail("invalid_plan", "plan.goal must be an object");
   requireKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
   const title = requireString("invalid_plan", goal["title"], "plan.goal.title", true);
-  if (wordCount(title) > 8) fail("invalid_plan", "plan.goal.title must be at most 8 words");
+  const titleWords = wordCount(title);
+  if (titleWords < 4 || titleWords > 8) {
+    fail("invalid_plan", "plan.goal.title must be 4-8 words");
+  }
   const line = requireString("invalid_plan", goal["line"], "plan.goal.line");
   if (wordCount(line) > 12) fail("invalid_plan", "plan.goal.line must be at most 12 words");
 

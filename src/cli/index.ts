@@ -21,8 +21,10 @@
  *   resolveRunDir(projectDir, runId, { xdgDataHome? })      -> runDir; readBoard(runDir, sinceSeq, opts)
  * `CliIO.env.XDG_DATA_HOME` (when set) becomes the store's `xdgDataHome` option; otherwise
  * the core falls back to `process.env`. Return normalization tolerates shape variants, and
- * `--since`/`--member` filtering is applied CLI-side too (author filter for `--member`;
- * assumption noted for the integrator — `messagesFor` wake semantics are the alternative).
+ * `--since`/`--member` filtering is applied CLI-side too: `--member` uses the
+ * §4.1 wake rule (messages waking that member: @all/@exact/@`prefix-N`, own
+ * posts excluded) — audit F5 fixed the earlier author-filter drift. The
+ * normalized BoardMessage carries `mentions` for the CLI-side wake filter.
  * No shell interpolation anywhere: version probes use execFileSync with an argv array.
  */
 import { execFileSync } from "node:child_process";
@@ -327,6 +329,30 @@ export interface BoardMessage {
   seq: number;
   from: string;
   text: string;
+  mentions: string[];
+}
+
+/** §4.1 wake rule CLI-side mirror: @all, exact @member, or @prefix for sharded member-N; own posts never wake. */
+export function wakesCliMember(message: BoardMessage, member: string): boolean {
+  if (message.from.toLowerCase() === member.toLowerCase()) return false;
+  const wanted = member.toLowerCase();
+  return message.mentions.some((mention) => {
+    const token = mention.toLowerCase();
+    return token === "all" || token === wanted || wanted.startsWith(`${token}-`);
+  });
+}
+
+function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
+  const rawList = rec["mentions"];
+  const out: string[] = [];
+  if (Array.isArray(rawList)) {
+    for (const value of rawList) if (typeof value === "string" && value !== "") out.push(value);
+  }
+  for (const match of text.matchAll(/@([A-Za-z0-9_-]+)/g)) {
+    const token = match[1];
+    if (token !== undefined && !out.includes(token)) out.push(token);
+  }
+  return out;
 }
 
 export function normalizeBoardMessages(raw: unknown): BoardMessage[] {
@@ -351,7 +377,7 @@ export function normalizeBoardMessages(raw: unknown): BoardMessage[] {
         : textRaw === undefined
           ? ""
           : JSON.stringify(textRaw) ?? String(textRaw);
-    out.push({ seq, from, text });
+    out.push({ seq, from, text, mentions: mentionsOf(rec, text) });
   });
   return out;
 }
@@ -488,7 +514,7 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   // CLI-side filtering too: correct even if the core ignores since/member.
   let messages = normalizeBoardMessages(rawMessages);
   if (since !== undefined) messages = messages.filter((m) => m.seq > since);
-  if (member !== undefined) messages = messages.filter((m) => m.from === member);
+  if (member !== undefined) messages = messages.filter((m) => wakesCliMember(m, member));
   for (const m of messages) io.stdout(`#${m.seq} ${m.from}: ${m.text}`);
   return 0;
 }

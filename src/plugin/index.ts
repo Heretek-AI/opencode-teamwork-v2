@@ -253,8 +253,13 @@ function agentTokens(agent: string): string[] {
     .filter((token) => token !== "");
 }
 
+/**
+ * Allow-gate for view_write: exact (case-insensitive) agent match only.
+ * Token-substring matching (F4 audit) let e.g. `worker-coordinator` pass.
+ * Deny paths (read-only shell) keep token matching in the safe direction.
+ */
 function isViewWriteAgent(agent: string): boolean {
-  return agentTokens(agent).some((token) => VIEW_WRITE_AGENTS.has(token));
+  return VIEW_WRITE_AGENTS.has(agent.trim().toLowerCase());
 }
 
 /** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. */
@@ -438,8 +443,10 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
         const runId = requireRunId(record);
         const view = requireObjectField(record, "view");
         const agent = agentOf(callCtx);
-        if (agent !== "" && !isViewWriteAgent(agent)) {
-          throw new InputError(`view_write denied for agent: ${agent}`);
+        // Fail closed (audit F2): unknown/empty agent is denied, matching the
+        // tool.execute.before hook — the tool itself must not depend on it.
+        if (!isViewWriteAgent(agent)) {
+          throw new InputError(`view_write denied for agent: ${agent === "" ? "<unknown>" : agent}`);
         }
         writeView(runDirFor(ctx, runId), view);
         return jsonResult({ ok: true, runId });

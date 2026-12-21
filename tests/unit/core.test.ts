@@ -440,6 +440,7 @@ describe("plan validation (§8)", () => {
   const invalidPlans: Array<[string, (plan: Record<string, unknown>) => void]> = [
     ["missing goal", (p) => delete p["goal"]],
     ["empty title", (p) => (rec(p["goal"])["title"] = "  ")],
+    ["title under 4 words (F11)", (p) => (rec(p["goal"])["title"] = "Ship it now")],
     ["title over 8 words", (p) => (rec(p["goal"])["title"] = "one two three four five six seven eight nine")],
     ["line over 12 words", (p) => (rec(p["goal"])["line"] = Array.from({ length: 13 }, (_, i) => `w${i}`).join(" "))],
     ["non-string task", (p) => (rec(p["tasks"])["alpha-1"] = 42)],
