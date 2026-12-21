@@ -72,7 +72,15 @@ Added to `.gitignore`: `.scratch/`, `legacy_quarantine/`
 - Epic: #105 `[Epic] Greenfield Rebuild of opencode-teamwork-v2`
 - M1: #106, M2: #107, M3: #108, M4: #109, M5: #110
 
-## M1 — (pending)
+## M1 — Parallel RE + runtime spikes (2026-12-21)
+
+Team A (REA): `.scratch/re-work/RE_FINDINGS.md` (475 lines) + workers a/b/c. REA deep provider NOT bound (verbatim `provider_unavailable: "No analysis tool that can open this file is set up on this computer yet."` — ghidra JDK25 ENOENT, hopper missing, ida/kuna unconfigured). Fallbacks used: Go/ELF/objdump/Rizin inspectors. `inspect_file_strings` refused (>32768 strings); `/x jetski` >10MiB MCP budget. Binary = Go `google3/third_party/jetski/cmd/cli/cli` go1.28-RC00 stripped PIE.
+Findings: 19 commands; `--mode accept-edits|auto|plan`, `--effort …|max`; `agy agent(s)` empty here; native swarm (board, `@name` wakeup, `[done]`, inherit/share/branch, narrator/monitor/verifiers) + dynamic workflow (`agent/parallel/pipeline/phase`, required schema+`finish`, `with_budget`); 23 live models vs binary picker (Argon/Max) mismatch unresolved; 1 builtin plugin `swarm` (no version), 21 builtin skills (3× `name: swarm`), swarm_board sidecar schema `allows_user_interactions:false`; automation grants verified-prefix only, start DISABLED.
+Worker (a) first write truncated at §3, repaired (165 lines, END-OF-WORKER-A) reusing prior REA ids only.
+
+Team B (spike): `.scratch/spike/RESULTS.md` (399 lines). PROVEN on real opencode v2.6.6: flat + directory plugins auto-load; `{id,setup(ctx)}` (callable default fails, WARN only at `--log-level debug --print-logs`); `ctx.tool.transform` + `editor.add` → model called `spike_echo` → `SPIKE_ECHO:SPIKE_PING_106`; hooks tool.execute.before/after, session.prompt, permission.evaluate (fires subagent/shell/assert only), shell.create.before; `todo:false` 35→34 tools; depth-2 chain executed. Host default subagent_depth = 2 (binary `?? 2`), NOT 1. NOT proven: codemode:true, permission deny/ask, Effect form, V1 server().
+
+Synthesis: `docs/GROUND_TRUTH.md` written by coordinator from both. M1 #106 ready to close after commit.
 ## M2 — (pending)
 ## M3 — (pending)
 ## M4 — (pending)
