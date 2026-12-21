@@ -152,7 +152,7 @@ function requireInputObject(input: unknown): Record<string, unknown> {
 }
 
 function assertAllowedKeys(input: Record<string, unknown>, allowed: readonly string[]): void {
-  for (const key of Object.keys(input).sort()) {
+  for (const key of Object.keys(input).sort((a, b) => a.localeCompare(b))) {
     if (!allowed.includes(key)) throw new InputError(`unexpected input field: ${key}`);
   }
 }
@@ -556,26 +556,28 @@ function registerHooks(ctx: PluginContext, notes: string[]): Record<string, Hook
 
   const genericHook = ctx.hook;
   if (typeof genericHook === "function") {
-    attempts.push({
-      label: "permission hook (evaluate)",
-      run: () => {
-        (genericHook as (name: string, handler: HookHandler) => unknown).call(
-          ctx,
-          "permission.evaluate",
-          permissionEvaluate,
-        );
+    attempts.push(
+      {
+        label: "permission hook (evaluate)",
+        run: () => {
+          (genericHook as (name: string, handler: HookHandler) => unknown).call(
+            ctx,
+            "permission.evaluate",
+            permissionEvaluate,
+          );
+        },
       },
-    });
-    attempts.push({
-      label: "tool hook (tool.execute.before)",
-      run: () => {
-        (genericHook as (name: string, handler: HookHandler) => unknown).call(
-          ctx,
-          "tool.execute.before",
-          toolExecuteBefore,
-        );
+      {
+        label: "tool hook (tool.execute.before)",
+        run: () => {
+          (genericHook as (name: string, handler: HookHandler) => unknown).call(
+            ctx,
+            "tool.execute.before",
+            toolExecuteBefore,
+          );
+        },
       },
-    });
+    );
   }
 
   for (const attempt of attempts) {

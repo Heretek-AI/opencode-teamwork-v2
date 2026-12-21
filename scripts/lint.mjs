@@ -16,7 +16,46 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SOURCE_DIRS = ["src", "tests"];
 const SKIP_TEST = /\.skip\(|\.only\(|\bxit\(|\bxdescribe\(/;
 const LEGACY_REF = /legacy_quarantine/;
-const EMPTY_CATCH = /catch\s*(\([^)]*\))?\s*\{\s*\}/;
+function isCatchWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+}
+
+// Linear scanner for empty catch blocks: find "catch", skip whitespace,
+// optionally skip a parenthesized binding (to its matching close paren),
+// skip whitespace, then expect "{" + whitespace + "}".
+function hasEmptyCatch(text) {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf("catch", from);
+    if (at === -1) return false;
+    let i = at + "catch".length;
+    while (i < text.length && isCatchWhitespace(text[i])) i += 1;
+    if (text[i] === "(") {
+      let depth = 0;
+      let closed = false;
+      while (i < text.length) {
+        if (text[i] === "(") depth += 1;
+        else if (text[i] === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            i += 1;
+            closed = true;
+            break;
+          }
+        }
+        i += 1;
+      }
+      if (!closed) return false;
+      while (i < text.length && isCatchWhitespace(text[i])) i += 1;
+    }
+    if (text[i] === "{") {
+      i += 1;
+      while (i < text.length && isCatchWhitespace(text[i])) i += 1;
+      if (text[i] === "}") return true;
+    }
+    from = at + "catch".length;
+  }
+}
 
 const violations = [];
 
@@ -34,7 +73,7 @@ function check(path) {
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
   if (SKIP_TEST.test(text)) violations.push(`${rel}: focused/skipped test (.skip/.only/xit/xdescribe)`);
-  if (rel.startsWith("src/") && EMPTY_CATCH.test(text)) violations.push(`${rel}: empty catch block (fail-open)`);
+  if (rel.startsWith("src/") && hasEmptyCatch(text)) violations.push(`${rel}: empty catch block (fail-open)`);
 }
 
 for (const dir of SOURCE_DIRS) {

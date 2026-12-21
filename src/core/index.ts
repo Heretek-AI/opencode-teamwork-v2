@@ -143,6 +143,18 @@ export function storeRootPath(options?: StoreOptions): string {
   return join(base, "opencode", "teamwork");
 }
 
+function trimHyphensStart(value: string): string {
+  let start = 0;
+  while (start < value.length && value[start] === "-") start += 1;
+  return value.slice(start);
+}
+
+function trimHyphensEnd(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "-") end -= 1;
+  return value.slice(0, end);
+}
+
 /**
  * Sanitized slug of the canonical project dir (rule in the module header):
  * slugified canonical path, truncated, plus an 8-hex-char SHA-256 suffix.
@@ -152,12 +164,10 @@ export function projectKeyForProjectDir(projectDir: string): string {
     fail("invalid_project_dir", "projectDir must be a non-empty string");
   }
   const canonical = canonicalIfExists(projectDir);
-  const slugRaw = canonical
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+/, "")
-    .replace(/-+$/, "");
-  const slug = (slugRaw === "" ? "project" : slugRaw).slice(0, 31).replace(/-+$/, "");
+  const slugRaw = trimHyphensEnd(
+    trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
+  );
+  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
   const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
   return `${slug}-${suffix}`;
 }
@@ -264,17 +274,7 @@ export function resolveRunDir(
   return runDir;
 }
 
-/**
- * Validate an existing run dir: structural tail
- * `.../opencode/teamwork/<projectKey>/<runId>`, no symlinked store components,
- * real directory. With store options the dir must also sit under that store
- * root and realpath-resolve inside it. Returns the resolved absolute path.
- */
-export function assertContainedRunDir(runDir: string, options?: StoreOptions): string {
-  if (typeof runDir !== "string" || runDir.trim() === "") {
-    fail("invalid_input", "runDir must be a non-empty string");
-  }
-  const resolved = resolve(runDir);
+function parseRunDirSegments(resolved: string): string[] {
   const segments = resolved.split(sep).filter((part) => part.length > 0);
   if (segments.length < 4) {
     fail("containment", `runDir is not a store run dir: ${resolved}`);
@@ -295,42 +295,52 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
   if (keySegment === undefined || !ID_PATTERN.test(keySegment)) {
     fail("containment", `invalid projectKey segment in runDir: ${resolved}`);
   }
+  return segments;
+}
 
-  if (options?.dataDir !== undefined || options?.xdgDataHome !== undefined) {
-    const base = canonicalIfExists(xdgDataHome(options));
-    const expectedRoot = join(base, "opencode", "teamwork");
-    assertInside(expectedRoot, resolved, "runDir");
-    assertNoSymlinkComponents(base, resolved);
-    // If the dir exists, its realpath must stay inside the real store root.
-    let exists = true;
+function hasExplicitStoreOptions(options?: StoreOptions): boolean {
+  return options?.dataDir !== undefined || options?.xdgDataHome !== undefined;
+}
+
+function runDirExists(resolved: string): boolean {
+  try {
+    lstatSync(resolved);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    return fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
+  }
+}
+
+function assertStoreRootRunDir(resolved: string, options?: StoreOptions): void {
+  const base = canonicalIfExists(xdgDataHome(options));
+  const expectedRoot = join(base, "opencode", "teamwork");
+  assertInside(expectedRoot, resolved, "runDir");
+  assertNoSymlinkComponents(base, resolved);
+  if (runDirExists(resolved)) {
+    assertInside(canonicalIfExists(expectedRoot), canonicalIfExists(resolved), "runDir");
+  }
+}
+
+function assertTailComponentsUnsymlinked(segments: string[]): void {
+  const tailStart = segments.length - 4;
+  let current = `${sep}${segments.slice(0, tailStart).join(sep)}`;
+  for (const part of segments.slice(tailStart)) {
+    current = join(current, part);
+    let stats;
     try {
-      lstatSync(resolved);
+      stats = lstatSync(current);
     } catch (error) {
-      if (errorCode(error) === "ENOENT") exists = false;
-      else fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
+      if (errorCode(error) === "ENOENT") break;
+      fail("io", `cannot inspect path component ${current}: ${errorMessage(error)}`);
     }
-    if (exists) {
-      assertInside(canonicalIfExists(expectedRoot), canonicalIfExists(resolved), "runDir");
-    }
-  } else {
-    // No expected root: check the opencode/teamwork/<key>/<runId> tail itself.
-    const tailStart = segments.length - 4;
-    let current = `${sep}${segments.slice(0, tailStart).join(sep)}`;
-    for (const part of segments.slice(tailStart)) {
-      current = join(current, part);
-      let stats;
-      try {
-        stats = lstatSync(current);
-      } catch (error) {
-        if (errorCode(error) === "ENOENT") break;
-        fail("io", `cannot inspect path component ${current}: ${errorMessage(error)}`);
-      }
-      if (stats.isSymbolicLink()) {
-        fail("symlink", `refusing symlinked path component: ${current}`);
-      }
+    if (stats.isSymbolicLink()) {
+      fail("symlink", `refusing symlinked path component: ${current}`);
     }
   }
+}
 
+function assertRunDirIsRealDirectory(resolved: string): void {
   let stats;
   try {
     stats = lstatSync(resolved);
@@ -340,6 +350,26 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
   }
   if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${resolved}`);
   if (!stats.isDirectory()) fail("containment", `runDir is not a directory: ${resolved}`);
+}
+
+/**
+ * Validate an existing run dir: structural tail
+ * `.../opencode/teamwork/<projectKey>/<runId>`, no symlinked store components,
+ * real directory. With store options the dir must also sit under that store
+ * root and realpath-resolve inside it. Returns the resolved absolute path.
+ */
+export function assertContainedRunDir(runDir: string, options?: StoreOptions): string {
+  if (typeof runDir !== "string" || runDir.trim() === "") {
+    fail("invalid_input", "runDir must be a non-empty string");
+  }
+  const resolved = resolve(runDir);
+  const segments = parseRunDirSegments(resolved);
+  if (hasExplicitStoreOptions(options)) {
+    assertStoreRootRunDir(resolved, options);
+  } else {
+    assertTailComponentsUnsymlinked(segments);
+  }
+  assertRunDirIsRealDirectory(resolved);
   return resolved;
 }
 
@@ -466,51 +496,72 @@ function readJsonFile(filePath: string): unknown {
   }
 }
 
-/**
- * Create a run under the store: writes `run.json`
- * (`{runId, projectDir, createdAt, goal?}`) and an empty `board.jsonl`.
- * Refuses an existing run id and any symlinked store component.
- */
-export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
-  const canonicalProject = canonicalProjectDir(projectDir);
+function resolveCreateRunId(options?: CreateRunOptions): string {
   const runId = options?.runId ?? generateRunId();
   if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${String(runId)}`);
+  return runId;
+}
+
+function validateGoalOption(options?: CreateRunOptions): void {
   if (options?.goal !== undefined && typeof options.goal !== "string") {
     fail("invalid_input", "goal must be a string when provided");
   }
+}
+
+function resolveCreatedAt(options?: CreateRunOptions): string {
   const createdAt =
     options?.now instanceof Date ? options.now.toISOString() : (options?.now ?? new Date().toISOString());
   if (typeof createdAt !== "string" || createdAt.trim() === "") {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
+  return createdAt;
+}
 
-  const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(canonicalProject);
-  const projectStore = join(base, "opencode", "teamwork", key);
-  const runDir = join(projectStore, runId);
-  assertInside(base, runDir, "runDir");
-  ensureDirectoryWithin(base, projectStore);
-
+function makeRunRecord(
+  runId: string,
+  canonicalProject: string,
+  createdAt: string,
+  options?: CreateRunOptions,
+): RunRecord {
   const record: RunRecord = { runId, projectDir: canonicalProject, createdAt };
   if (options?.goal !== undefined) record.goal = options.goal;
+  return record;
+}
 
+function refuseExistingRunDir(runDir: string): never {
+  let existing;
+  try {
+    existing = lstatSync(runDir);
+  } catch {
+    fail("already_exists", `run already exists: ${runDir}`);
+  }
+  if (existing.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${runDir}`);
+  return fail("already_exists", `run already exists: ${runDir}`);
+}
+
+function mkdirRunDir(runDir: string): void {
   try {
     mkdirSync(runDir);
   } catch (error) {
-    if (errorCode(error) === "EEXIST") {
-      // Distinguish a symlinked run dir from a plain collision (both refuse).
-      let existing;
-      try {
-        existing = lstatSync(runDir);
-      } catch {
-        fail("already_exists", `run already exists: ${runDir}`);
-      }
-      if (existing.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${runDir}`);
-      fail("already_exists", `run already exists: ${runDir}`);
-    }
+    if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
+}
 
+function rollbackFailedCreate(runDir: string, error: unknown): never {
+  try {
+    rmSync(runDir, { recursive: true, force: true });
+  } catch (cleanupError) {
+    fail(
+      "io",
+      `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
+    );
+  }
+  if (error instanceof RunError) throw error;
+  return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
+}
+
+function initializeRunDir(runDir: string, base: string, record: RunRecord): void {
   try {
     assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
     // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
@@ -519,17 +570,31 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
     writeTextAtomic(join(runDir, "board.jsonl"), "");
     writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
-    try {
-      rmSync(runDir, { recursive: true, force: true });
-    } catch (cleanupError) {
-      fail(
-        "io",
-        `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
-      );
-    }
-    if (error instanceof RunError) throw error;
-    fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
+    rollbackFailedCreate(runDir, error);
   }
+}
+
+/**
+ * Create a run under the store: writes `run.json`
+ * (`{runId, projectDir, createdAt, goal?}`) and an empty `board.jsonl`.
+ * Refuses an existing run id and any symlinked store component.
+ */
+export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
+  const canonicalProject = canonicalProjectDir(projectDir);
+  const runId = resolveCreateRunId(options);
+  validateGoalOption(options);
+  const createdAt = resolveCreatedAt(options);
+
+  const base = canonicalIfExists(xdgDataHome(options));
+  const key = projectKeyForProjectDir(canonicalProject);
+  const projectStore = join(base, "opencode", "teamwork", key);
+  const runDir = join(projectStore, runId);
+  assertInside(base, runDir, "runDir");
+  ensureDirectoryWithin(base, projectStore);
+
+  const record = makeRunRecord(runId, canonicalProject, createdAt, options);
+  mkdirRunDir(runDir);
+  initializeRunDir(runDir, base, record);
 
   return { ...record, runDir };
 }
@@ -627,6 +692,59 @@ export function mentionsFromText(text: string): string[] {
   return out;
 }
 
+function parseBoardLine(line: string, index: number, boardPath: string): unknown {
+  try {
+    return JSON.parse(line) as unknown;
+  } catch (error) {
+    return fail(
+      "invalid_board_message",
+      `invalid JSON on board line ${index + 1} of ${boardPath}: ${errorMessage(error)}`,
+    );
+  }
+}
+
+function boardLineRecord(raw: unknown, index: number, boardPath: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} is not an object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function parseBoardMessage(
+  record: Record<string, unknown>,
+  index: number,
+  boardPath: string,
+  previousSeq: number,
+): BoardMessage {
+  const seq = record["seq"];
+  if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= previousSeq) {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing seq`);
+  }
+  const from = record["from"];
+  if (typeof from !== "string" || from.trim() === "") {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no author`);
+  }
+  const text = record["text"];
+  if (typeof text !== "string") {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
+  }
+  const mentions = record["mentions"] ?? [];
+  if (!Array.isArray(mentions) || mentions.some((mention) => typeof mention !== "string")) {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
+  }
+  const kind = record["kind"] ?? "message";
+  if (kind !== "message" && kind !== "done") {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid kind`);
+  }
+  return {
+    seq,
+    from,
+    text,
+    mentions: mentions.filter((mention): mention is string => typeof mention === "string"),
+    kind,
+  };
+}
+
 function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   const messages: BoardMessage[] = [];
   let previousSeq = 0;
@@ -634,44 +752,10 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
     if (line.trim() === "") continue;
-    let raw: unknown;
-    try {
-      raw = JSON.parse(line) as unknown;
-    } catch (error) {
-      fail("invalid_board_message", `invalid JSON on board line ${index + 1} of ${boardPath}: ${errorMessage(error)}`);
-    }
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} is not an object`);
-    }
-    const record = raw as Record<string, unknown>;
-    const seq = record["seq"];
-    const from = record["from"];
-    const text = record["text"];
-    const mentions = record["mentions"] ?? [];
-    const kind = record["kind"] ?? "message";
-    if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= previousSeq) {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing seq`);
-    }
-    if (typeof from !== "string" || from.trim() === "") {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no author`);
-    }
-    if (typeof text !== "string") {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
-    }
-    if (!Array.isArray(mentions) || mentions.some((mention) => typeof mention !== "string")) {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
-    }
-    if (kind !== "message" && kind !== "done") {
-      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid kind`);
-    }
-    previousSeq = seq;
-    messages.push({
-      seq,
-      from,
-      text,
-      mentions: mentions.filter((mention): mention is string => typeof mention === "string"),
-      kind,
-    });
+    const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
+    const message = parseBoardMessage(record, index, boardPath, previousSeq);
+    previousSeq = message.seq;
+    messages.push(message);
   }
   return messages;
 }
@@ -697,17 +781,25 @@ export function doneMessage(text: string, from = "coordinator"): BoardMessageInp
   return { from: author, text: body, mentions: ["coordinator"], kind: "done" };
 }
 
-/**
- * Append a message with the next `seq`. Mentions are the union of the
- * explicit `mentions` and any `@tokens` in `text`. Refuses symlinked board
- * files (opened with `O_NOFOLLOW|O_APPEND|O_CREAT` after an `lstat` check).
- */
-export function appendBoardMessage(
-  runDir: string,
-  input: BoardMessageInput,
-  options?: StoreOptions,
-): BoardMessage {
-  const dir = assertContainedRunDir(runDir, options);
+interface ValidatedBoardInput {
+  from: string;
+  text: string;
+  kind: BoardMessageKind;
+  mentions: string[];
+}
+
+function collectMentions(input: BoardMessageInput): string[] {
+  const mentions: string[] = [];
+  const addMention = (raw: string): void => {
+    const name = requireMemberName(raw, "mention");
+    if (!mentions.includes(name)) mentions.push(name);
+  };
+  for (const mention of input.mentions ?? []) addMention(mention);
+  for (const mention of mentionsFromText(input.text)) addMention(mention);
+  return mentions;
+}
+
+function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input !== "object" || input === null) {
     fail("invalid_board_message", "board message input must be an object");
   }
@@ -719,103 +811,159 @@ export function appendBoardMessage(
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `invalid message kind: ${String(input.kind)}`);
   }
-  const mentions: string[] = [];
-  const addMention = (raw: string): void => {
-    const name = requireMemberName(raw, "mention");
-    if (!mentions.includes(name)) mentions.push(name);
-  };
-  for (const mention of input.mentions ?? []) addMention(mention);
-  for (const mention of mentionsFromText(input.text)) addMention(mention);
+  return { from, text: input.text, kind, mentions: collectMentions(input) };
+}
 
-  const boardPath = join(dir, "board.jsonl");
-  assertFileSafe(boardPath);
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+type BoardLockStaleState = "stale" | "fresh" | "missing";
+
+function boardLockStaleState(lockPath: string): BoardLockStaleState {
+  try {
+    return Date.now() - lstatSync(lockPath).mtimeMs > 30_000 ? "stale" : "fresh";
+  } catch (statError) {
+    if (errorCode(statError) === "ENOENT") return "missing";
+    return "fresh";
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string): boolean {
+  try {
+    const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomBytes(6).toString("hex")}`;
+    renameSync(lockPath, reclaimPath);
+    rmSync(reclaimPath, { force: true });
+    return true;
+  } catch {
+    // Another process reclaimed it first; fall through to bounded wait.
+    return false;
+  }
+}
+
+function spinBoardLockWait(): void {
+  // Bounded busy-wait (<=10s total via lockDeadline) instead of
+  // Atomics.wait, which is unavailable on some host threads.
+  const spinUntil = Date.now() + 10;
+  while (Date.now() < spinUntil) {
+    // Intentionally empty spin body; deadline bounds the loop.
+  }
+}
+
+function handleBoardLockContention(lockPath: string, lockDeadline: number): boolean {
+  const stale = boardLockStaleState(lockPath);
+  if (stale === "missing") return true;
+  if (stale === "stale" && tryReclaimStaleLock(lockPath)) return true;
+  if (Date.now() > lockDeadline) {
+    fail("io", `timed out acquiring board lock ${lockPath}`);
+  }
+  spinBoardLockWait();
+  return false;
+}
+
+function acquireBoardLock(lockPath: string, noFollow: number): number {
   // Cross-process lock across read-allocate-append (CodeRabbit #111 Majors;
   // audit F7): O_APPEND alone does not protect seq allocation — two
   // processes could mint the same seq and brick the board for later reads.
   // Exclusive-create lockfile spin with bounded wait; stale locks (>30s)
   // are reclaimed only after removing via rename+unlink (no follow).
-  const lockPath = `${boardPath}.lock`;
   const lockDeadline = Date.now() + 10_000;
-  let lockFd: number | undefined;
   for (;;) {
     try {
-      lockFd = openSync(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow);
-      break;
+      return openSync(
+        lockPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      );
     } catch (error) {
       if (errorCode(error) !== "EEXIST") {
         fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
       }
-      let stale = false;
-      try {
-        stale = Date.now() - lstatSync(lockPath).mtimeMs > 30_000;
-      } catch (statError) {
-        if (errorCode(statError) === "ENOENT") continue;
-        stale = false;
-      }
-      if (stale) {
-        try {
-          const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomBytes(6).toString("hex")}`;
-          renameSync(lockPath, reclaimPath);
-          rmSync(reclaimPath, { force: true });
-          continue;
-        } catch {
-          // Another process reclaimed it first; fall through to bounded wait.
-        }
-      }
-      if (Date.now() > lockDeadline) {
-        fail("io", `timed out acquiring board lock ${lockPath}`);
-      }
-      const spinUntil = Date.now() + 10;
-      while (Date.now() < spinUntil) {
-        // Bounded busy-wait (<=10s total via lockDeadline) instead of
-        // Atomics.wait, which is unavailable on some host threads.
-      }
+      if (handleBoardLockContention(lockPath, lockDeadline)) continue;
     }
   }
+}
+
+function releaseBoardLock(lockFd: number, lockPath: string): void {
+  closeSync(lockFd);
+  rmSync(lockPath, { force: true });
+}
+
+function writeAllSync(fd: number, encoded: Buffer): void {
+  // Complete-write loop (CodeRabbit #111): writeSync may return short
+  // counts without throwing; success requires every byte written.
+  let written = 0;
+  while (written < encoded.length) {
+    const n = writeSync(fd, encoded, written, encoded.length - written);
+    if (n <= 0) throw new Error(`writeSync returned ${n} at offset ${written}`);
+    written += n;
+  }
+}
+
+function rollbackPartialAppend(fd: number | undefined, originalSize: number | undefined): void {
+  if (fd === undefined || originalSize === undefined) return;
   try {
-    const existing = readBoard(dir, 0, options);
-    const last = existing.at(-1);
-    const message: BoardMessage = {
-      seq: last === undefined ? 1 : last.seq + 1,
-      from,
-      text: input.text,
-      mentions,
-      kind,
-    };
-    let fd: number | undefined;
-    let originalSize: number | undefined;
-    try {
-      fd = openSync(boardPath, flags);
-      originalSize = fstatSync(fd).size;
-      const encoded = Buffer.from(`${JSON.stringify(message)}\n`, "utf8");
-      // Complete-write loop (CodeRabbit #111): writeSync may return short
-      // counts without throwing; success requires every byte written.
-      let written = 0;
-      while (written < encoded.length) {
-        const n = writeSync(fd, encoded, written, encoded.length - written);
-        if (n <= 0) throw new Error(`writeSync returned ${n} at offset ${written}`);
-        written += n;
-      }
-    } catch (error) {
-      // Roll back a partial append under the lock so the board never keeps
-      // a torn record (later reads fail closed on invalid JSON).
-      if (fd !== undefined && originalSize !== undefined) {
-        try {
-          ftruncateSync(fd, originalSize);
-        } catch {
-          // Best-effort rollback; the io error below still fails closed.
-        }
-      }
-      fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
-    return message;
+    ftruncateSync(fd, originalSize);
+  } catch {
+    // Best-effort rollback; the io error reported by the caller still fails closed.
+  }
+}
+
+function appendMessageToBoard(boardPath: string, flags: number, message: BoardMessage): void {
+  let fd: number | undefined;
+  let originalSize: number | undefined;
+  try {
+    fd = openSync(boardPath, flags);
+    originalSize = fstatSync(fd).size;
+    writeAllSync(fd, Buffer.from(`${JSON.stringify(message)}\n`, "utf8"));
+  } catch (error) {
+    // Roll back a partial append under the lock so the board never keeps
+    // a torn record (later reads fail closed on invalid JSON).
+    rollbackPartialAppend(fd, originalSize);
+    fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
-    if (lockFd !== undefined) closeSync(lockFd);
-    rmSync(lockPath, { force: true });
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function appendUnderLock(
+  dir: string,
+  boardPath: string,
+  flags: number,
+  validated: ValidatedBoardInput,
+  options?: StoreOptions,
+): BoardMessage {
+  const existing = readBoard(dir, 0, options);
+  const last = existing.at(-1);
+  const message: BoardMessage = {
+    seq: last === undefined ? 1 : last.seq + 1,
+    from: validated.from,
+    text: validated.text,
+    mentions: validated.mentions,
+    kind: validated.kind,
+  };
+  appendMessageToBoard(boardPath, flags, message);
+  return message;
+}
+
+/**
+ * Append a message with the next `seq`. Mentions are the union of the
+ * explicit `mentions` and any `@tokens` in `text`. Refuses symlinked board
+ * files (opened with `O_NOFOLLOW|O_APPEND|O_CREAT` after an `lstat` check).
+ */
+export function appendBoardMessage(
+  runDir: string,
+  input: BoardMessageInput,
+  options?: StoreOptions,
+): BoardMessage {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateBoardInput(input);
+
+  const boardPath = join(dir, "board.jsonl");
+  assertFileSafe(boardPath);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+  const lockPath = `${boardPath}.lock`;
+  const lockFd = acquireBoardLock(lockPath, noFollow);
+  try {
+    return appendUnderLock(dir, boardPath, flags, validated, options);
+  } finally {
+    releaseBoardLock(lockFd, lockPath);
   }
 }
 
@@ -990,7 +1138,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function hasKey(record: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(record, key);
+  return Object.hasOwn(record, key);
 }
 
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
@@ -1023,13 +1171,7 @@ function requireEnum<T extends string>(
   return value as T;
 }
 
-/**
- * Validate a §8 narrator view: required keys, types, `threads[1-6]`,
- * `reel.frames[2-24]`, enums (`state`/`kind`/`severity`) wherever present on
- * nested items, the §8 id regex wherever an `id` appears, and <64KB serialized.
- * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
- */
-export function validateView(view: unknown): ViewArtifact {
+function serializeViewWithinLimit(view: unknown): void {
   let serialized: string | undefined;
   try {
     serialized = JSON.stringify(view);
@@ -1040,6 +1182,100 @@ export function validateView(view: unknown): ViewArtifact {
   if (byteLength(serialized) >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (serialized ${byteLength(serialized)} bytes)`);
   }
+}
+
+function validateViewVersion(view: Record<string, unknown>): void {
+  const version = view["version"];
+  if (
+    !(typeof version === "string" && version.trim() !== "") &&
+    !(typeof version === "number" && Number.isFinite(version))
+  ) {
+    fail("invalid_view", "view.version must be a non-empty string or a finite number");
+  }
+}
+
+function validateViewScalars(view: Record<string, unknown>): void {
+  validateViewVersion(view);
+  const asOfSeq = view["as_of_seq"];
+  if (typeof asOfSeq !== "number" || !Number.isInteger(asOfSeq) || asOfSeq < 0) {
+    fail("invalid_view", "view.as_of_seq must be a non-negative integer");
+  }
+  requireString("invalid_view", view["updated_at"], "view.updated_at", true);
+  requireString("invalid_view", view["headline"], "view.headline");
+  requireString("invalid_view", view["goal"], "view.goal");
+  requireString("invalid_view", view["running_summary"], "view.running_summary");
+}
+
+function validateViewPhase(view: Record<string, unknown>): void {
+  const phase = view["phase"];
+  if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
+  requireKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
+  requireString("invalid_view", phase["label"], "view.phase.label");
+  const phaseIndex = phase["index"];
+  const phaseTotal = phase["total"];
+  if (typeof phaseIndex !== "number" || !Number.isInteger(phaseIndex) || phaseIndex < 0) {
+    fail("invalid_view", "view.phase.index must be a non-negative integer");
+  }
+  if (typeof phaseTotal !== "number" || !Number.isInteger(phaseTotal) || phaseTotal < 1) {
+    fail("invalid_view", "view.phase.total must be an integer >= 1");
+  }
+  if (phaseIndex > phaseTotal) fail("invalid_view", "view.phase.index must not exceed view.phase.total");
+}
+
+function validateViewOptionalFields(item: Record<string, unknown>, what: string): void {
+  if (hasKey(item, "state")) requireEnum("invalid_view", item["state"], VIEW_STATES, `${what} state`);
+  if (hasKey(item, "kind")) requireEnum("invalid_view", item["kind"], VIEW_KINDS, `${what} kind`);
+  if (hasKey(item, "severity")) {
+    requireEnum("invalid_view", item["severity"], VIEW_SEVERITIES, `${what} severity`);
+  }
+}
+
+function validateViewItemList(value: unknown, what: string): void {
+  if (!Array.isArray(value)) fail("invalid_view", `${what} must be an array`);
+  for (const item of value) {
+    if (!isRecord(item)) fail("invalid_view", `${what} items must be objects`);
+    if (hasKey(item, "id")) requireId("invalid_view", item["id"], `${what} item id`);
+    validateViewOptionalFields(item, `${what} item`);
+  }
+}
+
+function validateViewLists(view: Record<string, unknown>): void {
+  validateViewItemList(view["attention"], "view.attention");
+  validateViewItemList(view["workstreams"], "view.workstreams");
+  validateViewItemList(view["milestones"], "view.milestones");
+  validateViewItemList(view["risks"], "view.risks");
+}
+
+function validateViewThreads(view: Record<string, unknown>): void {
+  const threads = view["threads"];
+  if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
+    fail("invalid_view", "view.threads must contain 1-6 entries");
+  }
+  for (const thread of threads) {
+    if (!isRecord(thread)) fail("invalid_view", "view.threads items must be objects");
+    requireId("invalid_view", thread["id"], "view thread id");
+    validateViewOptionalFields(thread, "view thread");
+  }
+}
+
+function validateViewReel(view: Record<string, unknown>): void {
+  const reel = view["reel"];
+  if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
+  requireKeys("invalid_view", reel, ["frames"], "view.reel");
+  const frames = reel["frames"];
+  if (!Array.isArray(frames) || frames.length < 2 || frames.length > 24) {
+    fail("invalid_view", "view.reel.frames must contain 2-24 entries");
+  }
+}
+
+/**
+ * Validate a §8 narrator view: required keys, types, `threads[1-6]`,
+ * `reel.frames[2-24]`, enums (`state`/`kind`/`severity`) wherever present on
+ * nested items, the §8 id regex wherever an `id` appears, and <64KB serialized.
+ * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
+ */
+export function validateView(view: unknown): ViewArtifact {
+  serializeViewWithinLimit(view);
   if (!isRecord(view)) fail("invalid_view", "view must be an object");
   requireKeys(
     "invalid_view",
@@ -1061,76 +1297,11 @@ export function validateView(view: unknown): ViewArtifact {
     ],
     "view",
   );
-
-  const version = view["version"];
-  if (
-    !(typeof version === "string" && version.trim() !== "") &&
-    !(typeof version === "number" && Number.isFinite(version))
-  ) {
-    fail("invalid_view", "view.version must be a non-empty string or a finite number");
-  }
-  const asOfSeq = view["as_of_seq"];
-  if (typeof asOfSeq !== "number" || !Number.isInteger(asOfSeq) || asOfSeq < 0) {
-    fail("invalid_view", "view.as_of_seq must be a non-negative integer");
-  }
-  requireString("invalid_view", view["updated_at"], "view.updated_at", true);
-  requireString("invalid_view", view["headline"], "view.headline");
-  requireString("invalid_view", view["goal"], "view.goal");
-  requireString("invalid_view", view["running_summary"], "view.running_summary");
-
-  const phase = view["phase"];
-  if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
-  requireKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
-  requireString("invalid_view", phase["label"], "view.phase.label");
-  const phaseIndex = phase["index"];
-  const phaseTotal = phase["total"];
-  if (typeof phaseIndex !== "number" || !Number.isInteger(phaseIndex) || phaseIndex < 0) {
-    fail("invalid_view", "view.phase.index must be a non-negative integer");
-  }
-  if (typeof phaseTotal !== "number" || !Number.isInteger(phaseTotal) || phaseTotal < 1) {
-    fail("invalid_view", "view.phase.total must be an integer >= 1");
-  }
-  if (phaseIndex > phaseTotal) fail("invalid_view", "view.phase.index must not exceed view.phase.total");
-
-  const validateItemList = (value: unknown, what: string): void => {
-    if (!Array.isArray(value)) fail("invalid_view", `${what} must be an array`);
-    for (const item of value) {
-      if (!isRecord(item)) fail("invalid_view", `${what} items must be objects`);
-      if (hasKey(item, "id")) requireId("invalid_view", item["id"], `${what} item id`);
-      if (hasKey(item, "state")) requireEnum("invalid_view", item["state"], VIEW_STATES, `${what} item state`);
-      if (hasKey(item, "kind")) requireEnum("invalid_view", item["kind"], VIEW_KINDS, `${what} item kind`);
-      if (hasKey(item, "severity")) {
-        requireEnum("invalid_view", item["severity"], VIEW_SEVERITIES, `${what} item severity`);
-      }
-    }
-  };
-  validateItemList(view["attention"], "view.attention");
-  validateItemList(view["workstreams"], "view.workstreams");
-  validateItemList(view["milestones"], "view.milestones");
-  validateItemList(view["risks"], "view.risks");
-
-  const threads = view["threads"];
-  if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
-    fail("invalid_view", "view.threads must contain 1-6 entries");
-  }
-  for (const thread of threads) {
-    if (!isRecord(thread)) fail("invalid_view", "view.threads items must be objects");
-    requireId("invalid_view", thread["id"], "view thread id");
-    if (hasKey(thread, "state")) requireEnum("invalid_view", thread["state"], VIEW_STATES, "view thread state");
-    if (hasKey(thread, "kind")) requireEnum("invalid_view", thread["kind"], VIEW_KINDS, "view thread kind");
-    if (hasKey(thread, "severity")) {
-      requireEnum("invalid_view", thread["severity"], VIEW_SEVERITIES, "view thread severity");
-    }
-  }
-
-  const reel = view["reel"];
-  if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
-  requireKeys("invalid_view", reel, ["frames"], "view.reel");
-  const frames = reel["frames"];
-  if (!Array.isArray(frames) || frames.length < 2 || frames.length > 24) {
-    fail("invalid_view", "view.reel.frames must contain 2-24 entries");
-  }
-
+  validateViewScalars(view);
+  validateViewPhase(view);
+  validateViewLists(view);
+  validateViewThreads(view);
+  validateViewReel(view);
   return view as ViewArtifact;
 }
 

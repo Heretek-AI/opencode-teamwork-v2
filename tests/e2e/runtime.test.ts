@@ -285,7 +285,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(runRecord["projectDir"]).toBe(project.dir);
 
       const boardLines = boardRaw.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
-      expect(boardLines.length).toBe(1);
+      expect(boardLines).toHaveLength(1);
       expect(boardLines[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@parser hello" });
       expect((boardLines[0] as Record<string, unknown>)["mentions"]).toContain("parser");
     },

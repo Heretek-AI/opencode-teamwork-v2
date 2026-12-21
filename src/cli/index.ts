@@ -88,9 +88,11 @@ export function doctorLines(info: DoctorInfo): string[] {
     `node: ${info.node}`,
     `config: ${info.configPath} (${info.configFound ? "found" : "not found"})`,
   ];
-  if (info.configError !== null) lines.push(`config error: ${info.configError}`);
-  lines.push(`experimental.todo: ${String(info.experimental.todo)}`);
-  lines.push(`experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`);
+  lines.push(
+    ...(info.configError !== null ? [`config error: ${info.configError}`] : []),
+    `experimental.todo: ${String(info.experimental.todo)}`,
+    `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
+  );
   if (info.pluginPath !== undefined) {
     lines.push(`plugin: ${info.pluginPath} (${info.pluginFound === true ? "found" : "not found"})`);
   }
@@ -112,8 +114,7 @@ export function defaultVersionProbe(command: string, args: readonly string[]): s
   try {
     const out = execFileSync(command, [...args], { timeout: 5000, encoding: "utf8" });
     return out.trim().split("\n")[0]?.trim() ?? "not found";
-  } catch (error) {
-    void error;
+  } catch {
     return "not found";
   }
 }
@@ -152,16 +153,16 @@ export interface ReadBoardInput {
 
 /** Team 1 core contract as assumed by this CLI (see header). Returns are normalized defensively. */
 export interface CoreSeam {
-  createRun: (input: CreateRunInput) => Promise<unknown> | unknown;
-  listRuns: (input: ListRunsInput) => Promise<unknown> | unknown;
-  readBoard: (runId: string, input: ReadBoardInput) => Promise<unknown> | unknown;
+  createRun: (input: CreateRunInput) => unknown;
+  listRuns: (input: ListRunsInput) => unknown;
+  readBoard: (runId: string, input: ReadBoardInput) => unknown;
   appendBoardMessage?: (
     runId: string,
     message: { from: string; text: string },
     input: { projectDir: string; env: EnvMap },
-  ) => Promise<unknown> | unknown;
-  writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => Promise<unknown> | unknown;
-  writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => Promise<unknown> | unknown;
+  ) => unknown;
+  writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
+  writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
 }
 
 async function loadCore(io: CliIO): Promise<CoreSeam> {
@@ -218,12 +219,11 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
           try {
             const messages = readBoardT(runDir, 0, opts);
             messageCount = Array.isArray(messages) ? messages.length : undefined;
-          } catch (error) {
-            void error;
+          } catch {
             messageCount = undefined;
           }
         }
-        return { ...(rec ?? {}), messageCount };
+        return rec === null ? { messageCount } : { ...rec, messageCount };
       });
     },
     readBoard: (runId, input) =>
@@ -261,8 +261,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   let opencode = "not found";
   try {
     opencode = probe("opencode", ["--version"]);
-  } catch (error) {
-    void error;
+  } catch {
     opencode = "not found";
   }
   return {
@@ -355,6 +354,12 @@ function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
   return out;
 }
 
+function boardTextOf(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (raw === undefined) return "";
+  return JSON.stringify(raw) ?? "";
+}
+
 export function normalizeBoardMessages(raw: unknown): BoardMessage[] {
   const list: unknown[] = Array.isArray(raw)
     ? raw
@@ -371,12 +376,7 @@ export function normalizeBoardMessages(raw: unknown): BoardMessage[] {
     const seq = typeof seqRaw === "number" ? seqRaw : i + 1;
     const from = pickString(rec, ["from", "member", "sender", "author"]) ?? "unknown";
     const textRaw = rec["text"] ?? rec["body"] ?? rec["content"] ?? rec["message"];
-    const text =
-      typeof textRaw === "string"
-        ? textRaw
-        : textRaw === undefined
-          ? ""
-          : JSON.stringify(textRaw) ?? String(textRaw);
+    const text = boardTextOf(textRaw);
     out.push({ seq, from, text, mentions: mentionsOf(rec, text) });
   });
   return out;
@@ -440,7 +440,7 @@ function usageExit(io: ResolvedIO): number {
   return 2;
 }
 
-async function runDoctor(io: ResolvedIO): Promise<number> {
+function runDoctor(io: ResolvedIO): number {
   for (const line of doctorLines(collectDoctorInfo(io.raw))) io.stdout(line);
   return 0; // diagnostics only: doctor exits 0 always, problems are WARN lines (see header)
 }
@@ -480,30 +480,72 @@ async function runCreate(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
-async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
+type SinceParse =
+  | { status: "not-flag" }
+  | { status: "error" }
+  | { status: "ok"; since: number; nextIndex: number };
+
+function parseSinceFlag(arg: string, rest: string[], i: number): SinceParse {
+  if (arg !== "--since" && !arg.startsWith("--since=")) return { status: "not-flag" };
+  const value = arg === "--since" ? rest[i + 1] : arg.slice("--since=".length);
+  const nextIndex = arg === "--since" ? i + 1 : i;
+  const n = value === undefined ? Number.NaN : Number(value);
+  if (!Number.isInteger(n) || n < 0) return { status: "error" };
+  return { status: "ok", since: n, nextIndex };
+}
+
+type MemberParse =
+  | { status: "not-flag" }
+  | { status: "error" }
+  | { status: "ok"; member: string; nextIndex: number };
+
+function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse {
+  if (arg !== "--member" && !arg.startsWith("--member=")) return { status: "not-flag" };
+  const value = arg === "--member" ? rest[i + 1] : arg.slice("--member=".length);
+  const nextIndex = arg === "--member" ? i + 1 : i;
+  if (value === undefined || value.length === 0) return { status: "error" };
+  return { status: "ok", member: value, nextIndex };
+}
+
+interface ParsedBoardArgs {
+  runId: string;
+  projectDir: string | undefined;
+  since: number | undefined;
+  member: string | undefined;
+}
+
+function parseBoardArgs(args: string[]): ParsedBoardArgs | undefined {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  if (runId === undefined || !isValidRunId(runId)) return undefined;
   const { projectDir, rest, error } = takeProjectFlag(args.slice(1));
-  if (error) return usageExit(io);
+  if (error) return undefined;
   let since: number | undefined;
   let member: string | undefined;
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i] as string;
-    if (arg === "--since" || arg.startsWith("--since=")) {
-      const value = arg === "--since" ? rest[i + 1] : arg.slice("--since=".length);
-      if (arg === "--since") i += 1;
-      const n = value === undefined ? Number.NaN : Number(value);
-      if (!Number.isInteger(n) || n < 0) return usageExit(io);
-      since = n;
-    } else if (arg === "--member" || arg.startsWith("--member=")) {
-      const value = arg === "--member" ? rest[i + 1] : arg.slice("--member=".length);
-      if (arg === "--member") i += 1;
-      if (value === undefined || value.length === 0) return usageExit(io);
-      member = value;
-    } else {
-      return usageExit(io);
+    const sinceResult = parseSinceFlag(arg, rest, i);
+    if (sinceResult.status === "error") return undefined;
+    if (sinceResult.status === "ok") {
+      since = sinceResult.since;
+      i = sinceResult.nextIndex;
+      continue;
     }
+    const memberResult = parseMemberFlag(arg, rest, i);
+    if (memberResult.status === "error") return undefined;
+    if (memberResult.status === "ok") {
+      member = memberResult.member;
+      i = memberResult.nextIndex;
+      continue;
+    }
+    return undefined;
   }
+  return { runId, projectDir, since, member };
+}
+
+async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
+  const parsed = parseBoardArgs(args);
+  if (parsed === undefined) return usageExit(io);
+  const { runId, projectDir, since, member } = parsed;
   const core = await loadCore(io.raw);
   const rawMessages = await core.readBoard(runId, {
     projectDir: projectDir ?? io.projectDir,

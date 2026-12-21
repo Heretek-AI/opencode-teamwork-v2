@@ -120,7 +120,7 @@ describe("cli status/run/board against injected core seam", () => {
     const { io, out, err } = captureIO({ core: fakeCore().core });
     expect(await main(["bogus"], io)).toBe(2);
     expect(out).toEqual([]);
-    expect(err.length).toBe(1);
+    expect(err).toHaveLength(1);
     expect(err[0]).toStartWith("Usage:");
   });
 
