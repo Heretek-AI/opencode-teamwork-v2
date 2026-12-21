@@ -30,3 +30,7 @@ signer/target/
 # Local Claude Code overrides (never synced by fleet-sync)
 .claude/settings.local.json
 logs_*.zip
+
+# Greenfield clean-room rebuild (M0)
+.scratch/
+legacy_quarantine/
