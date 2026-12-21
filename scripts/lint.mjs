@@ -16,8 +16,17 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SOURCE_DIRS = ["src", "tests"];
 const SKIP_TEST = /\.skip\(|\.only\(|\bxit\(|\bxdescribe\(/;
 const LEGACY_REF = /legacy_quarantine/;
+// Single-char JS whitespace test (\s semantics incl. U+00A0/U+2028/U+FEFF):
+// linear Set lookup, no regex — importing the old \s* regex here would
+// reintroduce the S8786 super-linear pattern this scanner replaced.
+const CATCH_WHITESPACE = new Set([
+  " ", "\t", "\n", "\v", "\f", "\r", "\u00a0", "\u1680", "\u2000", "\u2001",
+  "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008",
+  "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff",
+]);
+
 function isCatchWhitespace(ch) {
-  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+  return CATCH_WHITESPACE.has(ch);
 }
 
 function skipCatchWhitespace(text, i) {
