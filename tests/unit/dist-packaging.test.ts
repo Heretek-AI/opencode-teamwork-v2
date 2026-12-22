@@ -1,0 +1,157 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * #394: the shipped `dist/` entries must load standalone — copied ALONE
+ * into a fresh directory with nothing else around (no sibling `dist/core`,
+ * no `src/`, no package.json). The plugin header documents exactly this
+ * contract: the entry may be "copied alone into `.opencode/plugins/` as
+ * one bundle". Pre-fix, `bun run build` was plain `tsc` output whose
+ * plugin/cli entries import `../core/index.js`, so a lone copy died at
+ * import with a bare module-resolution error before `setup()` could run,
+ * and no test loaded `dist/` at all.
+ *
+ * This suite builds via the real `bun run build` script, copies ONLY the
+ * single shipped file per entry into an isolated temp dir, and loads it
+ * there in a fresh `bun` subprocess (argv arrays only, no shell).
+ */
+const REPO_ROOT = join(import.meta.dir, "..", "..");
+const DIST_PLUGIN = join(REPO_ROOT, "dist", "plugin", "index.js");
+const DIST_CLI = join(REPO_ROOT, "dist", "cli", "index.js");
+
+let scratch = "";
+let alonePlugin = "";
+let aloneCli = "";
+let projectDir = "";
+let xdgDataHome = "";
+
+interface CapturedRun {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runCaptured(
+  argv: readonly string[],
+  options: { cwd?: string; env?: Record<string, string> } = {},
+): CapturedRun {
+  const result = spawnSync(argv[0] as string, [...argv.slice(1)], {
+    cwd: options.cwd ?? REPO_ROOT,
+    encoding: "utf8",
+    env: { ...process.env, ...options.env },
+  });
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
+}
+
+function expectRunOk(run: CapturedRun, label: string): void {
+  if (run.status !== 0) {
+    throw new Error(
+      `${label} failed (exit ${run.status})\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`,
+    );
+  }
+}
+
+beforeAll(() => {
+  const build = runCaptured(["bun", "run", "build"]);
+  expectRunOk(build, "bun run build");
+  expect(existsSync(DIST_PLUGIN)).toBe(true);
+  expect(existsSync(DIST_CLI)).toBe(true);
+
+  scratch = mkdtempSync(join(tmpdir(), "teamwork-dist-packaging-"));
+  // Plugin alone in its own dir; CLI alone in its own dir. Neither dir
+  // contains core/, src/, or a package.json — a lone copy must not
+  // resolve anything outside the single file.
+  const pluginDir = join(scratch, "plugin-alone");
+  const cliDir = join(scratch, "cli-alone");
+  projectDir = join(scratch, "project");
+  xdgDataHome = join(scratch, "xdg-data");
+  alonePlugin = join(pluginDir, "teamwork.js");
+  aloneCli = join(cliDir, "cli.js");
+  // copyFileSync needs the parent dirs to exist first.
+  mkdirSync(pluginDir, { recursive: true });
+  mkdirSync(cliDir, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(xdgDataHome, { recursive: true });
+  copyFileSync(DIST_PLUGIN, alonePlugin);
+  copyFileSync(DIST_CLI, aloneCli);
+}, 180_000);
+
+afterAll(() => {
+  if (scratch !== "") rmSync(scratch, { recursive: true, force: true });
+});
+
+describe("shipped dist entries load standalone (#394)", () => {
+  test("dist/plugin/index.js copied alone imports and registers tools", () => {
+    const script = [
+      "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
+      "const p = mod.default;",
+      "const names = [];",
+      "const editor = { namespace() {}, add(t) { names.push(t.name); } };",
+      "let cleanupType = 'none';",
+      "try {",
+      "  const cleanup = p.setup({ tool: { transform(fn) { fn(editor); } } });",
+      "  cleanupType = typeof cleanup;",
+      "} catch (error) {",
+      "  console.log(JSON.stringify({ setupError: String(error) }));",
+      "  process.exit(3);",
+      "}",
+      "console.log(JSON.stringify({",
+      "  type: typeof p,",
+      "  id: p.id,",
+      "  setup: typeof p.setup,",
+      "  cleanupType,",
+      "  toolCount: names.length,",
+      "}));",
+    ].join("\n");
+    const run = runCaptured(["bun", "-e", script], {
+      env: { TEAMWORK_DIST_PLUGIN: alonePlugin },
+    });
+    expectRunOk(run, "import copied-alone dist plugin");
+    const lines = run.stdout.trim().split("\n");
+    const summary = JSON.parse(lines[lines.length - 1] as string) as {
+      type: string;
+      id: string;
+      setup: string;
+      cleanupType: string;
+      toolCount: number;
+    };
+    expect(summary.type).toBe("object");
+    expect(summary.id).toBe("opencode-teamwork");
+    expect(summary.setup).toBe("function");
+    expect(summary.cleanupType).toBe("function");
+    expect(summary.toolCount).toBeGreaterThan(0);
+  }, 60_000);
+
+  test("dist/cli/index.js copied alone runs --help", () => {
+    const run = runCaptured(["bun", aloneCli, "--help"], {
+      env: { XDG_DATA_HOME: xdgDataHome },
+    });
+    expectRunOk(run, "copied-alone dist cli --help");
+    expect(run.stdout.startsWith("Usage: opencode-teamwork")).toBe(true);
+  }, 60_000);
+
+  test("dist/cli/index.js copied alone creates and lists a run (bundled core loader)", () => {
+    const env = { XDG_DATA_HOME: xdgDataHome };
+    const create = runCaptured(
+      ["bun", aloneCli, "run", "create", "dist packaging probe", "--project", projectDir],
+      { cwd: projectDir, env },
+    );
+    expectRunOk(create, "copied-alone dist cli run create");
+    const match = /runId:\s*(\S+)/.exec(create.stdout);
+    expect(match).not.toBeNull();
+    const runId = (match as RegExpExecArray)[1] as string;
+    const status = runCaptured(
+      ["bun", aloneCli, "status", "--project", projectDir],
+      { cwd: projectDir, env },
+    );
+    expectRunOk(status, "copied-alone dist cli status");
+    expect(status.stdout).toContain(runId);
+  }, 60_000);
+});
