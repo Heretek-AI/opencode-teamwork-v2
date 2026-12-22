@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -463,5 +463,189 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
     // Handlers are also exposed on the cleanup return for returning-hooks hosts.
     expect(typeof cleanup.hooks["permission.evaluate"]).toBe("function");
     expect(typeof cleanup.hooks["tool.execute.before"]).toBe("function");
+  });
+});
+
+describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201/#209)", () => {
+  function asCtx(value: unknown): PluginContext {
+    return value as PluginContext;
+  }
+
+  function captureWarn(fn: () => void): string[] {
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(" "));
+    };
+    try {
+      fn();
+    } finally {
+      console.warn = original;
+    }
+    return lines;
+  }
+
+  test("plugin.version matches package.json version (#209)", () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { version?: unknown };
+    expect(typeof pkg.version).toBe("string");
+    if (typeof pkg.version !== "string") throw new Error("package.json version missing");
+    expect(plugin.version).toBe(pkg.version);
+  });
+
+  test("setup({}) / setup(null) / setup(undefined) / tool undefined never throw and warn loudly (#199/#201)", () => {
+    for (const bad of [{}, null, undefined, { tool: undefined }]) {
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      const lines = captureWarn(() => {
+        expect(() => {
+          cleanup = plugin.setup(asCtx(bad));
+        }).not.toThrow();
+      });
+      expect(typeof cleanup).toBe("function");
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+    }
+  });
+
+  test("throwing transform / editor.add never escape setup; degradation is loud (#149)", () => {
+    const throwingTransform = {
+      location: { directory: projectDir },
+      tool: { transform: () => { throw new Error("boom-transform"); } },
+    };
+    let lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingTransform))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-transform");
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+
+    const throwingAdd = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: unknown) => void) =>
+          fn({ namespace: () => {}, add: () => { throw new Error("boom-add"); } }),
+      },
+    };
+    lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingAdd))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-add");
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  test("editor.namespace missing/throwing does not block tool adds (#199)", () => {
+    const makeEditor = (tools: ToolDefinition[], withNamespace: "missing" | "throwing") => ({
+      ...(withNamespace === "missing" ? {} : { namespace: () => { throw new Error("boom-namespace"); } }),
+      add: (tool: ToolDefinition) => tools.push(tool),
+    });
+    for (const mode of ["missing", "throwing"] as const) {
+      const tools: ToolDefinition[] = [];
+      const editor = makeEditor(tools, mode);
+      const ctx = { location: { directory: projectDir }, tool: { transform: (fn: (e: unknown) => void) => fn(editor) } };
+      captureWarn(() => {
+        expect(() => plugin.setup(asCtx(ctx))).not.toThrow();
+      });
+      expect(tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    }
+  });
+
+  test("throwing getters on ctx.tool / ctx.permission / ctx.hook / ctx.log never break setup (#150)", () => {
+    const withGetter = (key: string, value: unknown) => {
+      const ctx: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+      Object.defineProperty(ctx, key, {
+        get() { throw new Error(`${key} getter boom`); },
+        configurable: true,
+      });
+      return ctx;
+    };
+    const cases = [
+      withGetter("tool", {}),
+      withGetter("permission", { tool: { transform: () => {} } }),
+      withGetter("hook", { tool: { transform: () => {} } }),
+      withGetter("log", { tool: { transform: () => {} } }),
+    ];
+    for (const ctx of cases) {
+      captureWarn(() => {
+        expect(() => plugin.setup(asCtx(ctx))).not.toThrow();
+      });
+    }
+    // A throwing ctx.log.warn must fall back to console.warn, still never
+    // throwing. No tool registrar here, so setup signals degraded at once
+    // (a transform that never fires its callback signals nothing — covered
+    // by the host-drift positive-evidence grep, not a unit assertion).
+    const throwingLog = {
+      log: { warn: () => { throw new Error("log boom"); }, error: () => { throw new Error("log boom"); } },
+    };
+    const lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingLog))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  test("tool hook registers under canonical short name execute.before, never tool.execute.before (#196)", () => {
+    const names: string[] = [];
+    const captured = new Map<string, HookHandler>();
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: () => void }) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+        hook: (name: string, handler: HookHandler) => {
+          names.push(name);
+          captured.set(name, handler);
+        },
+      },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => {
+      cleanup = plugin.setup(asCtx(ctx));
+    });
+    expect(names).toContain("execute.before");
+    expect(names).not.toContain("tool.execute.before");
+    expect(captured.get("execute.before")).toBeDefined();
+    // Returned hooks-record keys stay long-name/compat for returning-hooks hosts.
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    const registeredBefore = captured.get("execute.before");
+    if (!registeredBefore) throw new Error("execute.before handler not captured");
+    expect(cleanup.hooks["tool.execute.before"]).toBe(registeredBefore);
+  });
+
+  test("successful registration emits the positive [teamwork] registered line (#201)", () => {
+    const { ctx } = fakeContext();
+    const lines = captureWarn(() => {
+      plugin.setup(ctx);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] registered 8 tools");
+  });
+
+  test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
+    const { ctx } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const permission = cleanup.hooks["permission.evaluate"];
+    const before = cleanup.hooks["tool.execute.before"];
+    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+    const asEvent = (value: unknown) => value as Record<string, unknown>;
+    const throwingAgent = new Proxy(
+      { agent: "narrator", action: "shell", tool: "view_write" },
+      {
+        get(target, prop) {
+          if (prop === "agent") throw new Error("agent getter boom");
+          return Reflect.get(target, prop) as unknown;
+        },
+      },
+    );
+    const throwingExtensible = new Proxy(
+      { agent: "narrator", action: "shell" },
+      {
+        isExtensible() { throw new Error("isExtensible boom"); },
+      },
+    );
+    const revoked = Proxy.revocable({ agent: "narrator", action: "shell", tool: "view_write" }, {});
+    revoked.revoke();
+    const malformed: unknown[] = [null, undefined, "shell", 42, {}, throwingAgent, throwingExtensible, revoked.proxy];
+    for (const event of malformed) {
+      expect(() => permission(asEvent(event))).not.toThrow();
+      expect(() => before(asEvent(event))).not.toThrow();
+    }
+    expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
   });
 });

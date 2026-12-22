@@ -22,11 +22,27 @@
  * instead of throwing into the host.
  *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
- * registered best-effort at every registrar shape the host may expose, each
- * guarded so a registration failure cannot break `setup`. Deny here is a
+ * registered best-effort at every registrar shape the host may expose, under
+ * the host's canonical SHORT names — `permission.hook("evaluate")` and
+ * `tool.hook("execute.before")` on v2.6.6 (the long `"tool.execute.before"`
+ * name throws there, #196) — plus plausible fallback shapes
+ * (`ctx.tool.execute.before`, `ctx.hook("evaluate"|"execute.before")`), each
+ * isolated so one registrar failure cannot break `setup`. The returned
+ * `hooks` record keeps the long-name keys for compatibility. Deny here is a
  * best-effort mutation (`effect: "deny"` / `denied: true`) on the event
  * object; whether the live host honours that mutation is unverified and is
  * proven in M4 (GROUND_TRUTH §9: deny mutation not exercised in the spike).
+ *
+ * Never-throw invariant (#149/#150/#163/#199): `setup` and both hook
+ * handlers tolerate any host object shape — missing/nullish context,
+ * throwing getters/proxies, throwing registrars/editors, malformed events —
+ * via guarded access (`safeGet`) and per-section isolation. Degraded tool
+ * registration is loud, not silent: setup emits a
+ * `[teamwork] WARN: tool registration degraded: …` line through
+ * `ctx.log.warn/error` when callable, else `console.warn` (v2.6.6 exposes
+ * no `ctx.log` and surfaces plugin `console.warn` under `--print-logs`);
+ * successful registration emits `[teamwork] registered N tools` on the same
+ * channel so the host-drift smoke can assert positive evidence (#201).
  */
 import {
   appendBoardMessage,
@@ -96,6 +112,7 @@ export interface PluginContext {
   };
   permission?: { hook?: unknown };
   hook?: unknown;
+  log?: unknown;
 }
 
 /** Cleanup returned from `setup`; also carries the handlers for hosts that read hooks off the return value. */
@@ -119,6 +136,22 @@ class InputError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Guarded host property read: returns `undefined` for nullish sources and
+ * for throwing getters/proxies instead of propagating into the host
+ * (#150/#199). Every read of a host-supplied object in setup/hooks goes
+ * through here.
+ */
+function safeGet(source: unknown, key: string): unknown {
+  try {
+    if (source === null || source === undefined) return undefined;
+    return (source as Record<string, unknown>)[key];
+  } catch (error) {
+    void errorMessage(error);
+    return undefined;
+  }
 }
 
 function textResult(text: string): ToolResult {
@@ -147,6 +180,40 @@ async function guard(fn: () => Promise<ToolResult>): Promise<ToolResult> {
   } catch (error) {
     return errorResult(error);
   }
+}
+
+/**
+ * Operator-visible signal for degraded/registered tool setup (#201):
+ * prefer `ctx.log.warn/error` (info: `ctx.log.info/debug/warn/error`) when
+ * callable; otherwise `console.warn` — the channel v2.6.6 surfaces under
+ * `--print-logs` (its ctx has no `log`, probed live). Logging itself must
+ * never throw into the host, so every candidate is guarded and delivery
+ * failures are only recorded locally.
+ */
+function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): void {
+  const failures: string[] = [];
+  try {
+    const logObj = safeGet(hostCtx, "log");
+    const candidates = level === "warn" ? ["warn", "error"] : ["info", "debug", "warn", "error"];
+    for (const name of candidates) {
+      const fn = safeGet(logObj, name);
+      if (typeof fn !== "function") continue;
+      try {
+        (fn as (msg: string) => unknown).call(logObj, message);
+        return;
+      } catch (error) {
+        failures.push(errorMessage(error));
+      }
+    }
+    try {
+      console.warn(message);
+    } catch (error) {
+      failures.push(errorMessage(error));
+    }
+  } catch (error) {
+    failures.push(errorMessage(error));
+  }
+  void failures;
 }
 
 function requireInputObject(input: unknown): Record<string, unknown> {
@@ -201,11 +268,12 @@ function requireObjectField(input: Record<string, unknown>, field: string): Reco
 }
 
 /** Project dir for store calls: `ctx.location.directory` first, then fallbacks. */
-function resolveCwd(ctx: PluginContext): string {
+function resolveCwd(ctx: unknown): string {
+  const location = safeGet(ctx, "location");
   const candidates: unknown[] = [
-    ctx.location?.directory,
-    ctx.location?.cwd,
-    ctx.cwd,
+    safeGet(location, "directory"),
+    safeGet(location, "cwd"),
+    safeGet(ctx, "cwd"),
   ];
   for (const candidate of candidates) {
     if (typeof candidate === "string" && candidate.trim() !== "") return candidate;
@@ -214,7 +282,7 @@ function resolveCwd(ctx: PluginContext): string {
 }
 
 /** Resolve + load a run dir for `runId` under the ctx project (fail-closed via core). */
-function runDirFor(ctx: PluginContext, runId: string): string {
+function runDirFor(ctx: unknown, runId: string): string {
   const runDir = resolveRunDir(resolveCwd(ctx), runId);
   loadRun(runDir);
   return runDir;
@@ -227,26 +295,37 @@ function asString(...values: unknown[]): string {
   return "";
 }
 
-/** Best-effort agent string from an event / call context of unknown shape. */
+/** Best-effort agent string from an event / call context of unknown shape; never throws (#150/#163). */
 function agentOf(source: unknown): string {
-  if (!isRecord(source)) return "";
-  const info = source["info"];
-  return asString(
-    source["agent"],
-    isRecord(info) ? info["agent"] : undefined,
-  );
+  try {
+    if (!isRecord(source)) return "";
+    const info = safeGet(source, "info");
+    return asString(
+      safeGet(source, "agent"),
+      isRecord(info) ? safeGet(info, "agent") : undefined,
+    );
+  } catch (error) {
+    void errorMessage(error);
+    return "";
+  }
 }
 
-/** Best-effort tool name from a `tool.execute.before` event (§9 keys). */
-function toolNameOf(event: HookEvent): string {
-  const info = event["info"];
-  const tool = event["tool"];
-  return asString(
-    typeof tool === "string" ? tool : undefined,
-    isRecord(tool) ? asString(tool["name"], tool["id"]) : undefined,
-    event["name"],
-    isRecord(info) ? asString(info["name"], info["tool"], info["id"]) : undefined,
-  );
+/** Best-effort tool name from a `tool.execute.before` event (§9 keys); never throws (#150/#163). */
+function toolNameOf(event: unknown): string {
+  try {
+    if (!isRecord(event)) return "";
+    const info = safeGet(event, "info");
+    const tool = safeGet(event, "tool");
+    return asString(
+      typeof tool === "string" ? tool : undefined,
+      isRecord(tool) ? asString(safeGet(tool, "name"), safeGet(tool, "id")) : undefined,
+      safeGet(event, "name"),
+      isRecord(info) ? asString(safeGet(info, "name"), safeGet(info, "tool"), safeGet(info, "id")) : undefined,
+    );
+  } catch (error) {
+    void errorMessage(error);
+    return "";
+  }
 }
 
 function agentTokens(agent: string): string[] {
@@ -297,13 +376,13 @@ function isPlanWriteTool(toolName: string): boolean {
   return toolName === "plan_write" || toolName.endsWith("_plan_write");
 }
 
-/** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. */
+/** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. Never throws (#150). */
 function markDenied(event: HookEvent, notes: string[], reason: string): void {
-  if (!Object.isExtensible(event)) {
-    notes.push(`deny not applied (event not mutable): ${reason}`);
-    return;
-  }
   try {
+    if (!isRecord(event) || !Object.isExtensible(event)) {
+      notes.push(`deny not applied (event not mutable): ${reason}`);
+      return;
+    }
     event["effect"] = "deny";
     event["denied"] = true;
     notes.push(`deny marked: ${reason}`);
@@ -312,7 +391,7 @@ function markDenied(event: HookEvent, notes: string[], reason: string): void {
   }
 }
 
-function registerTools(ctx: PluginContext, editor: ToolEditor): void {
+function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.namespace({
     name: "teamwork",
     description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
@@ -524,53 +603,68 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
 
 function permissionEvaluateHandler(notes: string[]): HookHandler {
   return (event) => {
-    const agent = agentOf(event);
-    const action = asString(event["action"]).toLowerCase();
-    const readOnly = agentTokens(agent).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
-    if (readOnly && action === "shell") {
-      markDenied(event, notes, `permission shell denied for read-only agent ${agent}`);
+    try {
+      if (!isRecord(event)) return;
+      const agent = agentOf(event);
+      const action = asString(safeGet(event, "action")).toLowerCase();
+      const readOnly = agentTokens(agent).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+      if (readOnly && action === "shell") {
+        markDenied(event, notes, `permission shell denied for read-only agent ${agent}`);
+      }
+    } catch (error) {
+      notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
     }
   };
 }
 
 function toolExecuteBeforeHandler(notes: string[]): HookHandler {
   return (event) => {
-    const toolName = toolNameOf(event);
-    const agent = agentOf(event);
-    if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
-      markDenied(
-        event,
-        notes,
-        `view_write requires narrator/coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
-      );
-    }
-    if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
-      markDenied(
-        event,
-        notes,
-        `plan_write requires coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
-      );
+    try {
+      if (!isRecord(event)) return;
+      const toolName = toolNameOf(event);
+      const agent = agentOf(event);
+      if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
+        markDenied(
+          event,
+          notes,
+          `view_write requires narrator/coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+        );
+      }
+      if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
+        markDenied(
+          event,
+          notes,
+          `plan_write requires coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+        );
+      }
+    } catch (error) {
+      notes.push(`tool.execute.before handler ignored malformed event (${errorMessage(error)})`);
     }
   };
 }
 
 /**
- * Register hooks at every guarded registrar shape the host may expose.
- * Each attempt is isolated: a throwing/missing registrar only records a
- * note and never breaks `setup` (fail-closed, non-crashing).
+ * Register hooks at every guarded registrar shape the host may expose,
+ * under canonical SHORT names (`"evaluate"`, `"execute.before"` — probed
+ * live on v2.6.6, #196; the long `"tool.execute.before"` /
+ * `"permission.evaluate"` names throw). Every host property read goes
+ * through `safeGet`, and each attempt is isolated: a throwing/missing
+ * registrar only records a note and never breaks `setup` (never-throw
+ * invariant, #149/#150/#163/#199).
  */
-function registerHooks(ctx: PluginContext, notes: string[]): Record<string, HookHandler> {
+function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandler> {
   const permissionEvaluate = permissionEvaluateHandler(notes);
   const toolExecuteBefore = toolExecuteBeforeHandler(notes);
   const attempts: Array<{ label: string; run: () => void }> = [];
 
-  const permissionHook = ctx.permission?.hook;
+  const permissionObj = safeGet(ctx, "permission");
+  const permissionHook = safeGet(permissionObj, "hook");
   if (typeof permissionHook === "function") {
     attempts.push({
       label: "permission hook (evaluate)",
       run: () => {
         (permissionHook as (name: string, handler: HookHandler) => unknown).call(
-          ctx.permission,
+          permissionObj,
           "evaluate",
           permissionEvaluate,
         );
@@ -578,31 +672,33 @@ function registerHooks(ctx: PluginContext, notes: string[]): Record<string, Hook
     });
   }
 
-  const toolBefore = ctx.tool.execute?.before;
+  const toolObj = safeGet(ctx, "tool");
+  const toolExecuteObj = safeGet(toolObj, "execute");
+  const toolBefore = safeGet(toolExecuteObj, "before");
   if (typeof toolBefore === "function") {
     attempts.push({
       label: "tool.execute.before hook",
       run: () => {
-        (toolBefore as (handler: HookHandler) => unknown).call(ctx.tool.execute, toolExecuteBefore);
+        (toolBefore as (handler: HookHandler) => unknown).call(toolExecuteObj, toolExecuteBefore);
       },
     });
   }
 
-  const toolHook = ctx.tool.hook;
+  const toolHook = safeGet(toolObj, "hook");
   if (typeof toolHook === "function") {
     attempts.push({
-      label: "tool hook (tool.execute.before)",
+      label: "tool hook (execute.before)",
       run: () => {
         (toolHook as (name: string, handler: HookHandler) => unknown).call(
-          ctx.tool,
-          "tool.execute.before",
+          toolObj,
+          "execute.before",
           toolExecuteBefore,
         );
       },
     });
   }
 
-  const genericHook = ctx.hook;
+  const genericHook = safeGet(ctx, "hook");
   if (typeof genericHook === "function") {
     attempts.push(
       {
@@ -610,17 +706,17 @@ function registerHooks(ctx: PluginContext, notes: string[]): Record<string, Hook
         run: () => {
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
-            "permission.evaluate",
+            "evaluate",
             permissionEvaluate,
           );
         },
       },
       {
-        label: "tool hook (tool.execute.before)",
+        label: "tool hook (execute.before)",
         run: () => {
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
-            "tool.execute.before",
+            "execute.before",
             toolExecuteBefore,
           );
         },
@@ -645,16 +741,112 @@ function registerHooks(ctx: PluginContext, notes: string[]): Record<string, Hook
 
 const plugin = {
   id: "opencode-teamwork",
+  // Hardcoded, not imported from package.json: the shipped entry may be
+  // loaded as a raw single TS file by the Bun host or copied alone into
+  // `.opencode/plugins/` as one bundle, where a relative package.json
+  // import would not resolve. A unit test asserts sync with package.json
+  // (#209), so drift fails `bun run check` instead of shipping silently.
+  version: "0.1.0",
   setup(ctx: PluginContext): SetupCleanup {
     const notes: string[] = [];
-    let hooks: Record<string, HookHandler> = {};
-    const tool = ctx.tool;
-    if (tool && typeof tool.transform === "function") {
-      tool.transform((editor) => registerTools(ctx, editor));
-    } else {
-      notes.push("tool.transform unavailable; no tools registered");
+    const hostCtx: unknown = ctx;
+    // Tools section (isolated): never throws for any host shape (#149/#199).
+    // The transform callback is DEFERRED on v2.6.6 (probed live: setup
+    // returns with the callback unfired; the host invokes it ~60ms later,
+    // once per registration context), so the degraded/registered signal
+    // is emitted when the callback completes. Setup-end signals only an
+    // unavailable/throwing transform; a transform that accepts the
+    // callback but never fires it stays silent here and fails the
+    // host-drift smoke's positive-evidence grep (#201) — fail-closed.
+    let toolsFailure: string | undefined;
+    const recordToolsFailure = (message: string): void => {
+      if (toolsFailure === undefined) toolsFailure = message;
+      notes.push(`tool registration degraded: ${message}`);
+    };
+    const emitToolSignal = (detail: string | undefined, count: number): void => {
+      if (detail !== undefined || count === 0) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: tool registration degraded: ${detail ?? "no tools registered"} (registered ${count} tools)`,
+        );
+      } else {
+        loudSignal(hostCtx, "info", `[teamwork] registered ${count} tools`);
+      }
+    };
+    try {
+      const toolObj = safeGet(hostCtx, "tool");
+      const transform = safeGet(toolObj, "transform");
+      if (typeof transform === "function") {
+        try {
+          (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
+            toolObj,
+            (editor: ToolEditor) => {
+              let localFailure: string | undefined;
+              let localRegistered = 0;
+              const fail = (message: string): void => {
+                if (localFailure === undefined) localFailure = message;
+                recordToolsFailure(message);
+              };
+              // Per-call isolation: a missing/throwing namespace cannot
+              // block adds, and one throwing add cannot block the rest.
+              const safeEditor: ToolEditor = {
+                namespace: (ns) => {
+                  const namespaceFn = safeGet(editor, "namespace");
+                  if (typeof namespaceFn !== "function") {
+                    fail("editor.namespace unavailable");
+                    return;
+                  }
+                  try {
+                    (namespaceFn as (ns: { name: string; description: string }) => unknown).call(editor, ns);
+                  } catch (error) {
+                    fail(`editor.namespace failed: ${errorMessage(error)}`);
+                  }
+                },
+                add: (toolDef) => {
+                  const addFn = safeGet(editor, "add");
+                  if (typeof addFn !== "function") {
+                    fail("editor.add unavailable");
+                    return;
+                  }
+                  try {
+                    (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
+                    localRegistered += 1;
+                  } catch (error) {
+                    fail(`editor.add(${toolDef.name}) failed: ${errorMessage(error)}`);
+                  }
+                },
+              };
+              try {
+                registerTools(hostCtx, safeEditor);
+              } catch (error) {
+                fail(`registerTools failed: ${errorMessage(error)}`);
+              }
+              emitToolSignal(localFailure, localRegistered);
+            },
+          );
+        } catch (error) {
+          const message = `tool.transform failed: ${errorMessage(error)}`;
+          recordToolsFailure(message);
+          emitToolSignal(message, 0);
+        }
+      } else {
+        const message = "tool.transform unavailable; no tools registered";
+        recordToolsFailure(message);
+        emitToolSignal(message, 0);
+      }
+    } catch (error) {
+      const message = `tool registration failed: ${errorMessage(error)}`;
+      recordToolsFailure(message);
+      emitToolSignal(message, 0);
     }
-    hooks = registerHooks(ctx, notes);
+    // Hooks section (isolated per attempt inside registerHooks).
+    let hooks: Record<string, HookHandler> = {};
+    try {
+      hooks = registerHooks(hostCtx, notes);
+    } catch (error) {
+      notes.push(`hook registration failed: ${errorMessage(error)}`);
+    }
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
         notes.push("cleanup: plugin unloaded");
