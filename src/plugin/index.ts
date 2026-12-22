@@ -4898,6 +4898,10 @@ const plugin = {
   // import would not resolve. A unit test asserts sync with package.json
   // (#209), so drift fails `bun run check` instead of shipping silently.
   version: "0.1.0",
+  /** Test seam only: process-local workflow record count (no prod use). */
+  __workflowRecordCount(): number {
+    return workflowRecords.size;
+  },
   setup(ctx: PluginContext): SetupCleanup {
     const notes: string[] = [];
     const hostCtx: unknown = ctx;

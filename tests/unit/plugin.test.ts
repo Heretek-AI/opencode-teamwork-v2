@@ -3581,13 +3581,15 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(cursorOut["status"]).toBe("completed");
     expect(cursorOut["result"]).toBe("pong:x");
 
-    // (d) allowCode:true is rejected BEFORE any workflow record is stored.
+    // (d) allowCode:true is rejected BEFORE any workflow record is stored:
+    // registry size must be identical before/after (a fixed fake ID would
+    // pass even if a record leaked — compare sizes via the test seam).
     const execute = toolByName(captured.tools, "workflow_run").execute;
+    const recordsBefore = (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount();
     expectError(
       await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
     );
-    const statusTool = toolByName(captured.tools, "workflow_status").execute;
-    expectError(await statusTool({ workflowId: "wf-00000000-1" }, wfCoordCtx));
+    expect((plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount()).toBe(recordsBefore);
   });
 
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
