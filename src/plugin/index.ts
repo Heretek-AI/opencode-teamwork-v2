@@ -911,6 +911,17 @@ async function monitorQuotaScan(
             from: "monitor",
             text: `@${member.name} [error] session outcome=${boundedEcho(outcome)}`,
           });
+          // #344 producer: an error outcome writes the registry error
+          // state so later slices (and status) see a stalled watcher
+          // instead of a perpetually "working" one. Best-effort: a
+          // registry failure is recorded and retried next slice via the
+          // un-warned key only when the whole block did not land — here
+          // the board post landed, so a failed write is logged, not fatal.
+          try {
+            updateMember(runDir, member.name, { state: "error" });
+          } catch (updateError) {
+            failures.push(detailText(updateError));
+          }
           state.warnedQuota.add(errorKey);
         } catch (error) {
           failures.push(detailText(error));
@@ -4412,6 +4423,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           let derivedState: string = member.state;
           if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
             derivedState = "working";
+          } else if (
+            member.state === "working" &&
+            parsedGet !== null &&
+            parsedGet.idle === true &&
+            parsedGet.busy !== true
+          ) {
+            // #344 producer (derived): registry says working but the host
+            // session is idle — the member stopped between turns.
+            derivedState = "stopped";
           }
           const modelText = member.model?.id ?? parsedGet?.modelID ?? "unknown";
           const workspaceText = member.workspace.path ?? member.workspace.mode;
@@ -5168,7 +5188,8 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const members = withSynthesizedCoordinator(loadMembers(runDir).members, board);
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
-          const report = detectStall({ members, board, doneSeq });
+          // #344: pass now so stale-working (hung) members stop masking stalls.
+          const report = detectStall({ members, board, doneSeq }, { now: new Date().toISOString() });
           lastReport = report;
           const hasLiveNonMonitor = members.some(
             (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
@@ -5264,11 +5285,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (Date.now() >= callDeadline) {
             // Fresh report for the timeout return (no extra tick, no alert past the deadline).
             const freshBoard = readBoard(runDir, 0);
-            const freshReport = detectStall({
-              members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
-              board: freshBoard,
-              doneSeq: monitorDoneSeq(freshBoard),
-            });
+            const freshReport = detectStall(
+              {
+                members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
+                board: freshBoard,
+                doneSeq: monitorDoneSeq(freshBoard),
+              },
+              { now: new Date().toISOString() },
+            );
             return jsonResult({ outcome: "timeout", report: freshReport });
           }
           // Slice elapsed or inputs changed: evaluate the next slice.

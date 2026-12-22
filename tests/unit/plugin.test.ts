@@ -4714,6 +4714,56 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     return readBoard(runDir, 0).filter((message) => message.text.includes("[stall]"));
   }
 
+  test("#344 hung working member does not mask stall: aged working receipts stall as hung; fresh working does not", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-hung" });
+    const aged = "2020-01-01T00:00:00.000Z";
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_344_alice", agent: "worker" }, { now: aged });
+    updateMember(handle.runDir, "alice", { state: "working" }, { now: aged });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const hung = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(hung.outcome).toBe("alerted");
+    expect(hung.report?.stalled).toBe(true);
+    expect(hung.report?.cause).toBe("hung");
+    expect(hung.report?.waitingOn).toEqual(["alice"]);
+
+    // Fresh working member (receipt just now) still masks a stall honestly.
+    const fresh = createRun(projectDir, { goal: "issue344-fresh" });
+    addMember(fresh.runDir, { name: "bob", sessionID: "ses_344_bob", agent: "worker" });
+    updateMember(fresh.runDir, "bob", { state: "working" });
+    const alive = parseMonitor(await wait({ runId: fresh.runId, timeoutMs: 0 }, monitorCtx));
+    expect(alive.outcome).toBe("timeout");
+    expect(alive.report?.stalled).toBe(false);
+  });
+
+  test("#344 monitor writes error state on error outcome (producer); swarm_status derives stopped for idle working members", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-error" });
+    addMember(handle.runDir, { name: "beta", sessionID: "ses_344_beta", agent: "worker" });
+    updateMember(handle.runDir, "beta", { state: "working" });
+    captured.host.getOutcome.set("ses_344_beta", "error");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("timeout");
+    expect(getMember(handle.runDir, "beta").state).toBe("error");
+
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("alerted");
+    expect(second.report?.stalled).toBe(true);
+    expect(second.report?.waitingOn).toContain("beta");
+
+    // Derived status: registry working + host idle reads stopped, not working.
+    captured.host.getOutcome.delete("ses_344_beta");
+    updateMember(handle.runDir, "beta", { state: "working" });
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx3ea),
+    );
+    const betaLine = status.split("\n").find((line) => line.startsWith("beta ")) ?? "";
+    expect(betaLine).toContain("state=stopped");
+  });
+
   test("monitor_wait schema + authority: monitor/coordinator only, timeoutMs integer in [0, 55000]", async () => {
     const captured = monitorSetup();
     const tool = toolByName(captured.tools, "monitor_wait");
@@ -4909,9 +4959,14 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const board = readBoard(handle.runDir, 0);
     expect(board).toHaveLength(1);
     expect(board[0]).toMatchObject({ from: "monitor", text: "@carol [error] session outcome=error" });
-
-    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
-    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+    // #344: the scan also wrote carol's error state, so the next tick sees
+    // an all-stalled watcher set and alerts — still exactly ONE [error] post.
+    expect(getMember(handle.runDir, "carol").state).toBe("error");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    const after = readBoard(handle.runDir, 0);
+    expect(after.filter((m) => m.text.includes("[error]"))).toHaveLength(1);
+    expect(after).toHaveLength(2);
+    expect(after[1]?.text).toContain("[stall]");
   });
 
   test("board_post kind done reaches core structured done end-to-end (#213); kind validation", async () => {

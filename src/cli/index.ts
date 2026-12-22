@@ -593,7 +593,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     typeof mod["detectStall"] === "function"
       ? (mod["detectStall"] as (
           input: { members: unknown[]; board: unknown[]; doneSeq: number | null },
-          options?: StoreOptions,
+          options?: StoreOptions & { now?: string },
         ) => unknown)
       : undefined;
   const setWorkflowTierT =
@@ -693,8 +693,9 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       : {}),
     ...(detectStallT !== undefined
       ? {
+          // #344: pass now so aged-working (hung) members stall here too.
           detectStall: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) =>
-            detectStallT(input, {}),
+            detectStallT(input, { now: new Date().toISOString() }),
         }
       : {}),
     ...(setWorkflowTierT !== undefined
