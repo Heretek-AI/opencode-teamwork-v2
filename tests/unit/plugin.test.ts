@@ -239,6 +239,51 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expect(none).toEqual([]);
   });
 
+  test("board_read is visibility with wakes annotation (#251/#155); empty member = absent", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({}),
+    ) as { runId: string };
+    const runId = created.runId;
+    const post = toolByName(tools, "board_post").execute;
+    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
+    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
+
+    const read = toolByName(tools, "board_read").execute;
+    // Visibility: alice sees bob's brief too; `wakes` says whether it wakes HER.
+    const forAlice = extractMessages(parseJsonText(await read({ runId, member: "alice", sinceSeq: 0 })));
+    expect(forAlice.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(forAlice.map((m) => m["wakes"])).toEqual([true, false, true, false]);
+    const forBob = extractMessages(parseJsonText(await read({ runId, member: "bob", sinceSeq: 0 })));
+    expect(forBob.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(forBob.map((m) => m["wakes"])).toEqual([false, true, true, false]);
+    // Empty/whitespace-only member is treated as absent (documented #155 split):
+    // full visibility, no `wakes` annotation — never a silent wake-filter drop.
+    for (const blank of ["", "   ", "\u00a0"]) {
+      const blankRead = extractMessages(parseJsonText(await read({ runId, member: blank })));
+      expect(blankRead.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+      expect(blankRead[0]?.["wakes"]).toBeUndefined();
+    }
+    const noMember = extractMessages(parseJsonText(await read({ runId })));
+    expect(noMember.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(noMember[0]?.["wakes"]).toBeUndefined();
+    // A non-empty but invalid member is validated -> ERROR content.
+    expectError(await read({ runId, member: "@" }));
+    // board_wait keeps wake-filtered semantics; empty/invalid member yields ERROR content.
+    const wait = toolByName(tools, "board_wait").execute;
+    expect(
+      extractMessages(parseJsonText(await wait({ runId, member: "alice", sinceSeq: 0 }))).map((m) => m["seq"]),
+    ).toEqual([1, 3]);
+    expectError(await wait({ runId, member: "", sinceSeq: 0 }));
+    expectError(await wait({ runId, member: "   ", sinceSeq: 0 }));
+    expectError(await wait({ runId, member: "@", sinceSeq: 0 }));
+    // New uppercase authors are rejected by core strict naming (#251).
+    expectError(await post({ runId, from: "Alice", text: "hi" }, { agent: "worker" }));
+  });
+
   test("view_write and plan_write delegate §8 validation to core and succeed on valid shapes", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);

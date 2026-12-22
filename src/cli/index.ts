@@ -21,10 +21,12 @@
  *   resolveRunDir(projectDir, runId, { xdgDataHome? })      -> runDir; readBoard(runDir, sinceSeq, opts)
  * `CliIO.env.XDG_DATA_HOME` (when set) becomes the store's `xdgDataHome` option; otherwise
  * the core falls back to `process.env`. Return normalization tolerates shape variants, and
- * `--since`/`--member` filtering is applied CLI-side too: `--member` uses the
- * §4.1 wake rule (messages waking that member: @all/@exact/@`prefix-N`, own
- * posts excluded) — audit F5 fixed the earlier author-filter drift. The
- * normalized BoardMessage carries `mentions` for the CLI-side wake filter.
+ * `--since`/`--member` filtering is applied CLI-side too: `--member` filters
+ * via core `messagesFor` over the normalized readBoard results (the §4.1 wake
+ * rule itself lives only in core — `wakesCliMember` delegates to
+ * `wakesMember`, #247 parity: stored `mentions: []` foreign/agy lines derive
+ * mentions from text at parse and wake identically here and in the plugin).
+ * The normalized BoardMessage carries `mentions`/`channel`/`channels`.
  * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
 import { spawnSync } from "node:child_process";
@@ -32,7 +34,7 @@ import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isValidRunId, VERSION } from "../core/index.js";
+import { channelsFromText, isValidRunId, messagesFor, wakesMember, VERSION } from "../core/index.js";
 
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
 export const PACKAGE_VERSION = VERSION;
@@ -756,24 +758,23 @@ export interface BoardMessage {
   from: string;
   text: string;
   mentions: string[];
+  channel: string;
+  channels: string[];
+  kind: "message" | "done";
 }
 
 /**
- * §4.1 wake rule CLI-side mirror of core `wakesMember`/`messagesFor`
- * (#113 conformance): @all, exact @member, or @prefix for sharded
- * member-N; own posts never wake. This is the ONE normalization boundary:
- * mentions get core's normalizeMemberName (trim, strip one leading "@")
- * + lowercase here, exactly once. The author compare mirrors core
- * `messagesFor`: raw `from` lowercased against the normalized member —
- * core preserves `from` verbatim at parse, so no trim/strip on the author.
+ * §4.1 wake rule, CLI side (#247 parity): delegates to core `wakesMember`
+ * — there is intentionally NO divergent CLI reimplementation. Core scans
+ * stored mentions AND derives `@tokens`/`@#channels` from the text, so a
+ * stored `mentions: []` foreign/agy line wakes here exactly as it does via
+ * the plugin's `board_wait`, and own-post exclusion uses core's normalized
+ * (trim/strip-`@`/lowercase) author compare (#241). A blank member now
+ * fails core's `invalid_input` instead of silently matching nothing/everything.
+ * Kept as an export for test compatibility.
  */
 export function wakesCliMember(message: BoardMessage, member: string): boolean {
-  const wanted = member.trim().replace(/^@/, "").toLowerCase();
-  if (message.from.toLowerCase() === wanted) return false;
-  return message.mentions.some((mention) => {
-    const token = mention.trim().replace(/^@/, "").toLowerCase();
-    return token === "all" || token === wanted || (token !== "" && wanted.startsWith(`${token}-`));
-  });
+  return wakesMember(message, member);
 }
 
 /** Advisory member-name normalization for status derivation (trim, strip one "@", lowercase). */
@@ -856,22 +857,62 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
 }
 
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
-  // Preserve stored mentions verbatim (as core parseBoardMessage does);
-  // normalization happens once, in wakesCliMember. Text tokens use core's
-  // mentionsFromText regex (alphanumeric start) so "@-alice" is no mention.
+  // Preserve stored mentions verbatim (normalization happens once, in core
+  // wakesMember); `@#channel` stored entries are channel routing, not member
+  // mentions, so they are excluded here (channelsOf picks them up). Text
+  // tokens use core's mentionsFromText regex (alphanumeric start) so
+  // "@-alice" is no mention and "@#chan" never matches as a member token.
+  // This text union is what keeps status derivation (#112) and the
+  // messagesFor parity (#247) working on `mentions: []` foreign lines.
   const out: string[] = [];
   const add = (token: string): void => {
     if (!out.includes(token)) out.push(token);
   };
   const rawList = rec["mentions"];
   if (Array.isArray(rawList)) {
-    for (const value of rawList) if (typeof value === "string") add(value);
+    for (const value of rawList) {
+      if (typeof value === "string" && !value.trim().startsWith("@#")) add(value);
+    }
   }
   for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
     const token = match[1];
     if (token !== undefined) add(token);
   }
   return out;
+}
+
+function channelsOf(rec: Record<string, unknown>, text: string): string[] {
+  // Stored `channels` verbatim, `@#channel` entries routed out of stored
+  // `mentions`, plus core channelsFromText(text) — the CLI mirror of core
+  // parseBoardMessage derivation. Wake comparisons normalize case in core.
+  const out: string[] = [];
+  const add = (token: string): void => {
+    if (!out.includes(token)) out.push(token);
+  };
+  const rawChannels = rec["channels"];
+  if (Array.isArray(rawChannels)) {
+    for (const value of rawChannels) if (typeof value === "string") add(value);
+  }
+  const rawMentions = rec["mentions"];
+  if (Array.isArray(rawMentions)) {
+    for (const value of rawMentions) {
+      if (typeof value === "string" && value.trim().startsWith("@#")) add(value.trim().slice("@#".length));
+    }
+  }
+  for (const channel of channelsFromText(text)) add(channel);
+  return out;
+}
+
+function channelOf(rec: Record<string, unknown>): string {
+  const channel = pickString(rec, ["channel"]);
+  return channel !== undefined && channel.trim() !== "" ? channel : "main";
+}
+
+function kindOf(rec: Record<string, unknown>): "message" | "done" {
+  // Tolerant seam normalization: core readBoard already validated `kind`;
+  // injected/foreign shapes without one default to "message" (agy "brief"
+  // mapped to "message" by core parse, and likewise here).
+  return rec["kind"] === "done" ? "done" : "message";
 }
 
 function boardTextOf(raw: unknown): string {
@@ -897,7 +938,15 @@ export function normalizeBoardMessages(raw: unknown): BoardMessage[] {
     const from = pickString(rec, ["from", "member", "sender", "author"]) ?? "unknown";
     const textRaw = rec["text"] ?? rec["body"] ?? rec["content"] ?? rec["message"];
     const text = boardTextOf(textRaw);
-    out.push({ seq, from, text, mentions: mentionsOf(rec, text) });
+    out.push({
+      seq,
+      from,
+      text,
+      mentions: mentionsOf(rec, text),
+      channel: channelOf(rec),
+      channels: channelsOf(rec, text),
+      kind: kindOf(rec),
+    });
   });
   return out;
 }
@@ -1283,10 +1332,16 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
     ...(since !== undefined ? { since } : {}),
     ...(member !== undefined ? { member } : {}),
   });
-  // CLI-side filtering too: correct even if the core ignores since/member.
+  // CLI-side filtering too: correct even if the injected core ignores
+  // since/member. `--member` filters via core `messagesFor` over the
+  // normalized readBoard results (#247) — the wake rule is core's alone;
+  // wakesCliMember (delegating to wakesMember) remains for test compat.
   let messages = normalizeBoardMessages(rawMessages);
-  if (since !== undefined) messages = messages.filter((m) => m.seq > since);
-  if (member !== undefined) messages = messages.filter((m) => wakesCliMember(m, member));
+  if (member !== undefined) {
+    messages = messagesFor(member, messages, since ?? 0);
+  } else if (since !== undefined) {
+    messages = messages.filter((m) => m.seq > since);
+  }
   for (const m of messages) io.stdout(`#${m.seq} ${m.from}: ${m.text}`);
   return 0;
 }

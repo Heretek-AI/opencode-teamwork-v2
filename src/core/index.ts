@@ -27,8 +27,15 @@
  * owner-only: directories `0700`, files `0600` (#174).
  *
  * Wake rule (§4.1): a waiting member wakes only on messages mentioning its own
- * name, a `@prefix` of its (possibly sharded, e.g. `name-1`) name, or `@all`.
- * Mentions are a doorbell, not a CC list. Authors never wake themselves.
+ * name, a `@prefix` of its (possibly sharded, e.g. `name-1`) name, `@all`, or
+ * a `@#channel` addressed to a subscribed channel. Mentions are a doorbell,
+ * not a CC list. Authors never wake themselves. VISIBILITY IS NOT WAKE:
+ * {@link readBoardForMember} returns every post after a seq (peer briefs are
+ * visible by `#seq` reference), while {@link messagesFor} is the wake-filtered
+ * doorbell view. Interim channel contract: `channel` is the post's home
+ * channel (default `"main"`) and `channels` are `@#channel` targets addressed
+ * in the text/explicit routing; a member registry of subscriptions arrives
+ * with Tier 3A, so wake options carry `subscribedChannels` explicitly.
  *
  * Models (§5): the model roster is runtime-governed. This module encodes no
  * model ids, tiers, or aliases; {@link assertModelAvailable} only checks a
@@ -884,6 +891,10 @@ export interface BoardMessage {
   from: string;
   text: string;
   mentions: string[];
+  /** Home channel this post belongs to (default `"main"`; legacy lines parse as `"main"`). */
+  channel: string;
+  /** `@#channel` targets addressed in the text / explicit routing (member mentions excluded). */
+  channels: string[];
   kind: BoardMessageKind;
 }
 
@@ -891,13 +902,54 @@ export interface BoardMessageInput {
   from: string;
   text: string;
   mentions?: readonly string[];
+  /** Home channel for this post (default `"main"`); validated as a channel name on write. */
+  channel?: string;
   kind?: BoardMessageKind;
 }
 
-const MEMBER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/**
+ * Interim wake options (Tier 3A's member registry will own subscriptions):
+ * `mentionsOnly` defaults to `true` (only @mentions/@all/@#channel wake);
+ * `subscribedChannels` defaults to `["main"]`.
+ */
+export interface WakesMemberOptions {
+  mentionsOnly?: boolean;
+  subscribedChannels?: readonly string[];
+}
+
+// New member names are short lowercase agy names (#251): a leading lowercase
+// letter, then lowercase letters/digits/hyphens, at most 32 chars total.
+// Enforced on NEW validated inputs (write path) via requireMemberName; the
+// read/parse path is legacy-tolerant (see parseBoardMessage) and wake
+// comparisons normalize case/@ instead of re-validating stored names.
+const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 function normalizeMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "");
+}
+
+/**
+ * Lenient identity normalization for wake comparisons (member lookup and
+ * author compare): trim, strip ALL leading `@`, lowercase. This is a
+ * comparison key, not a new-name registration, so legacy uppercase stored
+ * authors (`Alice`, `@alice`, ` alice `) compare equal to member `alice`
+ * (#241) instead of bypassing own-post exclusion or bricking the read path.
+ */
+function normalizeWakeIdentity(raw: string): string {
+  return raw.trim().replace(/^@+/, "").toLowerCase();
+}
+
+/**
+ * Wake-target validation: an empty/blank member fails `invalid_input`
+ * (never a silent wake-on-everything, #155 class); any other string is a
+ * normalized comparison key (see normalizeWakeIdentity).
+ */
+function requireWakeMember(raw: unknown): string {
+  if (typeof raw !== "string") fail("invalid_input", "member must be a non-empty string");
+  const target = normalizeWakeIdentity(raw);
+  if (target === "") fail("invalid_input", "member must be a non-empty string");
+  return target;
 }
 
 function requireMemberName(raw: unknown, what: string): string {
@@ -909,12 +961,48 @@ function requireMemberName(raw: unknown, what: string): string {
   return name;
 }
 
-/** `@mentions` found in free text, in first-seen order, de-duplicated. */
+/** Channel-name validation for NEW writes (invalid names fail `invalid_board_message`). */
+function requireChannelName(raw: unknown, what: string): string {
+  if (typeof raw !== "string") fail("invalid_board_message", `${what} must be a string`);
+  const name = raw.trim().replace(/^@#/, "");
+  if (!CHANNEL_PATTERN.test(name)) {
+    fail("invalid_board_message", `${what} is not a valid channel name: ${String(raw)}`);
+  }
+  return name;
+}
+
+/** Comparison form for a channel name (stored/subscribed values): trim, strip `@#`/`@`/`#`, lowercase. */
+function normalizeChannelForCompare(raw: string): string {
+  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+}
+
+/**
+ * Member `@mentions` found in free text, normalized lowercase, de-duplicated
+ * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
+ * are NOT member mentions (see {@link channelsFromText}).
+ */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
     const name = match[1];
-    if (name !== undefined && !out.includes(name)) out.push(name);
+    if (name === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * `@#channel` targets found in free text, normalized lowercase,
+ * de-duplicated in first-seen order. Member `@mentions` are excluded.
+ */
+export function channelsFromText(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/@#([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+    const name = match[1];
+    if (name === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
 }
@@ -958,9 +1046,56 @@ function parseBoardMessage(
   if (typeof text !== "string") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
   }
-  const mentions = record["mentions"] ?? mentionsFromText(text);
-  if (!Array.isArray(mentions) || mentions.some((mention) => typeof mention !== "string")) {
+  // Legacy tolerance on the read path (#251/#241): stored `from` is preserved
+  // verbatim (uppercase/`@`-prefixed authors still parse; wake comparisons
+  // normalize), and stored channel values are accepted as-is without the
+  // write-path CHANNEL_PATTERN check — only their type is structural.
+  // Missing fields derive from the text: mentions via mentionsFromText and
+  // channels via channelsFromText (agy-shaped lines carry neither). Stored
+  // mentions are kept but normalized to lowercase/de-duplicated at parse so
+  // legacy uppercase mentions compare case-insensitively, and stored
+  // `@#channel` mention entries route into `channels`, not member mentions.
+  const rawMentions = record["mentions"] ?? mentionsFromText(text);
+  if (!Array.isArray(rawMentions) || rawMentions.some((mention) => typeof mention !== "string")) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
+  }
+  const mentions: string[] = [];
+  const routedChannels: string[] = [];
+  for (const mention of rawMentions as string[]) {
+    const trimmed = mention.trim();
+    if (trimmed.startsWith("@#")) {
+      const channel = normalizeChannelForCompare(trimmed);
+      if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
+      continue;
+    }
+    const normalized = normalizeMemberName(mention).toLowerCase();
+    if (!mentions.includes(normalized)) mentions.push(normalized);
+  }
+  const rawChannels = record["channels"];
+  let channels: string[];
+  if (rawChannels === undefined || rawChannels === null) {
+    channels = channelsFromText(text);
+  } else {
+    if (!Array.isArray(rawChannels) || rawChannels.some((channel) => typeof channel !== "string")) {
+      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid channels`);
+    }
+    channels = [];
+    for (const channel of rawChannels as string[]) {
+      const normalized = normalizeChannelForCompare(channel);
+      if (!channels.includes(normalized)) channels.push(normalized);
+    }
+  }
+  for (const channel of routedChannels) {
+    if (!channels.includes(channel)) channels.push(channel);
+  }
+  const rawChannel = record["channel"];
+  let channel: string;
+  if (rawChannel === undefined || rawChannel === null) {
+    channel = "main";
+  } else if (typeof rawChannel === "string" && rawChannel.trim() !== "") {
+    channel = rawChannel;
+  } else {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid channel`);
   }
   const rawKind = record["kind"] ?? "message";
   const kind = rawKind === "brief" ? "message" : rawKind;
@@ -971,7 +1106,9 @@ function parseBoardMessage(
     seq,
     from,
     text,
-    mentions: mentions.filter((mention): mention is string => typeof mention === "string"),
+    mentions,
+    channel,
+    channels,
     kind,
   };
 }
@@ -1033,17 +1170,42 @@ interface ValidatedBoardInput {
   text: string;
   kind: BoardMessageKind;
   mentions: string[];
+  channel: string;
+  channels: string[];
 }
 
-function collectMentions(input: BoardMessageInput): string[] {
+/**
+ * Union of explicit `mentions` and `@tokens` in the text. Explicit entries
+ * are structured caller data and fail closed via requireMemberName /
+ * requireChannelName (uppercase or otherwise non-conforming NEW names are
+ * rejected, #251); `@#channel` explicit entries route into `channels`, not
+ * member mentions. Free-text tokens are already normalized lowercase by
+ * mentionsFromText/channelsFromText and are included only when they match
+ * the new-name patterns — a stray non-conforming token in prose (e.g. a
+ * legacy `alice_1` or a digit-leading handle) is skipped, never a reason to
+ * reject an otherwise valid post.
+ */
+function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {
   const mentions: string[] = [];
-  const addMention = (raw: string): void => {
+  const channels: string[] = [];
+  const addChannel = (channel: string): void => {
+    if (!channels.includes(channel)) channels.push(channel);
+  };
+  for (const raw of input.mentions ?? []) {
+    if (typeof raw === "string" && raw.trim().startsWith("@#")) {
+      addChannel(requireChannelName(raw, "mention channel"));
+      continue;
+    }
     const name = requireMemberName(raw, "mention");
     if (!mentions.includes(name)) mentions.push(name);
-  };
-  for (const mention of input.mentions ?? []) addMention(mention);
-  for (const mention of mentionsFromText(input.text)) addMention(mention);
-  return mentions;
+  }
+  for (const mention of mentionsFromText(input.text)) {
+    if (MEMBER_PATTERN.test(mention) && !mentions.includes(mention)) mentions.push(mention);
+  }
+  for (const channel of channelsFromText(input.text)) {
+    if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
+  }
+  return { mentions, channels };
 }
 
 function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
@@ -1058,7 +1220,10 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `invalid message kind: ${String(input.kind)}`);
   }
-  return { from, text: input.text, kind, mentions: collectMentions(input) };
+  const channel =
+    input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
+  const { mentions, channels } = collectMentionsAndChannels(input);
+  return { from, text: input.text, kind, mentions, channel, channels };
 }
 
 // Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
@@ -1655,6 +1820,8 @@ function appendUnderLock(
     from: validated.from,
     text: validated.text,
     mentions: validated.mentions,
+    channel: validated.channel,
+    channels: validated.channels,
     kind: validated.kind,
   };
   // Ownership re-verification (token + inode) immediately before the
@@ -1668,7 +1835,9 @@ function appendUnderLock(
 
 /**
  * Append a message with the next `seq`. Mentions are the union of the
- * explicit `mentions` and any `@tokens` in `text`. Refuses symlinked board
+ * explicit `mentions` and any member `@tokens` in `text`; `@#channel`
+ * tokens (text or explicit `mentions` entries) route into `channels`, and
+ * the post's home `channel` defaults to `"main"`. Refuses symlinked board
  * files (opened with `O_NOFOLLOW|O_APPEND` after an `lstat` check;
  * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
  * so a missing board fails closed instead of silently restarting seq at
@@ -1722,45 +1891,104 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
 }
 
 /**
- * Doorbell test (§4.1): does `message` wake `member`? True for `@all`, an
- * exact `@member` mention, or a `@prefix` mention where the member is a
- * sharded `<prefix>-<suffix>` name (e.g. `@name` wakes `name-1`). Mentions
- * come from both the stored list and `@tokens` in the text. Comparison is
- * case-insensitive; any other mention does not wake the member.
+ * Doorbell test (§4.1): does `message` wake `member`?
+ *
+ * Signature note: the historical `(message, member)` order is kept for
+ * existing 2-arg callers; wake options are the optional third argument.
+ *
+ * Rules, in order:
+ * - Own posts NEVER wake: member and `message.from` are normalized the
+ *   same way (trim, strip leading `@`, lowercase), so author variants
+ *   `Alice` / `@alice` / ` alice ` / `@@alice` all count as own (#241).
+ * - Wake on a member mention: normalized mentions include `"all"` or the
+ *   normalized member (exact, or a `@prefix` of a sharded `<prefix>-<n>`
+ *   member name). Mentions come from the stored list and `@tokens` in text.
+ * - Wake on a channel address: `message.channels` includes
+ *   `message.channel` AND `subscribedChannels` includes `message.channel`.
+ * - Wake on any post in a subscribed channel when
+ *   `mentionsOnly === false` and `subscribedChannels` includes
+ *   `message.channel`.
+ * Defaults: `mentionsOnly=true`, `subscribedChannels=["main"]`. An
+ * empty/blank member fails `invalid_input` (never wake-on-everything).
+ *
+ * Residual ping-pong (#242, core part only): own-exclusion stops an agent
+ * waking on its OWN `@all`, but "coordinator posts `@all ack`" legitimately
+ * wakes the completed member and that member's `@all` reply legitimately
+ * wakes the coordinator — an agent-to-agent `@all` ack loop is a
+ * prompt/discipline + Tier-3 wake-dedupe problem. The predicate cannot
+ * distinguish a kickoff `@all` from an ack `@all` without inventing
+ * loop-counter hacks, so none are added here.
  */
 export function wakesMember(
-  message: Pick<BoardMessage, "text"> & { mentions?: readonly string[] },
+  message: Pick<BoardMessage, "text"> & {
+    mentions?: readonly string[];
+    from?: string;
+    channel?: string;
+    channels?: readonly string[];
+  },
   member: string,
+  options?: WakesMemberOptions,
 ): boolean {
-  const target = requireMemberName(member, "member").toLowerCase();
+  const target = requireWakeMember(member);
+  // Own-post exclusion (#241): normalized author compare, all `@` variants.
+  if (message.from !== undefined && normalizeWakeIdentity(message.from) === target) {
+    return false;
+  }
   const candidates = new Set<string>();
+  const addressedChannels = new Set<string>();
   for (const mention of message.mentions ?? []) {
+    const trimmed = mention.trim();
+    if (trimmed.startsWith("@#")) {
+      const channel = normalizeChannelForCompare(trimmed);
+      if (channel !== "") addressedChannels.add(channel);
+      continue;
+    }
     candidates.add(normalizeMemberName(mention).toLowerCase());
   }
   for (const mention of mentionsFromText(message.text)) {
-    candidates.add(mention.toLowerCase());
+    candidates.add(mention);
   }
-  if (candidates.has("all")) return true;
+  for (const channel of message.channels ?? []) {
+    const normalized = normalizeChannelForCompare(channel);
+    if (normalized !== "") addressedChannels.add(normalized);
+  }
+  for (const channel of channelsFromText(message.text)) {
+    addressedChannels.add(channel);
+  }
+  if (candidates.has("all") || candidates.has(target)) return true;
   for (const candidate of candidates) {
-    if (candidate === target) return true;
     if (candidate !== "" && target.startsWith(`${candidate}-`)) return true;
   }
+  const messageChannel = normalizeChannelForCompare(message.channel ?? "main") || "main";
+  const subscribed = new Set<string>();
+  for (const channel of options?.subscribedChannels ?? ["main"]) {
+    const normalized = normalizeChannelForCompare(channel);
+    if (normalized !== "") subscribed.add(normalized);
+  }
+  if (addressedChannels.has(messageChannel) && subscribed.has(messageChannel)) return true;
+  const mentionsOnly = options?.mentionsOnly ?? true;
+  if (mentionsOnly === false && subscribed.has(messageChannel)) return true;
   return false;
 }
 
 /**
- * Messages that wake `member` after `sinceSeq`, excluding the member's own
- * posts. Call forms: `messagesFor(member, messages, sinceSeq?)`,
+ * The WAKE-filtered view: messages that wake `member` after `sinceSeq`,
+ * excluding the member's own posts. This is what `board_wait` parks on.
+ * (Visibility is {@link readBoardForMember} — do not confuse the two, #251.)
+ * Call forms: `messagesFor(member, messages, sinceSeq?)`,
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
- * sinceSeq?)`.
+ * sinceSeq?)`; the optional fifth argument carries wake options.
  */
 export function messagesFor(
   member: string,
   messagesOrSinceOrRunDir: readonly BoardMessage[] | number | string,
   sinceSeqOrRunDir: number | string = 0,
   options?: StoreOptions,
+  wakeOptions?: WakesMemberOptions,
 ): BoardMessage[] {
-  const target = requireMemberName(member, "member").toLowerCase();
+  // Fail fast on a blank member even when there is nothing to filter
+  // (filtering an empty list would never call wakesMember).
+  requireWakeMember(member);
   let messages: readonly BoardMessage[];
   let sinceSeq: number;
   if (Array.isArray(messagesOrSinceOrRunDir)) {
@@ -1785,22 +2013,29 @@ export function messagesFor(
     fail("invalid_input", "messagesFor requires (member, messages, sinceSeq?), (member, sinceSeq, runDir), or (member, runDir, sinceSeq?)");
   }
   validateSinceSeq(sinceSeq);
+  // wakesMember performs the normalized own-post exclusion (#241), so this
+  // filter needs no separate raw-author compare.
   return messages.filter(
-    (message) =>
-      message.seq > sinceSeq &&
-      message.from.toLowerCase() !== target &&
-      wakesMember(message, member),
+    (message) => message.seq > sinceSeq && wakesMember(message, member, wakeOptions),
   );
 }
 
-/** Wake-filtered board read for a run dir. */
+/**
+ * VISIBILITY read for a run dir (#251 split): returns ALL messages with
+ * `seq > sinceSeq`, NOT wake-filtered. A member reading a peer's brief that
+ * was addressed to someone else is the canonical case — `#seq` references
+ * must resolve for every member. The wake-filtered doorbell view is
+ * {@link messagesFor}. The `member` argument is kept for signature
+ * compatibility (and validated non-blank) but does not filter the result.
+ */
 export function readBoardForMember(
   runDir: string,
   member: string,
   sinceSeq = 0,
   options?: StoreOptions,
 ): BoardMessage[] {
-  return messagesFor(member, readBoard(runDir, validateSinceSeq(sinceSeq), options), sinceSeq);
+  requireWakeMember(member);
+  return readBoard(runDir, validateSinceSeq(sinceSeq), options);
 }
 
 // ---------------------------------------------------------------------------

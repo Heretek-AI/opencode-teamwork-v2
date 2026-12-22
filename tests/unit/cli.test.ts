@@ -229,6 +229,30 @@ describe("cli status/run/board against injected core seam", () => {
     expect(self.out).toEqual(["#3 parser: @coordinator status"]);
   });
 
+  test("board --member parity on mentions=[] stored records (#247)", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [
+        { seq: 1, from: "coordinator", text: "@alice brief carried only in text", mentions: [] },
+        { seq: 2, from: "coordinator", text: "@bob for bob only", mentions: [] },
+        { seq: 3, from: "coordinator", text: "@#main channel news", mentions: [] },
+      ],
+    };
+    const alice = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual([
+      "#1 coordinator: @alice brief carried only in text",
+      "#3 coordinator: @#main channel news",
+    ]);
+    const bob = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "bob"], bob.io)).toBe(0);
+    expect(bob.out).toEqual([
+      "#2 coordinator: @bob for bob only",
+      "#3 coordinator: @#main channel news",
+    ]);
+  });
+
   test("board with invalid run id exits 2; run create without goal exits 2", async () => {
     const fake = fakeCore();
     const b = captureIO({ core: fake.core });
@@ -277,32 +301,58 @@ describe("cli wake mirror conformance with core (#113)", () => {
       { seq: 7, from: "coordinator", text: "hi there", mentions: [" alice "] },
       // "@-alice" is not a mention token (core regex needs alphanumeric start).
       { seq: 8, from: "coordinator", text: "ping @-alice weird", mentions: [] },
-      // Core preserves `from` verbatim ("@alice" is not own-post for alice),
-      // so an @all post from "@alice" still wakes alice (CodeRabbit #117).
+      // #241 (superseding CodeRabbit #117): core preserves `from` verbatim at
+      // parse but the wake compare normalizes it — "@alice" IS own-post for
+      // alice, so this @all does not wake her, on either path.
       { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
-      // Stored "@@alice" normalizes once to "@alice" — must NOT wake alice.
+      // Stored "@@alice" mention still normalizes once to "@alice" — no wake.
       { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
+      // "@@alice" as AUTHOR is own under the strip-all-@ author compare.
+      { seq: 11, from: "@@alice", text: "broadcast", mentions: ["all"] },
+      // Text-only @#channel address with stored mentions=[] wakes via the
+      // channel rule on both paths (#247 parity, subscribed default main).
+      { seq: 12, from: "coordinator", text: "@#main channel ping", mentions: [] },
     ];
     const coreMessages: BoardMessage[] = raw.map((entry) => {
       const rec = entry as { seq: number; from: string; text: string; mentions: string[] };
-      return { seq: rec.seq, from: rec.from, text: rec.text, mentions: rec.mentions, kind: "message" as const };
+      return {
+        seq: rec.seq,
+        from: rec.from,
+        text: rec.text,
+        mentions: rec.mentions,
+        channel: "main",
+        channels: rec.seq === 12 ? ["main"] : [],
+        kind: "message" as const,
+      };
     });
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7, 9]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 12]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
   test("prefix-shard wake agrees: @name wakes name-1 on both paths", () => {
     const coreMessages: BoardMessage[] = [
-      { seq: 1, from: "coordinator", text: "@name brief", mentions: ["name"], kind: "message" },
+      { seq: 1, from: "coordinator", text: "@name brief", mentions: ["name"], channel: "main", channels: [], kind: "message" },
     ];
     const cliMessages = normalizeBoardMessages(coreMessages);
     expect(messagesFor("name-1", coreMessages, 0).map((m) => m.seq)).toEqual([1]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "name-1")).map((m) => m.seq)).toEqual([1]);
     expect(messagesFor("namex", coreMessages, 0)).toEqual([]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "namex"))).toEqual([]);
+  });
+
+  test("stored mentions=[] foreign line wakes identically on core and CLI paths (#247)", () => {
+    const cliMessages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief from text only", mentions: [] },
+      { seq: 2, from: "coordinator", text: "@bob not alice", mentions: [] },
+      { seq: 3, from: "@alice", text: "@all own variant", mentions: [] },
+    ]);
+    // CLI normalized messages are core-shaped: messagesFor applies directly.
+    expect(messagesFor("alice", cliMessages, 0).map((m) => m.seq)).toEqual([1]);
+    expect(cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq)).toEqual([1]);
+    expect(wakesCliMember(cliMessages[0] as never, "alice")).toBe(true);
   });
 });
 
