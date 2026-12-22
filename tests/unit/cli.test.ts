@@ -1562,6 +1562,36 @@ describe("Tier 3E-B #214: status member table", () => {
     expect(bad.out.some((l) => l.startsWith(handle.runId))).toBe(true);
     expect(bad.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
   });
+
+  test("#448: missing members.json and garbage view/plan make real-core status unhealthy with WARNs", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-artifacts-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "artifact status real", xdgDataHome: xdg });
+
+    // Garbage view.json: previously never read back anywhere (healthy).
+    writeFileSync(join(handle.runDir, "view.json"), "{garbage\n");
+    const badView = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badView.io)).toBe(1);
+    expect(badView.err.some((l) => l.startsWith("WARN:") && l.includes("view.json"))).toBe(true);
+    rmSync(join(handle.runDir, "view.json"));
+
+    // Garbage plan.json likewise.
+    writeFileSync(join(handle.runDir, "plan.json"), "{garbage\n");
+    const badPlan = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badPlan.io)).toBe(1);
+    expect(badPlan.err.some((l) => l.startsWith("WARN:") && l.includes("plan.json"))).toBe(true);
+    rmSync(join(handle.runDir, "plan.json"));
+
+    // Absent view/plan (never written) is legitimate: healthy again.
+    const clean = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], clean.io)).toBe(0);
+
+    // Deleted members.json: was a silent healthy-empty registry.
+    rmSync(join(handle.runDir, "members.json"));
+    const missing = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], missing.io)).toBe(1);
+    expect(missing.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
+  });
 });
 
 describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)", () => {

@@ -718,6 +718,9 @@ export interface CoreSeam {
   ) => unknown;
   writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
   writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
+  /** #448: stored-artifact validators for status (absent = undefined, corrupt throws). */
+  loadView?: (runDir: string, input: RunDirInput) => unknown;
+  loadPlan?: (runDir: string, input: RunDirInput) => unknown;
 }
 
 async function loadCore(io: CliIO): Promise<CoreSeam> {
@@ -748,6 +751,8 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("setWorkflowTier"),
       ...passThrough("appendBoardMessage"),
       ...passThrough("addMember"),
+      ...passThrough("loadView"),
+      ...passThrough("loadPlan"),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
   }
@@ -843,6 +848,15 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const addMemberT =
     typeof mod["addMember"] === "function"
       ? (mod["addMember"] as (runDir: string, member: Record<string, unknown>, options?: StoreOptions) => unknown)
+      : undefined;
+  // #448 stored-artifact validators (status corruption surface).
+  const loadViewT =
+    typeof mod["loadView"] === "function"
+      ? (mod["loadView"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const loadPlanT =
+    typeof mod["loadPlan"] === "function"
+      ? (mod["loadPlan"] as (runDir: string, options?: StoreOptions) => unknown)
       : undefined;
   const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
     if (!Array.isArray(rawRuns)) return rawRuns;
@@ -953,6 +967,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
             input: RunDirInput,
           ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOpts(input.env)),
         }
+      : {}),
+    ...(loadViewT !== undefined
+      ? { loadView: (runDir: string, input: RunDirInput) => loadViewT(runDir, storeOpts(input.env)) }
+      : {}),
+    ...(loadPlanT !== undefined
+      ? { loadPlan: (runDir: string, input: RunDirInput) => loadPlanT(runDir, storeOpts(input.env)) }
       : {}),
   };
 }
@@ -1886,6 +1906,23 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
         io.stderr(`WARN: members.json corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
       }
     }
+    // #448: stored artifacts validate when present (absent = legitimate
+    // pre-write state). A corrupt view/plan WARNs and counts unhealthy
+    // like a corrupt board/members — never a silent healthy status.
+    const checkStoredArtifact = async (
+      load: ((runDir: string, input: RunDirInput) => unknown) | undefined,
+      label: string,
+    ): Promise<void> => {
+      if (s.runDir === undefined || load === undefined) return;
+      try {
+        await load(s.runDir, { projectDir, env: io.env });
+      } catch (error) {
+        unhealthy = true;
+        io.stderr(`WARN: ${label} corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+      }
+    };
+    await checkStoredArtifact(core.loadView, "view.json");
+    await checkStoredArtifact(core.loadPlan, "plan.json");
     if (s.runDir !== undefined && typeof core.boardLockStatus === "function") {
       try {
         const lock = normalizeBoardLockStatus(

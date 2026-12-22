@@ -2985,8 +2985,9 @@ export function wakesMember(
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
  * sinceSeq?)`; the optional fifth argument carries wake options. In the
  * runDir forms with no explicit wake options, wake options are derived
- * from the Tier 3A member registry (legacy defaults when members.json is
- * missing or the member is absent; corrupt members.json fails closed).
+ * from the Tier 3A member registry (legacy defaults when the member is
+ * absent from a present registry; missing/corrupt members.json fails
+ * closed — `not_found`/`invalid_json`/`invalid_member`, #448).
  */
 export function messagesFor(
   member: string,
@@ -3026,11 +3027,11 @@ export function messagesFor(
   }
   validateSinceSeq(sinceSeq);
   // Tier 3A registry derivation (runDir forms only): with no explicit wake
-  // options, derive them from members.json when it exists (missing file or
-  // absent member = legacy defaults mentionsOnly=true/["main"]); a corrupt
-  // members.json fails closed here via loadMembers. An explicit wakeOptions
-  // argument wins and the registry is not consulted. The array form never
-  // touches the registry.
+  // options, derive them from members.json (absent member in a present
+  // registry = legacy defaults mentionsOnly=true/["main"]); a missing
+  // (#448 not_found) or corrupt members.json fails closed here via
+  // loadMembers. An explicit wakeOptions argument wins and the registry
+  // is not consulted. The array form never touches the registry.
   let effectiveWakeOptions = wakeOptions;
   if (effectiveWakeOptions === undefined && runDirForRegistry !== undefined) {
     const registry = loadMembers(runDirForRegistry, options);
@@ -3107,9 +3108,12 @@ export function readBoardForChannel(
 // unknown/duplicate/killed member, reserved or malformed name, invalid
 // patch field/value, unknown or archived channel, refusal to rebind or
 // to reuse a killed name — fails `invalid_member`. Containment/symlink/
-// io failures keep their existing codes. A MISSING members.json is the
-// one non-error absence: it loads as the empty registry (legacy compat).
-// A present-but-corrupt file is never silently treated as empty.
+// io failures keep their existing codes. A MISSING members.json fails
+// `not_found` (#448, mirroring the #434 board rule): createRun always
+// writes the registry before publishing run.json, so absence is store
+// damage, never a healthy-empty registry. A present file with an empty
+// members list loads fine; a present-but-corrupt file is never silently
+// treated as empty.
 //
 // Serialization: every mutating op load-modify-writes under the SAME board
 // lock core already uses for appends (`<boardPath>.lock`, derived from the
@@ -3266,10 +3270,6 @@ function failInvalidMember(message: string): never {
 
 function mainChannelRecord(): ChannelRecord {
   return { name: "main", topic: "", creator: "coordinator", archived: false };
-}
-
-function emptyMembersFile(): MembersFile {
-  return { version: 1, members: [], channels: [mainChannelRecord()] };
 }
 
 /**
@@ -3546,14 +3546,21 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   return { version: 1, members, channels };
 }
 
-/** Unlocked load: missing file = empty registry; corrupt file fails closed. Caller holds containment (and the lock, for writers). */
+/**
+ * Unlocked load: missing file fails `not_found` (#448 — createRun always
+ * writes the registry, so absence is damage, mirroring the #434 board
+ * rule); corrupt file fails closed. Caller holds containment (and the
+ * lock, for writers).
+ */
 function loadMembersUnlocked(dir: string): MembersFile {
   const path = membersFilePath(dir);
   let content: string;
   try {
     content = readTextNoFollow(path);
   } catch (error) {
-    if (error instanceof RunError && error.code === "not_found") return emptyMembersFile();
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `members.json missing: ${path}`);
+    }
     throw error;
   }
   let raw: unknown;
@@ -3608,9 +3615,10 @@ function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
 /**
  * Registry wake derivation: a found member contributes its `mentionsOnly`
  * and `unique(["main", ...channels])` (stored channels are explicit only;
- * "main" is implicit, never required in the stored list). A missing file
- * or absent member yields the legacy defaults with `lastReadSeq` 0 — loud
- * compat for pre-registry members; Tier 3C binding registers before use.
+ * "main" is implicit, never required in the stored list). An absent
+ * member yields the legacy defaults with `lastReadSeq` 0 — compat for
+ * unregistered authors; Tier 3C binding registers before use. (A missing
+ * FILE never reaches here: loadMembers fails `not_found`, #448.)
  */
 function registryWakeFor(
   registry: MembersFile,
@@ -3631,9 +3639,11 @@ function registryWakeFor(
 
 /**
  * Load and validate `members.json` from a contained run dir. A missing
- * file loads as the empty registry `{version:1, members:[], channels:[main]}`
- * (legacy compat); corrupt JSON fails `invalid_json`, wrong shape/version
- * or invalid records fail `invalid_member` — never a silent empty.
+ * file fails `not_found` (#448: createRun always writes the registry
+ * before publishing run.json, so absence is store damage — the #434
+ * board rule); a present registry with no members loads normally.
+ * Corrupt JSON fails `invalid_json`, wrong shape/version or invalid
+ * records fail `invalid_member` — never a silent empty.
  */
 export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
   const dir = assertContainedRunDir(runDir, options);
@@ -4069,9 +4079,9 @@ export function unsubscribeMember(
 /**
  * Undelivered wake set for a member (#184 receipts): messages waking the
  * member (registry-derived wake options) with `seq > member.lastReadSeq`.
- * Missing members.json or an absent member uses legacy defaults
- * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); corrupt
- * members.json fails closed.
+ * An absent member in a present registry uses legacy defaults
+ * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); a missing (#448
+ * `not_found`) or corrupt members.json fails closed.
  */
 export function undeliveredFor(
   runDir: string,
@@ -5317,6 +5327,33 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   });
 }
 
+/**
+ * Load and validate the stored `view.json` (#448): absent (never written
+ * by the narrator yet) returns `undefined`; present-but-corrupt fails
+ * `invalid_view`. Unlike `members.json`/`board.jsonl` — create-time
+ * artifacts whose absence is `not_found` damage (#434/#448) —
+ * `view.json` is written on demand, so absence is legitimate; a
+ * present artifact must never read as healthy-empty.
+ */
+export function loadView(runDir: string, options?: StoreOptions): ViewArtifact | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const viewPath = join(dir, "view.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt`);
+  }
+  return validateView(raw);
+}
+
 function wordCount(text: string): number {
   const trimmed = text.trim();
   return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
@@ -5487,6 +5524,31 @@ export function writePlan(runDir: string, plan: unknown, options?: WritePlanOpti
     writeTextAtomic(planPath, content);
     return validated;
   });
+}
+
+/**
+ * Load and validate the stored `plan.json` (#448): absent (never written
+ * by the coordinator yet) returns `undefined`; present-but-corrupt
+ * fails `invalid_plan`. Absence is legitimate for this on-demand
+ * artifact; a present-but-corrupt plan must never read as healthy.
+ */
+export function loadPlan(runDir: string, options?: StoreOptions): Plan | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const planPath = join(dir, "plan.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(planPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt`);
+  }
+  return validatePlan(raw);
 }
 
 // ---------------------------------------------------------------------------

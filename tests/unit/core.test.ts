@@ -48,7 +48,9 @@ import {
   listRuns,
   listRunsDetailed,
   loadMembers,
+  loadPlan,
   loadRun,
+  loadView,
   markMemberKilled,
   markWorkspaceLanded,
   memberBySession,
@@ -2645,19 +2647,44 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expect(messagesFor("alice", 0, run.runDir, opts, { mentionsOnly: true })).toEqual([]);
   });
 
-  test("legacy run without members.json loads empty and wakes with legacy defaults", () => {
+  test("missing members.json fails not_found everywhere, never healthy-empty (#448, mirrors #434 board rule)", () => {
     const { run, opts } = setupRun();
-    rmSync(join(run.runDir, "members.json"));
-    expect(loadMembers(run.runDir, opts)).toEqual({
-      version: 1,
-      members: [],
-      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
-    });
-    expect(listMembers(run.runDir, opts)).toEqual([]);
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    rmSync(join(run.runDir, "members.json"));
+    expectCode(() => loadMembers(run.runDir, opts), "not_found");
+    expectCode(() => listMembers(run.runDir, opts), "not_found");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "not_found");
+    expectCode(() => undeliveredFor(run.runDir, "alice", opts), "not_found");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "not_found");
+    // Present-but-empty registry (the #434 present-empty analogue) loads.
+    writeFileSync(
+      join(run.runDir, "members.json"),
+      `${JSON.stringify({
+        version: 1,
+        members: [],
+        channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+      })}\n`,
+    );
+    expect(loadMembers(run.runDir, opts).members).toEqual([]);
+    expect(listMembers(run.runDir, opts)).toEqual([]);
+    // Absent MEMBER in a present registry still uses legacy wake defaults.
     expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
-    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("loadView/loadPlan: absent = undefined, present-corrupt fails closed, valid round-trips (#448)", () => {
+    const { run, opts } = setupRun();
+    expect(loadView(run.runDir, opts)).toBeUndefined();
+    expect(loadPlan(run.runDir, opts)).toBeUndefined();
+    writeFileSync(join(run.runDir, "view.json"), "{not json\n");
+    expectCode(() => loadView(run.runDir, opts), "invalid_view");
+    writeFileSync(join(run.runDir, "plan.json"), `${JSON.stringify({ nope: true })}\n`);
+    expectCode(() => loadPlan(run.runDir, opts), "invalid_plan");
+    rmSync(join(run.runDir, "view.json"));
+    writeView(run.runDir, validView(), opts);
+    expect(loadView(run.runDir, opts)).toEqual(validateView(validView()));
+    rmSync(join(run.runDir, "plan.json"));
+    writePlan(run.runDir, validPlan(), opts);
+    expect(loadPlan(run.runDir, opts)).toEqual(validatePlan(validPlan()));
   });
 
   test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
