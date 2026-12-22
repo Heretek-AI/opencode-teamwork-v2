@@ -237,8 +237,8 @@ function findRealGit(): string {
   throw new Error("no real git found on PATH for fake-git wrapper tests");
 }
 
-/** Env for child processes in fake-git tests: PATH override + git-location scrub. */
-function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+/** Child env with ambient git-location vars scrubbed (no PATH change). */
+function scrubbedChildEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const name of [
     "GIT_DIR",
@@ -251,6 +251,12 @@ function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
   ]) {
     delete env[name];
   }
+  return env;
+}
+
+/** Env for child processes in trojan tests: PATH shadow + git-location scrub. */
+function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+  const env = scrubbedChildEnv();
   env["PATH"] = `${fakeBin}${delimiter}${process.env["PATH"] ?? ""}`;
   return env;
 }
@@ -3091,14 +3097,82 @@ describe("#392 broken git must fail closed (probe/pin paths)", () => {
   });
 });
 
+describe("#342 trusted git resolution (no PATH-shadow execution)", () => {
+  // Child-process legs: core caches the resolved git path once per
+  // process, so PATH injection must happen before the child's first
+  // spawn. The trojan fake writes a marker and exits 42; a hardened
+  // resolver must skip it (tmpdir shadow / symlink-to-tmp shadow) and
+  // either fall through to the real trusted git or fail closed (io)
+  // when no trusted git remains — never execute the fake.
+  function trojanChildScript(root: string): string {
+    const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+    const scriptPath = join(root, "trojan342-child.ts");
+    writeFileSync(
+      scriptPath,
+      [
+        `import { gitCommonDirFor } from ${JSON.stringify(corePath)};`,
+        "const projectDir = process.argv[2];",
+        "try {",
+        "  console.log('CHILD_OK ' + JSON.stringify(gitCommonDirFor(projectDir)));",
+        "} catch (error) {",
+        "  const e = error as { code?: unknown; message?: unknown };",
+        "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+        "  process.exit(1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    return scriptPath;
+  }
+
+  test(
+    "trojan git first in PATH shadow dir is not executed; real git answers",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan.marker");
+      const bin = writeFakeGit(root, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      const scriptPath = trojanChildScript(root);
+      const result = await runChild(scriptPath, [project], fakeGitChildEnv(bin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).toContain(join(realpathSync(project), ".git"));
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+
+  test(
+    "trojan git symlink first in PATH is not executed; PATH with only the trojan fails closed io",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan-symlink.marker");
+      const trojanScript = join(root, "trojan-real.sh");
+      writeFileSync(trojanScript, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      chmodSync(trojanScript, 0o755);
+      const linkBin = join(root, "linkbin");
+      mkdirSync(linkBin, { recursive: true });
+      symlinkSync(trojanScript, join(linkBin, "git"));
+      const scriptPath = trojanChildScript(root);
+      const withReal = await runChild(scriptPath, [project], fakeGitChildEnv(linkBin));
+      expect(withReal.stdout).toContain("CHILD_OK");
+      expect(existsSync(marker)).toBe(false);
+      const onlyTrojan = fakeGitChildEnv(linkBin);
+      onlyTrojan["PATH"] = linkBin;
+      const alone = await runChild(scriptPath, [project], onlyTrojan);
+      expect(alone.stdout).toContain("CHILD_THROW io");
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+});
+
 describe("#431 core git spawns carry an explicit maxBuffer", () => {
   test(
     "createRun pins dirty on >1MiB git status output instead of ENOBUFS rollback",
     async () => {
       // Fake git (child process: core caches the resolved git path per
-      // process, so PATH injection must happen before the child's first
-      // spawn): `status --porcelain` emits ~3.6MB and exits 0, everything
-      // else delegates to the real git. Pre-fix the 1MiB spawnSync default
+      // process, so the #342 test seam must be set before the child's
+      // first spawn): `status --porcelain` emits ~3.6MB and exits 0,
+      // everything else delegates to the real git. Pre-fix the 1MiB spawnSync default
       // raised ENOBUFS, surveyRunHead collapsed it to a causeless
       // "exit unknown" io error and createRun rolled back a healthy repo.
       const { root, xdg, project } = makeGitRepo();
@@ -3121,8 +3195,9 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { createRun } from ${JSON.stringify(corePath)};`,
-          "const [projectDir, dataDir] = process.argv.slice(2);",
+          `import { createRun, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  const run = createRun(projectDir, { dataDir, runId: 'run-bigstatus' });",
           "  console.log('CHILD_OK ' + JSON.stringify({ dirty: run.dirty, headSha: run.headSha ?? null }));",
@@ -3134,7 +3209,7 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
           "",
         ].join("\n"),
       );
-      const result = await runChild(scriptPath, [project, xdg], fakeGitChildEnv(fakeBin));
+      const result = await runChild(scriptPath, [project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
       expect(result.stdout).toContain("CHILD_OK");
       expect(result.stdout).not.toContain("CHILD_THROW");
       expect(result.code).toBe(0);
@@ -3268,8 +3343,9 @@ describe("#432 compound ops carry an overall git deadline", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
-          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
           "  console.log('CHILD_OK');",
@@ -3282,7 +3358,7 @@ describe("#432 compound ops carry an overall git deadline", () => {
         ].join("\n"),
       );
       const started = Date.now();
-      const result = await runChild(scriptPath, [run.runDir, project, xdg], fakeGitChildEnv(fakeBin));
+      const result = await runChild(scriptPath, [run.runDir, project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
       const elapsed = Date.now() - started;
       expect(result.stdout).toContain("CHILD_THROW io");
       expect(result.stdout).toContain("cannot create share workspace");
@@ -3628,8 +3704,9 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
       writeFileSync(
         scriptPath,
         [
-          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
-          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  const ws = createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
           "  console.log('CHILD_OK ' + JSON.stringify(ws));",
@@ -3641,10 +3718,11 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
           "",
         ].join("\n"),
       );
-      const env = fakeGitChildEnv(fakeBin);
+      const env = scrubbedChildEnv();
+      const fakeGitPath = join(fakeBin, "git");
       const [first, second] = await Promise.all([
-        runChild(scriptPath, [run.runDir, project, xdg], env),
-        runChild(scriptPath, [run.runDir, project, xdg], env),
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
       ]);
       const results = [first, second];
       for (const result of results) {

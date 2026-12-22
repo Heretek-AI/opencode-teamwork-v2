@@ -2195,9 +2195,9 @@ const CLI_ENTRY = join(import.meta.dir, "../../src/cli/index.ts");
 
 function runCliSubprocess(
   args: string[],
-  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string },
+  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string; entry?: string },
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(opts.executable ?? "bun", [CLI_ENTRY, ...args], {
+  const result = spawnSync(opts.executable ?? "bun", [opts.entry ?? CLI_ENTRY, ...args], {
     cwd: opts.cwd,
     encoding: "utf8",
     timeout: 60_000,
@@ -2279,12 +2279,15 @@ describe("CLI subprocess exit codes (#401 process.exit glue)", () => {
 });
 
 // ---- #392: any git failure must surface loudly, never silently ----
-// Wave-2 repro (fake-git exit-128 PATH): a run created in a linked worktree
+// Wave-2 repro (fake-git exit-128): a run created in a linked worktree
 // with real git became invisible to `status` (healthy-empty "no runs",
 // exit 0) and `run create` succeeded with no headSha/branch/dirty pin and
-// zero stderr. These subprocess tests replay that shape at the OS level:
-// the CLI is launched by absolute bun path so the child's PATH can shadow
-// (or remove) git entirely.
+// zero stderr. These subprocess tests replay that shape at the OS level.
+// PATH shadows are no longer executed (#342 trusted-dir resolution — see
+// the trojan legs in core.test.ts), so the fake git is injected through
+// core's explicit test seam via a wrapper entry that calls the same
+// shipped main() and propagates its exit code; the missing-git leg keeps
+// the real entry with an empty PATH.
 
 describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", () => {
   function gitOk(cwd: string, args: readonly string[]): void {
@@ -2310,12 +2313,27 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
     return { root, xdg, project, linked };
   }
 
-  function fakeGitPath(root: string, script: string): string {
+  /** Wrapper entry: inject `script` as core's git via the #342 test seam, then run shipped main(). */
+  function brokenGitWrapper(root: string, script: string): string {
     const bin = join(root, "fakebin");
     mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "git"), script);
-    chmodSync(join(bin, "git"), 0o755);
-    return `${bin}:/usr/bin:/bin`;
+    const fakeGit = join(bin, "git");
+    writeFileSync(fakeGit, script);
+    chmodSync(fakeGit, 0o755);
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const cliPath = join(import.meta.dir, "../../src/cli/index.ts");
+    const wrapper = join(root, "broken-git-cli.ts");
+    writeFileSync(
+      wrapper,
+      [
+        `import { setGitPathForTest } from ${JSON.stringify(corePath)};`,
+        `import { main } from ${JSON.stringify(cliPath)};`,
+        `setGitPathForTest(${JSON.stringify(fakeGit)});`,
+        "process.exit(await main(process.argv.slice(2)));",
+        "",
+      ].join("\n"),
+    );
+    return wrapper;
   }
 
   const EXIT128 = "#!/bin/sh\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n";
@@ -2340,7 +2358,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: linked,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, EXIT128) },
+        entry: brokenGitWrapper(root, EXIT128),
       });
       expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
       expect(broken.stdout).not.toContain("no runs");
@@ -2358,7 +2376,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: project,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, EXIT128) },
+        entry: brokenGitWrapper(root, EXIT128),
       });
       expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
       expect(broken.stdout).not.toContain("runId:");
@@ -2380,7 +2398,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: project,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, "#!/bin/sh\nkill -9 $$\n") },
+        entry: brokenGitWrapper(root, "#!/bin/sh\nkill -9 $$\n"),
       });
       expect(signalDeath.status, `stdout=${signalDeath.stdout} stderr=${signalDeath.stderr}`).toBe(1);
       expect(signalDeath.stderr).toContain("ERROR:");
