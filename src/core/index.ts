@@ -549,7 +549,8 @@ function pathExistsLstat(path: string): boolean {
   }
 }
 
-function assertInside(parent: string, target: string, what: string): void {
+/** Exported for the #404 per-layer containment pin (sole-barrier test seam). */
+export function assertInside(parent: string, target: string, what: string): void {
   const rel = relative(parent, target);
   if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     fail("containment", `${what} escapes its root: ${target}`);

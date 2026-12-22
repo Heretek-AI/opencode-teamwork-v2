@@ -30,6 +30,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  assertInside,
   assertModelAvailable,
   GIT_LOCATION_ENV_VARS as GIT_LOCATION_VARS_FOR_TEST,
   boardLockStatus,
@@ -420,6 +421,19 @@ describe("containment and symlinks", () => {
     );
     // Control: the genuine run dir loads fine.
     expect(loadRun(run.runDir, { dataDir: xdg }).runId).toBe("run-1");
+  });
+
+  // #404 residual leg (coordinator seam, 2026-12-22): assertInside has no
+  // sole-barrier public path, so it is pinned directly via its export.
+  // Gutting its refusal must turn exactly this test red.
+  test("#404 layer: assertInside refuses escapes (sole-barrier pin via export seam)", () => {
+    expect(() => assertInside("/store/root", "/store/root/run-1", "runDir")).not.toThrow();
+    expect(() => assertInside("/store/root", "/store/root/a/b/c", "runDir")).not.toThrow();
+    expectCode(() => assertInside("/store/root", "/store/root", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store/root2/run-1", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/etc/passwd", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store/root/../escape", "runDir"), "containment");
   });
 
   test("symlinked run entries are refused and skipped, never followed", () => {
