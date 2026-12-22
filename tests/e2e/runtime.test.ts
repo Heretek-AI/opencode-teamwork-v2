@@ -46,6 +46,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { addMember } from "../../src/core/index.ts";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const evidenceDir = join(repoRoot, ".scratch/e2e-evidence");
@@ -697,6 +698,172 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       saveEvidence("scenario3-board.jsonl", boardRaw);
       expect(boardRaw).toContain("@alpha Worker alpha task");
       expect(boardRaw).toContain("[killed] alpha");
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "Tier 3D1 remaining tools (#407): coordinator drives swarm_models/title/channel/model/prompt/monitor_wait on the real host",
+    async () => {
+      // #407 exercised leg: swarm_model/swarm_models/swarm_title/
+      // swarm_channel/monitor_wait (plus swarm_prompt, added by #316)
+      // previously never appeared in this file — losing any of them on
+      // the bundle/host passed every host check. This scenario drives
+      // each exactly as prompted and asserts its deterministic output
+      // shape + on-disk effect, in prompted order. Determinism notes:
+      // - swarm_model targets a harness-seeded UNBOUND member ("seeded",
+      //   added via core addMember into the throwaway store before the
+      //   run): registry-only switch, no busy check, no roster lookup —
+      //   the probe model ref is shape-valid and lands in members.json.
+      // - swarm_add's beta worker is briefed to park briefly then stop;
+      //   no assertion reads beta's model text — only swarm_prompt's
+      //   deterministic {outcome:"prompted", sessionID:<beta bound id>}.
+      // - monitor_wait uses timeoutMs=0 (exactly one slice): with live
+      //   members its outcome is timeout or alerted with a report —
+      //   never dormant (no-live-members/done are excluded by beta+seeded).
+      const project = makeProject(bundlePath);
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "remaining tools probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
+      expect(created.status).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
+      expect(runIdLine).toBeDefined();
+      expect(pathLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+      const runDir = (pathLine as string).slice("path: ".length).trim();
+      expect(runDir).toContain(runId);
+      addMember(runDir, { name: "seeded", role: "worker", parentMember: "coordinator" }, { dataDir: project.xdg });
+
+      const nonce = randomUUID().slice(0, 8);
+      const channel = `probe-${nonce}`;
+      const title = `runtime2 title ${nonce}`;
+      const prompt =
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        `1. teamwork_swarm_add with runId "${runId}", name "beta", no model/workspace overrides, and brief set to exactly: "Worker beta probe ${nonce}: call teamwork_board_wait with member beta sinceSeq 0 timeoutMs 5000, then reply with exactly BETA_OK and stop."\n` +
+        "2. teamwork_swarm_models with no arguments.\n" +
+        `3. teamwork_swarm_title with runId "${runId}" and title "${title}".\n` +
+        `4. teamwork_swarm_channel with runId "${runId}", op "create", name "${channel}", topic "probe channel ${nonce}".\n` +
+        `5. teamwork_swarm_channel with runId "${runId}", op "list".\n` +
+        `6. teamwork_swarm_model with runId "${runId}", name "seeded", and model set to exactly {"id":"probe-model","providerID":"probe-provider"}.\n` +
+        `7. teamwork_swarm_prompt with runId "${runId}", name "beta", and text "revival probe ${nonce}: reply with exactly BETA_REVIVED and stop."\n` +
+        `8. teamwork_monitor_wait with runId "${runId}" and timeoutMs 0.\n` +
+        `9. teamwork_swarm_kill with runId "${runId}" and name "beta".\n` +
+        "Then reply with ONLY the runId and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-remaining.jsonl", run.stdout);
+      saveEvidence("scenario-remaining.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-remaining-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, runId, runDir }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      expectToolOrder(parsed, [
+        "teamwork_swarm_add",
+        "teamwork_swarm_models",
+        "teamwork_swarm_title",
+        "teamwork_swarm_channel",
+        "teamwork_swarm_model",
+        "teamwork_swarm_prompt",
+        "teamwork_monitor_wait",
+        "teamwork_swarm_kill",
+      ]);
+
+      const added = completedTool(parsed, "teamwork_swarm_add");
+      const addOut = JSON.parse(added.output) as { members?: Array<Record<string, unknown>> };
+      const boundSessionID = String(addOut.members?.[0]?.["sessionID"] ?? "");
+      expect(boundSessionID).toMatch(/^ses_/);
+
+      // swarm_models: live roster lines, honest unknown quota, default line.
+      const models = completedTool(parsed, "teamwork_swarm_models");
+      expect(models.output.startsWith("ERROR:")).toBe(false);
+      expect(models.output).toContain("quota_remaining=unknown quota_resets=unknown");
+      expect(models.output).toContain("default: ");
+
+      // swarm_title: {seq} only; the [title] post lands on the board.
+      const titled = completedTool(parsed, "teamwork_swarm_title");
+      const titleOut = JSON.parse(titled.output) as Record<string, unknown>;
+      expect(Object.keys(titleOut)).toEqual(["seq"]);
+      expect(typeof titleOut["seq"]).toBe("number");
+
+      // swarm_channel create then list (first/second completed calls).
+      const channelCalls = parsed.tools.filter(
+        (t) => t.tool === "teamwork_swarm_channel" && t.status === "completed",
+      );
+      expect(channelCalls.length).toBeGreaterThanOrEqual(2);
+      const createOut = JSON.parse((channelCalls[0] as ToolUse).output) as {
+        op?: unknown;
+        channel?: unknown;
+        record?: Record<string, unknown>;
+      };
+      expect(createOut["op"]).toBe("create");
+      expect(createOut["channel"]).toBe(channel);
+      expect(createOut.record?.["name"]).toBe(channel);
+      expect(createOut.record?.["archived"]).toBe(false);
+      const listOut = JSON.parse((channelCalls[1] as ToolUse).output) as {
+        channels?: Array<Record<string, unknown>>;
+      };
+      const listed = listOut.channels?.find((c) => c["name"] === channel);
+      expect(listed).toBeDefined();
+      expect(listed?.["archived"]).toBe(false);
+
+      // swarm_model on the seeded unbound member: registry-only switch.
+      const modelSwitch = completedTool(parsed, "teamwork_swarm_model");
+      expect(JSON.parse(modelSwitch.output)).toEqual({
+        switched: "seeded",
+        name: "seeded",
+        model: { id: "probe-model", providerID: "probe-provider" },
+        sessionID: null,
+      });
+
+      // swarm_prompt revives/prompts beta's bound session (same id swarm_add bound).
+      const prompted = completedTool(parsed, "teamwork_swarm_prompt");
+      expect(JSON.parse(prompted.output)).toEqual({
+        outcome: "prompted",
+        name: "beta",
+        sessionID: boundSessionID,
+      });
+
+      // monitor_wait one slice: timeout or alerted, always with a report.
+      const monitored = completedTool(parsed, "teamwork_monitor_wait");
+      const monitorOut = JSON.parse(monitored.output) as Record<string, unknown>;
+      expect(["timeout", "alerted"]).toContain(String(monitorOut["outcome"]));
+      expect(typeof monitorOut["report"]).toBe("object");
+
+      // swarm_kill cleanup (beta is the only live bound member; seeded is unbound).
+      const killed = completedTool(parsed, "teamwork_swarm_kill");
+      const killOut = JSON.parse(killed.output) as Record<string, unknown>;
+      expect(killOut["outcome"]).toBe("killed");
+      expect(killOut["name"]).toBe("beta");
+
+      // On-disk effects: members.json (seeded model, beta killed, channel
+      // record) and board.jsonl (title post; stall alert iff alerted).
+      const registry = JSON.parse(readFileSync(join(runDir, "members.json"), "utf8")) as {
+        members?: Array<Record<string, unknown>>;
+        channels?: Array<Record<string, unknown>>;
+      };
+      const seeded = registry.members?.find((m) => m["name"] === "seeded");
+      expect(seeded?.["model"]).toEqual({ id: "probe-model", providerID: "probe-provider" });
+      expect(registry.members?.find((m) => m["name"] === "beta")?.["state"]).toBe("killed");
+      expect(registry.channels?.find((c) => c["name"] === channel)?.["archived"]).toBe(false);
+
+      const boardRaw = readFileSync(join(runDir, "board.jsonl"), "utf8");
+      saveEvidence("scenario-remaining-board.jsonl", boardRaw);
+      expect(boardRaw).toContain(`[title] ${title}`);
+      if (monitorOut["outcome"] === "alerted") {
+        expect(boardRaw).toContain("[stall]");
+      }
     },
     TEST_TIMEOUT_MS,
   );
