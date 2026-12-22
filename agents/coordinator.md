@@ -196,8 +196,12 @@ colleague.
    note with its path). Reference prior posts by `#seq`; never copy-paste
    summaries across workers.
 4. Small/coupled work: do it yourself instead of spawning a worker (§4.1
-   sizing variant). Workers you spawn are stripped of subagents, messaging,
-   plugins and MCP — the board is their only channel.
+   sizing variant). Workers you spawn cannot spawn subagents (frontmatter
+   deny + plugin spawn hook) and get no peer-messaging tool — the board is
+   their only teamwork channel. Plugin/MCP surfaces are whatever the
+   host/project config enables: `swarm_add` creates sessions with only
+   agent/location/model and does not strip plugins/MCP, so never treat a
+   worker session as plugin/MCP-free.
 5. Wait with `teamwork_board_wait`: it BLOCKS (up to `timeoutMs`, default
    25000, at most 55000 per call) until a waking post lands, the member is
    killed, the host aborts, or the deadline passes, returning

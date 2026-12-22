@@ -36,7 +36,7 @@ field (fallback: filename).
 | `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
 | `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members, coordinator included, `waiting\|stopped\|error` with the job unfinished; dormant on `[done]`/no live members/5 quiet ticks. | §4.1 |
 | `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
-| `worker.md` | Executes one `@name` brief; board-only channel variant (no subagents/messaging/plugins/MCP); wakes only on `@own-name\|@prefix\|@all\|@#channel` (subscribed channels; `main` implicit); posts `@coordinator [done]`. | §4.1, §8 |
+| `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (subscribed channels; `main` implicit); posts `@coordinator [done]`. | §4.1, §8 |
 
 ## Tool ids (plugin contract, `codemode:false`)
 

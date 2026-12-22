@@ -2289,6 +2289,36 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "monitor_wait timeoutMs range/default in monitor.md (#455)",
     ).toBe(true);
   });
+
+  test("#454: prompts do not claim workers are stripped of plugins/MCP", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("are stripped of subagents"),
+      "coordinator.md must not claim workers are stripped (#454)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("does not strip plugins/MCP"),
+      "coordinator.md must state swarm_add does not strip plugins/MCP (#454)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("no plugins/MCP"), "worker.md must not claim no plugins/MCP (#454)").toBe(false);
+    expect(
+      worker.includes("the swarm does not strip them"),
+      "worker.md must state plugin/MCP surfaces are not stripped by the swarm (#454)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("(no subagents/messaging/plugins/MCP)"),
+      "README.md worker row must not claim no plugins/MCP (#454)",
+    ).toBe(false);
+    expect(
+      readme.includes("not stripped by `swarm_add`"),
+      "README.md worker row must state plugins/MCP are not stripped by swarm_add (#454)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

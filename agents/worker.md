@@ -55,9 +55,12 @@ channel.
 ## Tools (effective ids `teamwork_<name>`)
 
 `teamwork_board_read`, `teamwork_board_post`, `teamwork_board_wait`.
-Board-only variant (§4.1 sizing): you have no subagents, no peer messaging,
-no plugins/MCP side-channels. Everything you need arrives, and everything
-you report leaves, as board posts.
+Board-only variant (§4.1 sizing): you have no subagents (spawn denied) and
+no peer-messaging tool, so the board is your only teamwork channel.
+Plugin/MCP surfaces are host/project-config governed — the swarm does not
+strip them, so do not treat the board-only rule as a plugin/MCP boundary.
+Everything you need arrives, and everything you report leaves, as board
+posts.
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_board_post` — required `runId`, `from`, `text`,
