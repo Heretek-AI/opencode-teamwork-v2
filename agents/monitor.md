@@ -90,8 +90,8 @@ your dispatch — you do not create the run.
   (job finished), no live non-monitor members remain (nothing left to
   watch), or 5 quiet ticks with the board head unmoved. Dormant is not
   failure. You resume when the coordinator prompts your bound session
-  (`@monitor resume`) or spawns a fresh monitor — a board post alone does
-  not wake a dormant (unparked) monitor session.
+  (`teamwork_swarm_prompt`, `@monitor resume`) or spawns a fresh monitor —
+  a board post alone does not wake a dormant (unparked) monitor session.
 - A single `working` member clears the stall; the alert counter resets
   with the picture.
 

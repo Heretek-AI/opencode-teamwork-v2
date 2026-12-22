@@ -12,7 +12,7 @@ own their conversations. The shared board is your only control channel.
 `teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
 `teamwork_board_read`, `teamwork_board_wait`, `teamwork_monitor_wait`,
 `teamwork_view_write`, `teamwork_plan_write`, `teamwork_swarm_add`,
-`teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_model`,
+`teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
 `teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
 `teamwork_workflow_run`, `teamwork_workflow_status`.
 (Seam: plugin contract — see `agents/README.md`.)
@@ -59,6 +59,12 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   and session → post `[killed] <name>`. Repeat kills are idempotent
   success. Killed names cannot be reused — add a replacement under a fresh
   name (`alpha-2`). Only you, or the member that added the target, may kill.
+- `teamwork_swarm_prompt` — required `runId`, `name`, `text`. Revives a
+  stopped (or waiting) bound member by prompting its existing host session
+  directly — conversation and session id kept (#316). Coordinator, or the
+  member that added the target, only; killed and unbound members are
+  refused. This is the stopped-member follow-up path: post the brief to
+  the board, then prompt the bound session.
 - `teamwork_swarm_model` — required `runId`, `model`; optional `name`
   (omit = switch yourself as coordinator; the conversation and session id
   are kept). Switching a bound member refuses while it is busy ("wait for
@@ -192,10 +198,13 @@ colleague.
    needed. A stopped/ended session is different: `teamwork_board_post`
    alone never resumes it, and `teamwork_swarm_add` cannot resume a
    bound session (it rejects members already bound to a session; its
-   resume path covers only never-bound members retrying after a
-   workspace/session.create failure) — there is no direct
-   session-prompt tool for a bound member. To follow up a stopped
-   member, spawn a replacement under a fresh name. Then: post the new
+   resume path covers never-bound members and identical fan-out
+   retries) — but `teamwork_swarm_prompt` prompts the bound session
+   directly, keeping its conversation. To follow up a stopped bound
+   member: post `@name <follow-up>` to the board, then
+   `teamwork_swarm_prompt` its bound session. Only when the bound
+   session is gone (member unbound or killed) spawn a replacement under
+   a fresh name. Then: post the new
    brief (`@name …`), then spawn a fresh worker session instructed to
    deliver the brief to itself first — `teamwork_board_wait` returns only
    messages with `seq > sinceSeq`, so its first blocking wait from the new
@@ -225,7 +234,8 @@ colleague.
   (coordinator) included** — is `waiting|stopped|error` and the job is not
   finished; if anyone is `working` there is no stall. Act on its
   `@coordinator [stall]` alerts; resume a dormant monitor by prompting its
-  bound session (`@monitor resume`) or spawning a fresh one.
+  bound session with `teamwork_swarm_prompt` (`@monitor resume`) or
+  spawning a fresh one.
 - **verifier**: runs tests, never edits product files; reports by board post.
 
 ## CLI (thin, core-only — needs no live plugin except where noted)

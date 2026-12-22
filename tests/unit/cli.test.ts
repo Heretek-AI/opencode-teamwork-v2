@@ -1666,6 +1666,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     "teamwork_swarm_add",
     "teamwork_swarm_status",
     "teamwork_swarm_kill",
+    "teamwork_swarm_prompt",
     "teamwork_swarm_model",
     "teamwork_swarm_models",
     "teamwork_swarm_title",
@@ -1674,7 +1675,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     "teamwork_workflow_status",
   ]);
 
-  test("every teamwork_* token in agents/*.md is in the 18-tool allowlist (incl. monitor_wait via 3E-A)", () => {
+  test("every teamwork_* token in agents/*.md is in the 19-tool allowlist (incl. monitor_wait via 3E-A)", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
     const files = readdirSync(agentsDir).filter((f) => f.endsWith(".md")).sort();
     expect(files).toEqual([
@@ -1702,6 +1703,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "swarm_add",
       "swarm_status",
       "swarm_kill",
+      "swarm_prompt",
       "swarm_model",
       "swarm_models",
       "swarm_channel",

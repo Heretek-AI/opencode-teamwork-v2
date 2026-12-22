@@ -325,6 +325,7 @@ const EXPECTED_TOOLS = [
   "swarm_add",
   "swarm_status",
   "swarm_kill",
+  "swarm_prompt",
   "swarm_model",
   "swarm_models",
   "swarm_title",
@@ -341,7 +342,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(typeof plugin.setup).toBe("function");
   });
 
-  test("setup registers the teamwork namespace and all 18 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 19 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -919,7 +920,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 18 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
   });
 
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
@@ -2836,6 +2837,65 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
     }
+  });
+
+  test("#316 swarm_prompt revives a stopped bound member by prompting its session", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue316-revive" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    updateMember(handle.runDir, "alpha", { state: "stopped" });
+
+    const prompted = parseJsonText(
+      await toolByName(captured.tools, "swarm_prompt").execute(
+        { runId: handle.runId, name: "alpha", text: "resume: check the board for follow-up" },
+        coordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(prompted["outcome"]).toBe("prompted");
+    expect(prompted["name"]).toBe("alpha");
+    expect(prompted["sessionID"]).toBe(alphaSession);
+    const lastPrompt = hostCalls(captured, "prompt").at(-1);
+    expect(lastPrompt?.["sessionID"]).toBe(alphaSession);
+    expect(lastPrompt?.["text"]).toBe("resume: check the board for follow-up");
+    expect(getMember(handle.runDir, "alpha").state).toBe("working");
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(alphaSession);
+  });
+
+  test("#316 swarm_prompt authority and state guards: stranger/killed/unbound refused", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue316-guards" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const prompt = toolByName(captured.tools, "swarm_prompt").execute;
+
+    // Stranger bound member and unbound general callers are refused.
+    const promptsBefore = hostCalls(captured, "prompt").length;
+    const stranger = expectError(
+      await prompt({ runId: handle.runId, name: "alpha", text: "resume" }, { agent: "worker", sessionID: betaSession }),
+    );
+    expect(stranger).toContain("swarm_prompt denied");
+    expectError(
+      await prompt({ runId: handle.runId, name: "alpha", text: "resume" }, { agent: "general", sessionID: "ses_unbound_316" }),
+    );
+    expect(hostCalls(captured, "prompt")).toHaveLength(promptsBefore);
+    void alphaSession;
+
+    // Unbound member cannot be prompted (no session to prompt).
+    addMember(handle.runDir, { name: "unbound316" });
+    const unbound = expectError(
+      await prompt({ runId: handle.runId, name: "unbound316", text: "resume" }, coordCtx),
+    );
+    expect(unbound).toContain("unbound");
+
+    // Killed member cannot be revived by prompt.
+    markMemberKilled(handle.runDir, "beta");
+    const killed = expectError(
+      await prompt({ runId: handle.runId, name: "beta", text: "resume" }, coordCtx),
+    );
+    expect(killed).toContain("killed");
   });
 
   test("swarm_model: busy refusal, switch keeps the session, unbound registry-only, coordinator self-switch", async () => {

@@ -17,10 +17,12 @@ references), and workers report back with
 > `teamwork_board_wait` **blocks** (≤55s per call; the agent re-calls on
 > `timeout`) and a `@name` post wakes a member parked inside it — wake is
 > delivery for parked members. But `board_post` alone never resumes a
-> **stopped/ended** session: re-waking a leaf means spawning a **fresh**
-> worker session under a fresh name (`teamwork_swarm_add` rejects bound
-> members — its resume path covers only never-bound members) whose
-> first `teamwork_board_wait` returns the brief. `@name`
+> **stopped/ended** session: re-waking a leaf means prompting its bound
+> session via `teamwork_swarm_prompt` (#316, conversation kept), or —
+> when that session is gone — spawning a **fresh** worker session under a
+> fresh name (`teamwork_swarm_add` rejects bound members under a
+> different brief) whose first `teamwork_board_wait` returns the brief.
+> `@name`
 > remains a *matching rule* (`@own-name|@prefix|@all|@#channel`, own posts
 > excluded) on both the park and the `member`-filtered read paths.
 > Coordinators must verify completion on the board + on-disk artifacts,
@@ -46,9 +48,9 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 
 `ping`, `run_create`, `run_list`, `board_post`, `board_read`, `board_wait`,
 `monitor_wait` (Tier 3E-A), `view_write`, `plan_write`, `swarm_add`,
-`swarm_status`, `swarm_kill`, `swarm_model`, `swarm_models`,
+`swarm_status`, `swarm_kill`, `swarm_prompt`, `swarm_model`, `swarm_models`,
 `swarm_title`, `swarm_channel`, `workflow_run`, `workflow_status` —
-18 tools at full Tier-3 integration (17 before `monitor_wait`):
+19 tools at full Tier-3 integration (17 before `monitor_wait`):
 swarm lifecycle over the host session API (bound spawn + board brief,
 land-guarded interrupt kill, conversation-kept model switch), a blocking
 board park, a monitor park that runs deterministic stall detection, and

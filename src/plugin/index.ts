@@ -4374,6 +4374,73 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   });
 
   addAndRegister({
+    name: "swarm_prompt",
+    description:
+      "Revive/prompt a bound swarm member's existing host session (#316): sends `text` via session.prompt to the member's bound session (conversation and session id kept — the stopped-member revival path; a board post alone never wakes a stopped session). Coordinator, or the member that added the target (parentMember), only — mirroring swarm_kill authority. Killed members and unbound members (no session to prompt; use swarm_add resume) are refused. On success the member's registry state becomes working (best-effort receipt).",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        name: memberSchema("Member whose bound session is prompted."),
+        text: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_BOARD_TEXT_BYTES,
+          description: "Prompt text delivered to the bound session.",
+        },
+      },
+      required: ["runId", "name", "text"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "name", "text"]);
+        const runId = requireRunId(record);
+        const name = requireNonEmptyString(record, "name");
+        const text = requireNonEmptyString(record, "text");
+        if (new TextEncoder().encode(text).length > MAX_BOARD_TEXT_BYTES) {
+          throw new InputError(`text exceeds the ${MAX_BOARD_TEXT_BYTES}-byte cap`);
+        }
+        const runDir = runDirFor(ctx, runId);
+        const target = getMember(runDir, name);
+        if (target.state === "killed") {
+          throw new InputError(`swarm_prompt denied: member ${target.name} is killed`);
+        }
+        if (target.sessionID === null) {
+          throw new InputError(
+            `swarm_prompt denied: member ${target.name} is unbound (no session to prompt); create/resume it with swarm_add first`,
+          );
+        }
+        const callerMember = callerBoundMember(runDir, callCtx);
+        const authorized =
+          isCoordinatorAgent(callCtx) ||
+          (callerMember !== null && target.parentMember === callerMember.name);
+        if (!authorized) {
+          throw new InputError(
+            `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
+          );
+        }
+        const promptFn = requireHostSessionFn(ctx, "prompt");
+        try {
+          await promptFn({ sessionID: target.sessionID, text });
+        } catch (error) {
+          throw new InputError(
+            `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+          );
+        }
+        registerBoundSessionID(target.sessionID);
+        // Best-effort receipt: the prompt already landed, so a registry
+        // write failure never fails the revival (board/session are truth).
+        const receiptFailures: string[] = [];
+        bestEffortUpdateMember(runDir, target.name, { state: "working" }, receiptFailures);
+        void receiptFailures;
+        return jsonResult({ outcome: "prompted", name: target.name, sessionID: target.sessionID });
+      }),
+  });
+
+  addAndRegister({
     name: "swarm_model",
     description:
       "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
