@@ -27,3 +27,6 @@ xdescribe = "xdescribe"
 opencode = "opencode"
 sarif = "sarif"
 SARIF = "SARIF"
+
+[default.extend-identifiers]
+finalFroms = "finalFroms"

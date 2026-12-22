@@ -8,7 +8,8 @@
 Branch: `greenfield/clean-rebuild` (from `main` @ `ecb8432`)
 
 ### Toolchain (verbatim)
-```
+
+```text
 $ opencode --version
 opencode v2.6.6
 $ bun --version
@@ -25,14 +26,18 @@ $ gh auth status
 ```
 
 `~/.config/opencode/opencode.json` contains:
+
 ```json
 "experimental": { "todo": true, "subagent_depth": 2, "location_idle_timeout": "4 hours" }
 ```
+
 Also registers MCP server `rea` (`rea mcp` via bunx cache) — REA is available headless via MCP without `npx rea-agents setup`.
 
 ### Fresh agy vs installed agy
+
 Fresh download (prompt said "zip"; Linux release asset is tar.gz — recorded as-is):
-```
+
+```text
 URL: https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz
 sha256(tar.gz): 773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
   .scratch/agy-fresh/agy_cli_linux_x64.tar.gz
@@ -43,32 +48,39 @@ $ sha256sum .scratch/agy-fresh/antigravity /home/john/.local/bin/agy
 $ .scratch/agy-fresh/antigravity --version  ->  1.6.1
 $ cmp .scratch/agy-fresh/antigravity /home/john/.local/bin/agy -> IDENTICAL
 ```
+
 Installed binary `--help` lists subcommands: `acp, agent(s), agentview, changelog, conversations, install, login/logout, mcp, mic-serve, models, plugin(s), remote-control, server, update, usage` and print-mode flags (`--print/-p, --output-format text|json|stream-json, --input-format, --json-schema, --model, --effort none|low|medium|high|xhigh|max, --mode accept-edits|auto|plan, --sandbox, --dangerously-skip-permissions`).
 `agy models` (verbatim, truncated): gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-helium-*, gemini-4-hydrogen-*, gemini-pro-orchestrator(-neon), claude-opus-5-5-*, claude-sonnet-5-5-*.
 
 ### morluto/rea
-```
+
+```text
 $ git clone https://github.com/morluto/rea .scratch/rea
 $ git -C .scratch/rea rev-parse HEAD
 a90e564fc44998762247aed9d9cc8d7e35eeb6db
 ```
+
 README: MCP or terminal analysis; setup via `npx rea-agents setup` (already satisfied by rea MCP in opencode config).
 
 ### ~/.gemini/ layout (non-sensitive directory listing only, read-only)
-```
+
+```text
 ~/.gemini/{GEMINI.md, settings.json, config/, antigravity/, antigravity-cli/, extensions/, history/, skills/, tmp/, projects.json}
 ~/.gemini/antigravity-cli/{builtin/{contrib,plugins,skills}, brain/<uuid>/{scratch,.system_generated,.user_uploaded}, cache, conversations, daemon, knowledge, log, mcp, plugin_data, ...}
 ~/.gemini/antigravity-cli/builtin/plugins/swarm/ (+ sidecars/swarm_board/)
 ~/.gemini/antigravity-cli/builtin/skills/{native_swarm, agy-customizations, antigravity_guide, automation, conversations?, memory, run-workflow, swarm_*, ...}
 ~/.gemini/config/{plugins, projects, skills, GEMINI.md, config.json, hooks.json, mcp_config.json, import_manifest.json}
 ```
+
 Files named `antigravity-oauth-token`, `settings.json*`, `mcp_config.json*` exist and were NOT opened/copied/logged. `du`: antigravity-cli 8.2G (mostly brain/caches), config 796K, extensions 6.9M. Details via REA in M1 using paths only.
 
 ### Quarantine
+
 Moved to `legacy_quarantine/` (gitignored, toolchain-excluded): `plugins/ lib/ bin/ agents/ scripts/ tests/ postinstall.mjs docs/adr/ docs/{ARTIFACTS,GUARDRAILS,ADMIN-HARDENING,SIGNER-PROTOCOL,OPENCODE-COMPATIBILITY,AUDIT-REMEDIATION-2026-11}.md docs/re/antigravity-teamwork/`
 Added to `.gitignore`: `.scratch/`, `legacy_quarantine/`
 
 ### GitHub tracking issues
+
 - Epic: #105 `[Epic] Greenfield Rebuild of opencode-teamwork-v2`
 - M1: #106, M2: #107, M3: #108, M4: #109, M5: #110
 
@@ -81,6 +93,7 @@ Worker (a) first write truncated at §3, repaired (165 lines, END-OF-WORKER-A) r
 Team B (spike): `.scratch/spike/RESULTS.md` (399 lines). PROVEN on real opencode v2.6.6: flat + directory plugins auto-load; `{id,setup(ctx)}` (callable default fails, WARN only at `--log-level debug --print-logs`); `ctx.tool.transform` + `editor.add` → model called `spike_echo` → `SPIKE_ECHO:SPIKE_PING_106`; hooks tool.execute.before/after, session.prompt, permission.evaluate (fires subagent/shell/assert only), shell.create.before; `todo:false` 35→34 tools; depth-2 chain executed. Host default subagent_depth = 2 (binary `?? 2`), NOT 1. NOT proven: codemode:true, permission deny/ask, Effect form, V1 server().
 
 Synthesis: `docs/GROUND_TRUTH.md` written by coordinator from both. M1 #106 ready to close after commit.
+
 ## M2 — Greenfield architecture scaffold (#107, 2026-12-21)
 
 Design target: GROUND_TRUTH §11 simplest faithful port (one plugin, thin CLI, minimal agents,
@@ -88,6 +101,7 @@ XDG/local store, fail-closed guards, real-runtime E2E) — built as the smallest
 typechecks, lints, and tests green today. No legacy code read/copied (quarantine untouched).
 
 ### Decisions
+
 - **Layout**: `src/core/` (pure domain helpers), `src/plugin/` (OpenCode plugin entry),
   `src/cli/` (thin CLI), `agents/` (M3 fills coordinator/narrator/monitor/verifier per §4),
   `tests/unit/` + `tests/e2e/` (bun:test), `scripts/lint.mjs`. `src/core/index.ts` exports only
@@ -112,6 +126,7 @@ typechecks, lints, and tests green today. No legacy code read/copied (quarantine
   `test:unit` (`bun test tests/unit`), `test:e2e` (`bun test tests/e2e` — M2 asserts plugin
   load + `{id,setup}` shape only; M4 replaces with real-runtime E2E), `check` = typecheck+lint+test:unit.
 - `.gitignore`: added `coverage/` (`dist/`, `.scratch/`, `legacy_quarantine/` already present).
+
 ## M3 — Parallel implementation (commits 96d31e8 scaffold, 8ecb821)
 
 Three Depth-1 teams on disjoint paths + Depth-2 workers. `bun run check` exit 0: tsc clean, lint ok, 75 unit tests (core 51 incl. containment/wake/view-plan validation, plugin 12 fake-ctx, cli 12).
@@ -123,6 +138,7 @@ Team A E2E: `.scratch/spike`-proven layout replicated — `bun build` bundle at 
 Team B audit (`.scratch/sabotage/REPORT.md`): 2 HIGH, 9 MEDIUM, 4 LOW. Fixed at Depth 0 (a47e671): F2 `view_write` unknown-agent fail-open → denied; F4 token-substring allow → exact match (`worker-coordinator` rejected); F5 CLI `--member` author-filter → §4.1 wake filter; F11 plan title 4-8 words enforced. Remaining MEDIUMs documented, not fixed: F1 hook fail-open/mutation unverified on live host, F3 prompt-only role boundaries, F6 no-opts containment tail-only, F7 racy seq append, F8 semantic swallows, F9 monitor no mechanism, F10 silent zero-tool setup. +3 regression tests → 78 unit pass.
 
 Sabotage (disposable sibling worktree @8ecb821/a47e671, removed after): S1 remove `board_post.required` → unit fail `plugin.test.ts:124` (74/1); S2 neuter shell-deny → unit fail `plugin.test.ts:299` (74/1). E2E sabotage at Depth 0: S1 schema-only → E2E still 4/0 (execute re-validation + model supplies fields — correct robustness, recorded); `editor.namespace()` rename → E2E still 4/0 because `editor.add` `options.namespace` wins the effective id; options-namespace rename (8 tools) → E2E FAIL `expected completed tool_use for teamwork_run_create; observed tools: [{"tool":"teamwork-broken_run_create",…}]` 3 pass/1 fail exit 1. Clean HEAD re-verified: check 0 (78 tests), e2e 0 (4 pass).
+
 ## M5 — Quarantine deletion, docs & PR (branch greenfield/clean-rebuild)
 
 - `legacy_quarantine/` deleted (`rm -rf`); removed from `.gitignore` + `tsconfig.json` exclude.
@@ -134,6 +150,7 @@ Sabotage (disposable sibling worktree @8ecb821/a47e671, removed after): S1 remov
 ## #113 — Board identity: sender binding + wake-filter consistency (2026-12-21)
 
 Decision (chosen in-session over unauthenticated-declared and strict-always binding):
+
 - **board_post binding**: exact standing-role sessions (`coordinator`/`narrator`/`monitor`/`verifier`, case-insensitive from `callCtx.agent`) must post as themselves (`from` == role after trim/`@`-strip) or fail closed (`board_post denied: …`). Worker/generic/unknown/empty agents unconstrained — strict binding would break worker instance member names (`@alice` wake routing; host agent is `worker`) and default-agent flows (E2E scenario 1 root posts as `coordinator`). Integrity hygiene against confused-model authorship, NOT a security boundary: `board.jsonl` remains directly FS-writable by the same UID.
 - **plan_write gate**: exact `coordinator` only, fail-closed on unknown/empty (mirrors the view_write F2 fix; §8 coordinator artifact). The `tool.execute.before` hook now mirrors both gates best-effort.
 - **Wake conformance**: core `messagesFor`/`wakesMember` vs CLI `wakesCliMember` agreed on core-written boards except CLI mention normalization (stored `@alice` / ` alice ` mentions missed, text regex `@([A-Za-z0-9_-]+)` vs core `@([A-Za-z0-9][A-Za-z0-9_-]*)`). CLI now mirrors core normalization exactly (trim, strip one leading `@`, alphanumeric-start regex, empty-token guard) at a single boundary in `wakesCliMember`, with the author compared raw-lowercased like core `messagesFor` (CodeRabbit #117 follow-up: `from:"@alice"` is not an own post, `@@alice` stored mention wakes nobody). Conformance tests run one fixture through both paths (`alice` → seqs 1,2,3,7; `@name` wakes `name-1` but not `namex`).
@@ -142,6 +159,7 @@ Decision (chosen in-session over unauthenticated-declared and strict-always bind
 ## #112 — Leaf supervision: zero-artifact completion + follow-up re-wake (2026-12-22)
 
 **Reproduced on 0.1.0, mechanism named** (real opencode v2.6.6, `--agent coordinator`, bundled plugin from main; scratch probes under `/tmp/opencode/112-probe{,2}/`, summaries posted to issue #112):
+
 - **Probe 1 (scripted steps, pre-hardening prompt)**: seq1 `@lazyworker PROBE1` narration-only brief → worker spawn returned cleanly with **zero** lazyworker posts (`firstSpawnDone=false`, run exit 0) — a leaf can "complete" with no artifact, and only a board read distinguishes it from real completion. Coordinator posted PROBE2 (seq2) and spawned a **fresh** worker session; `board_wait` delivered the briefs and `@coordinator [done]` landed at seq3 (`finalDoneAfterProbe2=true`).
 - **Mechanism**: a board post alone resumes nothing — an ended spawn's session is gone, and no plugin/host wake channel for stopped sessions exists in the §9 contract (`board_wait` is a non-blocking read). Resumption = new host subagent session polling `board_wait`. The 1.x "`completed [no-artifact-progress]` + follow-up never resumed" failure therefore maps to coordinator-protocol defects — trusting session text, and expecting post-delivery — not a missing wake primitive to build.
 - **Probe 2 (unscripted, hardened `coordinator.md`)**: narration-only leaf posted nothing; coordinator said "Checking the board for any [done] post before concluding", read the board, and concluded `leafStatus:"incomplete"` (`finalFroms:["coordinator"]`) — no false done. Prompt-only enforcement remains (audit F3 class); the board-verification rule is what the model actually followed.
@@ -152,5 +170,23 @@ Decision (chosen in-session over unauthenticated-declared and strict-always bind
 `.github/workflows/host-drift.yml` (PRs #120 + #121, bot-assisted rounds verified locally): schedule (Mon 05:17 UTC) + `workflow_dispatch` only, never PRs. Probe job (`contents: read")` installs the latest GitHub-release CLI tarball — npm `opencode-ai@latest` is still the v1 line (1.19.6), verified 2026-12-22 — then runs a **no-model** smoke in an isolated HOME (`--standalone` required: the shared background service collides on the managed port, observed locally): plugin-load log must show `loading plugin … teamwork.js` AND no `failed to load plugin` line (sabotage-proven: a callable-default bundle logs the first, fails validation, exits 0), `debug agents --standalone` must list all five agents, plus `bun run check`. Outcomes: `ok` / `drift` (a check that ran failed) / `infra` (prerequisite failed — install/bundle/deps; distinct per #101, never filed as drift). Report job (`issues: write`, drift-only, concurrency-serialized) downloads diagnostics and opens/updates ONE marker-deduped issue.
 
 Proofs (verbatim diagnostics):
+
 - Green dispatch on main: run `50956985028` — `outcome: ok`, `opencode_version: opencode v2.6.6`, all five stages `success`, report skipped.
 - Red-loud sabotage dispatch (scratch branch `probe/sabotage-proof-114`, callable-default plugin, deleted after; main untouched): run `50957085330` — probe `failure`, diagnostics `outcome: drift`, `smoke: failure`, `unit: failure`; report job `success` filed issue **#122** "OpenCode host drift detected" with the marker + diagnostics (then closed as proof artifact).
+
+## #457/#479 — agy pin superseded: `93a2c733…` → `d44ab3fb…` (2026-12-22)
+
+Fix-time re-hash (read-only; `agy` not executed — live execution stays behind `.audit-traces/bin/trace-agy.*`):
+
+```text
+$ sha256sum /home/john/.local/bin/agy /home/john/.local/bin/agy.1797953600316158471.old
+d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab  /home/john/.local/bin/agy
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  /home/john/.local/bin/agy.1797953600316158471.old
+$ stat -c '%s %y %n' /home/john/.local/bin/agy /home/john/.local/bin/agy.1797953600316158471.old
+374969320 2026-12-22 10:33:23.138655057 -0500 /home/john/.local/bin/agy
+369959912 2026-12-19 15:46:45.103216522 -0500 /home/john/.local/bin/agy.1797953600316158471.old
+```
+
+- Matches #457/#479 verbatim (current sha/size/mtime; the preserved `.old` hashes exactly to the M0 pin, so the original pin was real and the installed binary has since silently auto-updated, +5009408 B). BuildIDs (`readelf -n`): current `92d7ed5faebbd7b7125ba013555e3948`, `.old` `c9ca673d44b101b86d710ad15df4d5da`.
+- Version: **1.6.2 is issue-reported only at fix time** — #479 trace-harness bundle stdout `1.6.2` on `d44ab3fb…`; #457 static `b'1.6.2\n'` @ `0x129e275f` (re-counted 1× at fix time, 0× in `.old`). `agy` was NOT executed for this update, so `1.6.2` is not independently re-verified here. The embedded changelog lags one release in both binaries (`.old` top `## 1.6.0`; current top `## 1.6.1` @ `0x9d014c5`) — a further reason the version string does not pin identity.
+- **Version string ≠ identity**: pin sha256 (+BuildID), never the label. GT §1 is updated to the current pin; GT §§2–7/§10 Run-1 binary-tied claims remain bound to the predecessor `93a2c733…` until re-proven on `d44ab3fb…`. The M0 block above is the dated 2026-12-21 record and is intentionally not rewritten — this entry supersedes its pin. No repo drift check covers `agy` (`.github/workflows/host-drift.yml` probes OpenCode only, per #457).
