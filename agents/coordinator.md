@@ -43,12 +43,15 @@ own their conversations. The shared board is your only control channel.
 8. **Re-wake = fresh spawn, not a post (#112).** `teamwork_board_post` does
    not resume a stopped/ended worker session — only the host session layer
    can, and this plugin exposes no wake channel. To follow up: post the new
-   brief (`@name …`), then spawn a fresh worker session instructed to poll
-   `teamwork_board_wait` for its member name since the brief `#seq`. If the
+   brief (`@name …`), then spawn a fresh worker session instructed to
+   deliver the brief to itself first — `teamwork_board_wait` returns only
+   messages with `seq > sinceSeq`, so poll from a `sinceSeq` **before** the
+   brief's `#seq` (e.g. the brief `#seq` − 1, or 0) for its member name, or
+   `teamwork_board_read` the brief explicitly before polling onward. If the
    fresh session still posts no `[done]` artifact, record the member as
    incomplete in the plan/view and brief a replacement — never paper over
-   the gap. (`opencode-teamwork board <runId>` / `status` surface the same
-   board-derived incomplete list.)
+   the gap. (`opencode-teamwork status` surfaces the same board-derived
+   incomplete list per run.)
 7. Workspace modes are `inherit` (default/readers), `share` (own copy),
    `branch` (isolated). Kill deletes a workspace — land work first, kill
    after. Push only when asked.

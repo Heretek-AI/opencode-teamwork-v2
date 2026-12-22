@@ -354,27 +354,40 @@ function statusMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "").toLowerCase();
 }
 
+/** Completion post per §4.1 protocol form: optional `@coordinator`, then `[done]` at text start. */
+function isDonePost(text: string): boolean {
+  return /^\s*(@coordinator\s+)?\[done\]/i.test(text);
+}
+
 /**
  * Briefed-but-unfinished members derived purely from board state (#112):
  * members @mentioned in coordinator posts (excluding @all/coordinator)
- * with no `[done]` post of their own. This is the honest
+ * whose latest brief has no following protocol `[done]` post (quoted
+ * markers and pre-brief completions do not count). This is the honest
  * completed-no-artifacts surface — board records carry no liveness
  * signal (monitor observation limit), so none is invented here.
  */
 export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
-  const briefed = new Set<string>();
-  const done = new Set<string>();
+  const briefSeq = new Map<string, number>();
+  const doneSeq = new Map<string, number>();
   for (const message of messages) {
     const author = statusMemberName(message.from);
     if (author === "coordinator") {
       for (const mention of message.mentions) {
         const name = statusMemberName(mention);
-        if (name !== "" && name !== "all" && name !== "coordinator") briefed.add(name);
+        if (name !== "" && name !== "all" && name !== "coordinator") {
+          briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
+        }
       }
     }
-    if (message.text.includes("[done]")) done.add(author);
+    if (isDonePost(message.text)) {
+      doneSeq.set(author, Math.max(doneSeq.get(author) ?? -1, message.seq));
+    }
   }
-  return [...briefed].filter((name) => !done.has(name)).sort((a, b) => a.localeCompare(b));
+  return [...briefSeq.entries()]
+    .filter(([name, seq]) => (doneSeq.get(name) ?? -1) < seq)
+    .map(([name]) => name)
+    .sort((a, b) => a.localeCompare(b));
 }
 
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
@@ -499,11 +512,20 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     return 0;
   }
   for (const s of summaries) {
-    const board = normalizeBoardMessages(
-      await core.readBoard(s.runId, { projectDir: projectDir ?? io.projectDir, env: io.env }),
-    );
-    const incomplete = incompleteMembers(board);
-    const incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+    // Per-run isolation (mirrors the listRuns enrichment catch): one
+    // unreadable board must not abort status for the remaining runs.
+    let incompleteText = "unknown";
+    try {
+      const board = normalizeBoardMessages(
+        await core.readBoard(s.runId, { projectDir: projectDir ?? io.projectDir, env: io.env }),
+      );
+      const incomplete = incompleteMembers(board);
+      incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+    } catch (error) {
+      io.stderr(
+        `error: cannot read board for ${s.runId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     io.stdout(
       `${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)} incomplete=${incompleteText}`,
     );

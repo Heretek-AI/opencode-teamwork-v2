@@ -313,6 +313,50 @@ describe("status incomplete derivation (#112)", () => {
     expect(incompleteMembers([])).toEqual([]);
   });
 
+  test("incompleteMembers: quoted [done] marker and pre-rebrief completion do not count (#112 CR)", () => {
+    const quoted = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "note: [done] is the marker, not yet", mentions: [] },
+    ]);
+    expect(incompleteMembers(quoted)).toEqual(["alice"]);
+
+    const rebriefed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] first landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(rebriefed)).toEqual(["alice"]);
+    const completed = normalizeBoardMessages([
+      ...[
+        { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+        { seq: 2, from: "alice", text: "@coordinator [done] first landed", mentions: ["coordinator"] },
+        { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+      ],
+      { seq: 4, from: "alice", text: "[done] follow-up landed", mentions: [] },
+    ]);
+    expect(incompleteMembers(completed)).toEqual([]);
+  });
+
+  test("status prints incomplete=unknown per run when its board is unreadable (#112 CR)", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [
+        { runId: "run-bad", createdAt: "2026-12-21T00:00:00.000Z", messages: 1 },
+        { runId: "run-good", createdAt: "2026-12-21T00:00:00.000Z", messages: 1 },
+      ],
+      readBoard: (runId) => {
+        if (runId === "run-bad") throw new Error("board io boom");
+        return [{ seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] }];
+      },
+    };
+    const parsed = captureIO({ core });
+    expect(await main(["status"], parsed.io)).toBe(0);
+    expect(parsed.out[0]).toContain("run-bad");
+    expect(parsed.out[0]).toContain("incomplete=unknown");
+    expect(parsed.out[1]).toContain("incomplete=parser");
+    expect(parsed.err.join("\n")).toContain("run-bad");
+  });
+
   test("status prints the board-derived incomplete= list", async () => {
     const core: CoreSeam = {
       createRun: () => ({}),
