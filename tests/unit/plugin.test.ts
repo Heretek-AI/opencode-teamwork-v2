@@ -579,7 +579,7 @@ describe("fail-closed input validation", () => {
   });
 });
 
-describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
+describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => {
   test("permission.evaluate denies shell for narrator/monitor only", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
@@ -613,7 +613,7 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
       expect(() => handler(frozen)).not.toThrow();
     });
     expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
-    expect(lines.join("\n")).toContain("never proven on the live host");
+    expect(lines.join("\n")).toContain("this denial may not be enforced");
   });
 
   test("tool.execute.before denies view_write from non-narrator/coordinator agents only", () => {

@@ -37,5 +37,8 @@ bun run test:e2e   # real-runtime tests (tests/e2e/runtime.test.ts; bundled plug
 E2E quirks: `plugin list` truncates on first background contact with a fresh
 cwd (poll), `--format json` streams root-session parts only, and effective
 tool ids come from `editor.add` `options.namespace` (not `editor.namespace()`).
-Known unverified: permission-hook deny mutation on live host, codemode:true
-exposure. See `docs/NOTES.md` M4 audit (F1–F16) before claiming enforcement.
+Known: permission-hook deny split-proven on the live host (GROUND_TRUTH §9
+Tier B1 probe 2026-12-22 — `permission.evaluate` enforced,
+`tool.execute.before` mutation not honored, tool-body gates enforce
+there); still unverified: codemode:true exposure. See `docs/NOTES.md` M4
+audit (F1–F16) before claiming enforcement.
