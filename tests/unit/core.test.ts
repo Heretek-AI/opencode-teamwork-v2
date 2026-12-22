@@ -1250,6 +1250,22 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
     expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
   });
 
+  test("fresh garbage lock is reclaimed by a writer after the grace window, not at the 10s deadline (#435)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    // Exact Wave-2 repro shape: unparsable token at the real lock path,
+    // written moments before the writer runs.
+    writeFileSync(lockPath, "garbage-no-pid");
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
   test("aged garbage locks are recoverable like empty locks (#302/#435)", () => {
     for (const garbage of ["garbage-no-pid", "12345", "999999:zz", "  \n"]) {
       const { xdg, project } = makeTemp();
