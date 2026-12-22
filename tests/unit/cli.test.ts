@@ -6,11 +6,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   collectDoctorInfo,
@@ -1365,6 +1366,224 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     expect(gone.out.some((l) => l.startsWith("plugin: none found"))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("plugin searched:") && l.includes(missing))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+  });
+});
+
+describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
+  const baseInfo = (patch: Partial<DoctorInfo> = {}): DoctorInfo => ({
+    opencode: "opencode v2.6.6",
+    bun: "1.4.4",
+    node: "v26.15.1",
+    configPath: "/home/x/.config/opencode/opencode.json",
+    configFound: true,
+    configError: null,
+    experimental: { todo: true, subagentDepth: 2 },
+    ...patch,
+  });
+
+  test("#354 doctor WARNs on non-baseline opencode and missing/old bun, clean at baseline", () => {
+    const ancient = doctorLines(
+      baseInfo({ opencodeProbe: { status: "ok", version: "opencode v1.0.0-ancient" } }),
+    );
+    expect(ancient.some((l) => l.startsWith("WARN: opencode version") && l.includes("1.0.0") && l.includes("2.6.6"))).toBe(true);
+
+    const newer = doctorLines(baseInfo({ opencodeProbe: { status: "ok", version: "opencode v9.9.9" } }));
+    expect(newer.some((l) => l.startsWith("WARN: opencode version"))).toBe(true);
+
+    const bunMissing = doctorLines(baseInfo({ bun: "not found" }));
+    expect(bunMissing.some((l) => l.startsWith("WARN: bun") && l.includes("1.4.4"))).toBe(true);
+
+    const bunOld = doctorLines(baseInfo({ bun: "1.3.9" }));
+    expect(bunOld.some((l) => l.startsWith("WARN: bun") && l.includes("1.3.9") && l.includes(">=1.4.4"))).toBe(true);
+
+    const clean = doctorLines(baseInfo());
+    expect(clean.some((l) => l.startsWith("WARN: bun") || l.startsWith("WARN: opencode version"))).toBe(false);
+  });
+
+  test("#349 doctor finds directory-form plugin installs (project + global) and flags syntax-broken flat files", async () => {
+    const probeVersion = () => "opencode v2.6.6" as const;
+    // Project dir-form only: <proj>/.opencode/plugins/teamwork/index.js
+    const projDir = mkdtempSync(join(tmpdir(), "tw-p3-dirform-"));
+    const dirPlugin = join(projDir, ".opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(projDir, ".opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(dirPlugin, "export default {};\n");
+    const missingConfig = join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json");
+    const projCap = captureIO({ probeVersion, configPath: missingConfig, projectDir: projDir });
+    expect(await main(["doctor"], projCap.io)).toBe(0);
+    expect(projCap.out.some((l) => l.startsWith("plugin:") && l.includes(dirPlugin) && l.includes("(found)"))).toBe(true);
+    expect(projCap.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(false);
+
+    // Global dir-form only: <configDir>/opencode/plugins/teamwork/index.js
+    const cfgBase = mkdtempSync(join(tmpdir(), "tw-p3-gcfg-"));
+    const globalConfig = join(cfgBase, "opencode", "opencode.json");
+    const globalDirPlugin = join(cfgBase, "opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(cfgBase, "opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(globalDirPlugin, "export default {};\n");
+    const emptyProj = mkdtempSync(join(tmpdir(), "tw-p3-proj-"));
+    const globCap = captureIO({ probeVersion, configPath: globalConfig, projectDir: emptyProj });
+    expect(await main(["doctor"], globCap.io)).toBe(0);
+    expect(globCap.out.some((l) => l.startsWith("plugin:") && l.includes(globalDirPlugin) && l.includes("(found)"))).toBe(true);
+
+    // Syntax-broken flat file must not read clean "(found)" (#437 regression pin).
+    const broken = join(emptyProj, ".opencode", "plugins", "teamwork.js");
+    mkdirSync(join(emptyProj, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(broken, "export const = broken !!!\n");
+    const brokenCap = captureIO({ probeVersion, configPath: missingConfig, projectDir: emptyProj });
+    expect(await main(["doctor"], brokenCap.io)).toBe(0);
+    expect(brokenCap.out.some((l) => l.includes("(invalid:") && l.includes("does not parse"))).toBe(true);
+    expect(brokenCap.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+  });
+
+  test("#328 opencodeConfigPath treats empty/blank/relative XDG_CONFIG_HOME as unset (never cwd-relative)", () => {
+    const fallback = join(homedir(), ".config", "opencode", "opencode.json");
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "" })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "   " })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "relative/cfg" })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "/abs/cfg-base" })).toBe(join("/abs/cfg-base", "opencode", "opencode.json"));
+    const info = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      env: { ...process.env, XDG_CONFIG_HOME: "" },
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.configPath).toBe(fallback);
+  });
+
+  test("#386 malformed-config tokens never echo (collect + doctorLines redaction, bounded)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-p3-secret-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "SECRET_MARKER_9f27_do_not_leak");
+    const info = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.configError).not.toContain("SECRET_MARKER_9f27_do_not_leak");
+    const lines = doctorLines(info);
+    expect(lines.join("\n")).not.toContain("SECRET_MARKER_9f27_do_not_leak");
+    expect(lines.some((l) => l.startsWith("config error:") && l.includes("invalid JSON"))).toBe(true);
+
+    const manual = doctorLines(
+      baseInfo({ configError: 'JSON Parse error: Unexpected identifier "SECRET_MANUAL_TOKEN"' }),
+    );
+    expect(manual.join("\n")).not.toContain("SECRET_MANUAL_TOKEN");
+    expect(manual.some((l) => l.includes("invalid JSON"))).toBe(true);
+  });
+
+  test("#387 probe display echoes are bounded and the default doctor probe spawns an absolute opencode path", () => {
+    const long = "x".repeat(5000);
+    const lines = doctorLines(
+      baseInfo({
+        opencodeProbe: { status: "unparsed", output: long },
+        configError: null,
+      }),
+    );
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThan(700);
+    const failedLines = doctorLines(
+      baseInfo({ opencodeProbe: { status: "failed", exitCode: 3, stderrFirstLine: long } }),
+    );
+    expect(Math.max(...failedLines.map((l) => l.length))).toBeLessThan(700);
+
+    const fakeBin = mkdtempSync(join(tmpdir(), "tw-p3-fakebin-"));
+    const marker = join(fakeBin, "argv0.txt");
+    writeFileSync(
+      join(fakeBin, "opencode"),
+      `#!/bin/sh\nprintf '%s' "$0" > "${marker}"\necho 'opencode v2.6.6'\n`,
+    );
+    chmodSync(join(fakeBin, "opencode"), 0o755);
+    const info = collectDoctorInfo({
+      env: { ...process.env, PATH: `${fakeBin}:${process.env["PATH"] ?? ""}` },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.opencodeProbe?.status).toBe("ok");
+    expect(readFileSync(marker, "utf8")).toBe(realpathSync(join(fakeBin, "opencode")));
+  });
+
+  test("#443 doctor resolves 0 even when the stdout sink throws on every write", async () => {
+    const code = await main(["doctor"], {
+      stdout: () => {
+        throw new Error("EPIPE sink boom");
+      },
+      stderr: () => {},
+      probeVersion: () => "opencode v2.6.6",
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(code).toBe(0);
+  });
+
+  test("#447 doctor probes git (WARN when missing) and store writability (WARN when read-only), still exit 0", async () => {
+    // Git missing via command-aware injected probe.
+    const noGit = captureIO({
+      probeVersion: ((command: string) =>
+        command === "git" ? { status: "not_found" } : "opencode v2.6.6") as NonNullable<CliIO["probeVersion"]>,
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+    });
+    expect(await main(["doctor"], noGit.io)).toBe(0);
+    expect(noGit.out.some((l) => l.startsWith("git:"))).toBe(true);
+    expect(noGit.out.some((l) => l.startsWith("WARN: git"))).toBe(true);
+
+    // Git missing via default resolution with an empty PATH (no injected probe).
+    const defaultInfo = collectDoctorInfo({
+      env: { PATH: "" },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(defaultInfo.gitProbe).toEqual({ status: "not_found" });
+
+    // Read-only XDG data home -> store WARN; writable home -> store line, no WARN.
+    const xdg = mkdtempSync(join(tmpdir(), "tw-p3-xdg-"));
+    chmodSync(xdg, 0o555);
+    try {
+      const ro = collectDoctorInfo({
+        probeVersion: () => "opencode v2.6.6",
+        env: { ...process.env, XDG_DATA_HOME: xdg },
+        configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+        projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+        pluginPath: PLUGIN_PATH,
+      });
+      expect(ro.storeWritable).toBe(false);
+      const roLines = doctorLines(ro);
+      expect(roLines.some((l) => l.startsWith("store:") && l.includes("not writable"))).toBe(true);
+      expect(roLines.some((l) => l.startsWith("WARN: store"))).toBe(true);
+    } finally {
+      chmodSync(xdg, 0o755);
+    }
+    const okInfo = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      env: { ...process.env, XDG_DATA_HOME: xdg },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(okInfo.storeWritable).toBe(true);
+    expect(doctorLines(okInfo).some((l) => l.startsWith("WARN: store"))).toBe(false);
+  });
+
+  test("#439 status counts a throwing boardLockStatus toward unhealthy exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-p3-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [{ runId: "run-439", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      listRunsDetailed: () => ({
+        runs: [{ runId: "run-439", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+        corrupt: [],
+      }),
+      readBoard: () => [],
+      boardLockStatus: () => {
+        throw new Error("lock io fault");
+      },
+    };
+    const { io, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(err.some((l) => l.startsWith("WARN: cannot check board lock for run-439"))).toBe(true);
   });
 });
 
