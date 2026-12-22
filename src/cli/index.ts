@@ -44,6 +44,7 @@
  */
 import { spawnSync } from "node:child_process";
 import {
+  accessSync,
   closeSync,
   constants as fsConstants,
   existsSync,
@@ -51,10 +52,11 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -63,6 +65,7 @@ import {
   isValidRunId,
   messagesFor,
   wakesMember,
+  storeRootPath,
   VERSION,
 } from "../core/index.js";
 
@@ -127,7 +130,12 @@ export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
 export type EnvMap = Record<string, string | undefined>;
 
 export function opencodeConfigPath(env: EnvMap = process.env): string {
-  const base = env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config");
+  // #328: empty/blank XDG_CONFIG_HOME means unset (core's #319 rule for the
+  // data home), and a relative value must never resolve against cwd — both
+  // fall back to ~/.config instead of reading a stray ./opencode/ config.
+  const raw = env["XDG_CONFIG_HOME"];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const base = trimmed !== "" && isAbsolute(trimmed) ? trimmed : join(homedir(), ".config");
   return join(base, "opencode", "opencode.json");
 }
 
@@ -178,6 +186,16 @@ export interface DoctorInfo {
   pluginInvalidReason?: string;
   /** process.cwd() failure message (deleted cwd, #145); project checks degrade to WARN. */
   cwdError?: string | null;
+  /** Git probe outcome (#447), discriminated like the opencode probe. */
+  gitProbe?: VersionProbeResult;
+  /** Display form of the git probe (mirrors `opencode`), when available. */
+  git?: string;
+  /** Store root probed for writability (#447); absent when not probed. */
+  storePath?: string;
+  /** Whether the store root (or its nearest existing ancestor) is writable. */
+  storeWritable?: boolean;
+  /** Why the store probe failed (unwritable, bad XDG, ...), if it did. */
+  storeError?: string | null;
 }
 
 /**
@@ -206,6 +224,40 @@ function isVersionLine(line: string): boolean {
 
 function firstLine(text: string): string {
   return text.split("\n")[0]?.trim() ?? "";
+}
+
+/** Verified host baseline (README/GROUND_TRUTH §9) and the bun engines floor (package.json). */
+export const VERIFIED_OPENCODE_VERSION = "2.6.6";
+export const MINIMUM_BUN_VERSION = "1.4.4";
+
+function parseVersionTriple(text: string): readonly [number, number, number] | null {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(text);
+  if (match === null) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function isVersionAtLeast(text: string, floor: readonly [number, number, number]): boolean {
+  const triple = parseVersionTriple(text);
+  if (triple === null) return false;
+  for (let i = 0; i < 3; i += 1) {
+    const got = triple[i] ?? 0;
+    const want = floor[i] ?? 0;
+    if (got !== want) return got > want;
+  }
+  return true;
+}
+
+/**
+ * #386: a JSON parser error quotes a snippet of the input (Bun:
+ * `Unexpected identifier "SECRET…"`), and doctor output is pasted into
+ * issues/logs — never echo parser text. Recognizable parser messages
+ * collapse to a generic "invalid JSON"; everything else is bounded-echoed.
+ */
+function safeConfigErrorText(error: string): string {
+  if (/JSON Parse error|Unexpected (identifier|token|string|number|character)|SyntaxError/i.test(error)) {
+    return "invalid JSON";
+  }
+  return boundedEcho(error);
 }
 
 /** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
@@ -240,28 +292,35 @@ export function normalizeProbeResult(raw: unknown): VersionProbeResult {
   return { status: "unparsed", output: "" };
 }
 
-function probeDisplayLine(probe: VersionProbeResult): string {
+function probeDisplayLine(probe: VersionProbeResult, label = "opencode"): string {
+  // #387: every interpolated fragment is bounded-echoed — an injected or
+  // trojan-shaped probe must not flood/corrupt pasted doctor output.
   switch (probe.status) {
     case "ok":
-      return `opencode: ${probe.version}`;
+      return `${label}: ${boundedEcho(probe.version)}`;
     case "not_found":
-      return "opencode: not found";
+      return `${label}: not found`;
     case "failed":
-      return `opencode: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${probe.stderrFirstLine}` : ""}`;
+      return `${label}: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${boundedEcho(probe.stderrFirstLine)}` : ""}`;
     case "timeout":
-      return "opencode: timeout (version probe exceeded its time budget)";
+      return `${label}: timeout (version probe exceeded its time budget)`;
     case "signal":
-      return `opencode: terminated by signal ${probe.signal}`;
+      return `${label}: terminated by signal ${boundedEcho(probe.signal)}`;
     case "unparsed":
-      return `opencode: unparsed version output: ${probe.output !== "" ? probe.output : "(empty)"}`;
+      return `${label}: unparsed version output: ${probe.output !== "" ? boundedEcho(probe.output) : "(empty)"}`;
   }
 }
 
 export function doctorLines(info: DoctorInfo): string[] {
   const lines = [
-    info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${info.opencode}`,
-    `bun: ${info.bun}`,
-    `node: ${info.node}`,
+    info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
+    `bun: ${boundedEcho(info.bun)}`,
+    `node: ${boundedEcho(info.node)}`,
+    ...(info.gitProbe !== undefined
+      ? [probeDisplayLine(info.gitProbe, "git")]
+      : info.git !== undefined
+        ? [`git: ${boundedEcho(info.git)}`]
+        : []),
     `config: ${info.configPath} (${info.configFound ? "found" : "not found"})`,
   ];
   if (info.projectConfigPath !== undefined) {
@@ -271,10 +330,10 @@ export function doctorLines(info: DoctorInfo): string[] {
   }
   lines.push(
     ...(info.configError !== null && info.configError !== undefined
-      ? [`config error: ${info.configError}`]
+      ? [`config error: ${safeConfigErrorText(info.configError)}`]
       : []),
     ...(info.projectConfigError !== null && info.projectConfigError !== undefined
-      ? [`project config error: ${boundedEcho(info.projectConfigError)}`]
+      ? [`project config error: ${safeConfigErrorText(info.projectConfigError)}`]
       : []),
     `experimental.todo: ${String(info.experimental.todo)}`,
     `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
@@ -293,6 +352,11 @@ export function doctorLines(info: DoctorInfo): string[] {
   }
   if (searched !== undefined) {
     lines.push(`plugin searched: ${searched.join("; ")}`);
+  }
+  if (info.storePath !== undefined || (info.storeError !== null && info.storeError !== undefined) || info.storeWritable !== undefined) {
+    lines.push(
+      `store: ${info.storePath !== undefined ? boundedEcho(info.storePath) : "(unavailable)"} (${info.storeWritable === true ? "writable" : "not writable"})`,
+    );
   }
   // doctor never fails the process (§11: diagnostics only); problems are WARN lines.
   if (info.cwdError !== null && info.cwdError !== undefined && info.cwdError !== "") {
@@ -320,12 +384,68 @@ export function doctorLines(info: DoctorInfo): string[] {
   } else if (info.opencode === "not found") {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
+  // #354: a version-shaped answer is not enough — name a host that is not
+  // the verified v2.6.6 baseline, and a missing/too-old bun (engines floor).
+  const opencodeVersionText =
+    probe?.status === "ok" ? probe.version : probe === undefined && info.opencode !== "not found" ? info.opencode : undefined;
+  if (opencodeVersionText !== undefined) {
+    const triple = parseVersionTriple(opencodeVersionText);
+    const baseline = parseVersionTriple(VERIFIED_OPENCODE_VERSION);
+    const matchesBaseline =
+      triple !== null &&
+      baseline !== null &&
+      triple[0] === baseline[0] &&
+      triple[1] === baseline[1] &&
+      triple[2] === baseline[2];
+    if (!matchesBaseline) {
+      lines.push(
+        `WARN: opencode version ${boundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
+      );
+    }
+  }
+  if (info.bun === "not found" || info.bun.trim() === "") {
+    lines.push(`WARN: bun not found (requires bun >=${MINIMUM_BUN_VERSION} per package engines; doctor still exits 0)`);
+  } else if (!isVersionAtLeast(info.bun, [1, 4, 4])) {
+    lines.push(
+      `WARN: bun version ${boundedEcho(info.bun)} is below the required >=${MINIMUM_BUN_VERSION} (package.json engines floor; doctor still exits 0)`,
+    );
+  }
+  // #447: git + store breakage are primary failure modes for pin/workspaces
+  // and the run store — surface them instead of masking behind exit 0.
+  const gitProbe = info.gitProbe;
+  if (gitProbe !== undefined) {
+    if (gitProbe.status === "not_found") {
+      lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
+    } else if (gitProbe.status === "failed") {
+      lines.push(
+        `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${gitProbe.stderrFirstLine !== "" ? `: ${boundedEcho(gitProbe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
+      );
+    } else if (gitProbe.status === "timeout") {
+      lines.push("WARN: git --version timed out (doctor still exits 0)");
+    } else if (gitProbe.status === "signal") {
+      lines.push(`WARN: git --version terminated by signal ${boundedEcho(gitProbe.signal)} (doctor still exits 0)`);
+    } else if (gitProbe.status === "unparsed") {
+      lines.push(
+        `WARN: git --version output is not a recognizable version: ${gitProbe.output !== "" ? boundedEcho(gitProbe.output) : "(empty)"} (doctor still exits 0)`,
+      );
+    }
+  } else if (info.git === "not found") {
+    lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
+  }
+  if (info.storeWritable === false) {
+    const storeText = info.storePath !== undefined ? ` at ${boundedEcho(info.storePath)}` : "";
+    const reasonText =
+      info.storeError !== null && info.storeError !== undefined && info.storeError !== ""
+        ? `: ${boundedEcho(info.storeError)}`
+        : "";
+    lines.push(`WARN: store${storeText} is not writable${reasonText} (doctor still exits 0)`);
+  }
   if (info.configError !== null && info.configError !== undefined) {
-    lines.push(`WARN: opencode config error at ${info.configPath}: ${boundedEcho(info.configError)} (doctor still exits 0)`);
+    lines.push(`WARN: opencode config error at ${info.configPath}: ${safeConfigErrorText(info.configError)} (doctor still exits 0)`);
   }
   if (info.projectConfigError !== null && info.projectConfigError !== undefined && info.projectConfigPath !== undefined) {
     lines.push(
-      `WARN: project opencode config error at ${info.projectConfigPath}: ${boundedEcho(info.projectConfigError)} (doctor still exits 0)`,
+      `WARN: project opencode config error at ${info.projectConfigPath}: ${safeConfigErrorText(info.projectConfigError)} (doctor still exits 0)`,
     );
   }
   const anyConfigFound = info.configFound || info.projectConfigFound === true;
@@ -842,7 +962,24 @@ function readConfigFile(path: string): ConfigRead {
     } else if (!fdStats.isFile()) {
       result = { found: true, error: "config path is not a regular file", experimental: unknown, present: {} };
     } else {
-      const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+      // #386: never propagate the raw parser message — V8/Bun JSON errors
+      // quote the offending input token, which must not echo into doctor
+      // output (routinely pasted into issues/logs). Inner catch only: read
+      // errors from the fd still surface via the outer catch below.
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(fd, "utf8"));
+      } catch {
+        result = { found: true, error: "invalid JSON", experimental: unknown, present: {} };
+        try {
+          closeSync(fd);
+        } catch (closeError) {
+          if (result.error === null) {
+            result = { found: true, error: errorMessageOf(closeError), experimental: unknown, present: {} };
+          }
+        }
+        return result;
+      }
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         result = { found: true, error: "config root is not an object", experimental: unknown, present: {} };
       } else {
@@ -934,6 +1071,86 @@ function checkPluginCandidate(path: string): PluginCheck {
   return { state: "ok", path };
 }
 
+/**
+ * Resolve a bare probe binary (`opencode`/`git`) to an absolute,
+ * canonicalized, exec-bit-verified path (#387 doctor-side leg, mirroring
+ * core's git discipline): searches only absolute PATH entries from the
+ * doctor env and spawns the resolved path, never the bare name. NOTE the
+ * seam: core has no exported resolver yet and misc-core owns the
+ * spawn-resolution rewrite (#445/#347/#452) — this call-site resolution
+ * is the doctor-side fix and should be superseded when core exports one.
+ * `defaultVersionProbe` itself is unchanged (its spawn mechanics are
+ * #452's seam).
+ */
+function resolveExecutableOnPath(name: string, env: EnvMap): string | null {
+  const pathEnv = env["PATH"];
+  if (pathEnv === undefined || pathEnv === "") return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    const candidate = join(dir, name);
+    try {
+      const resolved = realpathSync.native(candidate);
+      const stats = lstatSync(resolved);
+      if (!stats.isFile() || stats.isSymbolicLink()) continue;
+      if ((stats.mode & 0o111) === 0) continue;
+      return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+interface StoreProbe {
+  storePath?: string;
+  storeWritable: boolean;
+  storeError: string | null;
+}
+
+/**
+ * Store writability probe (#447): resolve the store root exactly as core
+ * does (`storeRootPath`, so a relative/blank XDG value gets core's
+ * verdict), then check write+execute access on the root or its nearest
+ * existing ancestor — without creating anything (doctor is read-only).
+ */
+function probeStoreWritable(env: EnvMap): StoreProbe {
+  let storePath: string;
+  try {
+    const xdg = env["XDG_DATA_HOME"];
+    storePath =
+      typeof xdg === "string" && xdg.trim() !== "" ? storeRootPath({ xdgDataHome: xdg }) : storeRootPath();
+  } catch (error) {
+    return { storeWritable: false, storeError: errorMessageOf(error) };
+  }
+  let candidate = storePath;
+  for (;;) {
+    let stats;
+    try {
+      stats = statSync(candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        const parent = dirname(candidate);
+        if (parent === candidate) {
+          return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+        }
+        candidate = parent;
+        continue;
+      }
+      return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+    }
+    if (!stats.isDirectory()) {
+      return { storePath, storeWritable: false, storeError: "store path exists but is not a directory" };
+    }
+    try {
+      accessSync(candidate, fsConstants.W_OK | fsConstants.X_OK);
+      return { storePath, storeWritable: true, storeError: null };
+    } catch (error) {
+      return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+    }
+  }
+}
+
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const env = io.env ?? process.env;
   const configPath = io.configPath ?? opencodeConfigPath(env);
@@ -970,32 +1187,55 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   }
 
   const probeFn = io.probeVersion ?? defaultVersionProbe;
-  let opencodeProbe: VersionProbeResult;
-  try {
-    opencodeProbe = normalizeProbeResult(probeFn("opencode", ["--version"]));
-  } catch (error) {
-    const message = errorMessageOf(error);
-    opencodeProbe = message.includes("ENOENT")
-      ? { status: "not_found" }
-      : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
-  }
+  // #387: the default (real-spawn) path resolves bare names to absolute
+  // paths against the doctor env first; an injected probeVersion is a
+  // test seam (no spawn) and keeps receiving the bare command name.
+  const runProbe = (name: string): VersionProbeResult => {
+    const binary = io.probeVersion !== undefined ? name : resolveExecutableOnPath(name, env);
+    if (binary === null) return { status: "not_found" };
+    try {
+      return normalizeProbeResult(probeFn(binary, ["--version"]));
+    } catch (error) {
+      const message = errorMessageOf(error);
+      return message.includes("ENOENT")
+        ? { status: "not_found" }
+        : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+    }
+  };
+  const opencodeProbe = runProbe("opencode");
+  const gitProbe = runProbe("git");
   const opencode =
     opencodeProbe.status === "ok"
       ? opencodeProbe.version
       : opencodeProbe.status === "not_found"
         ? "not found"
         : probeDisplayLine(opencodeProbe).slice("opencode: ".length);
+  const git =
+    gitProbe.status === "ok"
+      ? gitProbe.version
+      : gitProbe.status === "not_found"
+        ? "not found"
+        : probeDisplayLine(gitProbe, "git").slice("git: ".length);
+  const store = probeStoreWritable(env);
 
-  // Plugin locations (#142): the installed locations from README setup —
-  // <project>/.opencode/plugins/teamwork.js, then the global config plugins
-  // dir — not the package's own source tree. An explicitly injected
-  // pluginPath replaces the search list (test seam, legacy behavior).
+  // Plugin locations (#142/#349): the installed locations from README
+  // setup — <project>/.opencode/plugins/teamwork.js AND the host-valid
+  // directory form <...>/plugins/teamwork/index.js (GROUND_TRUTH §9
+  // discovery), then the same pair under the global config plugins dir —
+  // not the package's own source tree. An explicitly injected pluginPath
+  // replaces the search list (test seam, legacy behavior).
   const pluginLocations: string[] =
     io.pluginPath !== undefined
       ? [io.pluginPath]
       : [
-          ...(projectDir !== undefined ? [join(projectDir, ".opencode", "plugins", "teamwork.js")] : []),
+          ...(projectDir !== undefined
+            ? [
+                join(projectDir, ".opencode", "plugins", "teamwork.js"),
+                join(projectDir, ".opencode", "plugins", "teamwork", "index.js"),
+              ]
+            : []),
           join(dirname(configPath), "plugins", "teamwork.js"),
+          join(dirname(configPath), "plugins", "teamwork", "index.js"),
         ];
   let pluginPath: string | undefined;
   let pluginFound = false;
@@ -1017,6 +1257,11 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   return {
     opencode,
     opencodeProbe,
+    gitProbe,
+    git,
+    ...(store.storePath !== undefined ? { storePath: store.storePath } : {}),
+    storeWritable: store.storeWritable,
+    storeError: store.storeError,
     bun: io.bunVersion ?? bunVersion(),
     node: io.nodeVersion ?? process.version,
     configPath,
@@ -1597,6 +1842,19 @@ function explicitProjectError(io: ResolvedIO, flagProject: string | undefined): 
   return undefined;
 }
 
+/**
+ * #443: doctor's "always exits 0" guarantee must survive a throwing output
+ * sink (EPIPE / closed host stdout): a broken sink loses the diagnostics,
+ * but the write failure itself must never escape as a throw/rejection.
+ */
+function writeDoctorLine(io: ResolvedIO, line: string): void {
+  try {
+    io.stdout(line);
+  } catch {
+    return;
+  }
+}
+
 function runDoctor(io: ResolvedIO): number {
   // Diagnostics only: doctor exits 0 always; every failure degrades to WARN (#145).
   try {
@@ -1606,9 +1864,10 @@ function runDoctor(io: ResolvedIO): number {
       ...(io.projectDir !== undefined ? { projectDir: io.projectDir } : {}),
       ...(io.cwdError !== undefined ? { cwdError: io.cwdError } : {}),
     };
-    for (const line of doctorLines(collectDoctorInfo(infoIo))) io.stdout(line);
+    for (const line of doctorLines(collectDoctorInfo(infoIo))) writeDoctorLine(io, line);
   } catch (error) {
-    io.stdout(
+    writeDoctorLine(
+      io,
       `WARN: doctor failed to collect diagnostics: ${errorMessageOf(error)} (doctor still exits 0)`,
     );
   }
@@ -1727,6 +1986,9 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
           io.stderr(`WARN: unknown board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
         }
       } catch (error) {
+        // #439: an unverified lock check is unhealthy, exactly like the
+        // stale/unknown branches above — never report healthy on a WARN.
+        unhealthy = true;
         io.stderr(`WARN: cannot check board lock for ${s.runId}: ${errorMessageOf(error)}`);
       }
     }
@@ -2386,7 +2648,12 @@ export async function main(
       (isHelpToken(rest[0]) || (command === "run" && rest[0] === "create" && isHelpToken(rest[1]))));
   try {
     if (helpRequested) {
-      for (const line of HELP_LINES) io.stdout(line);
+      // `doctor --help` is a doctor invocation: keep the #443 sink guard.
+      if (command === "doctor") {
+        for (const line of HELP_LINES) writeDoctorLine(io, line);
+      } else {
+        for (const line of HELP_LINES) io.stdout(line);
+      }
       return 0;
     }
     if (command === "--version") {
@@ -2405,9 +2672,10 @@ export async function main(
     if (command === "tiers") return await runTiers(rest, io);
     return usageExit(io);
   } catch (error) {
-    // Doctor failures degrade to WARN + exit 0, never a stack trace (#145).
+    // Doctor failures degrade to WARN + exit 0, never a stack trace (#145);
+    // the WARN write itself is sink-guarded (#443) — never write it raw.
     if (command === "doctor") {
-      io.stdout(`WARN: doctor failed: ${errorMessageOf(error)} (doctor still exits 0)`);
+      writeDoctorLine(io, `WARN: doctor failed: ${errorMessageOf(error)} (doctor still exits 0)`);
       return 0;
     }
     io.stderr(`ERROR: ${errorMessageOf(error)}`);
