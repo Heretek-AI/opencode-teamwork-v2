@@ -354,27 +354,34 @@ function findGitOnPath(): string | null {
 }
 
 /**
- * Ambient git-location variables that, when inherited, silently redirect
- * every git invocation at the CALLER's repository regardless of `cwd`
- * (observed live: `git push` hook env exports GIT_DIR/GIT_WORK_TREE for
- * the pushing repo, which once made this module's own test-suite temp
- * repos resolve to the outer checkout). Stripped from every core git
- * spawn; callers pass explicit `-C`/cwd instead. Not stripped:
- * GIT_CONFIG_* / GIT_AUTHOR_* etc. (identity/config still inherit).
+ * Env allowlist for core git spawns (#317): a core spawn inherits ONLY
+ * the variables git needs to locate its subcommands/helpers. Everything
+ * else is dropped, so ambient host env can neither redirect a core
+ * invocation at another repository nor supply config that executes code
+ * through a routine pin/survey/workspace op. Dropped families include:
+ * the location vars this list replaced (GIT_DIR/GIT_WORK_TREE/
+ * GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES/
+ * GIT_COMMON_DIR/GIT_NAMESPACE — observed live via `git push` hook env
+ * redirecting git at the OUTER repo regardless of cwd); the config-exec
+ * family (GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_COUNT with
+ * per-key GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n pairs, GIT_CONFIG_PARAMETERS) which can
+ * set core.hooksPath/core.fsmonitor to ambient scripts; GIT_TEMPLATE_DIR
+ * (planted hooks copied into clones); GIT_EXEC_PATH, the GIT_CEILING_
+ * and GIT_TRACE families, and loader variables such as LD_PRELOAD.
+ * Identity vars (the GIT_AUTHOR and GIT_COMMITTER families) are
+ * intentionally NOT inherited: no core
+ * spawn creates commits, so identity never affects a core outcome.
+ * HOME/XDG_CONFIG_HOME likewise stay out, so no ambient global config
+ * file is consulted — callers pass explicit `-C`/cwd instead.
  */
-export const GIT_LOCATION_ENV_VARS: readonly string[] = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_NAMESPACE",
-];
+export const GIT_ENV_ALLOWLIST: readonly string[] = ["PATH"];
 
 function scrubbedGitEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  const env: Record<string, string | undefined> = {};
+  for (const name of GIT_ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
   // Deterministic (English) git diagnostics: the not-a-repo verdict in
   // gitCommonDirFor is matched on stderr text (#392), so a localized git
   // must not turn a genuine non-repo into a spurious io failure.

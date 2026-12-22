@@ -31,7 +31,7 @@ import {
   bindMemberSession,
   boundedEcho,
   assertModelAvailable,
-  GIT_LOCATION_ENV_VARS as GIT_LOCATION_VARS_FOR_TEST,
+  GIT_ENV_ALLOWLIST,
   boardLockStatus,
   channelsFromText,
   createChannel,
@@ -182,7 +182,7 @@ function items(value: unknown): Array<Record<string, unknown>> {
  * env) are scrubbed: inherited, they redirect every invocation at the
  * OUTER repo regardless of cwd — the failure this guards was reproduced
  * by running the suite from a git hook (26 tests saw the parent repo).
- * Mirrors core's GIT_LOCATION_ENV_VARS scrub.
+ * Mirrors the location-var half of core's scrubbedGitEnv (#317 allowlist).
  */
 function git(cwd: string, args: readonly string[]): string {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -2145,7 +2145,10 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     const { project } = makeGitRepo();
     const { project: plain } = makeTemp();
     const poison = join(project, ".git");
-    const saved: Array<[string, string | undefined]> = GIT_LOCATION_VARS_FOR_TEST.map(
+    // Poison vars are NOT on core's allowlist (#317) — save/restore them
+    // explicitly so this test cannot leak them into later tests.
+    expect(GIT_ENV_ALLOWLIST).not.toContain("GIT_DIR");
+    const saved: Array<[string, string | undefined]> = ["GIT_DIR", "GIT_WORK_TREE"].map(
       (name): [string, string | undefined] => [name, process.env[name]],
     );
     try {
@@ -2351,6 +2354,92 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
     },
     60_000,
   );
+});
+
+describe("#317 ambient git-config env must not execute through core spawns", () => {
+  /** Set poison env vars for `fn`, restoring the prior env afterwards. */
+  function withPoisonEnv<T>(vars: Record<string, string>, fn: () => T): T {
+    const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+    for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+    try {
+      return fn();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  function writeScript(path: string, lines: string[]): void {
+    writeFileSync(path, `${lines.join("\n")}\n`);
+    chmodSync(path, 0o755);
+  }
+
+  test("GIT_CONFIG_COUNT core.fsmonitor does not fire on pinRunHead status survey", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-fsmon" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeScript(script, ["#!/bin/sh", `printf ran > ${JSON.stringify(marker)}`, "exit 0"]);
+    withPoisonEnv(
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: "",
+      },
+      () => {
+        pinRunHead(run.runDir, { dataDir: xdg });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_CONFIG_GLOBAL core.hooksPath does not fire on share worktree add", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-hooks" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const marker = join(root, "post-checkout.marker");
+    const hooksDir = join(root, "evil-hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    writeScript(join(hooksDir, "post-checkout"), [
+      "#!/bin/sh",
+      `printf ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, "[core]\n\thooksPath = " + hooksDir + "\n");
+    withPoisonEnv({ GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_PARAMETERS: "" }, () => {
+      createMemberWorkspace(run.runDir, project, "alice", "share", { dataDir: xdg });
+    });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_TEMPLATE_DIR hooks are not planted into branch clones", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl" });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const marker = join(root, "template.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeScript(join(templateDir, "hooks", "pre-commit"), [
+      "#!/bin/sh",
+      `printf tpl-ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const ws = withPoisonEnv({ GIT_TEMPLATE_DIR: templateDir, GIT_CONFIG_PARAMETERS: "" }, () => {
+      const created = createMemberWorkspace(run.runDir, project, "bob", "branch", { dataDir: xdg });
+      // Commit inside the clone (template hook would fire here if planted).
+      const wsPath = created.path as string;
+      writeFileSync(join(wsPath, "planted.txt"), "x\n");
+      git(wsPath, ["add", "planted.txt"]);
+      git(wsPath, [...GIT_ID, "commit", "-qm", "clone commit"]);
+      return created;
+    });
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
+  });
 });
 
 describe("Tier 3B run HEAD pin (#186)", () => {

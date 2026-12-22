@@ -10,7 +10,6 @@ import type {
   ToolResult,
 } from "../../src/plugin/index.ts";
 import {
-  GIT_LOCATION_ENV_VARS,
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
@@ -37,11 +36,22 @@ const plugin = (await import("../../src/plugin/index.ts")).default;
  * Env for test-side git spawns: strip ambient git-location vars exported
  * by a `git push` hook (GIT_DIR/GIT_WORK_TREE/...), which otherwise redirect
  * every temp-repo invocation at the outer repo regardless of `cwd`.
- * Mirrors core's GIT_LOCATION_ENV_VARS scrub in src/core/index.ts.
+ * Mirrors the location-var half of core's scrubbedGitEnv allowlist
+ * (#317) in src/core/index.ts.
  */
+const TEST_GIT_LOCATION_ENV_VARS: readonly string[] = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+];
+
 function scrubbedTestGitEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  for (const name of TEST_GIT_LOCATION_ENV_VARS) delete env[name];
   return env;
 }
 
