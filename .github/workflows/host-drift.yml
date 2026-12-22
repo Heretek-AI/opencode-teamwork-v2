@@ -48,7 +48,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/oc-bin"
           # npm `opencode-ai` latest is the old v1 line (verified 2026-12-22);
           # the v2 host ships only via GitHub releases. Latest = releases/latest.
-          curl -fsSL -o "$RUNNER_TEMP/oc.tar.gz" \
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/oc.tar.gz" \
             "https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-x64.tar.gz"
           tar -xzf "$RUNNER_TEMP/oc.tar.gz" -C "$RUNNER_TEMP/oc-bin"
           echo "$RUNNER_TEMP/oc-bin" >> "$GITHUB_PATH"
@@ -112,11 +112,20 @@ jobs:
       - name: Record outcome and diagnostics
         id: record
         if: always()
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          UNIT_OUTCOME: ${{ steps.unit.outcome }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
         run: |
           set -uo pipefail
-          install_outcome="${{ steps.install.outcome }}"
-          smoke_outcome="${{ steps.smoke.outcome }}"
-          unit_outcome="${{ steps.unit.outcome }}"
+          install_outcome="$INSTALL_OUTCOME"
+          smoke_outcome="$SMOKE_OUTCOME"
+          unit_outcome="$UNIT_OUTCOME"
           version="$(opencode --version 2>/dev/null || echo unknown)"
           if [ "$install_outcome" != "success" ]; then
             outcome=infra
@@ -133,9 +142,9 @@ jobs:
             echo "install: $install_outcome"
             echo "smoke: $smoke_outcome"
             echo "unit: $unit_outcome"
-            echo "run_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "ref: ${{ github.ref }}"
-            echo "sha: ${{ github.sha }}"
+            echo "run_url: $SERVER_URL/$REPO/actions/runs/$RUN_ID"
+            echo "ref: $REF"
+            echo "sha: $SHA"
           } > "$RUNNER_TEMP/diagnostics/diagnostics.txt"
           cp "$RUNNER_TEMP/plugin-list.log" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
           cp "$RUNNER_TEMP/agents.json" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
