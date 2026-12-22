@@ -617,6 +617,45 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expect(narratorRead["effect"]).toBe("allow");
   });
 
+  test("#385: permission.evaluate denies obvious in-place shell mutations for verifier only", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const shell = (agent: string, resources: string[]): Record<string, unknown> => ({
+      agent,
+      action: "shell",
+      resources,
+      effect: "allow",
+    });
+    for (const cmd of [
+      "sed -i s/a/b/ src/x.ts",
+      "perl -pi -e s/a/b/ file.ts",
+      "bun test > results.txt",
+      "bun test >> results.txt",
+      "prettier --write src/",
+      "eslint --fix src/",
+      "gofmt -w ./...",
+      "bun test 2>&1 | tee out.txt",
+    ]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must deny: ${cmd}`).toBe("deny");
+    }
+    for (const cmd of ["bun test 2>&1", "bun test > /tmp/out.txt", "bun test", "cp src/a.ts /tmp/a.ts"]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must allow: ${cmd}`).toBe("allow");
+    }
+    // Non-verifier agents keep unrestricted shell; verifier read is untouched.
+    const worker = shell("worker", ["sed -i s/a/b/ src/x.ts"]);
+    handler(worker);
+    expect(worker["effect"]).toBe("allow");
+    const readOnly = { agent: "verifier", action: "read", resources: ["src/x.ts"], effect: "allow" };
+    handler(readOnly);
+    expect(readOnly["effect"]).toBe("allow");
+  });
+
   test("permission handler does not throw on a frozen event, and the unapplied deny is loud (#169)", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);

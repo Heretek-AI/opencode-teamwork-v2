@@ -1914,6 +1914,19 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "coordinator.md must state one-monitor-per-run (server alerts author as monitor) (#361)",
     ).toBe(true);
   });
+
+  test("#385: verifier prompt states enforced shell-mutation deny + pristine-tree check, not airtightness", () => {
+    const verifier = readFileSync(join(import.meta.dir, "../../agents/verifier.md"), "utf8").replace(/\s+/g, " ");
+    expect(verifier.includes("sed -i"), "verifier.md must name denied sed -i mutations (#385)").toBe(true);
+    expect(
+      verifier.includes("git status --porcelain"),
+      "verifier.md must require a before/after git status check (#385)",
+    ).toBe(true);
+    expect(
+      verifier.includes("not airtight"),
+      "verifier.md must not claim the shell patterns are airtight (#385)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

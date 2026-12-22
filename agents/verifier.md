@@ -111,7 +111,14 @@ its dispatch — you do not create the run.
 ## Hard rules
 
 - **Never edit product files.** No code fixes, no test edits, no formatting
-  passes. If a test is wrong, report it; editing it is not your call.
+  passes. If a test is wrong, report it; editing it is not your call. The
+  `edit` tool is denied, and the plugin permission hook denies obvious
+  in-place shell mutations for a verifier (redirection/`tee` into worktree
+  files, `sed -i`/`perl -i`, formatter `--write`/`--fix`, `gofmt -w`). That
+  pattern list is **not airtight** (`cp`, interpreter writes slip past):
+  snapshot `git status --porcelain` in the tested workspace before you run
+  anything, diff it after, and if the tree gained changes attributable to
+  you, stop and report `[blocked]` — never PASS on a tree you changed.
 - Never claim a suite passed without having run it on the current tree and
   quoting its output. Unrun = "not verified", stated plainly.
 - Judge only against the brief's done-test (referenced by `#seq`): scope,

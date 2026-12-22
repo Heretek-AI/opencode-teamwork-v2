@@ -5234,6 +5234,51 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   });
 }
 
+/**
+ * #385: verifier never-edit backstop for shell. The `edit` tool is denied
+ * by frontmatter, but shell runs tests — so blanket shell denial would
+ * break verification. Instead deny only obvious in-place mutations in the
+ * command resources (the live §9 B1 shape carries the command string):
+ * redirection/`tee` into worktree files (outside /tmp, /dev/null),
+ * `sed -i`/`perl -i*`, formatter `--write`/`--fix`, `gofmt -w`,
+ * `clang-format -i`. NOT airtight by design (e.g. `cp`, interpreter
+ * writes) — the prompt pairs this with a before/after `git status` check.
+ * Returns a short pattern label, or null when no mutation is visible.
+ */
+function verifierShellMutation(event: unknown): string | null {
+  const resources = safeGet(event, "resources");
+  const parts: string[] = [];
+  if (Array.isArray(resources)) {
+    for (const r of resources) if (typeof r === "string") parts.push(r);
+  } else if (typeof resources === "string") {
+    parts.push(resources);
+  }
+  const cmd = parts.join(" ");
+  if (cmd.trim() === "") return null;
+  const allowedTarget = (target: string): boolean => {
+    const t = target.replace(/^["']|["']$/g, "");
+    return t.startsWith("&") || t === "/dev/null" || t === "/tmp" || t.startsWith("/tmp/") || t.startsWith("/var/tmp/");
+  };
+  for (const m of cmd.matchAll(/>>?\s*([^\s;&|]+)/g)) {
+    const target = m[1];
+    if (target !== undefined && !allowedTarget(target)) return "output redirection into a file";
+  }
+  for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
+    const target = m[1];
+    if (target !== undefined && !allowedTarget(target)) return "tee into a file";
+  }
+  const patterns: Array<[RegExp, string]> = [
+    [/\b(?:sed|perl)\b[^;&|]*\s-[a-zA-Z]*i(?:[\s.]|$)/, "in-place editor (sed/perl -i)"],
+    [/\s--(?:write|fix)(?:\s|=|$)/, "formatter write flag (--write/--fix)"],
+    [/\bgofmt\b[^;&|]*\s-w(?:\s|$)/, "gofmt -w"],
+    [/\bclang-format\b[^;&|]*\s-i(?:\s|$)/, "clang-format -i"],
+  ];
+  for (const [pattern, label] of patterns) {
+    if (pattern.test(cmd)) return label;
+  }
+  return null;
+}
+
 function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
     try {
@@ -5247,6 +5292,16 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
         markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx);
+      }
+      // #385: verifier shell stays available for tests, but obvious
+      // in-place mutations are denied here (permission.evaluate deny is
+      // the split-proven enforced surface, GT §9).
+      const isVerifier = agentTokensForDeny(event).some((token) => token === "verifier");
+      if (isVerifier && (valueHintsShell(action) || valueHintsShell(tool))) {
+        const mutation = verifierShellMutation(event);
+        if (mutation !== null) {
+          markDenied(event, notes, `permission shell denied for verifier (${mutation})`, hostCtx);
+        }
       }
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
