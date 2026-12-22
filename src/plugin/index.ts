@@ -3910,7 +3910,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "board_wait",
     description:
-      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Narrator is denied; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
+      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the narrator/monitor dormant-revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) may park ONLY with mentionsOnly:false; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
     input: {
       type: "object",
       properties: {
@@ -3929,6 +3929,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             'Optional home-channel scope (#318): only wake on posts homed in this channel ("*" or omitted = every channel). The timeout headSeq cursor still advances over the full snapshot.',
         },
+        mentionsOnly: {
+          type: "boolean",
+          description:
+            "Wake filter override (#321): false wakes on any post in subscribed channels (own posts excluded; required for the narrator watcher park and dormant-monitor revival), true forces mentions-only. Absent = registry-derived.",
+        },
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
@@ -3937,18 +3942,33 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel"]);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
-        // #238: the narrator is files-only (GT §4.1) — it may board_read
-        // and view_write, but must not wait on the board either. Denied
-        // before any binding or polling (hook Tier 2B mirrors this).
+        const mentionsOnlyInput = record["mentionsOnly"];
+        if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
+          throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
+        }
+        // #238/#321: the narrator is files-only (GT §4.1) — it never posts,
+        // but agy's narrator loop is an event-driven mentions_only:false
+        // watcher park. Restricted allow: narrator board_wait parks ONLY
+        // with mentionsOnly:false (read-only any-post wake); every other
+        // shape stays denied before binding/polling (hook mirrors this).
+        // SEAM: if the agents-roles one-shot narrator contract (#384, not
+        // in this branch) intends a strict no-park narrator, this gate is
+        // the single conflict point to reconcile at merge.
         const rawAgent = rawAgentValue(callCtx);
-        if (typeof rawAgent === "string" && rawAgent.trim().toLowerCase() === "narrator") {
-          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+        if (
+          typeof rawAgent === "string" &&
+          rawAgent.trim().toLowerCase() === "narrator" &&
+          mentionsOnlyInput !== false
+        ) {
+          throw new InputError(
+            "board_wait denied: narrator is files-only and may park read-only only with mentionsOnly:false (any-post watcher park, #321); posting remains denied",
+          );
         }
         const runDir = runDirFor(ctx, runId);
         // Tier 3C first-touch binding (§Q3 fallback), before the loop: an
@@ -3991,7 +4011,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             channelFilter !== undefined && channelFilter !== "*"
               ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
               : snapshot;
-          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
+          // #321: explicit mentionsOnly overrides the registry-derived
+          // filter (channels still derive from the member record).
+          const baseWakeOptions = wakeOptionsOfMember(current);
+          const effectiveWakeOptions =
+            mentionsOnlyInput === undefined
+              ? baseWakeOptions
+              : {
+                  mentionsOnly: mentionsOnlyInput,
+                  subscribedChannels: baseWakeOptions?.subscribedChannels ?? ["main"],
+                };
+          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, effectiveWakeOptions);
           if (messages.length > 0) {
             const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
             if (current !== null) {
@@ -5582,15 +5612,23 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       const toolName = toolNameOf(event);
       const agent = agentOf(event);
       const display = boundedEcho(agent === "" ? "<unknown>" : agent);
-      // #238: narrator is files-only (GT §4.1) — deny board_post/board_wait
-      // in the hook as well as in the tool bodies, because custom-tool
-      // actions may not be permission-checked by the host. All other
-      // agents keep their existing rules (no general role table here).
+      // #238/#321: narrator is files-only (GT §4.1) — deny board_post always
+      // and board_wait in the hook as well as in the tool bodies, because
+      // custom-tool actions may not be permission-checked by the host. The
+      // one board_wait exception mirrors the tool body: a read-only
+      // mentionsOnly:false watcher park (#321). All other agents keep their
+      // existing rules (no general role table here).
       if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
         markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx);
       }
       if (isBoardWaitTool(toolName) && eventIsNarrator(event)) {
-        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx);
+        const input = safeGet(event, "input");
+        const mentionsOnly = isRecord(input)
+          ? (safeGet(input, "mentionsOnly") ?? safeGet(input, "mentions_only"))
+          : undefined;
+        if (mentionsOnly !== false) {
+          markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx);
+        }
       }
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
         markDenied(

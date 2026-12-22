@@ -2112,6 +2112,57 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
     expect(denied).toContain("board_wait denied");
     expect(denied).toContain("narrator");
   });
+
+  test("#321 narrator parks read-only with mentionsOnly:false (any-post wake); member mentionsOnly:false wakes unmentioned; defaults unchanged", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue321-park" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief task" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "plain update, no mentions" });
+    const wait = toolByName(tools, "board_wait").execute;
+
+    // Narrator watcher park (agy swarm_wait{mentions_only:false}): read-only, any post wakes.
+    const narr = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0, mentionsOnly: false },
+        { agent: "narrator", sessionID: "ses_321_narr" },
+      ),
+    ) as { outcome: string; messages: Array<{ seq: number }>; headSeq: number };
+    expect(narr.outcome).toBe("wake");
+    expect(narr.messages.map((m) => m.seq)).toEqual([1, 2]);
+
+    // Narrator without mentionsOnly:false is still denied (files-only watcher restriction).
+    const stillDenied = expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "narrator", sessionID: "ses_321_narr" },
+      ),
+    );
+    expect(stillDenied).toContain("board_wait denied");
+
+    // Member default (mentionsOnly from registry=true): unmentioned post does not wake.
+    const aliceCtx = { agent: "worker", sessionID: "ses_321_alice" };
+    const defaulted = parseJsonText(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0 }, aliceCtx),
+    ) as { outcome: string; messages: unknown[] };
+    expect(defaulted.outcome).toBe("timeout");
+    expect(defaulted.messages).toEqual([]);
+
+    // mentionsOnly:false: the same unmentioned post wakes (dormant-monitor revival park).
+    const anyPost = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: false },
+        aliceCtx,
+      ),
+    ) as { outcome: string; messages: Array<{ seq: number }> };
+    expect(anyPost.outcome).toBe("wake");
+    expect(anyPost.messages.map((m) => m.seq)).toEqual([2]);
+
+    // Non-boolean mentionsOnly is an input ERROR, never silently ignored.
+    expectError(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: "no" }, aliceCtx),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

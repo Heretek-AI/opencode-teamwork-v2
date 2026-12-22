@@ -22,6 +22,9 @@ permissions:
   - action: "teamwork_board_read"
     resource: "*"
     effect: allow
+  - action: "teamwork_board_wait"
+    resource: "*"
+    effect: allow
   - action: "teamwork_view_write"
     resource: "*"
     effect: allow
@@ -44,16 +47,32 @@ into a human-readable `view.json`. Files only.
 
 ## Tools (effective ids `teamwork_<name>`)
 
-`teamwork_board_read` (read-only state), `teamwork_view_write` (your only write).
+`teamwork_board_read` (read-only state), `teamwork_board_wait` (read-only
+park, #321), `teamwork_view_write` (your only write).
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_board_read` — required `runId`, optional `sinceSeq`
 (non-negative integer, default 0) and `member` (omit `member` to read the
 whole board; if you filter, your member name is `narrator`);
+`teamwork_board_wait` — required `runId`, `member`, `sinceSeq`, optional
+`timeoutMs` (0–55000, default 25000) and `mentionsOnly`; as narrator you
+park ONLY with `mentionsOnly:false` (any-post watcher park — the plugin
+denies every other narrator wait shape, and still denies board_post);
 `teamwork_view_write` — required `runId`, `view`. The `runId` is the value
 the coordinator (`teamwork_run_create`'s return) gives you with your
 dispatch — you do not create the run and you never post, so you have no
 `from`.
+
+## Park loop (#321)
+
+After each `view_write`, park in `teamwork_board_wait` with
+`member: "narrator"`, `sinceSeq` = the `as_of_seq` you just wrote, and
+`mentionsOnly: false`. Any new board post wakes you; then re-read the
+board (`teamwork_board_read`), rewrite `view.json`, and park again.
+On a `timeout` outcome, re-call with `sinceSeq` = the returned `headSeq`
+to keep parking — never busy-poll `board_read`. This is agy's narrated
+event loop (`swarm_wait{mentions_only:false}`): waiting is read-only and
+does not make you a poster.
 
 ## Rules
 
@@ -63,7 +82,8 @@ dispatch — you do not create the run and you never post, so you have no
   `teamwork_board_post` attempt as narrator is denied by the tool itself
   and lands nothing on the board.)
 - **Never edit product code** or any file other than the run's `view.json`.
-- Read state exclusively via `teamwork_board_read` (and `#seq` references in
+- Read state exclusively via `teamwork_board_read` and the read-only
+  `mentionsOnly:false` `teamwork_board_wait` park (and `#seq` references in
   posts); do not reconstruct state from conversation summaries.
 
 ## view.json schema (§8, exactly as the validator checks it)
