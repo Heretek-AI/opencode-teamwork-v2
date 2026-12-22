@@ -986,16 +986,25 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
         ? "not found"
         : probeDisplayLine(opencodeProbe).slice("opencode: ".length);
 
-  // Plugin locations (#142): the installed locations from README setup —
-  // <project>/.opencode/plugins/teamwork.js, then the global config plugins
-  // dir — not the package's own source tree. An explicitly injected
-  // pluginPath replaces the search list (test seam, legacy behavior).
+  // Plugin locations (#142, #299): the installed locations from README
+  // setup — <project>/.opencode/plugins/teamwork.js, then the global
+  // config plugins dir — not the package's own source tree. Both the
+  // flat `teamwork.js` file AND the host-valid directory layout
+  // `teamwork/index.js` (GROUND_TRUTH §9 discovery) are probed at each
+  // level, flat first. An explicitly injected pluginPath replaces the
+  // search list (test seam, legacy behavior).
   const pluginLocations: string[] =
     io.pluginPath !== undefined
       ? [io.pluginPath]
       : [
-          ...(projectDir !== undefined ? [join(projectDir, ".opencode", "plugins", "teamwork.js")] : []),
+          ...(projectDir !== undefined
+            ? [
+                join(projectDir, ".opencode", "plugins", "teamwork.js"),
+                join(projectDir, ".opencode", "plugins", "teamwork", "index.js"),
+              ]
+            : []),
           join(dirname(configPath), "plugins", "teamwork.js"),
+          join(dirname(configPath), "plugins", "teamwork", "index.js"),
         ];
   let pluginPath: string | undefined;
   let pluginFound = false;
