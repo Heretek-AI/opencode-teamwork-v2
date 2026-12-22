@@ -4184,6 +4184,39 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(errorOf(unknown).message).toContain("unknown tool");
   });
 
+  test("#329 call_tool workflow_run recursion is depth-bounded: depth-1 nesting works, depth-2 denied before any session", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "child-ok";
+    const leaf = JSON.stringify({ steps: [{ agent: { prompt: "leaf task" } }] });
+
+    // Positive leg: one level of workflow_run nesting (outer depth 0 ->
+    // inner depth 1) runs its agent step within the depth budget.
+    const oneLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "inner", script: leaf }] }],
+    });
+    const oneOut = await runWorkflow(captured, { description: "outer-1", script: oneLevel });
+    expect(oneOut["status"]).toBe("completed");
+    expect(String(oneOut["result"] ?? "")).toContain("completed");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+
+    // Negative leg: outer -> mid -> innermost. The mid workflow's own
+    // workflow_run call reaches the depth budget and is refused in the
+    // tool body, so the innermost agent step creates NO session.
+    const mid = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "innermost", script: leaf }] }],
+    });
+    const twoLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "mid", script: mid }] }],
+    });
+    const createsBefore = hostCreateArgs(captured).length;
+    const twoOut = await runWorkflow(captured, { description: "outer-2", script: twoLevel });
+    expect(twoOut["status"]).toBe("completed");
+    const midResult = String(twoOut["result"] ?? "");
+    expect(midResult).toContain("failed");
+    expect(midResult).toContain("depth");
+    expect(hostCreateArgs(captured)).toHaveLength(createsBefore);
+  });
+
   test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {
     const captured = wfSetup();
     const scriptFile = join(projectDir, "wf-script-test.js");

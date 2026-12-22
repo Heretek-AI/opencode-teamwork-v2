@@ -643,6 +643,24 @@ function spawnDepthOfSession(sessionID: string | null): number {
 }
 
 /**
+ * Workflow nesting depth propagated through `call_tool` (#329): a
+ * workflow script can `$call`/call `workflow_run` recursively, and the
+ * registry dispatch passes the caller's ctx unchanged (same sessionID,
+ * depth 0), so session-depth accounting alone never sees the nesting.
+ * `wfCallTool` re-enters the nested `workflow_run` execute under an
+ * AsyncLocalStorage scope of `rt.callerDepth + 1`; this workflow's own
+ * execution likewise runs under its effective depth. `assertSpawnAllowed`
+ * takes the max of session depth and this inherited depth, so recursion
+ * is refused at the host `subagent_depth` budget exactly like a directly
+ * spawned child would be.
+ */
+const workflowNestingDepth = new AsyncLocalStorage<number>();
+
+function inheritedWorkflowDepth(): number {
+  return workflowNestingDepth.getStore() ?? 0;
+}
+
+/**
  * Swarm-add completions recorded by this process (#388): key
  * `<runDir> <member> <sessionID> <briefSeq>` for members whose brief was
  * posted AND whose prompt was delivered. A fan-out retry that finds a
@@ -1193,7 +1211,10 @@ function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolNa
       `${toolName} spawn denied: swarm subagent role agent ${boundedEcho(agentOf(callCtx) || "<unknown>")} must not spawn sessions`,
     );
   }
-  const depth = spawnDepthOfSession(sessionID);
+  // #329: the caller's effective depth is the max of its plugin-accounted
+  // session depth and any inherited workflow nesting (call_tool recursion
+  // reuses the caller session, so session depth alone reads 0 there).
+  const depth = Math.max(spawnDepthOfSession(sessionID), inheritedWorkflowDepth());
   if (depth >= HOST_SUBAGENT_DEPTH_BUDGET) {
     throw new InputError(
       `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${HOST_SUBAGENT_DEPTH_BUDGET}); creating another session would exceed the depth budget`,
@@ -2600,6 +2621,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
     const name = nameArg.trim();
+    const bareName = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
+    // #329: a nested workflow_run executes one depth level deeper than
+    // this workflow (rt.callerDepth), whatever surface dispatches it —
+    // propagate that through AsyncLocalStorage so the nested execute's
+    // spawn gate sees the real nesting instead of depth 0.
+    const runAtNestedDepth = async <T>(fn: () => Promise<T>): Promise<T> =>
+      bareName === "workflow_run" ? workflowNestingDepth.run(rt.callerDepth + 1, fn) : fn();
     let callArgs: Record<string, unknown> = {};
     if (argsArg !== undefined) {
       if (!isRecord(argsArg)) throw new WorkflowError("call_tool(name, args) requires an args object");
@@ -2620,14 +2648,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
         // bound it with the same control-plane deadline.
-        raw = await withHostTimeout(
-          () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-            hostTool,
-            name,
-            callArgs,
+        raw = await runAtNestedDepth(() =>
+          withHostTimeout(
+            () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+              hostTool,
+              name,
+              callArgs,
+            ),
+            `host tool.call ${name}`,
+            hostCallTimeoutMs("call"),
           ),
-          `host tool.call ${name}`,
-          hostCallTimeoutMs("call"),
         );
       } catch (hostError) {
         throw new WorkflowError(
@@ -2640,14 +2670,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       return hostText;
     }
-    const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
-    const executeFn = toolExecuteRegistry.get(bare);
+    const executeFn = toolExecuteRegistry.get(bareName);
     if (executeFn === undefined) {
       throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
     }
     let result: ToolResult;
     try {
-      result = await executeFn(callArgs, rt.callCtx as ToolCallContext);
+      result = await runAtNestedDepth(() => executeFn(callArgs, rt.callCtx as ToolCallContext));
     } catch (error) {
       throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(error)}`);
     }
@@ -5135,7 +5164,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runDir !== undefined ? { runDir } : {}),
         };
         const argsValue = recordIn["args"];
-        const runPromise = (async () => {
+        // #329: this workflow's own execution runs under its effective
+        // depth so nested spawn gates (assertSpawnAllowed) and any
+        // further call_tool recursion see the real nesting level.
+        const runPromise = workflowNestingDepth.run(callerDepth, async () => {
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
@@ -5159,7 +5191,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               record.logs.push(boundedEcho(`cleanup failed: ${detailText(cleanupError)}`));
             }
           }
-        })();
+        });
         record.promise = runPromise;
         if (waitMs <= 0) {
           await runPromise;
