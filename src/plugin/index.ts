@@ -1827,10 +1827,16 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
 
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
- * const, required, properties, items (schema form), additionalProperties
- * (boolean or schema), min/maxItems, minimum/maximum, min/maxLength,
- * pattern (guarded RegExp), allOf/anyOf/oneOf. Unsupported keywords are
- * ignored — validation fails only on supported-keyword violations.
+ * const, required, properties, patternProperties, propertyNames,
+ * min/maxProperties, items (schema form), prefixItems / tuple-form items,
+ * additionalItems, contains (+min/maxContains), additionalProperties
+ * (boolean or schema), min/maxItems, minimum/maximum,
+ * exclusiveMinimum/exclusiveMaximum (numeric and draft-07 boolean forms),
+ * multipleOf, min/maxLength, pattern (guarded RegExp), not, if/then/else,
+ * allOf/anyOf/oneOf (#425). Assertion keywords outside the subset
+ * ($ref, dependencies, dependentRequired, dependentSchemas,
+ * unevaluatedItems, unevaluatedProperties) fail loudly instead of being
+ * silently ignored; annotation keywords (title, format, ...) stay inert.
  * Returns violation messages (empty = valid).
  */
 function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
@@ -1844,6 +1850,18 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
     return typeof candidate;
   };
+  // #425: assertion keywords this subset does not implement fail the gate
+  // loudly — silently ignoring them let replies pass schemas they violate.
+  for (const keyword of [
+    "$ref",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+  ]) {
+    if (keyword in schema) failAt(`unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
+  }
   const expectedType = schema["type"];
   if (typeof expectedType === "string" || Array.isArray(expectedType)) {
     const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
@@ -1862,9 +1880,42 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   }
   if (typeof value === "number") {
     const minimum = schema["minimum"];
-    if (typeof minimum === "number" && value < minimum) failAt(`below minimum ${minimum}`);
     const maximum = schema["maximum"];
-    if (typeof maximum === "number" && value > maximum) failAt(`above maximum ${maximum}`);
+    const exclusiveMinimum = schema["exclusiveMinimum"];
+    const exclusiveMaximum = schema["exclusiveMaximum"];
+    // Draft-07 boolean form: exclusiveMinimum:true tightens minimum.
+    if (typeof minimum === "number") {
+      if (exclusiveMinimum === true ? value <= minimum : value < minimum) {
+        failAt(exclusiveMinimum === true ? `not above minimum ${minimum}` : `below minimum ${minimum}`);
+      }
+    }
+    if (typeof maximum === "number") {
+      if (exclusiveMaximum === true ? value >= maximum : value > maximum) {
+        failAt(exclusiveMaximum === true ? `not below maximum ${maximum}` : `above maximum ${maximum}`);
+      }
+    }
+    // Modern numeric form (#425).
+    if (typeof exclusiveMinimum === "number") {
+      if (value <= exclusiveMinimum) failAt(`not above exclusiveMinimum ${exclusiveMinimum}`);
+    } else if (exclusiveMinimum !== undefined && typeof exclusiveMinimum !== "boolean") {
+      failAt("exclusiveMinimum must be a number");
+    }
+    if (typeof exclusiveMaximum === "number") {
+      if (value >= exclusiveMaximum) failAt(`not below exclusiveMaximum ${exclusiveMaximum}`);
+    } else if (exclusiveMaximum !== undefined && typeof exclusiveMaximum !== "boolean") {
+      failAt("exclusiveMaximum must be a number");
+    }
+    const multipleOf = schema["multipleOf"];
+    if (multipleOf !== undefined) {
+      if (typeof multipleOf !== "number" || !(multipleOf > 0)) {
+        failAt("multipleOf must be a positive number");
+      } else {
+        const quotient = value / multipleOf;
+        if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+          failAt(`not a multiple of ${multipleOf}`);
+        }
+      }
+    }
   }
   if (typeof value === "string") {
     const minLength = schema["minLength"];
@@ -1890,11 +1941,51 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof minItems === "number" && value.length < minItems) failAt(`fewer than minItems ${minItems}`);
     const maxItems = schema["maxItems"];
     if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
-    const itemsSchema = schema["items"];
-    if (isRecord(itemsSchema)) {
+    // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
+    // leading positions; a record-form items then applies beyond the prefix.
+    const prefixSchemas = Array.isArray(schema["prefixItems"])
+      ? schema["prefixItems"]
+      : Array.isArray(schema["items"])
+        ? schema["items"]
+        : undefined;
+    const prefixLength = prefixSchemas?.length ?? 0;
+    if (prefixSchemas !== undefined) {
       value.forEach((entry, index) => {
-        errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
+        const subSchema = prefixSchemas[index];
+        if (subSchema === false) failAt(`item at index ${index} is not allowed`);
+        else if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}[${index}]`));
       });
+    }
+    const itemsSchema = schema["items"];
+    if (itemsSchema === false) {
+      if (value.length > prefixLength) failAt("additional items are not allowed");
+    } else if (isRecord(itemsSchema)) {
+      value.forEach((entry, index) => {
+        if (index >= prefixLength) errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
+      });
+    }
+    const additionalItems = schema["additionalItems"];
+    if (prefixSchemas !== undefined && additionalItems !== undefined) {
+      const beyond = value.slice(prefixLength);
+      if (additionalItems === false) {
+        if (beyond.length > 0) failAt("additional items are not allowed");
+      } else if (isRecord(additionalItems)) {
+        beyond.forEach((entry, offset) => {
+          errors.push(...validateJsonSchema(entry, additionalItems, `${path}[${prefixLength + offset}]`));
+        });
+      }
+    }
+    const containsSchema = schema["contains"];
+    if (isRecord(containsSchema)) {
+      const matches = value.filter(
+        (entry) => validateJsonSchema(entry, containsSchema, path).length === 0,
+      ).length;
+      const minContains = typeof schema["minContains"] === "number" ? schema["minContains"] : 1;
+      if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
+      const maxContains = schema["maxContains"];
+      if (typeof maxContains === "number" && matches > maxContains) {
+        failAt(`more than maxContains ${maxContains} items match "contains"`);
+      }
     }
   }
   if (isRecord(value)) {
@@ -1912,16 +2003,68 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
         }
       }
     }
+    // #425: property-count bounds.
+    const propertyCount = Object.keys(value).length;
+    const minProperties = schema["minProperties"];
+    if (minProperties !== undefined) {
+      if (typeof minProperties !== "number" || !Number.isInteger(minProperties) || minProperties < 0) {
+        failAt("minProperties must be a non-negative integer");
+      } else if (propertyCount < minProperties) {
+        failAt(`fewer than minProperties ${minProperties}`);
+      }
+    }
+    const maxProperties = schema["maxProperties"];
+    if (maxProperties !== undefined) {
+      if (typeof maxProperties !== "number" || !Number.isInteger(maxProperties) || maxProperties < 0) {
+        failAt("maxProperties must be a non-negative integer");
+      } else if (propertyCount > maxProperties) {
+        failAt(`more than maxProperties ${maxProperties}`);
+      }
+    }
+    const propertyNames = schema["propertyNames"];
+    if (isRecord(propertyNames)) {
+      for (const key of Object.keys(value)) {
+        if (validateJsonSchema(key, propertyNames, path).length > 0) {
+          failAt(`property name ${boundedEcho(key)} is invalid`);
+        }
+      }
+    }
+    // #425: patternProperties — entries whose key matches a pattern are
+    // validated by that subschema, and are not "additional" properties.
+    const patternProperties = isRecord(schema["patternProperties"]) ? schema["patternProperties"] : undefined;
+    const patternMatchers: Array<{ pattern: string; regex: RegExp | null }> = [];
+    if (patternProperties !== undefined) {
+      for (const pattern of Object.keys(patternProperties)) {
+        let regex: RegExp | null = null;
+        try {
+          regex = new RegExp(pattern);
+        } catch {
+          failAt(`invalid patternProperties pattern ${boundedEcho(pattern)}`);
+        }
+        patternMatchers.push({ pattern, regex });
+      }
+      for (const [key, entry] of Object.entries(value)) {
+        for (const { pattern, regex } of patternMatchers) {
+          if (regex !== null && regex.test(key)) {
+            const subSchema = patternProperties[pattern];
+            if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}.${key}`));
+          }
+        }
+      }
+    }
+    const isAdditionalKey = (key: string): boolean =>
+      (properties === undefined || !(key in properties)) &&
+      !patternMatchers.some(({ regex }) => regex !== null && regex.test(key));
     const additional = schema["additionalProperties"];
     if (additional === false) {
       for (const key of Object.keys(value)) {
-        if (properties === undefined || !(key in properties)) {
+        if (isAdditionalKey(key)) {
           failAt(`additional property ${boundedEcho(key)} is not allowed`);
         }
       }
     } else if (isRecord(additional)) {
       for (const [key, entry] of Object.entries(value)) {
-        if (properties === undefined || !(key in properties)) {
+        if (isAdditionalKey(key)) {
           errors.push(...validateJsonSchema(entry, additional, `${path}.${key}`));
         }
       }
@@ -1946,6 +2089,24 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
       (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
     ).length;
     if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
+  }
+  // #425: `not` — the value must NOT validate against the subschema.
+  const notSchema = schema["not"];
+  if (notSchema !== undefined) {
+    if (isRecord(notSchema)) {
+      if (validateJsonSchema(value, notSchema, path).length === 0) failAt('matches schema in "not"');
+    } else if (notSchema === true) {
+      failAt('matches schema in "not"');
+    } else if (notSchema !== false) {
+      failAt('invalid "not" schema');
+    }
+  }
+  // #425: if/then/else — then applies when `if` matches, else when it does not.
+  const ifSchema = schema["if"];
+  if (isRecord(ifSchema)) {
+    const branch = validateJsonSchema(value, ifSchema, path).length === 0 ? schema["then"] : schema["else"];
+    if (branch === false) failAt('rejected by "then"/"else" schema');
+    else if (isRecord(branch)) errors.push(...validateJsonSchema(value, branch, path));
   }
   return errors;
 }
@@ -5695,7 +5856,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, not, if/then/else, and unsupported assertion keywords such as $ref fail loudly instead of being ignored, #425). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
