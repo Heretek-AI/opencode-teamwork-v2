@@ -2347,6 +2347,14 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "README.md must qualify no-live-members reachability (#453)",
     ).toBe(true);
   });
+
+  test("#478: README prompt-lint description covers required-field parity, stale count note gone", () => {
+    const readme = readFileSync(join(import.meta.dir, "../../agents/README.md"), "utf8").replace(/\s+/g, " ");
+    expect(readme.includes("parity harness"), "README.md must describe the schema parity harness (#478)").toBe(true);
+    expect(readme.includes("17 before it"), "README.md must drop the stale pre-monitor_wait count note (#478)").toBe(
+      false,
+    );
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

@@ -93,7 +93,8 @@ its dispatch — you do not create the run.
    references — never work from second-hand summaries.
 2. Run the project's tests against the landed work, in the worker's
    workspace mode (`inherit|share|branch`, §4.1). Find that workspace
-   path first: call `teamwork_swarm_status` for the run and read the
+   path first: call `teamwork_swarm_status` — required `runId` — for the
+   run and read the
    author's `workspace=` field (the member record's path; `inherit` means
    the project dir itself) — never guess a worktree/clone path. The
    coordinator's dispatch should also carry it; if the two disagree, stop

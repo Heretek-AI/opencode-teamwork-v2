@@ -2144,6 +2144,70 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
 });
 
 // ---------------------------------------------------------------------------
+// #478: prompt required-field parity vs the registered plugin schemas.
+// The prompt-lint in cli.test.ts guards tool NAMES; this harness guards the
+// transcribed `required` sets. Expected phrases are generated from the live
+// captured tool schemas (no src-text regex), so a schema required-field
+// change or a prompt transcription drift fails here. Optional fields are
+// pinned only where #360/#455 named them (cli.test.ts), not exhaustively.
+// ---------------------------------------------------------------------------
+
+describe("#478: agents/*.md required-field transcriptions match registered schemas", () => {
+  // Tools each prompt transcribes a required set for (explicit inventory).
+  const TRANSCRIBED: Record<string, readonly string[]> = {
+    "coordinator.md": [
+      "ping",
+      "run_create",
+      "run_list",
+      "board_post",
+      "board_read",
+      "board_wait",
+      "monitor_wait",
+      "view_write",
+      "plan_write",
+      "swarm_add",
+      "swarm_status",
+      "swarm_kill",
+      "swarm_prompt",
+      "swarm_model",
+      "swarm_models",
+      "swarm_title",
+      "swarm_channel",
+      "workflow_run",
+      "workflow_status",
+    ],
+    "worker.md": ["board_post", "board_read", "board_wait"],
+    "verifier.md": ["board_post", "board_read", "board_wait", "swarm_status"],
+    "monitor.md": ["monitor_wait", "board_post", "board_read", "board_wait"],
+    "narrator.md": ["board_read", "view_write"],
+  };
+  // Empty-required tools whose prompts state the empty set in words.
+  const NO_REQUIRED_PHRASE: Record<string, string> = {
+    run_create: "`teamwork_run_create` — none required",
+    run_list: "`teamwork_run_list` — no parameters",
+    swarm_models: "`teamwork_swarm_models` — no parameters",
+  };
+
+  test("every transcribed required set matches the registered schema for that tool", () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    expect([...(TRANSCRIBED["coordinator.md"] ?? [])].sort()).toEqual([...EXPECTED_TOOLS].sort());
+    const agentsDir = join(import.meta.dir, "../../agents");
+    for (const [file, toolNames] of Object.entries(TRANSCRIBED)) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      for (const name of toolNames) {
+        const required = toolByName(tools, name).input.required ?? [];
+        const expected =
+          required.length > 0
+            ? `\`teamwork_${name}\` — required ${required.map((field) => `\`${field}\``).join(", ")}`
+            : (NO_REQUIRED_PHRASE[name] ?? `\`teamwork_${name}\``);
+        expect(text.includes(expected), `${file}: ${expected}`).toBe(true);
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Tier 3C (§3.3): blocking board_wait park + first-touch session binding.
 // Real core temp store + real plugin executes with fake execute ctxs
 // carrying sessionID/agent/signal (the proven §Q3 fields). These tests

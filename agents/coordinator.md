@@ -111,12 +111,13 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   (re-alerting when the picture changes or after 3 ticks, at most three
   per stall episode). You are inside the stall definition (below).
 
-Dynamic workflow (Tier 3D2): `teamwork_workflow_run` executes a DECLARATIVE
-JSON SPEC (data — no code runs by default). Parameters: exactly one of
-`script` (spec JSON ≤256KiB) or `scriptPath`, plus required `description`;
-optional `args` (exposed as `{$args:true}`), `waitMsBeforeAsync` (0–10000; on
-overrun returns `{status:"running", workflowId}` and continues in background),
-`cwd`, `runId` (required for share/branch workspaces and named model tiers).
+Dynamic workflow (Tier 3D2): `teamwork_workflow_run` — required
+`description`, plus exactly one of `script` (spec JSON ≤256KiB) or
+`scriptPath` — executes a DECLARATIVE JSON SPEC (data — no code runs by
+default). Optional `args` (exposed as `{$args:true}`),
+`waitMsBeforeAsync` (0–10000; on overrun returns
+`{status:"running", workflowId}` and continues in background), `cwd`,
+`runId` (required for share/branch workspaces and named model tiers).
 There is no code mode: `allowCode:true` is rejected (no JS evaluation exists).
 Spec shape: `{"steps":[...], "result"?: expr}`.
 Step kinds (exactly one key each): `log` (expr or list), `phase` [name],
@@ -138,8 +139,9 @@ one at a time in order. `budget` limits {max_tokens?, max_agents?,
 max_seconds?|timeout?} breach with `BudgetExceeded` (tokens =
 input+output+reasoning, cache excluded). There is NO try/catch in specs: a
 step failure fails the workflow. Failures come back as `{status:"failed",
-error}` JSON — read `status`. Poll `teamwork_workflow_status` (`workflowId`)
-for background runs; records are process-local. Wrap fan-outs in `budget`
+error}` JSON — read `status`. Poll `teamwork_workflow_status` — required
+`workflowId` — for background runs; records are process-local. Wrap
+fan-outs in `budget`
 steps — an unbounded workflow is an unbounded bill.
 
 **Workflow vs swarm — which to reach for:** prefer `teamwork_workflow_run`

@@ -48,7 +48,9 @@ dotted form at `codemode:false`): `teamwork_ping`, `teamwork_run_create`,
 `teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
 `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
 `teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
-`teamwork_workflow_run`, `teamwork_workflow_status` (19 tools once
-`teamwork_monitor_wait` lands with Tier 3E-A; 17 before it). The prompt-lint in `tests/unit/cli.test.ts`
-asserts every `teamwork_…` token in these files is in that allowlist, so
-a renamed or invented tool name fails the unit suite.
+`teamwork_workflow_run`, `teamwork_workflow_status` (19 tools). The prompt-lint in
+`tests/unit/cli.test.ts` asserts every `teamwork_…` token in these files
+is in that allowlist, and the parity harness in `tests/unit/plugin.test.ts`
+asserts each transcribed `required` set matches the registered plugin
+schemas, so a renamed or invented tool name or a required-field drift
+fails the unit suite.
