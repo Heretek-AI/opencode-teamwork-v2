@@ -393,10 +393,10 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       createRun: injected["createRun"] as CoreSeam["createRun"],
       listRuns: injected["listRuns"] as CoreSeam["listRuns"],
       ...(typeof injected["listRunsDetailed"] === "function"
-        ? { listRunsDetailed: injected["listRunsDetailed"] as CoreSeam["listRunsDetailed"] }
+        ? { listRunsDetailed: injected["listRunsDetailed"] as NonNullable<CoreSeam["listRunsDetailed"]> }
         : {}),
       ...(typeof injected["boardLockStatus"] === "function"
-        ? { boardLockStatus: injected["boardLockStatus"] as CoreSeam["boardLockStatus"] }
+        ? { boardLockStatus: injected["boardLockStatus"] as NonNullable<CoreSeam["boardLockStatus"]> }
         : {}),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
@@ -1280,8 +1280,8 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   const rawMessages = await core.readBoard(runId, {
     projectDir,
     env: io.env,
-    since,
-    member,
+    ...(since !== undefined ? { since } : {}),
+    ...(member !== undefined ? { member } : {}),
   });
   // CLI-side filtering too: correct even if the core ignores since/member.
   let messages = normalizeBoardMessages(rawMessages);

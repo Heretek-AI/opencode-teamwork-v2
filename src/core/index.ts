@@ -1243,11 +1243,10 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     const fdStats = fstatSync(lock.fd);
     fdDev = fdStats.dev;
     fdIno = fdStats.ino;
-  } catch (error) {
-    // Unreadable fd identity: released below by token check only is not
-    // safe, so skip unlinking rather than risk a successor's lock.
-    const ignored = error;
-    void ignored;
+  } catch {
+    // Unreadable fd identity: skip unlinking below rather than risk
+    // deleting a successor's lock. fdDev/fdIno stay undefined, which the
+    // release check below treats as "not ours to remove".
     fdDev = undefined;
     fdIno = undefined;
   }
@@ -1267,12 +1266,11 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     ) {
       rmSync(lockPath, { force: true });
     }
-  } catch (error) {
+  } catch {
     // Lock already gone (operator cleanup, incl. stale reclaim) or
     // unreadable: nothing safe left to release, and a release failure
-    // must never mask the append outcome. Recorded, not thrown.
-    const ignored = error;
-    void ignored;
+    // must never mask the append outcome.
+    return;
   }
 }
 
@@ -1287,15 +1285,16 @@ function writeAllSync(fd: number, encoded: Buffer): void {
   }
 }
 
-function rollbackPartialAppend(fd: number | undefined, originalSize: number | undefined): void {
-  if (fd === undefined || originalSize === undefined) return;
+function rollbackPartialAppend(fd: number | undefined, originalSize: number | undefined): boolean {
+  if (fd === undefined || originalSize === undefined) return false;
   try {
     ftruncateSync(fd, originalSize);
-  } catch (error) {
-    // Best-effort rollback; the io error reported by the caller still
-    // fails closed. Recorded, not thrown, so it cannot mask that error.
-    const ignored = error;
-    void ignored;
+    return true;
+  } catch {
+    // Best-effort rollback failed; the io error reported by the caller
+    // still fails closed. Reported via the return value, not thrown, so
+    // it cannot mask that error.
+    return false;
   }
 }
 

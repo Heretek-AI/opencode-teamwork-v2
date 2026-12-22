@@ -9,6 +9,7 @@
     "checkJs": true,
     "strict": true,
     "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "noFallthroughCasesInSwitch": true,
     "noEmit": true,
     "skipLibCheck": false,
