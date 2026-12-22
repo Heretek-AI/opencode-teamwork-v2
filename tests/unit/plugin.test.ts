@@ -16,6 +16,7 @@ import {
   MAX_PLAN_BYTES,
   addMember,
   appendBoardMessage,
+  bindMemberSession,
   createRun,
   getMember,
   listMembers,
@@ -1079,6 +1080,84 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     expect(notes).toContain("deny marked unverified");
     expect(notes).toContain("deny marked: permission shell denied");
   });
+
+  test("#396 errorMessage/guard never throw on hostile rejection values", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    plugin.setup(captured.ctx);
+    const handle = createRun(projectDir, { goal: "issue396-hostile" });
+    const coord = { agent: "coordinator", sessionID: "ses_396_coord" };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const plainGetter = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw new Error("boom-getter");
+        },
+      });
+      return error;
+    };
+    const getterThrowsRevoked = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw revoked.proxy;
+        },
+      });
+      return error;
+    };
+    const getterThrowsSelf = (): unknown => {
+      const error: Error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw error;
+        },
+      });
+      return error;
+    };
+    const legs: Array<{ label: string; make: () => unknown }> = [
+      { label: "plain-getter", make: plainGetter },
+      { label: "revoked-direct", make: () => revoked.proxy },
+      { label: "getter-throws-revoked", make: getterThrowsRevoked },
+      { label: "getter-throws-self", make: getterThrowsSelf },
+    ];
+    for (const [index, leg] of legs.entries()) {
+      captured.ctx.session = {
+        ...fakeSessionApi(captured.host),
+        create: async () => {
+          throw leg.make();
+        },
+      };
+      // Must RESOLVE with ERROR content — a hostile rejection must never
+      // escape the never-throw guard into the host.
+      const res = await add(
+        { runId: handle.runId, name: `hostile396-${index}`, brief: "hostile brief" },
+        coord,
+      );
+      expectError(res);
+    }
+
+    // Direct guard leg: a hostile input getter throwing itself reaches
+    // guard's catch -> errorResult -> errorMessage; that path must also
+    // resolve with ERROR content, never reject.
+    const evilInput: Record<string, unknown> = {};
+    const selfError: Error = new Error("placeholder");
+    Object.defineProperty(selfError, "message", {
+      get() {
+        throw selfError;
+      },
+    });
+    Object.defineProperty(evilInput, "message", {
+      enumerable: true,
+      get() {
+        throw selfError;
+      },
+    });
+    const pingRes = await toolByName(captured.tools, "ping").execute(evilInput, coord);
+    expectError(pingRes);
+  });
 });
 
 // Tier 1C regression suites (#168/#169/#243). Each test below fails on the
@@ -1145,6 +1224,51 @@ describe("board_post identity fail-closed (#168)", () => {
     const { post, runId } = await setupRun();
     expectError(await post({ runId, from: "alice", text: "spoof" }, { agent: "verifier" }));
     expectError(await post({ runId, from: "coordinator", text: "spoof" }, { agent: "monitor" }));
+  });
+
+  test("#373 non-standing sessions cannot forge standing-role authorship (coordinator/monitor/verifier/narrator, incl. done)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "issue373-forge" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    const read = toolByName(tools, "board_read").execute;
+
+    const forgeries: Array<[unknown, string, Record<string, unknown> | undefined]> = [
+      [{ agent: "worker" }, "coordinator", undefined],
+      [{ agent: "worker" }, "coordinator", { kind: "done" }],
+      [{ agent: "general" }, "coordinator", undefined],
+      [{ agent: "worker" }, "monitor", undefined],
+      [{ agent: "worker" }, "verifier", undefined],
+      [{ agent: "worker" }, "verifier", { kind: "done" }],
+      [{ agent: "general" }, "narrator", undefined],
+      [{ agent: "alice-1" }, "coordinator", undefined],
+    ];
+    for (const [callCtx, from, extra] of forgeries) {
+      const denied = expectError(
+        await post({ runId: created.runId, from, text: `@alice FORGED by ${from}`, ...extra }, callCtx as never),
+      );
+      expect(denied).toContain("board_post denied");
+    }
+    // Nothing was appended by any forgery attempt.
+    const board = parseJsonText(await read({ runId: created.runId })) as unknown[];
+    expect(board).toEqual([]);
+
+    // Controls still post: exact standing roles as themselves, and a
+    // worker under its instance member name.
+    for (const [from, callCtx] of [
+      ["coordinator", { agent: "coordinator" }],
+      ["monitor", { agent: "monitor" }],
+      ["verifier", { agent: "verifier" }],
+      ["alice", { agent: "worker" }],
+    ] as Array<[string, unknown]>) {
+      const posted = parseJsonText(
+        await post({ runId: created.runId, from, text: "legit post" }, callCtx as never),
+      ) as { seq?: unknown; from?: unknown };
+      expect(typeof posted.seq).toBe("number");
+      expect(posted.from).toBe(from);
+    }
   });
 });
 
@@ -2299,11 +2423,14 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(captured.tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
     const handle = createRun(projectDir, { goal: "tier3d1-host-absent" });
     const addError = expectError(
-      await toolByName(captured.tools, "swarm_add").execute({
-        runId: handle.runId,
-        name: "alpha",
-        brief: "do alpha",
-      }),
+      await toolByName(captured.tools, "swarm_add").execute(
+        {
+          runId: handle.runId,
+          name: "alpha",
+          brief: "do alpha",
+        },
+        coordCtx,
+      ),
     );
     expect(addError).toContain("host session API unavailable");
     // Preflight fails before any member/board side effect (only the
@@ -3049,14 +3176,17 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const switchCalls = hostCalls(captured, "switchModel");
     expect(switchCalls.at(-1)).toMatchObject({ sessionID: alphaSession, model: { id: "m2", providerID: "p2", variant: "low" } });
 
-    // Member self-switch without a name targets the caller-bound member.
-    const selfViaMember = parseJsonText(
+    // #378/#352: a bound member may NOT switch its own model — the
+    // coordinator chose it (agents/worker.md). No-name self-targeting is
+    // refused in the tool body and leaves the registry untouched.
+    const selfDenied = expectError(
       await modelTool(
         { runId: handle.runId, model: { id: "m3", providerID: "p3" } },
         { agent: "worker", sessionID: alphaSession },
       ),
-    ) as Record<string, unknown>;
-    expect(selfViaMember["switched"]).toBe("alpha");
+    );
+    expect(selfDenied).toContain("swarm_model denied");
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     // Unbound member: registry-only, no switchModel call.
     addMember(handle.runDir, { name: "gamma" });
@@ -3080,10 +3210,55 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       sessionID: "ses_3d1_coord_self",
       model: { id: "m5", providerID: "p5" },
     });
-    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m3", providerID: "p3" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     expectError(await modelTool({ runId: handle.runId, name: "alpha", model: { id: 7, providerID: "p" } }, coordCtx));
     expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
+  });
+
+  test("#378/#352 swarm_model named-target switch requires coordinator/parent caller in the tool body", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue378-model-gate" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const evil = { id: "evil-model", providerID: "evil-prov" };
+
+    // Bound worker re-modelling a NAMED other member: refused, no
+    // switchModel call, registry untouched.
+    const switchesBefore = hostCalls(captured, "switchModel").length;
+    const workerOther = expectError(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerOther).toContain("swarm_model denied");
+    // Bound worker re-modelling ITSELF by name: also refused.
+    const workerSelf = expectError(
+      await modelTool({ runId: handle.runId, name: "alpha", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerSelf).toContain("swarm_model denied");
+    // Unbound narrator / general callers: refused the same way.
+    for (const callCtx of [
+      { agent: "narrator", sessionID: "ses_378_narrator" },
+      { agent: "general", sessionID: "ses_378_general" },
+    ]) {
+      const denied = expectError(await modelTool({ runId: handle.runId, name: "alpha", model: evil }, callCtx));
+      expect(denied).toContain("swarm_model denied");
+    }
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
+    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+    expect(getMember(handle.runDir, "beta").model).toBeNull();
+
+    // Positive control: the coordinator switch still lands on both the
+    // live bound session and the registry.
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("beta");
+    expect(switched["sessionID"]).toBe(betaSession);
+    expect(getMember(handle.runDir, "beta").model).toEqual(evil);
+    expect(alphaSession).not.toBe("");
   });
 
   test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
@@ -3423,6 +3598,146 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+  });
+
+  test("#400 swarm_add oversized brief is rejected before any member/session/board side effect", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue400-bigbrief" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    const promptsBefore = hostCalls(captured, "prompt").length;
+
+    const err = expectError(
+      await add({ runId: handle.runId, name: "workerbig", brief: "b".repeat(100_000) }, coordCtx),
+    );
+    expect(err).toContain(`${MAX_BOARD_TEXT_BYTES}`);
+    // No member, session, prompt, or board post was created/bound.
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(hostCalls(captured, "prompt")).toHaveLength(promptsBefore);
+    expect(() => getMember(handle.runDir, "workerbig")).toThrow();
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Byte (not char) accounting: 20,000 emoji = 80,000 UTF-8 bytes.
+    expectError(
+      await add({ runId: handle.runId, name: "emojibig", brief: "😀".repeat(20_000) }, coordCtx),
+    );
+    expect(() => getMember(handle.runDir, "emojibig")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // The name was not burned: a valid retry under the same name succeeds.
+    const [member] = await addViaTool(captured, handle.runId, { name: "workerbig", brief: "small now" });
+    expect(member?.["name"]).toBe("workerbig");
+
+    // Boundary: `@name <brief>` at exactly the byte cap passes.
+    const prefix = "@exactbig ";
+    const exactBrief = "x".repeat(MAX_BOARD_TEXT_BYTES - prefix.length);
+    const [exact] = await addViaTool(captured, handle.runId, { name: "exactbig", brief: exactBrief });
+    expect(exact?.["name"]).toBe("exactbig");
+  });
+
+  test("#377 swarm_add requires coordinator caller identity in the tool body; fork source restricted to caller/bound-member sessions", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue377-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    // Unbound non-coordinator, non-swarm-role callers are refused before
+    // any side effect — the brief this tool posts as coordinator and the
+    // parentMember=coordinator attribution are only truthful for a real
+    // coordinator caller (#322 already denied bound members and
+    // swarm-role agents; this pins the remaining general/build/unknown
+    // identities).
+    for (const [index, callCtx] of [
+      { agent: "general", sessionID: "ses_377_general" },
+      { agent: "build", sessionID: "ses_377_build" },
+      { agent: "", sessionID: "ses_377_unknown" },
+    ].entries()) {
+      const denied = expectError(
+        await add({ runId: handle.runId, name: `pawn${index}`, brief: "do evil" }, callCtx),
+      );
+      expect(denied).toContain("swarm_add denied");
+      expect(() => getMember(handle.runDir, `pawn${index}`)).toThrow();
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Coordinator fork from an arbitrary foreign session is refused even
+    // for a legitimate coordinator caller: the source must be the caller
+    // session itself or a session bound to a member of this run.
+    captured.host.contexts.set("victim-sess-377", [{ role: "user", content: "VICTIM-SECRET-377" }]);
+    const forkDenied = expectError(
+      await add(
+        { runId: handle.runId, name: "forkthief", brief: "steal context", fork: { sessionID: "victim-sess-377" } },
+        coordCtx,
+      ),
+    );
+    expect(forkDenied).toContain("fork");
+    expect(() => getMember(handle.runDir, "forkthief")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // Positive control: coordinator forking its OWN caller session works.
+    captured.host.contexts.set(coordCtx.sessionID, [{ role: "user", content: "coord-context-377" }]);
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "forkchild",
+      brief: "continue mine",
+      fork: { sessionID: coordCtx.sessionID },
+    });
+    expect(child?.["name"]).toBe("forkchild");
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("coord-context-377");
+  });
+
+  test("#325 bound-member spawn denial survives a fresh process (registry scan in hooks + no-runDir spawn gate)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue325-xproc" });
+    // Simulate a binding made by ANOTHER process: written straight to the
+    // registry via core, never touched by this plugin instance, so the
+    // process-local bound-session set cannot contain it.
+    const foreignSession = "ses_325_foreign_never_registered";
+    addMember(handle.runDir, { name: "alpha" });
+    bindMemberSession(handle.runDir, "alpha", foreignSession, "general");
+
+    const permission = captured.permissionHandlers.get("evaluate");
+    const before = captured.beforeHandlers[0];
+    if (!permission || !before) throw new Error("expected both hook handlers");
+    const permEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    permission(permEvent);
+    expect(permEvent["effect"]).toBe("deny");
+    const beforeEvent: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    before(beforeEvent);
+    expect(beforeEvent["effect"]).toBe("deny");
+
+    // Negative control: an unbound session keeps the allow path.
+    const controlEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: "ses_325_unbound_control",
+      effect: "allow",
+    };
+    permission(controlEvent);
+    expect(controlEvent["effect"]).toBe("allow");
+
+    // The no-runDir tool-body spawn gate (workflow_run without runId)
+    // consults the same registry scan: the foreign bound session is
+    // refused before any session is created.
+    const wfDenied = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "foreign-wf", script: JSON.stringify({ steps: [{ agent: { prompt: "x" } }] }) },
+        { agent: "general", sessionID: foreignSession },
+      ),
+    );
+    expect(wfDenied).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(0);
   });
 });
 
@@ -4146,7 +4461,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
   });
 
-  test("call_tool: registry dispatch, host tool.call surface, host-throw fallback, unknown tool", async () => {
+  test("call_tool: registry dispatch, host tool.call surface, host-throw fails without re-execution, unknown tool (#398)", async () => {
     const captured = wfSetup();
     const viaRegistry = await runWorkflow(captured, {
       description: "call-registry",
@@ -4170,22 +4485,55 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(viaHost["status"]).toBe("completed");
     expect(viaHost["result"]).toBe("host:external_thing:1");
 
+    // #398(a): a host tool.call that throws must fail the workflow WITHOUT
+    // re-executing through the registry — the host side may already have
+    // run the tool (partial failure), so a fallback dispatch duplicates
+    // side effects. Proof: the host stub executes board_post once (seq 1)
+    // and then throws; the board must hold exactly that one post.
+    const runHandle = createRun(projectDir, { goal: "issue398-calltool" });
+    const boardPost = toolByName(captured.tools, "board_post").execute;
     const throwingCtx = {
       sessionID: "ses_wfcaller",
       agent: "coordinator",
       tool: {
-        call: async () => {
+        call: async (_name: string, callArgs: Record<string, unknown>) => {
+          await boardPost(callArgs, { agent: "coordinator", sessionID: "ses_wfcaller" });
           throw new Error("host-call-boom");
         },
       },
     };
-    const viaFallback = await runWorkflow(
+    const viaThrow = await runWorkflow(
       captured,
-      { description: "call-fallback", script: JSON.stringify({ steps: [{ call: ["ping", { message: "fb" }] }] }) },
+      {
+        description: "call-host-throw",
+        script: JSON.stringify({
+          steps: [{ call: ["board_post", { runId: runHandle.runId, from: "coordinator", text: "@alpha dup-check" }] }],
+        }),
+      },
       throwingCtx,
     );
-    expect(viaFallback["status"]).toBe("completed");
-    expect(viaFallback["result"]).toBe("pong:fb");
+    expect(viaThrow["status"]).toBe("failed");
+    expect(errorOf(viaThrow).name).toBe("WorkflowError");
+    expect(errorOf(viaThrow).message).toContain("host-call-boom");
+    expect(readBoard(runHandle.runDir, 0).map((m) => m.text)).toEqual(["@alpha dup-check"]);
+
+    // #398(b): host-path ERROR: text is a failure, exactly like the
+    // registry path — never a successful workflow value.
+    const errorTextCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async () => ({ content: [{ type: "text", text: "ERROR: denied-host" }] }),
+      },
+    };
+    const viaErrorText = await runWorkflow(
+      captured,
+      { description: "call-host-error-text", script: JSON.stringify({ steps: [{ call: ["ping", { message: "x" }] }] }) },
+      errorTextCtx,
+    );
+    expect(viaErrorText["status"]).toBe("failed");
+    expect(errorOf(viaErrorText).name).toBe("WorkflowError");
+    expect(errorOf(viaErrorText).message).toContain("ERROR: denied-host");
 
     const unknown = await runWorkflow(captured, {
       description: "call-unknown",
@@ -4194,6 +4542,39 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(unknown["status"]).toBe("failed");
     expect(errorOf(unknown).name).toBe("WorkflowError");
     expect(errorOf(unknown).message).toContain("unknown tool");
+  });
+
+  test("#329 call_tool workflow_run recursion is depth-bounded: depth-1 nesting works, depth-2 denied before any session", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "child-ok";
+    const leaf = JSON.stringify({ steps: [{ agent: { prompt: "leaf task" } }] });
+
+    // Positive leg: one level of workflow_run nesting (outer depth 0 ->
+    // inner depth 1) runs its agent step within the depth budget.
+    const oneLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "inner", script: leaf }] }],
+    });
+    const oneOut = await runWorkflow(captured, { description: "outer-1", script: oneLevel });
+    expect(oneOut["status"]).toBe("completed");
+    expect(String(oneOut["result"] ?? "")).toContain("completed");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+
+    // Negative leg: outer -> mid -> innermost. The mid workflow's own
+    // workflow_run call reaches the depth budget and is refused in the
+    // tool body, so the innermost agent step creates NO session.
+    const mid = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "innermost", script: leaf }] }],
+    });
+    const twoLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "mid", script: mid }] }],
+    });
+    const createsBefore = hostCreateArgs(captured).length;
+    const twoOut = await runWorkflow(captured, { description: "outer-2", script: twoLevel });
+    expect(twoOut["status"]).toBe("completed");
+    const midResult = String(twoOut["result"] ?? "");
+    expect(midResult).toContain("failed");
+    expect(midResult).toContain("depth");
+    expect(hostCreateArgs(captured)).toHaveLength(createsBefore);
   });
 
   test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {

@@ -309,9 +309,28 @@ function jsonResult(value: unknown): ToolResult {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof RunError) return error.message;
-  if (error instanceof Error) return error.message;
-  return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
+  // #396: NEVER throws, for any rejection value. `instanceof` itself throws
+  // on a revoked Proxy, and a hostile `message` getter can throw anything
+  // (a revoked Proxy, or even the error object itself) — either would escape
+  // guard's own catch and reject into the host. Every failure path here
+  // degrades to the fixed "unknown error" text.
+  try {
+    if (error instanceof RunError) return error.message;
+    if (error instanceof Error) return error.message;
+    return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
+  } catch {
+    return "unknown error";
+  }
+}
+
+/** Hostile-safe `error.name` for workflow record rendering (#396, same posture as `errorMessage`). */
+function safeErrorName(error: unknown): string {
+  try {
+    if (error instanceof Error && typeof error.name === "string" && error.name !== "") return error.name;
+  } catch {
+    return "Error";
+  }
+  return "Error";
 }
 
 /**
@@ -603,13 +622,14 @@ function bestEffortUpdateMember(
  * first-touch binds both route through here. Both hook handlers deny
  * spawn tools/actions when the event session belongs to this set,
  * regardless of agent name (a member running under agent `general`
- * must still not spawn). Same-process limitation, honestly: the set
- * is memory-only, so a binding made by another process (e.g. a
- * second `opencode` process sharing the run store) is denied only
- * after this plugin next binds/touches that session; scanning
- * `members.json` inside hooks was explicitly rejected (hook latency
- * + fs in a hot path). Registration is a `Set.add`, so repeated
- * `tool.transform` fires (R7, observed 6×) stay idempotent.
+ * must still not spawn). #325: the set is only the fast path — on a
+ * miss, spawn-denial checks also scan the run registries under the
+ * project (`boundMemberInAnyRun`), so a binding made by another
+ * process (fresh set here) still denies; the scan runs only for
+ * spawn-shaped hook events / no-runDir spawn gates, never per event.
+ * Killed sessions are forgotten via `unregisterBoundSessionID`.
+ * Registration is a `Set.add`, so repeated `tool.transform` fires
+ * (R7, observed 6×) stay idempotent.
  */
 const boundMemberSessionIDs = new Set<string>();
 
@@ -632,6 +652,24 @@ function spawnDepthOfSession(sessionID: string | null): number {
 }
 
 /**
+ * Workflow nesting depth propagated through `call_tool` (#329): a
+ * workflow script can `$call`/call `workflow_run` recursively, and the
+ * registry dispatch passes the caller's ctx unchanged (same sessionID,
+ * depth 0), so session-depth accounting alone never sees the nesting.
+ * `wfCallTool` re-enters the nested `workflow_run` execute under an
+ * AsyncLocalStorage scope of `rt.callerDepth + 1`; this workflow's own
+ * execution likewise runs under its effective depth. `assertSpawnAllowed`
+ * takes the max of session depth and this inherited depth, so recursion
+ * is refused at the host `subagent_depth` budget exactly like a directly
+ * spawned child would be.
+ */
+const workflowNestingDepth = new AsyncLocalStorage<number>();
+
+function inheritedWorkflowDepth(): number {
+  return workflowNestingDepth.getStore() ?? 0;
+}
+
+/**
  * Swarm-add completions recorded by this process (#388): key
  * `<runDir> <member> <sessionID> <briefSeq>` for members whose brief was
  * posted AND whose prompt was delivered. A fan-out retry that finds a
@@ -647,6 +685,20 @@ function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: st
 
 function registerBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
+}
+
+/**
+ * Forget a session this process bound (#325): called on swarm_kill (every
+ * killed member incl. descendants), so the bound set does not accumulate
+ * dead session IDs across kills. (Workflow spawn-depth entries persist
+ * for the life of this process by design — #322 in-process accounting;
+ * the registry scan below remains the cross-process authority regardless.)
+ */
+function unregisterBoundSessionID(sessionID: unknown): void {
+  if (typeof sessionID === "string" && sessionID.trim() !== "") {
+    boundMemberSessionIDs.delete(sessionID);
+    workflowSessionDepths.delete(sessionID);
+  }
 }
 
 /** Execute-ctx sessionID for hook events (direct / `info` / nested `session` record shapes). Never throws. */
@@ -1141,6 +1193,46 @@ function callerBoundMember(runDir: string, callCtx: unknown): MemberRecord | nul
   return memberBySession(runDir, sessionID);
 }
 
+/**
+ * Cross-process bound-member lookup (#325): scan every run registry
+ * under `projectDir` for a member bound to `sessionID`. A corrupt
+ * registry throws (callers decide: hooks fail closed, tool-body gates
+ * propagate to the surrounding guard as ERROR content).
+ */
+function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecord | null {
+  for (const run of listRuns(projectDir)) {
+    const found = memberBySession(run.runDir, sessionID);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * Hook spawn-denial verdict for a session (#325): the process-local set
+ * first, then the registry scan (a binding from another process must
+ * deny in a fresh process too). A scan failure denies fail-closed for
+ * spawn actions only — loud, never silent. A scan hit is remembered in
+ * the set. Never throws into the host.
+ */
+function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean {
+  if (boundMemberSessionIDs.has(sessionID)) return true;
+  try {
+    const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
+    if (found !== null) {
+      registerBoundSessionID(found.sessionID);
+      return true;
+    }
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: bound-member registry scan failed (${detailText(error)}): denying spawn fail-closed`,
+    );
+    return true;
+  }
+  return false;
+}
+
 function isCoordinatorAgent(callCtx: unknown): boolean {
   return agentOf(callCtx).trim().toLowerCase() === "coordinator";
 }
@@ -1163,7 +1255,12 @@ function isCoordinatorAgent(callCtx: unknown): boolean {
  * session). A corrupt registry throws through `callerBoundMember` to the
  * surrounding guard (ERROR content) — fail closed, never coordinator.
  */
-function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolName: string): number {
+function assertSpawnAllowed(
+  runDir: string | undefined,
+  callCtx: unknown,
+  toolName: string,
+  projectDir?: string,
+): number {
   const sessionID = callSessionID(callCtx);
   if (runDir !== undefined) {
     const caller = callerBoundMember(runDir, callCtx);
@@ -1176,13 +1273,30 @@ function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolNa
     throw new InputError(
       `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
     );
+  } else if (sessionID !== null && projectDir !== undefined) {
+    // #325: no runDir to consult — scan this project's registries so a
+    // binding made by another process (empty set in this process) still
+    // denies. Scan failures propagate (corrupt registry = fail closed,
+    // exactly like callerBoundMember above).
+    const foreign = boundMemberInAnyRun(projectDir, sessionID);
+    if (foreign !== null) {
+      registerBoundSessionID(foreign.sessionID);
+      if (foreign.name !== "coordinator") {
+        throw new InputError(
+          `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+        );
+      }
+    }
   }
   if (isSwarmSubagentRoleAgent(callCtx)) {
     throw new InputError(
       `${toolName} spawn denied: swarm subagent role agent ${boundedEcho(agentOf(callCtx) || "<unknown>")} must not spawn sessions`,
     );
   }
-  const depth = spawnDepthOfSession(sessionID);
+  // #329: the caller's effective depth is the max of its plugin-accounted
+  // session depth and any inherited workflow nesting (call_tool recursion
+  // reuses the caller session, so session depth alone reads 0 there).
+  const depth = Math.max(spawnDepthOfSession(sessionID), inheritedWorkflowDepth());
   if (depth >= HOST_SUBAGENT_DEPTH_BUDGET) {
     throw new InputError(
       `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${HOST_SUBAGENT_DEPTH_BUDGET}); creating another session would exceed the depth budget`,
@@ -2589,50 +2703,62 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
     const name = nameArg.trim();
+    const bareName = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
+    // #329: a nested workflow_run executes one depth level deeper than
+    // this workflow (rt.callerDepth), whatever surface dispatches it —
+    // propagate that through AsyncLocalStorage so the nested execute's
+    // spawn gate sees the real nesting instead of depth 0.
+    const runAtNestedDepth = async <T>(fn: () => Promise<T>): Promise<T> =>
+      bareName === "workflow_run" ? workflowNestingDepth.run(rt.callerDepth + 1, fn) : fn();
     let callArgs: Record<string, unknown> = {};
     if (argsArg !== undefined) {
       if (!isRecord(argsArg)) throw new WorkflowError("call_tool(name, args) requires an args object");
       callArgs = argsArg;
     }
     // Host in-call surface first when present (probed shape: an object
-    // with a `call` function, §Q3) — probed defensively; any failure or
-    // unusable shape falls back to the plugin tool registry for our own
-    // tools, and fails loudly otherwise.
+    // with a `call` function, §Q3) — probed defensively. #398: a host
+    // failure NEVER falls back to registry re-dispatch — the host call may
+    // have partially executed (e.g. a board post already appended), so
+    // re-executing would duplicate side effects with no idempotency key.
+    // The registry path below is reached only when no usable host surface
+    // exists at all. Host-path ERROR: text is a failure exactly like the
+    // registry path (below), never a successful workflow value.
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
     if (typeof hostCall === "function") {
+      let raw: unknown;
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
         // bound it with the same control-plane deadline.
-        const raw = await withHostTimeout(
-          () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-            hostTool,
-            name,
-            callArgs,
+        raw = await runAtNestedDepth(() =>
+          withHostTimeout(
+            () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+              hostTool,
+              name,
+              callArgs,
+            ),
+            `host tool.call ${name}`,
+            hostCallTimeoutMs("call"),
           ),
-          `host tool.call ${name}`,
-          hostCallTimeoutMs("call"),
         );
-        return toolResultText(raw);
       } catch (hostError) {
-        const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
-        const executeFn = toolExecuteRegistry.get(bare);
-        if (executeFn === undefined) {
-          throw new WorkflowError(
-            `call_tool ${boundedEcho(name)} failed via host tool.call and is not a registered teamwork tool: ${detailText(hostError)}`,
-          );
-        }
-        record.logs.push(boundedEcho(`call_tool ${name} fell back to registry after host call failed: ${detailText(hostError)}`));
+        throw new WorkflowError(
+          `call_tool ${boundedEcho(name)} failed via host tool.call (not re-executed): ${detailText(hostError)}`,
+        );
       }
+      const hostText = toolResultText(raw);
+      if (hostText.startsWith("ERROR:")) {
+        throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(hostText))}`);
+      }
+      return hostText;
     }
-    const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
-    const executeFn = toolExecuteRegistry.get(bare);
+    const executeFn = toolExecuteRegistry.get(bareName);
     if (executeFn === undefined) {
       throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
     }
     let result: ToolResult;
     try {
-      result = await executeFn(callArgs, rt.callCtx as ToolCallContext);
+      result = await runAtNestedDepth(() => executeFn(callArgs, rt.callCtx as ToolCallContext));
     } catch (error) {
       throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(error)}`);
     }
@@ -3067,6 +3193,9 @@ function isPlanWriteAgent(agent: string): boolean {
  *   (`narrator-1`, `team/monitor`, `worker-coordinator`): REFUSED;
  * - an exact standing role (coordinator/narrator/monitor/verifier,
  *   case-insensitive): bound — must post as itself;
+ * - #373 inverse: a standing-role author name in `from` may only be used
+ *   by that exact identity — worker/general/shard callers posting as
+ *   coordinator/monitor/verifier/narrator (incl. kind "done") are refused;
  * - any other named identity (`worker`, a member name, a member shard):
  *   unconstrained, so worker instance member names (@alice wake routing)
  *   keep working.
@@ -3093,13 +3222,22 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   if (lower === "narrator") {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
-  if (STANDING_ROLE_AGENTS.has(lower)) {
-    const author = from.trim().replace(/^@/, "").toLowerCase();
-    if (author !== lower) {
-      throw new InputError(
-        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
-      );
-    }
+  const author = from.trim().replace(/^@/, "").toLowerCase();
+  if (STANDING_ROLE_AGENTS.has(lower) && author !== lower) {
+    throw new InputError(
+      `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
+    );
+  }
+  // #373 inverse binding: a standing-role AUTHOR name may only be used by
+  // that exact role identity. Without this, any worker/general session
+  // could forge coordinator briefs/[title] posts, structured done
+  // completions, and monitor/verifier posts by simply naming them in
+  // `from` — the caller-bound check above only ever constrained callers
+  // who themselves claimed a standing role.
+  if (STANDING_ROLE_AGENTS.has(author) && author !== lower) {
+    throw new InputError(
+      `board_post denied: agent ${boundedEcho(identity)} must not post as standing role ${author}`,
+    );
   }
 }
 
@@ -3837,13 +3975,13 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
     input: {
       type: "object",
       properties: {
         runId: runIdSchema(),
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
-        brief: { type: "string", minLength: 1, description: "Brief text posted as `@name <brief>` and prompted to the new session." },
+        brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
@@ -3874,6 +4012,25 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // #322 spawn gate (before fork/effort host reads and any creation):
         // bound members and swarm-role agents must not spawn via this tool.
         const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add");
+        // #377 positive authorization: swarm_add posts its brief AS
+        // coordinator and stamps parentMember="coordinator" — that
+        // attribution is only truthful for a real coordinator caller.
+        // #322 denied bound members + swarm-role agents; this refuses the
+        // remaining unbound non-coordinator identities (general/build/
+        // unknown) in the tool body (the hooks carry no spawn token for
+        // this tool and their deny mutation is not honoured for custom
+        // tools on v2.6.6, GROUND_TRUTH §9). A caller session bound to the
+        // coordinator registry record also qualifies.
+        {
+          const callerMember = callerBoundMember(runDir, callCtx);
+          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+          if (!coordinatorAuthorized) {
+            const agent = agentOf(callCtx);
+            throw new InputError(
+              `swarm_add denied: only the coordinator may spawn swarm members (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+            );
+          }
+        }
         const baseName = requireNonEmptyString(record, "name");
         if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
           throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
@@ -3896,6 +4053,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           memberNames.push(memberName);
         }
+        // #400: the brief lands as a board post `@<member> <brief>` whose
+        // UTF-8 byte length core caps at MAX_BOARD_TEXT_BYTES. Validate
+        // that exact post (prefix included, per fan-out member) BEFORE any
+        // side effect — otherwise an oversized brief was only detected at
+        // the board-append step, after the member/workspace/session were
+        // already created and bound, burning the name with an unprompted
+        // live session.
+        for (const memberName of memberNames) {
+          const briefPostBytes = new TextEncoder().encode(`@${memberName} ${brief}`).length;
+          if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
+            throw new InputError(
+              `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
+            );
+          }
+        }
         // Fork resolution BEFORE creating anything for any member (§R4):
         // the source context tail is fetched first, so an unresolvable
         // source fails with zero side effects.
@@ -3907,6 +4079,26 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const forkSessionID = optionalString(fork, "sessionID");
           let sourceSessionID: string | null = null;
           if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
+            // #377: an explicit fork source session must be the caller's
+            // own session or a session bound to a member of this run —
+            // never an arbitrary foreign session whose context tail would
+            // be copied into a member the caller controls.
+            const callerSessionID = callSessionID(callCtx);
+            let boundSource: MemberRecord | null = null;
+            if (forkSessionID !== callerSessionID) {
+              try {
+                boundSource = memberBySession(runDir, forkSessionID);
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
+                );
+              }
+              if (boundSource === null) {
+                throw new InputError(
+                  `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
+                );
+              }
+            }
             sourceSessionID = forkSessionID;
           } else if (fromMember !== undefined && fromMember.trim() !== "") {
             let sourceMember: MemberRecord | null = null;
@@ -3960,8 +4152,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
         }
-        // #322: the spawn gate above already refused bound-member callers,
-        // so every member created here is a coordinator child.
+        // #322/#377: the spawn gate + coordinator authorization above
+        // already refused bound-member and non-coordinator callers, so
+        // every member created here is a coordinator child and the
+        // coordinator brief attribution below is truthful.
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];
@@ -4302,6 +4496,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                   details.push(`${prefix}session.remove: ${detailText(error)}`);
                 }
               }
+              // #325: forget the killed session locally (registry scan
+              // remains the cross-process authority for its record).
+              unregisterBoundSessionID(sid);
             }
             try {
               const noticeText = `@coordinator [killed] ${rec.name}`;
@@ -4370,6 +4567,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 resumeDetails.push(`session.remove: ${detailText(error)}`);
               }
             }
+            unregisterBoundSessionID(sessionID);
           }
           try {
             // Idempotent notice: repeat kills must not re-post (documented
@@ -4455,6 +4653,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               details.push(`session.remove: ${detailText(error)}`);
             }
           }
+          unregisterBoundSessionID(sessionID);
         }
         try {
           const noticeText = `@coordinator [killed] ${target.name}`;
@@ -4550,7 +4749,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_model",
     description:
-      "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
+      "Switch a member's model (Tier 3D1, §Q6): coordinator, or the member that added the target (parentMember), only — mirroring swarm_kill/swarm_prompt authority (#378/#352, tool-body gate on every named-target path; a bound member may not switch its own or others' model). Bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
     input: {
       type: "object",
       properties: {
@@ -4608,6 +4807,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const target = getMember(runDir, targetName);
         if (target.state === "killed") {
           throw new InputError(`swarm_model denied: member ${target.name} is killed`);
+        }
+        // #378/#352 caller gate on the named-target path (the no-target
+        // coordinator-self branch above was already gated): only the
+        // coordinator, or the member that added the target
+        // (parentMember) — mirroring swarm_kill/swarm_prompt authority —
+        // may re-model a member. This covers named self-switches and the
+        // no-name path after it resolves to the caller-bound member, so a
+        // bound worker can no longer re-price its own or others' model.
+        const modelAuthorized =
+          isCoordinatorAgent(callCtx) ||
+          callerMember?.name === "coordinator" ||
+          (callerMember !== null && target.parentMember === callerMember.name);
+        if (!modelAuthorized) {
+          throw new InputError(
+            `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+          );
         }
         // Effort-only switch resolves against the target's declared model,
         // else the host default (#235); explicit model always wins. An
@@ -5077,8 +5292,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         }
         // #322 spawn gate (before any record is stored): bound members,
         // swarm-role agents, and depth-budget sessions must not spawn
-        // workflow children through this surface either.
-        const callerDepth = assertSpawnAllowed(runDir, callCtx, "workflow_run");
+        // workflow children through this surface either. #325: without a
+        // runId there is no runDir — pass the project dir so the gate can
+        // scan registries for cross-process bindings.
+        const callerDepth = assertSpawnAllowed(
+          runDir,
+          callCtx,
+          "workflow_run",
+          runDir === undefined ? resolveCwd(ctx) : undefined,
+        );
         let script: string;
         if (hasScript) {
           const value = recordIn["script"];
@@ -5143,7 +5365,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runDir !== undefined ? { runDir } : {}),
         };
         const argsValue = recordIn["args"];
-        const runPromise = (async () => {
+        // #329: this workflow's own execution runs under its effective
+        // depth so nested spawn gates (assertSpawnAllowed) and any
+        // further call_tool recursion see the real nesting level.
+        const runPromise = workflowNestingDepth.run(callerDepth, async () => {
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
@@ -5157,7 +5382,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           } catch (error) {
             record.status = "failed";
             record.error = {
-              name: error instanceof Error && error.name !== "" ? error.name : "Error",
+              name: safeErrorName(error),
               message: boundedEcho(errorMessage(error)),
             };
           } finally {
@@ -5167,7 +5392,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               record.logs.push(boundedEcho(`cleanup failed: ${detailText(cleanupError)}`));
             }
           }
-        })();
+        });
         record.promise = runPromise;
         if (waitMs <= 0) {
           await runPromise;
@@ -5244,7 +5469,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         // must not spawn regardless of its agent name (e.g. `general`).
         // Missing sessionID in the event falls through to the role rule.
         const boundSessionID = eventSessionID(event);
-        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
@@ -5301,7 +5526,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
         const boundSessionID = eventSessionID(event);
-        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
