@@ -66,14 +66,21 @@
  * structured done post end-to-end.
  *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
- * registered best-effort at every registrar shape the host may expose, under
+ * registered best-effort at the registrar shapes the host may expose, under
  * the host's canonical SHORT names — `permission.hook("evaluate")` and
- * `tool.hook("execute.before")` on v2.6.6 (the long `"tool.execute.before"`
- * name throws there, #196) — plus plausible fallback shapes
+ * `tool.hook("execute.before")` on v2.6.6 — plus plausible fallback shapes
  * (`ctx.tool.execute.before`, `ctx.hook("evaluate"|"execute.before")`), each
  * isolated so one registrar failure cannot break `setup` (but is loud via
- * the guarded `[teamwork] WARN` signal, #169). The returned `hooks` record
- * keeps the long-name keys for compatibility. Deny here mutates
+ * the guarded `[teamwork] WARN` signal, #169). Registration is
+ * first-success-wins per handler (#292): a multi-shape host cannot
+ * double-register an identity. The long names are NOT registration names
+ * on v2.6.6 (#288): `"tool.execute.before"` throws there (#196), while
+ * `"permission.evaluate"` is silently dead (no name validation; it
+ * registers under a key that never fires). The returned `hooks` record is
+ * a test seam only (#289): v2.6.6 never inspects it (only the callable
+ * cleanup runs at unload), so it is keyed by the SHORT canonical names,
+ * with the long descriptive names retained as aliases for existing test
+ * consumers. Deny here mutates
  * (`effect: "deny"` / `denied: true`) the event object; read-back
  * verifies it only on `permission.evaluate` — on
  * `tool.execute.before` the host discards both fields (copy-back is
@@ -262,7 +269,13 @@ export interface PluginContext {
   model?: unknown;
 }
 
-/** Cleanup returned from `setup`; also carries the handlers for hosts that read hooks off the return value. */
+/**
+ * Cleanup returned from `setup` (the callable runs at unload on v2.6.6).
+ * `hooks` is a test seam only (#289): the host never reads it there, so
+ * its keys are the SHORT canonical registration names (`evaluate`,
+ * `execute.before`), with long descriptive aliases retained for existing
+ * test consumers — the long names must never be used to register.
+ */
 export interface SetupCleanup {
   (): string[];
   hooks: Record<string, HookHandler>;
@@ -3872,7 +3885,7 @@ function planSchema(): ToolInputSchema {
   };
 }
 
-function registerTools(ctx: unknown, editor: ToolEditor): void {
+function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<string> = new Set()): void {
   editor.namespace({
     name: "teamwork",
     description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
@@ -3880,11 +3893,32 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   // Setup-captured caller location for workflow `inherit` workspaces
   // (§3.4b): `ctx.location.project.directory`/`directory` at registration.
   const setupLocationDir = resolveCwd(ctx);
-  // Register + remember the execute fn for workflow `call_tool` dispatch.
-  // Re-fired transforms simply overwrite the same entries (idempotent, R7).
+  // #295: remember the execute fn for workflow `call_tool` dispatch ONLY
+  // after the host editor accepts the definition. The setup safeEditor
+  // signals rejection by returning `false` (it already recorded the loud
+  // failure); a raw editor may instead throw. Either way the tool must
+  // not stay callable — and a stale entry from an earlier setup in this
+  // process is pruned — UNLESS this same setup already registered it on
+  // an earlier transform fire (#293 duplicate-rejecting re-fire), in
+  // which case the host catalog still holds fire #1's tool.
+  // Residual (#295): a host that silently skips an invalid def while
+  // `add()` returns normally gives no signal on the void API, so that
+  // path remains undetectable here (binary log only) — not claimed fixed.
+  // Re-fired transforms overwrite the same entries (idempotent, R7).
   const addAndRegister = (def: ToolDefinition): void => {
+    let accepted: unknown;
+    try {
+      accepted = (editor.add as (tool: ToolDefinition) => unknown)(def);
+    } catch {
+      if (!alreadyRegistered.has(def.name)) toolExecuteRegistry.delete(def.name);
+      return;
+    }
+    if (accepted === false) {
+      if (!alreadyRegistered.has(def.name)) toolExecuteRegistry.delete(def.name);
+      return;
+    }
     toolExecuteRegistry.set(def.name, def.execute);
-    editor.add(def);
+    alreadyRegistered.add(def.name);
   };
 
   addAndRegister({
@@ -6048,24 +6082,30 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
 }
 
 /**
- * Register hooks at every guarded registrar shape the host may expose,
+ * Register hooks at the guarded registrar shapes the host may expose,
  * under canonical SHORT names (`"evaluate"`, `"execute.before"` — probed
- * live on v2.6.6, #196; the long `"tool.execute.before"` /
- * `"permission.evaluate"` names throw). Every host property read goes
- * through `safeGet`, and each attempt is isolated: a throwing/missing
- * registrar only records a note and never breaks `setup` (never-throw
- * invariant, #149/#150/#163/#199).
+ * live on v2.6.6, #196). The long names behave DIFFERENTLY there (#288):
+ * `"tool.execute.before"` throws (registry lookup misses → TypeError),
+ * while `"permission.evaluate"` is silently dead (no name validation —
+ * it registers under a key that never fires), so neither long name may
+ * ever be used for registration. First successful shape wins per
+ * handler (#292): later alias shapes for an already-registered handler
+ * are skipped, while a throwing first shape falls through to the next.
+ * Every host property read goes through `safeGet`, and each attempt is
+ * isolated: a throwing/missing registrar only records a note and never
+ * breaks `setup` (never-throw invariant, #149/#150/#163/#199).
  */
 function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandler> {
   const permissionEvaluate = permissionEvaluateHandler(notes, ctx);
   const toolExecuteBefore = toolExecuteBeforeHandler(notes, ctx);
-  const attempts: Array<{ label: string; run: () => void }> = [];
+  const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => void }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
   const permissionHook = safeGet(permissionObj, "hook");
   if (typeof permissionHook === "function") {
     attempts.push({
       label: "permission hook (evaluate)",
+      kind: "permission",
       run: () => {
         (permissionHook as (name: string, handler: HookHandler) => unknown).call(
           permissionObj,
@@ -6082,6 +6122,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   if (typeof toolBefore === "function") {
     attempts.push({
       label: "tool.execute.before hook",
+      kind: "tool",
       run: () => {
         (toolBefore as (handler: HookHandler) => unknown).call(toolExecuteObj, toolExecuteBefore);
       },
@@ -6092,6 +6133,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   if (typeof toolHook === "function") {
     attempts.push({
       label: "tool hook (execute.before)",
+      kind: "tool",
       run: () => {
         (toolHook as (name: string, handler: HookHandler) => unknown).call(
           toolObj,
@@ -6107,6 +6149,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     attempts.push(
       {
         label: "permission hook (evaluate)",
+        kind: "permission",
         run: () => {
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
@@ -6117,6 +6160,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
       },
       {
         label: "tool hook (execute.before)",
+        kind: "tool",
         run: () => {
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
@@ -6128,9 +6172,18 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     );
   }
 
+  // #292 first-success-wins per handler: skip later alias shapes once a
+  // handler is registered; a throwing shape falls through to the next.
+  let permissionRegistered = false;
+  let toolRegistered = false;
+  let executedAttempts = 0;
   for (const attempt of attempts) {
+    if (attempt.kind === "permission" ? permissionRegistered : toolRegistered) continue;
+    executedAttempts += 1;
     try {
       attempt.run();
+      if (attempt.kind === "permission") permissionRegistered = true;
+      else toolRegistered = true;
       notes.push(`registered: ${attempt.label}`);
     } catch (error) {
       notes.push(`hook registration failed (${attempt.label}): ${errorMessage(error)}`);
@@ -6143,7 +6196,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
       );
     }
   }
-  if (attempts.length === 0) {
+  if (executedAttempts === 0) {
     notes.push("hook registration degraded: no hook registrar available");
     loudSignal(
       ctx,
@@ -6152,7 +6205,12 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     );
   }
 
+  // Test seam only (#289): v2.6.6 never reads this record. SHORT
+  // canonical registration names are primary; long descriptive aliases
+  // are retained for existing test consumers (never register by them).
   return {
+    evaluate: permissionEvaluate,
+    "execute.before": toolExecuteBefore,
     "permission.evaluate": permissionEvaluate,
     "tool.execute.before": toolExecuteBefore,
   };
@@ -6185,18 +6243,17 @@ function transformWatchdogMs(): number {
   return TRANSFORM_WATCHDOG_DEFAULT_MS;
 }
 
+/** Exported for tests only (#294): process-local workflow record count. Kept off the shipped plugin object, whose shape is exactly `{id, setup}` per the host contract (GROUND_TRUTH §9) — the #404 exported-for-test module precedent (`assertInside` in core). */
+export function workflowRecordCountForTest(): number {
+  return workflowRecords.size;
+}
+
 const plugin = {
   id: "opencode-teamwork",
-  // Hardcoded, not imported from package.json: the shipped entry may be
-  // loaded as a raw single TS file by the Bun host or copied alone into
-  // `.opencode/plugins/` as one bundle, where a relative package.json
-  // import would not resolve. A unit test asserts sync with package.json
-  // (#209), so drift fails `bun run check` instead of shipping silently.
-  version: "0.1.0",
-  /** Test seam only: process-local workflow record count (no prod use). */
-  __workflowRecordCount(): number {
-    return workflowRecords.size;
-  },
+  // No `version` field (#290): the v2.6.6 loader schema accepts only
+  // {id,setup}/{id,effect} and reads only id/setup — `plugin list`
+  // shows "local" for local installs — so a version export was a dead
+  // field the #209 sync test guarded to no host-visible effect.
   setup(ctx: PluginContext): SetupCleanup {
     const notes: string[] = [];
     const hostCtx: unknown = ctx;
@@ -6211,6 +6268,10 @@ const plugin = {
     // cleanup/unload check below — the host-drift smoke's
     // positive-evidence grep (#201) remains the external backstop.
     let toolsFailure: string | undefined;
+    // #293: distinct tool names accepted across ALL transform fires of
+    // this setup — per-fire counters alone false-degrade on a
+    // duplicate-rejecting re-fire while fire #1's tools stand.
+    const cumulativeRegistered = new Set<string>();
     let transformAccepted = false;
     let transformFired = false;
     let neverFiredWarned = false;
@@ -6247,47 +6308,75 @@ const plugin = {
             (editor: ToolEditor) => {
               transformFired = true;
               clearWatchdog();
+              const namesBeforeFire = new Set(cumulativeRegistered);
+              const notesBeforeFire = notes.length;
+              const toolsFailureBeforeFire = toolsFailure;
               let localFailure: string | undefined;
-              let localRegistered = 0;
+              let localOtherFailure = false;
+              const localAddFailedNames: string[] = [];
               const fail = (message: string): void => {
                 if (localFailure === undefined) localFailure = message;
                 recordToolsFailure(message);
               };
               // Per-call isolation: a missing/throwing namespace cannot
               // block adds, and one throwing add cannot block the rest.
+              // `add` returns false on rejection (#295) so registerTools
+              // skips the workflow registry entry for that tool.
               const safeEditor: ToolEditor = {
                 namespace: (ns) => {
                   const namespaceFn = safeGet(editor, "namespace");
                   if (typeof namespaceFn !== "function") {
+                    localOtherFailure = true;
                     fail("editor.namespace unavailable");
                     return;
                   }
                   try {
                     (namespaceFn as (ns: { name: string; description: string }) => unknown).call(editor, ns);
                   } catch (error) {
+                    localOtherFailure = true;
                     fail(`editor.namespace failed: ${errorMessage(error)}`);
                   }
                 },
                 add: (toolDef) => {
                   const addFn = safeGet(editor, "add");
                   if (typeof addFn !== "function") {
+                    localOtherFailure = true;
                     fail("editor.add unavailable");
-                    return;
+                    return false;
                   }
                   try {
                     (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
-                    localRegistered += 1;
+                    return true;
                   } catch (error) {
+                    localAddFailedNames.push(toolDef.name);
                     fail(`editor.add(${toolDef.name}) failed: ${errorMessage(error)}`);
+                    return false;
                   }
                 },
               };
               try {
-                registerTools(hostCtx, safeEditor);
+                registerTools(hostCtx, safeEditor, cumulativeRegistered);
               } catch (error) {
+                localOtherFailure = true;
                 fail(`registerTools failed: ${errorMessage(error)}`);
               }
-              emitToolSignal(localFailure, localRegistered);
+              // #293: a re-fire whose ONLY failures are duplicate
+              // re-adds of names this setup already registered is not
+              // degradation — fire #1's tools stand in the host catalog.
+              // Roll back this fire's failure notes and signal the
+              // cumulative distinct count instead of a false 0-tool WARN.
+              const duplicateOnlyFailure =
+                localFailure !== undefined &&
+                !localOtherFailure &&
+                localAddFailedNames.length > 0 &&
+                localAddFailedNames.every((name) => namesBeforeFire.has(name));
+              if (duplicateOnlyFailure) {
+                notes.length = notesBeforeFire;
+                toolsFailure = toolsFailureBeforeFire;
+                emitToolSignal(undefined, cumulativeRegistered.size);
+              } else {
+                emitToolSignal(localFailure, cumulativeRegistered.size);
+              }
             },
           );
           transformAccepted = true;
