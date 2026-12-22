@@ -17,10 +17,16 @@ you report leaves, as board posts.
 
 ## Wake rule
 
-You wake only on posts addressed `@your-name`, `@your-prefix`, or `@all`.
-`@name` is a doorbell, not a CC: a post addressed to another member is not
-for you — do not scale your work to it. Wait with `teamwork_board_wait` between
-briefs; do not poll or narrate.
+You wake only on posts addressed `@your-exact-name`, `@your-prefix` (a
+shard base shorter than your name, e.g. `@parser` for `parser-1`), or
+`@all`. Precision matters twice over: (1) a brief addressed to your exact
+name may wake a sibling whose name extends yours (forbidden by the
+coordinator naming rule — if it happens, treat a brief not naming you
+exactly as not yours and say so); (2) a post addressed only to a prefix of
+your name is a group wake, not your brief, unless it also names you
+exactly. `@name` is a doorbell, not a CC: a post addressed to another
+member is not for you — do not scale your work to it. Wait with
+`teamwork_board_wait` between briefs; do not poll or narrate.
 
 ## Brief contract
 

@@ -26,7 +26,11 @@ own their conversations. The shared board is your only control channel.
    names only, even though the wake filter honors prefixes). Keep incidental
    `@other` tokens out of briefs: any coordinator `@member` post counts as
    that member's (re-)brief for `status`, so an incidental mention opens a
-   fresh incomplete obligation. The brief is
+   fresh incomplete obligation. **Never name a member so that another
+   member's name extends it with a dash** (`parser-1` alongside `parser-1-2`
+   is forbidden): the wake filter treats `@parser-1` as a prefix of
+   `parser-1-2`, so the sibling wakes on a brief not assigned to it, while
+   `status` (exact-name only) never tracks the sibling. The brief is
    the worker's first message and must carry: owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
@@ -62,8 +66,11 @@ own their conversations. The shared board is your only control channel.
    **newest brief governs** — older ones are context by `#seq` reference
    only). If the fresh session still posts no `[done]` artifact, record the
    member as incomplete in the plan/view and brief a replacement — never
-   paper over the gap. (`opencode-teamwork status` surfaces the same
-   board-derived incomplete list per run.) Acknowledge a completion
+   paper over the gap. (`opencode-teamwork status` shows an **advisory**
+   board-derived `incomplete=` list: it accepts legacy unbound `[done]`
+   posts by sequence order and does not verify artifact evidence on disk,
+   so it can differ from your verified incomplete list — your board +
+   artifact check above is authoritative, status is a hint.) Acknowledge a completion
    **without** `@mentioning` the member (use `@all` or no post): any
    coordinator `@member` post reads as a new brief — to the member's wake
    filter and to `status` — and reopens them.
