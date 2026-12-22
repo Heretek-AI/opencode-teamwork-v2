@@ -1507,11 +1507,15 @@ interface BudgetState {
   deadlineMs?: number;
 }
 
-type WorkflowStatusValue = "running" | "completed" | "failed";
+type WorkflowStatusValue = "running" | "completed" | "failed" | "cancelled";
 
 interface WorkflowRecord {
   workflowId: string;
   status: WorkflowStatusValue;
+  /** Set by workflow_status cancel / plugin unload (#333): primitives refuse new work and settle keeps `cancelled`. */
+  cancelled: boolean;
+  /** Runtime captured at launch so cancel/unload can interrupt+clean up without the launching call (#333). */
+  runtime?: WorkflowRuntime;
   result?: unknown;
   error?: { name: string; message: string };
   logs: string[];
@@ -1560,6 +1564,10 @@ function workflowStatusPayload(record: WorkflowRecord): Record<string, unknown> 
   };
   if (record.status === "completed") payload["result"] = record.result ?? null;
   if (record.status === "failed" && record.error !== undefined) payload["error"] = record.error;
+  if (record.status === "cancelled") {
+    payload["cancelled"] = true;
+    if (record.error !== undefined) payload["error"] = record.error;
+  }
   return payload;
 }
 
@@ -1793,7 +1801,8 @@ async function interruptSessionsBestEffort(
   sessionIDs: Iterable<string>,
 ): Promise<void> {
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
-  const waitFn = hostFn(rt.hostCtx, "session", "wait");
+  // #333/#340: cleanup waits use the short kill deadline, never the 600s agent-turn bound.
+  const waitFn = hostKillWaitFn(rt.hostCtx);
   for (const sessionID of sessionIDs) {
     if (interruptFn !== undefined) {
       try {
@@ -1814,6 +1823,69 @@ async function interruptSessionsBestEffort(
 
 async function interruptInFlight(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   await interruptSessionsBestEffort(rt, record, [...record.inFlight]);
+}
+
+/** Refuse new workflow work once cancellation was requested (#333). */
+function assertNotCancelled(record: WorkflowRecord): void {
+  if (record.cancelled) throw new WorkflowError("workflow cancelled");
+}
+
+/**
+ * Cancel a running workflow (#333): flag first (primitives refuse new
+ * work, settle keeps `cancelled` instead of completed/failed), then
+ * interrupt in-flight sessions so their waits settle; the run's own
+ * finally-cleanup removes sessions and reaps ephemeral workspaces.
+ * Returns false when the record had already settled.
+ */
+async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord): Promise<boolean> {
+  if (record.status !== "running") return false;
+  record.cancelled = true;
+  record.status = "cancelled";
+  record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+  // Interrupt-only (no follow-up wait): the in-flight agent's own wait
+  // settles from the interrupt on the host, and the run's finally-cleanup
+  // removes the sessions. Awaiting a second wait here could re-pend on
+  // the just-ended turn and stall the cancel call itself.
+  const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
+  if (interruptFn !== undefined) {
+    for (const sessionID of [...record.inFlight]) {
+      try {
+        await interruptFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cancel interrupt ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Plugin unload (#333): cancel every still-running workflow (interrupt
+ * first, synchronously flagging each record cancelled — session removal
+ * and workspace reaping follow in the run's finally-cleanup), then clear
+ * ALL process-local state so nothing leaks for the process life. Bound
+ * *swarm* member sessions are registry-backed (members.json) and survive
+ * a reload by design (a fresh process re-derives the denial set on first
+ * touch); ephemeral workflow members are reaped via cleanupWorkflow.
+ * Cleanup is fire-and-forget async because the host cleanup signature is
+ * synchronous (`(): string[]`); every host call is deadline-bounded.
+ */
+function cancelWorkflowsForUnload(): number {
+  let cancelled = 0;
+  for (const record of workflowRecords.values()) {
+    if (record.status !== "running" || record.runtime === undefined) continue;
+    cancelled += 1;
+    const rt = record.runtime;
+    void cancelWorkflowRecord(rt, record).catch((error: unknown) => {
+      record.logs.push(boundedEcho(`unload cancel failed: ${detailText(error)}`));
+    });
+  }
+  workflowRecords.clear();
+  boundMemberSessionIDs.clear();
+  workflowSessionDepths.clear();
+  monitorRunStates.clear();
+  completedSwarmAddKeys.clear();
+  return cancelled;
 }
 
 /**
@@ -2235,6 +2307,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfAgent = async (promptArg: unknown, schemaArg?: unknown, optsArg?: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     let schemaRaw = schemaArg;
     let optsRaw = optsArg;
     // Two-arg convenience: agent(prompt, opts) when the second argument
@@ -2352,6 +2425,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch (error) {
         throw new WorkflowError(`agent wait step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
       }
+      // #333: a cancel landing during the wait stops this agent here
+      // instead of proceeding to context/budget-complete on a dead run.
+      assertNotCancelled(record);
       // Token snapshot + terminal outcome from the same `get` when present.
       let outcome: string | null = null;
       const getFn = hostFn(rt.hostCtx, "session", "get");
@@ -2645,6 +2721,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfCallTool = async (nameArg: unknown, argsArg?: unknown): Promise<string> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (typeof nameArg !== "string" || nameArg.trim() === "") {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
@@ -2859,6 +2936,7 @@ async function runWorkflowSpec(
   };
   const runStep = async (step: unknown): Promise<{ value: unknown; returned: boolean }> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (!isRecord(step)) throw new WorkflowError("workflow spec step must be an object");
     const keys = Object.keys(step);
     if (keys.length !== 1) throw new WorkflowError(`workflow spec step must have exactly one key, got ${keys.length}`);
@@ -5044,7 +5122,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -5134,6 +5212,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const record: WorkflowRecord = {
           workflowId,
           status: "running",
+          cancelled: false,
           logs: [],
           phases: [],
           workspaces: [],
@@ -5180,6 +5259,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runId !== undefined ? { runId } : {}),
           ...(runDir !== undefined ? { runDir } : {}),
         };
+        record.runtime = rt;
         const argsValue = recordIn["args"];
         const runPromise = (async () => {
           try {
@@ -5190,14 +5270,19 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             } catch (serializeError) {
               throw new WorkflowError(`workflow result is not JSON-serializable: ${detailText(serializeError)}`);
             }
-            record.status = "completed";
-            record.result = finalResult;
+            // #333: a cancel that landed mid-run wins over completion.
+            if (!record.cancelled) {
+              record.status = "completed";
+              record.result = finalResult;
+            }
           } catch (error) {
-            record.status = "failed";
-            record.error = {
-              name: error instanceof Error && error.name !== "" ? error.name : "Error",
-              message: boundedEcho(errorMessage(error)),
-            };
+            if (!record.cancelled) {
+              record.status = "failed";
+              record.error = {
+                name: error instanceof Error && error.name !== "" ? error.name : "Error",
+                message: boundedEcho(errorMessage(error)),
+              };
+            }
           } finally {
             try {
               await cleanupWorkflow(rt, record);
@@ -5232,11 +5317,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_status",
     description:
-      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed, result?, error?, phases, logs (last 100), workspaces, sessions}. Records are process-local: status is lost on plugin unload/host restart; an unknown workflowId returns ERROR: content.",
+      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed|cancelled, result?, error?, phases, logs (last 100), workspaces, sessions}. Pass cancel:true to cancel a running workflow (#333): flags it cancelled, interrupts in-flight sessions (settle cleanup removes them), and returns the payload with cancelled:true (false when it had already settled). Records are process-local: status is lost on plugin unload/host restart (unload cancels in-flight workflows first, #333); an unknown workflowId returns ERROR: content.",
     input: {
       type: "object",
       properties: {
         workflowId: { type: "string", minLength: 1, description: "Workflow id returned by teamwork_workflow_run." },
+        cancel: { type: "boolean", description: "Cancel the workflow if still running (#333): interrupt in-flight sessions and settle as cancelled. Idempotent on settled records." },
       },
       required: ["workflowId"],
       additionalProperties: false,
@@ -5245,13 +5331,23 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input) =>
       guard(async () => {
         const recordIn = requireInputObject(input);
-        assertAllowedKeys(recordIn, ["workflowId"]);
+        assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
         const workflowId = requireNonEmptyString(recordIn, "workflowId");
+        const cancel = recordIn["cancel"];
+        if (cancel !== undefined && typeof cancel !== "boolean") {
+          throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
+        }
         const record = workflowRecords.get(workflowId);
         if (record === undefined) {
           throw new InputError(
             `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
           );
+        }
+        if (cancel === true) {
+          const didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
+          const payload = workflowStatusPayload(record);
+          payload["cancelled"] = didCancel;
+          return jsonResult(payload);
         }
         return jsonResult(workflowStatusPayload(record));
       }),
@@ -5577,7 +5673,11 @@ const plugin = {
     }
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
+        const cancelledOnUnload = cancelWorkflowsForUnload();
         notes.push("cleanup: plugin unloaded");
+        if (cancelledOnUnload > 0) {
+          notes.push(`cleanup: cancelled ${cancelledOnUnload} running workflow(s) on unload (#333)`);
+        }
         return [...notes];
       },
       { hooks },

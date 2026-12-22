@@ -4266,6 +4266,83 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
   });
 
+  test("#333 workflow_status cancel:true interrupts in-flight child, settles cancelled, removes sessions, creates nothing new", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowcancel") ? 60_000 : 0);
+    const first = await runWorkflow(captured, {
+      description: "cancel-me",
+      waitMsBeforeAsync: 10,
+      script: JSON.stringify({
+        steps: [
+          { agent: { prompt: "slowcancel task", schema: { type: "object" } } },
+          { agent: { prompt: "should-not-run task", schema: { type: "object" } } },
+        ],
+      }),
+    });
+    expect(first["status"]).toBe("running");
+    const workflowId = String(first["workflowId"] ?? "");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    const cancelled = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(cancelled["status"]).toBe("cancelled");
+    expect(cancelled["cancelled"]).toBe(true);
+    expect(interruptedSessions(captured)).toContain(child);
+    // Settle: cleanup removed the child session and no further session was created.
+    for (let attempt = 0; attempt < 50 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    const settled = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    expect(settled["status"]).toBe("cancelled");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+    // Idempotent: cancelling a settled record returns it unchanged.
+    const again = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(again["status"]).toBe("cancelled");
+    expect(again["cancelled"]).toBe(false);
+    expectError(await statusTool({ workflowId, cancel: "yes" }, wfCoordCtx));
+  });
+
+  test("#333 plugin unload cancels running workflows (interrupt+remove child) and clears process-local state", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    const cleanup = plugin.setup(captured.ctx);
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowunload") ? 60_000 : 0);
+    const first = parseJsonText(
+      await toolByName(captured.tools, "workflow_run").execute(
+        {
+          description: "unload-me",
+          waitMsBeforeAsync: 10,
+          script: JSON.stringify({
+            steps: [{ agent: { prompt: "slowunload task", schema: { type: "object" } } }],
+          }),
+        },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(first["status"]).toBe("running");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const notes = cleanup();
+    expect(notes.join("\n")).toContain("cleanup: plugin unloaded");
+    // Unload initiates cancellation asynchronously: poll for the interrupt+remove.
+    for (let attempt = 0; attempt < 75 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(interruptedSessions(captured)).toContain(child);
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    expect(
+      (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount(),
+    ).toBe(0);
+  });
+
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
     const captured = wfSetup();
     const execute = toolByName(captured.tools, "workflow_run").execute;
