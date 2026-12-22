@@ -3989,6 +3989,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
               );
             }
+            // #383: a re-declared allowance applies on the bound-resume
+            // retry too — never silently ignored.
+            if (quotaRemaining !== undefined) {
+              try {
+                updateMember(runDir, memberName, { quotaRemaining });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+                );
+              }
+            }
             const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
             if (!completedSwarmAddKeys.has(completionKey)) {
               const resumeMetadata =

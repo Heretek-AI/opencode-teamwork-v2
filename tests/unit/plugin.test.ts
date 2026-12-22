@@ -2320,6 +2320,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 12345 });
     const alpha = listMembers(handle.runDir).find((m) => m.name === "alpha");
     expect(alpha?.quotaRemaining).toBe(12345);
+    // Identical bound-resume retry re-declares the allowance (never silent).
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 999 });
+    expect(listMembers(handle.runDir).find((m) => m.name === "alpha")?.quotaRemaining).toBe(999);
   });
 
   test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
