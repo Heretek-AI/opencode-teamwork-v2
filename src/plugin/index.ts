@@ -539,9 +539,30 @@ const BOARD_WAIT_POLL_MS = 250;
 const BOARD_WAIT_DEFAULT_TIMEOUT_MS = 25_000;
 const BOARD_WAIT_MAX_TIMEOUT_MS = 55_000;
 
+/**
+ * Maximum delay a single `setTimeout` honours: beyond 2^31-1 ms the
+ * runtime clamps/overflows and fires ~immediately (with a warning), so
+ * an unbounded sleep silently becomes no sleep (#444).
+ */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function sleepMs(ms: number): Promise<void> {
+  // Chunked (#444): slice the wait into <=60s timers against a deadline
+  // so the waited duration stays faithful for any finite input instead
+  // of overflowing a single 32-bit setTimeout delay. Internal callers
+  // pass small bounded values; wfSleep additionally refuses workflow
+  // values beyond MAX_TIMEOUT_MS outright (visible WorkflowError).
+  const deadline = Date.now() + ms;
   return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+    const tick = (): void => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        resolve();
+        return;
+      }
+      setTimeout(tick, Math.min(remaining, 60_000));
+    };
+    tick();
   });
 }
 
@@ -3056,6 +3077,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   const wfSleep = (msArg: unknown): Promise<void> => {
     if (typeof msArg !== "number" || !Number.isFinite(msArg) || msArg < 0) {
       throw new WorkflowError("sleep(ms) requires a non-negative finite number of milliseconds");
+    }
+    // #444: beyond the setTimeout ceiling the delay would overflow and
+    // fire immediately — a silent timing-semantics corruption. Refuse
+    // visibly (workflow fails) instead of pretending to sleep.
+    if (msArg > MAX_TIMEOUT_MS) {
+      throw new WorkflowError(
+        `sleep(ms) exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${msArg})`,
+      );
     }
     return sleepMs(msArg);
   };
