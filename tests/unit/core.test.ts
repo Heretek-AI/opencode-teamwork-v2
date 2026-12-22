@@ -1748,6 +1748,32 @@ describe("power-loss durability: fsync on atomic writes and board appends (#304)
   });
 });
 
+describe("#442 closeSync must not mask primary errors or turn success into failure", () => {
+  // A throwing close at a finally site replaced both the in-flight
+  // RunError and successful outcomes (sharpest: a landed board append
+  // reported as io failure, retried into a duplicate post). Forcing a
+  // real closeSync failure at those exact sites needs fd fault
+  // injection this harness has no seam for, so — like the #304 pin
+  // above — the regression guard is at the code level: every core
+  // finally/catch close goes through closeSyncGuarded, and the only
+  // bare closeSync( lines left are the helper itself, the two
+  // combined-report catch cleanups, and writeTextAtomic's
+  // primary-close site. A new bare site fails here for review.
+  test("all core close paths are guarded except the reviewed combined-report sites", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    const bareLines = source
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /(?<![\w$])closeSync\(/.test(line))
+      .sort();
+    expect(bareLines).toEqual(["closeSync(closingFd);", "closeSync(fd);", "closeSync(fd);", "closeSync(tmpFd);"]);
+    expect(source.match(/closeSyncGuarded\(/g)?.length ?? 0).toBeGreaterThanOrEqual(10);
+    // The sharpest site (appendMessageToBoard finally) is guarded.
+    const appendStart = source.indexOf("function appendMessageToBoard");
+    expect(source.indexOf("closeSyncGuarded(fd)", appendStart)).toBeGreaterThan(appendStart);
+  });
+});
+
 describe("empty/relative XDG_DATA_HOME (#319)", () => {
   function withXdgEnv(value: string | undefined, fn: () => void): void {
     const previous = process.env["XDG_DATA_HOME"];

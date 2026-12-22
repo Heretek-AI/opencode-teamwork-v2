@@ -849,6 +849,26 @@ function assertFileSafe(filePath: string): void {
 }
 
 /**
+ * Close `fd` without ever throwing (#442): a close failure must never
+ * mask the primary error in flight at a `finally` site, nor turn a
+ * completed read/write/ownership check into a reported failure (the
+ * sharp case: a board append that landed but whose `closeSync` threw,
+ * reported as io failure and retried into a duplicate post). Callers
+ * whose outcome is already determined by the primary work discard the
+ * result; callers that must surface a failed close fold the returned
+ * message into their primary error report. Returns the failure
+ * message, or undefined when the close succeeded.
+ */
+function closeSyncGuarded(fd: number): string | undefined {
+  try {
+    closeSync(fd);
+    return undefined;
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
+/**
  * Open a regular file for reading without following symlinks (#165
  * read-side TOCTOU): a SINGLE `openSync` with `O_NOFOLLOW` (a symlink at
  * the path is refused at open time, ELOOP → `symlink`) followed by
@@ -904,7 +924,9 @@ function readTextNoFollow(filePath: string): string {
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
     return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
   } finally {
-    closeSync(fd);
+    // #442: the read outcome (content or primary error) is already
+    // determined; a close failure must not mask either.
+    closeSyncGuarded(fd);
   }
 }
 
@@ -977,7 +999,7 @@ function fsyncDirectorySync(dirPath: string): void {
   } catch (error) {
     return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -996,8 +1018,14 @@ function writeTextAtomic(filePath: string, content: string): void {
     // #304: the tmp file's bytes must be durable BEFORE the rename
     // publishes them — tmp+rename alone is only process-crash atomic.
     fsyncSync(tmpFd);
-    closeSync(tmpFd);
+    // #442: hand ownership to the close BEFORE attempting it, so a
+    // throwing close is reported once (as the primary write error by
+    // the catch below) instead of a masking second close attempt on
+    // the same fd. The tmp file is not yet renamed/published, so
+    // reporting the failure (and cleaning up) is correct here.
+    const closingFd = tmpFd;
     tmpFd = undefined;
+    closeSync(closingFd);
   } catch (error) {
     if (tmpFd !== undefined) {
       try {
@@ -2068,7 +2096,7 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
     // Unreadable lock contents: unknown, never proven stale.
     return null;
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2126,7 +2154,7 @@ function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | nu
     // Unreadable lock contents: unknown, never reclaimed.
     return null;
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2359,9 +2387,14 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
         // supposedly-held lock; sync the token before publishing it.
         fsyncSync(fd);
       } catch (writeError) {
-        closeSync(fd);
+        // #442: a failing close must not mask the write error (nor skip
+        // the lock-file cleanup) — fold it into the primary report.
+        const closeFailure = closeSyncGuarded(fd);
         rmSync(lockPath, { force: true });
-        fail("io", `cannot write board lock ${lockPath}: ${errorMessage(writeError)}`);
+        fail(
+          "io",
+          `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeFailure !== undefined ? `; close failed: ${closeFailure}` : ""}`,
+        );
       }
       return { fd, token };
     } catch (error) {
@@ -2411,7 +2444,9 @@ function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
       fail("io", `board lock ownership lost before append: ${lockPath}`);
     }
   } finally {
-    closeSync(opened);
+    // #442: the ownership verdict (success or the fail above) is the
+    // reported outcome; closing the probe fd must not mask it.
+    closeSyncGuarded(opened);
   }
 }
 
@@ -2429,7 +2464,9 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     fdDev = undefined;
     fdIno = undefined;
   }
-  closeSync(lock.fd);
+  // #442: release must never throw into a caller's finally and mask the
+  // append/mutation outcome it is releasing after (see catch below).
+  closeSyncGuarded(lock.fd);
   // Unlink only if the pathname still names our inode carrying our token;
   // never delete a successor's fresh lock.
   try {
@@ -2667,7 +2704,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
     }
     return { seq: message.seq, needsSeparator: true };
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2714,7 +2751,11 @@ function appendMessageToBoard(
     }
     fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    // #442 (sharpest case): the write+fsync above already landed (or
+    // the primary error is in flight) — a throwing close must neither
+    // turn a successful append into a reported failure (retry would
+    // duplicate the post at the next seq) nor mask the primary error.
+    if (fd !== undefined) closeSyncGuarded(fd);
   }
 }
 
@@ -4230,7 +4271,7 @@ function ensureWorkspaceExclude(canonicalProject: string): boolean {
     try {
       writeAllSync(fd, Buffer.from(`${prefix}${WORKSPACE_EXCLUDE_LINE}\n`, "utf8"));
     } finally {
-      closeSync(fd);
+      closeSyncGuarded(fd);
     }
     return true;
   } catch {
