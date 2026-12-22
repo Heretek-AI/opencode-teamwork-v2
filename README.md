@@ -131,7 +131,16 @@ TARGET=/path/to/your-project
 mkdir -p "$TARGET/.opencode/plugins" "$TARGET/.opencode/agents"
 bun build src/plugin/index.ts --target bun --outfile "$TARGET/.opencode/plugins/teamwork.js"
 cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$TARGET/.opencode/agents/"
+bun install   # in this checkout: devDeps, and `prepare` builds dist/
+bun run build # refresh dist/ (the bin target) if src/ changed since install
+bun link      # put the `opencode-teamwork` bin on PATH (~/.bun/bin -> dist/cli/index.js)
 ```
+
+Verify the bin resolves before use: `which opencode-teamwork` and
+`opencode-teamwork doctor` (exit 0). This step is required: the
+coordinator agent invokes the bin bare (`opencode-teamwork
+status|monitor|kill|tiers`), and copying the plugin/agents alone does
+not install it.
 
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.
