@@ -58,6 +58,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
+  WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
   isValidRunId,
@@ -86,7 +87,7 @@ export const HELP_LINES: readonly string[] = [
   "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
-  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; spec splits variant at the last '#' and provider at the first '/')",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
   "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected.",
@@ -1417,7 +1418,9 @@ export function normalizeStallReport(raw: unknown): StallReportSummary {
   };
 }
 
-const TIER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// Single source of truth (#339): the CLI gate is the core pattern, so a
+// name the CLI accepts can never be rejected by core as runtime exit 1.
+const TIER_NAME_PATTERN = WORKFLOW_TIER_PATTERN;
 
 export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error: string };
 
