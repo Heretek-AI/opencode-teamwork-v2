@@ -1447,6 +1447,20 @@ class WorkflowError extends Error {
   }
 }
 
+/**
+ * Script-visible `call_tool` permission denial (#346, agy
+ * `ToolError.denied=True`): typed so workflow status can distinguish a
+ * denial (skip-able policy decision) from a generic tool crash. Surfaced
+ * as `{name: "ToolDeniedError", denied: true, message}` in status.
+ */
+class ToolDeniedError extends WorkflowError {
+  readonly denied = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolDeniedError";
+  }
+}
+
 /** Script-visible budget breach thrown by `with_budget` (§3.4b). */
 class BudgetExceeded extends WorkflowError {
   constructor(message: string) {
@@ -1517,7 +1531,7 @@ interface WorkflowRecord {
   /** Runtime captured at launch so cancel/unload can interrupt+clean up without the launching call (#333). */
   runtime?: WorkflowRuntime;
   result?: unknown;
-  error?: { name: string; message: string };
+  error?: { name: string; message: string; denied?: boolean };
   logs: string[];
   phases: string[];
   workspaces: string[];
@@ -2326,6 +2340,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     const opts = parseAgentOpts(optsRaw);
     const schema = parseWorkflowSchema(schemaRaw);
+    // #346 finish gate (agy parity): a schema is REQUIRED for every
+    // agent call — schema-less agents fail visibly BEFORE any session is
+    // created instead of succeeding on bare last-assistant text.
+    if (schema === undefined) {
+      throw new WorkflowError(
+        "agent finish gate: schema is required for every agent call (no finish without a schema; pass a JSON Schema so the reply is parsed and validated)",
+      );
+    }
     const reuseSession = opts.sessionID !== undefined;
     // Deadline/token discipline applies to reused sessions too; only the
     // creation cap is skipped for them (reuse creates nothing).
@@ -2735,8 +2757,18 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // with a `call` function, §Q3) — probed defensively; any failure or
     // unusable shape falls back to the plugin tool registry for our own
     // tools, and fails loudly otherwise.
+    // #346 typed denial: teamwork tool bodies (and host permission
+    // errors) mark denials with "denied" text; anything else is a generic
+    // failure. Denied calls throw ToolDeniedError (denied:true).
+    const classifyToolFailure = (failureText: string): WorkflowError => {
+      const detail = boundedEcho(failureText);
+      return /denied/i.test(failureText)
+        ? new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`)
+        : new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+    };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
+    let hostText: string | undefined;
     if (typeof hostCall === "function") {
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
@@ -2750,17 +2782,21 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           `host tool.call ${name}`,
           hostCallTimeoutMs("call"),
         );
-        return toolResultText(raw);
+        hostText = toolResultText(raw);
       } catch (hostError) {
         const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
         const executeFn = toolExecuteRegistry.get(bare);
         if (executeFn === undefined) {
-          throw new WorkflowError(
-            `call_tool ${boundedEcho(name)} failed via host tool.call and is not a registered teamwork tool: ${detailText(hostError)}`,
-          );
+          throw classifyToolFailure(errorMessage(hostError));
         }
         record.logs.push(boundedEcho(`call_tool ${name} fell back to registry after host call failed: ${detailText(hostError)}`));
       }
+    }
+    if (hostText !== undefined) {
+      // A host-executed tool returning ERROR: content failed (incl.
+      // typed denials) — never surface it as a successful result (#346).
+      if (hostText.startsWith("ERROR:")) throw classifyToolFailure(hostText);
+      return hostText;
     }
     const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
     const executeFn = toolExecuteRegistry.get(bare);
@@ -2771,11 +2807,11 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     try {
       result = await executeFn(callArgs, rt.callCtx as ToolCallContext);
     } catch (error) {
-      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(error)}`);
+      throw classifyToolFailure(errorMessage(error));
     }
     const text = result.content.map((item) => item.text).join("\n");
     if (text.startsWith("ERROR:")) {
-      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(text))}`);
+      throw classifyToolFailure(text);
     }
     return text;
   };
@@ -2814,8 +2850,8 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  *   | { "phase": [expr] }
  *   | { "sleep": expr }
  *   | { "call": [nameExpr, argsExpr?] }
- *   | { "agent": { "prompt": expr, "schema"?: expr, "opts"?: expr } }
- *   | { "agentMany": { "items": expr, "prompt": expr, "schema"?: expr, "opts"?: expr, "mode"?: "parallel"|"pipeline" } }
+ *   | { "agent": { "prompt": expr, "schema": expr, "opts"?: expr } }
+ *   | { "agentMany": { "items": expr, "prompt": expr, "schema": expr, "opts"?: expr, "mode"?: "parallel"|"pipeline" } }
  *   | { "budget": { "limits": expr, "steps": [step, ...] } }
  *   | { "tokens_used": true }
  *   | { "trajectory": expr? }
@@ -2827,7 +2863,7 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  *   | { "$var": "<name>" }
  *   | { "$get": [expr, "key"] }
  *   | { "$template": "<string with {{expr}} holes>" } // grammar: {{ident}} or {{ident.key...}}
- *   | { "$agent": {prompt, schema?, opts?} } | { "$call": [name, args?] }
+ *   | { "$agent": {prompt, schema, opts?} } | { "$call": [name, args?] }
  *   | { "$tokens_used": true } | { "$trajectory": expr? }
  *   | { "$sleep": expr }
  * Every step's evaluated value is appended (bounded) to an internal trace;
@@ -2912,7 +2948,7 @@ async function runWorkflowSpec(
       }
       if (key === "$agent") {
         const call = expr["$agent"];
-        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema?, opts?}");
+        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
         const prompt = await evalExpr(call["prompt"]);
         const schema = "schema" in call ? await evalExpr(call["schema"]) : undefined;
         const opts = "opts" in call ? await evalExpr(call["opts"]) : undefined;
@@ -2962,11 +2998,11 @@ async function runWorkflowSpec(
         return { value: await primitives.call_tool(name, callArgs), returned: false };
       }
       case "agent": {
-        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema?, opts?}");
+        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
         return { value: await evalExpr({ $agent: body }), returned: false };
       }
       case "agentMany": {
-        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema?, opts?, mode?}");
+        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         // #408: agentMany fan-out (parallel AND pipeline) is capped per
@@ -5122,7 +5158,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -5281,6 +5317,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               record.error = {
                 name: error instanceof Error && error.name !== "" ? error.name : "Error",
                 message: boundedEcho(errorMessage(error)),
+                ...(error instanceof ToolDeniedError ? { denied: true } : {}),
               };
             }
           } finally {

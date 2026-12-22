@@ -2410,7 +2410,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
         toolByName(captured.tools, "workflow_run").execute(
           {
             description: "hung-prompt-wf",
-            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task" } }] }),
+            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task", schema: { type: "object" } } }] }),
           },
           coordCtx,
         ),
@@ -3276,10 +3276,10 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
 
   test("#322 workflow-created sessions carry spawn depth: depth-2 child cannot spawn depth-3", async () => {
     const captured = swarmSetup();
-    captured.host.assistantForPrompt = () => "child-ok";
+    captured.host.assistantForPrompt = () => '"child-ok"';
     const handle = createRun(projectDir, { goal: "issue322-depth" });
     const wf = toolByName(captured.tools, "workflow_run").execute;
-    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task" } }] });
+    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task", schema: { type: "string" } } }] });
     const runFrom = async (ctx: Record<string, unknown>): Promise<Record<string, unknown>> =>
       parseJsonText(await wf({ description: "depth-wf", script, runId: handle.runId }, ctx)) as Record<string, unknown>;
 
@@ -3546,14 +3546,16 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: workflowTiers map hit, missing tier is loud, tier without runId refused, ref passes through", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "plain-text-reply";
+    captured.host.assistantForPrompt = () => '"plain-text-reply"';
     const handle = createRun(projectDir, { goal: "tier3d2-tiers" });
     setRunTiers(handle.runDir, { flash: { id: "tier-m", providerID: "tier-p", variant: "low" } });
 
     const hit = await runWorkflow(captured, {
       description: "tier-hit",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tierhit", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tierhit", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(hit["status"]).toBe("completed");
     expect(hit["result"]).toBe("plain-text-reply");
@@ -3563,7 +3565,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const missing = await runWorkflow(captured, {
       description: "tier-missing",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiermissing", opts: { model: "pro" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiermissing", schema: { type: "string" }, opts: { model: "pro" } } }],
+      }),
     });
     expect(missing["status"]).toBe("failed");
     expect(errorOf(missing).message).toContain("pro");
@@ -3571,7 +3575,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const noRun = await runWorkflow(captured, {
       description: "tier-norun",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiernorun", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiernorun", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(noRun["status"]).toBe("failed");
     expect(errorOf(noRun).message).toContain("requires runId");
@@ -3579,7 +3585,15 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const refThrough = await runWorkflow(captured, {
       description: "tier-ref",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "tierref", opts: { model: { id: "m1", providerID: "p1", variant: "high" } } } }],
+        steps: [
+          {
+            agent: {
+              prompt: "tierref",
+              schema: { type: "string" },
+              opts: { model: { id: "m1", providerID: "p1", variant: "high" } },
+            },
+          },
+        ],
       }),
     });
     expect(refThrough["status"]).toBe("completed");
@@ -3589,10 +3603,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit without a caller sessionID fails loudly; two-arg agent(prompt, opts) works", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? '"twoarg-text"' : undefined);
     const inheritFail = await runWorkflow(
       captured,
-      { description: "inherit-fail", script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit" } }] }) },
+      {
+        description: "inherit-fail",
+        script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit", schema: { type: "string" } } }] }),
+      },
       {},
     );
     expect(inheritFail["status"]).toBe("failed");
@@ -3601,7 +3618,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const twoArg = await runWorkflow(captured, {
       description: "two-arg",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "twoarg", opts: { model: { id: "m9", providerID: "p9" } } } }],
+        steps: [
+          { agent: { prompt: "twoarg", schema: { type: "string" }, opts: { model: { id: "m9", providerID: "p9" } } } },
+        ],
       }),
     });
     expect(twoArg["status"]).toBe("completed");
@@ -3612,12 +3631,12 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit accepts the live-host string caller model and the context-model fallback", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "inherit-text";
+    captured.host.assistantForPrompt = () => '"inherit-text"';
     // Live shape (R1 probe): caller get().model is "provider/model/path".
     captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
     const stringForm = await runWorkflow(captured, {
       description: "inherit-string",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr", schema: { type: "string" } } }] }),
     });
     expect(stringForm["status"]).toBe("completed");
     let creates = hostCreateArgs(captured);
@@ -3631,7 +3650,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     ]);
     const contextForm = await runWorkflow(captured, {
       description: "inherit-context",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx", schema: { type: "string" } } }] }),
     });
     expect(contextForm["status"]).toBe("completed");
     creates = hostCreateArgs(captured);
@@ -3797,11 +3816,12 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("#408 default total agent cap: a workflow cannot mint unbounded sessions across steps", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "ok-child";
+    captured.host.assistantForPrompt = () => '"ok-child"';
     const step = {
       agentMany: {
         items: Array.from({ length: 16 }, (_, i) => i),
         prompt: { $template: "hi {{item}}" },
+        schema: { type: "string" },
         opts: { model: { id: "m", providerID: "p" } },
       },
     };
@@ -4264,6 +4284,78 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(Array.isArray(status["phases"])).toBe(true);
     expect(Array.isArray(status["logs"])).toBe(true);
     expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
+  });
+
+  test("#346 agent without schema fails the workflow visibly (finish gate requires schema, agy parity)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "plain text reply";
+    const noSchema = await runWorkflow(captured, {
+      description: "no-schema-agent",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "noschema task" } }] }),
+    });
+    expect(noSchema["status"]).toBe("failed");
+    expect(errorOf(noSchema).name).toBe("WorkflowError");
+    expect(errorOf(noSchema).message).toContain("finish gate");
+    expect(errorOf(noSchema).message).toContain("schema");
+    // No session was created for a schema-less agent either.
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+
+    const manyNoSchema = await runWorkflow(captured, {
+      description: "no-schema-many",
+      script: JSON.stringify({
+        steps: [{ agentMany: { items: ["x"], prompt: { $template: "{{item}}" } } }],
+      }),
+    });
+    expect(manyNoSchema["status"]).toBe("failed");
+    expect(errorOf(manyNoSchema).message).toContain("schema");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#346 call_tool denial is typed denied:true; generic tool failure is not", async () => {
+    const captured = wfSetup();
+    const handle = createRun(projectDir, { goal: "issue346-denied" });
+    const generalCtx = { agent: "general", sessionID: "ses_wfcaller" };
+    const denied = await runWorkflow(
+      captured,
+      {
+        description: "denied-call",
+        script: JSON.stringify({
+          steps: [
+            {
+              call: [
+                "plan_write",
+                {
+                  runId: handle.runId,
+                  plan: {
+                    goal: { title: "one two three four", line: "goal line" },
+                    threads: [{ id: "t1", title: "thread", goal: "g", tasks: [] }],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      },
+      generalCtx,
+    );
+    expect(denied["status"]).toBe("failed");
+    const deniedError = denied["error"] as { name: string; message: string; denied?: boolean };
+    expect(deniedError.name).toBe("ToolDeniedError");
+    expect(deniedError.denied).toBe(true);
+    expect(deniedError.message).toContain("denied");
+
+    const generic = await runWorkflow(
+      captured,
+      {
+        description: "generic-call-failure",
+        script: JSON.stringify({ steps: [{ call: ["board_read", { runId: "run-404040" }] }] }),
+      },
+      generalCtx,
+    );
+    expect(generic["status"]).toBe("failed");
+    const genericError = generic["error"] as { name: string; message: string; denied?: boolean };
+    expect(genericError.name).toBe("WorkflowError");
+    expect(genericError.denied).toBeUndefined();
   });
 
   test("#333 workflow_status cancel:true interrupts in-flight child, settles cancelled, removes sessions, creates nothing new", async () => {
