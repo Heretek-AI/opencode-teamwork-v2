@@ -24,9 +24,14 @@ with exploit details.
   worker/unknown agents post under a declared member name — authorship
   hygiene, not authentication (`board.jsonl` is FS-writable by the same
   UID). The `permission.evaluate` hook
-  denies `shell` for narrator/monitor **best-effort**: host deny-mutation
-  on live OpenCode v2.6.6 is unverified (documented in `docs/NOTES.md`
-  audit F1) — do not rely on it as a security boundary.
+  denies `shell` for narrator/monitor: split-proven on live OpenCode
+  v2.6.6 (2026-12-22 Tier B1 probe, `docs/GROUND_TRUTH.md` §9) — the
+  `permission.evaluate` deny mutation is **enforced** on the surfaces it
+  fires on (shell/subagent/`ctx.permission.assert`), while the
+  `tool.execute.before` deny mutation does **not** block plain
+  custom-tool execution, so custom-tool gates still rest on frontmatter
+  plus the deterministic tool-body checks above — do not rely on the
+  `tool.execute.before` hook alone as a security boundary.
 - **No shell interpolation.** The only subprocess use is `execFileSync`
   with argv arrays (CLI version probes).
 

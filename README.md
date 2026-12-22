@@ -66,11 +66,16 @@ board as themselves — worker sessions post under their instance member
 name; the narrator's `board_post` is denied in the tool body.
 `swarm_kill` is coordinator/parent-only behind the land guard,
 `swarm_model` refuses busy members, `swarm_title` is coordinator-only.
-A `permission.evaluate` hook denies `shell` for narrator/monitor
-(best-effort — the host deny-mutation is still unverified on the live
-host: the 2026-12-22 Tier-3E-B probe was inconclusive because the shipped
+A `permission.evaluate` hook denies `shell` for narrator/monitor.
+Split-proven on the live host (2026-12-22 Tier B1 probe, `GROUND_TRUTH.md`
+§9): the `permission.evaluate` deny mutation **is enforced** on v2.6.6 for
+the surfaces it fires on (narrator shell leg denied, worker positive
+control allowed), while the `tool.execute.before` deny mutation does
+**not** block plain custom-tool execution — those gates rest on agent
+frontmatter plus the deterministic tool-body checks above. (The earlier
+Tier-3E-B probe was inconclusive for this surface because the shipped
 narrator frontmatter means shell/board_post are never offered to the
-narrator model, so no attempt was observed; see `GROUND_TRUTH.md` §9).
+narrator model, so no attempt was observed; B1 forced the attempt.)
 
 **Completion protocol (#112):** briefs use exact member names (never a
 name that is a dash-prefix of a sibling's); workers bind reports with

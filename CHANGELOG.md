@@ -19,8 +19,10 @@ All notable changes documented here (Keep a Changelog, Semver).
   `monitor`/`kill`/`tiers` + status member table, final prompts and docs
   truth pass (3E, #187/#211/#212/#213/#214/#235/#236/#237/#238/#245/#252).
   Degraded/blocked, honestly documented: host quota numbers, true fork,
-  workflow-from-bare-CLI, `mode`/`sandbox` config, permission-hook
-  deny mutation (live probe inconclusive — see `docs/GROUND_TRUTH.md` §9).
+  workflow-from-bare-CLI, `mode`/`sandbox` config, and the
+  `tool.execute.before` deny mutation as an execution block (split-proven
+  live: `permission.evaluate` deny enforced on v2.6.6, `tool.execute.before`
+  not honored for custom tools — see `docs/GROUND_TRUTH.md` §9).
 - **Tier 2 remediation (2A–2D + frontmatter, #153–#223, #241–#251)**:
   wake/visibility split and normalized own-post exclusion
   (#155/#241/#242/#247/#251); schema payload bounds, host schemas and
