@@ -614,13 +614,14 @@ function bestEffortUpdateMember(
  * first-touch binds both route through here. Both hook handlers deny
  * spawn tools/actions when the event session belongs to this set,
  * regardless of agent name (a member running under agent `general`
- * must still not spawn). Same-process limitation, honestly: the set
- * is memory-only, so a binding made by another process (e.g. a
- * second `opencode` process sharing the run store) is denied only
- * after this plugin next binds/touches that session; scanning
- * `members.json` inside hooks was explicitly rejected (hook latency
- * + fs in a hot path). Registration is a `Set.add`, so repeated
- * `tool.transform` fires (R7, observed 6×) stay idempotent.
+ * must still not spawn). #325: the set is only the fast path — on a
+ * miss, spawn-denial checks also scan the run registries under the
+ * project (`boundMemberInAnyRun`), so a binding made by another
+ * process (fresh set here) still denies; the scan runs only for
+ * spawn-shaped hook events / no-runDir spawn gates, never per event.
+ * Killed sessions are forgotten via `unregisterBoundSessionID`.
+ * Registration is a `Set.add`, so repeated `tool.transform` fires
+ * (R7, observed 6×) stay idempotent.
  */
 const boundMemberSessionIDs = new Set<string>();
 
@@ -676,6 +677,20 @@ function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: st
 
 function registerBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
+}
+
+/**
+ * Forget a session this process bound (#325): called on swarm_kill (every
+ * killed member incl. descendants), so the bound set does not accumulate
+ * dead session IDs across kills. (Workflow spawn-depth entries persist
+ * for the life of this process by design — #322 in-process accounting;
+ * the registry scan below remains the cross-process authority regardless.)
+ */
+function unregisterBoundSessionID(sessionID: unknown): void {
+  if (typeof sessionID === "string" && sessionID.trim() !== "") {
+    boundMemberSessionIDs.delete(sessionID);
+    workflowSessionDepths.delete(sessionID);
+  }
 }
 
 /** Execute-ctx sessionID for hook events (direct / `info` / nested `session` record shapes). Never throws. */
@@ -1170,6 +1185,46 @@ function callerBoundMember(runDir: string, callCtx: unknown): MemberRecord | nul
   return memberBySession(runDir, sessionID);
 }
 
+/**
+ * Cross-process bound-member lookup (#325): scan every run registry
+ * under `projectDir` for a member bound to `sessionID`. A corrupt
+ * registry throws (callers decide: hooks fail closed, tool-body gates
+ * propagate to the surrounding guard as ERROR content).
+ */
+function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecord | null {
+  for (const run of listRuns(projectDir)) {
+    const found = memberBySession(run.runDir, sessionID);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * Hook spawn-denial verdict for a session (#325): the process-local set
+ * first, then the registry scan (a binding from another process must
+ * deny in a fresh process too). A scan failure denies fail-closed for
+ * spawn actions only — loud, never silent. A scan hit is remembered in
+ * the set. Never throws into the host.
+ */
+function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean {
+  if (boundMemberSessionIDs.has(sessionID)) return true;
+  try {
+    const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
+    if (found !== null) {
+      registerBoundSessionID(found.sessionID);
+      return true;
+    }
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: bound-member registry scan failed (${detailText(error)}): denying spawn fail-closed`,
+    );
+    return true;
+  }
+  return false;
+}
+
 function isCoordinatorAgent(callCtx: unknown): boolean {
   return agentOf(callCtx).trim().toLowerCase() === "coordinator";
 }
@@ -1192,7 +1247,12 @@ function isCoordinatorAgent(callCtx: unknown): boolean {
  * session). A corrupt registry throws through `callerBoundMember` to the
  * surrounding guard (ERROR content) — fail closed, never coordinator.
  */
-function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolName: string): number {
+function assertSpawnAllowed(
+  runDir: string | undefined,
+  callCtx: unknown,
+  toolName: string,
+  projectDir?: string,
+): number {
   const sessionID = callSessionID(callCtx);
   if (runDir !== undefined) {
     const caller = callerBoundMember(runDir, callCtx);
@@ -1205,6 +1265,20 @@ function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolNa
     throw new InputError(
       `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
     );
+  } else if (sessionID !== null && projectDir !== undefined) {
+    // #325: no runDir to consult — scan this project's registries so a
+    // binding made by another process (empty set in this process) still
+    // denies. Scan failures propagate (corrupt registry = fail closed,
+    // exactly like callerBoundMember above).
+    const foreign = boundMemberInAnyRun(projectDir, sessionID);
+    if (foreign !== null) {
+      registerBoundSessionID(foreign.sessionID);
+      if (foreign.name !== "coordinator") {
+        throw new InputError(
+          `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+        );
+      }
+    }
   }
   if (isSwarmSubagentRoleAgent(callCtx)) {
     throw new InputError(
@@ -4391,6 +4465,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                   details.push(`${prefix}session.remove: ${detailText(error)}`);
                 }
               }
+              // #325: forget the killed session locally (registry scan
+              // remains the cross-process authority for its record).
+              unregisterBoundSessionID(sid);
             }
             try {
               const noticeText = `@coordinator [killed] ${rec.name}`;
@@ -4459,6 +4536,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 resumeDetails.push(`session.remove: ${detailText(error)}`);
               }
             }
+            unregisterBoundSessionID(sessionID);
           }
           try {
             // Idempotent notice: repeat kills must not re-post (documented
@@ -4544,6 +4622,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               details.push(`session.remove: ${detailText(error)}`);
             }
           }
+          unregisterBoundSessionID(sessionID);
         }
         try {
           const noticeText = `@coordinator [killed] ${target.name}`;
@@ -5182,8 +5261,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         }
         // #322 spawn gate (before any record is stored): bound members,
         // swarm-role agents, and depth-budget sessions must not spawn
-        // workflow children through this surface either.
-        const callerDepth = assertSpawnAllowed(runDir, callCtx, "workflow_run");
+        // workflow children through this surface either. #325: without a
+        // runId there is no runDir — pass the project dir so the gate can
+        // scan registries for cross-process bindings.
+        const callerDepth = assertSpawnAllowed(
+          runDir,
+          callCtx,
+          "workflow_run",
+          runDir === undefined ? resolveCwd(ctx) : undefined,
+        );
         let script: string;
         if (hasScript) {
           const value = recordIn["script"];
@@ -5352,7 +5438,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         // must not spawn regardless of its agent name (e.g. `general`).
         // Missing sessionID in the event falls through to the role rule.
         const boundSessionID = eventSessionID(event);
-        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
@@ -5406,7 +5492,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
         const boundSessionID = eventSessionID(event);
-        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,

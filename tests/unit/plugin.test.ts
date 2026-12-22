@@ -16,6 +16,7 @@ import {
   MAX_PLAN_BYTES,
   addMember,
   appendBoardMessage,
+  bindMemberSession,
   createRun,
   getMember,
   listMembers,
@@ -3561,6 +3562,59 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     });
     expect(child?.["name"]).toBe("forkchild");
     expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("coord-context-377");
+  });
+
+  test("#325 bound-member spawn denial survives a fresh process (registry scan in hooks + no-runDir spawn gate)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue325-xproc" });
+    // Simulate a binding made by ANOTHER process: written straight to the
+    // registry via core, never touched by this plugin instance, so the
+    // process-local bound-session set cannot contain it.
+    const foreignSession = "ses_325_foreign_never_registered";
+    addMember(handle.runDir, { name: "alpha" });
+    bindMemberSession(handle.runDir, "alpha", foreignSession, "general");
+
+    const permission = captured.permissionHandlers.get("evaluate");
+    const before = captured.beforeHandlers[0];
+    if (!permission || !before) throw new Error("expected both hook handlers");
+    const permEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    permission(permEvent);
+    expect(permEvent["effect"]).toBe("deny");
+    const beforeEvent: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    before(beforeEvent);
+    expect(beforeEvent["effect"]).toBe("deny");
+
+    // Negative control: an unbound session keeps the allow path.
+    const controlEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: "ses_325_unbound_control",
+      effect: "allow",
+    };
+    permission(controlEvent);
+    expect(controlEvent["effect"]).toBe("allow");
+
+    // The no-runDir tool-body spawn gate (workflow_run without runId)
+    // consults the same registry scan: the foreign bound session is
+    // refused before any session is created.
+    const wfDenied = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "foreign-wf", script: JSON.stringify({ steps: [{ agent: { prompt: "x" } }] }) },
+        { agent: "general", sessionID: foreignSession },
+      ),
+    );
+    expect(wfDenied).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(0);
   });
 });
 
