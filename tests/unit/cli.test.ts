@@ -348,6 +348,35 @@ describe("status incomplete derivation (#112)", () => {
     expect(incompleteMembers(acked)).toEqual(["alice"]);
   });
 
+  test("bound completion must name the latest brief; stale-session [done] does not satisfy re-brief (#112 CR)", () => {
+    const bound = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      // Stale earlier session reporting old work, bound to brief #1.
+      { seq: 3, from: "alice", text: "@coordinator [done] brief=#1 old work", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(bound)).toEqual(["alice"]);
+    const satisfied = normalizeBoardMessages([
+      ...[
+        { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+        { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      ],
+      { seq: 3, from: "alice", text: "@coordinator [done] brief=#2 landed", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(satisfied)).toEqual([]);
+  });
+
+  test("exact-name derivation: prefix-addressed brief is not tracked (#112 CR)", () => {
+    const prefixed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] },
+      { seq: 2, from: "parser-1", text: "@coordinator [done] brief=#1 landed", mentions: ["coordinator"] },
+    ]);
+    // "parser" (the addressed prefix) has no completion of its own; the
+    // shard's completion binds to a brief status does not track. Documented:
+    // brief exact names (coordinator.md step 3) so derivation agrees.
+    expect(incompleteMembers(prefixed)).toEqual(["parser"]);
+  });
+
   test("status prints incomplete=unknown per run when its board is unreadable (#112 CR)", async () => {
     const core: CoreSeam = {
       createRun: () => ({}),

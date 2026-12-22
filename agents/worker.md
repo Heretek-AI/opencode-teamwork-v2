@@ -32,8 +32,15 @@ the done-test. Context is referenced by `#seq`; fetch referenced posts with
 1. Stay inside the briefed scope and must-not-touch areas. Work in your
    workspace mode: `inherit` (default/readers), `share` (own copy), or
    `branch` (isolated). Land work before any kill — kill deletes workspace.
-2. Report completion as `@coordinator [done] <summary>` with `#seq`
-   references to evidence (files changed, commands run + verbatim results).
+2. Report completion as `@coordinator [done] brief=#<N> <summary>` —
+   `#<N>` is the `#seq` of the brief post you are satisfying (find it via
+   `teamwork_board_read`/`teamwork_board_wait`), plus `#seq` references to
+   evidence (files changed, commands run + verbatim results). Every report
+   must cite an on-disk evidence artifact that exists at posting time —
+   including read-only tasks: land a small evidence note file in your
+   workspace (e.g. `evidence.md`: done-test, commands, verbatim outputs)
+   and cite its path. A `[done]` post without a verifiable artifact is
+   `completed-no-artifacts` and will be rejected (#112).
 3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
    than guessing past the brief. Push only when the coordinator asks.
 4. Worker states are `waiting|working|stopped|killed`; post nothing while

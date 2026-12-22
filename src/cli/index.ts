@@ -359,20 +359,29 @@ function isDonePost(text: string): boolean {
   return /^\s*(@coordinator\s+)?\[done\]/i.test(text);
 }
 
+/** Brief binding a completion declares: `[done] brief=#<N>` (#112 protocol). */
+function doneBriefBinding(text: string): number | undefined {
+  const match = /\[done\]\s+brief=#(\d+)/i.exec(text);
+  return match?.[1] === undefined ? undefined : Number.parseInt(match[1], 10);
+}
+
 /**
  * Briefed-but-unfinished members derived purely from board state (#112):
- * members @mentioned in coordinator posts (excluding @all/coordinator)
- * whose latest brief has no following protocol `[done]` post (quoted
- * markers and pre-brief completions do not count). Documented rule: ANY
- * coordinator `@member` post counts as a (re-)brief — the coordinator
- * protocol therefore acknowledges completions without @mentioning the
- * member. This is the honest
- * completed-no-artifacts surface — board records carry no liveness
- * signal (monitor observation limit), so none is invented here.
+ * exact member names @mentioned in coordinator posts (excluding
+ * @all/coordinator) whose latest brief is not satisfied by a completion.
+ * A completion satisfies the latest brief when it binds it
+ * (`[done] brief=#<latestSeq>`, protocol form); legacy unbounded `[done]`
+ * posts count by sequence order only (posted after that brief). Quoted
+ * markers and pre-brief completions never count. Documented rules: ANY
+ * coordinator `@member` post counts as a (re-)brief (acknowledge without
+ * @mentioning), and briefs must use exact member names (prefix-addressed
+ * briefs wake shards but are not tracked here). Board records carry no
+ * liveness signal (monitor observation limit), so none is invented here.
  */
 export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   const briefSeq = new Map<string, number>();
   const doneSeq = new Map<string, number>();
+  const boundDone = new Map<string, Set<number>>();
   for (const message of messages) {
     const author = statusMemberName(message.from);
     if (author === "coordinator") {
@@ -385,10 +394,21 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
     }
     if (isDonePost(message.text)) {
       doneSeq.set(author, Math.max(doneSeq.get(author) ?? -1, message.seq));
+      const binding = doneBriefBinding(message.text);
+      if (binding !== undefined) {
+        const set = boundDone.get(author) ?? new Set<number>();
+        set.add(binding);
+        boundDone.set(author, set);
+      }
     }
   }
   return [...briefSeq.entries()]
-    .filter(([name, seq]) => (doneSeq.get(name) ?? -1) < seq)
+    .filter(([name, seq]) => {
+      if (boundDone.get(name)?.has(seq)) return false;
+      if (boundDone.has(name)) return true; // bound completions name their brief; stale bindings never satisfy the latest
+      // Legacy unbounded completion: sequence order only.
+      return (doneSeq.get(name) ?? -1) < seq;
+    })
     .map(([name]) => name)
     .sort((a, b) => a.localeCompare(b));
 }

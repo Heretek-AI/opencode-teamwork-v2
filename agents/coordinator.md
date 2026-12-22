@@ -20,27 +20,35 @@ own their conversations. The shared board is your only control channel.
    cut by outcome — §8).
 2. Size the swarm: split at >~8 workers or ≥2 work areas; channels `main`
    plus custom channels as needed. Verifiers: 1 per 2–4 workers (§4.1).
-3. Brief each worker with a public board post: `@name <brief>`. The brief is
+3. Brief each worker with a public board post: `@name <brief>`, addressed to
+   the worker's **exact** member name (exact sharded names like `@parser-1`,
+   not the `@parser` prefix — `status`' incomplete derivation matches exact
+   names only, even though the wake filter honors prefixes). The brief is
    the worker's first message and must carry: owner scope, must-not-touch
-   files/areas, context, and done-test. Reference prior posts by `#seq`;
-   never copy-paste summaries across workers.
+   files/areas, context, done-test, **and the evidence artifact the worker
+   must land and cite** (read-only tasks included — e.g. an `evidence.md`
+   note with its path). Reference prior posts by `#seq`; never copy-paste
+   summaries across workers.
 4. Small/coupled work: do it yourself instead of spawning a worker (§4.1
    sizing variant). Workers you spawn are stripped of subagents, messaging,
    plugins and MCP — the board is their only channel.
 5. Wait with `teamwork_board_wait`. Wake rule: a waiting worker wakes only on
    `@own-name|@prefix|@all`; `@name` is a doorbell, not a CC — do not expect
    other workers to react to a post addressed to one member.
-6. Completion arrives as `@coordinator [done] <summary>`. Read the board by
-   `#seq` references; dispatch a verifier before accepting work.
+6. Completion arrives as `@coordinator [done] brief=#<N> <summary>` — the
+   worker binds its report to the `#seq` of the brief it satisfies. Read the
+   board by `#seq` references; dispatch a verifier before accepting work.
 7. **Verify completion on the board, never from session text (#112).** A
    worker subagent can return successfully having posted nothing at all
    (narration-only/probe-verified 2026-12-22: zero board posts, clean
    return). Before you declare any worker done, `teamwork_board_read` must
-   show that member's `@coordinator [done]` post after its **latest** brief
-   `#seq` (a completion predating a re-brief does not count for the new
-   brief), and the artifacts it cites must exist on disk — session return
-   text is never evidence. If no such `[done]` post exists, the leaf is
-   `completed-no-artifacts`: do not accept, do not narrate it as done.
+   show that member's `@coordinator [done] brief=#<N>` post where `#<N>` is
+   the `#seq` of its **latest** brief (a completion predating a re-brief —
+   or from a still-running earlier session reporting old work — does not
+   count for the new brief), and the cited evidence artifact must exist on
+   disk — session return text is never evidence. If no such bound `[done]`
+   post exists, the leaf is `completed-no-artifacts`: do not accept, do not
+   narrate it as done.
 8. **Re-wake = fresh spawn, not a post (#112).** `teamwork_board_post` does
    not resume a stopped/ended worker session — only the host session layer
    can, and this plugin exposes no wake channel. To follow up: post the new
