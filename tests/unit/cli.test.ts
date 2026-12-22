@@ -843,6 +843,34 @@ describe("doctor plugin check (#142)", () => {
     expect(searched).toContain(globalPlugin);
   });
 
+  test("#299 doctor probe finds host-valid <dir>/index.js layout (project + global)", async () => {
+    // Project dir layout only.
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-dir-"));
+    const projectDirPlugin = join(projectDir, ".opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(projectDir, ".opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(projectDirPlugin, "export default {};\n");
+    const globalConfig = missingConfigPath();
+    const globalDirPlugin = join(join(globalConfig, ".."), "plugins", "teamwork", "index.js");
+    const projRun = captureIO({ probeVersion: () => "opencode v2.6.6", configPath: globalConfig, projectDir });
+    expect(await main(["doctor"], projRun.io)).toBe(0);
+    expect(projRun.out.some((l) => l.startsWith("plugin:") && l.includes(projectDirPlugin) && l.includes("(found)"))).toBe(true);
+    const searchedProj = projRun.out.find((l) => l.startsWith("plugin searched:"));
+    expect(searchedProj).toContain(projectDirPlugin);
+    expect(searchedProj).toContain(globalDirPlugin);
+
+    // Global dir layout only (no project plugin).
+    const emptyProject = mkdtempSync(join(tmpdir(), "tw-proj-empty-"));
+    mkdirSync(join(globalConfig, "..", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(globalDirPlugin, "export default {};\n");
+    try {
+      const globalRun = captureIO({ probeVersion: () => "opencode v2.6.6", configPath: globalConfig, projectDir: emptyProject });
+      expect(await main(["doctor"], globalRun.io)).toBe(0);
+      expect(globalRun.out.some((l) => l.startsWith("plugin:") && l.includes(globalDirPlugin) && l.includes("(found)"))).toBe(true);
+    } finally {
+      rmSync(join(globalConfig, "..", "plugins", "teamwork"), { recursive: true, force: true });
+    }
+  });
+
   test("no plugin anywhere WARNs and lists the searched locations", async () => {
     const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
     const globalConfig = missingConfigPath();

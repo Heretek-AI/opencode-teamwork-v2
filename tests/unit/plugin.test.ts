@@ -32,7 +32,9 @@ const xdgDir = mkdtempSync(join(tmpdir(), "teamwork-plugin-xdg-"));
 const projectDir = mkdtempSync(join(tmpdir(), "teamwork-plugin-proj-"));
 process.env["XDG_DATA_HOME"] = xdgDir;
 
-const plugin = (await import("../../src/plugin/index.ts")).default;
+const pluginModule = await import("../../src/plugin/index.ts");
+const plugin = pluginModule.default;
+const workflowRecordCountForTest = pluginModule.workflowRecordCountForTest;
 
 /**
  * Env for test-side git spawns: strip ambient git-location vars exported
@@ -348,10 +350,20 @@ const EXPECTED_TOOLS = [
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
-  test("default export is a plain object with id + setup, not a callable", () => {
+  test("default export is a plain object with id + setup, not a callable (#300/#294/#290)", () => {
+    // Host contract (GROUND_TRUTH §9): plain object {id, setup} ONLY.
+    // A callable default fails host validation silently at default log
+    // levels (#300) — pin the shipped shape so a callable/extra-key
+    // regression fails here instead of on the host. #294: no test seam
+    // on the shipped object. #290: the host schema accepts no `version`
+    // field (plugin list shows "local"), so none is shipped.
     expect(typeof plugin).toBe("object");
+    expect(plugin).not.toBeNull();
     expect(plugin.id).toBe("opencode-teamwork");
     expect(typeof plugin.setup).toBe("function");
+    expect(Object.keys(plugin).sort()).toEqual(["id", "setup"]);
+    expect("version" in plugin).toBe(false);
+    expect("__workflowRecordCount" in plugin).toBe(false);
   });
 
   test("setup registers the teamwork namespace and all 19 tools with strict schemas", () => {
@@ -883,9 +895,10 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     const notes = cleanup();
     expect(notes.join("\n")).toContain("permission");
     expect(notes.join("\n")).toContain("boom-permission");
-    // Handlers are also exposed on the cleanup return for returning-hooks hosts.
-    expect(typeof cleanup.hooks["permission.evaluate"]).toBe("function");
-    expect(typeof cleanup.hooks["tool.execute.before"]).toBe("function");
+    // Handlers are exposed on the cleanup return as a TEST SEAM only
+    // (#289: v2.6.6 never reads it), under SHORT canonical keys.
+    expect(typeof cleanup.hooks["evaluate"]).toBe("function");
+    expect(typeof cleanup.hooks["execute.before"]).toBe("function");
   });
 });
 
@@ -908,13 +921,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     return lines;
   }
 
-  test("plugin.version matches package.json version (#209)", () => {
-    const pkg = JSON.parse(
-      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
-    ) as { version?: unknown };
-    expect(typeof pkg.version).toBe("string");
-    if (typeof pkg.version !== "string") throw new Error("package.json version missing");
-    expect(plugin.version).toBe(pkg.version);
+  test("plugin object carries no host-ignored version field (#290 supersedes #209 sync pin)", () => {
+    // The v2.6.6 loader schema accepts only {id,setup}/{id,effect} and
+    // reads only id/setup — a `version` export was never displayed
+    // (`plugin list` shows "local"), so the #209 sync pin guarded a dead
+    // field. Pin its absence instead (shape pin above covers the rest).
+    expect("version" in plugin).toBe(false);
+    expect((plugin as unknown as { version?: unknown }).version).toBeUndefined();
   });
 
   test("setup({}) / setup(null) / setup(undefined) / tool undefined never throw and warn loudly (#199/#201)", () => {
@@ -1025,11 +1038,11 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     expect(names).toContain("execute.before");
     expect(names).not.toContain("tool.execute.before");
     expect(captured.get("execute.before")).toBeDefined();
-    // Returned hooks-record keys stay long-name/compat for returning-hooks hosts.
+    // Returned hooks record is a test seam (#289) keyed by SHORT names.
     if (!cleanup) throw new Error("setup returned no cleanup");
     const registeredBefore = captured.get("execute.before");
     if (!registeredBefore) throw new Error("execute.before handler not captured");
-    expect(cleanup.hooks["tool.execute.before"]).toBe(registeredBefore);
+    expect(cleanup.hooks["execute.before"]).toBe(registeredBefore);
     // #218: the handler captured via ONLY this registrar shape is callable
     // with the right gate effect (not merely registered).
     const gated: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
@@ -1043,6 +1056,126 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       plugin.setup(ctx);
     });
     expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+  });
+
+  // #292: a multi-shape ctx (every alias present) must register each
+  // handler identity exactly once — first successful shape wins — so a
+  // future host exposing alias dispatch shapes cannot double-fire.
+  test("#292 multi-shape ctx registers each handler once (first-success wins)", () => {
+    const calls: string[] = [];
+    const permissionHandlers: HookHandler[] = [];
+    const toolHandlers: HookHandler[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => fn({ namespace: () => {}, add: () => {} }),
+        execute: { before: (h: HookHandler) => { calls.push("tool.execute.before"); toolHandlers.push(h); } },
+        hook: (name: string, h: HookHandler) => { calls.push(`tool.hook:${name}`); toolHandlers.push(h); },
+      },
+      permission: { hook: (name: string, h: HookHandler) => { calls.push(`permission.hook:${name}`); permissionHandlers.push(h); } },
+      hook: (name: string, h: HookHandler) => { calls.push(`ctx.hook:${name}`); },
+    };
+    captureWarn(() => plugin.setup(asCtx(ctx)));
+    expect(calls.filter((c) => c.startsWith("permission.hook"))).toHaveLength(1);
+    expect(calls.filter((c) => c.includes("evaluate"))).toHaveLength(1);
+    expect(toolHandlers).toHaveLength(1);
+    expect(calls.filter((c) => c.startsWith("ctx.hook"))).toHaveLength(0);
+  });
+
+  test("#292 first shape throwing falls back to the next registrar shape", () => {
+    const generic: Array<[string, HookHandler]> = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => fn({ namespace: () => {}, add: () => {} }),
+        hook: (name: string, h: HookHandler) => { generic.push([name, h]); },
+      },
+      permission: { hook: () => { throw new Error("boom-first-permission"); } },
+      hook: (name: string, h: HookHandler) => { generic.push([`generic:${name}`, h]); },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => { cleanup = plugin.setup(asCtx(ctx)); });
+    // permission fell back to generic "evaluate"; tool used tool.hook only.
+    expect(generic.some(([n]) => n === "generic:evaluate")).toBe(true);
+    expect(generic.filter(([n]) => n === "execute.before")).toHaveLength(1);
+    expect(generic.filter(([n]) => n === "generic:execute.before")).toHaveLength(0);
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(typeof cleanup.hooks["evaluate"]).toBe("function");
+  });
+
+  // #293: transform re-fires on a duplicate-rejecting host must not emit
+  // a false degraded WARN claiming 0 tools while fire #1's tools stand.
+  test("#293 duplicate-rejecting transform re-fire does not false-degrade", () => {
+    const seen = new Set<string>();
+    const makeEditor = (rejectDuplicates: boolean) => ({
+      namespace: () => {},
+      add: (tool: ToolDefinition) => {
+        if (rejectDuplicates && seen.has(tool.name)) throw new Error(`duplicate ${tool.name}`);
+        seen.add(tool.name);
+      },
+    });
+    // Transform calls fn once per registration context on the real host
+    // (~6x, GROUND_TRUTH §9); emulate two fires synchronously, the second
+    // on a duplicate-rejecting editor.
+    const twiceCtx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => {
+          fn(makeEditor(false));
+          fn(makeEditor(true));
+        },
+      },
+    };
+    const lines = captureWarn(() => { plugin.setup(asCtx(twiceCtx)); });
+    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+    expect(lines.join("\n")).not.toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  // #289: cleanup.hooks is a test seam on v2.6.6 (host never reads it);
+  // canonical SHORT registration names are the primary keys.
+  test("#289 cleanup.hooks primary keys are the short canonical names (#288)", () => {
+    const { ctx } = fakeContext();
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => { cleanup = plugin.setup(ctx); });
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup.hooks["evaluate"]).toBe(cleanup.hooks["permission.evaluate"]);
+    expect(cleanup.hooks["execute.before"]).toBe(cleanup.hooks["tool.execute.before"]);
+  });
+
+  // #291: a revoked-proxy throw (instanceof itself throws) must not
+  // break per-add/per-attempt isolation via errorMessage. The #396
+  // guard should already hold — this pins it on the setup paths.
+  test("#291 revoked-proxy editor.add/registrar throws preserve isolation + labels", () => {
+    const revokedError = (): unknown => {
+      const { proxy, revoke } = Proxy.revocable(new Error("revoked-boom"), {});
+      revoke();
+      return proxy;
+    };
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) =>
+          fn({
+            namespace: () => {},
+            add: (tool: ToolDefinition) => {
+              if (tool.name === "ping") throw revokedError();
+              tools.push(tool);
+            },
+          }),
+        hook: (name: string, h: HookHandler) => { void name; void h; },
+      },
+      permission: { hook: () => { throw revokedError(); } },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    const lines = captureWarn(() => {
+      expect(() => { cleanup = plugin.setup(asCtx(ctx)); }).not.toThrow();
+    });
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS].filter((n) => n !== "ping"));
+    expect(lines.join("\n")).toContain("editor.add(ping) failed");
+    expect(lines.join("\n")).toContain("permission hook (evaluate)");
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup().join("\n")).toContain("editor.add(ping) failed");
   });
 
   // #438/#287: a transform that ACCEPTS the callback but never fires it
@@ -2045,15 +2178,18 @@ describe("Tier 2C #218: each hook registrar shape in isolation", () => {
     });
     expect(lines.join("\n")).toContain("boom-perm-218");
     expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
-    // Other shapes still registered despite the throwing permission registrar.
-    expect([...toolHookCaptured.keys()]).toEqual(["execute.before"]);
+    // Other handlers still registered despite the throwing permission
+    // registrar — under #292 first-success-wins dedupe: permission falls
+    // back to generic "evaluate"; the tool handler wins via the first
+    // shape (tool.execute.before), so later alias shapes are skipped.
+    expect([...toolHookCaptured.keys()]).toEqual([]);
     expect(beforeCaptured).toHaveLength(1);
-    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate"]);
     if (!cleanup) throw new Error("setup returned no cleanup");
     expect(cleanup().join("\n")).toContain("boom-perm-218");
     // And the surviving tool-hook handler still gates correctly.
     const event: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
-    toolHookCaptured.get("execute.before")?.(event);
+    beforeCaptured[0]?.(event);
     expect(event["effect"]).toBe("deny");
   });
 });
@@ -4964,6 +5100,51 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(errorOf(unknown).message).toContain("unknown tool");
   });
 
+  // #295: a tool whose editor.add throws (host-rejecting path) must NOT
+  // stay workflow-callable via the registry fallback; the other tools
+  // register and remain callable. (Silent host-skip with a normal
+  // return is undetectable via the void add() API — residual, §issue.)
+  test("#295 host-rejected tool (editor.add throws) is not workflow-callable", async () => {
+    const capturedTools: ToolDefinition[] = [];
+    const host = newHostControl();
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) =>
+          fn({
+            namespace: () => {},
+            add: (tool: ToolDefinition) => {
+              if (tool.name === "ping") throw new Error("duplicate ping");
+              capturedTools.push(tool);
+            },
+          }),
+      },
+      session: fakeSessionApi(host),
+      model: fakeModelApi(host),
+    };
+    captureWarnLines(() => { plugin.setup(ctx as unknown as PluginContext); });
+    expect(capturedTools.map((t) => t.name)).not.toContain("ping");
+    expect(capturedTools.map((t) => t.name)).toContain("workflow_run");
+    const rejected = parseJsonText(
+      await toolByName(capturedTools, "workflow_run").execute(
+        { description: "call-rejected-ping", script: JSON.stringify({ steps: [{ call: ["ping", { message: "x" }] }] }) },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(rejected["status"]).toBe("failed");
+    expect(errorOf(rejected).message).toContain("unknown tool");
+    // Positive control in the same setup: an accepted tool still calls.
+    const accepted = parseJsonText(
+      await toolByName(capturedTools, "workflow_run").execute(
+        { description: "call-accepted", script: JSON.stringify({ steps: [{ call: ["workflow_status", { workflowId: "wf-none" }] }] }) },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    // workflow_status on an unknown id returns ERROR text → typed failure,
+    // proving dispatch reached the tool body rather than "unknown tool".
+    expect(errorOf(accepted).message).not.toContain("unknown tool");
+  });
+
   test("#329 call_tool workflow_run recursion is depth-bounded: depth-1 nesting works, depth-2 denied before any session", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = () => '"child-ok"';
@@ -5103,11 +5284,11 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     // registry size must be identical before/after (a fixed fake ID would
     // pass even if a record leaked — compare sizes via the test seam).
     const execute = toolByName(captured.tools, "workflow_run").execute;
-    const recordsBefore = (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount();
+    const recordsBefore = workflowRecordCountForTest();
     expectError(
       await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
     );
-    expect((plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount()).toBe(recordsBefore);
+    expect(workflowRecordCountForTest()).toBe(recordsBefore);
   });
 
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
@@ -5303,9 +5484,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     }
     expect(interruptedSessions(captured)).toContain(child);
     expect(captured.host.removedSessions.has(child)).toBe(true);
-    expect(
-      (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount(),
-    ).toBe(0);
+    expect(workflowRecordCountForTest()).toBe(0);
   });
 
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {

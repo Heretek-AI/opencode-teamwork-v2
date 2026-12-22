@@ -1218,7 +1218,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
         : probeDisplayLine(gitProbe, "git").slice("git: ".length);
   const store = probeStoreWritable(env);
 
-  // Plugin locations (#142/#349): the installed locations from README
+  // Plugin locations (#142/#349/#299): the installed locations from README
   // setup — <project>/.opencode/plugins/teamwork.js AND the host-valid
   // directory form <...>/plugins/teamwork/index.js (GROUND_TRUTH §9
   // discovery), then the same pair under the global config plugins dir —
