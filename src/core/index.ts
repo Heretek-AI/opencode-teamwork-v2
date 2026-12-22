@@ -1282,7 +1282,15 @@ function rollbackFailedCreate(runDir: string, error: unknown): never {
   return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
 }
 
-function initializeRunDir(runDir: string, base: string, record: RunRecord): void {
+/**
+ * Initialize the unpublished run dir: board + member registry only.
+ * `run.json` is the publish marker and is written LAST by
+ * {@link createRunInner} (#446) — after the HEAD pin survey — so a
+ * SIGKILL anywhere during creation leaves a dir with no `run.json`,
+ * which `listRunsDetailed` surfaces as a corrupt `not_found` entry
+ * instead of a complete, healthy-looking orphan run.
+ */
+function initializeRunDir(runDir: string, base: string, createdAt: string): void {
   try {
     assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
     // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
@@ -1293,8 +1301,7 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
     // the trusted coordinator record, so stall detection can see the
     // actual coordinator) before run.json publishes it; no board lock is
     // needed on a fresh dir.
-    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(record.createdAt));
-    writeJsonAtomic(join(runDir, "run.json"), record);
+    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(createdAt));
   } catch (error) {
     rollbackFailedCreate(runDir, error);
   }
@@ -1303,9 +1310,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
 /**
  * Create a run under the store: writes `run.json`
  * (`{runId, projectDir, createdAt, goal?, headSha?, branch?, dirty?}` — the
- * pin fields come from the best-effort Tier 3B pin after initialization)
- * and an empty `board.jsonl`. Refuses an existing run id and any symlinked
- * store component.
+ * pin fields come from the best-effort Tier 3B survey, taken BEFORE the
+ * atomic publish so a killed create never leaves a healthy-looking
+ * orphan, #446) and an empty `board.jsonl`. Refuses an existing run id
+ * and any symlinked store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
   return withGitDeadline(() => createRunInner(projectDir, options));
@@ -1339,24 +1347,28 @@ function createRunInner(projectDir: string, options?: CreateRunOptions): RunHand
   // and rethrow the original error, so a caught failure never strands an
   // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
   // touched: it was not created by us. (A SIGKILL cannot run cleanup at
-  // all; such orphans surface as corrupt entries via listRunsDetailed.)
+  // all; #446: run.json publishes LAST, after the pin survey, so a killed
+  // create leaves an unpublished dir that surfaces as a corrupt
+  // `not_found` entry via listRunsDetailed — never a healthy run.)
   let createdByUs = false;
   try {
     mkdirRunDir(runDir);
     createdByUs = true;
-    initializeRunDir(runDir, base, record);
-    // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
-    // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
-    // nothing), so creation in a plain temp dir never fails on git; a
-    // store io failure while persisting the pin (or a git status io
-    // failure inside a real repo) still fails creation and rolls back.
-    const pinned = pinRunHead(runDir, options);
-    delete record.headSha;
-    delete record.branch;
-    delete record.dirty;
-    if (pinned.headSha !== undefined) record.headSha = pinned.headSha;
-    if (pinned.branch !== undefined) record.branch = pinned.branch;
-    if (pinned.dirty !== undefined) record.dirty = pinned.dirty;
+    initializeRunDir(runDir, base, record.createdAt);
+    // Tier 3B (#186): survey HEAD/branch/dirty BEFORE publishing run.json.
+    // surveyRunHead itself swallows the not-a-repo case (returns null:
+    // pin nothing) and the unborn-HEAD case (fields absent), so creation
+    // in a plain temp dir never fails on git; a git status io failure
+    // inside a real repo still fails creation and rolls back. The pin
+    // fields ride along in the single atomic run.json publish below —
+    // no second read-modify-write after the run is already discoverable.
+    const survey = surveyRunHead(canonicalProject);
+    if (survey !== null) {
+      if (survey.headSha !== undefined) record.headSha = survey.headSha;
+      if (survey.branch !== undefined) record.branch = survey.branch;
+      if (survey.dirty !== undefined) record.dirty = survey.dirty;
+    }
+    writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     if (createdByUs) {
       try {

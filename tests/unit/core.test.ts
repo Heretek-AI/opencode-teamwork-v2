@@ -2956,6 +2956,77 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
   );
 });
 
+describe("#446 run.json publishes only after the pin survey", () => {
+  test(
+    "SIGKILL during pin cannot leave a complete healthy orphan: run.json absent at survey time, corrupt-listed when unpublished",
+    async () => {
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const marker = join(root, "survey-marker.txt");
+      // Fake git delegates everything except `status --porcelain`, where
+      // it records whether run.json exists anywhere under the store for
+      // this deterministic runId. Pre-fix run.json was published BEFORE
+      // the pin, so a SIGKILL mid-pin left a complete, status-healthy
+      // orphan indistinguishable from a real unpinned run.
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          `    for f in ${JSON.stringify(xdg)}/opencode/teamwork/*/run-pinorder/run.json; do`,
+          `      if [ -e "$f" ]; then echo present > ${JSON.stringify(marker)}; else echo absent > ${JSON.stringify(marker)}; fi`,
+          "    done",
+          "    ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "pinorder-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-pinorder' });",
+          "  console.log('CHILD_OK ' + String(run.headSha ?? 'none'));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(scriptPath, [project, xdg], fakeGitChildEnv(fakeBin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.code).toBe(0);
+      // At survey time the run was not yet published…
+      expect(readFileSync(marker, "utf8").trim()).toBe("absent");
+      // …and after createRun completes it is published with the pin.
+      const listing = listRunsDetailed(project, { dataDir: xdg });
+      expect(listing.corrupt).toEqual([]);
+      expect(listing.runs).toHaveLength(1);
+      expect(listing.runs[0]?.headSha).toBeTruthy();
+    },
+    60_000,
+  );
+
+  test("killed-create-shaped dir (board+members, no run.json) surfaces as corrupt, never a healthy run", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-killed-shape" });
+    rmSync(join(run.runDir, "run.json"));
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs).toEqual([]);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-killed-shape", code: "not_found" });
+    expect(listRuns(project, { dataDir: xdg })).toEqual([]);
+  });
+});
+
 describe("#317 ambient git-config env must not execute through core spawns", () => {
   /** Set poison env vars for `fn`, restoring the prior env afterwards. */
   function withPoisonEnv<T>(vars: Record<string, string>, fn: () => T): T {
