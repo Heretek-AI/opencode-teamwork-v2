@@ -12,8 +12,11 @@ import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
+  addMember,
   appendBoardMessage,
   createRun,
+  getMember,
+  markMemberKilled,
   readBoard,
 } from "../../src/core/index.ts";
 
@@ -230,7 +233,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
 
     const woken = extractMessages(
       parseJsonText(
-        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 0 }),
+        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }),
       ),
     );
     const texts = woken.map((message) => String(message["text"]));
@@ -241,7 +244,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
 
     const none = extractMessages(
       parseJsonText(
-        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 999 }),
+        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 999, timeoutMs: 0 }),
       ),
     );
     expect(none).toEqual([]);
@@ -283,7 +286,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
     // board_wait keeps wake-filtered semantics; empty/invalid member yields ERROR content.
     const wait = toolByName(tools, "board_wait").execute;
     expect(
-      extractMessages(parseJsonText(await wait({ runId, member: "alice", sinceSeq: 0 }))).map((m) => m["seq"]),
+      extractMessages(parseJsonText(await wait({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }))).map((m) => m["seq"]),
     ).toEqual([1, 3]);
     expectError(await wait({ runId, member: "", sinceSeq: 0 }));
     expectError(await wait({ runId, member: "   ", sinceSeq: 0 }));
@@ -1548,5 +1551,343 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
     expect(editDenyIdx).toBeGreaterThan(shellAllowIdx);
     expect(verifier.triples.length - editDenyIdx).toBeLessThanOrEqual(2);
     expect(verifier.triples[verifier.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3C (§3.3): blocking board_wait park + first-touch session binding.
+// Real core temp store + real plugin executes with fake execute ctxs
+// carrying sessionID/agent/signal (the proven §Q3 fields). These tests
+// FAIL on the pre-3C plugin (board_wait was a non-blocking snapshot
+// returning a bare array; timeoutMs was an unknown field) — verified by
+// stash-and-run against the pre-3C plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #246 #182)", () => {
+  interface WaitOutcome {
+    outcome: string;
+    messages: Array<Record<string, unknown>>;
+    headSeq: number;
+  }
+
+  function parseWait(result: ToolResult): WaitOutcome {
+    return parseJsonText(result) as WaitOutcome;
+  }
+
+  function setupTools(): ToolDefinition[] {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    return tools;
+  }
+
+  test("schema: board_wait timeoutMs is an integer in [0, 55000], not required; invalid values ERROR", async () => {
+    const tools = setupTools();
+    const timeoutProp = toolByName(tools, "board_wait").input.properties["timeoutMs"];
+    expect(timeoutProp?.type).toBe("integer");
+    expect(timeoutProp?.minimum).toBe(0);
+    expect(timeoutProp?.maximum).toBe(55_000);
+    expect(toolByName(tools, "board_wait").input.required).toEqual(["runId", "member", "sinceSeq"]);
+    expect(toolByName(tools, "board_wait").description).toContain("Blocking wait");
+
+    const handle = createRun(projectDir, { goal: "tier3c-timeout-validation" });
+    const wait = toolByName(tools, "board_wait").execute;
+    for (const bad of [-1, 55_001, 1.5, "100", Number.NaN]) {
+      expectError(
+        await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: bad }),
+      );
+    }
+  });
+
+  test("timeoutMs=0 is a single snapshot (compat): pending brief wakes, empty board times out", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-snapshot" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief one" });
+    const wait = toolByName(tools, "board_wait").execute;
+
+    const woken = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }),
+    );
+    expect(woken.outcome).toBe("wake");
+    expect(woken.messages.map((m) => m["text"])).toEqual(["@alice brief one"]);
+    expect(woken.headSeq).toBe(1);
+
+    const none = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 999, timeoutMs: 0 }, { agent: "worker" }),
+    );
+    expect(none).toEqual({ outcome: "timeout", messages: [], headSeq: 999 });
+  });
+
+  test("brief-first (#182): first board_wait{sinceSeq: briefSeq-1} returns the brief as the wake", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-brief-first" });
+    const brief = appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the thing" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice later context" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const outcome = parseWait(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: brief.seq - 1, timeoutMs: 0 },
+        { agent: "worker" },
+      ),
+    );
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["seq"])).toContain(brief.seq);
+    expect(outcome.headSeq).toBe(2);
+  });
+
+  test("blocking wake: external post mid-park wakes with receipts persisted (bind + lastReadSeq + working)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-blocking-wake" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_3c", signal: { aborted: false } },
+    );
+    const timer = setTimeout(() => {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice wake up" });
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    const elapsed = Date.now() - t0;
+
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["text"])).toEqual(["@alice wake up"]);
+    expect(outcome.headSeq).toBe(1);
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(elapsed).toBeLessThan(3000);
+
+    const member = getMember(handle.runDir, "alice");
+    expect(member.sessionID).toBe("ses_alice_3c");
+    expect(member.agent).toBe("worker");
+    expect(member.lastReadSeq).toBe(1);
+    expect(member.parkedSinceSeq).toBe(0);
+    expect(member.state).toBe("working");
+  });
+
+  test("absent timeoutMs defaults to blocking (park returns on wake, not an instant snapshot)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-default-blocking" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker" });
+    const timer = setTimeout(() => {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice later" });
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(outcome.outcome).toBe("wake");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+  });
+
+  test("timeout outcome at the deadline; headSeq is the board head past non-waking posts", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-timeout" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@bob for bob only" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const outcome = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 300 }, { agent: "worker" }),
+    );
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+    expect(outcome).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
+  });
+
+  test("killed outcome: registry kill mid-park wakes the parker with outcome killed", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-killed-mid-park" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_kill" },
+    );
+    const timer = setTimeout(() => {
+      markMemberKilled(handle.runDir, "alice");
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(outcome.outcome).toBe("killed");
+    expect(outcome.messages).toEqual([]);
+    expect(getMember(handle.runDir, "alice").state).toBe("killed");
+  });
+
+  test("already-killed member: board_wait answers killed outcome (not an error), board_post is refused", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-killed-entry" });
+    addMember(handle.runDir, { name: "frank" });
+    markMemberKilled(handle.runDir, "frank");
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const woken = parseWait(
+      await wait({ runId: handle.runId, member: "frank", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker", sessionID: "ses_frank" }),
+    );
+    expect(woken.outcome).toBe("killed");
+    expect(woken.messages).toEqual([]);
+
+    const post = toolByName(tools, "board_post").execute;
+    const denied = expectError(
+      await post(
+        { runId: handle.runId, from: "frank", text: "@coordinator [done] x" },
+        { agent: "worker", sessionID: "ses_frank" },
+      ),
+    );
+    expect(denied).toContain("member frank is killed");
+  });
+
+  test("aborted outcome: execute signal flips mid-park", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-aborted" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const signal = { aborted: false };
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_abort", signal },
+    );
+    const timer = setTimeout(() => {
+      signal.aborted = true;
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(outcome).toEqual({ outcome: "aborted", messages: [], headSeq: 0 });
+  });
+
+  test("first-touch binding on board_post: binds, records lastPostSeq/working; second session is hard-refused", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-bind-post" });
+    addMember(handle.runDir, { name: "carol" });
+
+    const post = toolByName(tools, "board_post").execute;
+    const posted = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "carol", text: "@coordinator [done] brief=#0 x" },
+        { agent: "worker", sessionID: "ses_carol_1" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof posted.seq).toBe("number");
+
+    const bound = getMember(handle.runDir, "carol");
+    expect(bound.sessionID).toBe("ses_carol_1");
+    expect(bound.agent).toBe("worker");
+    expect(bound.lastPostSeq).toBe(posted.seq as number);
+    expect(bound.state).toBe("working");
+
+    // Same session re-posts and waits fine.
+    const again = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "carol", text: "@coordinator still here" },
+        { agent: "worker", sessionID: "ses_carol_1" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof again.seq).toBe("number");
+
+    // A DIFFERENT session claiming carol is refused on both post and wait.
+    const spoofedPost = expectError(
+      await post(
+        { runId: handle.runId, from: "carol", text: "impostor post" },
+        { agent: "worker", sessionID: "ses_other" },
+      ),
+    );
+    expect(spoofedPost).toContain("member carol is bound to a different session");
+    expect(spoofedPost).toContain("Tier 3D1");
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const spoofedWait = expectError(
+      await wait(
+        { runId: handle.runId, member: "carol", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_other" },
+      ),
+    );
+    expect(spoofedWait).toContain("bound to a different session");
+  });
+
+  test("binding refreshes a null agent for the already-bound session", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-bind-agent-refresh" });
+    addMember(handle.runDir, { name: "erin", sessionID: "ses_erin", agent: null });
+
+    const post = toolByName(tools, "board_post").execute;
+    const posted = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "erin", text: "@coordinator [done] brief=#0 y" },
+        { agent: "worker", sessionID: "ses_erin" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof posted.seq).toBe("number");
+    expect(getMember(handle.runDir, "erin").agent).toBe("worker");
+  });
+
+  test("legacy unregistered member parks fine (no registry record, no binding, no error)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-legacy" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@ghost boo" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const outcome = parseWait(
+      await wait(
+        { runId: handle.runId, member: "ghost", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_ghost" },
+      ),
+    );
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["text"])).toEqual(["@ghost boo"]);
+    // No member record was conjured by the legacy park.
+    expect(() => getMember(handle.runDir, "ghost")).toThrow();
+  });
+
+  test("board_read receipt: bound/unbound session advances lastReadSeq, foreign session does not; reads never bind", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-read-receipt" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_alice_read", agent: "worker" });
+    addMember(handle.runDir, { name: "gina" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice one" });
+
+    const read = toolByName(tools, "board_read").execute;
+    const asAlice = () => read({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_alice_read" });
+    await asAlice();
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(1);
+
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice two" });
+    // Foreign session: visibility intact, receipt NOT advanced.
+    const foreign = extractMessages(
+      parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_someone_else" })),
+    );
+    expect(foreign.map((m) => m["seq"])).toEqual([1, 2]);
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(1);
+    // Bound session again: receipt advances to the new head.
+    await asAlice();
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(2);
+
+    // Unbound member: read advances the receipt but does NOT bind a session.
+    await read({ runId: handle.runId, member: "gina", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_gina" });
+    const gina = getMember(handle.runDir, "gina");
+    expect(gina.sessionID).toBeNull();
+    expect(gina.lastReadSeq).toBe(2);
+  });
+
+  test("narrator board_wait is still denied before the park loop (no 3s block)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-narrator-denied" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const denied = expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 3000 },
+        { agent: "narrator", sessionID: "ses_narrator" },
+      ),
+    );
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(denied).toContain("board_wait denied");
+    expect(denied).toContain("narrator");
   });
 });

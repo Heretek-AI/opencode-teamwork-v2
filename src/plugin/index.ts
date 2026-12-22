@@ -23,6 +23,13 @@
  * unexpected throw — into `{ content: [{ type: "text", text: "ERROR: …" }] }`
  * instead of throwing into the host.
  *
+ * Tier 3C park/binding (§3.3): `board_wait` is a blocking long-poll
+ * (250ms polls, ≤55s per call, `timeoutMs=0` = one snapshot) returning
+ * `{outcome, messages, headSeq}` JSON; registered members first-touch
+ * bind to the execute session and carry best-effort delivery receipts
+ * in `members.json` (binding refusals are hard errors; receipt writes
+ * never fail a delivery). See the Tier 3C helpers below.
+ *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
  * registered best-effort at every registrar shape the host may expose, under
  * the host's canonical SHORT names — `permission.hook("evaluate")` and
@@ -66,19 +73,24 @@ import {
   VIEW_SEVERITIES,
   VIEW_STATES,
   appendBoardMessage,
+  bindMemberSession,
   boundedEcho,
   createRun,
   isValidRunId,
   listRuns,
+  loadMembers,
   loadRun,
   messagesFor,
   readBoard,
   readBoardForMember,
   resolveRunDir,
   RunError,
+  updateMember,
   wakesMember,
   writePlan,
   writeView,
+  type MemberRecord,
+  type UpdateMemberPatch,
 } from "../core/index.js";
 
 export interface PingInput {
@@ -390,6 +402,161 @@ function rawAgentValue(source: unknown): unknown {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Tier 3C park/binding helpers (§3.3, §Q1/Q3).
+ *
+ * First-touch binding: a member added to the registry (Tier 3A
+ * `members.json`) binds to the host session that first touches it via
+ * `board_wait`/`board_post`, reading `sessionID`/`agent` from the execute
+ * ctx (proven fields, §Q3) through `safeGet` — unit fakes and odd host
+ * shapes may carry anything. A member NOT in the registry (or no
+ * `members.json` at all) keeps the legacy posture: no binding, no error
+ * (pre-3D1 compat — coordinator-declared binding via `swarm_add` is the
+ * strong path and lands in Tier 3D1). A bound live member claimed by a
+ * DIFFERENT session is a hard ERROR (never a silent rebind); a killed
+ * member is a hard ERROR for `board_post` and the `killed` park outcome
+ * for `board_wait`. Receipt/state bookkeeping (`lastReadSeq`,
+ * `lastPostSeq`, `parkedSinceSeq`, `waiting`/`working`) is best-effort:
+ * the board is the source of truth, so a receipt write failure (io, or a
+ * kill racing the write) never fails a wake delivery or an appended
+ * post — only the binding refusal above is hard. When the execute ctx
+ * carries no usable `sessionID`, binding (and the mismatch check) is
+ * skipped: there is nothing to bind to, and `board_read` visibility is
+ * never gated on binding either way.
+ */
+
+/** Poll cadence + per-call cap for the blocking `board_wait` park (§3.3). */
+const BOARD_WAIT_POLL_MS = 250;
+const BOARD_WAIT_DEFAULT_TIMEOUT_MS = 25_000;
+const BOARD_WAIT_MAX_TIMEOUT_MS = 55_000;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Host `AbortSignal`-shaped value from the execute ctx (§Q1): checked in
+ * the park loop each poll. All reads go through `safeGet`, so a missing
+ * or throwing `signal` simply reads as not-aborted.
+ */
+function callAborted(callCtx: unknown): boolean {
+  const signal = safeGet(callCtx, "signal");
+  return safeGet(signal, "aborted") === true;
+}
+
+/** Execute-ctx `sessionID` (proven field, §Q3); null when absent/misshapen. Never throws. */
+function callSessionID(callCtx: unknown): string | null {
+  const direct = safeGet(callCtx, "sessionID");
+  if (typeof direct === "string" && direct.trim() !== "") return direct;
+  const info = safeGet(callCtx, "info");
+  const nested = safeGet(info, "sessionID");
+  return typeof nested === "string" && nested.trim() !== "" ? nested : null;
+}
+
+/** Execute-ctx host agent name for binding records; undefined when unusable. Never throws. */
+function callAgentName(callCtx: unknown): string | undefined {
+  const agent = agentOf(callCtx);
+  return agent.trim() === "" ? undefined : agent;
+}
+
+/**
+ * Fresh registry record for a member name (normalized like core's wake
+ * compare), or null when the member is not registered. Reads
+ * `members.json` on every call: a corrupt registry fails closed here
+ * exactly as it does in core's registry-derived `messagesFor`.
+ */
+function registryMember(runDir: string, memberRaw: string): MemberRecord | null {
+  const key = memberRaw.trim().replace(/^@+/, "").toLowerCase();
+  if (key === "") return null;
+  const found = loadMembers(runDir).members.find((member) => member.name === key);
+  return found ?? null;
+}
+
+/**
+ * Best-effort registry patch (receipts/state): failures are recorded in
+ * `failures` and swallowed by design (see the section comment) — the
+ * caller's board delivery/post already happened and must not fail on
+ * bookkeeping. Binding refusals are NOT routed through here.
+ */
+function bestEffortUpdateMember(
+  runDir: string,
+  name: string,
+  patch: UpdateMemberPatch,
+  failures: string[],
+): void {
+  try {
+    updateMember(runDir, name, patch);
+  } catch (error) {
+    failures.push(errorMessage(error));
+  }
+}
+
+/**
+ * First-touch session binding for `board_wait`/`board_post` (§Q3 fallback
+ * path). `killedPolicy: "error"` (posts) refuses a killed member with
+ * ERROR content; `"outcome"` (waits) reports it via the return value so
+ * the park loop answers with the `killed` outcome instead. A different
+ * live session claiming the member is always a hard ERROR. Returns the
+ * post-bind record (null for legacy unregistered members).
+ */
+function applyFirstTouchBinding(
+  runDir: string,
+  memberRaw: string,
+  callCtx: unknown,
+  killedPolicy: "error" | "outcome",
+): { member: MemberRecord | null; killed: boolean } {
+  const member = registryMember(runDir, memberRaw);
+  if (member === null) {
+    return { member: null, killed: false };
+  }
+  if (member.state === "killed") {
+    if (killedPolicy === "error") {
+      throw new InputError(`member ${boundedEcho(member.name)} is killed`);
+    }
+    return { member, killed: true };
+  }
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) {
+    return { member, killed: false };
+  }
+  if (member.sessionID === null) {
+    const bound = bindMemberSession(runDir, member.name, sessionID, callAgentName(callCtx));
+    return { member: bound, killed: false };
+  }
+  if (member.sessionID !== sessionID) {
+    throw new InputError(
+      `member ${member.name} is bound to a different session; revive the bound session or kill/re-add via coordinator (Tier 3D1)`,
+    );
+  }
+  if (member.agent === null) {
+    const agent = callAgentName(callCtx);
+    if (agent !== undefined) {
+      const refreshed = bindMemberSession(runDir, member.name, sessionID, agent);
+      return { member: refreshed, killed: false };
+    }
+  }
+  return { member, killed: false };
+}
+
+/** `board_wait` timeout: absent = the 25s default; otherwise an integer in [0, 55000]. */
+function optionalTimeoutMs(input: Record<string, unknown>): number {
+  const value = input["timeoutMs"];
+  if (value === undefined) return BOARD_WAIT_DEFAULT_TIMEOUT_MS;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > BOARD_WAIT_MAX_TIMEOUT_MS
+  ) {
+    throw new InputError(
+      `timeoutMs must be an integer between 0 and ${BOARD_WAIT_MAX_TIMEOUT_MS}: ${boundedEcho(value)}`,
+    );
+  }
+  return value;
 }
 
 /** Best-effort tool name from a `tool.execute.before` event (§9 keys); never throws (#150/#163). */
@@ -834,7 +1001,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.add({
     name: "board_post",
     description:
-      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name.",
+      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name. Tier 3C first-touch session binding applies to registered authors: an unbound member binds to this session, a different live session is refused, and a killed member cannot post.",
     input: {
       type: "object",
       properties: {
@@ -859,7 +1026,25 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
         assertBoardPostIdentity(from, callCtx);
-        const message = appendBoardMessage(runDirFor(ctx, runId), { from, text });
+        const runDir = runDirFor(ctx, runId);
+        // Tier 3C first-touch binding (§Q3 fallback): registered authors
+        // bind/verify against this execute session BEFORE the append —
+        // a different live session or a killed member is a hard ERROR
+        // here and nothing is appended. Unregistered authors (incl. the
+        // reserved coordinator name) keep legacy behavior.
+        applyFirstTouchBinding(runDir, from, callCtx, "error");
+        const message = appendBoardMessage(runDir, { from, text });
+        // Best-effort author receipt: the post already landed, so a
+        // registry write failure never fails it (board is truth).
+        const postReceiptFailures: string[] = [];
+        try {
+          if (registryMember(runDir, from) !== null) {
+            bestEffortUpdateMember(runDir, from, { lastPostSeq: message.seq, state: "working" }, postReceiptFailures);
+          }
+        } catch (error) {
+          postReceiptFailures.push(errorMessage(error));
+        }
+        void postReceiptFailures;
         return jsonResult(message);
       }),
   });
@@ -867,7 +1052,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.add({
     name: "board_read",
     description:
-      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): all posts are returned, including peer briefs. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split).",
+      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): all posts are returned, including peer briefs. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt.",
     input: {
       type: "object",
       properties: {
@@ -881,7 +1066,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "sinceSeq", "member"]);
@@ -900,6 +1085,32 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           return jsonResult(readBoard(runDir, sinceSeq));
         }
         const messages = readBoardForMember(runDir, member, sinceSeq);
+        // Tier 3C read receipt (best-effort, never gates visibility and
+        // never binds): advance lastReadSeq only when this session is the
+        // member's bound session or the member is still unbound — a read
+        // by a different session must not advance someone else's receipt.
+        const readReceiptFailures: string[] = [];
+        try {
+          if (messages.length > 0) {
+            const current = registryMember(runDir, member);
+            const sessionID = callSessionID(callCtx);
+            const sessionMatches =
+              current !== null &&
+              (current.sessionID === null || (sessionID !== null && sessionID === current.sessionID));
+            if (current !== null && sessionMatches) {
+              const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
+              bestEffortUpdateMember(
+                runDir,
+                member,
+                { lastReadSeq: Math.max(current.lastReadSeq, maxSeq) },
+                readReceiptFailures,
+              );
+            }
+          }
+        } catch (error) {
+          readReceiptFailures.push(errorMessage(error));
+        }
+        void readReceiptFailures;
         return jsonResult(messages.map((message) => ({ ...message, wakes: wakesMember(message, member) })));
       }),
   });
@@ -907,13 +1118,20 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.add({
     name: "board_wait",
     description:
-      "Non-blocking wait: returns messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts). This is the wake-filtered view, unlike board_read visibility. Blocking wait is a host session concern, not this tool. Empty/missing member yields ERROR content.",
+      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Narrator is denied; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
     input: {
       type: "object",
       properties: {
         runId: runIdSchema(),
         member: memberSchema("Waiting member name."),
         sinceSeq: sinceSeqSchema("Only wake on messages with seq > sinceSeq."),
+        timeoutMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: BOARD_WAIT_MAX_TIMEOUT_MS,
+          description:
+            "Park duration in ms (0..55000, default 25000). 0 returns a single immediate snapshot. On outcome timeout, re-call (with sinceSeq=headSeq) to keep parking.",
+        },
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
@@ -922,17 +1140,78 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq"]);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
+        const timeoutMs = optionalTimeoutMs(record);
         // #238: the narrator is files-only (GT §4.1) — it may board_read
-        // and view_write, but must not wait on the board either.
+        // and view_write, but must not wait on the board either. Denied
+        // before any binding or polling (hook Tier 2B mirrors this).
         const rawAgent = rawAgentValue(callCtx);
         if (typeof rawAgent === "string" && rawAgent.trim().toLowerCase() === "narrator") {
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
-        return jsonResult(messagesFor(member, runDirFor(ctx, runId), sinceSeq));
+        const runDir = runDirFor(ctx, runId);
+        // Tier 3C first-touch binding (§Q3 fallback), before the loop: an
+        // unbound registered member binds to this session; a different
+        // live session is a hard ERROR. A killed member is NOT an error
+        // here — the loop answers with the killed outcome below.
+        const binding = applyFirstTouchBinding(runDir, member, callCtx, "outcome");
+        const receiptFailures: string[] = [];
+        // Park entry (best-effort): a registered member is now `waiting`,
+        // parked at the sinceSeq it is waiting past. Receipt write
+        // failures never fail the wait — the board is the source of truth.
+        if (binding.member !== null && !binding.killed) {
+          bestEffortUpdateMember(runDir, member, { state: "waiting", parkedSinceSeq: sinceSeq }, receiptFailures);
+        }
+        // Long-poll loop (§3.3): first check is immediate (timeoutMs=0 is
+        // exactly one snapshot), then every 250ms until the deadline.
+        // Outcome precedence per poll: aborted > killed > wake > timeout.
+        // Wake options come from core's registry-derived messagesFor
+        // overload (3A); the kill check re-reads the registry each poll
+        // (legacy unregistered members skip it). This execute never
+        // rejects: guard() converts any failure into ERROR content.
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          if (callAborted(callCtx)) {
+            return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
+          }
+          const current = registryMember(runDir, member);
+          if (current !== null && current.state === "killed") {
+            return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
+          }
+          const messages = messagesFor(member, runDir, sinceSeq);
+          if (messages.length > 0) {
+            const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
+            if (current !== null) {
+              bestEffortUpdateMember(
+                runDir,
+                member,
+                {
+                  lastReadSeq: Math.max(current.lastReadSeq, maxSeq),
+                  parkedSinceSeq: sinceSeq,
+                  state: "working",
+                },
+                receiptFailures,
+              );
+            }
+            return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
+          }
+          const now = Date.now();
+          if (now >= deadline) {
+            let headSeq = sinceSeq;
+            try {
+              const board = readBoard(runDir, sinceSeq);
+              const last = board[board.length - 1];
+              if (last !== undefined) headSeq = last.seq;
+            } catch (error) {
+              receiptFailures.push(errorMessage(error));
+            }
+            return jsonResult({ outcome: "timeout", messages: [], headSeq });
+          }
+          await sleepMs(Math.min(BOARD_WAIT_POLL_MS, deadline - now));
+        }
       }),
   });
 

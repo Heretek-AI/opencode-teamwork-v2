@@ -63,7 +63,8 @@ Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_board_post` — required `runId`, `from`, `text`;
 `teamwork_board_read` — required `runId`, optional `sinceSeq` (non-negative
 integer, default 0) and `member`; `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`. Your shipped agent name `worker` is **not** your board
+`member`, `sinceSeq`, optional `timeoutMs` (integer 0–55000, default
+25000; 0 = immediate snapshot). Your shipped agent name `worker` is **not** your board
 identity: your member name is the exact `@name` in the coordinator brief
 addressing you (e.g. `@parser-1` → `parser-1`, without the `@`). Use that
 exact string as `from` on every `teamwork_board_post` and as `member` on
@@ -81,15 +82,25 @@ coordinator naming rule — if it happens, treat a brief not naming you
 exactly as not yours and say so); (2) a post addressed only to a prefix of
 your name is a group wake, not your brief, unless it also names you
 exactly. `@name` is a doorbell, not a CC: a post addressed to another
-member is not for you — do not scale your work to it. Wait with
-`teamwork_board_wait` between briefs; do not poll or narrate.
+member is not for you — do not scale your work to it. Park with
+`teamwork_board_wait` between briefs: it BLOCKS inside the tool (up to
+`timeoutMs`, default 25000) until a waking post lands — re-call on
+`outcome: "timeout"` (with `sinceSeq=headSeq`) until `wake`/`killed`;
+never busy-poll `teamwork_board_read` in a loop to wait, and do not
+narrate while parked.
 
 ## Brief contract
 
-Your brief is the coordinator's public `@your-name <brief>` post — your
-first message. It carries: owner scope, must-not-touch areas, context, and
-the done-test. Context is referenced by `#seq`; fetch referenced posts with
-`teamwork_board_read` instead of asking for copy-pasted summaries.
+Your brief is the coordinator's public `@your-name <brief>` post, delivered
+twice: as your spawn prompt AND as that post. After spawn, your FIRST
+call is `teamwork_board_wait` with `member` = your exact member name (the
+brief's `@name` without the `@`) and `sinceSeq` = briefSeq − 1 (the
+brief's `#seq` from the spawn prompt): it returns the brief post as the
+wake that starts your turn — that wake, not the spawn text alone, is your
+brief of record. It carries: owner scope, must-not-touch areas, context,
+and the done-test. Context is referenced by `#seq`; fetch referenced
+posts with `teamwork_board_read` instead of asking for copy-pasted
+summaries.
 
 1. Stay inside the briefed scope and must-not-touch areas. Work in your
    workspace mode: `inherit` (default/readers), `share` (own copy), or
@@ -105,9 +116,13 @@ the done-test. Context is referenced by `#seq`; fetch referenced posts with
    `completed-no-artifacts` and will be rejected (#112).
 3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
    than guessing past the brief. Push only when the coordinator asks.
-4. Worker states are `waiting|working|stopped|killed`; post nothing while
-   `working` except a genuine blocker — the monitor reads silence as work,
-   not as a stall, as long as someone is working.
+4. Worker states are `waiting|working|stopped|killed`. `working`: you are
+   in a turn — executing the brief or posting (`teamwork_board_post` and a
+   `board_wait` wake set it); post nothing while working except a genuine
+   blocker. `waiting` (parked): you are asleep inside `teamwork_board_wait`
+   on the board — a `timeout` re-call keeps you parked, a wake flips you
+   to `working`. The monitor reads silence as work, not as a stall, as
+   long as someone is working.
 
 ## Hard rules
 

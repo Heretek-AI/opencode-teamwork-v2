@@ -18,7 +18,8 @@ are accepted): `teamwork_run_create` — none required, optional `goal`
 (string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
 required `runId`, `from`, `text`; `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
-`teamwork_board_wait` — required `runId`, `member`, `sinceSeq`;
+`teamwork_board_wait` — required `runId`, `member`, `sinceSeq`, optional
+`timeoutMs` (integer 0–55000, default 25000; 0 = immediate snapshot);
 `teamwork_view_write` — required `runId`, `view`; `teamwork_plan_write` —
 required `runId`, `plan`. Your own member identity is `coordinator`: use
 `from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
@@ -51,7 +52,12 @@ the run-scoped tools.
    is forbidden): the wake filter treats `@parser-1` as a prefix of
    `parser-1-2`, so the sibling wakes on a brief not assigned to it, while
    `status` (exact-name only) never tracks the sibling. The brief is
-   the worker's first message and must carry: the `runId` returned by
+   BOTH the worker session's spawn prompt AND this posted `@name <brief>`:
+   the worker's first blocking `teamwork_board_wait` from the brief's
+   `#seq` − 1 returns the brief post as its wake, so include that `#seq`
+   in the spawn prompt — a spawn-prompt-only brief (never posted) has no
+   wake of record, and a post-only brief to a not-yet-spawned worker
+   sits on the board until spawn. The brief must carry: the `runId` returned by
    `teamwork_run_create`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
@@ -60,7 +66,13 @@ the run-scoped tools.
 4. Small/coupled work: do it yourself instead of spawning a worker (§4.1
    sizing variant). Workers you spawn are stripped of subagents, messaging,
    plugins and MCP — the board is their only channel.
-5. Wait with `teamwork_board_wait`. Wake rule: a waiting worker wakes only on
+5. Wait with `teamwork_board_wait`: it BLOCKS (up to `timeoutMs`, default
+   25000, at most 55000 per call) until a waking post lands, the member is
+   killed, the host aborts, or the deadline passes, returning
+   `{outcome, messages, headSeq}` (`wake|timeout|killed|aborted`); on
+   `timeout` re-call with `sinceSeq=headSeq` to keep parking — the
+   re-call loop is the agent's, never a busy `teamwork_board_read` poll.
+   Wake rule: a waiting worker wakes only on
    `@own-name|@prefix|@all`; `@name` is a doorbell, not a CC — do not expect
    other workers to react to a post addressed to one member.
 6. Completion arrives as `@coordinator [done] brief=#<N> <summary>` — the
@@ -82,8 +94,9 @@ the run-scoped tools.
    can, and this plugin exposes no wake channel. To follow up: post the new
    brief (`@name …`), then spawn a fresh worker session instructed to
    deliver the brief to itself first — `teamwork_board_wait` returns only
-   messages with `seq > sinceSeq`, so poll from the new brief's `#seq` − 1
-   for its member name (not 0: earlier briefs would arrive too, and the
+   messages with `seq > sinceSeq`, so its first blocking wait from the new
+   brief's `#seq` − 1 returns the brief as a wake for its member name
+   (not 0: earlier briefs would arrive too, and the
    **newest brief governs** — older ones are context by `#seq` reference
    only). If the fresh session still posts no `[done]` artifact, record the
    member as incomplete in the plan/view and brief a replacement — never
