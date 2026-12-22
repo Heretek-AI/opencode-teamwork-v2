@@ -581,3 +581,49 @@ Plugin/CLI surface:
   park loop + deterministic `detectStall` (Q7), not a schedule service.
 - **`progress()` callback semantics** in execute ctx: present, unprobed;
   3C may use it for heartbeats only behind a guarded call.
+
+## 7. Implementation status (appended by Tier 3E-B, 2026-12-22)
+
+Status vocabulary: **landed** = shipped on the integration branch with
+tests; **degraded** = shipped in the honest fallback form below;
+**blocked** = no host surface (see §6); **pending-3E-A** = implemented by
+the parallel Tier 3E-A subagent (`detectStall`/`setWorkflowTier` core +
+`monitor_wait` plugin) and lands at integration — Tier 3E-B coded against
+those exact contracts, and its two real-core tests are the expected
+pre-integration failures (see the 3E-B report).
+
+| Issue | Status | Where / note |
+|---|---|---|
+| #176 | landed | 3D1 lifecycle tools + 3E-B final prompts + prompt-lint (every `teamwork_*` token in `agents/*.md` ⊆ 18-tool allowlist incl. `monitor_wait`); e2e scenario3 drives coordinator lifecycle on the real host. |
+| #177 | landed | 3B `share` (git worktree) / `branch` (clone) workspaces under `.teamwork-workspaces/<runId>/<member>/`. |
+| #180 | landed | 3D1 `swarm_kill` land-guard protocol; 3E-B CLI `kill` cooperative-flag half. |
+| #182 | landed | 3C blocking `board_wait`; brief-first wake (e2e/unit). |
+| #183 | landed | 3B projectKey v2 (git-common-dir) + v1 dual-read. |
+| #184 | landed | 3A receipts (`lastReadSeq`) + `undeliveredFor`. |
+| #185 | landed | 3C verifier park/wake routing; 3E-B verifier prompt finds workspace via `swarm_status`. |
+| #186 | landed | 3B `pinRunHead` (sha/branch/dirty in `run.json`). |
+| #187 | pending-3E-A | Stall definition fixed (coordinator included): core `detectStall` in 3E-A; 3E-B landed the corrected monitor prompt + CLI `monitor`. |
+| #191 | landed | Member `workspace.path` in registry + `swarm_status` + 3E-B CLI `status` member sublines. |
+| #193 | landed | README capability claims rewritten to shipped surface (3B, completed 3E-B). |
+| #206 | landed | 3C blocking park wakes parked members (unit + spike-shaped e2e coverage in 3C). |
+| #208 / #234 | landed | 3D2 `workflow_run`/`workflow_status`; R1 background continuation PROVEN by e2e scenario4. Records process-local (degraded note). |
+| #210 | landed | 3A registry/channels + 3D1 `swarm_channel` tool. |
+| #211 | degraded (inconclusive) | 3E-B live probe: narrator shell/board_post never offered/attempted under shipped frontmatter → no mutation evidence; claim stays best-effort (GROUND_TRUTH §9). E2E scenario5 pins the no-narrator-post artifact invariant. |
+| #212 / #245 | pending-3E-A | `monitor_wait` park loop + `detectStall`/`nextMonitorAlert` in 3E-A; 3E-B landed monitor prompt rewrite. |
+| #213 | landed / pending-3E-A | Structured `[done]` paths landed (2B/3C); `[quota]` emission via 3E-A monitor tick (pending); prompts document both. |
+| #214 | landed (3E-B) | CLI `status` member table, `monitor` (exit 3), `kill` (boundary printed); workflow-from-CLI remains blocked (§6). |
+| #232 | landed | 3D1 `swarm_status` table + lifecycle set; registration count updated per tier (17 + `monitor_wait` = 18 at integration). |
+| #233 / #246 | landed | 3C blocking `board_wait` (one implementation). |
+| #235 | degraded | Effort ⇒ model `variant` at create/switch (runtime-listed, no hardcoded ids); `mode`/`sandbox` have no proven host equivalent — documented, no fake flags (3E-B docs/prompts). |
+| #236 | landed / pending-3E-A | `swarm_models` live roster with quota `unknown` (3D1); tier declaration via 3E-B CLI `tiers` + 3E-A `setWorkflowTier` (pending). |
+| #237 | landed (3E-B) | CLI help snapshot + fixture tests for `monitor`/`kill`/`tiers`. |
+| #238 | degraded (inconclusive live) | Narrator `board_post` tool-body denial unit-proven (2B); live retest merged with #211 — frontmatter means no attempt is elicitable, scenario5 pins the artifact invariant instead. |
+| #242-remainder | landed | 3C park loop receipt dedupe / own-post rule. |
+| #243-residual | landed | 3D1 bound-member spawn denial + frontmatter layer. |
+| #244 | landed | 3D1 `swarm_kill` interrupt on working members. |
+| #250 | landed | 3A §3.1 schema + lifecycle suite. |
+| #252 | degraded / pending-3E-A | Quota numbers blocked (§6); declared allowances + `[quota]` warnings via 3E-A (pending), `unknown` rendering landed (3D1). |
+
+Risk disposition updates: **R1 resolved** (background continuation proven,
+scenario4); **R4** fork stays context-injection fallback; **R6** tiers are
+operator-declared via CLI `tiers`/`setWorkflowTier` (3E-B CLI landed here).

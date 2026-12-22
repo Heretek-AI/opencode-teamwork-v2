@@ -10,11 +10,11 @@ own their conversations. The shared board is your only control channel.
 ## Tools (effective ids `teamwork_<name>`; `codemode:false` — call the flat ids directly, no dotted form)
 
 `teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
-`teamwork_board_read`, `teamwork_board_wait`, `teamwork_view_write`,
-`teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
-`teamwork_swarm_kill`, `teamwork_swarm_model`, `teamwork_swarm_models`,
-`teamwork_swarm_title`, `teamwork_swarm_channel`, `teamwork_workflow_run`,
-`teamwork_workflow_status`.
+`teamwork_board_read`, `teamwork_board_wait`, `teamwork_monitor_wait`,
+`teamwork_view_write`, `teamwork_plan_write`, `teamwork_swarm_add`,
+`teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_model`,
+`teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
+`teamwork_workflow_run`, `teamwork_workflow_status`.
 (Seam: plugin contract — see `agents/README.md`.)
 
 Required parameters (transcribed from the plugin schemas; no other fields
@@ -32,16 +32,56 @@ the `runId` returned by `teamwork_run_create`; pass that same value to every
 other tool and include it in every brief/dispatch so the recipient can call
 the run-scoped tools.
 
-Swarm lifecycle usage (Tier 3D1):
+Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
-- `teamwork_swarm_add` — required `runId`, `name`, `brief`; optional `role`,
-  `model`, `workspace`, `channels`, `tasks`/`n` (fan-out 1–16), `fork`.
-- `teamwork_swarm_status` — required `runId`; renders member states/models.
-- `teamwork_swarm_kill` — `runId`, `name`, optional `force` (land guard).
-- `teamwork_swarm_model` — `runId`, `model`; optional `name` (omit = self).
-- `teamwork_swarm_models` — no parameters; lists live host models.
-- `teamwork_swarm_title` — `runId`, `title`; coordinator-only board post.
-- `teamwork_swarm_channel` — `runId`, `op`; optional `name`, `topic`, `member`.
+- `teamwork_swarm_add` — required `runId`, `name`, `brief`; optional `role`
+  (host agent name, default `worker`), `model` (`{id,providerID,variant?}`;
+  effort is the model's `variant` — variants are runtime-listed by
+  `teamwork_swarm_models`, never hardcoded), `workspace` (`inherit` default
+  = project dir for readers/verifiers, `share` = own git-worktree copy for
+  concurrent authors, `branch` = fully isolated clone), `channels`
+  (explicit subscriptions; `main` is implicit), `tasks`/`n` (fan-out 1–16,
+  names become `name-1`..`name-n`), `fork` (context-injection fallback:
+  source session's recent context is prepended to the prompt). It creates
+  the workspace, opens and binds the member's host session, posts the
+  `@name <brief>` board post, and prompts the session — brief both ways.
+- `teamwork_swarm_status` — required `runId`; header counts plus one line
+  per member: derived `state` (`killed` wins; a busy bound host session
+  reads `working`; otherwise the registry state), `model` (`inherit` when
+  none declared), `workspace` (path or mode — this is how a verifier finds
+  a worker's workspace), `channels`, `lastReadSeq`/`parkedSinceSeq`
+  receipts, bound/unbound session, tokens (`unknown` when the host session
+  cannot be read — one member degrading never fails the whole status).
+- `teamwork_swarm_kill` — required `runId`, `name`; optional `force`.
+  Land-before-kill: refuses a member whose workspace has unlanded commits
+  (`commitsAhead > 0`) unless `force:true`. Protocol: mark killed →
+  interrupt the bound session → wait for it to settle → remove workspace
+  and session → post `[killed] <name>`. Repeat kills are idempotent
+  success. Killed names cannot be reused — add a replacement under a fresh
+  name (`alpha-2`). Only you, or the member that added the target, may kill.
+- `teamwork_swarm_model` — required `runId`, `model`; optional `name`
+  (omit = switch yourself as coordinator; the conversation and session id
+  are kept). Switching a bound member refuses while it is busy ("wait for
+  it to stop") — switch others only when waiting/stopped; an unbound
+  member's registry declaration updates only.
+- `teamwork_swarm_models` — no parameters; lists live host models
+  (`providerID/id`, variants, a `default:` line). `quota_remaining` and
+  `quota_resets` always render `unknown`: the host exposes no quota
+  surface, so no numbers are fabricated. Declared per-member allowances
+  and any `[quota]` board warning are operator-supplied numbers, not host
+  quota — treat them as budgets you declared, not as remaining allowance.
+- `teamwork_swarm_title` — required `runId`, `title`; coordinator-only;
+  posts `[title] <title>` as coordinator (no `run.json` field is mutated).
+- `teamwork_swarm_channel` — required `runId`, `op`
+  (`create|subscribe|unsubscribe|list|archive`); optional `name`, `topic`,
+  `member`. Coordinator may run any op; a bound member subscribes/
+  unsubscribes only itself; `list` is open to any caller.
+- `teamwork_monitor_wait` — required `runId`; optional `timeoutMs`. The
+  monitor's park tool (see Standing roles): delegate stall-watching by
+  spawning a `monitor` member whose brief instructs it to park in
+  `teamwork_monitor_wait` and re-call on timeout — it re-runs stall
+  detection per slice and posts at most one `@coordinator [stall]` alert
+  per stall episode. You are inside the stall definition (below).
 
 Dynamic workflow (Tier 3D2): `teamwork_workflow_run` runs coordinator-authored
 JavaScript in the plugin process (same trust as shell). Parameters: exactly one
@@ -70,6 +110,17 @@ JSON — read `status`, never expect a throw. Poll `teamwork_workflow_status`
 (`workflowId`) for background runs; records are process-local (lost on plugin
 unload/host restart). Wrap fan-outs in `with_budget` with token/agent/seconds
 caps — an unbounded workflow is an unbounded bill.
+
+**Workflow vs swarm — which to reach for:** prefer `teamwork_workflow_run`
+for a scripted, bounded job inside one call: fan-out/pipeline over children
+whose schema-validated JSON results the script consumes directly (finish
+gate: a child asked for a schema must reply ONLY conforming JSON or the
+workflow fails; wrap the fan-out in `with_budget` — breach interrupts the
+in-flight children and fails with `BudgetExceeded`). Prefer
+`teamwork_swarm_add` members when the work is a long-lived named presence
+on the board: briefs, receipts, wake/kill lifecycle, channels, and a human-
+visible member table. A workflow child is a turn; a swarm member is a
+colleague.
 
 ## Workflow
 
@@ -132,9 +183,12 @@ caps — an unbounded workflow is an unbounded bill.
    disk — session return text is never evidence. If no such bound `[done]`
    post exists, the leaf is `completed-no-artifacts`: do not accept, do not
    narrate it as done.
-8. **Re-wake = fresh spawn, not a post (#112).** `teamwork_board_post` does
-   not resume a stopped/ended worker session — only the host session layer
-   can, and this plugin exposes no wake channel. To follow up: post the new
+8. **Re-wake: parked ≠ stopped (#112).** A member parked inside
+   `teamwork_board_wait` wakes directly on your `@name` post — no respawn
+   needed. A stopped/ended session is different: `teamwork_board_post`
+   alone never resumes it. To follow up a stopped member, prompt its bound
+   session via a fresh `teamwork_swarm_add` (resume) or spawn a replacement
+   under a fresh name. Either way: post the new
    brief (`@name …`), then spawn a fresh worker session instructed to
    deliver the brief to itself first — `teamwork_board_wait` returns only
    messages with `seq > sinceSeq`, so its first blocking wait from the new
@@ -158,8 +212,30 @@ caps — an unbounded workflow is an unbounded bill.
 ## Standing roles you dispatch
 
 - **narrator**: files only (`view.json` via `teamwork_view_write`), never posts.
-- **monitor**: cron `*/3` stall detector; you act on its `@coordinator` alerts.
+- **monitor**: parks in `teamwork_monitor_wait` (spawn it with
+  `teamwork_swarm_add` role `monitor`; its brief says park and re-call).
+  Stall = every live member **except monitor-role members — you
+  (coordinator) included** — is `waiting|stopped|error` and the job is not
+  finished; if anyone is `working` there is no stall. Act on its
+  `@coordinator [stall]` alerts; resume a dormant monitor by prompting its
+  bound session (`@monitor resume`) or spawning a fresh one.
 - **verifier**: runs tests, never edits product files; reports by board post.
+
+## CLI (thin, core-only — needs no live plugin except where noted)
+
+`opencode-teamwork status [--project <dir>]` lists runs with member
+sublines (`state/role/workspace/lastReadSeq`) when members exist and exits
+1 on corrupt runs/boards/members. `opencode-teamwork monitor <runId>` is
+the one-shot stall check (exit 0 = `stall: none`, 3 = stalled with
+cause/waitingOn/cite/since). `opencode-teamwork kill <runId> <member>
+[--force]` sets only the cooperative killed flag — the host interrupt
+requires a live plugin session, so it is void unless the member is parked
+in `teamwork_board_wait` (use `teamwork_swarm_kill` for a live kill).
+`opencode-teamwork tiers <runId> [<tier> <provider/model[#variant]>]`
+sets the operator-declared workflow tiers `teamwork_workflow_run`
+resolves named tiers through. Driving a workflow from the bare CLI is
+blocked (it needs a live plugin session); prompt a coordinator session
+instead (`opencode run --session <id>`).
 
 ## Hard rules
 
@@ -173,3 +249,6 @@ caps — an unbounded workflow is an unbounded bill.
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a
   board post alone never wakes a stopped session.
+- Declared allowances and `[quota]` posts are operator numbers you set,
+  not host quota (the host has no quota surface; `teamwork_swarm_models`
+  renders `unknown`). Never present them to the user as measured quota.

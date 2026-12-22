@@ -13,7 +13,7 @@ nothing under the old layout exists anymore; do not resurrect it.
   (callable default exports fail validation silently — see GROUND_TRUTH §9),
   tools via `ctx.tool.transform` → `editor.add({..., options:{namespace:"teamwork", codemode:false}})`.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
-- `src/cli/index.ts` — thin CLI: `doctor|status|run create|board`. `doctor` always exits 0 (WARN lines).
+- `src/cli/index.ts` — thin CLI: `doctor|status|run create|board|monitor|kill|tiers`. `doctor` always exits 0 (WARN lines).
 - `agents/*.md` — coordinator (primary), worker, narrator, monitor, verifier.
   Copy only these five into `.opencode/agents/` (README.md there registers a bogus agent).
 

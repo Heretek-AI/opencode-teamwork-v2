@@ -4,6 +4,37 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Tier 3 swarm completion (3A–3E, #176–#252)**: member registry,
+  channels and delivery receipts in `members.json` (3A); git workspaces
+  (`inherit`/`share`/`branch`), projectKey v2 dual-read and run HEAD pin
+  (3B, #177/#183/#186/#191/#193); blocking `board_wait` park (≤55s,
+  agent re-call loop) + first-touch session binding (3C,
+  #182/#185/#206/#233/#242/#246); swarm lifecycle tools over the host
+  session API — `swarm_add`/`swarm_status`/`swarm_kill` (land guard +
+  interrupt)/`swarm_model`/`swarm_models`/`swarm_title`/`swarm_channel`
+  (3D1, #180/#232/#243/#244); in-plugin dynamic workflow runtime
+  `workflow_run`/`workflow_status` with schema finish gate and budgets
+  (3D2, #208/#234); deterministic stall detection + `monitor_wait`, quota
+  honesty (`unknown`, operator-declared allowances), CLI
+  `monitor`/`kill`/`tiers` + status member table, final prompts and docs
+  truth pass (3E, #187/#211/#212/#213/#214/#235/#236/#237/#238/#245/#252).
+  Degraded/blocked, honestly documented: host quota numbers, true fork,
+  workflow-from-bare-CLI, `mode`/`sandbox` config, permission-hook
+  deny mutation (live probe inconclusive — see `docs/GROUND_TRUTH.md` §9).
+- **Tier 2 remediation (2A–2D + frontmatter, #153–#223, #241–#251)**:
+  wake/visibility split and normalized own-post exclusion
+  (#155/#241/#242/#247/#251); schema payload bounds, host schemas and
+  validator strictness (#153/#157/#159/#161/#162/#164/#188/#238);
+  agent-frontmatter permission layers (#190/#243); interim prompt
+  accuracy — flat tool ids, transcribed parameters (#179/#188/#192/#215);
+  test-pressure audit over real core/host shapes (#216–#223).
+- **Tier 1 hardening (1A–1E, #141–#189, #194–#207)**: core board
+  integrity, stale-lock reclaim and corrupt-run visibility (#172);
+  CLI doctor (always exit 0), discriminated version probes, strict flag
+  parsing and status health exit codes (#141–#159/#189); containment /
+  fd-read / identity hardening (1C); lint-CI-packaging hardening
+  (#147/#158/#170/#194/#195/#197/#198/#200/#203/#204/#207); plugin
+  never-throw setup, canonical hooks and loud registration (#201/#204).
 - **Host-drift probe (#114)**: scheduled/manual workflow installs the
   latest release CLI, runs a no-model catalog smoke + unit check, and
   files a single deduped drift issue (infra distinguished from drift);

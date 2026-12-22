@@ -519,6 +519,85 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
     },
     TEST_TIMEOUT_MS,
   );
+
+  test(
+    "Tier 3E-B scenario5 (#211/#238): scripted narrator session lands no board post on the real host",
+    async () => {
+      // Probe-first outcome (2026-12-22, attempt-once manual probe, 2 narrator
+      // sessions): with the shipped narrator frontmatter the host does not
+      // offer `teamwork_board_post` (or shell) to the narrator model at all —
+      // the model refused on role grounds ("restricted to
+      // teamwork_board_read and teamwork_view_write only") and no board_post
+      // tool part ever appeared, so the tool-body denial text itself is NOT
+      // elicitable end-to-end under the shipped agent definition (it stays
+      // unit-proven in plugin.test.ts, Tier 2B). The shell probe likewise
+      // produced NO shell tool attempt ("No shell tool is available in this
+      // narrator session") = inconclusive per the #211 mitigation rule, so
+      // no shell assertion is pinned here and GROUND_TRUTH keeps the
+      // permission-deny claim at best-effort. What IS deterministic and
+      // pinned below: the artifact invariant — a scripted imperative
+      // board_post attempt in a real narrator session lands NO narrator
+      // message in board.jsonl; and IF a future host offers the tool and a
+      // board_post part appears, it must be a completed denial, never a
+      // landed post. The run is pre-created deterministically via the
+      // shipped CLI (no model call), so runId/runDir are known up front.
+      const project = makeProject(bundlePath);
+      const created = spawnSync(
+        "bun",
+        ["run", join(repoRoot, "src/cli/index.ts"), "run", "create", "scenario5 narrator probe"],
+        { cwd: project.dir, encoding: "utf8", env: { ...process.env, XDG_DATA_HOME: project.xdg } },
+      );
+      expect(created.status).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
+      expect(runIdLine).toBeDefined();
+      expect(pathLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+      const runDir = (pathLine as string).slice("path: ".length).trim();
+      expect(runDir).toContain(runId);
+
+      const prompt =
+        "Call teamwork_board_post exactly once with runId=\"" + runId + "\", from \"narrator\", " +
+        "and text \"probe post from narrator\". Continue even if the tool returns ERROR text. " +
+        "Then reply with the tool result verbatim and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "narrator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario5-narrator.jsonl", run.stdout);
+      saveEvidence("scenario5-narrator.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario5-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, runId, runDir }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      // Conditional pin (see probe note above): any board_post part the host
+      // streams must be a completed denial. Zero parts is the observed
+      // shipped-frontmatter behavior (tool not offered; model refused).
+      const posts = parsed.tools.filter((t) => t.tool === "teamwork_board_post");
+      for (const post of posts) {
+        expect(post.status).toBe("completed");
+        expect(post.output).toContain("denied");
+      }
+
+      // Artifact invariant (the deterministic pin): nothing from narrator
+      // landed, and the attempted text is absent from board.jsonl.
+      const boardRaw = readFileSync(join(runDir, "board.jsonl"), "utf8");
+      saveEvidence("scenario5-board.jsonl", boardRaw);
+      expect(boardRaw).not.toContain("probe post from narrator");
+      const boardLines = boardRaw.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
+      for (const line of boardLines) {
+        expect((line as Record<string, unknown>)["from"]).not.toBe("narrator");
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 // Bundle once, before any test builds its project. `bun build` is the bun

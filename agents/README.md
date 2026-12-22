@@ -21,9 +21,12 @@ Verified read-only against the installed host before writing these files:
   checked; no secrets read).
 
 Files here use exactly that proven shape: YAML frontmatter
-(`name`/`description`/`mode`), body = system prompt. They are shipped
-definitions to be installed as `.opencode/agents/*.md`; the agent id is the
-`name` field (fallback: filename).
+(`name`/`description`/`mode`), body = system prompt. Install **only the
+five agent files** — `coordinator.md`, `worker.md`, `narrator.md`,
+`monitor.md`, `verifier.md` — into `.opencode/agents/` (copy them by
+name, never a `*.md` glob: this `README.md` is not an agent definition
+and installing it registers a bogus agent). The agent id is the `name`
+field (fallback: filename).
 
 ## Index
 
@@ -31,16 +34,21 @@ definitions to be installed as `.opencode/agents/*.md`; the agent id is the
 |---|---|---|
 | `coordinator.md` | Creates the run, writes `plan.json`, briefs workers via `@name` posts, waits, dispatches verifiers; does small/coupled work itself (§4.1 sizing variant). `mode: primary`. | §4.1, §8 (`plan.json`), §11 |
 | `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
-| `monitor.md` | Cron `*/3` stall detector: stall = all live non-monitor/coordinator workers `waiting\|stopped`; re-post on change/3 ticks, stop after 3 alerts. | §4.1 |
+| `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members, coordinator included, `waiting\|stopped\|error` with the job unfinished; dormant on `[done]`/no live members/5 quiet ticks. | §4.1 |
 | `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
 | `worker.md` | Executes one `@name` brief; board-only channel variant (no subagents/messaging/plugins/MCP); wakes only on `@own-name\|@prefix\|@all`; posts `@coordinator [done]`. | §4.1, §8 |
 
-## Tool-id seam (Team 1 plugin contract, integrated by coordinator)
+## Tool ids (plugin contract, `codemode:false`)
 
-Agents reference effective ids per the plugin contract
-(namespace `teamwork` + pinned codemode): `teamwork_ping`,
-`teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
-`teamwork_board_read`, `teamwork_board_wait`, `teamwork_view_write`,
-`teamwork_plan_write` (Code Mode dotted form: `teamwork.<name>`).
-If Team 1 renames a tool, update the ids here and in `src/cli/index.ts`
-seam comments together.
+Agents reference the flat effective ids exactly as registered
+(namespace `teamwork`, joined as `teamwork_` + tool name — there is **no**
+dotted form at `codemode:false`): `teamwork_ping`, `teamwork_run_create`,
+`teamwork_run_list`, `teamwork_board_post`, `teamwork_board_read`,
+`teamwork_board_wait`, `teamwork_monitor_wait`, `teamwork_view_write`,
+`teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
+`teamwork_swarm_kill`, `teamwork_swarm_model`, `teamwork_swarm_models`,
+`teamwork_swarm_title`, `teamwork_swarm_channel`, `teamwork_workflow_run`,
+`teamwork_workflow_status` (18 tools once `teamwork_monitor_wait` lands
+with Tier 3E-A; 17 before it). The prompt-lint in `tests/unit/cli.test.ts`
+asserts every `teamwork_…` token in these files is in that allowlist, so
+a renamed or invented tool name fails the unit suite.

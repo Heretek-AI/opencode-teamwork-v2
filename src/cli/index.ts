@@ -6,7 +6,12 @@
  *   run create <goal...>            create a run via the core seam, print runId/path
  *   board <runId> [--since N] [--member name]
  *                                   print board messages as `#seq from: text`
+ *   monitor <runId> [--project <dir>] one-shot stall check (exit 0 = no stall, 3 = stalled)
+ *   kill <runId> <member> [--force] cooperative-flag kill (host interrupt needs a live plugin session)
+ *   tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>]
+ *                                   list/set/clear operator-declared workflow model tiers
  * Unknown/malformed usage prints USAGE to stderr and exits 2. Runtime errors exit 1.
+ * `monitor` additionally exits 3 when a stall is reported (documented contract).
  *
  * `doctor` always exits 0 (operator diagnostics, not a gate): missing opencode binary,
  * unreadable config, or a missing plugin entry surface as `WARN:` lines instead.
@@ -48,16 +53,19 @@ export const PACKAGE_VERSION = VERSION;
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
   USAGE,
   "Commands:",
   "  doctor                                  versions, config and plugin diagnostics (always exits 0; problems are WARN lines)",
-  "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete); exit 1 if any run is corrupt or its board is unreadable/missing",
+  "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete) with member sublines when members exist; exit 1 if any run is corrupt or its board/members are unreadable/missing",
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
   "  board <runId> [--since N] [--member name] [--project <dir>]   print board messages as #seq from: text",
+  "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
+  "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); land guard refuses unlanded work unless --force",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
   "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; duplicate single-value flags are rejected.",
@@ -373,7 +381,38 @@ export interface BoardLockStatus {
   ownerPid: number | null;
 }
 
-/** Team 1 core contract as assumed by this CLI (see header). Returns are normalized defensively. */
+/** Normalized stall report (Tier 3E §3.5 contract; core may not provide it yet). */
+export interface StallReportSummary {
+  stalled: boolean;
+  cause?: string;
+  waitingOn: string[];
+  citeSeqs: number[];
+  sinceSeq: number | null;
+  summary: string;
+}
+
+/** Normalized model ref for workflow tiers (`provider/model[#variant]`). */
+export interface TierModelRef {
+  id: string;
+  providerID: string;
+  variant?: string;
+}
+
+/** Inputs for the Tier 3E seam ops (runDir-based; env carries the XDG store option). */
+export interface RunDirInput {
+  projectDir: string;
+  env: EnvMap;
+}
+
+/**
+ * Team 1 core contract as assumed by this CLI (see header). Returns are
+ * normalized defensively. Tier 3E additions (`resolveRunDir`, `listMembers`,
+ * `getMember`, `landMemberWorkspace`, `markMemberKilled`, `loadRun`,
+ * `detectStall`, `setWorkflowTier`) are optional in the seam: the default
+ * adapter wires them from the real core when present (the last two land with
+ * Tier 3E-A), and commands needing an absent op fail as a runtime ERROR
+ * (exit 1) instead of breaking unrelated commands.
+ */
 export interface CoreSeam {
   createRun: (input: CreateRunInput) => unknown;
   listRuns: (input: ListRunsInput) => unknown;
@@ -382,6 +421,22 @@ export interface CoreSeam {
   /** Tier 1A: board lock liveness for one run dir (#189 status surface). */
   boardLockStatus?: (runDir: string, input: { projectDir: string; env: EnvMap }) => unknown;
   readBoard: (runId: string, input: ReadBoardInput) => unknown;
+  /** Tier 3E: resolve a runId to its run dir under --project (existing core seam). */
+  resolveRunDir?: (input: { runId: string; projectDir: string; env: EnvMap }) => unknown;
+  /** Tier 3E: member records in file order (array or {members} shape). */
+  listMembers?: (runDir: string, input: RunDirInput) => unknown;
+  /** Tier 3E: one member by name; absent members throw (kill maps that to exit 1). */
+  getMember?: (runDir: string, name: string, input: RunDirInput) => unknown;
+  /** Tier 3E: land guard check — { landed, commitsAhead } (refreshes first in core). */
+  landMemberWorkspace?: (runDir: string, name: string, input: RunDirInput) => unknown;
+  /** Tier 3E: set the cooperative killed flag (idempotent in core). */
+  markMemberKilled?: (runDir: string, name: string, input: RunDirInput) => unknown;
+  /** Tier 3E: load run.json (workflowTiers surface for `tiers --list`). */
+  loadRun?: (runDir: string, input: RunDirInput) => unknown;
+  /** Tier 3E-A contract: detectStall({members, board, doneSeq}, options?) -> StallReport. */
+  detectStall?: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) => unknown;
+  /** Tier 3E-A contract: setWorkflowTier(runDir, tier, ref|null, options?) -> ref|null. */
+  setWorkflowTier?: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) => unknown;
   appendBoardMessage?: (
     runId: string,
     message: { from: string; text: string },
@@ -398,6 +453,8 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     if (missing.length > 0) {
       throw new Error(`core seam (injected): ${missing.join(", ")} not a function`);
     }
+    const passThrough = <K extends keyof CoreSeam>(key: K): Partial<CoreSeam> =>
+      typeof injected[key] === "function" ? ({ [key]: injected[key] } as Partial<CoreSeam>) : {};
     return {
       createRun: injected["createRun"] as CoreSeam["createRun"],
       listRuns: injected["listRuns"] as CoreSeam["listRuns"],
@@ -407,6 +464,14 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...(typeof injected["boardLockStatus"] === "function"
         ? { boardLockStatus: injected["boardLockStatus"] as NonNullable<CoreSeam["boardLockStatus"]> }
         : {}),
+      ...passThrough("resolveRunDir"),
+      ...passThrough("listMembers"),
+      ...passThrough("getMember"),
+      ...passThrough("landMemberWorkspace"),
+      ...passThrough("markMemberKilled"),
+      ...passThrough("loadRun"),
+      ...passThrough("detectStall"),
+      ...passThrough("setWorkflowTier"),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
   }
@@ -445,6 +510,50 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const boardLockStatusT =
     typeof mod["boardLockStatus"] === "function"
       ? (mod["boardLockStatus"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  // Tier 3E member/run ops: wired when the core provides them. `detectStall`
+  // and `setWorkflowTier` are Tier 3E-A contracts (§3.5) — absent until that
+  // subagent integrates, so their CLI commands fail closed (runtime ERROR,
+  // exit 1) while every other command keeps working. Signatures are the
+  // binding §3.5 ones: detectStall({members, board, doneSeq}, options?) and
+  // setWorkflowTier(runDir, tier, ref|null, options?).
+  const listMembersT =
+    typeof mod["listMembers"] === "function"
+      ? (mod["listMembers"] as (runDir: string, options?: StoreOptions) => unknown)
+      : typeof mod["loadMembers"] === "function"
+        ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
+        : undefined;
+  const getMemberT =
+    typeof mod["getMember"] === "function"
+      ? (mod["getMember"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const landMemberWorkspaceT =
+    typeof mod["landMemberWorkspace"] === "function"
+      ? (mod["landMemberWorkspace"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const markMemberKilledT =
+    typeof mod["markMemberKilled"] === "function"
+      ? (mod["markMemberKilled"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const loadRunT =
+    typeof mod["loadRun"] === "function"
+      ? (mod["loadRun"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const detectStallT =
+    typeof mod["detectStall"] === "function"
+      ? (mod["detectStall"] as (
+          input: { members: unknown[]; board: unknown[]; doneSeq: number | null },
+          options?: StoreOptions,
+        ) => unknown)
+      : undefined;
+  const setWorkflowTierT =
+    typeof mod["setWorkflowTier"] === "function"
+      ? (mod["setWorkflowTier"] as (
+          runDir: string,
+          tier: string,
+          ref: TierModelRef | null,
+          options?: StoreOptions,
+        ) => unknown)
       : undefined;
   const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
     if (!Array.isArray(rawRuns)) return rawRuns;
@@ -494,6 +603,43 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
         input.since ?? 0,
         storeOpts(input.env),
       ),
+    resolveRunDir: (input) => resolveRunDirT(input.projectDir, input.runId, storeOpts(input.env)),
+    ...(listMembersT !== undefined
+      ? { listMembers: (runDir: string, input: RunDirInput) => listMembersT(runDir, storeOpts(input.env)) }
+      : {}),
+    ...(getMemberT !== undefined
+      ? {
+          getMember: (runDir: string, name: string, input: RunDirInput) =>
+            getMemberT(runDir, name, storeOpts(input.env)),
+        }
+      : {}),
+    ...(landMemberWorkspaceT !== undefined
+      ? {
+          landMemberWorkspace: (runDir: string, name: string, input: RunDirInput) =>
+            landMemberWorkspaceT(runDir, name, storeOpts(input.env)),
+        }
+      : {}),
+    ...(markMemberKilledT !== undefined
+      ? {
+          markMemberKilled: (runDir: string, name: string, input: RunDirInput) =>
+            markMemberKilledT(runDir, name, storeOpts(input.env)),
+        }
+      : {}),
+    ...(loadRunT !== undefined
+      ? { loadRun: (runDir: string, input: RunDirInput) => loadRunT(runDir, storeOpts(input.env)) }
+      : {}),
+    ...(detectStallT !== undefined
+      ? {
+          detectStall: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) =>
+            detectStallT(input, {}),
+        }
+      : {}),
+    ...(setWorkflowTierT !== undefined
+      ? {
+          setWorkflowTier: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) =>
+            setWorkflowTierT(runDir, tier, ref, storeOpts(input.env)),
+        }
+      : {}),
   };
 }
 
@@ -981,6 +1127,129 @@ export function normalizeCreatedRun(raw: unknown): { runId: string | undefined; 
   };
 }
 
+// ---- Tier 3E normalization: members, stall report, workflow tiers ----
+
+/** Member records from a listMembers/loadMembers result (array or {members}), file order kept. */
+export function normalizeMemberRecords(raw: unknown): Array<Record<string, unknown>> {
+  const list: unknown[] = Array.isArray(raw)
+    ? raw
+    : (asRecord(raw)?.["members"] as unknown[] | undefined) ?? [];
+  if (!Array.isArray(list)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of list) {
+    const rec = asRecord(entry);
+    if (rec !== null) out.push(rec);
+  }
+  return out;
+}
+
+function memberWorkspaceText(rec: Record<string, unknown>): string {
+  const ws = rec["workspace"];
+  if (typeof ws === "string" && ws.trim() !== "") return ws;
+  const wsRec = asRecord(ws);
+  if (wsRec !== null) {
+    const path = pickString(wsRec, ["path"]);
+    if (path !== undefined) return path;
+    const mode = pickString(wsRec, ["mode"]);
+    if (mode !== undefined) return mode;
+  }
+  return "inherit";
+}
+
+/** One `status` member subline (#214): `  member <name> state=<state> role=<role> workspace=<path-or-mode> lastReadSeq=<n>`. */
+export function memberStatusLine(rec: Record<string, unknown>): string {
+  const name = pickString(rec, ["name"]) ?? "unknown";
+  const state = pickString(rec, ["state"]) ?? "unknown";
+  const role = pickString(rec, ["role"]) ?? "unknown";
+  const lastReadSeq = typeof rec["lastReadSeq"] === "number" && Number.isFinite(rec["lastReadSeq"]) ? Math.trunc(rec["lastReadSeq"] as number) : 0;
+  return `  member ${name} state=${state} role=${role} workspace=${memberWorkspaceText(rec)} lastReadSeq=${lastReadSeq}`;
+}
+
+/** Defensive StallReport normalization (§3.5 contract shape). */
+export function normalizeStallReport(raw: unknown): StallReportSummary {
+  const rec = asRecord(raw) ?? {};
+  const waitingOnRaw = rec["waitingOn"];
+  const citeRaw = rec["citeSeqs"];
+  const sinceRaw = rec["sinceSeq"];
+  return {
+    stalled: rec["stalled"] === true,
+    ...(typeof rec["cause"] === "string" && rec["cause"] !== "" ? { cause: rec["cause"] } : {}),
+    waitingOn: Array.isArray(waitingOnRaw)
+      ? waitingOnRaw.filter((v): v is string => typeof v === "string" && v !== "")
+      : [],
+    citeSeqs: Array.isArray(citeRaw)
+      ? citeRaw.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).map((v) => Math.trunc(v))
+      : [],
+    sinceSeq: typeof sinceRaw === "number" && Number.isFinite(sinceRaw) ? Math.trunc(sinceRaw) : null,
+    summary: typeof rec["summary"] === "string" ? rec["summary"] : "",
+  };
+}
+
+const TIER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error: string };
+
+/**
+ * Parse a `tiers` model spec `provider/model[#variant]`: variant splits at
+ * the LAST `#`, provider at the FIRST `/` (model ids contain slashes, e.g.
+ * `magpie/group/muse-ember` -> provider `magpie`, id `group/muse-ember`).
+ * A missing slash, empty provider/model/variant, or embedded whitespace is
+ * a flag error (exit 2 at the CLI layer).
+ */
+export function parseTierModelSpec(spec: string): TierSpecParse {
+  if (typeof spec !== "string" || spec.trim() === "" || /\s/.test(spec)) {
+    return { ok: false, error: "-- tier model spec must be provider/model[#variant] (no whitespace)" };
+  }
+  let main = spec;
+  let variant: string | undefined;
+  const hash = spec.lastIndexOf("#");
+  if (hash >= 0) {
+    variant = spec.slice(hash + 1);
+    main = spec.slice(0, hash);
+    if (variant === "" || main === "") {
+      return { ok: false, error: "model spec must be provider/model[#variant] (empty variant or model)" };
+    }
+  }
+  const slash = main.indexOf("/");
+  if (slash < 0) {
+    return { ok: false, error: "model spec must be provider/model[#variant] (missing '/')" };
+  }
+  const providerID = main.slice(0, slash);
+  const id = main.slice(slash + 1);
+  if (providerID === "" || id === "") {
+    return { ok: false, error: "model spec must be provider/model[#variant] (empty provider or model)" };
+  }
+  return variant === undefined ? { ok: true, ref: { id, providerID } } : { ok: true, ref: { id, providerID, variant } };
+}
+
+/**
+ * One `tiers --list` line: `<tier>=<provider>/<model>[#<variant>|#managed]`.
+ * `#managed` marks a declared tier with no variant (the declared-ref shape
+ * has no variant to show); a present variant renders as `#<variant>`.
+ */
+export function formatTierLine(tier: string, ref: TierModelRef): string {
+  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "#managed";
+  return `${tier}=${ref.providerID}/${ref.id}${variant}`;
+}
+
+/** Workflow tiers from a loadRun result, in declaration (insertion) order. */
+export function normalizeWorkflowTiers(raw: unknown): Array<{ tier: string; ref: TierModelRef }> {
+  const rec = asRecord(raw);
+  const tiersRec = rec === null ? null : asRecord(rec["workflowTiers"]);
+  if (tiersRec === null) return [];
+  const out: Array<{ tier: string; ref: TierModelRef }> = [];
+  for (const [tier, value] of Object.entries(tiersRec)) {
+    const refRec = asRecord(value);
+    if (refRec === null) continue;
+    const id = pickString(refRec, ["id"]);
+    const providerID = pickString(refRec, ["providerID"]);
+    if (id === undefined || providerID === undefined) continue;
+    const variant = pickString(refRec, ["variant"]);
+    out.push({ tier, ref: variant === undefined ? { id, providerID } : { id, providerID, variant } });
+  }
+  return out;
+}
+
 // ---- argv parsing ----
 
 interface ProjectFlagResult {
@@ -1184,6 +1453,21 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     io.stdout(
       `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText}`,
     );
+    // Tier 3E-B (#214/#191): member sublines under each run line, in file
+    // order, only when members exist. A seam without listMembers (legacy
+    // injected fakes) prints none (compat); a corrupt members.json WARNs
+    // and counts toward unhealthy exit 1 like a corrupt board.
+    if (s.runDir !== undefined && typeof core.listMembers === "function") {
+      try {
+        const members = normalizeMemberRecords(
+          await core.listMembers(s.runDir, { projectDir, env: io.env }),
+        );
+        for (const member of members) io.stdout(memberStatusLine(member));
+      } catch (error) {
+        unhealthy = true;
+        io.stderr(`WARN: members.json corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+      }
+    }
     if (s.runDir !== undefined && typeof core.boardLockStatus === "function") {
       try {
         const lock = normalizeBoardLockStatus(
@@ -1366,6 +1650,227 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
+/** Resolve a runId through the seam; a missing seam op is a runtime ERROR (exit 1 via main). */
+async function seamResolveRunDir(
+  core: CoreSeam,
+  runId: string,
+  projectDir: string,
+  env: EnvMap,
+): Promise<string> {
+  if (typeof core.resolveRunDir !== "function") {
+    throw new Error("core seam: resolveRunDir not available (inject resolveRunDir or use the real core)");
+  }
+  const raw = await core.resolveRunDir({ runId, projectDir, env });
+  if (typeof raw !== "string" || raw === "") {
+    throw new Error(`core seam: resolveRunDir returned no run dir for ${runId}`);
+  }
+  return raw;
+}
+
+function seamRequired<T>(fn: T | undefined, name: string): T {
+  if (typeof fn !== "function") {
+    throw new Error(`core seam: ${name} not available from the core module (Tier 3E-A pending integration)`);
+  }
+  return fn;
+}
+
+async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  if (rest.length > 0) return flagErrorExit(io, `unknown monitor argument: ${boundedEcho(rest[0] as string)}`);
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const listMembersFn = seamRequired(core.listMembers, "listMembers");
+  const detectStallFn = seamRequired(core.detectStall, "detectStall");
+  const members = normalizeMemberRecords(await listMembersFn(runDir, { projectDir, env: io.env }));
+  const board = normalizeBoardMessages(await core.readBoard(runId, { projectDir, env: io.env }));
+  // doneSeq: last seq with from==="coordinator" && kind==="done" (null if none).
+  let doneSeq: number | null = null;
+  for (const message of board) {
+    if (message.from === "coordinator" && message.kind === "done") doneSeq = message.seq;
+  }
+  const report = normalizeStallReport(await detectStallFn({ members, board, doneSeq }));
+  if (!report.stalled) {
+    io.stdout("stall: none");
+    return 0;
+  }
+  const cause = report.cause ?? "unknown";
+  const waitingOn = report.waitingOn.length > 0 ? report.waitingOn.join(",") : "-";
+  const cite = report.citeSeqs.length > 0 ? report.citeSeqs.map((n) => `#${n}`).join(",") : "-";
+  const since = report.sinceSeq === null ? "-" : String(report.sinceSeq);
+  io.stdout(`stall: ${cause} waitingOn=${waitingOn} cite=${cite} since=${since}`);
+  io.stdout(report.summary !== "" ? report.summary : cause);
+  return 3;
+}
+
+async function runKill(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  const member = args[1];
+  if (
+    runId === undefined ||
+    !isValidRunId(runId) ||
+    member === undefined ||
+    member.trim() === "" ||
+    member.startsWith("--") ||
+    member.startsWith("-")
+  ) {
+    return usageExit(io);
+  }
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  let force = false;
+  for (const token of rest) {
+    if (token === "--force") {
+      if (force) return flagErrorExit(io, "--force given more than once");
+      force = true;
+    } else if (token.startsWith("--force=")) {
+      return flagErrorExit(io, "--force takes no value");
+    } else if (token.startsWith("-")) {
+      return flagErrorExit(io, `unknown kill flag: ${boundedEcho(token)}`);
+    } else {
+      return flagErrorExit(io, `unexpected kill argument: ${boundedEcho(token)}`);
+    }
+  }
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const getMemberFn = seamRequired(core.getMember, "getMember");
+  const landFn = seamRequired(core.landMemberWorkspace, "landMemberWorkspace");
+  const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
+  // Unknown member throws here -> main ERROR exit 1 (never flagged).
+  const record = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
+  if (record !== null && record["state"] === "killed") {
+    io.stdout(`already killed ${member}`);
+    return 0;
+  }
+  if (!force) {
+    const land = asRecord(await landFn(runDir, member, { projectDir, env: io.env })) ?? {};
+    const commitsAhead =
+      typeof land["commitsAhead"] === "number" && Number.isFinite(land["commitsAhead"])
+        ? Math.trunc(land["commitsAhead"] as number)
+        : 0;
+    const landed = land["landed"] === true || commitsAhead === 0;
+    if (!landed) {
+      throw new Error(
+        `member ${member} has unlanded work (commitsAhead=${commitsAhead}): land its workspace first, or re-run with --force`,
+      );
+    }
+  }
+  await markFn(runDir, member, { projectDir, env: io.env });
+  io.stdout(
+    `killed ${member} (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)`,
+  );
+  return 0;
+}
+
+interface ParsedTiersArgs {
+  runId: string;
+  projectDir: string | undefined;
+  mode: "list" | "set" | "clear";
+  tier?: string;
+  ref?: TierModelRef;
+}
+
+type TiersArgsParse = { ok: true; parsed: ParsedTiersArgs } | { ok: false; message: string };
+
+function parseTiersArgs(args: string[]): TiersArgsParse {
+  const runId = args[0];
+  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: "usage" };
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  if (projectError !== undefined) return { ok: false, message: projectError };
+  let seenList = false;
+  let clearTier: string | undefined;
+  const positionals: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    if (token === "--list" || token.startsWith("--list=")) {
+      if (token.startsWith("--list=")) return { ok: false, message: "--list takes no value" };
+      if (seenList) return { ok: false, message: "--list given more than once" };
+      seenList = true;
+    } else if (token === "--clear" || token.startsWith("--clear=")) {
+      if (clearTier !== undefined) return { ok: false, message: "--clear given more than once" };
+      let value: string | undefined;
+      if (token === "--clear") {
+        value = rest[i + 1];
+        i += 1;
+      } else {
+        value = token.slice("--clear=".length);
+      }
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return { ok: false, message: "--clear requires a tier name" };
+      }
+      clearTier = value;
+    } else if (token.startsWith("-")) {
+      return { ok: false, message: `unknown tiers flag: ${boundedEcho(token)}` };
+    } else {
+      positionals.push(token);
+    }
+  }
+  if (seenList && (clearTier !== undefined || positionals.length > 0)) {
+    return { ok: false, message: "--list cannot be combined with --clear or a tier spec" };
+  }
+  if (clearTier !== undefined && positionals.length > 0) {
+    return { ok: false, message: "--clear cannot be combined with a tier spec" };
+  }
+  if (clearTier !== undefined) {
+    if (!TIER_NAME_PATTERN.test(clearTier)) return { ok: false, message: `--clear tier name is invalid: ${boundedEcho(clearTier)}` };
+    return { ok: true, parsed: { runId, projectDir, mode: "clear", tier: clearTier } };
+  }
+  if (positionals.length === 0) {
+    return { ok: true, parsed: { runId, projectDir, mode: "list" } };
+  }
+  if (positionals.length === 1) {
+    return { ok: false, message: "tiers set requires <tier> <provider/model[#variant]>" };
+  }
+  if (positionals.length > 2) {
+    return { ok: false, message: `unexpected tiers argument: ${boundedEcho(positionals[2] as string)}` };
+  }
+  const tier = positionals[0] as string;
+  const spec = positionals[1] as string;
+  if (!TIER_NAME_PATTERN.test(tier)) return { ok: false, message: `tier name is invalid: ${boundedEcho(tier)}` };
+  const parsed = parseTierModelSpec(spec);
+  if (!parsed.ok) return { ok: false, message: parsed.error };
+  return { ok: true, parsed: { runId, projectDir, mode: "set", tier, ref: parsed.ref } };
+}
+
+async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
+  const result = parseTiersArgs(args);
+  if (!result.ok) {
+    return result.message === "usage" ? usageExit(io) : flagErrorExit(io, result.message);
+  }
+  const { runId, projectDir: flagProject, mode, tier, ref } = result.parsed;
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  if (mode === "list") {
+    const loadRunFn = seamRequired(core.loadRun, "loadRun");
+    const tiers = normalizeWorkflowTiers(await loadRunFn(runDir, { projectDir, env: io.env }));
+    if (tiers.length === 0) {
+      io.stdout("no workflow tiers set");
+      return 0;
+    }
+    for (const { tier: name, ref: tierRef } of tiers) io.stdout(formatTierLine(name, tierRef));
+    return 0;
+  }
+  const setFn = seamRequired(core.setWorkflowTier, "setWorkflowTier");
+  const activeTier = tier as string;
+  if (mode === "set") {
+    const activeRef = ref as TierModelRef;
+    await setFn(runDir, activeTier, activeRef, { projectDir, env: io.env });
+    io.stdout(formatTierLine(activeTier, activeRef));
+    return 0;
+  }
+  await setFn(runDir, activeTier, null, { projectDir, env: io.env });
+  io.stdout(`cleared ${activeTier}`);
+  return 0;
+}
+
 function isHelpToken(token: string | undefined): boolean {
   return token === "--help" || token === "-h";
 }
@@ -1395,7 +1900,13 @@ export async function main(
   const helpRequested =
     isHelpToken(command) ||
     command === "help" ||
-    ((command === "doctor" || command === "status" || command === "board" || command === "run") &&
+    ((command === "doctor" ||
+      command === "status" ||
+      command === "board" ||
+      command === "run" ||
+      command === "monitor" ||
+      command === "kill" ||
+      command === "tiers") &&
       (isHelpToken(rest[0]) || (command === "run" && rest[0] === "create" && isHelpToken(rest[1]))));
   try {
     if (helpRequested) {
@@ -1410,6 +1921,9 @@ export async function main(
     if (command === "status") return await runStatus(rest, io);
     if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
     if (command === "board") return await runBoard(rest, io);
+    if (command === "monitor") return await runMonitor(rest, io);
+    if (command === "kill") return await runKill(rest, io);
+    if (command === "tiers") return await runTiers(rest, io);
     return usageExit(io);
   } catch (error) {
     // Doctor failures degrade to WARN + exit 0, never a stack trace (#145).
