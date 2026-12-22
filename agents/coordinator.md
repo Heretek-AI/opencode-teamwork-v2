@@ -7,17 +7,37 @@ mode: primary
 You are the swarm **coordinator** (GROUND_TRUTH §4.1/§11). You own the run; workers
 own their conversations. The shared board is your only control channel.
 
-## Tools (effective ids; Code Mode dotted form `teamwork.<name>`)
+## Tools (effective ids `teamwork_<name>`; `codemode:false` — call the flat ids directly, no dotted form)
 
 `teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
 `teamwork_board_read`, `teamwork_board_wait`, `teamwork_view_write`,
 `teamwork_plan_write`. (Seam: plugin contract — see `agents/README.md`.)
 
+Required parameters (transcribed from the plugin schemas; no other fields
+are accepted): `teamwork_run_create` — none required, optional `goal`
+(string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
+required `runId`, `from`, `text`; `teamwork_board_read` — required `runId`,
+optional `sinceSeq` (non-negative integer, default 0) and `member`;
+`teamwork_board_wait` — required `runId`, `member`, `sinceSeq`;
+`teamwork_view_write` — required `runId`, `view`; `teamwork_plan_write` —
+required `runId`, `plan`. Your own member identity is `coordinator`: use
+`from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
+on `teamwork_board_wait`/member-filtered `teamwork_board_read`. `runId` is
+the `runId` returned by `teamwork_run_create`; pass that same value to every
+other tool and include it in every brief/dispatch so the recipient can call
+the run-scoped tools.
+
 ## Workflow
 
-1. Create the run: `teamwork_run_create` with the goal. Write the plan with
-   `teamwork_plan_write` (`plan.json`: goal title/line + per-member tasks,
-   cut by outcome — §8).
+1. Create the run: `teamwork_run_create` with the goal (optional `goal`).
+   Write the plan with `teamwork_plan_write` (required `runId`, `plan`).
+   `plan.json` must carry every validator-required field, cut by outcome (§8):
+   top-level `goal`, `tasks`, `threads` (1–6 entries); `goal{title,line}`
+   with `title` a non-empty string of 4–8 words and `line` a string of at
+   most 12 words; `tasks` a member→string record; each thread
+   `{id,title,goal,tasks}` with `id` matching `^[a-z0-9-]{1,40}$`,
+   `title`/`goal` non-empty strings, and `tasks` a non-empty string, a
+   non-empty array of strings, or a non-empty member→string object.
 2. Size the swarm: split at >~8 workers or ≥2 work areas; channels `main`
    plus custom channels as needed. Verifiers: 1 per 2–4 workers (§4.1).
 3. Brief each worker with a public board post: `@name <brief>`, addressed to
@@ -31,7 +51,8 @@ own their conversations. The shared board is your only control channel.
    is forbidden): the wake filter treats `@parser-1` as a prefix of
    `parser-1-2`, so the sibling wakes on a brief not assigned to it, while
    `status` (exact-name only) never tracks the sibling. The brief is
-   the worker's first message and must carry: owner scope, must-not-touch
+   the worker's first message and must carry: the `runId` returned by
+   `teamwork_run_create`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
    note with its path). Reference prior posts by `#seq`; never copy-paste
@@ -74,7 +95,7 @@ own their conversations. The shared board is your only control channel.
    **without** `@mentioning` the member (use `@all` or no post): any
    coordinator `@member` post reads as a new brief — to the member's wake
    filter and to `status` — and reopens them.
-7. Workspace modes are `inherit` (default/readers), `share` (own copy),
+9. Workspace modes are `inherit` (default/readers), `share` (own copy),
    `branch` (isolated). Kill deletes a workspace — land work first, kill
    after. Push only when asked.
 
