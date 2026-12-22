@@ -41,7 +41,7 @@
  * the package root and exits 1 listing violations. Importing the module
  * (main-guard below) runs nothing and exposes the helpers for tests.
  */
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -807,6 +807,186 @@ function walk(dir) {
   }
 }
 
+/**
+ * Machine-local path scan (#420 LOCAL-PATHS leg). Distinct functions from
+ * the promise-catch judge above (seam: misc-core owns that judge; this leg
+ * must not entangle with it). Flags the home-rooted forms with a concrete
+ * username segment (`/home/<user>/…`, `/Users/<user>/…`, and the
+ * `file:///`-rooted spellings of the same) in SHIPPED files only: a packed
+ * tarball must never carry a username-specific path (the `.local` segment
+ * evaded the old lefthook alternation, #420). The `<user>` placeholder
+ * form (angle brackets) is deliberately not flagged, and neither is the
+ * bare home root with no username segment. Linear indexOf scans with a
+ * bounded segment walk — no regex over unbounded input (house style).
+ */
+const LOCAL_PATH_ROOTS = ["/home/", "/Users/"];
+const LOCAL_PATH_FILE_ROOTS = ["home/", "Users/", "root/"];
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isLocalPathUserChar(ch) {
+  return (
+    ch !== undefined &&
+    ((ch >= "A" && ch <= "Z") ||
+      (ch >= "a" && ch <= "z") ||
+      (ch >= "0" && ch <= "9") ||
+      ch === "." ||
+      ch === "_" ||
+      ch === "-")
+  );
+}
+
+/**
+ * End offset (exclusive) of the username segment starting at `i` (the
+ * maximal run of user chars), or -1 when no user char is present there.
+ * Any non-user char (slash, quote, whitespace, end of text) terminates
+ * the segment; the caller only needs the segment to exist.
+ * @param {string} text
+ * @param {number} i
+ * @returns {number}
+ */
+function localPathSegmentEnd(text, i) {
+  let j = i;
+  while (j < text.length && isLocalPathUserChar(text[j])) j += 1;
+  if (j === i) return -1;
+  return j;
+}
+
+/**
+ * Offsets of machine-local paths in `text` (start of each match, sorted,
+ * de-overlapped so a `file:///` spelling is reported once).
+ * @param {string} text
+ * @returns {number[]}
+ */
+export function findMachineLocalPathOffsets(text) {
+  /** @type {Array<{ start: number, end: number }>} */
+  const spans = [];
+  const scan = (marker, segmentStart) => {
+    let from = 0;
+    for (;;) {
+      const at = text.indexOf(marker, from);
+      if (at === -1) return;
+      from = at + marker.length;
+      // Left boundary: a marker glued to more path/name chars on its left
+      // (e.g. the prose `relative/home/…`) is not a rooted home path.
+      const prev = at > 0 ? text[at - 1] : undefined;
+      if (prev !== undefined && (isLocalPathUserChar(prev) || prev === "/")) continue;
+      const segStart = segmentStart(at);
+      if (segStart < 0) continue;
+      const end = localPathSegmentEnd(text, segStart);
+      if (end !== -1) spans.push({ start: at, end });
+    }
+  };
+  for (const root of LOCAL_PATH_ROOTS) {
+    scan(root, (at) => at + root.length);
+  }
+  scan("file:///", (at) => {
+    const rest = at + "file:///".length;
+    for (const fileRoot of LOCAL_PATH_FILE_ROOTS) {
+      if (text.startsWith(fileRoot, rest)) return rest + fileRoot.length;
+    }
+    return -1;
+  });
+  spans.sort((a, b) => a.start - b.start);
+  const offsets = [];
+  let coveredUntil = -1;
+  for (const span of spans) {
+    if (span.start < coveredUntil) continue;
+    offsets.push(span.start);
+    coveredUntil = span.end;
+  }
+  return offsets;
+}
+
+/**
+ * True when `text` contains a machine-local home path (#420).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasMachineLocalPath(text) {
+  return findMachineLocalPathOffsets(text).length > 0;
+}
+
+/**
+ * 1-based line number of `offset` in `text`.
+ * @param {string} text
+ * @param {number} offset
+ * @returns {number}
+ */
+function lineOfOffset(text, offset) {
+  let line = 1;
+  const stop = Math.min(offset, text.length);
+  for (let i = 0; i < stop; i += 1) {
+    if (text[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/**
+ * Scan every shipped file named by package.json `files` for machine-local
+ * paths (#420). Generated `dist/` output is excluded: it is rebuilt from
+ * the listed `src/` entries by scripts/build.mjs (prepack), so its content
+ * is source-owned and scanning it would race the rebuild; the listed src
+ * entries themselves ARE scanned. Missing entries are skipped (dist may
+ * legitimately not exist before a build). Directory entries are walked
+ * for source-extension files.
+ * @returns {string[]} violation lines
+ */
+function findShippedLocalPathViolations() {
+  const found = [];
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  } catch (error) {
+    found.push(`package.json: cannot read shipped-files list for LOCAL-PATHS leg: ${String(error)}`);
+    return found;
+  }
+  const files = Array.isArray(pkg?.files) ? pkg.files : [];
+  /**
+   * @param {string} rel
+   */
+  const checkFile = (rel) => {
+    let text;
+    try {
+      text = readFileSync(join(ROOT, rel), "utf8");
+    } catch {
+      return;
+    }
+    for (const offset of findMachineLocalPathOffsets(text)) {
+      found.push(
+        `${rel}:${lineOfOffset(text, offset)}: machine-local path in shipped file (use ~ / repo-relative form)`,
+      );
+    }
+  };
+  for (const entry of files) {
+    if (typeof entry !== "string" || entry.startsWith("dist/")) continue;
+    const abs = join(ROOT, entry);
+    if (!existsSync(abs)) continue;
+    let isDir = false;
+    try {
+      isDir = statSync(abs).isDirectory();
+    } catch {
+      continue;
+    }
+    if (!isDir) {
+      checkFile(entry);
+      continue;
+    }
+    /** @param {string} dirRel */
+    const walkShipped = (dirRel) => {
+      for (const child of readdirSync(join(ROOT, dirRel), { withFileTypes: true })) {
+        const childRel = `${dirRel}/${child.name}`;
+        if (child.isDirectory()) walkShipped(childRel);
+        else checkFile(childRel);
+      }
+    };
+    walkShipped(entry);
+  }
+  return found;
+}
+
 function runMain() {
   for (const dir of SOURCE_DIRS) {
     const target = join(ROOT, dir);
@@ -816,11 +996,14 @@ function runMain() {
     walk(target);
   }
 
+  // #420 LOCAL-PATHS leg: shipped files must carry no machine-local paths.
+  violations.push(...findShippedLocalPathViolations());
+
   if (violations.length > 0) {
     for (const v of violations) console.error(v);
     process.exit(1);
   }
-  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/)");
+  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/, no machine-local paths in shipped files)");
 }
 
 function isMainModule() {

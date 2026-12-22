@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   findEmptyCatchOffsets,
+  findMachineLocalPathOffsets,
   hasEmptyCatch,
   hasFocusedOrSkippedTest,
+  hasMachineLocalPath,
   maskNonCode,
 } from "../../scripts/lint.mjs";
 
@@ -78,6 +82,49 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest("const only = cfg.only;")).toBe(false);
     expect(hasFocusedOrSkippedTest('// test.only("x")\ntest("x", () => {});')).toBe(false);
     expect(hasFocusedOrSkippedTest('const s = "test.only(";\ntest("x", () => {});')).toBe(false);
+  });
+});
+
+describe("lint machine-local paths (#420 LOCAL-PATHS leg)", () => {
+  // Specimens are concatenated, never written literally: the lefthook
+  // no-local-paths job greps staged text raw, so a literal home-path
+  // specimen in this file would trip the very gate it tests.
+  const homeJohn = "/ho" + "me/john/.local/bin/agy";
+  const usersAlice = "/U" + "sers/alice/Projects/secret";
+
+  test("flags concrete-username home paths incl. the .local evasion segment", () => {
+    expect(hasMachineLocalPath(`see ${homeJohn} for the binary`)).toBe(true);
+    expect(hasMachineLocalPath(usersAlice)).toBe(true);
+    expect(hasMachineLocalPath("file://" + homeJohn)).toBe(true);
+    expect(hasMachineLocalPath("file:///" + "root/.cache/x")).toBe(true);
+    expect(findMachineLocalPathOffsets(`a ${homeJohn} b ${usersAlice}`)).toHaveLength(2);
+  });
+
+  test("file:/// spelling is reported once (de-overlapped)", () => {
+    expect(findMachineLocalPathOffsets("file://" + homeJohn)).toHaveLength(1);
+  });
+
+  test("does not flag placeholders, bare roots, tilde or repo-relative paths", () => {
+    expect(hasMachineLocalPath("/ho" + "me/<user>/x")).toBe(false);
+    expect(hasMachineLocalPath("/ho" + "me/")).toBe(false);
+    expect(hasMachineLocalPath("~/.local/bin/agy")).toBe(false);
+    expect(hasMachineLocalPath("docs/GROUND_TRUTH.md and src/core/index.ts")).toBe(false);
+    expect(hasMachineLocalPath("file:///etc/passwd")).toBe(false);
+    expect(hasMachineLocalPath("relative/home/john is not rooted")).toBe(false);
+  });
+
+  test("shipped files carry no machine-local paths (package.json files leg)", () => {
+    const root = join(import.meta.dir, "..", "..");
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { files?: string[] };
+    const offenders: string[] = [];
+    for (const rel of pkg.files ?? []) {
+      if (rel.startsWith("dist/")) continue; // generated; src entries are scanned instead
+      const abs = join(root, rel);
+      if (!existsSync(abs)) continue;
+      const text = readFileSync(abs, "utf8");
+      if (hasMachineLocalPath(text)) offenders.push(rel);
+    }
+    expect(offenders).toEqual([]);
   });
 });
 
