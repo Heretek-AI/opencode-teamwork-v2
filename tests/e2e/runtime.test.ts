@@ -202,7 +202,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
-    "model drives teamwork_run_create -> board_post -> board_read; XDG store persisted",
+    "model drives all eight teamwork tools in order; XDG store persisted",
     async () => {
       const project = makeProject(bundlePath);
 
@@ -227,11 +227,27 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(list?.stdout).toContain("opencode-teamwork");
       expect(list?.stdout).toContain(join(project.dir, ".opencode/plugins/teamwork.js"));
 
+      // #222: exercise ALL EIGHT registered tools in one root session, in
+      // order. The prompt must be literal: the model copies the view/plan
+      // fixtures below verbatim as tool arguments.
+      const viewFixture =
+        '{"version":1,"as_of_seq":1,"updated_at":"2026-12-21T00:00:00.000Z","headline":"e2e smoke",' +
+        '"phase":{"label":"build","index":1,"total":1},"attention":[],"workstreams":[],"milestones":[],' +
+        '"risks":[],"goal":"e2e smoke","running_summary":"in progress",' +
+        '"threads":[{"id":"main","state":"active"}],"reel":{"frames":["first","second"]}}';
+      const planFixture =
+        '{"goal":{"title":"ship the e2e smoke run","line":"one line goal"},"tasks":{"parser":"parse things"},' +
+        '"threads":[{"id":"main","title":"main thread","goal":"main goal","tasks":["t1"]}]}';
       const prompt =
-        'Call the teamwork_run_create tool exactly once with goal "e2e smoke". ' +
-        "Take the runId from its JSON output. Then call the teamwork_board_post tool exactly once " +
-        'with runId set to that runId, from "coordinator", and text "@parser hello". ' +
-        "Then call the teamwork_board_read tool exactly once with that runId. " +
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        '1. teamwork_ping with message "e2e-tools".\n' +
+        '2. teamwork_run_create with goal "e2e smoke". Take the runId from its JSON output.\n' +
+        "3. teamwork_run_list with no arguments.\n" +
+        '4. teamwork_board_post with runId set to that runId, from "coordinator", and text "@parser hello".\n' +
+        "5. teamwork_board_read with that runId.\n" +
+        '6. teamwork_board_wait with that runId, member "coordinator", and sinceSeq 0.\n' +
+        `7. teamwork_view_write with that runId and view set to exactly this JSON object: ${viewFixture}\n` +
+        `8. teamwork_plan_write with that runId and plan set to exactly this JSON object: ${planFixture}\n` +
         "Then reply with ONLY the runId and nothing else.";
       const run = await runProcess("opencode", opencodeRunArgs(prompt), {
         cwd: project.dir,
@@ -264,6 +280,40 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(Array.isArray(readOut)).toBe(true);
       expect(readOut.length).toBeGreaterThanOrEqual(1);
       expect(readOut[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@parser hello" });
+
+      // #222 gate-independent assertions: ping, run_list and board_wait must
+      // appear as completed tool_use parts on the real host. If any of these
+      // registrations is removed from the plugin, completedTool throws and
+      // this scenario goes red (the sabotage the issue proved stay-green).
+      const pinged = completedTool(parsed, "teamwork_ping");
+      expect(pinged.output).toBe("pong:e2e-tools");
+
+      const listed = completedTool(parsed, "teamwork_run_list");
+      const listedParsed = JSON.parse(listed.output) as unknown;
+      const listedRuns = Array.isArray(listedParsed)
+        ? listedParsed
+        : (listedParsed as { runs?: unknown[] }).runs;
+      expect(Array.isArray(listedRuns)).toBe(true);
+      expect(
+        (listedRuns as Array<Record<string, unknown>>).some((run) => run["runId"] === runId),
+      ).toBe(true);
+
+      const waited = completedTool(parsed, "teamwork_board_wait");
+      // member=coordinator, sinceSeq=0: the only post is the coordinator's
+      // own @parser brief, which never wakes its author -> exactly [].
+      expect(JSON.parse(waited.output)).toEqual([]);
+
+      // view_write / plan_write role gates: this root session runs under the
+      // DEFAULT host agent (not "coordinator"/"narrator"), so both tools
+      // deterministically refuse with ERROR content. The tool_use still
+      // completes on the real host — that completed, gated outcome is the
+      // exercised behaviour here; the allow paths are unit-tested with real
+      // agent identities (plugin.test.ts). Asserting the exact denial text
+      // also goes red if the gate is deleted or the tools unregistered.
+      const viewAttempt = completedTool(parsed, "teamwork_view_write");
+      expect(viewAttempt.output).toContain("view_write denied");
+      const planAttempt = completedTool(parsed, "teamwork_plan_write");
+      expect(planAttempt.output).toContain("plan_write denied");
 
       expect(parsed.texts.join("\n")).toContain(runId);
 
