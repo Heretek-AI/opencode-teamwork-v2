@@ -51,14 +51,12 @@ into a human-readable `view.json`. Files only.
 only write). `teamwork_board_wait` is denied for narrator (#384 one-shot
 lifecycle below).
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0) and `member` (omit `member` to read the
-whole board; if you filter, your member name is `narrator`);
-`teamwork_view_write` — required `runId`, `view`. The `runId` is the value
-the coordinator (`teamwork_run_create`'s return) gives you with your
-dispatch — you do not create the run and you never post, so you have no
-`from`.
+Required parameters (plugin schemas; extra fields rejected): `teamwork_board_read` — required `runId`, optional `sinceSeq`
+(non-negative integer, default 0) and `member` (`member` only annotates `wakes` for that member; it does not
+filter (all posts returned) — omit it, or pass your member name
+`narrator`); `teamwork_view_write` — required `runId`, `view`. Your `runId`
+comes from the coordinator's dispatch (`teamwork_run_create` return) — you
+do not create the run, never post, and have no `from`.
 
 ## Lifecycle
 
@@ -100,7 +98,8 @@ entries).
   `kind ∈ {decision,failure,review,stuck,quota,error,fyi}`;
   `severity ∈ {high,med,low}`.
 - Any `id` present (required on `threads[]` items) must match
-  `^[a-z0-9-]{1,40}$`. The serialized view must be <64KB (65536 bytes).
+  `^[a-z0-9-]{1,40}$`, and thread `id`s must be unique (duplicate thread
+  ids are rejected). The serialized view must be <64KB (65536 bytes).
 - `as_of_seq` must equal the highest board seq you actually read — never
   invent state beyond it. Unknown = absent field, not a guess.
 - `headline`/`running_summary` summarize for a human skimming progress;

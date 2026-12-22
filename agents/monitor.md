@@ -51,9 +51,9 @@ not do product work, brief workers, or narrate.
 `teamwork_board_wait`, `teamwork_board_post` (alerts to `@coordinator`
 only).
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_monitor_wait` — required `runId`, optional
-`timeoutMs`; `teamwork_board_post` — required `runId`, `from`, `text`,
+Required parameters (plugin schemas; extra fields rejected): `teamwork_monitor_wait` — required `runId`, optional
+`timeoutMs` (integer 0–55000, default 25000; 0 = one slice);
+`teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below); `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
@@ -65,11 +65,11 @@ identity is your exact member name from the dispatch — the
 addressing you: `monitor` for a singleton spawn, `monitor-1` under
 fan-out. Use that exact string as `from` on every manual
 `teamwork_board_post` and as `member` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read` (the
-`monitor_wait` tool's own stall/quota posts still author as `monitor`).
-The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-your dispatch — you do not create the run.
+`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
+`wakes` for that member; it does not filter (all posts returned)). The
+`monitor_wait` tool's own stall/quota posts still author as `monitor`.
+Your `runId` comes from the coordinator's brief/dispatch
+(`teamwork_run_create` return) — you do not create the run.
 
 ## Park loop and stall rule
 
@@ -90,13 +90,10 @@ your dispatch — you do not create the run.
   `from="coordinator"` post with `kind:"done"` at the board head — stands).
   If anyone is `working`, it is not a stall. Monitor-role members are
   excluded from the watched set only; everyone else counts, coordinator
-  included — when the run carries a coordinator record. Legacy runs have
-  none and are judged on their real members only: no coordinator state is
-  synthesized from board evidence (#370).
-- Alert discipline is the tool's: it re-alerts only when the picture
-  changes or after 3 more ticks, capped at three alerts per stall
-  episode. Never post a manual alert duplicating the tool's — normal
-  progress is silence, not alerts.
+  included when present. Legacy runs have none: judged on real members
+  only, no coordinator state is synthesized from board evidence (#370).
+- Alert discipline is the tool's (above): never post a manual alert
+  duplicating it — normal progress is silence, not alerts.
 - **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
   `monitor_wait` quota/error scan posts `@<member> [quota] declared
   allowance … reached (operator-declared; host quota unknown)` directly
@@ -109,10 +106,14 @@ your dispatch — you do not create the run.
   done — `from="coordinator"` with `kind:"done"` at the board head (job
   finished; a worker/verifier structured done, or a text-only `[done]`
   post, does not count), no live non-monitor members remain (nothing left
-  to watch), or 5 quiet ticks with the board head and member receipts
-  unmoved (receipt churn resets the quiet count, #371). Dormant is not
-  failure. For `done`/`no-live-members`, report the reason once if asked
-  and stop (terminal). For `quiet-ticks`, do not go blind: park in
+  to watch; needs every non-monitor member killed incl. the coordinator
+  record when present — live in normal operation, `swarm_kill` refuses
+  it — via CLI kill; legacy runs without one reach it at zero
+  members), or 5 quiet ticks with the board head
+  and member receipts unmoved (receipt churn resets the quiet count,
+  #371). Dormant is not failure. For `done`/`no-live-members`, report
+  once if asked, then stop (terminal). For `quiet-ticks`, do
+  not go blind: park in
   `teamwork_board_wait` with your exact member name as `member`,
   `mentionsOnly: false`, and `sinceSeq` at the current board head — ANY
   new post wakes you (#321 revival park), then re-enter

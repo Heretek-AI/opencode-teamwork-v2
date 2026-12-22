@@ -2697,6 +2697,208 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "verifier.md must not claim the shell patterns are airtight (#385)",
     ).toBe(true);
   });
+
+  test("#360: coordinator transcriptions name ping, swarm_add effort + fork shape, and swarm_model's real required set", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("`teamwork_ping`"), "coordinator.md inventory must include teamwork_ping (#360)").toBe(
+      true,
+    );
+    expect(
+      coordinator.includes("`effort` (string; resolves to a verified variant"),
+      "coordinator.md swarm_add must transcribe the optional effort parameter (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`fork` (`{fromMember?, sessionID?}`"),
+      "coordinator.md swarm_add must give the fork object shape (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("required `runId`, `model`"),
+      "coordinator.md must not state swarm_model requires model (#360)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("required `runId`; `model` is required only when `effort` is absent"),
+      "coordinator.md swarm_model must state model-or-effort (#360)",
+    ).toBe(true);
+  });
+
+  test("#399: board_read member annotates wakes and does not filter in every prompt that passes member", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"]) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(text.includes("member-filtered"), `${file} must not call board_read member-filtered (#399)`).toBe(false);
+      expect(text.includes("`wakes`"), `${file} must explain board_read member annotates wakes (#399)`).toBe(true);
+      expect(
+        text.includes("does not filter"),
+        `${file} must state board_read member does not filter posts (#399)`,
+      ).toBe(true);
+    }
+  });
+
+  test("#449: plan/view transcriptions carry uniqueness and plan non-emptiness validator rules", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("`line` a non-empty string of at most 12 words"),
+      "coordinator.md plan goal.line must be stated non-empty (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("a non-empty member→string record (every value a non-empty string)"),
+      "coordinator.md plan tasks must be stated non-empty record of non-empty strings (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("thread `id`s must be unique"),
+      "coordinator.md plan thread ids must be stated unique (#449)",
+    ).toBe(true);
+    const narrator = normalized("narrator.md");
+    expect(
+      narrator.includes("thread `id`s must be unique (duplicate thread ids are rejected)"),
+      "narrator.md view thread ids must be stated unique (#449)",
+    ).toBe(true);
+  });
+
+  test("#455: coordinator/worker/monitor transcriptions carry the seven bundle corrections", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("only when the count is above 1, else just `name`"),
+      "fan-out suffix applies only at count>1 (#455)",
+    ).toBe(true);
+    expect(coordinator.includes("`inherit` when none declared"), "status model must not claim inherit fallback (#455)").toBe(
+      false,
+    );
+    expect(
+      coordinator.includes("else the bound session's live model id, else `unknown`"),
+      "status model fallback is live modelID then unknown (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("(`commitsAhead > 0` and `landed !== true`"),
+      "kill land guard includes landed!==true (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("must pass `member` for subscribe/unsubscribe"),
+      "coordinator channel subscribe/unsubscribe requires member (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "coordinator monitor_wait timeoutMs range/default (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes(
+        "`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`",
+      ),
+      "tiers CLI form includes --list/--clear/--project (#455)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(
+      worker.includes("`waiting|working|stopped|killed|error`"),
+      "worker states include error (#455)",
+    ).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "monitor_wait timeoutMs range/default in monitor.md (#455)",
+    ).toBe(true);
+  });
+
+  test("#454: prompts do not claim workers are stripped of plugins/MCP", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("are stripped of subagents"),
+      "coordinator.md must not claim workers are stripped (#454)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("does not strip plugins/MCP"),
+      "coordinator.md must state swarm_add does not strip plugins/MCP (#454)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("no plugins/MCP"), "worker.md must not claim no plugins/MCP (#454)").toBe(false);
+    expect(
+      worker.includes("the swarm does not strip them"),
+      "worker.md must state plugin/MCP surfaces are not stripped by the swarm (#454)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("(no subagents/messaging/plugins/MCP)"),
+      "README.md worker row must not claim no plugins/MCP (#454)",
+    ).toBe(false);
+    expect(
+      readme.includes("not stripped by `swarm_add`"),
+      "README.md worker row must state plugins/MCP are not stripped by swarm_add (#454)",
+    ).toBe(true);
+  });
+
+  test("#453: monitor dormant wording states coordinator-liveness truth (merged #370: no synthesized coordinator)", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("no coordinator state is synthesized from board evidence (#370)"),
+      "monitor.md must state legacy runs judge real members only (#370 seam)",
+    ).toBe(true);
+    expect(
+      monitor.includes("synthesizes a coordinator"),
+      "monitor.md must not claim a synthesized coordinator (#370 deleted it)",
+    ).toBe(false);
+    expect(
+      monitor.includes("`swarm_kill` refuses"),
+      "monitor.md must state the coordinator record is live in normal operation (#453)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("dormant on `[done]`/no live members/5 quiet ticks"),
+      "README.md must not list no-live-members dormant unqualified (#453)",
+    ).toBe(false);
+    expect(
+      readme.includes("needs the coordinator record killed too"),
+      "README.md must qualify no-live-members reachability (#453)",
+    ).toBe(true);
+  });
+
+  test("#478: README prompt-lint description covers required-field parity, stale count note gone", () => {
+    const readme = readFileSync(join(import.meta.dir, "../../agents/README.md"), "utf8").replace(/\s+/g, " ");
+    expect(readme.includes("parity harness"), "README.md must describe the schema parity harness (#478)").toBe(true);
+    expect(readme.includes("17 before it"), "README.md must drop the stale pre-monitor_wait count note (#478)").toBe(
+      false,
+    );
+  });
+
+  test("#456: shared schema boilerplate is one canonical short form; installed prompts stay within word budget", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const installed = ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"] as const;
+    let totalWords = 0;
+    for (const file of installed) {
+      const raw = readFileSync(join(agentsDir, file), "utf8");
+      totalWords += raw.split(/\s+/).filter(Boolean).length;
+      const text = raw.replace(/\s+/g, " ");
+      expect(
+        text.includes("Required parameters (plugin schemas; extra fields rejected):"),
+        `${file} must use the canonical short required-parameters header (#456)`,
+      ).toBe(true);
+      expect(
+        text.includes("`member` only annotates `wakes` for that member; it does not filter (all posts returned)"),
+        `${file} must use the canonical board_read member sentence (#456)`,
+      ).toBe(true);
+    }
+    for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(
+        text.includes("Your `runId` comes from the coordinator's brief/dispatch (`teamwork_run_create` return)"),
+        `${file} must use the canonical runId sentence (#456)`,
+      ).toBe(true);
+    }
+    expect(totalWords, `installed prompt word budget (#456), got ${totalWords}`).toBeLessThanOrEqual(6200);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

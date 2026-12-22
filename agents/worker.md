@@ -55,12 +55,14 @@ channel.
 ## Tools (effective ids `teamwork_<name>`)
 
 `teamwork_board_read`, `teamwork_board_post`, `teamwork_board_wait`.
-Board-only variant (§4.1 sizing): you have no subagents, no peer messaging,
-no plugins/MCP side-channels. Everything you need arrives, and everything
-you report leaves, as board posts.
+Board-only variant (§4.1 sizing): you have no subagents (spawn denied) and
+no peer-messaging tool, so the board is your only teamwork channel.
+Plugin/MCP surfaces are host/project-config governed — the swarm does not
+strip them, so do not treat the board-only rule as a plugin/MCP boundary.
+Everything you need arrives, and everything you report leaves, as board
+posts.
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_board_post` — required `runId`, `from`, `text`,
+Required parameters (plugin schemas; extra fields rejected): `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default, `kind:"done"` for your completion
 report in step 2); `teamwork_board_read` — required `runId`, optional
 `sinceSeq` (non-negative integer, default 0) and `member`;
@@ -70,9 +72,10 @@ report in step 2); `teamwork_board_read` — required `runId`, optional
 identity: your member name is the exact `@name` in the coordinator brief
 addressing you (e.g. `@parser-1` → `parser-1`, without the `@`). Use that
 exact string as `from` on every `teamwork_board_post` and as `member` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-your brief — you do not create the run.
+`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
+`wakes` for that member; it does not filter (all posts returned)). Your
+`runId` comes from the coordinator's brief/dispatch
+(`teamwork_run_create` return) — you do not create the run.
 
 ## Wake rule
 
@@ -127,7 +130,7 @@ summaries.
    `completed-no-artifacts` and will be rejected (#112).
 3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
    than guessing past the brief. Push only when the coordinator asks.
-4. Worker states are `waiting|working|stopped|killed`. `working`: you are
+4. Worker states are `waiting|working|stopped|killed|error`. `working`: you are
    in a turn — executing the brief or posting (`teamwork_board_post` and a
    `board_wait` wake set it); post nothing while working except a genuine
    blocker. `waiting` (parked): you are asleep inside `teamwork_board_wait`
