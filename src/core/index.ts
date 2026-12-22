@@ -3347,9 +3347,24 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
   return requireNonNegativeInt(raw, what);
 }
 
+/** C0 controls + DEL: never valid inside a persisted registry string (#412). */
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 function requireRegistryString(raw: unknown, what: string): string {
   if (typeof raw !== "string" || raw.trim() === "") {
     return failInvalidMember(`${what} must be a non-empty string`);
+  }
+  // #412: CR/LF/control characters would forge lines in line-oriented
+  // renderings (swarm_status) and leak into host session calls — refused
+  // here so every registry string (model refs included) is single-line.
+  if (hasControlChars(raw)) {
+    return failInvalidMember(`${what} must not contain control characters: ${boundedEcho(raw)}`);
   }
   // #410: registry strings persist in members.json and are re-parsed on
   // hot paths — cap them like every other persisted payload.

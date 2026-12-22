@@ -1074,6 +1074,29 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expect(readBoard(run.runDir, 0, { dataDir: xdg })).toHaveLength(1);
   });
 
+  test("registry strings refuse CR/LF/control characters so model refs cannot forge status lines (#412)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const model of [
+      { id: "m\nFORGED members=999", providerID: "p" },
+      { id: "m", providerID: "p\rFORGED" },
+      { id: "m", providerID: "p", variant: "high\nFORGED" },
+      { id: "m", providerID: "p", variant: "hi\u0000ght" },
+    ]) {
+      expectCode(
+        () => addMember(run.runDir, { name: "alpha", model }, { dataDir: xdg }),
+        "invalid_member",
+      );
+    }
+    expect(() => getMember(run.runDir, "alpha", { dataDir: xdg })).toThrow();
+    addMember(run.runDir, { name: "alpha", model: { id: "m1", providerID: "p1" } }, { dataDir: xdg });
+    expectCode(
+      () => updateMember(run.runDir, "alpha", { model: { id: "bad\nFORGED", providerID: "p" } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expect(getMember(run.runDir, "alpha", { dataDir: xdg }).model).toEqual({ id: "m1", providerID: "p1" });
+  });
+
   test("doneMessage respects the board text cap (#153)", () => {
     expect(doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES - "[done] ".length)).text.length).toBe(
       MAX_BOARD_TEXT_BYTES,

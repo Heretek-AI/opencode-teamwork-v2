@@ -421,6 +421,15 @@ function requireNonEmptyString(input: Record<string, unknown>, field: string): s
   return value;
 }
 
+/** C0 controls + DEL: never valid inside a model ref / effort string (#412). */
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 /**
  * Member-name gate for NEW caller-supplied identities (#417): the plugin
  * runtime mirrors the declared memberSchema exactly (MEMBER_PATTERN,
@@ -1058,7 +1067,13 @@ function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
 /** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
 function optionalEffort(input: Record<string, unknown>): string | undefined {
   if (input["effort"] === undefined) return undefined;
-  return requireNonEmptyString(input, "effort").trim();
+  const effort = requireNonEmptyString(input, "effort").trim();
+  // #412: effort becomes a model variant — control chars (incl. CR/LF)
+  // would forge swarm_status lines and leak into host session calls.
+  if (hasControlChars(effort)) {
+    throw new InputError(`effort must not contain control characters: ${boundedEcho(effort)}`);
+  }
+  return effort;
 }
 
 /** Host `ctx.model.list()` entries across the proven envelopes (bare array or `{data:[...]}`). */
@@ -1464,10 +1479,19 @@ function assertSpawnAllowed(
 function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
   assertAllowedKeys(value, ["id", "providerID", "variant"]);
-  const id = requireNonEmptyString(value, "id");
-  const providerID = requireNonEmptyString(value, "providerID");
+  // #412: id/providerID/variant render into single-line swarm_status
+  // output and flow to host session.create — CR/LF/control chars refused.
+  const cleanField = (name: string): string => {
+    const text = requireNonEmptyString(value, name);
+    if (hasControlChars(text)) {
+      throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
+    }
+    return text;
+  };
+  const id = cleanField("id");
+  const providerID = cleanField("providerID");
   const out: MemberModelRef = { id, providerID };
-  if (value["variant"] !== undefined) out.variant = requireNonEmptyString(value, "variant");
+  if (value["variant"] !== undefined) out.variant = cleanField("variant");
   return out;
 }
 
@@ -2441,12 +2465,17 @@ function wfRunDir(rt: WorkflowRuntime): string {
  * — split at the first slash). Returns null when nothing usable is found.
  */
 function extractModelRef(raw: unknown): MemberModelRef | null {
+  // #412: host-derived refs are unresolvable (null) when any part carries
+  // control characters — they must never flow into the registry, a host
+  // session.create, or single-line status rendering.
   const fromString = (value: string): MemberModelRef | null => {
     const slash = value.indexOf("/");
     if (slash <= 0 || slash === value.length - 1) return null;
     const providerID = value.slice(0, slash);
     const id = value.slice(slash + 1);
-    return providerID.trim() !== "" && id.trim() !== "" ? { id, providerID } : null;
+    return providerID.trim() !== "" && id.trim() !== "" && !hasControlChars(providerID) && !hasControlChars(id)
+      ? { id, providerID }
+      : null;
   };
   if (typeof raw === "string" && raw.trim() !== "") return fromString(raw.trim());
   if (!isRecord(raw)) return null;
@@ -2455,9 +2484,12 @@ function extractModelRef(raw: unknown): MemberModelRef | null {
   const id = typeof idValue === "string" && idValue.trim() !== "" ? idValue : undefined;
   const providerID = typeof providerValue === "string" && providerValue.trim() !== "" ? providerValue : undefined;
   if (id !== undefined && providerID !== undefined) {
+    if (hasControlChars(id) || hasControlChars(providerID)) return null;
     const variant = safeGet(raw, "variant");
     const ref: MemberModelRef =
-      typeof variant === "string" && variant.trim() !== "" ? { id, providerID, variant } : { id, providerID };
+      typeof variant === "string" && variant.trim() !== "" && !hasControlChars(variant)
+        ? { id, providerID, variant }
+        : { id, providerID };
     return ref;
   }
   if (id !== undefined && providerID === undefined) return fromString(id);
@@ -4967,7 +4999,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             // session is idle — the member stopped between turns.
             derivedState = "stopped";
           }
-          const modelText = member.model?.id ?? parsedGet?.modelID ?? "unknown";
+          // #412 defense in depth at the render sink: registry model ids
+          // are control-free by construction now, but a host-derived
+          // parsedGet modelID must never forge status lines either.
+          const modelText = boundedEcho(member.model?.id ?? parsedGet?.modelID ?? "unknown");
           const workspaceText = member.workspace.path ?? member.workspace.mode;
           const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
           const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
