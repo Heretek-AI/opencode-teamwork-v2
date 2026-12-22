@@ -2489,6 +2489,38 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     }
   });
 
+  test("#340 hung wait on swarm_kill: kill-specific wait bound settles promptly without the 600s agent-turn bound", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue340-kill-wait" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origWait = sessionApi["wait"] as (arg?: unknown) => Promise<unknown>;
+    const previousHostTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    const previousKillTimeout = process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+    delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = "150";
+    try {
+      sessionApi["wait"] = () => new Promise<unknown>(() => {});
+      const racedKill = await Promise.race([
+        toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(racedKill).not.toBe("STILL_PENDING");
+      const killed = parseJsonText(racedKill as ToolResult) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(String(killed["detail"] ?? "")).toContain("timed out");
+      expect(captured.host.removedSessions.has(alphaSession)).toBe(true);
+      expect(getMember(handle.runDir, "alpha").state).toBe("killed");
+    } finally {
+      sessionApi["wait"] = origWait;
+      if (previousHostTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousHostTimeout;
+      if (previousKillTimeout === undefined) delete process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+      else process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = previousKillTimeout;
+    }
+  });
+
   test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });

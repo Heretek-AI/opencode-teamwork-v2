@@ -1100,6 +1100,43 @@ function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefine
     withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, hostCallTimeoutMs(name));
 }
 
+/**
+ * Kill-path `session.wait` bound (#340 remainder of #390): the 600s agent
+ * *turn* bound is right for workflow `agent` waits but wrong after
+ * `interrupt` in `swarm_kill` — a hung wait there blocked workspace/session
+ * cleanup for up to 10 minutes. After a successful interrupt the host turn
+ * settles in well under a second (GT §9 spike), so the kill wait gets a
+ * short grace deadline instead: `TEAMWORK_KILL_WAIT_TIMEOUT_MS` (integer
+ * 1..600000) wins, then the operator `TEAMWORK_HOST_TIMEOUT_MS` override,
+ * then a 10s default. On timeout the caller records a `wait:` detail and
+ * proceeds to workspace/session removal regardless.
+ */
+const HOST_KILL_WAIT_TIMEOUT_MS = 10_000;
+
+function parseTimeoutEnvMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= HOST_WAIT_TIMEOUT_MS ? parsed : undefined;
+}
+
+function killWaitTimeoutMs(): number {
+  return (
+    parseTimeoutEnvMs(process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"]) ??
+    parseTimeoutEnvMs(process.env["TEAMWORK_HOST_TIMEOUT_MS"]) ??
+    HOST_KILL_WAIT_TIMEOUT_MS
+  );
+}
+
+/** `session.wait` deadline-bounded for kill/cleanup paths (#340), not agent turns. */
+function hostKillWaitFn(ctx: unknown): HostFn | undefined {
+  const owner = safeGet(ctx, "session");
+  const fn = safeGet(owner, "wait");
+  if (typeof fn !== "function") return undefined;
+  const callable = fn as (arg?: unknown) => unknown;
+  return async (arg?: unknown) =>
+    withHostTimeout(() => callable.call(owner, arg), "host session.wait (kill)", killWaitTimeoutMs());
+}
+
 function requireHostSessionFn(ctx: unknown, name: string): HostFn {
   const fn = hostFn(ctx, "session", name);
   if (fn === undefined) {
@@ -4141,7 +4178,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_kill",
     description:
-      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle (kill-specific deadline, default 10s, TEAMWORK_KILL_WAIT_TIMEOUT_MS / TEAMWORK_HOST_TIMEOUT_MS override — a hung wait times out into a detail and cleanup still proceeds, #340), remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
     input: {
       type: "object",
       properties: {
@@ -4239,7 +4276,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                   details.push(`${prefix}interrupt: ${detailText(error)}`);
                 }
               }
-              const waitFn = hostFn(ctx, "session", "wait");
+              const waitFn = hostKillWaitFn(ctx);
               if (waitFn === undefined) {
                 details.push(`${prefix}wait: host session API unavailable`);
               } else {
@@ -4306,7 +4343,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 resumeDetails.push(`interrupt: ${detailText(error)}`);
               }
             }
-            const waitFn = hostFn(ctx, "session", "wait");
+            const waitFn = hostKillWaitFn(ctx);
             if (waitFn === undefined) {
               resumeDetails.push("wait: host session API unavailable");
             } else {
@@ -4393,7 +4430,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               details.push(`interrupt: ${detailText(error)}`);
             }
           }
-          const waitFn = hostFn(ctx, "session", "wait");
+          const waitFn = hostKillWaitFn(ctx);
           if (waitFn === undefined) {
             details.push("wait: host session API unavailable");
           } else {
