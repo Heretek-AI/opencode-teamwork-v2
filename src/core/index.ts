@@ -15,7 +15,13 @@
  * `-` (falling back to `project`); truncate to 31 chars; append `-` plus the
  * first 8 hex chars of the SHA-256 of the canonical path. The suffix keeps
  * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
- * always matches `^[a-z0-9-]{1,40}$`.
+ * always matches `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git
+ * checkout the same slug+hash rule is applied to the canonical git common
+ * dir's parent (the main checkout path), so main checkouts and linked
+ * worktrees share one store key; non-repos keep the canonical-dir (v1)
+ * rule above. Listing/resolve dual-read the legacy v1 store (see
+ * {@link listRunsDetailed}). Runs also pin HEAD/branch/dirty into
+ * `run.json` at creation and on {@link pinRunHead} (#186).
  *
  * Containment: a run dir must be exactly
  * `<canonical XDG base>/opencode/teamwork/<projectKey>/<runId>` (options or
@@ -45,8 +51,10 @@
  * model ids, tiers, or aliases; {@link assertModelAvailable} only checks a
  * runtime-supplied allowance number.
  */
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   constants as fsConstants,
@@ -252,20 +260,162 @@ function trimHyphensEnd(value: string): string {
 }
 
 /**
- * Sanitized slug of the canonical project dir (rule in the module header):
- * slugified canonical path, truncated, plus an 8-hex-char SHA-256 suffix.
+ * Sanitized slug of a canonical path (rule in the module header): slugified
+ * canonical path, truncated, plus an 8-hex-char SHA-256 suffix of that path.
  */
-export function projectKeyForProjectDir(projectDir: string): string {
-  if (typeof projectDir !== "string" || projectDir.trim() === "") {
-    fail("invalid_project_dir", "projectDir must be a non-empty string");
-  }
-  const canonical = canonicalIfExists(projectDir);
+function projectKeyFromCanonical(canonical: string): string {
   const slugRaw = trimHyphensEnd(
     trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
   );
   const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
   const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
   return `${slug}-${suffix}`;
+}
+
+/**
+ * Legacy (v1) project key: the slug rule applied to the canonicalized
+ * project/checkout dir itself. Retained for dual-read of stores written
+ * before Tier 3B (#183); new writes use the v2 key below.
+ */
+function legacyProjectKeyForProjectDir(projectDir: string): string {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") {
+    fail("invalid_project_dir", "projectDir must be a non-empty string");
+  }
+  return projectKeyFromCanonical(canonicalIfExists(projectDir));
+}
+
+// ---------------------------------------------------------------------------
+// Git argv seam (Tier 3B, §3.2): argv arrays only, never a shell (AGENTS §5)
+// ---------------------------------------------------------------------------
+
+/** Hard budget for every git invocation spawned by core (CLI-probe discipline). */
+const GIT_TIMEOUT_MS = 30_000;
+
+interface GitRunResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  /** `ENOENT` when no git binary is reachable, `ETIMEDOUT` on budget expiry. */
+  spawnErrorCode?: string;
+  signal: string | null;
+}
+
+function runGit(args: readonly string[], cwd?: string): GitRunResult {
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync("git", [...args], {
+      cwd,
+      timeout: GIT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+      shell: false,
+    });
+  } catch (error) {
+    // spawnSync throws synchronously only for invalid arguments (incl. a
+    // non-string argv entry); every ordinary spawn failure is reported on
+    // the result object below. Surface it as an io-shaped result instead.
+    return {
+      status: null,
+      stdout: "",
+      stderr: "",
+      signal: null,
+      spawnErrorCode: errorCode(error) ?? "EINVAL",
+    };
+  }
+  const spawnErr = result.error as NodeJS.ErrnoException | undefined;
+  const out: GitRunResult = {
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : "",
+    stderr: typeof result.stderr === "string" ? result.stderr : "",
+    signal: result.signal ?? null,
+  };
+  if (spawnErr?.code !== undefined) out.spawnErrorCode = spawnErr.code;
+  return out;
+}
+
+/** Trimmed first line of git stdout, or "" when the run produced none. */
+function gitFirstLine(result: GitRunResult): string {
+  return result.stdout.split("\n")[0]?.trim() ?? "";
+}
+
+/**
+ * Canonical git common dir for `projectDir` (Tier 3B, §Q4d/#183): runs
+ * `git -C <dir> rev-parse --git-common-dir` as an argv array, resolves a
+ * relative answer against `dir`, and canonicalizes with
+ * `realpathSync.native`. Main checkouts answer `.git`, linked worktrees the
+ * main checkout's absolute `.git`, and subdirectories a path like `../.git`
+ * — all canonicalize to the one common dir. Returns `null` when the dir is
+ * missing/not a directory, git is absent (`ENOENT`), git exits non-zero
+ * (not a repo), times out, or answers empty: callers that *need* git fail
+ * later at their own operation, never here.
+ */
+export function gitCommonDirFor(projectDir: string): string | null {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") return null;
+  const resolved = resolve(projectDir);
+  let stats;
+  try {
+    stats = statSync(resolved);
+  } catch {
+    // Missing, not-a-directory and unreadable dirs all have no common dir.
+    return null;
+  }
+  if (!stats.isDirectory()) return null;
+  const result = runGit(["-C", resolved, "rev-parse", "--git-common-dir"]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null || result.status !== 0) {
+    return null;
+  }
+  const answer = result.stdout.trim();
+  if (answer === "") return null;
+  const target = isAbsolute(answer) ? answer : resolve(resolved, answer);
+  try {
+    return realpathSync.native(target);
+  } catch {
+    // A rev-parse answer that does not resolve to a real path is not a
+    // usable common dir (corrupt `.git` pointer); treat as not-a-repo.
+    return null;
+  }
+}
+
+/**
+ * Project key v2 (#183, design §Q4d): when `projectDir` is inside a git
+ * checkout, the slug rule is applied to the canonical git common dir's
+ * parent — the main checkout path for a standard `.git` dir (the common
+ * dir itself for a bare repo, whose common dir *is* the repo root). Main
+ * checkouts therefore keep their v1 key, and every linked worktree of the
+ * same repo collides to that one key. Non-repo dirs (and a missing git
+ * binary) fall back to the v1 canonical-checkout-dir rule. The result
+ * always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ */
+export function projectKeyForProjectDir(projectDir: string): string {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") {
+    fail("invalid_project_dir", "projectDir must be a non-empty string");
+  }
+  const canonical = canonicalIfExists(projectDir);
+  const commonDir = gitCommonDirFor(canonical);
+  if (commonDir !== null) {
+    const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+    return projectKeyFromCanonical(keyInput);
+  }
+  return projectKeyFromCanonical(canonical);
+}
+
+/** Both store keys for a project, v2 first; a single entry when v1 === v2. */
+function projectStoreKeys(projectDir: string): string[] {
+  const v2 = projectKeyForProjectDir(projectDir);
+  const v1 = legacyProjectKeyForProjectDir(projectDir);
+  return v1 === v2 ? [v2] : [v2, v1];
+}
+
+/** Existence probe for store paths: ENOENT/ENOTDIR are "absent", not errors. */
+function pathExistsLstat(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    return fail("io", `cannot inspect path ${path}: ${errorMessage(error)}`);
+  }
 }
 
 function assertInside(parent: string, target: string, what: string): void {
@@ -378,6 +528,11 @@ export function generateRunId(): string {
 /**
  * Resolve `<store>/<projectKey>/<runId>` for a project/run without creating
  * anything. Invalid run ids (including `../` escapes) are refused.
+ *
+ * Tier 3B dual-read (#183): the v2 store path wins when it exists, else the
+ * legacy v1 store path when it exists, else the v2 path is returned
+ * (preserving the historical not-yet-created contract: callers such as
+ * `createRun` create exactly there).
  */
 export function resolveRunDir(
   projectDir: string,
@@ -388,10 +543,18 @@ export function resolveRunDir(
     fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   }
   const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(projectDir);
-  const runDir = join(base, "opencode", "teamwork", key, runId);
-  assertNoSymlinkComponents(base, runDir);
-  return runDir;
+  const keys = projectStoreKeys(projectDir);
+  let v2RunDir = "";
+  for (const key of keys) {
+    const candidate = join(base, "opencode", "teamwork", key, runId);
+    if (v2RunDir === "") v2RunDir = candidate;
+    if (pathExistsLstat(candidate)) {
+      assertNoSymlinkComponents(base, candidate);
+      return candidate;
+    }
+  }
+  assertNoSymlinkComponents(base, v2RunDir);
+  return v2RunDir;
 }
 
 function parseRunDirSegments(resolved: string): string[] {
@@ -656,6 +819,19 @@ export interface RunRecord {
   projectDir: string;
   createdAt: string;
   goal?: string;
+  /** Pinned `HEAD` sha at pin time (#186, Tier 3B); absent outside a repo or on an unborn HEAD. */
+  headSha?: string;
+  /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
+  branch?: string;
+  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
+  dirty?: boolean;
+}
+
+/** The pinned-head fields {@link pinRunHead} surveys and persists (#186). */
+export interface RunHeadPin {
+  headSha?: string;
+  branch?: string;
+  dirty?: boolean;
 }
 
 /** A loaded/created run: the record plus its on-disk dir. */
@@ -693,6 +869,23 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
+  }
+  // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
+  // invalid_json, consistent with every other run.json field.
+  const headSha = record["headSha"];
+  if (headSha !== undefined) {
+    if (typeof headSha !== "string") fail("invalid_json", `run.json headSha is invalid in ${runDir}`);
+    out.headSha = headSha;
+  }
+  const branch = record["branch"];
+  if (branch !== undefined) {
+    if (typeof branch !== "string") fail("invalid_json", `run.json branch is invalid in ${runDir}`);
+    out.branch = branch;
+  }
+  const dirty = record["dirty"];
+  if (dirty !== undefined) {
+    if (typeof dirty !== "boolean") fail("invalid_json", `run.json dirty is invalid in ${runDir}`);
+    out.dirty = dirty;
   }
   return out;
 }
@@ -801,8 +994,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
 
 /**
  * Create a run under the store: writes `run.json`
- * (`{runId, projectDir, createdAt, goal?}`) and an empty `board.jsonl`.
- * Refuses an existing run id and any symlinked store component.
+ * (`{runId, projectDir, createdAt, goal?, headSha?, branch?, dirty?}` — the
+ * pin fields come from the best-effort Tier 3B pin after initialization)
+ * and an empty `board.jsonl`. Refuses an existing run id and any symlinked
+ * store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
@@ -828,6 +1023,18 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
     mkdirRunDir(runDir);
     createdByUs = true;
     initializeRunDir(runDir, base, record);
+    // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
+    // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
+    // nothing), so creation in a plain temp dir never fails on git; a
+    // store io failure while persisting the pin (or a git status io
+    // failure inside a real repo) still fails creation and rolls back.
+    const pinned = pinRunHead(runDir, options);
+    delete record.headSha;
+    delete record.branch;
+    delete record.dirty;
+    if (pinned.headSha !== undefined) record.headSha = pinned.headSha;
+    if (pinned.branch !== undefined) record.branch = pinned.branch;
+    if (pinned.dirty !== undefined) record.dirty = pinned.dirty;
   } catch (error) {
     if (createdByUs) {
       try {
@@ -851,6 +1058,97 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
   const dir = assertContainedRunDir(runDir, options);
   const record = parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
   return { ...record, runDir: dir };
+}
+
+const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
+/**
+ * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
+ * `null` for a non-repo (incl. missing git binary / missing dir): the
+ * caller treats that as "pin nothing". Inside a repo, an unborn HEAD
+ * (`rev-parse HEAD` failing) and a detached HEAD (empty
+ * `branch --show-current`) simply leave those fields absent; a failing
+ * `status --porcelain` is an io error (fail-closed), as is a spawn
+ * timeout/signal on any survey leg.
+ */
+function surveyRunHead(projectDir: string): RunHeadPin | null {
+  const target = resolve(projectDir);
+  if (gitCommonDirFor(target) === null) return null;
+  const pin: RunHeadPin = {};
+  const head = runGit(["-C", target, "rev-parse", "HEAD"]);
+  if (head.spawnErrorCode === "ENOENT") return null;
+  if (head.spawnErrorCode !== undefined || head.signal !== null) {
+    fail("io", `git rev-parse HEAD failed in ${boundedEcho(target)}: ${boundedEcho(head.stderr.trim())}`);
+  }
+  if (head.status === 0) {
+    const sha = gitFirstLine(head).toLowerCase();
+    if (GIT_SHA_PATTERN.test(sha)) pin.headSha = sha;
+  }
+  const branchResult = runGit(["-C", target, "branch", "--show-current"]);
+  if (branchResult.spawnErrorCode === "ENOENT") return null;
+  if (branchResult.spawnErrorCode !== undefined || branchResult.signal !== null) {
+    fail("io", `git branch --show-current failed in ${boundedEcho(target)}: ${boundedEcho(branchResult.stderr.trim())}`);
+  }
+  if (branchResult.status === 0) {
+    const branch = gitFirstLine(branchResult);
+    if (branch !== "") pin.branch = branch;
+  }
+  const statusResult = runGit(["-C", target, "status", "--porcelain"]);
+  if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
+    fail(
+      "io",
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}): ${boundedEcho(statusResult.stderr.trim())}`,
+    );
+  }
+  pin.dirty = statusResult.stdout.trim() !== "";
+  return pin;
+}
+
+/**
+ * Locked `run.json` read-modify-write under the board lock (Tier 3A
+ * pattern): the mutator sees the parsed record and returns its
+ * replacement; the write is atomic and ownership re-verified first.
+ */
+function mutateRunRecord(dir: string, mutator: (record: RunRecord) => RunRecord): RunRecord {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    const current = parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
+    const updated = mutator(current);
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(join(dir, "run.json"), updated);
+    return updated;
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+/**
+ * Pin the run's HEAD/branch/dirty into `run.json` (#186, Tier 3B): surveys
+ * the run record's `projectDir` with git argv and persists the result
+ * atomically under the board lock. A non-repo project returns `{}` and
+ * writes nothing (fields stay absent); an unborn HEAD leaves `headSha`
+ * absent while branch/dirty still pin. Read the pin back via
+ * {@link loadRun}.
+ */
+export function pinRunHead(runDir: string, options?: StoreOptions): RunHeadPin {
+  const dir = assertContainedRunDir(runDir, options);
+  const handle = loadRun(dir, options);
+  const survey = surveyRunHead(handle.projectDir);
+  if (survey === null) return {};
+  mutateRunRecord(dir, (record) => {
+    const updated: RunRecord = { ...record };
+    if (survey.headSha !== undefined) updated.headSha = survey.headSha;
+    else delete updated.headSha;
+    if (survey.branch !== undefined) updated.branch = survey.branch;
+    else delete updated.branch;
+    if (survey.dirty !== undefined) updated.dirty = survey.dirty;
+    else delete updated.dirty;
+    return updated;
+  });
+  return survey;
 }
 
 /**
@@ -887,42 +1185,62 @@ export interface RunListing {
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(canonicalProject);
-  const projectStore = join(base, "opencode", "teamwork", key);
-  assertNoSymlinkComponents(base, projectStore);
-  let entries;
-  try {
-    entries = readdirSync(projectStore, { withFileTypes: true });
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return { runs: [], corrupt: [] };
-    fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
-  }
+  // Tier 3B dual-read (#183): enumerate the v2 store first, then the legacy
+  // v1 store when its key differs (identical keys are enumerated once).
+  // Collision rule (deterministic): when the same runId exists in both
+  // stores, the v2 entry wins and the v1 copy surfaces as a corrupt entry
+  // with code "duplicate_store" — never silently dropped, never double-
+  // listed as a run.
+  const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
   const corrupt: CorruptRun[] = [];
-  for (const entry of entries) {
-    if (!isValidRunId(entry.name)) continue;
-    const candidate = join(projectStore, entry.name);
-    if (entry.isSymbolicLink()) {
-      corrupt.push({
-        runDir: candidate,
-        runId: entry.name,
-        code: "symlink",
-        error: `refusing symlinked run entry: ${candidate}`,
-      });
-      continue;
-    }
-    if (!entry.isDirectory()) continue;
+  const seenRunIds = new Set<string>();
+  for (let storeIndex = 0; storeIndex < keys.length; storeIndex += 1) {
+    const key = keys[storeIndex] as string;
+    const projectStore = join(base, "opencode", "teamwork", key);
+    assertNoSymlinkComponents(base, projectStore);
+    let entries;
     try {
-      runs.push(loadRun(candidate, options));
+      entries = readdirSync(projectStore, { withFileTypes: true });
     } catch (error) {
-      // Per-entry isolation (#172): any RunError loading this one run
-      // (invalid_json, not_found, symlink run.json, containment, io)
-      // becomes a corrupt entry; only unexpected non-RunError throws escape.
-      if (error instanceof RunError) {
-        corrupt.push({ runDir: candidate, runId: entry.name, code: error.code, error: error.message });
+      if (errorCode(error) === "ENOENT") continue;
+      fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
+    }
+    for (const entry of entries) {
+      if (!isValidRunId(entry.name)) continue;
+      const candidate = join(projectStore, entry.name);
+      if (storeIndex > 0 && seenRunIds.has(entry.name)) {
+        corrupt.push({
+          runDir: candidate,
+          runId: entry.name,
+          code: "duplicate_store",
+          error: `duplicate runId in legacy v1 store (${boundedEcho(candidate)}); v2 entry wins`,
+        });
         continue;
       }
-      throw error;
+      seenRunIds.add(entry.name);
+      if (entry.isSymbolicLink()) {
+        corrupt.push({
+          runDir: candidate,
+          runId: entry.name,
+          code: "symlink",
+          error: `refusing symlinked run entry: ${candidate}`,
+        });
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      try {
+        runs.push(loadRun(candidate, options));
+      } catch (error) {
+        // Per-entry isolation (#172): any RunError loading this one run
+        // (invalid_json, not_found, symlink run.json, containment, io)
+        // becomes a corrupt entry; only unexpected non-RunError throws escape.
+        if (error instanceof RunError) {
+          corrupt.push({ runDir: candidate, runId: entry.name, code: error.code, error: error.message });
+          continue;
+        }
+        throw error;
+      }
     }
   }
   runs.sort((a, b) => {
@@ -3014,6 +3332,513 @@ export function undeliveredFor(
     mentionsOnly: derived.mentionsOnly,
     subscribedChannels: derived.subscribedChannels,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Member workspaces (Tier 3B, §3.2): inherit/share/branch + landed tracking
+// ---------------------------------------------------------------------------
+//
+// Mechanism is argv git only (design §Q4b/R3: `ctx.worktree.remove` shape is
+// unproven, so the proven `git worktree remove` argv path is binding; the
+// plugin's `ctx.session.create({location})` distinct-dir binding (R2) and
+// projectID stability (R9) belong to Tier 3C/3D1, not to this core layer).
+// Workspace root inside the project: `<project>/.teamwork-workspaces/
+// <runId>/<member>/` (R8 integrator decision). The root is git-excluded via
+// `<gitCommonDir>/info/exclude` — never a tracked `.gitignore` edit — and
+// that exclusion is HYGIENE ONLY (untracked-noise suppression): a failed
+// exclude write must NOT fail workspace creation (integrator decision), so
+// {@link ensureWorkspaceExclude} reports success boolean and callers ignore
+// it. Isolation correctness never depends on the exclude entry.
+//
+// Git failures fail closed as RunError("io", bounded message) with NO
+// member-record update. When a git op partially created the workspace dir,
+// a best-effort contained cleanup (worktree remove/prune, then a contained
+// rm verified against the exact expected parent+basename) runs before the
+// error propagates; a pre-existing wsDir is never cleanup-deleted.
+
+/** Options for the workspace operations (store options plus the `now` clock). */
+export type WorkspaceOptions = MembersOptions;
+
+const WORKSPACE_EXCLUDE_LINE = ".teamwork-workspaces/";
+
+function failGitIo(action: string, result: GitRunResult): never {
+  const detail =
+    result.spawnErrorCode === "ENOENT"
+      ? "git binary not found (ENOENT)"
+      : result.spawnErrorCode === "ETIMEDOUT"
+        ? "git timed out"
+        : result.spawnErrorCode !== undefined
+          ? `git spawn failed (${result.spawnErrorCode})`
+          : result.signal !== null
+            ? `git terminated by signal ${result.signal}`
+            : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+  return fail("io", `${action}: ${detail}`);
+}
+
+function gitOk(result: GitRunResult): boolean {
+  return result.spawnErrorCode === undefined && result.signal === null && result.status === 0;
+}
+
+/**
+ * Best-effort `.teamwork-workspaces/` entry in `<gitCommonDir>/info/exclude`
+ * (integrator decision: exclude via info/exclude, NOT tracked .gitignore
+ * edits). Idempotent; symlinked info dir/exclude file are refused rather
+ * than followed; the append itself is `O_NOFOLLOW`. Returns whether the
+ * entry is in place — callers must not fail workspace creation on `false`
+ * (see the section header: hygiene, not correctness).
+ */
+function ensureWorkspaceExclude(canonicalProject: string): boolean {
+  try {
+    const common = gitCommonDirFor(canonicalProject);
+    if (common === null) return false;
+    const infoDir = join(common, "info");
+    let infoStats;
+    try {
+      infoStats = lstatSync(infoDir);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") return false;
+      mkdirSync(infoDir, { recursive: true });
+      infoStats = lstatSync(infoDir);
+    }
+    if (infoStats.isSymbolicLink() || !infoStats.isDirectory()) return false;
+    const excludePath = join(infoDir, "exclude");
+    let content = "";
+    try {
+      content = readTextNoFollow(excludePath);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        content = "";
+      } else {
+        return false;
+      }
+    }
+    if (content.split("\n").some((line) => line.trim() === WORKSPACE_EXCLUDE_LINE)) return true;
+    const prefix = content === "" || content.endsWith("\n") ? "" : "\n";
+    const fd = openSync(
+      excludePath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    try {
+      writeAllSync(fd, Buffer.from(`${prefix}${WORKSPACE_EXCLUDE_LINE}\n`, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch {
+    // Hygiene-only failure (see section header): never fail creation on it.
+    return false;
+  }
+}
+
+function chmodDirBestEffort(dir: string): boolean {
+  try {
+    chmodSync(dir, DIR_MODE);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Contained removal of a workspace dir: the lexical parent must be exactly
+ * `expectedParent` and the basename exactly `memberName` before anything is
+ * deleted; a symlink top component is unlinked, never followed into its
+ * target. Returns false (deleting nothing) on any mismatch/failure.
+ */
+function removeWorkspaceDirIfContained(
+  wsDir: string,
+  expectedParent: string,
+  memberName: string,
+): boolean {
+  try {
+    const resolved = resolve(wsDir);
+    if (dirname(resolved) !== expectedParent || basename(resolved) !== memberName) return false;
+    let stats;
+    try {
+      stats = lstatSync(resolved);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return true;
+      return false;
+    }
+    if (stats.isSymbolicLink()) {
+      rmSync(resolved, { force: true });
+      return true;
+    }
+    const canonical = canonicalIfExists(resolved);
+    if (dirname(canonical) !== expectedParent || basename(canonical) !== memberName) return false;
+    rmSync(resolved, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Best-effort cleanup of a wsDir a failed git op partially created (only
+ * when the dir did not exist before the op). The original git failure is
+ * what propagates; cleanup success/failure never masks it.
+ */
+function cleanupPartialWorkspace(
+  canonicalProject: string,
+  wsDir: string,
+  expectedParent: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  existedBefore: boolean,
+): boolean {
+  if (existedBefore) return false;
+  try {
+    if (mode === "share") {
+      runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
+      removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+      runGit(["-C", canonicalProject, "worktree", "prune"]);
+      return true;
+    }
+    return removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+  } catch {
+    return false;
+  }
+}
+
+function runIdFromRunDir(dir: string): string {
+  const runId = parseRunDirSegments(dir).at(-1);
+  if (runId === undefined) {
+    return fail("containment", `runDir has no runId segment: ${boundedEcho(dir)}`);
+  }
+  return runId;
+}
+
+/**
+ * Verify a stored workspace path against the exact
+ * `<project>/.teamwork-workspaces/<runId>/<member>` shape (segment-exact
+ * after canonicalization). Refreshed/removed workspaces must satisfy this
+ * before any git op or deletion runs against the path — a tampered
+ * `members.json` path outside the root fails `invalid_member`.
+ */
+function storedWorkspacePath(member: MemberRecord, runId: string): string {
+  const stored = member.workspace.path;
+  if (stored === undefined) {
+    return failInvalidMember(`member ${member.name} has no workspace path`);
+  }
+  if (!isAbsolute(stored)) {
+    return failInvalidMember(
+      `member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`,
+    );
+  }
+  const canonical = canonicalIfExists(stored);
+  const parts = canonical.split(sep).filter((part) => part !== "");
+  if (parts.at(-1) !== member.name || parts.at(-2) !== runId || parts.at(-3) !== ".teamwork-workspaces") {
+    return failInvalidMember(
+      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  return canonical;
+}
+
+function porcelainDirty(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "status", "--porcelain"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.trim() !== "";
+}
+
+function gitHeadSha(cwd: string, action: string): string {
+  const result = runGit(["-C", cwd, "rev-parse", "HEAD"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  const sha = gitFirstLine(result).toLowerCase();
+  if (!GIT_SHA_PATTERN.test(sha)) {
+    return fail("io", `${action}: unexpected HEAD output: ${boundedEcho(gitFirstLine(result))}`);
+  }
+  return sha;
+}
+
+/**
+ * Replace a member's whole workspace record under the board lock. Used by
+ * removal to CLEAR fields (`{mode}` only): `updateMember`'s workspace
+ * patch merges present fields and cannot clear path/branch/etc., so
+ * removal needs this wholesale replacement. Unlike `updateMember` it also
+ * applies to killed members — post-kill workspace cleanup (Tier 3D1's
+ * kill protocol) must be able to clear the record of a tombstoned member.
+ */
+function replaceMemberWorkspace(
+  dir: string,
+  memberName: string,
+  workspace: MemberWorkspace,
+  options?: WorkspaceOptions,
+): MemberRecord {
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, memberName)] as MemberRecord;
+    member.workspace = { ...workspace };
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Create (or idempotently return) a member's workspace (§3.2):
+ * - `inherit`: no git; records `{mode, path: <canonical project>}`.
+ * - `share`: `git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD`
+ *   in the project; `baseHead` is the new worktree's HEAD and `dirtyAtAdd`
+ *   the project's porcelain state surveyed BEFORE the add.
+ * - `branch`: `git clone --shared <project> <wsDir>`, then
+ *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
+ *
+ * The member must exist and be live; `projectDir` is canonicalized with
+ * {@link canonicalProjectDir} semantics (missing dir fails `not_found`).
+ * Idempotence: a member already holding a workspace path returns it
+ * unchanged when mode+path match this request, and fails `invalid_member`
+ * otherwise. Git failures fail closed (`io`) with no record update and a
+ * best-effort cleanup of any partially created wsDir.
+ */
+export function createMemberWorkspace(
+  runDir: string,
+  projectDir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const runId = runIdFromRunDir(dir);
+  const member = getMember(dir, memberName, options);
+  if (typeof mode !== "string" || !(WORKSPACE_MODES as readonly string[]).includes(mode)) {
+    return failInvalidMember(`invalid workspace mode: ${boundedEcho(mode)}`);
+  }
+  if (member.state === "killed") {
+    return failInvalidMember(`cannot create a workspace for killed member: ${member.name}`);
+  }
+  const canonicalProject = canonicalProjectDir(projectDir);
+  const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  const expectedPath =
+    mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
+  const existingPath = member.workspace.path;
+  if (existingPath !== undefined) {
+    if (member.workspace.mode === mode && existingPath === expectedPath) {
+      return { ...member.workspace };
+    }
+    return failInvalidMember(
+      `member ${member.name} already has a workspace (mode ${member.workspace.mode}); refusing different mode/path`,
+    );
+  }
+  if (mode === "inherit") {
+    const updated = updateMember(
+      dir,
+      member.name,
+      { workspace: { mode, path: canonicalProject } },
+      options,
+    );
+    return { ...updated.workspace };
+  }
+
+  const wsDir = expectedPath;
+  // Containment re-verified before ANY git op: no symlinked component below
+  // the project, and the canonical wsDir is exactly the expected path.
+  assertNoSymlinkComponents(canonicalProject, wsDir);
+  if (canonicalIfExists(wsDir) !== wsDir) {
+    return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
+  }
+  // Hygiene exclude before the dirty survey so the workspace root itself
+  // never counts as project dirt. Non-fatal by integrator decision.
+  ensureWorkspaceExclude(canonicalProject);
+  const dirtyAtAdd = porcelainDirty(
+    canonicalProject,
+    `cannot survey project status before creating workspace for member ${member.name}`,
+  );
+  const existedBefore = pathExistsLstat(wsDir);
+  try {
+    assertNoSymlinkComponents(canonicalProject, wsRootParent);
+    mkdirSync(wsRootParent, { recursive: true, mode: DIR_MODE });
+    assertNoSymlinkComponents(canonicalProject, wsRootParent);
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot create workspace parent ${wsRootParent}: ${errorMessage(error)}`);
+  }
+  if (canonicalIfExists(wsDir) !== wsDir) {
+    return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
+  }
+
+  const branch = `teamwork/${runId}/${member.name}`;
+  if (mode === "share") {
+    const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+    if (!gitOk(result)) {
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+    }
+  } else {
+    const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
+    if (!gitOk(cloneResult)) {
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      return failGitIo(`cannot clone branch workspace for member ${member.name}`, cloneResult);
+    }
+    const checkoutResult = runGit(["-C", wsDir, "checkout", "-b", branch]);
+    if (!gitOk(checkoutResult)) {
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      return failGitIo(`cannot create branch workspace for member ${member.name}`, checkoutResult);
+    }
+  }
+
+  let baseHead: string;
+  try {
+    baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+  } catch (error) {
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+    throw error;
+  }
+  chmodDirBestEffort(wsDir);
+  // Hygiene exclude again after success (idempotent; still non-fatal).
+  ensureWorkspaceExclude(canonicalProject);
+  try {
+    const updated = updateMember(
+      dir,
+      member.name,
+      {
+        workspace: {
+          mode,
+          path: wsDir,
+          branch,
+          baseHead,
+          dirtyAtAdd,
+          commitsAhead: 0,
+          landed: false,
+        },
+      },
+      options,
+    );
+    return { ...updated.workspace };
+  } catch (error) {
+    // The workspace exists on disk but must not half-register: clean it up
+    // best-effort and propagate the persistence failure unchanged.
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+    throw error;
+  }
+}
+
+/**
+ * Refresh a share/branch workspace's `commitsAhead` (§3.2):
+ * `git rev-list --count <baseHead>..HEAD` inside the workspace (an absent
+ * `baseHead` refreshes to 0; a recorded-but-unreachable baseHead fails
+ * `io`). Persists via `updateMember` and returns the workspace record.
+ * `inherit` returns the record unchanged. The stored path is shape-checked
+ * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
+ */
+export function refreshMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  if (member.workspace.mode === "inherit") return { ...member.workspace };
+  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir));
+  let commitsAhead = 0;
+  const baseHead = member.workspace.baseHead;
+  if (baseHead !== undefined) {
+    if (!GIT_SHA_PATTERN.test(baseHead)) {
+      return failInvalidMember(
+        `member ${member.name} workspace baseHead is not a git sha: ${boundedEcho(baseHead)}`,
+      );
+    }
+    const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+    if (!gitOk(result)) {
+      return failGitIo(`cannot refresh workspace for member ${member.name}`, result);
+    }
+    const text = gitFirstLine(result);
+    if (!/^[0-9]+$/.test(text)) {
+      return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
+    }
+    commitsAhead = Number(text);
+  }
+  const updated = updateMember(
+    dir,
+    member.name,
+    { workspace: { ...member.workspace, commitsAhead } },
+    options,
+  );
+  return { ...updated.workspace };
+}
+
+/**
+ * Land check (§3.2): refreshes `commitsAhead`, then
+ * `landed := (workspace.landed === true) || commitsAhead === 0`. Persists
+ * only the refreshed `commitsAhead` (never the landed flag — explicit
+ * landing is {@link markWorkspaceLanded}, asserted by the coordinator
+ * after cherry-pick/merge back).
+ */
+export function landMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): { landed: boolean; commitsAhead: number } {
+  const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  const commitsAhead = refreshed.commitsAhead ?? 0;
+  return { landed: refreshed.landed === true || commitsAhead === 0, commitsAhead };
+}
+
+/**
+ * Mark a workspace landed (coordinator asserts this after cherry-pick /
+ * merge back) and refresh `commitsAhead`. Returns the workspace record.
+ */
+export function markWorkspaceLanded(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  const updated = updateMember(
+    runDir,
+    memberName,
+    { workspace: { ...refreshed, landed: true } },
+    options,
+  );
+  return { ...updated.workspace };
+}
+
+/**
+ * Remove a member workspace (§3.2): `inherit` is a no-op success with NO
+ * record change. `share` runs `git worktree remove --force` (argv) plus a
+ * contained leftover rm and `worktree prune`; `branch` removes the clone
+ * dir with a contained recursive rm. The stored path is tamper-checked
+ * first: its canonical parent must equal the expected
+ * `<project>/.teamwork-workspaces/<runId>` exactly (project derived from
+ * `loadRun(runDir).projectDir`, canonicalized) and its basename must be
+ * the member name, else `invalid_member` and nothing is deleted. After
+ * removal the record is cleared to `{mode}` only (wholesale replacement —
+ * see {@link replaceMemberWorkspace}).
+ */
+export function removeMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  if (member.workspace.mode === "inherit") return;
+  const stored = member.workspace.path;
+  if (stored === undefined) {
+    failInvalidMember(`member ${member.name} has no workspace path to remove`);
+  }
+  if (!isAbsolute(stored)) {
+    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
+  }
+  const runId = runIdFromRunDir(dir);
+  const handle = loadRun(dir, options);
+  const canonicalProject = canonicalProjectDir(handle.projectDir);
+  const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  const canonicalStored = canonicalIfExists(stored);
+  if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
+    failInvalidMember(
+      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  assertNoSymlinkComponents(canonicalProject, canonicalStored);
+  if (member.workspace.mode === "share") {
+    runGit(["-C", canonicalProject, "worktree", "remove", "--force", canonicalStored]);
+    removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    runGit(["-C", canonicalProject, "worktree", "prune"]);
+  } else {
+    removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+  }
+  replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
 }
 
 // ---------------------------------------------------------------------------

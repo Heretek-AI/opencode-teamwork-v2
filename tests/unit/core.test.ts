@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -28,23 +32,30 @@ import {
   boardLockStatus,
   channelsFromText,
   createChannel,
+  createMemberWorkspace,
   createRun,
   doneMessage,
   getMember,
+  gitCommonDirFor,
   isValidRunId,
+  landMemberWorkspace,
   listMembers,
   listRuns,
   listRunsDetailed,
   loadMembers,
   loadRun,
   markMemberKilled,
+  markWorkspaceLanded,
   memberBySession,
   mentionsFromText,
   messagesFor,
+  pinRunHead,
   projectKeyForProjectDir,
   readBoard,
   readBoardForMember,
   recoverStaleBoardLock,
+  refreshMemberWorkspace,
+  removeMemberWorkspace,
   resolveRunDir,
   subscribeMember,
   undeliveredFor,
@@ -152,6 +163,49 @@ function rec(value: unknown): Record<string, unknown> {
 
 function items(value: unknown): Array<Record<string, unknown>> {
   return value as Array<Record<string, unknown>>;
+}
+
+/** Run a git argv array in `cwd`, failing the test on any non-zero exit. */
+function git(cwd: string, args: readonly string[]): string {
+  const result = spawnSync("git", [...args], { cwd, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd} (exit ${String(result.status)}): ${String(result.stderr)}`);
+  }
+  return typeof result.stdout === "string" ? result.stdout.trim() : "";
+}
+
+const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
+
+/** Temp git repo with one committed file on branch `main` (Tier 3B). */
+function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
+  const { root, xdg, project } = makeTemp();
+  git(project, ["init", "-q", "-b", "main", "."]);
+  writeFileSync(join(project, "file.txt"), "line1\n");
+  git(project, ["add", "file.txt"]);
+  git(project, [...GIT_ID, "commit", "-qm", "init"]);
+  return { root, xdg, project, head: git(project, ["rev-parse", "HEAD"]) };
+}
+
+function commitFile(dir: string, file: string, content: string, message: string): string {
+  writeFileSync(join(dir, file), content);
+  git(dir, ["add", file]);
+  git(dir, [...GIT_ID, "commit", "-qm", message]);
+  return git(dir, ["rev-parse", "HEAD"]);
+}
+
+/**
+ * Pre-3B (v1) project-key derivation, replicated from the pre-change code:
+ * slugify the canonical checkout path, truncate, append 8 hex of sha256.
+ */
+function legacyProjectKey(projectDir: string): string {
+  const canonical = realpathSync(projectDir);
+  const slugRaw = trimHyphens(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+  const slug = trimHyphens((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
+  return `${slug}-${createHash("sha256").update(canonical).digest("hex").slice(0, 8)}`;
+}
+
+function trimHyphens(value: string): string {
+  return value.replace(/^-+/, "").replace(/-+$/, "");
 }
 
 describe("core scaffold", () => {
@@ -1830,5 +1884,281 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expect(loaded.channels.map((channel) => channel.name)).toEqual(["main", "dev"]);
     expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
     expect(memberBySession(run.runDir, "ses-beta", opts)?.name).toBe("beta");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3B: gitCommonDirFor + projectKey v2 dual-read (#183), run HEAD pin
+// (#186), member workspaces share/branch/inherit (#177/#191)
+// ---------------------------------------------------------------------------
+
+describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  test("main checkout, linked worktree and subdir share one common dir and one key", () => {
+    const { root, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const subdir = join(project, "sub");
+    mkdirSync(subdir, { recursive: true });
+    const common = join(realpathSync(project), ".git");
+    expect(gitCommonDirFor(project)).toBe(common);
+    expect(gitCommonDirFor(linked)).toBe(common);
+    expect(gitCommonDirFor(subdir)).toBe(common);
+    expect(projectKeyForProjectDir(linked)).toBe(projectKeyForProjectDir(project));
+    expect(projectKeyForProjectDir(subdir)).toBe(projectKeyForProjectDir(project));
+    // Main checkout keeps its v1 key (common-dir parent IS the main path).
+    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    expect(gitCommonDirFor(join(root, "nope"))).toBeNull();
+    expect(gitCommonDirFor(join(project, "file.txt"))).toBeNull();
+  });
+
+  test("non-repo project key is unchanged (v1 == v2) and carries no pin fields", () => {
+    const { xdg, project } = makeTemp();
+    expect(gitCommonDirFor(project)).toBeNull();
+    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    const run = createRun(project, { dataDir: xdg, runId: "run-plain" });
+    expect(run.runDir).toBe(
+      join(xdg, "opencode", "teamwork", legacyProjectKey(project), "run-plain"),
+    );
+    expect(run.headSha).toBeUndefined();
+    expect(run.branch).toBeUndefined();
+    expect(run.dirty).toBeUndefined();
+    const onDisk = rec(JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as unknown);
+    expect(Object.keys(onDisk).sort()).toEqual(["createdAt", "projectDir", "runId"]);
+  });
+
+  test("runs created in main are found from a linked worktree and vice versa", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const fromMain = createRun(project, { dataDir: xdg, runId: "run-main" });
+    expect(listRunsDetailed(linked, { dataDir: xdg }).runs.map((r) => r.runId)).toEqual(["run-main"]);
+    expect(resolveRunDir(linked, "run-main", { dataDir: xdg })).toBe(fromMain.runDir);
+    const fromLinked = createRun(linked, { dataDir: xdg, runId: "run-linked" });
+    expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId).sort()).toEqual([
+      "run-linked",
+      "run-main",
+    ]);
+    expect(resolveRunDir(project, "run-linked", { dataDir: xdg })).toBe(fromLinked.runDir);
+  });
+
+  test("legacy v1 store is dual-read on listing and resolveRunDir", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(linked, { dataDir: xdg, runId: "run-legacy" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    const moved = join(v1Store, "run-legacy");
+    renameSync(run.runDir, moved);
+    expect(listRunsDetailed(linked, { dataDir: xdg }).runs.map((r) => r.runDir)).toEqual([moved]);
+    expect(resolveRunDir(linked, "run-legacy", { dataDir: xdg })).toBe(moved);
+    expect(loadRun(moved, { dataDir: xdg }).runId).toBe("run-legacy");
+  });
+
+  test("same runId in v1 and v2 stores: v2 wins, v1 surfaces as duplicate_store corrupt", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(project, { dataDir: xdg, runId: "run-dup" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    cpSync(run.runDir, join(v1Store, "run-dup"), { recursive: true });
+    const listing = listRunsDetailed(linked, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-dup"]);
+    expect(listing.runs[0]?.runDir).toBe(run.runDir);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-dup", code: "duplicate_store" });
+  });
+});
+
+describe("Tier 3B run HEAD pin (#186)", () => {
+  test("createRun pins head/branch/clean; re-pin sees dirty then detached", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-pin" });
+    expect(run.headSha).toBe(head);
+    expect(run.branch).toBe("main");
+    expect(run.dirty).toBe(false);
+    expect(loadRun(run.runDir, { dataDir: xdg })).toMatchObject({
+      headSha: head,
+      branch: "main",
+      dirty: false,
+    });
+    writeFileSync(join(project, "file.txt"), "dirty\n");
+    expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({
+      headSha: head,
+      branch: "main",
+      dirty: true,
+    });
+    expect(loadRun(run.runDir, { dataDir: xdg }).dirty).toBe(true);
+    const head2 = commitFile(project, "file.txt", "committed\n", "second");
+    git(project, ["checkout", "-q", "--detach", "HEAD"]);
+    const detached = pinRunHead(run.runDir, { dataDir: xdg });
+    expect(detached.headSha).toBe(head2);
+    expect(detached.branch).toBeUndefined();
+    expect(detached.dirty).toBe(false);
+    expect(loadRun(run.runDir, { dataDir: xdg }).branch).toBeUndefined();
+  });
+
+  test("unborn HEAD pins branch/dirty without headSha; non-repo pins nothing", () => {
+    const { root, xdg, project } = makeTemp();
+    git(project, ["init", "-q", "-b", "main", "."]);
+    const unborn = createRun(project, { dataDir: xdg, runId: "run-unborn" });
+    expect(unborn.headSha).toBeUndefined();
+    expect(unborn.branch).toBe("main");
+    expect(unborn.dirty).toBe(false);
+    expect(pinRunHead(unborn.runDir, { dataDir: xdg })).toEqual({ branch: "main", dirty: false });
+    mkdirSync(join(root, "plain"), { recursive: true });
+    const plain = createRun(join(root, "plain"), { dataDir: xdg, runId: "run-plain2" });
+    expect(pinRunHead(plain.runDir, { dataDir: xdg })).toEqual({});
+    expect(loadRun(plain.runDir, { dataDir: xdg }).headSha).toBeUndefined();
+  });
+
+  test("present-but-wrong-type pin fields are invalid_json", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-badpin" });
+    const path = join(run.runDir, "run.json");
+    const parsed = rec(JSON.parse(readFileSync(path, "utf8")) as unknown);
+    parsed["dirty"] = "yes";
+    writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
+});
+
+describe("Tier 3B member workspaces (#177/#191)", () => {
+  test("share: own worktree branch, commitsAhead lifecycle, landed marking, exclude entry", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-share" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-share", "alice");
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(ws).toMatchObject({
+      mode: "share",
+      path: wsPath,
+      branch: "teamwork/run-share/alice",
+      baseHead: head,
+      dirtyAtAdd: false,
+      commitsAhead: 0,
+      landed: false,
+    });
+    expect(existsSync(join(wsPath as string, "file.txt"))).toBe(true);
+    expect(git(wsPath as string, ["branch", "--show-current"])).toBe("teamwork/run-share/alice");
+    expect(gitCommonDirFor(wsPath as string)).toBe(gitCommonDirFor(project));
+    expect(readFileSync(join(project, ".git", "info", "exclude"), "utf8")).toContain(
+      ".teamwork-workspaces/",
+    );
+    // Verifier-visible binding (#191): the member record carries the path.
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBe(wsPath);
+    // Idempotence: same mode+path returns the existing record; a different
+    // mode refuses.
+    expect(createMemberWorkspace(run.runDir, project, "alice", "share", opts)).toEqual(ws);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "alice", "inherit", opts), "invalid_member");
+
+    commitFile(wsPath as string, "file.txt", "line2\n", "alice work");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+    expect(getMember(run.runDir, "alice", opts).workspace.landed).toBe(false);
+    expect(markWorkspaceLanded(run.runDir, "alice", opts)).toMatchObject({
+      landed: true,
+      commitsAhead: 1,
+    });
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: true, commitsAhead: 1 });
+  });
+
+  test("branch: isolated clone, dirtyAtAdd surveyed on the source, commits stay out of main", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-branch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "bob" }, opts);
+    writeFileSync(join(project, "file.txt"), "dirty main\n");
+    const ws = createMemberWorkspace(run.runDir, project, "bob", "branch", opts);
+    expect(ws).toMatchObject({
+      mode: "branch",
+      branch: "teamwork/run-branch/bob",
+      baseHead: head,
+      dirtyAtAdd: true,
+      commitsAhead: 0,
+      landed: false,
+    });
+    const wsPath = ws.path as string;
+    expect(statSync(join(wsPath, ".git")).isDirectory()).toBe(true);
+    expect(gitCommonDirFor(wsPath)).not.toBe(gitCommonDirFor(project));
+    expect(git(wsPath, ["branch", "--show-current"])).toBe("teamwork/run-branch/bob");
+    expect(readFileSync(join(wsPath, "file.txt"), "utf8")).toBe("line1\n");
+    git(project, ["checkout", "-q", "--", "file.txt"]);
+    commitFile(wsPath, "file.txt", "branch work\n", "bob work");
+    expect(readFileSync(join(project, "file.txt"), "utf8")).toBe("line1\n");
+    expect(refreshMemberWorkspace(run.runDir, "bob", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "bob", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+
+  test("inherit: no git, refresh/land trivial, remove is a record-preserving no-op", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-inherit" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "carol" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "carol", "inherit", opts);
+    expect(ws).toEqual({ mode: "inherit", path: realpathSync(project) });
+    expect(refreshMemberWorkspace(run.runDir, "carol", opts)).toEqual(ws);
+    expect(landMemberWorkspace(run.runDir, "carol", opts)).toEqual({ landed: true, commitsAhead: 0 });
+    const before = getMember(run.runDir, "carol", opts).workspace;
+    removeMemberWorkspace(run.runDir, "carol", opts);
+    expect(getMember(run.runDir, "carol", opts).workspace).toEqual(before);
+    expect(existsSync(project)).toBe(true);
+  });
+
+  test("remove share: worktree gone from git worktree list and record cleared to {mode}", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmshare" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "dave" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "dave", "share", opts);
+    const wsPath = ws.path as string;
+    removeMemberWorkspace(run.runDir, "dave", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(git(project, ["worktree", "list", "--porcelain"])).not.toContain(wsPath);
+    expect(getMember(run.runDir, "dave", opts).workspace).toEqual({ mode: "share" });
+  });
+
+  test("remove branch: clone dir deleted and record cleared to {mode}", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "erin" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "erin", "branch", opts);
+    const wsPath = ws.path as string;
+    removeMemberWorkspace(run.runDir, "erin", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "erin", opts).workspace).toEqual({ mode: "branch" });
+  });
+
+  test("tampered stored workspace path is refused before any git op or deletion", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tamper" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "frank" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "frank", "share", opts);
+    const wsPath = ws.path as string;
+    const membersPath = join(run.runDir, "members.json");
+    const parsed = rec(JSON.parse(readFileSync(membersPath, "utf8")) as unknown);
+    const member = items(parsed["members"])[0] as Record<string, unknown>;
+    const workspace = rec(member["workspace"]);
+    workspace["path"] = join(root, "evil", "frank");
+    writeFileSync(membersPath, `${JSON.stringify(parsed, null, 2)}\n`);
+    expectCode(() => refreshMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
+    expectCode(() => removeMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
+    expect(existsSync(wsPath)).toBe(true);
+  });
+
+  test("share in a non-repo fails io with no record update; unknown member fails invalid_member", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-norepo" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "alice", "share", opts), "io");
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "inherit" });
+    expect(existsSync(join(project, ".teamwork-workspaces"))).toBe(false);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "ghost", "share", opts), "invalid_member");
+    expectCode(() => refreshMemberWorkspace(run.runDir, "ghost", opts), "invalid_member");
   });
 });
