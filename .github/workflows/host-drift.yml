@@ -38,7 +38,7 @@ jobs:
     outputs:
       outcome: ${{ steps.record.outputs.outcome }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
 
@@ -229,10 +229,15 @@ jobs:
           } > "$body_file"
           # Dedupe: title search is a candidate filter only — select an
           # existing issue ONLY if its body carries our marker, so an
-          # unrelated similarly-titled issue is never hijacked.
+          # unrelated similarly-titled issue is never hijacked. The list
+          # capture is a checked assignment (a `for ... $(...)` substitution
+          # silently swallows failures under `set -e`), and any view
+          # failure aborts rather than risking a duplicate create.
           existing=""
-          for num in $(gh issue list --repo "$repo" --state open --search "in:title $title" --json number --jq '.[].number'); do
-            if gh issue view "$num" --repo "$repo" --json body --jq .body | grep -q "<!-- $marker -->"; then
+          candidates="$(gh issue list --repo "$repo" --state open --search "in:title $title" --json number --jq '.[].number')"
+          for num in $candidates; do
+            body="$(gh issue view "$num" --repo "$repo" --json body --jq .body)"
+            if printf '%s' "$body" | grep -q "<!-- $marker -->"; then
               existing="$num"
               break
             fi
