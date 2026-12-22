@@ -73,11 +73,16 @@
  * (`ctx.tool.execute.before`, `ctx.hook("evaluate"|"execute.before")`), each
  * isolated so one registrar failure cannot break `setup` (but is loud via
  * the guarded `[teamwork] WARN` signal, #169). The returned `hooks` record
- * keeps the long-name keys for compatibility. Deny here is a best-effort
- * mutation (`effect: "deny"` / `denied: true`) on the event object, read
- * back to verify it took effect; whether the live host honours that
- * mutation is unverified (GROUND_TRUTH §9: deny mutation not exercised in
- * the spike) — see `markDenied`. `board_post` authorship fails closed on
+ * keeps the long-name keys for compatibility. Deny here mutates
+ * (`effect: "deny"` / `denied: true`) the event object, read back to verify
+ * it took effect — see `markDenied`. Live-host verdict (2026-12-22 Tier B1
+ * probe, GROUND_TRUTH §9, v2.6.6): the `permission.evaluate` mutation IS
+ * honoured (narrator shell permission-rejected under allow-all
+ * frontmatter; worker-identity control executed), but the
+ * `tool.execute.before` mutation was observed NOT blocking custom-tool
+ * execution in the same probe (the tool body ran and its own gate denied)
+ * — execute.before denies are defence-in-depth, and the tool-body gates
+ * are the enforcement on that surface. `board_post` authorship fails closed on
  * unknown/object/sharded agent identities (#168), and subagent-spawn tools
  * are denied for swarm subagent-role agents (worker/narrator/monitor/
  * verifier, #243). Coordinator and primary/default sessions may spawn —
@@ -2986,17 +2991,22 @@ function eventIsNarrator(event: unknown): boolean {
  * (`[teamwork] WARN` through the guarded signal) instead of silently
  * allowing execution. Never throws into the host (#150/#163).
  *
- * Residual limitation, honestly: permission deny mutation was never
- * proven on the live host (GROUND_TRUTH §9 — the spike ran `--auto` with
- * effect `allow` only). The loud signal gives operator visibility; it is
- * not evidence the host honours `effect: "deny"`/`denied: true`.
+ * Live-host verdict (2026-12-22 Tier B1 probe, GROUND_TRUTH §9, opencode
+ * v2.6.6): the `permission.evaluate` mutation IS honoured — a narrator
+ * shell attempt under allow-all frontmatter was permission-rejected after
+ * this mutation read back, while a worker-identity control executed. The
+ * `tool.execute.before` mutation was observed NOT blocking in the same
+ * probe (the custom tool body still ran and its own gate denied) —
+ * enforcement on that surface rests on the tool-body checks, not this
+ * mutation. The loud signal below covers the not-applied case on either
+ * surface.
  */
 function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?: unknown): void {
   const loudNotApplied = (detail: string): void => {
     loudSignal(
       hostCtx,
       "warn",
-      `[teamwork] WARN: permission deny not applied (${detail}): ${reason} — permission deny mutation was never proven on the live host (GROUND_TRUTH §9); this denial may not be enforced`,
+      `[teamwork] WARN: permission deny not applied (${detail}): ${reason} — this denial may not be enforced (deny mutation is honoured on permission.evaluate but observed not blocking on tool.execute.before, GROUND_TRUTH §9 2026-12-22)`,
     );
   };
   try {
