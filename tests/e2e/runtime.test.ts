@@ -254,6 +254,23 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       }
       expect(byId.get("coordinator")?.["mode"]).toBe("primary");
       expect(byId.get("worker")?.["mode"]).toBe("subagent");
+
+      // #407 host leg: `debug agents` runs plugin setup() on the real
+      // host, and the plugin's loudSignal reaches stderr under
+      // --print-logs. Pin the EXACT registered count on the host (not
+      // host-drift.yml's count-agnostic [0-9]+ grep): losing any tool
+      // registration on the shipped bundle/host logs 18 (or a degraded
+      // WARN) and fails here. Tool NAMES + options on the bundle are
+      // pinned in tests/unit/dist-packaging.test.ts.
+      const logged = await runProcess(
+        "opencode",
+        ["debug", "agents", "--standalone", "--log-level", "debug", "--print-logs"],
+        { cwd: project.dir, env: { ...process.env } },
+      );
+      saveEvidence("debug-agents-logged.stderr.txt", logged.stderr);
+      expect(logged.exitCode).toBe(0);
+      expect(logged.stderr).toContain("[teamwork] registered 19 tools");
+      expect(logged.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
     },
     TEST_TIMEOUT_MS,
   );
