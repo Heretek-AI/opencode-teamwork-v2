@@ -863,7 +863,11 @@ function localPathSegmentEnd(text, i) {
 export function findMachineLocalPathOffsets(text) {
   /** @type {Array<{ start: number, end: number }>} */
   const spans = [];
-  const scan = (marker, segmentStart) => {
+  /**
+   * @param {string} marker
+   * @param {(at: number) => number} segmentStart
+   */
+  function scan(marker, segmentStart) {
     let from = 0;
     for (;;) {
       const at = text.indexOf(marker, from);
@@ -878,7 +882,7 @@ export function findMachineLocalPathOffsets(text) {
       const end = localPathSegmentEnd(text, segStart);
       if (end !== -1) spans.push({ start: at, end });
     }
-  };
+  }
   for (const root of LOCAL_PATH_ROOTS) {
     scan(root, (at) => at + root.length);
   }
@@ -890,6 +894,7 @@ export function findMachineLocalPathOffsets(text) {
     return -1;
   });
   spans.sort((a, b) => a.start - b.start);
+  /** @type {number[]} */
   const offsets = [];
   let coveredUntil = -1;
   for (const span of spans) {
@@ -935,6 +940,7 @@ function lineOfOffset(text, offset) {
  * @returns {string[]} violation lines
  */
 function findShippedLocalPathViolations() {
+  /** @type {string[]} */
   const found = [];
   let pkg;
   try {
