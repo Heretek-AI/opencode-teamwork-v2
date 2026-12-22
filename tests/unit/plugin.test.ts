@@ -251,6 +251,16 @@ function fakeContext(options?: {
   projectDir?: string;
   withHostApi?: boolean;
   hostControl?: HostControl;
+  /**
+   * #413: when set, `tool.transform` ACCEPTS the callback but fires it
+   * deferred after this many ms — modelling the real host (v2.6.6 defers
+   * ~60ms past setup-end, src/plugin registration notes), instead of the
+   * default synchronous fire every other test uses. Tools therefore do
+   * NOT exist synchronously after setup() in this variant, exactly like
+   * production. Tests using it must poll for registration, never assume
+   * setup-end completeness.
+   */
+  deferTransformMs?: number;
 }): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
@@ -260,11 +270,17 @@ function fakeContext(options?: {
   const ctx: PluginContext = {
     location: { directory: options?.projectDir ?? projectDir },
     tool: {
-      transform: (fn) =>
-        fn({
-          namespace: (ns) => namespaces.push(ns),
-          add: (tool) => tools.push(tool),
-        }),
+      transform: (fn) => {
+        const editor = {
+          namespace: (ns: { name: string; description: string }) => namespaces.push(ns),
+          add: (tool: ToolDefinition) => tools.push(tool),
+        };
+        if (options?.deferTransformMs !== undefined) {
+          setTimeout(() => fn(editor), options.deferTransformMs);
+        } else {
+          fn(editor);
+        }
+      },
       execute: {
         before: (handler: HookHandler) => beforeHandlers.push(handler),
       },
@@ -315,6 +331,19 @@ function captureWarnLines(fn: () => void): string[] {
     console.warn = original;
   }
   return lines;
+}
+
+/**
+ * Poll `condition` until true or `timeoutMs` elapses (then fail loudly).
+ * Condition-based waiting for deferred host effects (#413) — never a
+ * fixed sleep hoped to be long enough.
+ */
+async function waitUntil(condition: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2));
+  }
 }
 
 function extractMessages(parsed: unknown): Array<Record<string, unknown>> {
@@ -1131,6 +1160,88 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       }
       expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
       expect(lines.join("\n")).not.toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  // #413 remainder: the #438 tests above fire the stored callback by hand
+  // (synchronously) or never fire it. The host instead fires ASYNC,
+  // deferred past setup-end — so no tools and no registration signal may
+  // exist at setup-end, and tool USE must work after the deferred fire.
+  // The default fakeContext fires synchronously, which hides exactly this
+  // coupling; `deferTransformMs` models the host timing faithfully.
+  test("#413: async-deferred transform registers after setup-end (no tools/signals before fire), tools usable after", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "2000";
+    try {
+      const captured = fakeContext({ deferTransformMs: 30 });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        // Synchronously after setup-end (host reality): nothing registered,
+        // and honestly no completion/degradation signal either yet.
+        expect(captured.tools).toHaveLength(0);
+        expect(lines.join("\n")).not.toContain("registered");
+        expect(lines.join("\n")).not.toContain("degraded");
+        await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).not.toContain("degraded");
+      expect(lines.join("\n")).not.toContain("never fired");
+      // Tool USE after deferred registration (the sync-fake blind spot):
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "deferred" });
+      expect(resultText(ping)).toBe("pong:deferred");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#413: transform firing after the watchdog bound warns degraded first, then still registers and serves tools", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
+    try {
+      const captured = fakeContext({ deferTransformMs: 90 });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        expect(captured.tools).toHaveLength(0);
+        await waitUntil(
+          () => lines.join("\n").includes("never fired within"),
+          "watchdog degraded WARN for unfired transform",
+        );
+        // At watchdog time the callback has still not fired (90ms > 20ms):
+        expect(captured.tools).toHaveLength(0);
+        await waitUntil(() => captured.tools.length === 19, "late deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      const joined = lines.join("\n");
+      expect(joined).toContain("[teamwork] WARN: tool registration degraded");
+      expect(joined).toContain("[teamwork] registered 19 tools");
+      // Ordering is the contract: degraded WARN strictly before the
+      // eventual success signal, never the reverse, never silent.
+      expect(joined.indexOf("never fired within")).toBeLessThan(joined.indexOf("[teamwork] registered 19 tools"));
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "late" });
+      expect(resultText(ping)).toBe("pong:late");
       if (!cleanup) throw new Error("setup returned no cleanup");
       expect(cleanup().join("\n")).not.toContain("never fired");
     } finally {
