@@ -1113,6 +1113,28 @@ describe("--help / --version (#148 cli part)", () => {
     expect(err).toEqual([]);
     expect(out).toEqual([pkg.version]);
   });
+
+  test("leading '--' is one separator on every interpreter (#369: bun strips it, node does not)", async () => {
+    // doctor leg: `-- doctor` must behave exactly like `doctor` (exit 0).
+    const doctor = captureIO({
+      probeVersion: () => "opencode v9.9.9-test",
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-cli369-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["--", "doctor"], doctor.io)).toBe(0);
+    expect(doctor.out[0]).toBe("opencode: opencode v9.9.9-test");
+    // `-- --help` / `-- --version` behave like their bare forms.
+    const help = captureIO({});
+    expect(await main(["--", "--help"], help.io)).toBe(0);
+    expect(help.out[0]).toStartWith("Usage:");
+    const ver = captureIO({});
+    expect(await main(["--", "--version"], ver.io)).toBe(0);
+    expect(ver.out).toEqual([PACKAGE_VERSION]);
+    // A lone `--` is an empty command line: usage exit 2 on both interpreters.
+    const lone = captureIO({});
+    expect(await main(["--"], lone.io)).toBe(2);
+    expect(lone.err.some((l) => l.startsWith("Usage:"))).toBe(true);
+  });
 });
 
 // ---- Tier 2C: real-core board output (#219) + doctor real functions (#220) ----

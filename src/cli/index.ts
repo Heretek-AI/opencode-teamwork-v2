@@ -2369,7 +2369,13 @@ export async function main(
       raw,
     };
   }
-  const [command, ...rest] = argv;
+  // One leading `--` is an end-of-options separator on every interpreter
+  // (#369): bun strips it before script argv, node does not, so normalizing
+  // here keeps one usage contract for the identical shipped file. Only the
+  // first token is special; a mid-argv `--` keeps its existing per-command
+  // meaning (unknown flag / goal text).
+  const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
+  const [command, ...rest] = normalizedArgv;
   const helpRequested =
     isHelpToken(command) ||
     command === "help" ||
