@@ -830,9 +830,10 @@ const ATOMIC_TMP_STALE_MS = 60_000;
  * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
  * write (#231), except `liveTmpPath` (the temp this call is about to
  * rename) and any sibling younger than {@link ATOMIC_TMP_STALE_MS}: a
- * fresh sibling may belong to ANOTHER process mid-write (writeView/
- * writePlan hold no cross-process lock), and deleting it would fail that
- * writer's chmod/rename. Age is the proven-inactive proxy — a writer
+ * fresh sibling may belong to ANOTHER process mid-write (atomic writes
+ * that do not take the board lock — e.g. run initialization — still
+ * race each other here), and deleting it would fail that writer's
+ * chmod/rename. Age is the proven-inactive proxy — a writer
  * killed after the sweep window still has its orphan reclaimed by a later
  * sweep once it ages out. Symlinks are unlinked, never followed;
  * directories are left alone.
@@ -2273,6 +2274,25 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     // unreadable: nothing safe left to release, and a release failure
     // must never mask the append outcome.
     return;
+  }
+}
+
+/**
+ * Run `operation` under the board lock for a contained run dir (#305):
+ * the same lock serialization domain as board appends and registry
+ * mutations, so artifact writers (view/plan) never race an append or a
+ * registry write mid-publish. The operation must not call another
+ * locking op (it would deadlock against our own lock file).
+ */
+function withBoardLock<T>(dir: string, operation: (lock: BoardLock, lockPath: string) => T): T {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation(lock, lockPath);
+  } finally {
+    releaseBoardLock(lock, lockPath);
   }
 }
 
@@ -4756,7 +4776,42 @@ export function validateView(view: unknown): ViewArtifact {
   return view as ViewArtifact;
 }
 
-/** Validate then atomically write `view.json` into a contained run dir. */
+/**
+ * Stored `as_of_seq` for the monotonicity gate in {@link writeView}
+ * (#305): `undefined` when no view exists yet. A present-but-corrupt
+ * stored view fails closed (`invalid_view`) — the gate cannot prove the
+ * incoming seq is not a regression, so it must never silently
+ * overwrite corruption.
+ */
+function readStoredViewSeq(viewPath: string): number | undefined {
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+  try {
+    return validateView(raw).as_of_seq;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+}
+
+/**
+ * Validate then atomically write `view.json` into a contained run dir,
+ * under the board lock (#305). Monotonicity: the incoming `as_of_seq`
+ * must be >= the stored view's `as_of_seq` (equal rewrites of the same
+ * snapshot are allowed); a stale writer finishing late fails
+ * `invalid_view` instead of regressing the published view. A corrupt
+ * stored view fails closed rather than being overwritten.
+ */
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateView(view);
@@ -4765,8 +4820,19 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   if (writtenBytes >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "view.json"), content);
-  return validated;
+  const viewPath = join(dir, "view.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    const storedSeq = readStoredViewSeq(viewPath);
+    if (storedSeq !== undefined && validated.as_of_seq < storedSeq) {
+      fail(
+        "invalid_view",
+        `stale view: as_of_seq ${validated.as_of_seq} is behind stored as_of_seq ${storedSeq}; refusing to regress view.json`,
+      );
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(viewPath, content);
+    return validated;
+  });
 }
 
 function wordCount(text: string): number {
@@ -4875,8 +4941,27 @@ export function validatePlan(plan: unknown): Plan {
   return plan as Plan;
 }
 
-/** Validate then atomically write `plan.json` into a contained run dir. */
-export function writePlan(runDir: string, plan: unknown, options?: StoreOptions): Plan {
+/** Options for {@link writePlan}: store options plus an optional compare-and-swap expectation (#305). */
+export interface WritePlanOptions extends StoreOptions {
+  /**
+   * When given, the write proceeds only if the stored plan is exactly
+   * this plan (compared as canonical validated serializations): a
+   * writer holding a stale base fails `invalid_plan` loudly instead of
+   * silently overwriting a newer plan. Absent stored plan also refuses.
+   * When omitted, writes serialize under the board lock as
+   * last-writer-wins (plans carry no version/monotonic field).
+   */
+  expectedPlan?: unknown;
+}
+
+/**
+ * Validate then atomically write `plan.json` into a contained run dir,
+ * under the board lock (#305) so concurrent writers serialize instead
+ * of racing the rename. With `options.expectedPlan`, the write is a
+ * compare-and-swap against the stored plan and stale writers fail
+ * `invalid_plan`; without it, the locked write is last-writer-wins.
+ */
+export function writePlan(runDir: string, plan: unknown, options?: WritePlanOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validatePlan(plan);
   const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
@@ -4884,8 +4969,42 @@ export function writePlan(runDir: string, plan: unknown, options?: StoreOptions)
   if (writtenBytes > MAX_PLAN_BYTES) {
     fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "plan.json"), content);
-  return validated;
+  const planPath = join(dir, "plan.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    if (options?.expectedPlan !== undefined) {
+      const expected = validatePlan(options.expectedPlan);
+      const expectedContent = stringifyArtifactForWrite(expected, "invalid_plan", "plan");
+      let storedRaw: unknown;
+      try {
+        const storedContent = readTextNoFollow(planPath);
+        try {
+          storedRaw = JSON.parse(storedContent) as unknown;
+        } catch {
+          return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+        }
+      } catch (error) {
+        if (error instanceof RunError && error.code === "not_found") {
+          return fail("invalid_plan", "plan CAS failed: no stored plan.json to compare against expectedPlan");
+        }
+        throw error;
+      }
+      let stored: Plan;
+      try {
+        stored = validatePlan(storedRaw);
+      } catch {
+        return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+      }
+      if (stringifyArtifactForWrite(stored, "invalid_plan", "plan") !== expectedContent) {
+        fail(
+          "invalid_plan",
+          "plan CAS mismatch: stored plan.json does not match expectedPlan; refusing to overwrite a newer plan",
+        );
+      }
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(planPath, content);
+    return validated;
+  });
 }
 
 // ---------------------------------------------------------------------------

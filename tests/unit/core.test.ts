@@ -1493,6 +1493,96 @@ describe("repairBoard heals corrupt boards (#306)", () => {
   });
 });
 
+describe("writeView/writePlan: lock, monotonicity, CAS (#305)", () => {
+  test("stale view (lower as_of_seq) is refused and the fresher stored view survives", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const fresh = validView();
+    fresh["as_of_seq"] = 10;
+    fresh["headline"] = "FRESH seq10";
+    writeView(run.runDir, fresh, { dataDir: xdg });
+
+    const stale = validView();
+    stale["as_of_seq"] = 2;
+    stale["headline"] = "STALE seq2";
+    expectCode(() => writeView(run.runDir, stale, { dataDir: xdg }), "invalid_view");
+
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["as_of_seq"]).toBe(10);
+    expect(stored["headline"]).toBe("FRESH seq10");
+  });
+
+  test("equal as_of_seq rewrite is allowed; corrupt stored view fails closed instead of being overwritten", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const first = validView();
+    first["headline"] = "first seq3";
+    writeView(run.runDir, first, { dataDir: xdg });
+    const rewrite = validView();
+    rewrite["headline"] = "rewrite seq3";
+    writeView(run.runDir, rewrite, { dataDir: xdg });
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["headline"]).toBe("rewrite seq3");
+
+    writeFileSync(join(run.runDir, "view.json"), "GARBAGE{{{");
+    expectCode(() => writeView(run.runDir, validView(), { dataDir: xdg }), "invalid_view");
+    expect(readFileSync(join(run.runDir, "view.json"), "utf8")).toBe("GARBAGE{{{");
+  });
+
+  test("writePlan CAS: expectedPlan must match the stored plan, stale writers lose loudly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planA = validPlan();
+    const planB = validPlan();
+    rec(planB["goal"])["title"] = "Bravo Four Five Six";
+    const planC = validPlan();
+    rec(planC["goal"])["title"] = "Charlie Seven Eight Nine";
+
+    // CAS against a missing stored plan refuses.
+    expectCode(() => writePlan(run.runDir, planA, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    writePlan(run.runDir, planA, { dataDir: xdg });
+    // Matching expected (deep-equal plan, different key order is fine) writes.
+    writePlan(run.runDir, planB, { dataDir: xdg, expectedPlan: planA });
+    // The second writer still holding planA as its base now loses loudly.
+    expectCode(() => writePlan(run.runDir, planC, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(stored.goal.title).toBe("Bravo Four Five Six");
+  });
+
+  test("concurrent process writePlan calls serialize under the board lock; final plan is exactly one writer's", async () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const titles = ["Alpha One Two Three", "Bravo Four Five Six", "Charlie Seven Eight Nine"];
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const workers = titles.map((title) => {
+      const plan = validPlan();
+      rec(plan["goal"])["title"] = title;
+      const script = [
+        `const core = await import(${JSON.stringify(corePath)});`,
+        `core.writePlan(${JSON.stringify(run.runDir)}, ${JSON.stringify(plan)}, { dataDir: ${JSON.stringify(xdg)} });`,
+        `console.log("PLAN_OK");`,
+      ].join("\n");
+      return new Promise<{ title: string; status: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+        const child = spawn(process.execPath, ["-e", script], { encoding: "utf8" } as never);
+        let stdout = "";
+        let stderr = "";
+        (child.stdout as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stdout += String(d); });
+        (child.stderr as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stderr += String(d); });
+        child.on("error", (error) => resolvePromise({ title, status: null, stdout, stderr: stderr + String(error) }));
+        child.on("close", (status) => resolvePromise({ title, status, stdout, stderr }));
+      });
+    });
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      expect(r.status, `${r.title}: stdout=${r.stdout} stderr=${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain("PLAN_OK");
+    }
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(titles).toContain(stored.goal.title);
+    expect(validatePlan(stored as unknown) as unknown).toBe(stored);
+  }, 30_000);
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();
