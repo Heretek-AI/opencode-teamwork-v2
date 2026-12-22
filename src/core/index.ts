@@ -58,6 +58,7 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fsyncSync,
   fstatSync,
   ftruncateSync,
   linkSync,
@@ -71,7 +72,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -94,6 +94,20 @@ export const VIEW_MAX_BYTES = 64 * 1024;
 export const MAX_PLAN_BYTES = 64 * 1024;
 export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
 export const MAX_GOAL_BYTES = 64 * 1024;
+
+/**
+ * Member-registry ceilings (#410), same fail-closed style as the #153
+ * payload caps above: every other persisted payload is byte-capped, so
+ * `members.json` fields are too — they are re-parsed on hot paths
+ * (wake derivation, status) for the run's whole lifetime. String caps
+ * are INCLUSIVE maxima on UTF-8 byte length; name patterns carry their
+ * own length bounds (32 chars, the MEMBER_PATTERN precedent).
+ */
+export const MAX_REGISTRY_STRING_BYTES = 1024;
+export const MAX_CHANNEL_TOPIC_BYTES = 1024;
+export const MAX_MEMBER_CHANNELS = 64;
+export const MAX_REGISTRY_MEMBERS = 1024;
+export const MAX_REGISTRY_CHANNELS = 256;
 
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && ID_PATTERN.test(id);
@@ -193,15 +207,31 @@ export interface StoreOptions {
 }
 
 function xdgDataHome(options?: StoreOptions): string {
-  const raw =
-    options?.dataDir ??
-    options?.xdgDataHome ??
-    process.env["XDG_DATA_HOME"] ??
-    join(homedir(), ".local", "share");
-  if (typeof raw !== "string" || raw.trim() === "") {
-    fail("invalid_input", "XDG data home must be a non-empty path");
+  // #319: an empty/blank value at ANY layer (explicit option, env) means
+  // "unset" and falls through to the next source, ending at the default
+  // `~/.local/share` — `XDG_DATA_HOME=` must not hard-break commands the
+  // unset form serves fine. A relative value fails closed instead of
+  // resolving against cwd (the same command from another cwd must never
+  // silently address a different store). Non-string options are a caller
+  // bug and fail exactly as before.
+  const candidates: readonly unknown[] = [
+    options?.dataDir,
+    options?.xdgDataHome,
+    process.env["XDG_DATA_HOME"],
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    if (typeof candidate !== "string") {
+      fail("invalid_input", "XDG data home must be a non-empty path");
+    }
+    const value = candidate.trim();
+    if (value === "") continue;
+    if (!isAbsolute(value)) {
+      fail("invalid_input", `XDG data home must be an absolute path: ${boundedEcho(value)}`);
+    }
+    return resolve(value);
   }
-  return resolve(raw);
+  return resolve(join(homedir(), ".local", "share"));
 }
 
 /**
@@ -768,11 +798,19 @@ function assertFileSafe(filePath: string): void {
  * window for a swapped-in link or file to exploit. The caller owns the
  * fd and reads from it (never re-opens by pathname); a missing file
  * fails `not_found`, matching the historical read-path codes/messages.
+ * `O_NONBLOCK` is load-bearing (#379): a plain blocking `O_RDONLY` open
+ * of a FIFO waits forever for a writer, so the `fstat` regular-file
+ * guard would never execute — the nonblocking open returns at once and
+ * the guard refuses the FIFO as `invalid_input`. Regular files are
+ * unaffected by the flag.
  */
 function openRegularFileNoFollow(filePath: string): number {
   let fd: number;
   try {
-    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${filePath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
@@ -822,9 +860,10 @@ const ATOMIC_TMP_STALE_MS = 60_000;
  * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
  * write (#231), except `liveTmpPath` (the temp this call is about to
  * rename) and any sibling younger than {@link ATOMIC_TMP_STALE_MS}: a
- * fresh sibling may belong to ANOTHER process mid-write (writeView/
- * writePlan hold no cross-process lock), and deleting it would fail that
- * writer's chmod/rename. Age is the proven-inactive proxy — a writer
+ * fresh sibling may belong to ANOTHER process mid-write (atomic writes
+ * that do not take the board lock — e.g. run initialization — still
+ * race each other here), and deleting it would fail that writer's
+ * chmod/rename. Age is the proven-inactive proxy — a writer
  * killed after the sweep window still has its orphan reclaimed by a later
  * sweep once it ages out. Symlinks are unlinked, never followed;
  * directories are left alone.
@@ -861,13 +900,63 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
 }
 
+/**
+ * fsync a directory so a rename inside it is power-loss durable (#304):
+ * without this the rename itself can vanish on OS crash even though the
+ * renamed file's bytes were synced. Fails closed (`io`) when the sync
+ * cannot be proven — durability is part of the write contract.
+ */
+function fsyncDirectorySync(dirPath: string): void {
+  let fd: number;
+  try {
+    fd = openSync(dirPath, fsConstants.O_RDONLY);
+  } catch (error) {
+    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function writeTextAtomic(filePath: string, content: string): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let tmpFd: number | undefined;
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: FILE_MODE });
-    chmodSync(tmpPath, FILE_MODE);
+    tmpFd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      FILE_MODE,
+    );
+    writeAllSync(tmpFd, Buffer.from(content, "utf8"));
+    fchmodSync(tmpFd, FILE_MODE);
+    // #304: the tmp file's bytes must be durable BEFORE the rename
+    // publishes them — tmp+rename alone is only process-crash atomic.
+    fsyncSync(tmpFd);
+    closeSync(tmpFd);
+    tmpFd = undefined;
   } catch (error) {
+    if (tmpFd !== undefined) {
+      try {
+        closeSync(tmpFd);
+      } catch (closeError) {
+        // Best-effort fd cleanup: the write error below stays authoritative,
+        // but a failed close is reported alongside it, never swallowed.
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch (cleanupError) {
+          fail(
+            "io",
+            `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}; cleanup failed: ${errorMessage(cleanupError)}`,
+          );
+        }
+        fail("io", `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}`);
+      }
+    }
     try {
       rmSync(tmpPath, { force: true });
     } catch (cleanupError) {
@@ -907,6 +996,10 @@ function writeTextAtomic(filePath: string, content: string): void {
     }
     fail("io", `cannot rename ${tmpPath} to ${filePath}: ${errorMessage(error)}`);
   }
+  // #304: sync the directory so the rename itself survives a power loss.
+  // (If this fails the file is already published; the io error still
+  // surfaces rather than claiming a durability the write cannot prove.)
+  fsyncDirectorySync(dirname(filePath));
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
@@ -1463,7 +1556,7 @@ export interface WakesMemberOptions {
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
 export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 function normalizeMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "");
@@ -2164,12 +2257,19 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
     try {
       const fd = openSync(
         lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          noFollow |
+          (fsConstants.O_NONBLOCK ?? 0),
         FILE_MODE,
       );
       try {
         fchmodSync(fd, FILE_MODE);
-        writeFileSync(fd, token);
+        writeAllSync(fd, Buffer.from(token, "utf8"));
+        // #304: a power loss must not leave an empty lock token behind a
+        // supposedly-held lock; sync the token before publishing it.
+        fsyncSync(fd);
       } catch (writeError) {
         closeSync(fd);
         rmSync(lockPath, { force: true });
@@ -2264,6 +2364,25 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   }
 }
 
+/**
+ * Run `operation` under the board lock for a contained run dir (#305):
+ * the same lock serialization domain as board appends and registry
+ * mutations, so artifact writers (view/plan) never race an append or a
+ * registry write mid-publish. The operation must not call another
+ * locking op (it would deadlock against our own lock file).
+ */
+function withBoardLock<T>(dir: string, operation: (lock: BoardLock, lockPath: string) => T): T {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation(lock, lockPath);
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
 function writeAllSync(fd: number, encoded: Buffer): void {
   // Complete-write loop (CodeRabbit #111): writeSync may return short
   // counts without throwing; success requires every byte written.
@@ -2279,6 +2398,9 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   if (fd === undefined || originalSize === undefined) return false;
   try {
     ftruncateSync(fd, originalSize);
+    // #304: the truncation itself must be durable, or a power loss can
+    // resurrect the rolled-back partial append.
+    fsyncSync(fd);
     return true;
   } catch {
     // Best-effort rollback failed; the io error reported by the caller
@@ -2351,8 +2473,9 @@ function parseTailSegment(
  * needs a `\n` separator before the next append (#226); an unterminated
  * final line that is invalid JSON is a torn partial append to truncate
  * under lock, with seq from the previous line. A newline-terminated
- * invalid final line fails closed. Whole-board validation remains
- * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
+ * invalid final line fails closed. Whole-board validation also gates
+ * every append (#306, see `appendUnderLock`): the tail window alone must
+ * never mint seqs onto a board {@link readBoard} cannot read.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
@@ -2361,7 +2484,9 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // there is no stat-by-path -> read-by-path window to swap into.
   let fd: number;
   try {
-    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
+    // O_NONBLOCK (#379): a FIFO board must fail the fstat guard below at
+    // once, never block this open waiting for a writer.
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
@@ -2470,7 +2595,13 @@ function appendMessageToBoard(
     // No O_CREAT (#230): createRun initializes board.jsonl, so a missing
     // board at append time is corruption to fail closed on, never a
     // silent restart of seq at 1.
-    fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+    // O_NONBLOCK (#379): a FIFO planted at the board path fails fast
+    // (ENXIO with no reader, or the fstat guard with one) instead of
+    // blocking the append open forever.
+    fd = openSync(
+      boardPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow | (fsConstants.O_NONBLOCK ?? 0),
+    );
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
     rollbackSize = fdStats.size;
@@ -2480,6 +2611,11 @@ function appendMessageToBoard(
     }
     const prefix = tail.needsSeparator ? "\n" : "";
     writeAllSync(fd, Buffer.from(`${prefix}${JSON.stringify(message)}\n`, "utf8"));
+    // #304: an acknowledged post (its seq may already be observed by
+    // readers) must be durable before the lock releases — otherwise a
+    // power loss loses it and the torn-tail heal reuses its seq for a
+    // different message.
+    fsyncSync(fd);
   } catch (error) {
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).
@@ -2505,6 +2641,23 @@ function appendUnderLock(
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
+  // #306: appendable must imply readable. The tail-only allocation below
+  // cannot see mid-board corruption (a garbage/dup-seq line), so validate
+  // the WHOLE board first — same parser and fail-closed semantics as
+  // readBoard (the unterminated torn tail still heals via the tail path
+  // below). This reintroduces an O(n) parse under the lock, deliberately:
+  // extending a board no member can read or wake from is worse than the
+  // parse cost. Corrupt boards are healed explicitly via repairBoard.
+  let content: string;
+  try {
+    content = readTextNoFollow(boardPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
+    throw error;
+  }
+  parseBoardContent(content, boardPath);
   const tail = readBoardTail(boardPath, noFollow);
   const message: BoardMessage = {
     seq: tail.seq + 1,
@@ -2564,21 +2717,107 @@ export function appendBoardMessage(
   }
 }
 
-/** Messages with `seq > sinceSeq` (default 0 = all), in board order. */
+/**
+ * Messages with `seq > sinceSeq` (default 0 = all), in board order.
+ * Fail-closed lineage (#434/#323): the run gate ({@link loadRun}) runs
+ * first, exactly as appends have always required — a corrupt, missing,
+ * or runId-mismatched `run.json` refuses the read instead of serving
+ * board content for a run `status` calls corrupt. A missing
+ * `board.jsonl` is store damage (`not_found`), never an empty board:
+ * {@link createRun} initializes the file before publishing `run.json`,
+ * so only a present-but-empty board reads as `[]`.
+ */
 export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions): BoardMessage[] {
   const since = validateSinceSeq(sinceSeq);
   const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
   const boardPath = join(dir, "board.jsonl");
   let content: string;
   try {
     content = readTextNoFollow(boardPath);
   } catch (error) {
-    // A missing board reads as empty (historical contract); a symlinked or
-    // swapped board fails closed through the O_NOFOLLOW fd read (#165).
-    if (error instanceof RunError && error.code === "not_found") return [];
+    // A symlinked or swapped board fails closed through the O_NOFOLLOW
+    // fd read (#165); a missing board is damage, not an empty board (#160).
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
     throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
+}
+
+/** Outcome of {@link repairBoard}: lines kept verbatim, lines dropped, and where the dropped lines were quarantined. */
+export interface BoardRepairResult {
+  kept: number;
+  dropped: number;
+  /** Path of the quarantine file holding the dropped lines, or null when nothing was dropped. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt board (#306): under the board lock (after the same
+ * {@link loadRun} gate as appends), rewrite `board.jsonl` keeping only
+ * the lines that parse as strictly-increasing board messages — in their
+ * original bytes and order, seq gaps preserved — and quarantine every
+ * dropped line (invalid JSON, non-object, non-increasing seq, invalid
+ * fields, torn tail) verbatim into a sibling
+ * `board.jsonl.quarantine-<pid>-<rand>.log` written atomically BEFORE the
+ * board rewrite. A healthy board is left byte-identical (no rewrite, no
+ * quarantine file). Readers and appends fail closed on corruption until
+ * this runs; after it, the board reads and appends normally, with seq
+ * allocation continuing from the last kept seq. This is the ONLY heal
+ * path — appends never silently drop lines.
+ */
+export function repairBoard(runDir: string, options?: StoreOptions): BoardRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  const boardPath = join(dir, "board.jsonl");
+  assertFileSafe(boardPath);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lockPath = `${boardPath}.lock`;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    assertBoardLockOwned(lock, lockPath);
+    let content: string;
+    try {
+      content = readTextNoFollow(boardPath);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail("not_found", `board missing: ${boardPath}`);
+      }
+      throw error;
+    }
+    const keptLines: string[] = [];
+    const droppedLines: string[] = [];
+    let previousSeq = 0;
+    const lines = content.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index] ?? "";
+      if (line.trim() === "") continue;
+      try {
+        const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
+        const message = parseBoardMessage(record, index, boardPath, previousSeq);
+        previousSeq = message.seq;
+        keptLines.push(line);
+      } catch (error) {
+        if (error instanceof RunError && error.code === "invalid_board_message") {
+          droppedLines.push(line);
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (droppedLines.length === 0) {
+      return { kept: keptLines.length, dropped: 0, quarantinePath: null };
+    }
+    const quarantinePath = `${boardPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeTextAtomic(quarantinePath, `${droppedLines.join("\n")}\n`);
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(boardPath, keptLines.length === 0 ? "" : `${keptLines.join("\n")}\n`);
+    return { kept: keptLines.length, dropped: droppedLines.length, quarantinePath };
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
 }
 
 /**
@@ -2920,7 +3159,7 @@ export interface CreateChannelInput {
   creator?: string;
 }
 
-const ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
+const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
 const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
@@ -3017,6 +3256,14 @@ function requireRegistryString(raw: unknown, what: string): string {
   if (typeof raw !== "string" || raw.trim() === "") {
     return failInvalidMember(`${what} must be a non-empty string`);
   }
+  // #410: registry strings persist in members.json and are re-parsed on
+  // hot paths — cap them like every other persisted payload.
+  const bytes = byteLength(raw);
+  if (bytes > MAX_REGISTRY_STRING_BYTES) {
+    return failInvalidMember(
+      `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`,
+    );
+  }
   return raw;
 }
 
@@ -3074,6 +3321,9 @@ function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
 
 function parseChannelList(raw: unknown, what: string): string[] {
   if (!Array.isArray(raw)) return failInvalidMember(`${what} must be an array of channel names`);
+  if (raw.length > MAX_MEMBER_CHANNELS) {
+    return failInvalidMember(`${what} must contain at most ${MAX_MEMBER_CHANNELS} channels (got ${raw.length})`);
+  }
   const out: string[] = [];
   for (const entry of raw) {
     const name = requireRegistryChannelName(entry, what);
@@ -3160,6 +3410,12 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(raw["name"], `${what}.name`);
   if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  const topicBytes = byteLength(raw["topic"]);
+  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+    return failInvalidMember(
+      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+    );
+  }
   const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
   if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
   return { name, topic: raw["topic"], creator, archived: raw["archived"] };
@@ -3172,6 +3428,16 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   }
   if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
   if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  if (raw["members"].length > MAX_REGISTRY_MEMBERS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_MEMBERS} members in ${path} (got ${raw["members"].length})`,
+    );
+  }
+  if (raw["channels"].length > MAX_REGISTRY_CHANNELS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_CHANNELS} channels in ${path} (got ${raw["channels"].length})`,
+    );
+  }
   const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
   const seenMembers = new Set<string>();
   for (const member of members) {
@@ -3399,6 +3665,9 @@ export function addMember(
     ) {
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
+    if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_MEMBERS} members`);
+    }
     const record: MemberRecord = {
       name: validated.name,
       role: validated.role,
@@ -3605,6 +3874,12 @@ export function createChannel(
   const name = requireRegistryChannelName(input.name, "channel name");
   const topic = input.topic === undefined ? "" : (() => {
     if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    const topicBytes = byteLength(input.topic);
+    if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+      return failInvalidMember(
+        `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+      );
+    }
     return input.topic;
   })();
   const creator =
@@ -3612,6 +3887,9 @@ export function createChannel(
   return mutateMembers(dir, (registry) => {
     if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
       return failInvalidMember(`channel already exists: ${name}`);
+    }
+    if (registry.channels.length >= MAX_REGISTRY_CHANNELS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_CHANNELS} channels`);
     }
     const record: ChannelRecord = { name, topic, creator, archived: false };
     registry.channels.push(record);
@@ -3657,6 +3935,11 @@ export function subscribeMember(
       if (record.archived) return failInvalidMember(`channel is archived: ${channelName}`);
     }
     if (member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    if (member.channels.length >= MAX_MEMBER_CHANNELS) {
+      return failInvalidMember(
+        `member ${member.name} already subscribes to the maximum of ${MAX_MEMBER_CHANNELS} channels`,
+      );
+    }
     member.channels.push(channelName);
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
@@ -4644,7 +4927,42 @@ export function validateView(view: unknown): ViewArtifact {
   return view as ViewArtifact;
 }
 
-/** Validate then atomically write `view.json` into a contained run dir. */
+/**
+ * Stored `as_of_seq` for the monotonicity gate in {@link writeView}
+ * (#305): `undefined` when no view exists yet. A present-but-corrupt
+ * stored view fails closed (`invalid_view`) — the gate cannot prove the
+ * incoming seq is not a regression, so it must never silently
+ * overwrite corruption.
+ */
+function readStoredViewSeq(viewPath: string): number | undefined {
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+  try {
+    return validateView(raw).as_of_seq;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+}
+
+/**
+ * Validate then atomically write `view.json` into a contained run dir,
+ * under the board lock (#305). Monotonicity: the incoming `as_of_seq`
+ * must be >= the stored view's `as_of_seq` (equal rewrites of the same
+ * snapshot are allowed); a stale writer finishing late fails
+ * `invalid_view` instead of regressing the published view. A corrupt
+ * stored view fails closed rather than being overwritten.
+ */
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateView(view);
@@ -4653,8 +4971,19 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   if (writtenBytes >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "view.json"), content);
-  return validated;
+  const viewPath = join(dir, "view.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    const storedSeq = readStoredViewSeq(viewPath);
+    if (storedSeq !== undefined && validated.as_of_seq < storedSeq) {
+      fail(
+        "invalid_view",
+        `stale view: as_of_seq ${validated.as_of_seq} is behind stored as_of_seq ${storedSeq}; refusing to regress view.json`,
+      );
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(viewPath, content);
+    return validated;
+  });
 }
 
 function wordCount(text: string): number {
@@ -4763,8 +5092,27 @@ export function validatePlan(plan: unknown): Plan {
   return plan as Plan;
 }
 
-/** Validate then atomically write `plan.json` into a contained run dir. */
-export function writePlan(runDir: string, plan: unknown, options?: StoreOptions): Plan {
+/** Options for {@link writePlan}: store options plus an optional compare-and-swap expectation (#305). */
+export interface WritePlanOptions extends StoreOptions {
+  /**
+   * When given, the write proceeds only if the stored plan is exactly
+   * this plan (compared as canonical validated serializations): a
+   * writer holding a stale base fails `invalid_plan` loudly instead of
+   * silently overwriting a newer plan. Absent stored plan also refuses.
+   * When omitted, writes serialize under the board lock as
+   * last-writer-wins (plans carry no version/monotonic field).
+   */
+  expectedPlan?: unknown;
+}
+
+/**
+ * Validate then atomically write `plan.json` into a contained run dir,
+ * under the board lock (#305) so concurrent writers serialize instead
+ * of racing the rename. With `options.expectedPlan`, the write is a
+ * compare-and-swap against the stored plan and stale writers fail
+ * `invalid_plan`; without it, the locked write is last-writer-wins.
+ */
+export function writePlan(runDir: string, plan: unknown, options?: WritePlanOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validatePlan(plan);
   const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
@@ -4772,8 +5120,42 @@ export function writePlan(runDir: string, plan: unknown, options?: StoreOptions)
   if (writtenBytes > MAX_PLAN_BYTES) {
     fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "plan.json"), content);
-  return validated;
+  const planPath = join(dir, "plan.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    if (options?.expectedPlan !== undefined) {
+      const expected = validatePlan(options.expectedPlan);
+      const expectedContent = stringifyArtifactForWrite(expected, "invalid_plan", "plan");
+      let storedRaw: unknown;
+      try {
+        const storedContent = readTextNoFollow(planPath);
+        try {
+          storedRaw = JSON.parse(storedContent) as unknown;
+        } catch {
+          return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+        }
+      } catch (error) {
+        if (error instanceof RunError && error.code === "not_found") {
+          return fail("invalid_plan", "plan CAS failed: no stored plan.json to compare against expectedPlan");
+        }
+        throw error;
+      }
+      let stored: Plan;
+      try {
+        stored = validatePlan(storedRaw);
+      } catch {
+        return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+      }
+      if (stringifyArtifactForWrite(stored, "invalid_plan", "plan") !== expectedContent) {
+        fail(
+          "invalid_plan",
+          "plan CAS mismatch: stored plan.json does not match expectedPlan; refusing to overwrite a newer plan",
+        );
+      }
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(planPath, content);
+    return validated;
+  });
 }
 
 // ---------------------------------------------------------------------------

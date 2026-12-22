@@ -1175,6 +1175,63 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
   });
 });
 
+describe("split-brain reads: board/monitor fail closed on corrupt/missing run state (#434/#323)", () => {
+  test("corrupt run.json: board and monitor exit 1 (no silent-empty, no stall verdict), matching status", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "split brain", xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "hello" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "run.json"), "GARBAGE{{{");
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(1);
+    expect(board.out).toEqual([]);
+    expect(board.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(1);
+    expect(monitor.out.some((l) => l.startsWith("stall:"))).toBe(false);
+    expect(monitor.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+  });
+
+  test("missing board.jsonl: board and monitor exit 1 instead of empty/stall, matching status", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "missing board", xdgDataHome: xdg });
+    rmSync(join(handle.runDir, "board.jsonl"));
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(1);
+    expect(board.out).toEqual([]);
+    expect(board.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(1);
+    expect(monitor.out.some((l) => l.startsWith("stall:"))).toBe(false);
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+    expect(status.out.some((l) => l.includes("messages=missing"))).toBe(true);
+  });
+
+  test("healthy empty run still reads empty: board exits 0 silent, monitor reports its stall", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "healthy empty", xdgDataHome: xdg });
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(0);
+    expect(board.out).toEqual([]);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(3);
+    expect(monitor.out.some((l) => l.includes("stall: idle waitingOn=coordinator"))).toBe(true);
+  });
+});
+
 describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions", () => {
   test("defaultVersionProbe against the real `bun --version` binary parses ok", () => {
     const probe = defaultVersionProbe("bun", ["--version"]);

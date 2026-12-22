@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   MAX_BOARD_TEXT_BYTES,
@@ -61,9 +61,11 @@ import {
   readBoardForMember,
   recoverStaleBoardLock,
   refreshMemberWorkspace,
+  repairBoard,
   removeMemberWorkspace,
   resolveRunDir,
   setWorkflowTier,
+  storeRootPath,
   subscribeMember,
   undeliveredFor,
   unsubscribeMember,
@@ -1248,6 +1250,22 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
     expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
   });
 
+  test("fresh garbage lock is reclaimed by a writer after the grace window, not at the 10s deadline (#435)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    // Exact Wave-2 repro shape: unparsable token at the real lock path,
+    // written moments before the writer runs.
+    writeFileSync(lockPath, "garbage-no-pid");
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
   test("aged garbage locks are recoverable like empty locks (#302/#435)", () => {
     for (const garbage of ["garbage-no-pid", "12345", "999999:zz", "  \n"]) {
       const { xdg, project } = makeTemp();
@@ -1345,6 +1363,496 @@ describe("torn board tail (#226/#227/#228)", () => {
     const all = readBoard(run.runDir, 0, { dataDir: xdg });
     expect(all.length).toBe(5002);
     expect(all.at(-1)?.seq).toBe(5002);
+  });
+});
+
+describe("FIFO/non-regular store files fail closed instead of hanging (#379)", () => {
+  function plantFifo(path: string): void {
+    const result = spawnSync("mkfifo", [path], { encoding: "utf8" });
+    expect(result.status, `mkfifo ${path}: ${String(result.stderr)}`).toBe(0);
+  }
+
+  test("readBoard on a FIFO board.jsonl fails invalid_input promptly, never blocks in open", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "board.jsonl"));
+    plantFifo(join(run.runDir, "board.jsonl"));
+    const started = Date.now();
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_input");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  test("loadRun/loadMembers on FIFO run.json/members.json fail invalid_input promptly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "run.json"));
+    plantFifo(join(run.runDir, "run.json"));
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_input");
+
+    const second = createRun(project, { dataDir: xdg, runId: "run-2" });
+    rmSync(join(second.runDir, "members.json"));
+    plantFifo(join(second.runDir, "members.json"));
+    expectCode(() => loadMembers(second.runDir, { dataDir: xdg }), "invalid_input");
+  }, 15_000);
+});
+
+describe("corrupt board lines fail closed consistently on read AND append (#306)", () => {
+  test("mid-board corrupt line: append refuses instead of minting seqs on an unreadable board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const lines = readFileSync(boardPath, "utf8").trim().split("\n");
+    lines[1] = "GARBAGE";
+    writeFileSync(boardPath, `${lines.join("\n")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Refused append left the board byte-identical (no seq minted, no extension).
+    expect(readFileSync(boardPath, "utf8")).toBe(`${lines.join("\n")}\n`);
+  });
+
+  test("duplicate-seq line: append refuses instead of minting the duplicate seq again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "c" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expect(readFileSync(boardPath, "utf8")).toBe(`${line(1, "a")}\n${line(1, "b")}\n`);
+  });
+});
+
+describe("repairBoard heals corrupt boards (#306)", () => {
+  test("terminated garbage tail: repair drops+quarantines it, then reads/appends work again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    writeFileSync(boardPath, `${readFileSync(boardPath, "utf8")}GARBAGE\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "x" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result.kept).toBe(1);
+    expect(result.dropped).toBe(1);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:m1"]);
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg });
+    expect(posted.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  test("mid-board corruption: repair keeps valid lines verbatim (seq gap preserved) and quarantines the bad line", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8").trim().split("\n");
+    const corrupted = [...before];
+    corrupted[1] = "GARBAGE";
+    writeFileSync(boardPath, `${corrupted.join("\n")}\n`);
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readFileSync(boardPath, "utf8")).toBe(`${before[0]}\n${before[2]}\n`);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 3]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }).seq).toBe(4);
+  });
+
+  test("duplicate seq: repair drops the later duplicate and appends continue from the kept seq", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n${line(2, "c")}\n`);
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:a", "2:c"]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "d" }, { dataDir: xdg }).seq).toBe(3);
+  });
+
+  test("healthy board: repair is a byte-identical no-op with no quarantine file", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8");
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toEqual({ kept: 1, dropped: 0, quarantinePath: null });
+    expect(readFileSync(boardPath, "utf8")).toBe(before);
+  });
+
+  test("repair refuses when run.json is corrupt (same gate as append)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl"), "GARBAGE\n");
+    writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
+    expectCode(() => repairBoard(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
+});
+
+describe("writeView/writePlan: lock, monotonicity, CAS (#305)", () => {
+  test("stale view (lower as_of_seq) is refused and the fresher stored view survives", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const fresh = validView();
+    fresh["as_of_seq"] = 10;
+    fresh["headline"] = "FRESH seq10";
+    writeView(run.runDir, fresh, { dataDir: xdg });
+
+    const stale = validView();
+    stale["as_of_seq"] = 2;
+    stale["headline"] = "STALE seq2";
+    expectCode(() => writeView(run.runDir, stale, { dataDir: xdg }), "invalid_view");
+
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["as_of_seq"]).toBe(10);
+    expect(stored["headline"]).toBe("FRESH seq10");
+  });
+
+  test("equal as_of_seq rewrite is allowed; corrupt stored view fails closed instead of being overwritten", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const first = validView();
+    first["headline"] = "first seq3";
+    writeView(run.runDir, first, { dataDir: xdg });
+    const rewrite = validView();
+    rewrite["headline"] = "rewrite seq3";
+    writeView(run.runDir, rewrite, { dataDir: xdg });
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["headline"]).toBe("rewrite seq3");
+
+    writeFileSync(join(run.runDir, "view.json"), "GARBAGE{{{");
+    expectCode(() => writeView(run.runDir, validView(), { dataDir: xdg }), "invalid_view");
+    expect(readFileSync(join(run.runDir, "view.json"), "utf8")).toBe("GARBAGE{{{");
+  });
+
+  test("writePlan CAS: expectedPlan must match the stored plan, stale writers lose loudly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planA = validPlan();
+    const planB = validPlan();
+    rec(planB["goal"])["title"] = "Bravo Four Five Six";
+    const planC = validPlan();
+    rec(planC["goal"])["title"] = "Charlie Seven Eight Nine";
+
+    // CAS against a missing stored plan refuses.
+    expectCode(() => writePlan(run.runDir, planA, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    writePlan(run.runDir, planA, { dataDir: xdg });
+    // Matching expected (deep-equal plan, different key order is fine) writes.
+    writePlan(run.runDir, planB, { dataDir: xdg, expectedPlan: planA });
+    // The second writer still holding planA as its base now loses loudly.
+    expectCode(() => writePlan(run.runDir, planC, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(stored.goal.title).toBe("Bravo Four Five Six");
+  });
+
+  test("concurrent process writePlan calls serialize under the board lock; final plan is exactly one writer's", async () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const titles = ["Alpha One Two Three", "Bravo Four Five Six", "Charlie Seven Eight Nine"];
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const workers = titles.map((title) => {
+      const plan = validPlan();
+      rec(plan["goal"])["title"] = title;
+      const script = [
+        `const core = await import(${JSON.stringify(corePath)});`,
+        `core.writePlan(${JSON.stringify(run.runDir)}, ${JSON.stringify(plan)}, { dataDir: ${JSON.stringify(xdg)} });`,
+        `console.log("PLAN_OK");`,
+      ].join("\n");
+      return new Promise<{ title: string; status: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+        const child = spawn(process.execPath, ["-e", script], { encoding: "utf8" } as never);
+        let stdout = "";
+        let stderr = "";
+        (child.stdout as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stdout += String(d); });
+        (child.stderr as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stderr += String(d); });
+        child.on("error", (error) => resolvePromise({ title, status: null, stdout, stderr: stderr + String(error) }));
+        child.on("close", (status) => resolvePromise({ title, status, stdout, stderr }));
+      });
+    });
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      expect(r.status, `${r.title}: stdout=${r.stdout} stderr=${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain("PLAN_OK");
+    }
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(titles).toContain(stored.goal.title);
+    expect(validatePlan(stored as unknown) as unknown).toBe(stored);
+  }, 30_000);
+});
+
+describe("power-loss durability: fsync on atomic writes and board appends (#304)", () => {
+  // The #304 defect is a proven ABSENCE (grep fsyncSync|fdatasyncSync src/ = 0
+  // hits at filing): tmp+rename alone is process-crash-atomic but a power
+  // loss can lose the rename, revert content, or lose acknowledged board
+  // posts. Power loss cannot be simulated on this host, so — like the
+  // Wave-2 verification — the regression pin is at the code level: the
+  // sync points must exist in the write paths. Behavioral atomicity
+  // (tmp+rename, no torn files) is pinned by the rest of the suite.
+  test("core write paths fsync the tmp file before rename, the directory after rename, and board appends before close", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    expect(source.match(/fsyncSync\(/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("fsyncDirectorySync");
+    // The directory sync must run after the rename in writeTextAtomic.
+    const atomicStart = source.indexOf("function writeTextAtomic");
+    const renameAt = source.indexOf("renameSync(tmpPath, filePath)", atomicStart);
+    const dirSyncAt = source.indexOf("fsyncDirectorySync(dirname(filePath))", atomicStart);
+    expect(atomicStart).toBeGreaterThan(-1);
+    expect(renameAt).toBeGreaterThan(-1);
+    expect(dirSyncAt).toBeGreaterThan(renameAt);
+  });
+});
+
+describe("empty/relative XDG_DATA_HOME (#319)", () => {
+  function withXdgEnv(value: string | undefined, fn: () => void): void {
+    const previous = process.env["XDG_DATA_HOME"];
+    if (value === undefined) delete process.env["XDG_DATA_HOME"];
+    else process.env["XDG_DATA_HOME"] = value;
+    try {
+      fn();
+    } finally {
+      if (previous === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previous;
+    }
+  }
+
+  function defaultStoreRoot(): string {
+    return storeRootPath({ xdgDataHome: join(homedir(), ".local", "share") });
+  }
+
+  test("empty XDG_DATA_HOME env falls through to the default home store (empty means unset)", () => {
+    withXdgEnv("", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv("   ", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv(undefined, () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+      // An explicitly empty option also falls through to the default.
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(defaultStoreRoot());
+      expect(storeRootPath({ dataDir: "" })).toBe(defaultStoreRoot());
+    });
+  });
+
+  test("empty explicit option falls through to a valid env value", () => {
+    const { xdg } = makeTemp();
+    withXdgEnv(xdg, () => {
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(storeRootPath({ xdgDataHome: xdg }));
+    });
+  });
+
+  test("relative XDG_DATA_HOME (env or option) fails closed instead of resolving against cwd", () => {
+    withXdgEnv("reldata-x", () => {
+      expectCode(() => storeRootPath(), "invalid_input");
+    });
+    withXdgEnv(undefined, () => {
+      expectCode(() => storeRootPath({ xdgDataHome: "reldata-y" }), "invalid_input");
+      expectCode(() => storeRootPath({ dataDir: "reldata-z" }), "invalid_input");
+    });
+    const { xdg, project } = makeTemp();
+    expectCode(() => createRun(project, { dataDir: "reldata-w", runId: "run-1" }), "invalid_input");
+    expect(existsSync(join(project, "reldata-w"))).toBe(false);
+    void xdg;
+  });
+});
+
+describe("readBoard never split-brains from loadRun (#434/#323)", () => {
+  test("corrupt run.json: readBoard fails invalid_json instead of serving the board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), "GARBAGE{{{");
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => readBoardForMember(run.runDir, "w1", 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => messagesFor("w1", run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing run.json: readBoard fails not_found", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "run.json"));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "not_found");
+  });
+
+  test("runId-mismatched run.json: readBoard fails invalid_json", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    const record = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+    record["runId"] = "run-other";
+    writeFileSync(join(run.runDir, "run.json"), JSON.stringify(record));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing board.jsonl is damage (not_found), never an empty board; a present empty board still reads []", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Healthy empty: createRun initializes board.jsonl present-but-empty.
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    rmSync(join(run.runDir, "board.jsonl"));
+    const err = catchRunError(() => readBoard(run.runDir, 0, { dataDir: xdg }));
+    expect(err.code).toBe("not_found");
+    expect(err.message).toContain("board missing");
+  });
+});
+
+describe("members.json registry string/count caps (#410)", () => {
+  test("addMember refuses unbounded role, channels list, model refs, and session strings; at-cap values pass", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", role: `r${"x".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () =>
+        addMember(
+          run.runDir,
+          { name: "w1", channels: Array.from({ length: 5_000 }, (_, i) => `c${i}`) },
+          { dataDir: xdg },
+        ),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m".repeat(70_000), providerID: "p" } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m", providerID: "p".repeat(70_000) } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", sessionID: "s".repeat(70_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    // Boundary: role at the 32-char pattern bound and a 1024-byte model id pass.
+    const ok = addMember(
+      run.runDir,
+      { name: "w1", role: `r${"x".repeat(31)}`, model: { id: "m".repeat(1024), providerID: "p" } },
+      { dataDir: xdg },
+    );
+    expect(ok.role).toHaveLength(32);
+    expect(ok.model?.id).toHaveLength(1024);
+  });
+
+  test("createChannel refuses overlong names and topics; at-cap topic passes", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(32)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: "ops", topic: "t".repeat(5_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    const ok = createChannel(run.runDir, { name: "ops", topic: "t".repeat(1024) }, { dataDir: xdg });
+    expect(ok.topic).toHaveLength(1024);
+    const longName = createChannel(run.runDir, { name: `c${"a".repeat(31)}` }, { dataDir: xdg });
+    expect(longName.name).toHaveLength(32);
+  });
+
+  test("stored members.json over caps fails closed on load (strings, channels list, member/channel counts)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const base = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const baseMembers = base["members"] as Array<Record<string, unknown>>;
+    const writeRegistry = (mutate: (doc: Record<string, unknown>) => void) => {
+      const doc = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+      mutate(doc);
+      writeFileSync(membersPath, JSON.stringify(doc));
+    };
+
+    // 70k role in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["role"] = "r".repeat(70_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 5000-entry channels list in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["channels"] = Array.from({ length: 5_000 }, (_, i) => `c${i}`);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Overlong channel topic in storage.
+    writeRegistry((doc) => {
+      (doc["channels"] as Array<Record<string, unknown>>)[0]!["topic"] = "t".repeat(5_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 1025 members in storage (over the count cap).
+    writeRegistry((doc) => {
+      const template = baseMembers[1] as Record<string, unknown>;
+      const many: Array<Record<string, unknown>> = [baseMembers[0] as Record<string, unknown>];
+      for (let i = 0; i < 1024; i += 1) many.push({ ...template, name: `m${i}` });
+      doc["members"] = many;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 257 registry channels in storage (over the count cap).
+    writeRegistry((doc) => {
+      const channels: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < 257; i += 1) {
+        channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+      }
+      doc["channels"] = channels;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Restored base registry loads clean again.
+    writeFileSync(membersPath, JSON.stringify(base));
+    expect(loadMembers(run.runDir, { dataDir: xdg }).members.map((m) => m.name)).toEqual(["coordinator", "w1"]);
+  });
+
+  test("write paths cannot grow a registry past the caps (createChannel/addMember/subscribeMember)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const doc = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const channels: Array<Record<string, unknown>> = [
+      { name: "main", topic: "", creator: "coordinator", archived: false },
+    ];
+    for (let i = 0; i < 255; i += 1) {
+      channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+    }
+    doc["channels"] = channels;
+    const members = doc["members"] as Array<Record<string, unknown>>;
+    members[1]!["channels"] = channels.slice(1, 65).map((c) => c["name"] as string);
+    writeFileSync(membersPath, JSON.stringify(doc));
+
+    // Registry already holds 256 channels: the next createChannel refuses.
+    expectCode(() => createChannel(run.runDir, { name: "overflow" }, { dataDir: xdg }), "invalid_member");
+    // Member already subscribed to 64 channels: the next subscribe refuses.
+    expectCode(() => subscribeMember(run.runDir, "w1", "c100", { dataDir: xdg }), "invalid_member");
   });
 });
 
