@@ -975,6 +975,48 @@ async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
  * (naming the effort and the available variants). No variant ids are ever
  * hardcoded — the roster is runtime-governed (GT §5).
  */
+/**
+ * Caller (coordinator) model at add-time (#330): the calling session's
+ * model via `session.get` (same extraction as workflow `inherit`), with
+ * the newest-assistant context-model fallback. Null when unresolvable
+ * (no caller sessionID, get unavailable/failing, no usable model) — the
+ * caller then falls back to the host default explicitly, never silently.
+ * `extractModelRef` is declared below (function hoisting).
+ */
+async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberModelRef | null> {
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) return null;
+  const getFn = hostFn(ctx, "session", "get");
+  if (getFn !== undefined) {
+    let ref: MemberModelRef | null = null;
+    try {
+      const raw = await getFn({ sessionID });
+      ref = extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
+    } catch {
+      ref = null;
+    }
+    if (ref !== null) return ref;
+  }
+  const contextFn = hostFn(ctx, "session", "context");
+  if (contextFn !== undefined) {
+    let rawContext: unknown;
+    try {
+      rawContext = await contextFn({ sessionID });
+    } catch {
+      rawContext = undefined;
+    }
+    if (Array.isArray(rawContext)) {
+      for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+        const message = rawContext[index];
+        if (!isRecord(message)) continue;
+        const ref = extractModelRef(safeGet(message, "model"));
+        if (ref !== null) return ref;
+      }
+    }
+  }
+  return null;
+}
+
 async function applyEffortVariant(
   ctx: unknown,
   base: MemberModelRef,
@@ -3989,7 +4031,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or, when model is omitted, the caller/coordinator session's model, else ctx.model.default()) and is passed to session.create + the registry declaration. When model is omitted entirely the member inherits the caller/coordinator session's model at add-time (#330, via session.get/context; host default only when unresolvable). Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq,model?}]} where createdSeq is the brief post seq and model is the resolved model when one was determined.",
     input: {
       type: "object",
       properties: {
@@ -3998,7 +4040,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         brief: { type: "string", minLength: 1, description: "Brief text posted as `@name <brief>` and prompted to the new session." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
-        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
+        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
@@ -4100,17 +4142,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
         // any member is created (a miss/conflict fails with zero side
         // effects, like the fork preflight above). With no explicit model
-        // the host default model is the base; with neither, effort is an
-        // ERROR (never silently dropped).
+        // the caller/coordinator model (#330) is the base, then the host
+        // default; with neither, effort is an ERROR (never silently dropped).
         let effectiveModelRef = modelRef;
+        // #330: omitted model inherits the coordinator/caller session's
+        // model at add-time (agy parity) — resolved once before the loop.
+        const inheritedModelRef = effectiveModelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
         if (effort !== undefined) {
-          const baseRef = modelRef ?? (await defaultModelRef(ctx));
+          const baseRef = modelRef ?? inheritedModelRef ?? (await defaultModelRef(ctx));
           if (baseRef === null) {
             throw new InputError(
               "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
             );
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
+        } else if (inheritedModelRef !== null) {
+          effectiveModelRef = inheritedModelRef;
         }
         // #322: the spawn gate above already refused bound-member callers,
         // so every member created here is a coordinator child.
@@ -4162,6 +4209,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               role: existing.role,
               createdSeq: briefPost.seq,
               resumed: true,
+              ...(existing.model !== null ? { model: existing.model } : {}),
             });
             continue;
           }
@@ -4179,14 +4227,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
             }
           }
-          // Resume with an effort-resolved model: re-declare it so the
-          // registry matches the session about to be created (#235).
-          if (existing !== null && effort !== undefined && effectiveModelRef !== undefined) {
+          // Resume with a resolved model (effort #235 or inherited #330):
+          // re-declare it so the registry matches the session about to be created.
+          if (existing !== null && effectiveModelRef !== undefined) {
             try {
               updateMember(runDir, memberName, { model: effectiveModelRef });
             } catch (error) {
               throw new InputError(
-                `swarm_add effort model update failed for member ${memberName}: ${detailText(error)}`,
+                `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
               );
             }
           }
@@ -4262,6 +4310,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             workspaceMode: workspace.mode,
             role: effectiveRole,
             createdSeq: briefMessage.seq,
+            // #330: resolved model (agy returns it on add) — absent only
+            // when no model was resolvable and the host default applies.
+            ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
           });
         }
         return jsonResult({ members: membersOut });
@@ -4310,7 +4361,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
             derivedState = "working";
           }
-          const modelText = member.model?.id ?? parsedGet?.modelID ?? "inherit";
+          const modelText = member.model?.id ?? parsedGet?.modelID ?? "unknown";
           const workspaceText = member.workspace.path ?? member.workspace.mode;
           const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
           const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);

@@ -2946,7 +2946,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(busy).toContain("is busy; wait for it to stop");
-    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+    // #330: alpha inherited the coordinator session's model at add-time
+    // (fake get() default host-model); the refused switch changed nothing.
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "host-model", providerID: "hostprov" });
 
     captured.host.getBusy.delete(alphaSession);
     const switched = parseJsonText(
@@ -3029,6 +3031,46 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(ok["seq"]).toBe(1);
     const board = readBoard(handle.runDir, 0);
     expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("#330 swarm_add with omitted model inherits the coordinator's model at add-time (create + registry + result); effort bases on it too", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue330-inherit" });
+    // Coordinator runs a non-default model (fake get() honors a seeded session model).
+    captured.host.sessions.set("ses_3d1_coord_root", {
+      id: "ses_3d1_coord_root",
+      model: { id: "coord-model", providerID: "coordprov" },
+    });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(alphaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(alpha?.["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+
+    // Effort without an explicit model bases on the coordinator's model, not host default.
+    captured.host.listResult = {
+      data: [{ id: "coord-model", providerID: "coordprov", variants: [{ id: "low" }] }],
+    };
+    captured.host.defaultResult = { data: { id: "host-default", providerID: "hostprov" } };
+    const gammaResult = await toolByName(captured.tools, "swarm_add").execute(
+      { runId: handle.runId, name: "gamma", brief: "gamma brief", effort: "low" },
+      coordCtx,
+    );
+    expect(resultText(gammaResult).startsWith("ERROR:")).toBe(false);
+    const gammaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(gammaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov", variant: "low" });
+    expect(getMember(handle.runDir, "gamma").model).toEqual({
+      id: "coord-model",
+      providerID: "coordprov",
+      variant: "low",
+    });
+
+    // Status never renders the masking literal "inherit" for an unknown model.
+    addMember(handle.runDir, { name: "delta" });
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const deltaLine = text.split("\n").find((line) => line.startsWith("delta ")) ?? "";
+    expect(deltaLine).toContain("model=unknown");
+    expect(deltaLine).not.toContain("model=inherit");
   });
 
   test("#334 swarm_title persists to run.json; swarm_status shows title/head/open_board + per-member killed/last_post_time", async () => {
@@ -4870,13 +4912,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(listMembers(handle.runDir).some((member) => member.name === "effmiss")).toBe(false);
     expect(listMembers(handle.runDir).some((member) => member.name === "effconf")).toBe(false);
 
-    // No explicit model: ctx.model.default() is the resolution base.
-    const viaDefault = parseJsonText(
+    // No explicit model: the caller/coordinator session's model is the
+    // resolution base (#330 — coordinator here runs the same muse model).
+    captured.host.sessions.set("ses_3ea_coord", { id: "ses_3ea_coord", model: { ...muse } });
+    const viaCaller = parseJsonText(
       await add({ runId: handle.runId, name: "effdef", brief: "b", effort: "high" }, coordCtx3ea),
     ) as { members: Array<Record<string, unknown>> };
-    expect(viaDefault.members[0]?.["name"]).toBe("effdef");
+    expect(viaCaller.members[0]?.["name"]).toBe("effdef");
     expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
     expect(getMember(handle.runDir, "effdef").model).toEqual({ ...muse, variant: "high" });
+
+    // No caller session at all: ctx.model.default() is the fallback base.
+    const viaDefault = parseJsonText(
+      await add({ runId: handle.runId, name: "effdef2", brief: "b", effort: "high" }, { agent: "coordinator" }),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(viaDefault.members[0]?.["name"]).toBe("effdef2");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
+    expect(getMember(handle.runDir, "effdef2").model).toEqual({ ...muse, variant: "high" });
 
     // No model list at all: explicit model + effort cannot be verified.
     const noList = monitorSetup();
@@ -4889,7 +4941,10 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       ),
     );
     expect(unverifiable).toContain("cannot verify effort variant without model list");
-    // ...and with no model either, there is nothing to resolve against.
+    // ...and with no model either (and no caller session model resolvable
+    // via session.get/context), there is nothing to resolve against.
+    const noListSession = noList.ctx.session as Record<string, unknown> | undefined;
+    if (noListSession !== undefined) delete noListSession["get"];
     const unresolvable = expectError(
       await toolByName(noList.tools, "swarm_add").execute(
         { runId: noListHandle.runId, name: "effy", brief: "b", effort: "low" },
