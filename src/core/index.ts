@@ -193,15 +193,31 @@ export interface StoreOptions {
 }
 
 function xdgDataHome(options?: StoreOptions): string {
-  const raw =
-    options?.dataDir ??
-    options?.xdgDataHome ??
-    process.env["XDG_DATA_HOME"] ??
-    join(homedir(), ".local", "share");
-  if (typeof raw !== "string" || raw.trim() === "") {
-    fail("invalid_input", "XDG data home must be a non-empty path");
+  // #319: an empty/blank value at ANY layer (explicit option, env) means
+  // "unset" and falls through to the next source, ending at the default
+  // `~/.local/share` — `XDG_DATA_HOME=` must not hard-break commands the
+  // unset form serves fine. A relative value fails closed instead of
+  // resolving against cwd (the same command from another cwd must never
+  // silently address a different store). Non-string options are a caller
+  // bug and fail exactly as before.
+  const candidates: readonly unknown[] = [
+    options?.dataDir,
+    options?.xdgDataHome,
+    process.env["XDG_DATA_HOME"],
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    if (typeof candidate !== "string") {
+      fail("invalid_input", "XDG data home must be a non-empty path");
+    }
+    const value = candidate.trim();
+    if (value === "") continue;
+    if (!isAbsolute(value)) {
+      fail("invalid_input", `XDG data home must be an absolute path: ${boundedEcho(value)}`);
+    }
+    return resolve(value);
   }
-  return resolve(raw);
+  return resolve(join(homedir(), ".local", "share"));
 }
 
 /**

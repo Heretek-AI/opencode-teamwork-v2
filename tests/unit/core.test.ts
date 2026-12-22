@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   MAX_BOARD_TEXT_BYTES,
@@ -65,6 +65,7 @@ import {
   removeMemberWorkspace,
   resolveRunDir,
   setWorkflowTier,
+  storeRootPath,
   subscribeMember,
   undeliveredFor,
   unsubscribeMember,
@@ -1602,6 +1603,60 @@ describe("power-loss durability: fsync on atomic writes and board appends (#304)
     expect(atomicStart).toBeGreaterThan(-1);
     expect(renameAt).toBeGreaterThan(-1);
     expect(dirSyncAt).toBeGreaterThan(renameAt);
+  });
+});
+
+describe("empty/relative XDG_DATA_HOME (#319)", () => {
+  function withXdgEnv(value: string | undefined, fn: () => void): void {
+    const previous = process.env["XDG_DATA_HOME"];
+    if (value === undefined) delete process.env["XDG_DATA_HOME"];
+    else process.env["XDG_DATA_HOME"] = value;
+    try {
+      fn();
+    } finally {
+      if (previous === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previous;
+    }
+  }
+
+  function defaultStoreRoot(): string {
+    return storeRootPath({ xdgDataHome: join(homedir(), ".local", "share") });
+  }
+
+  test("empty XDG_DATA_HOME env falls through to the default home store (empty means unset)", () => {
+    withXdgEnv("", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv("   ", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv(undefined, () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+      // An explicitly empty option also falls through to the default.
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(defaultStoreRoot());
+      expect(storeRootPath({ dataDir: "" })).toBe(defaultStoreRoot());
+    });
+  });
+
+  test("empty explicit option falls through to a valid env value", () => {
+    const { xdg } = makeTemp();
+    withXdgEnv(xdg, () => {
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(storeRootPath({ xdgDataHome: xdg }));
+    });
+  });
+
+  test("relative XDG_DATA_HOME (env or option) fails closed instead of resolving against cwd", () => {
+    withXdgEnv("reldata-x", () => {
+      expectCode(() => storeRootPath(), "invalid_input");
+    });
+    withXdgEnv(undefined, () => {
+      expectCode(() => storeRootPath({ xdgDataHome: "reldata-y" }), "invalid_input");
+      expectCode(() => storeRootPath({ dataDir: "reldata-z" }), "invalid_input");
+    });
+    const { xdg, project } = makeTemp();
+    expectCode(() => createRun(project, { dataDir: "reldata-w", runId: "run-1" }), "invalid_input");
+    expect(existsSync(join(project, "reldata-w"))).toBe(false);
+    void xdg;
   });
 });
 
