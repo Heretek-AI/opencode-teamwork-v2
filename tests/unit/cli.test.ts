@@ -377,6 +377,36 @@ describe("status incomplete derivation (#112)", () => {
     expect(incompleteMembers(prefixed)).toEqual(["parser"]);
   });
 
+  test("quoted binding later in summary does not reclassify legacy completion (#118 CR)", () => {
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      // Legacy completion whose summary merely quotes an example binding.
+      { seq: 3, from: "alice", text: "[done] updated parser; example: [done] brief=#1", mentions: [] },
+    ]);
+    // Anchored parse: no leading binding -> legacy path, posted after #2.
+    expect(incompleteMembers(messages)).toEqual([]);
+  });
+
+  test("pre-brief binding rejected; legacy completion after re-brief counts despite stale binding (#118 CR)", () => {
+    const preBrief = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      // Declares brief=#3 before #3 exists: must never satisfy a later brief.
+      { seq: 2, from: "alice", text: "@coordinator [done] brief=#3 premature", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(preBrief)).toEqual(["alice"]);
+
+    const mixed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] brief=#1 landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+      { seq: 4, from: "alice", text: "[done] landed", mentions: [] },
+    ]);
+    // Tracked separately: the unbound completion at #4 satisfies brief #3.
+    expect(incompleteMembers(mixed)).toEqual([]);
+  });
+
   test("status prints incomplete=unknown per run when its board is unreadable (#112 CR)", async () => {
     const core: CoreSeam = {
       createRun: () => ({}),

@@ -359,10 +359,15 @@ function isDonePost(text: string): boolean {
   return /^\s*(@coordinator\s+)?\[done\]/i.test(text);
 }
 
-/** Brief binding a completion declares: `[done] brief=#<N>` (#112 protocol). */
+/**
+ * Brief binding a completion declares: `[done] brief=#<N>` (#112 protocol).
+ * Anchored to the same leading form as `isDonePost` (optional `@coordinator`
+ * prefix, then `[done]` at text start) so a binding quoted later in the
+ * summary cannot reclassify the completion (CodeRabbit #118).
+ */
 function doneBriefBinding(text: string): number | undefined {
-  const match = /\[done\]\s+brief=#(\d+)/i.exec(text);
-  return match?.[1] === undefined ? undefined : Number.parseInt(match[1], 10);
+  const match = /^\s*(@coordinator\s+)?\[done\]\s+brief=#(\d+)/i.exec(text);
+  return match?.[2] === undefined ? undefined : Number.parseInt(match[2], 10);
 }
 
 /**
@@ -380,7 +385,10 @@ function doneBriefBinding(text: string): number | undefined {
  */
 export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   const briefSeq = new Map<string, number>();
-  const doneSeq = new Map<string, number>();
+  // Latest UNBOUND (legacy) completion per author. Bound completions are
+  // tracked separately and never feed this map, so a stale binding cannot
+  // mask a valid legacy completion posted after a re-brief (CodeRabbit #118).
+  const unboundDoneSeq = new Map<string, number>();
   const boundDone = new Map<string, Set<number>>();
   for (const message of messages) {
     const author = statusMemberName(message.from);
@@ -393,21 +401,28 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
       }
     }
     if (isDonePost(message.text)) {
-      doneSeq.set(author, Math.max(doneSeq.get(author) ?? -1, message.seq));
       const binding = doneBriefBinding(message.text);
-      if (binding !== undefined) {
+      if (binding === undefined) {
+        unboundDoneSeq.set(author, Math.max(unboundDoneSeq.get(author) ?? -1, message.seq));
+      } else if (message.seq > binding) {
+        // Bindings posted before their referenced brief never count
+        // (CodeRabbit #118); only record post-brief bindings.
         const set = boundDone.get(author) ?? new Set<number>();
         set.add(binding);
         boundDone.set(author, set);
       }
+      // Early bound posts (seq <= binding) are simply not recorded: they
+      // neither satisfy any brief nor block the legacy sequence path.
     }
   }
   return [...briefSeq.entries()]
     .filter(([name, seq]) => {
       if (boundDone.get(name)?.has(seq)) return false;
-      if (boundDone.has(name)) return true; // bound completions name their brief; stale bindings never satisfy the latest
-      // Legacy unbounded completion: sequence order only.
-      return (doneSeq.get(name) ?? -1) < seq;
+      // Legacy unbounded completion: sequence order only, tracked
+      // separately from bound completions so stale bindings never mask a
+      // valid post-re-brief legacy completion (CodeRabbit #118). Bound
+      // completions naming other briefs do not satisfy this brief either.
+      return (unboundDoneSeq.get(name) ?? -1) < seq;
     })
     .map(([name]) => name)
     .sort((a, b) => a.localeCompare(b));

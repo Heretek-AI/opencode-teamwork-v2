@@ -23,7 +23,10 @@ own their conversations. The shared board is your only control channel.
 3. Brief each worker with a public board post: `@name <brief>`, addressed to
    the worker's **exact** member name (exact sharded names like `@parser-1`,
    not the `@parser` prefix — `status`' incomplete derivation matches exact
-   names only, even though the wake filter honors prefixes). The brief is
+   names only, even though the wake filter honors prefixes). Keep incidental
+   `@other` tokens out of briefs: any coordinator `@member` post counts as
+   that member's (re-)brief for `status`, so an incidental mention opens a
+   fresh incomplete obligation. The brief is
    the worker's first message and must carry: owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
