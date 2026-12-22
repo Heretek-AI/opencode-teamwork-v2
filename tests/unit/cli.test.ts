@@ -1751,6 +1751,24 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
     expect(ghost.err[0]).toContain("ERROR:");
   });
+
+  test("corrupt run.json: kill fails closed exit 1 and never flags the member (#335)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "kill corrupt", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "run.json"), "GARBAGE{{{");
+
+    const corrupt = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha", "--force"], corrupt.io)).toBe(1);
+    expect(corrupt.out).toEqual([]);
+    expect(corrupt.err[0]).toContain("ERROR:");
+    expect(corrupt.err[0]).toContain("invalid JSON");
+    const members = JSON.parse(readFileSync(join(handle.runDir, "members.json"), "utf8")) as {
+      members: Array<{ name: string; state: string }>;
+    };
+    expect(members.members.find((m) => m.name === "alpha")?.state).toBe("waiting");
+  });
 });
 
 describe("P2 #334: CLI status title/head/open_board parity", () => {

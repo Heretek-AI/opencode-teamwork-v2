@@ -2234,6 +2234,12 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // Fail closed on a corrupt run (#335): `status` declares a run with an
+  // unparsable run.json corrupt, so kill must not mutate members.json
+  // inside it. Load/validate run.json first, exactly like `tiers` does;
+  // a load failure is a runtime ERROR exit 1 via main, before any flag.
+  const loadRunFn = seamRequired(core.loadRun, "loadRun");
+  await loadRunFn(runDir, { projectDir, env: io.env });
   const getMemberFn = seamRequired(core.getMember, "getMember");
   const landFn = seamRequired(core.landMemberWorkspace, "landMemberWorkspace");
   const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
