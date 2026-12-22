@@ -66,6 +66,16 @@ interface HostControl {
   waitThrowSessions: Set<string>;
   listResult: unknown;
   defaultResult: unknown;
+  /** Tier 3D2: last prompt text per session (prompt responder + wait delay keying). */
+  promptTexts: Map<string, string>;
+  /** Tier 3D2: when set, prompt() seeds context() with an assistant reply. */
+  assistantForPrompt: ((sessionID: string, promptText: string) => string | undefined) | undefined;
+  /** Tier 3D2: raw `tokens` value returned by get() instead of the default breakdown. */
+  tokensOverride: unknown;
+  /** Tier 3D2: default wait() delay in ms (interrupt shortens it). */
+  waitDelayMs: number;
+  /** Tier 3D2: per-prompt wait() delay override (ms). */
+  waitDelayForPrompt: ((promptText: string) => number) | undefined;
 }
 
 function newHostControl(): HostControl {
@@ -87,12 +97,19 @@ function newHostControl(): HostControl {
       ],
     },
     defaultResult: { data: { id: "group/muse-x", providerID: "magpie" } },
+    promptTexts: new Map(),
+    assistantForPrompt: undefined,
+    tokensOverride: undefined,
+    waitDelayMs: 0,
+    waitDelayForPrompt: undefined,
   };
 }
 
 let fakeSessionCounter = 0;
 
 function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
+  // Tier 3D2: interrupt() shortens a delayed wait() (host-proven semantics).
+  const pendingWaits = new Map<string, () => void>();
   const argRecord = (arg: unknown): Record<string, unknown> =>
     arg !== null && typeof arg === "object" && !Array.isArray(arg) ? (arg as Record<string, unknown>) : {};
   const record = (method: string, arg: unknown): Record<string, unknown> => {
@@ -113,6 +130,12 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
       const input = record("prompt", arg);
       const sessionID = String(input["sessionID"] ?? "");
       if (host.promptThrowSessions.has(sessionID)) throw new Error("boom-prompt");
+      const promptText = typeof input["text"] === "string" ? input["text"] : "";
+      host.promptTexts.set(sessionID, promptText);
+      const reply = host.assistantForPrompt?.(sessionID, promptText);
+      if (reply !== undefined) {
+        host.contexts.set(sessionID, [{ role: "assistant", type: "assistant", content: reply }]);
+      }
       return { id: `msg_${sessionID}`, sessionID };
     },
     get: async (arg?: unknown) => {
@@ -125,7 +148,7 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
         id: sessionID,
         agent: existing?.["agent"] ?? "worker",
         model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
-        tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
+        tokens: host.tokensOverride ?? { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
         outcome: busy ? undefined : "succeeded",
         time: busy ? { busy: 12345 } : { idle: 12345 },
       };
@@ -140,12 +163,28 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
       const input = record("interrupt", arg);
       const sessionID = String(input["sessionID"] ?? "");
       if (host.interruptThrowSessions.has(sessionID)) throw new Error("boom-interrupt");
+      const release = pendingWaits.get(sessionID);
+      if (release !== undefined) {
+        pendingWaits.delete(sessionID);
+        release();
+      }
       return { interrupted: true };
     },
     wait: async (arg?: unknown) => {
       const input = record("wait", arg);
       const sessionID = String(input["sessionID"] ?? "");
       if (host.waitThrowSessions.has(sessionID)) throw new Error("boom-wait");
+      const promptText = host.promptTexts.get(sessionID) ?? "";
+      const delay = host.waitDelayForPrompt?.(promptText) ?? host.waitDelayMs;
+      if (delay > 0) {
+        await new Promise<void>((resolveWait) => {
+          pendingWaits.set(sessionID, resolveWait);
+          setTimeout(() => {
+            pendingWaits.delete(sessionID);
+            resolveWait();
+          }, delay);
+        });
+      }
       return {};
     },
     remove: async (arg?: unknown) => {
@@ -274,6 +313,8 @@ const EXPECTED_TOOLS = [
   "swarm_models",
   "swarm_title",
   "swarm_channel",
+  "workflow_run",
+  "workflow_status",
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
@@ -283,7 +324,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(typeof plugin.setup).toBe("function");
   });
 
-  test("setup registers the teamwork namespace and all 15 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 17 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -307,6 +348,8 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(toolByName(tools, "swarm_models").input.required ?? []).toEqual([]);
     expect(toolByName(tools, "swarm_title").input.required).toEqual(["runId", "title"]);
     expect(toolByName(tools, "swarm_channel").input.required).toEqual(["runId", "op"]);
+    expect(toolByName(tools, "workflow_run").input.required).toEqual(["description"]);
+    expect(toolByName(tools, "workflow_status").input.required).toEqual(["workflowId"]);
     const addProps = toolByName(tools, "swarm_add").input.properties;
     expect(addProps["name"]?.pattern).toBeDefined();
     expect(addProps["model"]?.required).toEqual(["id", "providerID"]);
@@ -856,7 +899,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 15 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 17 tools");
   });
 
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
@@ -2681,5 +2724,639 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+  });
+});
+
+describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
+  const wfCoordCtx = { sessionID: "ses_wfcaller", agent: "coordinator" };
+
+  function wfSetup(options?: { projectDir?: string }): Captured {
+    const captured = fakeContext({
+      withHostApi: true,
+      ...(options?.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+    });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  async function runWorkflow(
+    captured: Captured,
+    input: Record<string, unknown>,
+    callCtx: Record<string, unknown> = wfCoordCtx,
+  ): Promise<Record<string, unknown>> {
+    return parseJsonText(await toolByName(captured.tools, "workflow_run").execute(input, callCtx)) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  function errorOf(out: Record<string, unknown>): { name: string; message: string } {
+    return out["error"] as { name: string; message: string };
+  }
+
+  function hostCreateArgs(captured: Captured): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === "create")
+      .map((call) => call.arg as Record<string, unknown>);
+  }
+
+  function promptCallFor(captured: Captured, marker: string): Record<string, unknown> {
+    const call = captured.host.calls.find(
+      (entry) =>
+        entry.api === "session" &&
+        entry.method === "prompt" &&
+        typeof (entry.arg as Record<string, unknown>)["text"] === "string" &&
+        ((entry.arg as Record<string, unknown>)["text"] as string).includes(marker),
+    );
+    if (call === undefined) throw new Error(`no prompt call containing ${marker}`);
+    return call.arg as Record<string, unknown>;
+  }
+
+  function interruptedSessions(captured: Captured): string[] {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === "interrupt")
+      .map((call) => String((call.arg as Record<string, unknown>)["sessionID"] ?? ""));
+  }
+
+  function setRunTiers(runDir: string, tiers: unknown): void {
+    const path = join(runDir, "run.json");
+    const record = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    record["workflowTiers"] = tiers;
+    writeFileSync(path, `${JSON.stringify(record)}\n`);
+  }
+
+  function makeGitProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), "teamwork-3d2-git-"));
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+    };
+    git(["init", "-q"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "Tier3D2"]);
+    writeFileSync(join(dir, "seed.txt"), "seed\n", "utf8");
+    git(["add", "seed.txt"]);
+    git(["commit", "-qm", "seed"]);
+    return dir;
+  }
+
+  test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
+    const out = await runWorkflow(captured, {
+      description: "happy",
+      script: [
+        'phase("main");',
+        'log("starting", 1);',
+        'const r = await agent("turn-happy do it", {type:"object", required:["n"], properties:{n:{type:"integer"}}});',
+        "const tu = await tokens_used();",
+        "return {n: r.n, total: tu.total_tokens};",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    // Fake get tokens: input 10 + output 5 + reasoning 2 = 17; cache 999/7 excluded.
+    expect(out["result"]).toEqual({ n: 7, total: 17 });
+    expect(out["phases"]).toEqual(["main"]);
+    expect(out["logs"]).toEqual(expect.arrayContaining([expect.stringContaining("starting")]));
+    const creates = hostCreateArgs(captured);
+    expect(creates).toHaveLength(1);
+    // type_name absent => caller agent (self); model inherit via caller get().
+    expect(creates[0]).toMatchObject({
+      agent: "coordinator",
+      model: { id: "host-model", providerID: "hostprov" },
+      location: { directory: projectDir },
+    });
+    const promptText = String(promptCallFor(captured, "turn-happy")["text"] ?? "");
+    expect(promptText).toContain("Reply with ONLY a JSON value conforming to this JSON Schema:");
+    const sessionID = String(promptCallFor(captured, "turn-happy")["sessionID"] ?? "");
+    expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+  });
+
+  test("finish gate: empty context (no assistant text) fails the workflow as WorkflowError JSON", async () => {
+    const captured = wfSetup();
+    const out = await runWorkflow(captured, {
+      description: "empty-context",
+      script: 'return await agent("turn-empty", {type:"object"});',
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("no assistant text");
+    // Failed workflows are status JSON (error object present), never ERROR: text.
+    expect(out["error"]).toBeDefined();
+  });
+
+  test("finish gate: non-JSON reply fails with WorkflowError (status JSON, not a throw)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) =>
+      text.includes("turn-badjson") ? "definitely not json" : undefined;
+    const out = await runWorkflow(captured, {
+      description: "bad-json",
+      script: 'return await agent("turn-badjson", {type:"object"});',
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("not valid JSON");
+  });
+
+  test("finish gate: schema violation fails with WorkflowError", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-violate") ? '{"x":1}' : undefined);
+    const out = await runWorkflow(captured, {
+      description: "violation",
+      script: 'return await agent("turn-violate", {type:"object", required:["n"]});',
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("schema validation");
+  });
+
+  test("mini JSON-Schema validator: every documented keyword + nested, in-workflow", async () => {
+    const captured = wfSetup();
+    const objectSchema = { type: "object", properties: { a: { type: "integer" } }, additionalProperties: false };
+    const cases: Array<[string, string, Record<string, unknown>, boolean]> = [
+      ["type-int", "3", { type: "integer" }, true],
+      ["type-union", "null", { type: ["string", "null"] }, true],
+      ["enum-ok", '"green"', { enum: ["red", "green"] }, true],
+      ["enum-bad", '"blue"', { enum: ["red", "green"] }, false],
+      ["const-ok", "42", { const: 42 }, true],
+      ["const-bad", "43", { const: 42 }, false],
+      [
+        "nested-ok",
+        '{"a":{"b":"x"}}',
+        {
+          type: "object",
+          required: ["a"],
+          properties: { a: { type: "object", required: ["b"], properties: { b: { type: "string", minLength: 1 } } } },
+        },
+        true,
+      ],
+      ["items-ok", "[1,2,3]", { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 3 }, true],
+      ["items-bad", '["a"]', { type: "array", items: { type: "integer" } }, false],
+      ["addl-ok", '{"a":1}', objectSchema, true],
+      ["addl-bad", '{"a":1,"z":2}', objectSchema, false],
+      ["range-ok", "5", { minimum: 1, maximum: 10 }, true],
+      ["range-bad", "0", { minimum: 1 }, false],
+      ["str-ok", '"abc"', { type: "string", minLength: 2, maxLength: 5, pattern: "^[a-z]+$" }, true],
+      ["pattern-bad", '"ABC1"', { type: "string", pattern: "^[a-z]+$" }, false],
+      ["allof-ok", "5", { allOf: [{ minimum: 1 }, { maximum: 10 }] }, true],
+      ["anyof-ok", '"x"', { anyOf: [{ type: "integer" }, { type: "string" }] }, true],
+      ["anyof-bad", "true", { anyOf: [{ type: "integer" }, { type: "string" }] }, false],
+      ["oneof-ok", "5", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, true],
+      ["oneof-bad", "15", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, false],
+      ["unsupported-ok", "5", { type: "integer", format: "email", title: "ignored" }, true],
+    ];
+    const replies = new Map(cases.map(([label, reply]) => [label, reply]));
+    captured.host.assistantForPrompt = (_sid, text) => {
+      const match = /CASE:([a-z0-9-]+)/.exec(text);
+      return match === null ? undefined : replies.get(match[1] as string);
+    };
+    const scriptCases = cases.map(([label, , schema]) => [label, schema]);
+    const out = await runWorkflow(captured, {
+      description: "validator",
+      script: [
+        `const cases = ${JSON.stringify(scriptCases)};`,
+        "const results = {};",
+        "for (const [label, schema] of cases) {",
+        '  try { await agent("CASE:" + label, schema); results[label] = "ok"; }',
+        "  catch (e) { results[label] = e.name; }",
+        "}",
+        "return results;",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    const results = out["result"] as Record<string, string>;
+    for (const [label, , , expectedOk] of cases) {
+      expect(results[label]).toBe(expectedOk ? "ok" : "WorkflowError");
+    }
+  });
+
+  test("tiers: workflowTiers map hit, missing tier is loud, tier without runId refused, ref passes through", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "plain-text-reply";
+    const handle = createRun(projectDir, { goal: "tier3d2-tiers" });
+    setRunTiers(handle.runDir, { flash: { id: "tier-m", providerID: "tier-p", variant: "low" } });
+
+    const hit = await runWorkflow(captured, {
+      description: "tier-hit",
+      runId: handle.runId,
+      script: 'return await agent("tierhit", undefined, {model: "flash"});',
+    });
+    expect(hit["status"]).toBe("completed");
+    expect(hit["result"]).toBe("plain-text-reply");
+    const hitCreates = hostCreateArgs(captured);
+    expect(hitCreates[hitCreates.length - 1]).toMatchObject({ model: { id: "tier-m", providerID: "tier-p", variant: "low" } });
+
+    const missing = await runWorkflow(captured, {
+      description: "tier-missing",
+      runId: handle.runId,
+      script: 'return await agent("tiermissing", undefined, {model: "pro"});',
+    });
+    expect(missing["status"]).toBe("failed");
+    expect(errorOf(missing).message).toContain("pro");
+    expect(errorOf(missing).message).toContain("remedy");
+
+    const noRun = await runWorkflow(captured, {
+      description: "tier-norun",
+      script: 'return await agent("tiernorun", undefined, {model: "flash"});',
+    });
+    expect(noRun["status"]).toBe("failed");
+    expect(errorOf(noRun).message).toContain("requires runId");
+
+    const refThrough = await runWorkflow(captured, {
+      description: "tier-ref",
+      script: 'return await agent("tierref", undefined, {model: {id: "m1", providerID: "p1", variant: "high"}});',
+    });
+    expect(refThrough["status"]).toBe("completed");
+    const refCreates = hostCreateArgs(captured);
+    expect(refCreates[refCreates.length - 1]).toMatchObject({ model: { id: "m1", providerID: "p1", variant: "high" } });
+  });
+
+  test("tiers: inherit without a caller sessionID fails loudly; two-arg agent(prompt, opts) works", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
+    const inheritFail = await runWorkflow(
+      captured,
+      { description: "inherit-fail", script: 'return await agent("noinherit");' },
+      {},
+    );
+    expect(inheritFail["status"]).toBe("failed");
+    expect(errorOf(inheritFail).message).toContain("inherit");
+
+    const twoArg = await runWorkflow(captured, {
+      description: "two-arg",
+      script: 'return await agent("twoarg", {model: {id: "m9", providerID: "p9"}});',
+    });
+    expect(twoArg["status"]).toBe("completed");
+    expect(twoArg["result"]).toBe("twoarg-text");
+    const creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({ model: { id: "m9", providerID: "p9" } });
+  });
+
+  test("tiers: inherit accepts the live-host string caller model and the context-model fallback", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "inherit-text";
+    // Live shape (R1 probe): caller get().model is "provider/model/path".
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
+    const stringForm = await runWorkflow(captured, {
+      description: "inherit-string",
+      script: 'return await agent("inheritstr");',
+    });
+    expect(stringForm["status"]).toBe("completed");
+    let creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({ model: { id: "group/muse-x", providerID: "magpie" } });
+
+    // Unusable get().model: fall back to the newest context assistant model.
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: 42 });
+    captured.host.contexts.set("ses_wfcaller", [
+      { role: "assistant", content: "earlier", model: { id: "older-m", providerID: "older-p" } },
+      { role: "assistant", content: "latest", model: { id: "ctx-m", providerID: "ctx-p", variant: "high" } },
+    ]);
+    const contextForm = await runWorkflow(captured, {
+      description: "inherit-context",
+      script: 'return await agent("inheritctx");',
+    });
+    expect(contextForm["status"]).toBe("completed");
+    creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({
+      model: { id: "ctx-m", providerID: "ctx-p", variant: "high" },
+    });
+  });
+
+  test("agent sessionID reuse: multi-turn on one session, no create, cleanup removes it", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.startsWith("TURN1")) return '{"v":1}';
+      if (text.startsWith("TURN2")) return '{"v":2}';
+      return undefined;
+    };
+    const out = await runWorkflow(captured, {
+      description: "reuse",
+      script: [
+        'const a = await agent("TURN1 first", {type:"object", required:["v"]}, {sessionID: "ses_fixedturn"});',
+        'const b = await agent("TURN2 second", {type:"object", required:["v"]}, {sessionID: "ses_fixedturn"});',
+        "return [a.v, b.v];",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([1, 2]);
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+    const prompts = captured.host.calls.filter((call) => call.api === "session" && call.method === "prompt");
+    expect(prompts).toHaveLength(2);
+    expect(captured.host.removedSessions.has("ses_fixedturn")).toBe(true);
+  });
+
+  test("parallel: results in item order; first failure interrupts the in-flight sibling", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.includes("par-bad")) return "not json at all";
+      if (text.includes("par-slow")) return '{"n":1}';
+      if (text.includes("par-ok")) return '{"n":2}';
+      return undefined;
+    };
+    const okOut = await runWorkflow(captured, {
+      description: "parallel-ok",
+      script:
+        'return await parallel(["a", "b"], async (x) => { const r = await agent("par-ok " + x, {type:"object", required:["n"]}); return [x, r.n]; });',
+    });
+    expect(okOut["status"]).toBe("completed");
+    expect(okOut["result"]).toEqual([
+      ["a", 2],
+      ["b", 2],
+    ]);
+
+    captured.host.waitDelayForPrompt = (text) => (text.includes("par-slow") ? 500 : 0);
+    const failOut = await runWorkflow(captured, {
+      description: "parallel-fail",
+      script: [
+        "try {",
+        "  await parallel([1, 2], async (i) => {",
+        '    return i === 1 ? await agent("par-bad", {type:"object"}) : await agent("par-slow", {type:"object", required:["n"]});',
+        "  });",
+        '  return "no-throw";',
+        "} catch (e) { return {caught: e.name}; }",
+      ].join("\n"),
+    });
+    expect(failOut["status"]).toBe("completed");
+    expect(failOut["result"]).toEqual({ caught: "WorkflowError" });
+    const slowSession = String(promptCallFor(captured, "par-slow")["sessionID"] ?? "");
+    expect(interruptedSessions(captured)).toContain(slowSession);
+  });
+
+  test("pipeline: sequential items x sequential stages (run-workflow SKILL quote), single-stage form too", async () => {
+    const captured = wfSetup();
+    const out = await runWorkflow(captured, {
+      description: "pipeline",
+      script: [
+        "const order = [];",
+        "const res = await pipeline([\"a\", \"b\"],",
+        '  async (x) => { order.push("s1:" + x); return x + "1"; },',
+        '  async (x) => { order.push("s2:" + x); return x + "2"; });',
+        'const single = await pipeline([1, 2], async (x) => x * 10);',
+        "return {res, order, single};",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({
+      res: ["a12", "b12"],
+      order: ["s1:a", "s2:a1", "s1:b", "s2:b1"],
+      single: [10, 20],
+    });
+  });
+
+  test("with_budget: max_tokens breach after agent completion throws BudgetExceeded", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-tokens",
+      script: [
+        "try {",
+        "  await with_budget(async () => {",
+        '    await agent("tok1", {type:"object"});',
+        '    await agent("tok2", {type:"object"});',
+        "  }, {max_tokens: 20});",
+        '  return "no-breach";',
+        "} catch (e) { const tu = await tokens_used(); return {name: e.name, total: tu.total_tokens}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    // Each fake session snapshot is 17 (input10+output5+reasoning2); 34 > 20.
+    expect(out["result"]).toEqual({ name: "BudgetExceeded", total: 34 });
+  });
+
+  test("with_budget: max_agents breach is enforced before creating the excess agent", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-agents",
+      script: [
+        "try {",
+        "  await with_budget(async () => {",
+        '    await agent("agt1", {type:"object"});',
+        '    await agent("agt2", {type:"object"});',
+        "  }, {max_agents: 1});",
+        '  return "no-breach";',
+        "} catch (e) { return {name: e.name}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("with_budget: max_seconds breach interrupts the in-flight agent and throws BudgetExceeded", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("secslow") ? '{"n":1}' : undefined);
+    captured.host.waitDelayForPrompt = (text) => (text.includes("secslow") ? 600 : 0);
+    const out = await runWorkflow(captured, {
+      description: "budget-seconds",
+      script: [
+        "try {",
+        '  await with_budget(async () => await agent("secslow", {type:"object"}), {max_seconds: 0.05});',
+        '  return "no-breach";',
+        "} catch (e) { return {name: e.name}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    const slowSession = String(promptCallFor(captured, "secslow")["sessionID"] ?? "");
+    expect(interruptedSessions(captured)).toContain(slowSession);
+  });
+
+  test("tokens_used fallback extraction: total minus cache fields when no breakdown present", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.tokensOverride = { total: 1000, cache: { read: 400, write: 100 } };
+    const out = await runWorkflow(captured, {
+      description: "tokens-fallback",
+      script: [
+        'await agent("tokfb", {type:"object"});',
+        "const tu = await tokens_used();",
+        "return {total: tu.total_tokens, cache: tu.cache_read_tokens};",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ total: 500, cache: 0 });
+  });
+
+  test("trajectory: caller context sliced by last/types/tools (defensive filters)", async () => {
+    const captured = wfSetup();
+    captured.host.contexts.set("ses_wfcaller", [
+      { role: "user", type: "USER_INPUT", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { type: "GENERIC", tool: "run_command", content: "x" },
+      { role: "assistant", parts: [{ type: "text", text: "done" }, { tool: "teamwork_ping" }] },
+      { role: "user", content: "again" },
+    ]);
+    const out = await runWorkflow(captured, {
+      description: "trajectory",
+      script: [
+        "const all = await trajectory();",
+        "const last2 = await trajectory({last: 2});",
+        'const users = await trajectory({types: ["user"]});',
+        'const cmds = await trajectory({tools: ["run_command"]});',
+        'const pings = await trajectory({tools: ["teamwork_ping"]});',
+        "return {all: all.length, last2: last2.length, users: users.length, cmds: cmds.length, pings: pings.length};",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
+  });
+
+  test("call_tool: registry dispatch, host tool.call surface, host-throw fallback, unknown tool", async () => {
+    const captured = wfSetup();
+    const viaRegistry = await runWorkflow(captured, {
+      description: "call-registry",
+      script: 'return await call_tool("ping", {message: "wf"});',
+    });
+    expect(viaRegistry["status"]).toBe("completed");
+    expect(viaRegistry["result"]).toBe("pong:wf");
+
+    const hostCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async (name: string, callArgs: Record<string, unknown>) => `host:${name}:${String(callArgs["x"])}`,
+      },
+    };
+    const viaHost = await runWorkflow(
+      captured,
+      { description: "call-host", script: 'return await call_tool("external_thing", {x: 1});' },
+      hostCtx,
+    );
+    expect(viaHost["status"]).toBe("completed");
+    expect(viaHost["result"]).toBe("host:external_thing:1");
+
+    const throwingCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async () => {
+          throw new Error("host-call-boom");
+        },
+      },
+    };
+    const viaFallback = await runWorkflow(
+      captured,
+      { description: "call-fallback", script: 'return await call_tool("ping", {message: "fb"});' },
+      throwingCtx,
+    );
+    expect(viaFallback["status"]).toBe("completed");
+    expect(viaFallback["result"]).toBe("pong:fb");
+
+    const unknown = await runWorkflow(captured, {
+      description: "call-unknown",
+      script: 'return await call_tool("nope_xyz", {});',
+    });
+    expect(unknown["status"]).toBe("failed");
+    expect(errorOf(unknown).name).toBe("WorkflowError");
+    expect(errorOf(unknown).message).toContain("unknown tool");
+  });
+
+  test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {
+    const captured = wfSetup();
+    const scriptFile = join(projectDir, "wf-script-test.js");
+    writeFileSync(scriptFile, 'return {from: "file"};\n', "utf8");
+    const fromFile = await runWorkflow(captured, { description: "from-file", scriptPath: "wf-script-test.js" });
+    expect(fromFile["status"]).toBe("completed");
+    expect(fromFile["result"]).toEqual({ from: "file" });
+
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    expectError(await execute({ description: "both", script: "return 1;", scriptPath: "wf-script-test.js" }, wfCoordCtx));
+    expectError(await execute({ description: "neither" }, wfCoordCtx));
+    expectError(await execute({ description: "missing", scriptPath: "wf-no-such-file.js" }, wfCoordCtx));
+
+    const bigFile = join(projectDir, "wf-script-big.js");
+    writeFileSync(bigFile, "x".repeat(300 * 1024), "utf8");
+    const bigError = expectError(await execute({ description: "big", scriptPath: "wf-script-big.js" }, wfCoordCtx));
+    expect(bigError).toContain("cap");
+  });
+
+  test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
+    const captured = wfSetup();
+    const out = await runWorkflow(captured, { description: "syntax", script: "const = 1;" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("SyntaxError");
+  });
+
+  test("background: waitMsBeforeAsync returns running, workflow continues to completion via workflow_status", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("bgturn") ? '{"n":3}' : undefined);
+    const first = await runWorkflow(captured, {
+      description: "background",
+      waitMsBeforeAsync: 10,
+      script: [
+        'const r = await agent("bgturn", {type:"object", required:["n"]});',
+        "await sleep(80);",
+        "return {done: true, n: r.n};",
+      ].join("\n"),
+    });
+    expect(first["status"]).toBe("running");
+    const workflowId = String(first["workflowId"] ?? "");
+    expect(workflowId).toMatch(/^wf-[0-9a-f]{8}-\d+$/);
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    let status = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    for (let attempt = 0; attempt < 60 && status["status"] === "running"; attempt += 1) {
+      await new Promise((resolveSleep) => {
+        setTimeout(resolveSleep, 20);
+      });
+      status = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    }
+    expect(status["status"]).toBe("completed");
+    expect(status["result"]).toEqual({ done: true, n: 3 });
+    expect(Array.isArray(status["phases"])).toBe(true);
+    expect(Array.isArray(status["logs"])).toBe(true);
+    expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
+  });
+
+  test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
+    const captured = wfSetup();
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    expectError(await execute({ script: "return 1;" }, wfCoordCtx));
+    expectError(await execute({ description: "x", script: "return 1;", waitMsBeforeAsync: 10001 }, wfCoordCtx));
+    expectError(await execute({ description: "x", script: "return 1;", waitMsBeforeAsync: 1.5 }, wfCoordCtx));
+    const cwdError = expectError(
+      await execute({ description: "x", script: "return 1;", cwd: "/definitely/not/a/dir" }, wfCoordCtx),
+    );
+    expect(cwdError).toContain("cwd");
+    expectError(await execute({ description: "x", script: "return 1;", bogus: true }, wfCoordCtx));
+  });
+
+  test("share workspace: requires runId; with runId creates ephemeral member+workspace that remain after cleanup", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const deniedSetup = wfSetup({ projectDir: gitDir });
+      deniedSetup.host.assistantForPrompt = () => '{"ok":true}';
+      const denied = await runWorkflow(deniedSetup, {
+        description: "share-no-run",
+        script: 'return await agent("shareme", {type:"object"}, {workspace: "share"});',
+      });
+      expect(denied["status"]).toBe("failed");
+      expect(errorOf(denied).message).toContain("requires runId");
+
+      const captured = wfSetup({ projectDir: gitDir });
+      captured.host.assistantForPrompt = () => '{"ok":true}';
+      const handle = createRun(gitDir, { goal: "wf-share" });
+      const out = await runWorkflow(captured, {
+        description: "share",
+        runId: handle.runId,
+        script: 'return await agent("shareme", {type:"object"}, {workspace: "share"});',
+      });
+      expect(out["status"]).toBe("completed");
+      const members = listMembers(handle.runDir);
+      expect(members).toHaveLength(1);
+      const member = members[0] as (typeof members)[number];
+      expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
+      expect(member.parentMember).toBe("coordinator");
+      expect(member.workspace.mode).toBe("share");
+      const wsPath = member.workspace.path as string;
+      expect(existsSync(wsPath)).toBe(true);
+      expect(hostCreateArgs(captured)[0]).toMatchObject({ location: { directory: wsPath } });
+      expect(out["workspaces"]).toEqual([wsPath]);
+      // Cleanup removed the session; member + workspace deliberately remain.
+      expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
+      expect(existsSync(wsPath)).toBe(true);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
   });
 });

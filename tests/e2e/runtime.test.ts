@@ -471,6 +471,54 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
     },
     TEST_TIMEOUT_MS,
   );
+
+  test(
+    "Tier 3D2 workflow: workflow_run background continuation (R1 probe) survives the tool return on the real host",
+    async () => {
+      const project = makeProject(bundlePath);
+      // R1 probe (TIER3_DESIGN §5): the script's 5s sleep happens AFTER the
+      // one agent turn. With waitMsBeforeAsync=1000 the tool must return
+      // {status:"running"} and the plugin-side promise must keep running:
+      // only then can a later workflow_status observe {done:true}. If the
+      // host killed the continuation, the status would stay "running"
+      // forever and this scenario fails (descope trigger, documented).
+      const wfScript =
+        "const r = await agent('Reply with ONLY {\"n\":7} and nothing else. No code fences, no explanation.', {type:'object', required:['n'], properties:{n:{type:'integer'}}}); await sleep(5000); return {done:true, n:r.n};";
+      const prompt =
+        'Call teamwork_workflow_run exactly once with description "r1 probe" and waitMsBeforeAsync 1000, with its script argument set to exactly this JavaScript (copy it character for character):\n' +
+        wfScript +
+        "\nTake the workflowId from its JSON output. Then call teamwork_workflow_status with that workflowId repeatedly (at least 3 times and up to 6 times) until its status field is completed or failed, waiting for each call to return before making the next call. Then reply with ONLY the final teamwork_workflow_status JSON output verbatim and nothing else.";
+      const run = await runProcess("opencode", opencodeRunArgs(prompt), {
+        cwd: project.dir,
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
+      saveEvidence("scenario4-workflow.jsonl", run.stdout);
+      saveEvidence("scenario4-workflow.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario4-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const wfRun = completedTool(parsed, "teamwork_workflow_run");
+      const runOut = JSON.parse(wfRun.output) as Record<string, unknown>;
+      expect(runOut["status"]).toBe("running");
+      expect(String(runOut["workflowId"] ?? "")).toMatch(/^wf-[0-9a-f]{8}-\d+$/);
+
+      const statusCalls = parsed.tools.filter(
+        (t) => t.tool === "teamwork_workflow_status" && t.status === "completed",
+      );
+      expect(statusCalls.length).toBeGreaterThanOrEqual(1);
+      const finalStatus = JSON.parse((statusCalls[statusCalls.length - 1] as ToolUse).output) as Record<
+        string,
+        unknown
+      >;
+      expect(finalStatus["status"]).toBe("completed");
+      expect(finalStatus["result"]).toEqual({ done: true, n: 7 });
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 // Bundle once, before any test builds its project. `bun build` is the bun

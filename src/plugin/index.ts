@@ -43,6 +43,17 @@
  * set only when this plugin next binds/touches that session (no
  * filesystem scans in hooks, by design).
  *
+ * Tier 3D2 dynamic workflow (§3.4b, Q5/R1, GT §4.2): `workflow_run`
+ * executes coordinator-authored JavaScript in this process with injected
+ * primitives (`log, phase, agent, parallel, pipeline, tokens_used,
+ * with_budget, trajectory, call_tool, sleep` + `args`) over the guarded
+ * host session seam; `workflow_status` polls the process-local record.
+ * Same trust as any other tool argument (like shell): the script is code
+ * the coordinator session chose to run. Script failures are returned as
+ * `{status:"failed", …}` JSON (never thrown into the host); tool-level
+ * misuse is `ERROR:` content. Workflow records live only in this
+ * process — status is lost on plugin unload/host restart.
+ *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
  * registered best-effort at every registrar shape the host may expose, under
  * the host's canonical SHORT names — `permission.hook("evaluate")` and
@@ -76,6 +87,17 @@
  * successful registration emits `[teamwork] registered N tools` on the same
  * channel so the host-drift smoke can assert positive evidence (#201).
  */
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -855,6 +877,1223 @@ function parseSessionGet(raw: unknown): ParsedSessionGet {
   return parsed;
 }
 
+/**
+ * Tier 3D2 dynamic workflow (§3.4b, Q5, GT §4.2).
+ *
+ * `workflow_run` evaluates coordinator-authored JavaScript in this
+ * process (`new Function`, top-level `return` = workflow result) with
+ * injected primitives. `agent()` maps to the proven host session drive
+ * (create → prompt → wait → context last-assistant text → schema finish
+ * gate). Records are process-local (module scope, like the bound-session
+ * set): `workflow_status` works only in the plugin process that ran the
+ * workflow and is lost on unload/host restart (documented).
+ */
+
+/** Script-visible workflow failure (finish gate, tier/workspace/tool errors). */
+class WorkflowError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowError";
+  }
+}
+
+/** Script-visible budget breach thrown by `with_budget` (§3.4b). */
+class BudgetExceeded extends WorkflowError {
+  constructor(message: string) {
+    super(message);
+    this.name = "BudgetExceeded";
+  }
+}
+
+/** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
+const MAX_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
+/** `waitMsBeforeAsync` cap (agy/GT §4.2). */
+const MAX_WORKFLOW_WAIT_MS = 10_000;
+/** Bounded record arrays: logs keep the last 200, phases the last 100. */
+const WORKFLOW_MAX_LOGS = 200;
+const WORKFLOW_MAX_PHASES = 100;
+
+interface TokenSnapshot {
+  input: number;
+  output: number;
+  reasoning: number;
+  total: number;
+}
+
+interface BudgetState {
+  maxTokens?: number;
+  maxAgents?: number;
+  deadlineMs?: number;
+}
+
+type WorkflowStatusValue = "running" | "completed" | "failed";
+
+interface WorkflowRecord {
+  workflowId: string;
+  status: WorkflowStatusValue;
+  result?: unknown;
+  error?: { name: string; message: string };
+  logs: string[];
+  phases: string[];
+  workspaces: string[];
+  sessions: Set<string>;
+  createdSessions: Set<string>;
+  inFlight: Set<string>;
+  snapshots: Map<string, TokenSnapshot>;
+  budgets: BudgetState[];
+  callSeq: number;
+  promise?: Promise<void>;
+}
+
+/** Process-local workflow records by workflowId (lost on unload — documented). */
+const workflowRecords = new Map<string, WorkflowRecord>();
+/** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
+const toolExecuteRegistry = new Map<string, ToolDefinition["execute"]>();
+let workflowIdCounter = 0;
+
+interface WorkflowRuntime {
+  hostCtx: unknown;
+  callCtx: unknown;
+  callerSessionID: string | null;
+  callerAgent: string | undefined;
+  setupLocationDir: string;
+  cwdOpt?: string;
+  runId?: string;
+  runDir?: string;
+}
+
+function workflowStatusPayload(record: WorkflowRecord): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    workflowId: record.workflowId,
+    status: record.status,
+    phases: [...record.phases],
+    logs: record.logs.slice(-100),
+    workspaces: [...record.workspaces],
+    sessions: [...record.sessions],
+  };
+  if (record.status === "completed") payload["result"] = record.result ?? null;
+  if (record.status === "failed" && record.error !== undefined) payload["error"] = record.error;
+  return payload;
+}
+
+/**
+ * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
+ * const, required, properties, items (schema form), additionalProperties
+ * (boolean or schema), min/maxItems, minimum/maximum, min/maxLength,
+ * pattern (guarded RegExp), allOf/anyOf/oneOf. Unsupported keywords are
+ * ignored — validation fails only on supported-keyword violations.
+ * Returns violation messages (empty = valid).
+ */
+function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
+  const errors: string[] = [];
+  const failAt = (message: string): void => {
+    errors.push(`${path}: ${message}`);
+  };
+  const typeOf = (candidate: unknown): string => {
+    if (candidate === null) return "null";
+    if (Array.isArray(candidate)) return "array";
+    if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
+    return typeof candidate;
+  };
+  const expectedType = schema["type"];
+  if (typeof expectedType === "string" || Array.isArray(expectedType)) {
+    const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
+      (entry): entry is string => typeof entry === "string",
+    );
+    const actual = typeOf(value);
+    const matches = wanted.some((name) => name === actual || (name === "number" && actual === "integer"));
+    if (wanted.length > 0 && !matches) failAt(`expected type ${wanted.join("|")}, got ${actual}`);
+  }
+  if ("const" in schema && !Object.is(value, schema["const"])) {
+    failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
+  }
+  const enumValues = schema["enum"];
+  if (Array.isArray(enumValues) && !enumValues.some((entry) => Object.is(entry, value))) {
+    failAt("value is not in enum");
+  }
+  if (typeof value === "number") {
+    const minimum = schema["minimum"];
+    if (typeof minimum === "number" && value < minimum) failAt(`below minimum ${minimum}`);
+    const maximum = schema["maximum"];
+    if (typeof maximum === "number" && value > maximum) failAt(`above maximum ${maximum}`);
+  }
+  if (typeof value === "string") {
+    const minLength = schema["minLength"];
+    if (typeof minLength === "number" && value.length < minLength) failAt(`shorter than minLength ${minLength}`);
+    const maxLength = schema["maxLength"];
+    if (typeof maxLength === "number" && value.length > maxLength) failAt(`longer than maxLength ${maxLength}`);
+    const pattern = schema["pattern"];
+    if (typeof pattern === "string") {
+      // An invalid pattern is an unsupported schema construct: ignored.
+      let patternValid = true;
+      try {
+        new RegExp(pattern);
+      } catch {
+        patternValid = false;
+      }
+      if (patternValid && !new RegExp(pattern).test(value)) {
+        failAt(`does not match pattern ${boundedEcho(pattern)}`);
+      }
+    }
+  }
+  if (Array.isArray(value)) {
+    const minItems = schema["minItems"];
+    if (typeof minItems === "number" && value.length < minItems) failAt(`fewer than minItems ${minItems}`);
+    const maxItems = schema["maxItems"];
+    if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
+    const itemsSchema = schema["items"];
+    if (isRecord(itemsSchema)) {
+      value.forEach((entry, index) => {
+        errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
+      });
+    }
+  }
+  if (isRecord(value)) {
+    const required = schema["required"];
+    if (Array.isArray(required)) {
+      for (const key of required) {
+        if (typeof key === "string" && !(key in value)) failAt(`missing required property ${boundedEcho(key)}`);
+      }
+    }
+    const properties = isRecord(schema["properties"]) ? schema["properties"] : undefined;
+    if (properties !== undefined) {
+      for (const [key, subSchema] of Object.entries(properties)) {
+        if (key in value && isRecord(subSchema)) {
+          errors.push(...validateJsonSchema(value[key], subSchema, `${path}.${key}`));
+        }
+      }
+    }
+    const additional = schema["additionalProperties"];
+    if (additional === false) {
+      for (const key of Object.keys(value)) {
+        if (properties === undefined || !(key in properties)) {
+          failAt(`additional property ${boundedEcho(key)} is not allowed`);
+        }
+      }
+    } else if (isRecord(additional)) {
+      for (const [key, entry] of Object.entries(value)) {
+        if (properties === undefined || !(key in properties)) {
+          errors.push(...validateJsonSchema(entry, additional, `${path}.${key}`));
+        }
+      }
+    }
+  }
+  const allOf = schema["allOf"];
+  if (Array.isArray(allOf)) {
+    for (const subSchema of allOf) {
+      if (isRecord(subSchema)) errors.push(...validateJsonSchema(value, subSchema, path));
+    }
+  }
+  const anyOf = schema["anyOf"];
+  if (Array.isArray(anyOf) && anyOf.length > 0) {
+    const anyValid = anyOf.some(
+      (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
+    );
+    if (!anyValid) failAt("matches no anyOf schema");
+  }
+  const oneOf = schema["oneOf"];
+  if (Array.isArray(oneOf) && oneOf.length > 0) {
+    const validCount = oneOf.filter(
+      (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
+    ).length;
+    if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
+  }
+  return errors;
+}
+
+/** Parse a script-supplied schema (object or JSON string); undefined = none. */
+function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new WorkflowError("agent schema string is not valid JSON");
+    }
+    if (!isRecord(parsed)) throw new WorkflowError("agent schema must be a JSON Schema object");
+    return parsed;
+  }
+  if (!isRecord(raw)) throw new WorkflowError("agent schema must be a JSON Schema object or JSON string");
+  return raw;
+}
+
+/**
+ * Token snapshot extraction from a `session.get().tokens` record
+ * (documented rule, cache excluded per GT §8 live-stream semantics):
+ * primary — when any of input/output/reasoning (or the `*_tokens`
+ * spellings) is numeric, total = their sum and cache fields never add;
+ * fallback — a numeric `total`/`total_tokens` minus numeric cache
+ * read/write fields when present (clamped at 0), on the assumption an
+ * additive total includes cache. A bare numeric tokens value is the total.
+ */
+function tokenSnapshotOf(rawTokens: unknown): TokenSnapshot {
+  const numeric = (...keys: string[]): number | undefined => {
+    if (!isRecord(rawTokens)) return undefined;
+    for (const key of keys) {
+      const value = safeGet(rawTokens, key);
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+    return undefined;
+  };
+  if (typeof rawTokens === "number" && Number.isFinite(rawTokens)) {
+    return { input: 0, output: 0, reasoning: 0, total: rawTokens };
+  }
+  const input = numeric("input", "input_tokens") ?? 0;
+  const output = numeric("output", "output_tokens") ?? 0;
+  const reasoning = numeric("reasoning", "reasoning_tokens") ?? 0;
+  const hasBreakdown =
+    numeric("input", "input_tokens") !== undefined ||
+    numeric("output", "output_tokens") !== undefined ||
+    numeric("reasoning", "reasoning_tokens") !== undefined;
+  if (hasBreakdown) {
+    return { input, output, reasoning, total: input + output + reasoning };
+  }
+  const totalField = numeric("total", "total_tokens");
+  if (totalField !== undefined) {
+    const cacheObj = isRecord(rawTokens) ? safeGet(rawTokens, "cache") : undefined;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    if (isRecord(cacheObj)) {
+      const read = safeGet(cacheObj, "read");
+      const write = safeGet(cacheObj, "write");
+      if (typeof read === "number" && Number.isFinite(read)) cacheRead = read;
+      if (typeof write === "number" && Number.isFinite(write)) cacheWrite = write;
+    }
+    cacheRead += numeric("cache_read", "cache_read_tokens") ?? 0;
+    cacheWrite += numeric("cache_write", "cache_write_tokens") ?? 0;
+    return { input: 0, output: 0, reasoning: 0, total: Math.max(0, totalField - cacheRead - cacheWrite) };
+  }
+  return { input: 0, output: 0, reasoning: 0, total: 0 };
+}
+
+function recordTokensTotal(record: WorkflowRecord): number {
+  let total = 0;
+  for (const snapshot of record.snapshots.values()) total += snapshot.total;
+  return total;
+}
+
+/** Host session fn or a loud script-visible WorkflowError when absent. */
+function wfSessionFn(rt: WorkflowRuntime, name: string): HostFn {
+  const fn = hostFn(rt.hostCtx, "session", name);
+  if (fn === undefined) {
+    throw new WorkflowError(`host session API unavailable: ctx.session.${name} is not a function`);
+  }
+  return fn;
+}
+
+/** Best-effort interrupt + wait for sessions (failures go to the workflow log). */
+async function interruptSessionsBestEffort(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionIDs: Iterable<string>,
+): Promise<void> {
+  const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
+  const waitFn = hostFn(rt.hostCtx, "session", "wait");
+  for (const sessionID of sessionIDs) {
+    if (interruptFn !== undefined) {
+      try {
+        await interruptFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cleanup interrupt ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+    if (waitFn !== undefined) {
+      try {
+        await waitFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cleanup wait ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+  }
+}
+
+async function interruptInFlight(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  await interruptSessionsBestEffort(rt, record, [...record.inFlight]);
+}
+
+/**
+ * Workflow settle cleanup (§3.4b): interrupt anything still in flight,
+ * then remove every tracked session best-effort (trajectories/results
+ * were already extracted). Ephemeral share/branch members and their
+ * workspaces deliberately remain (paths are in the result payload).
+ */
+async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  await interruptInFlight(rt, record);
+  const removeFn = hostFn(rt.hostCtx, "session", "remove");
+  if (removeFn === undefined) return;
+  for (const sessionID of [...record.sessions]) {
+    try {
+      await removeFn({ sessionID });
+    } catch (error) {
+      record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+    }
+  }
+}
+
+/** Refresh per-session token snapshots via `session.get` (best-effort per session). */
+async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  const getFn = hostFn(rt.hostCtx, "session", "get");
+  if (getFn === undefined) return;
+  for (const sessionID of record.sessions) {
+    try {
+      const raw = await getFn({ sessionID });
+      if (isRecord(raw) && safeGet(raw, "tokens") !== undefined) {
+        record.snapshots.set(sessionID, tokenSnapshotOf(safeGet(raw, "tokens")));
+      }
+    } catch (error) {
+      record.logs.push(boundedEcho(`tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+    }
+  }
+}
+
+/**
+ * Budget checks (§3.4b): "start" (before creating an agent) enforces
+ * max_agents (created-count pre-check) and the wall-clock deadline;
+ * "complete" (after an agent/turn finishes, and at `with_budget` exit)
+ * enforces max_tokens (cumulative snapshots), max_agents, and deadline.
+ * A breach interrupts in-flight sessions and throws `BudgetExceeded`.
+ */
+async function checkBudgets(rt: WorkflowRuntime, record: WorkflowRecord, mode: "start" | "complete"): Promise<void> {
+  const breaches: string[] = [];
+  for (const budget of record.budgets) {
+    if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
+      breaches.push("max_seconds deadline exceeded");
+    }
+    if (budget.maxAgents !== undefined) {
+      const created = record.createdSessions.size;
+      if (mode === "start" && created >= budget.maxAgents) {
+        breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
+      }
+      if (mode === "complete" && created > budget.maxAgents) {
+        breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
+      }
+    }
+    if (mode === "complete" && budget.maxTokens !== undefined) {
+      const used = recordTokensTotal(record);
+      if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
+    }
+  }
+  if (breaches.length > 0) {
+    await interruptInFlight(rt, record);
+    throw new BudgetExceeded(`workflow budget exceeded: ${breaches.join("; ")}`);
+  }
+}
+
+/** Resolve a loaded run dir for the workflow (cached; loud WorkflowError). */
+function wfRunDir(rt: WorkflowRuntime): string {
+  if (rt.runDir !== undefined) return rt.runDir;
+  if (rt.runId === undefined) throw new WorkflowError("workflow runId is required for this operation");
+  try {
+    rt.runDir = runDirFor(rt.hostCtx, rt.runId);
+  } catch (error) {
+    throw new WorkflowError(`workflow run ${boundedEcho(rt.runId)} is unresolvable: ${detailText(error)}`);
+  }
+  return rt.runDir;
+}
+
+/**
+ * Defensive model-ref extraction across proven host shapes: a ref object
+ * `{id,providerID,variant?}` (create/context), `{modelID,providerID}`, or
+ * a `"provider/model/path"` string (caller `get().model` on the live host
+ * — split at the first slash). Returns null when nothing usable is found.
+ */
+function extractModelRef(raw: unknown): MemberModelRef | null {
+  const fromString = (value: string): MemberModelRef | null => {
+    const slash = value.indexOf("/");
+    if (slash <= 0 || slash === value.length - 1) return null;
+    const providerID = value.slice(0, slash);
+    const id = value.slice(slash + 1);
+    return providerID.trim() !== "" && id.trim() !== "" ? { id, providerID } : null;
+  };
+  if (typeof raw === "string" && raw.trim() !== "") return fromString(raw.trim());
+  if (!isRecord(raw)) return null;
+  const idValue = safeGet(raw, "id") ?? safeGet(raw, "modelID");
+  const providerValue = safeGet(raw, "providerID");
+  const id = typeof idValue === "string" && idValue.trim() !== "" ? idValue : undefined;
+  const providerID = typeof providerValue === "string" && providerValue.trim() !== "" ? providerValue : undefined;
+  if (id !== undefined && providerID !== undefined) {
+    const variant = safeGet(raw, "variant");
+    const ref: MemberModelRef =
+      typeof variant === "string" && variant.trim() !== "" ? { id, providerID, variant } : { id, providerID };
+    return ref;
+  }
+  if (id !== undefined && providerID === undefined) return fromString(id);
+  return null;
+}
+
+/**
+ * Tier resolution (§3.4b/R6): undefined/`"inherit"` = caller session's
+ * model via `session.get` (loud failure when unavailable); a tier string
+ * resolves through the run's operator-declared `workflowTiers` map
+ * (missing tier/runId = loud WorkflowError naming tier + remedy); a ref
+ * object passes through validation. No tier id is ever hardcoded (GT §5).
+ */
+async function resolveTier(rt: WorkflowRuntime, model: unknown): Promise<MemberModelRef> {
+  if (model === undefined || model === "inherit") {
+    if (rt.callerSessionID === null) {
+      throw new WorkflowError(
+        'agent model "inherit" cannot resolve: no caller sessionID (run workflow_run from a real session or pass a model ref/tier)',
+      );
+    }
+    const getFn = wfSessionFn(rt, "get");
+    let raw: unknown;
+    try {
+      raw = await getFn({ sessionID: rt.callerSessionID });
+    } catch (error) {
+      throw new WorkflowError(`agent model "inherit" failed: caller session.get failed: ${detailText(error)}`);
+    }
+    const callerModel = isRecord(raw) ? safeGet(raw, "model") : undefined;
+    const fromGet = extractModelRef(callerModel);
+    if (fromGet !== null) return fromGet;
+    // Live-host fallback (R1 probe, 2026-12-22): the caller session's
+    // `get().model` arrived as a provider/model string, not a ref object.
+    // Assistant messages in `context()` carry the proven {id,providerID}
+    // ref (§Q6) — scan newest-first for a usable one before failing loud.
+    const contextFn = hostFn(rt.hostCtx, "session", "context");
+    if (contextFn !== undefined) {
+      let rawContext: unknown;
+      try {
+        rawContext = await contextFn({ sessionID: rt.callerSessionID });
+      } catch {
+        rawContext = undefined;
+      }
+      if (Array.isArray(rawContext)) {
+        for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+          const message = rawContext[index];
+          if (!isRecord(message)) continue;
+          const ref = extractModelRef(safeGet(message, "model"));
+          if (ref !== null) return ref;
+        }
+      }
+    }
+    throw new WorkflowError(
+      'agent model "inherit" failed: caller session model is not a usable {id,providerID} ref (get().model unusable and no context assistant model found)',
+    );
+  }
+  if (typeof model === "string") {
+    if (rt.runId === undefined) {
+      throw new WorkflowError(
+        `agent model tier ${boundedEcho(model)} requires runId on workflow_run (tiers resolve from the run's workflowTiers map); remedy: pass runId, declare workflowTiers.${model} in run.json (Tier 3E surface), or pass a model ref object`,
+      );
+    }
+    let tiers: Record<string, MemberModelRef> | undefined;
+    try {
+      tiers = loadRun(wfRunDir(rt)).workflowTiers;
+    } catch (error) {
+      if (error instanceof WorkflowError) throw error;
+      throw new WorkflowError(`agent model tier ${boundedEcho(model)} failed loading run tiers: ${detailText(error)}`);
+    }
+    const ref = tiers?.[model];
+    if (ref === undefined) {
+      throw new WorkflowError(
+        `agent model tier ${boundedEcho(model)} is not declared in workflowTiers for run ${boundedEcho(rt.runId)}; remedy: declare workflowTiers.${model} in run.json (Tier 3E surface) or pass a model ref object {id,providerID}`,
+      );
+    }
+    return { ...ref };
+  }
+  if (isRecord(model)) {
+    try {
+      return validateModelRef(model, "model");
+    } catch (error) {
+      throw new WorkflowError(`agent model ref is invalid: ${detailText(error)}`);
+    }
+  }
+  throw new WorkflowError("agent model must be a tier string, \"inherit\", or a model ref object {id,providerID}");
+}
+
+/** Assistant test for context messages: role/type when present, else defensive candidate. */
+function isAssistantMessage(message: unknown): boolean {
+  if (typeof message === "string") return true;
+  if (!isRecord(message)) return false;
+  const role = safeGet(message, "role");
+  if (typeof role === "string") return role.toLowerCase() === "assistant";
+  const type = safeGet(message, "type");
+  if (typeof type === "string" && type.trim() !== "") {
+    const lowered = type.toLowerCase();
+    return lowered === "assistant" || lowered === "message";
+  }
+  return true;
+}
+
+/** Last non-empty assistant text in a `context()` messages array (finish gate source). */
+function extractLastAssistantText(rawContext: unknown): string {
+  if (!Array.isArray(rawContext)) return "";
+  for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+    const message = rawContext[index];
+    if (!isAssistantMessage(message)) continue;
+    const text = contextMessageText(message);
+    if (text.trim() !== "") return text;
+  }
+  return "";
+}
+
+interface AgentOpts {
+  role?: string;
+  typeName?: string;
+  workspace?: string;
+  model?: unknown;
+  sessionID?: string;
+}
+
+function parseAgentOpts(raw: unknown): AgentOpts {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) throw new WorkflowError("agent opts must be an object");
+  for (const key of Object.keys(raw)) {
+    if (!["role", "type_name", "workspace", "model", "sessionID"].includes(key)) {
+      throw new WorkflowError(`agent opts: unknown field ${boundedEcho(key)} (allowed: role, type_name, workspace, model, sessionID)`);
+    }
+  }
+  const out: AgentOpts = {};
+  const stringField = (key: string): string | undefined => {
+    const value = raw[key];
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new WorkflowError(`agent opts.${key} must be a non-empty string`);
+    }
+    return value;
+  };
+  const role = stringField("role");
+  if (role !== undefined) out.role = role;
+  const typeName = stringField("type_name");
+  if (typeName !== undefined) out.typeName = typeName;
+  const workspace = stringField("workspace");
+  if (workspace !== undefined) out.workspace = workspace;
+  const sessionID = stringField("sessionID");
+  if (sessionID !== undefined) out.sessionID = sessionID;
+  if (raw["model"] !== undefined) out.model = raw["model"];
+  return out;
+}
+
+/** Normalize a host `tool.call`/registry result to plain text (defensive). */
+function toolResultText(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (isRecord(raw)) {
+    const content = safeGet(raw, "content");
+    if (Array.isArray(content)) {
+      const parts: string[] = [];
+      for (const part of content) {
+        if (typeof part === "string") parts.push(part);
+        else if (isRecord(part)) {
+          const text = safeGet(part, "text");
+          if (typeof text === "string") parts.push(text);
+        }
+      }
+      if (parts.length > 0) return parts.join("\n");
+    }
+    const output = safeGet(raw, "output");
+    if (typeof output === "string") return output;
+    if (output !== undefined) {
+      try {
+        return JSON.stringify(output) ?? "";
+      } catch {
+        return boundedEcho(output);
+      }
+    }
+  }
+  if (raw === undefined || raw === null) return "";
+  try {
+    return JSON.stringify(raw) ?? "";
+  } catch {
+    return boundedEcho(raw);
+  }
+}
+
+/**
+ * Build the per-workflow script primitives. `agent()` runs immediately
+ * and returns a promise (the JS form of agy's lazy awaitable; multi-turn
+ * reuse is via `opts.sessionID`). `parallel` = Promise.all with sibling
+ * interrupt on first failure. `pipeline` follows the run-workflow SKILL
+ * quote "`pipeline(items, fn)` Promise that calls and awaits `fn(item)`
+ * one item at a time; results are in item order" — items are processed
+ * strictly sequentially, and multiple stage functions chain per item
+ * (each stage receives the previous stage's value and the item index).
+ */
+function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
+  const wfLog = (...args: unknown[]): void => {
+    const text = args
+      .map((arg) => (typeof arg === "string" ? arg : boundedEcho(toolResultText(arg))))
+      .join(" ");
+    record.logs.push(boundedEcho(text));
+    while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+  };
+
+  const wfPhase = (name: unknown): void => {
+    if (typeof name !== "string" || name.trim() === "") {
+      throw new WorkflowError("phase(name) requires a non-empty string name");
+    }
+    record.phases.push(boundedEcho(name));
+    while (record.phases.length > WORKFLOW_MAX_PHASES) record.phases.shift();
+  };
+
+  const resolveWorkspace = async (
+    opts: AgentOpts,
+    agentName: string,
+  ): Promise<{ directory: string; ephemeralMember?: string }> => {
+    const workspace = opts.workspace;
+    if (workspace === undefined || workspace === "inherit") {
+      return { directory: rt.cwdOpt ?? rt.setupLocationDir };
+    }
+    if (workspace === "share" || workspace === "branch") {
+      if (rt.runId === undefined) {
+        throw new WorkflowError(
+          `agent workspace "${workspace}" requires runId on workflow_run (ephemeral members live in the run registry); remedy: pass runId or use "inherit"/an explicit path`,
+        );
+      }
+      const runDir = wfRunDir(rt);
+      record.callSeq += 1;
+      const id8 = record.workflowId.split("-")[1] ?? "00000000";
+      const memberName = `wf-${id8}-${record.callSeq}`;
+      const memberRole = ROLE_NAME_PATTERN.test(agentName) ? agentName : "worker";
+      try {
+        addMember(runDir, {
+          name: memberName,
+          role: memberRole,
+          parentMember: "coordinator",
+          workspace: { mode: workspace },
+        });
+      } catch (error) {
+        throw new WorkflowError(`agent workspace "${workspace}" addMember step failed for ${memberName}: ${detailText(error)}`);
+      }
+      let wsPath: string;
+      try {
+        const created = createMemberWorkspace(runDir, resolveCwd(rt.hostCtx), memberName, workspace);
+        if (created.path === undefined) throw new Error("createMemberWorkspace returned no path");
+        wsPath = created.path;
+      } catch (error) {
+        throw new WorkflowError(`agent workspace "${workspace}" create step failed for ${memberName}: ${detailText(error)}`);
+      }
+      record.workspaces.push(wsPath);
+      return { directory: wsPath, ephemeralMember: memberName };
+    }
+    try {
+      const stats = statSync(workspace);
+      if (!stats.isDirectory()) throw new Error("not a directory");
+    } catch (error) {
+      throw new WorkflowError(`agent workspace path is not an existing directory: ${boundedEcho(workspace)}: ${detailText(error)}`);
+    }
+    return { directory: workspace };
+  };
+
+  const wfAgent = async (promptArg: unknown, schemaArg?: unknown, optsArg?: unknown): Promise<unknown> => {
+    let schemaRaw = schemaArg;
+    let optsRaw = optsArg;
+    // Two-arg convenience: agent(prompt, opts) when the second argument
+    // carries only opts fields (no schema keywords).
+    if (optsRaw === undefined && isRecord(schemaRaw)) {
+      const candidate: Record<string, unknown> = schemaRaw;
+      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) => key in candidate);
+      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) => key in candidate);
+      if (hasOptsKey && !hasSchemaKey) {
+        optsRaw = candidate;
+        schemaRaw = undefined;
+      }
+    }
+    if (typeof promptArg !== "string" || promptArg.trim() === "") {
+      throw new WorkflowError("agent(prompt, …) requires a non-empty string prompt");
+    }
+    const opts = parseAgentOpts(optsRaw);
+    const schema = parseWorkflowSchema(schemaRaw);
+    await checkBudgets(rt, record, "start");
+    const requestedType = opts.typeName ?? opts.role;
+    const agentName =
+      requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
+
+    let sessionID: string;
+    if (opts.sessionID !== undefined) {
+      // Reuse: skip create (and workspace/tier resolution); prompt/wait/
+      // context run on the existing session, keeping its conversation.
+      sessionID = opts.sessionID;
+      record.sessions.add(sessionID);
+    } else {
+      const modelRef = await resolveTier(rt, opts.model);
+      const resolved = await resolveWorkspace(opts, agentName);
+      const createFn = wfSessionFn(rt, "create");
+      let created: unknown;
+      try {
+        created = await createFn({
+          agent: agentName,
+          model: modelRef,
+          location: { directory: resolved.directory },
+        });
+      } catch (error) {
+        throw new WorkflowError(`agent session.create failed (agent ${boundedEcho(agentName)}): ${detailText(error)}`);
+      }
+      const createdID = createdSessionID(created);
+      if (createdID === null) throw new WorkflowError("agent session.create returned no session id");
+      sessionID = createdID;
+      record.sessions.add(sessionID);
+      record.createdSessions.add(sessionID);
+      if (resolved.ephemeralMember !== undefined) {
+        const runDir = wfRunDir(rt);
+        try {
+          bindMemberSession(runDir, resolved.ephemeralMember, sessionID, agentName);
+        } catch (error) {
+          throw new WorkflowError(
+            `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+          );
+        }
+        registerBoundSessionID(sessionID);
+      }
+    }
+
+    record.inFlight.add(sessionID);
+    try {
+      const promptFn = wfSessionFn(rt, "prompt");
+      const promptText =
+        schema === undefined
+          ? promptArg
+          : `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
+      try {
+        await promptFn({ sessionID, text: promptText });
+      } catch (error) {
+        throw new WorkflowError(`agent prompt step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+      }
+      const waitFn = wfSessionFn(rt, "wait");
+      try {
+        await waitFn({ sessionID });
+      } catch (error) {
+        throw new WorkflowError(`agent wait step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+      }
+      // Token snapshot + terminal outcome from the same `get` when present.
+      let outcome: string | null = null;
+      const getFn = hostFn(rt.hostCtx, "session", "get");
+      if (getFn !== undefined) {
+        try {
+          const rawGet = await getFn({ sessionID });
+          if (isRecord(rawGet)) {
+            outcome = parseSessionGet(rawGet).outcome;
+            if (safeGet(rawGet, "tokens") !== undefined) {
+              record.snapshots.set(sessionID, tokenSnapshotOf(safeGet(rawGet, "tokens")));
+            }
+          }
+        } catch (error) {
+          record.logs.push(boundedEcho(`agent tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+        }
+      }
+      if (outcome === "interrupted" || outcome === "error") {
+        throw new WorkflowError(
+          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome} before finishing (finish gate)`,
+        );
+      }
+      const contextFn = wfSessionFn(rt, "context");
+      let rawContext: unknown;
+      try {
+        rawContext = await contextFn({ sessionID });
+      } catch (error) {
+        throw new WorkflowError(`agent context step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+      }
+      const text = extractLastAssistantText(rawContext);
+      if (text.trim() === "") {
+        throw new WorkflowError(
+          `agent returned no assistant text (finish gate: empty context, session ${boundedEcho(sessionID)})`,
+        );
+      }
+      if (schema === undefined) {
+        await checkBudgets(rt, record, "complete");
+        return text;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new WorkflowError(
+          `agent reply is not valid JSON (finish gate, session ${boundedEcho(sessionID)}): ${boundedEcho(text)}`,
+        );
+      }
+      const violations = validateJsonSchema(parsed, schema, "$");
+      if (violations.length > 0) {
+        throw new WorkflowError(
+          `agent reply failed schema validation (finish gate, session ${boundedEcho(sessionID)}): ${violations.slice(0, 3).join("; ")}`,
+        );
+      }
+      await checkBudgets(rt, record, "complete");
+      return parsed;
+    } finally {
+      record.inFlight.delete(sessionID);
+    }
+  };
+
+  const wfParallel = async (items: unknown, fn: unknown): Promise<unknown[]> => {
+    if (!Array.isArray(items)) throw new WorkflowError("parallel(items, fn) requires an array of items");
+    if (typeof fn !== "function") throw new WorkflowError("parallel(items, fn) requires a function");
+    const callItem = fn as (item: unknown, index: number) => unknown;
+    const promises = items.map((item, index) =>
+      Promise.resolve().then(async () => callItem(item, index)),
+    );
+    try {
+      return (await Promise.all(promises)) as unknown[];
+    } catch (error) {
+      // First failure cancels the rest: interrupt every still-in-flight
+      // tracked session, wait best-effort for all to settle, rethrow the
+      // original error unchanged.
+      await interruptInFlight(rt, record);
+      await Promise.allSettled(promises);
+      throw error;
+    }
+  };
+
+  const wfPipeline = async (items: unknown, ...stages: unknown[]): Promise<unknown[]> => {
+    if (!Array.isArray(items)) throw new WorkflowError("pipeline(items, …stages) requires an array of items");
+    if (stages.length === 0 || stages.some((stage) => typeof stage !== "function")) {
+      throw new WorkflowError("pipeline(items, …stages) requires at least one stage function");
+    }
+    const results: unknown[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      let value: unknown = items[index];
+      for (const stage of stages) {
+        value = await (stage as (input: unknown, index: number) => unknown)(value, index);
+      }
+      results.push(value);
+    }
+    return results;
+  };
+
+  const wfTokensUsed = async (..._ignored: unknown[]): Promise<Record<string, number>> => {
+    await refreshSnapshots(rt, record);
+    let input = 0;
+    let output = 0;
+    let reasoning = 0;
+    let total = 0;
+    for (const snapshot of record.snapshots.values()) {
+      input += snapshot.input;
+      output += snapshot.output;
+      reasoning += snapshot.reasoning;
+      total += snapshot.total;
+    }
+    // Cache is excluded by design (GT §8): cache_read_tokens is reported
+    // as 0, never measured into the total.
+    return {
+      input_tokens: input,
+      output_tokens: output,
+      reasoning_tokens: reasoning,
+      cache_read_tokens: 0,
+      total_tokens: total,
+    };
+  };
+
+  const wfWithBudget = async (fnArg: unknown, limitsArg?: unknown): Promise<unknown> => {
+    if (limitsArg !== undefined && !isRecord(limitsArg)) {
+      throw new WorkflowError("with_budget(fn, limits) requires a limits object {max_tokens?, max_agents?, max_seconds?|timeout?}");
+    }
+    const limits: Record<string, unknown> = limitsArg ?? {};
+    for (const key of Object.keys(limits)) {
+      if (!["max_tokens", "max_agents", "max_seconds", "timeout"].includes(key)) {
+        throw new WorkflowError(`with_budget limits: unknown field ${boundedEcho(key)}`);
+      }
+    }
+    const limitNumber = (key: string): number | undefined => {
+      const value = limits[key];
+      if (value === undefined) return undefined;
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new WorkflowError(`with_budget limits.${key} must be a non-negative finite number`);
+      }
+      return value;
+    };
+    const maxSeconds = limitNumber("max_seconds");
+    const timeout = limitNumber("timeout");
+    if (maxSeconds !== undefined && timeout !== undefined && maxSeconds !== timeout) {
+      throw new WorkflowError("with_budget: set at most one of max_seconds/timeout (they are aliases)");
+    }
+    const seconds = timeout ?? maxSeconds;
+    const scope = { tokens_used: () => wfTokensUsed() };
+    const budget: BudgetState = {};
+    const budgetMaxTokens = limitNumber("max_tokens");
+    if (budgetMaxTokens !== undefined) budget.maxTokens = budgetMaxTokens;
+    const budgetMaxAgents = limitNumber("max_agents");
+    if (budgetMaxAgents !== undefined) budget.maxAgents = budgetMaxAgents;
+    if (seconds !== undefined) budget.deadlineMs = Date.now() + seconds * 1000;
+    let fnPromise: Promise<unknown>;
+    if (typeof fnArg === "function") {
+      const callable = fnArg as (scopeArg: unknown) => unknown;
+      fnPromise = Promise.resolve().then(async () => callable(scope));
+    } else if (fnArg !== null && typeof fnArg === "object") {
+      fnPromise = Promise.resolve(fnArg as PromiseLike<unknown>);
+    } else {
+      throw new WorkflowError("with_budget(fn, limits) requires a function or a promise");
+    }
+    record.budgets.push(budget);
+    try {
+      if (budget.deadlineMs === undefined) {
+        const result = await fnPromise;
+        await checkBudgets(rt, record, "complete");
+        return result;
+      }
+      let fired = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadlinePromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          fired = true;
+          reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
+        }, Math.max(0, budget.deadlineMs as number - Date.now()));
+      });
+      try {
+        const result = await Promise.race([fnPromise, deadlinePromise]);
+        if (timer !== undefined) clearTimeout(timer);
+        await checkBudgets(rt, record, "complete");
+        return result;
+      } catch (error) {
+        if (timer !== undefined) clearTimeout(timer);
+        if (fired) await interruptInFlight(rt, record);
+        throw error;
+      }
+    } finally {
+      const at = record.budgets.indexOf(budget);
+      if (at >= 0) record.budgets.splice(at, 1);
+    }
+  };
+
+  const wfTrajectory = async (optsArg?: unknown): Promise<unknown[]> => {
+    let opts: Record<string, unknown> = {};
+    if (optsArg !== undefined) {
+      if (!isRecord(optsArg)) throw new WorkflowError("trajectory(opts) requires an object {last?, types?, tools?}");
+      opts = optsArg;
+    }
+    for (const key of Object.keys(opts)) {
+      if (!["last", "types", "tools"].includes(key)) {
+        throw new WorkflowError(`trajectory opts: unknown field ${boundedEcho(key)} (allowed: last, types, tools)`);
+      }
+    }
+    const stringList = (key: string): string[] | undefined => {
+      const value = opts[key];
+      if (value === undefined) return undefined;
+      if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+        throw new WorkflowError(`trajectory opts.${key} must be an array of strings`);
+      }
+      return value as string[];
+    };
+    const types = stringList("types");
+    const tools = stringList("tools");
+    let last: number | undefined;
+    if (opts["last"] !== undefined) {
+      const value = opts["last"];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw new WorkflowError("trajectory opts.last must be a non-negative integer");
+      }
+      last = value;
+    }
+    if (rt.callerSessionID === null) {
+      throw new WorkflowError("trajectory() requires the caller sessionID (none in this execute context)");
+    }
+    const contextFn = wfSessionFn(rt, "context");
+    let raw: unknown;
+    try {
+      raw = await contextFn({ sessionID: rt.callerSessionID });
+    } catch (error) {
+      throw new WorkflowError(`trajectory context step failed: ${detailText(error)}`);
+    }
+    if (!Array.isArray(raw)) throw new WorkflowError("trajectory: session.context did not return an array");
+    const typeSet = types === undefined ? undefined : new Set(types.map((entry) => entry.toLowerCase()));
+    const toolSet = tools === undefined ? undefined : new Set(tools);
+    const toolNamesOf = (message: unknown): string[] => {
+      const names: string[] = [];
+      if (!isRecord(message)) return names;
+      const direct = safeGet(message, "tool") ?? safeGet(message, "toolName");
+      if (typeof direct === "string") names.push(direct);
+      for (const partKey of ["parts", "content"]) {
+        const parts = safeGet(message, partKey);
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+          if (!isRecord(part)) continue;
+          const candidate = safeGet(part, "tool") ?? safeGet(part, "name") ?? safeGet(part, "toolName");
+          if (typeof candidate === "string") names.push(candidate);
+        }
+      }
+      return names;
+    };
+    const filtered = raw.filter((message) => {
+      if (typeSet !== undefined) {
+        const candidates: string[] = [];
+        if (isRecord(message)) {
+          for (const key of ["type", "role"]) {
+            const value = safeGet(message, key);
+            if (typeof value === "string") candidates.push(value.toLowerCase());
+          }
+        }
+        if (!candidates.some((candidate) => typeSet.has(candidate))) return false;
+      }
+      if (toolSet !== undefined) {
+        const names = toolNamesOf(message);
+        const wanted = new Set<string>();
+        for (const tool of toolSet) {
+          wanted.add(tool);
+          if (tool.startsWith("teamwork_")) wanted.add(tool.slice("teamwork_".length));
+          else wanted.add(`teamwork_${tool}`);
+        }
+        if (!names.some((name) => wanted.has(name))) return false;
+      }
+      return true;
+    });
+    if (last === undefined) return filtered;
+    return last === 0 ? [] : filtered.slice(-last);
+  };
+
+  const wfCallTool = async (nameArg: unknown, argsArg?: unknown): Promise<string> => {
+    if (typeof nameArg !== "string" || nameArg.trim() === "") {
+      throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
+    }
+    const name = nameArg.trim();
+    let callArgs: Record<string, unknown> = {};
+    if (argsArg !== undefined) {
+      if (!isRecord(argsArg)) throw new WorkflowError("call_tool(name, args) requires an args object");
+      callArgs = argsArg;
+    }
+    // Host in-call surface first when present (probed shape: an object
+    // with a `call` function, §Q3) — probed defensively; any failure or
+    // unusable shape falls back to the plugin tool registry for our own
+    // tools, and fails loudly otherwise.
+    const hostTool = safeGet(rt.callCtx, "tool");
+    const hostCall = safeGet(hostTool, "call");
+    if (typeof hostCall === "function") {
+      try {
+        const raw = await (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+          hostTool,
+          name,
+          callArgs,
+        );
+        return toolResultText(raw);
+      } catch (hostError) {
+        const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
+        const executeFn = toolExecuteRegistry.get(bare);
+        if (executeFn === undefined) {
+          throw new WorkflowError(
+            `call_tool ${boundedEcho(name)} failed via host tool.call and is not a registered teamwork tool: ${detailText(hostError)}`,
+          );
+        }
+        record.logs.push(boundedEcho(`call_tool ${name} fell back to registry after host call failed: ${detailText(hostError)}`));
+      }
+    }
+    const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
+    const executeFn = toolExecuteRegistry.get(bare);
+    if (executeFn === undefined) {
+      throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
+    }
+    let result: ToolResult;
+    try {
+      result = await executeFn(callArgs, rt.callCtx as ToolCallContext);
+    } catch (error) {
+      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(error)}`);
+    }
+    const text = result.content.map((item) => item.text).join("\n");
+    if (text.startsWith("ERROR:")) {
+      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(text))}`);
+    }
+    return text;
+  };
+
+  const wfSleep = (msArg: unknown): Promise<void> => {
+    if (typeof msArg !== "number" || !Number.isFinite(msArg) || msArg < 0) {
+      throw new WorkflowError("sleep(ms) requires a non-negative finite number of milliseconds");
+    }
+    return sleepMs(msArg);
+  };
+
+  return {
+    log: wfLog,
+    phase: wfPhase,
+    agent: wfAgent,
+    parallel: wfParallel,
+    pipeline: wfPipeline,
+    tokens_used: wfTokensUsed,
+    with_budget: wfWithBudget,
+    trajectory: wfTrajectory,
+    call_tool: wfCallTool,
+    sleep: wfSleep,
+  };
+}
+
+/** Run a workflow script body; top-level `return` is the workflow result. */
+async function runWorkflowScript(rt: WorkflowRuntime, record: WorkflowRecord, script: string, argsValue: unknown): Promise<unknown> {
+  const primitives = createWorkflowPrimitives(rt, record);
+  const factory = new Function(
+    "log",
+    "phase",
+    "agent",
+    "parallel",
+    "pipeline",
+    "tokens_used",
+    "with_budget",
+    "trajectory",
+    "call_tool",
+    "args",
+    "sleep",
+    "WorkflowError",
+    "BudgetExceeded",
+    `return (async () => {\n${script}\n})()`,
+  ) as (...params: unknown[]) => Promise<unknown>;
+  return factory(
+    primitives.log,
+    primitives.phase,
+    primitives.agent,
+    primitives.parallel,
+    primitives.pipeline,
+    primitives.tokens_used,
+    primitives.with_budget,
+    primitives.trajectory,
+    primitives.call_tool,
+    argsValue,
+    primitives.sleep,
+    WorkflowError,
+    BudgetExceeded,
+  );
+}
+
+function workflowScriptByteLength(script: string): number {
+  return new TextEncoder().encode(script).length;
+}
+
+/**
+ * `scriptPath` read with core's fd discipline (§4): lstat first (refuse
+ * symlinks and non-files), open with `O_NOFOLLOW`, verify the fd
+ * `fstat` dev+ino matches the lstat, then read. The 256KiB cap is
+ * enforced on the lstat size, the fstat size, and the final content.
+ */
+function readWorkflowScriptFile(absolutePath: string): string {
+  let expected: ReturnType<typeof lstatSync>;
+  try {
+    expected = lstatSync(absolutePath);
+  } catch (error) {
+    throw new InputError(`scriptPath is unreadable: ${boundedEcho(absolutePath)}: ${detailText(error)}`);
+  }
+  if (expected.isSymbolicLink() || !expected.isFile()) {
+    throw new InputError(`scriptPath must be a regular file (symlinks refused): ${boundedEcho(absolutePath)}`);
+  }
+  if (expected.size > MAX_WORKFLOW_SCRIPT_BYTES) {
+    throw new InputError(`scriptPath exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap: ${boundedEcho(absolutePath)}`);
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(absolutePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const actual = fstatSync(fd);
+    if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
+      throw new InputError(`scriptPath changed during read (refusing): ${boundedEcho(absolutePath)}`);
+    }
+    if (!actual.isFile() || actual.size > MAX_WORKFLOW_SCRIPT_BYTES) {
+      throw new InputError(`scriptPath exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap: ${boundedEcho(absolutePath)}`);
+    }
+    const content = readFileSync(fd, "utf8");
+    if (workflowScriptByteLength(content) > MAX_WORKFLOW_SCRIPT_BYTES) {
+      throw new InputError(`scriptPath exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap: ${boundedEcho(absolutePath)}`);
+    }
+    return content;
+  } catch (error) {
+    if (error instanceof InputError) throw error;
+    throw new InputError(`scriptPath is unreadable: ${boundedEcho(absolutePath)}: ${detailText(error)}`);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch (closeError) {
+        recordCloseFailure(closeError);
+      }
+    }
+  }
+}
+
+function recordCloseFailure(error: unknown): void {
+  loudSignal(undefined, "warn", `[teamwork] WARN: workflow script fd close failed: ${detailText(error)}`);
+}
+
 /** Host schema fragments for swarm tools (model object, channel/member names). */
 function modelSchema(): ToolInputSchema {
   return {
@@ -1259,8 +2498,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     name: "teamwork",
     description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
   });
+  // Setup-captured caller location for workflow `inherit` workspaces
+  // (§3.4b): `ctx.location.project.directory`/`directory` at registration.
+  const setupLocationDir = resolveCwd(ctx);
+  // Register + remember the execute fn for workflow `call_tool` dispatch.
+  // Re-fired transforms simply overwrite the same entries (idempotent, R7).
+  const addAndRegister = (def: ToolDefinition): void => {
+    toolExecuteRegistry.set(def.name, def.execute);
+    editor.add(def);
+  };
 
-  editor.add({
+  addAndRegister({
     name: "ping",
     description: "No-op scaffold tool: replies pong.",
     input: {
@@ -1280,7 +2528,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "run_create",
     description: "Create a teamwork run for the current project. Returns { runId, path } as JSON.",
     input: {
@@ -1305,7 +2553,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "run_list",
     description: "List runs for the current project. Returns a JSON array of run records.",
     input: {
@@ -1322,7 +2570,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "board_post",
     description:
       "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name. Tier 3C first-touch session binding applies to registered authors: an unbound member binds to this session, a different live session is refused, and a killed member cannot post.",
@@ -1373,7 +2621,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "board_read",
     description:
       "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): all posts are returned, including peer briefs. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt.",
@@ -1439,7 +2687,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "board_wait",
     description:
       "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Narrator is denied; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
@@ -1539,7 +2787,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "view_write",
     description: "Write the narrator view.json (§8) for a run. Validation is delegated to core; invalid views fail closed.",
     input: {
@@ -1571,7 +2819,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "plan_write",
     description:
       "Write the coordinator plan.json (§8) for a run. Coordinator agent only (fail closed, #113). Validation is delegated to core; invalid plans fail closed.",
@@ -1604,7 +2852,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_add",
     description:
       "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
@@ -1800,7 +3048,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_status",
     description:
       "Render swarm member status (Tier 3D1): one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels and receipts. Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
@@ -1853,7 +3101,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_kill",
     description:
       "Kill a swarm member (Tier 3D1, §Q2): coordinator, or the member that added the target (parentMember), only. Land guard refuses unlanded workspace commits unless force:true. Protocol: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
@@ -1987,7 +3235,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_model",
     description:
       "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row).",
@@ -2073,7 +3321,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_models",
     description:
       "List host models live (Tier 3D1, §Q6): one line per model `providerID/id variants=… quota_remaining=unknown quota_resets=unknown`, plus a `default:` line. No model ids are hardcoded and no quota numbers are fabricated (no host quota surface exists).",
@@ -2154,7 +3402,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_title",
     description:
       "Set the run title as a board post from coordinator with text `[title] <title>` (Tier 3D1); returns JSON {seq}. Coordinator agent only. No run.json field is mutated (honest board-post port of agy's UI title).",
@@ -2185,7 +3433,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       }),
   });
 
-  editor.add({
+  addAndRegister({
     name: "swarm_channel",
     description:
       "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags.",
@@ -2259,6 +3507,183 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         if (op === "subscribe") subscribeMember(runDir, targetMember, channelName);
         else unsubscribeMember(runDir, targetMember, channelName);
         return jsonResult({ op, channel: channelName, member: targetMember });
+      }),
+  });
+
+  addAndRegister({
+    name: "workflow_run",
+    description:
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2): executes coordinator-authored JavaScript in the plugin process — same trust as shell, the script is code. Provide exactly one of `script` (inline, ≤256KiB) or `scriptPath` (read via an O_NOFOLLOW fd read, ≤256KiB), plus `description`. Optional `args` (any JSON value, injected as `args`), `waitMsBeforeAsync` (integer 0–10000; 0/absent awaits completion, >0 returns {status:\"running\"} when exceeded and continues in background), `cwd` (existing directory overriding the inherit location), `runId` (required for share/branch workspaces and named model tiers). Injected primitives: `log(...a)`, `phase(name)`, `await agent(prompt, schema?, opts?)` (finish gate: with a schema the child must reply ONLY JSON — parsed + schema-validated or WorkflowError; without, the last assistant text is returned; opts {role?, type_name?, workspace?: inherit|share|branch|path, model?: tier|inherit|{id,providerID,variant?}, sessionID?} — role aliases type_name, absent type_name inherits the caller agent, sessionID reuses a session across turns), `await parallel(items, fn)` (first failure interrupts in-flight siblings), `await pipeline(items, ...stages)` (one item at a time, stages chained per item), `await with_budget(fn, {max_tokens?, max_agents?, max_seconds?|timeout?})` (BudgetExceeded on breach; tokens are input+output+reasoning, cache excluded), `await tokens_used()`, `await trajectory({last?,types?,tools?}?)`, `await call_tool(name, args?)`, `await sleep(ms)`, error classes `WorkflowError`/`BudgetExceeded`. Top-level `return` is the workflow result. Script failures return JSON {status:\"failed\", workflowId, error:{name,message}, phases, logs} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral share/branch workspaces remain (paths in `workspaces`).",
+    input: {
+      type: "object",
+      properties: {
+        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Workflow JavaScript (≤256KiB); exactly one of script/scriptPath." },
+        scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
+        description: { type: "string", minLength: 1, description: "Short workflow description." },
+        args: { description: "Optional JSON value injected into the script as `args`." },
+        waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
+        cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
+        runId: runIdSchema(),
+      },
+      required: ["description"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const recordIn = requireInputObject(input);
+        assertAllowedKeys(recordIn, ["script", "scriptPath", "description", "args", "waitMsBeforeAsync", "cwd", "runId"]);
+        requireNonEmptyString(recordIn, "description");
+        const hasScript = recordIn["script"] !== undefined;
+        const hasScriptPath = recordIn["scriptPath"] !== undefined;
+        if (hasScript && hasScriptPath) {
+          throw new InputError("workflow_run: script and scriptPath are mutually exclusive (provide exactly one)");
+        }
+        if (!hasScript && !hasScriptPath) {
+          throw new InputError("workflow_run requires exactly one of script or scriptPath");
+        }
+        let waitMs = 0;
+        if (recordIn["waitMsBeforeAsync"] !== undefined) {
+          const value = recordIn["waitMsBeforeAsync"];
+          if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_WORKFLOW_WAIT_MS) {
+            throw new InputError(
+              `waitMsBeforeAsync must be an integer between 0 and ${MAX_WORKFLOW_WAIT_MS}: ${boundedEcho(value)}`,
+            );
+          }
+          waitMs = value;
+        }
+        const cwdOpt = optionalString(recordIn, "cwd");
+        if (cwdOpt !== undefined) {
+          let isDir = false;
+          try {
+            isDir = statSync(cwdOpt).isDirectory();
+          } catch {
+            isDir = false;
+          }
+          if (!isDir) {
+            throw new InputError(`cwd must be an existing directory: ${boundedEcho(cwdOpt)}`);
+          }
+        }
+        let runId: string | undefined;
+        let runDir: string | undefined;
+        if (recordIn["runId"] !== undefined) {
+          runId = requireRunId(recordIn);
+          // Fail fast on an unresolvable run (tier/workspace ops need it).
+          runDir = runDirFor(ctx, runId);
+        }
+        let script: string;
+        if (hasScript) {
+          const value = recordIn["script"];
+          if (typeof value !== "string") throw new InputError("script must be a string");
+          if (workflowScriptByteLength(value) > MAX_WORKFLOW_SCRIPT_BYTES) {
+            throw new InputError(`script exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap`);
+          }
+          script = value;
+        } else {
+          const scriptPath = requireNonEmptyString(recordIn, "scriptPath");
+          const absolute = resolvePath(cwdOpt ?? resolveCwd(ctx), scriptPath);
+          script = readWorkflowScriptFile(absolute);
+        }
+        workflowIdCounter += 1;
+        const workflowId = `wf-${randomUUID().replace(/-/g, "").slice(0, 8)}-${workflowIdCounter}`;
+        const record: WorkflowRecord = {
+          workflowId,
+          status: "running",
+          logs: [],
+          phases: [],
+          workspaces: [],
+          sessions: new Set(),
+          createdSessions: new Set(),
+          inFlight: new Set(),
+          snapshots: new Map(),
+          budgets: [],
+          callSeq: 0,
+        };
+        workflowRecords.set(workflowId, record);
+        const rt: WorkflowRuntime = {
+          hostCtx: ctx,
+          callCtx: callCtx ?? {},
+          callerSessionID: callSessionID(callCtx),
+          callerAgent: callAgentName(callCtx),
+          setupLocationDir,
+          ...(cwdOpt !== undefined ? { cwdOpt } : {}),
+          ...(runId !== undefined ? { runId } : {}),
+          ...(runDir !== undefined ? { runDir } : {}),
+        };
+        const argsValue = recordIn["args"];
+        const runPromise = (async () => {
+          try {
+            const result = await runWorkflowScript(rt, record, script, argsValue);
+            const finalResult = result === undefined ? null : result;
+            try {
+              JSON.stringify(finalResult);
+            } catch (serializeError) {
+              throw new WorkflowError(`workflow result is not JSON-serializable: ${detailText(serializeError)}`);
+            }
+            record.status = "completed";
+            record.result = finalResult;
+          } catch (error) {
+            record.status = "failed";
+            record.error = {
+              name: error instanceof Error && error.name !== "" ? error.name : "Error",
+              message: boundedEcho(errorMessage(error)),
+            };
+          } finally {
+            try {
+              await cleanupWorkflow(rt, record);
+            } catch (cleanupError) {
+              record.logs.push(boundedEcho(`cleanup failed: ${detailText(cleanupError)}`));
+            }
+          }
+        })();
+        record.promise = runPromise;
+        if (waitMs <= 0) {
+          await runPromise;
+          return jsonResult(workflowStatusPayload(record));
+        }
+        const finishedInline = await Promise.race([
+          runPromise.then(() => true),
+          sleepMs(waitMs).then(() => false),
+        ]);
+        if (!finishedInline) {
+          return jsonResult({
+            workflowId,
+            status: "running",
+            phases: [...record.phases],
+            logs: record.logs.slice(-100),
+            workspaces: [...record.workspaces],
+            sessions: [...record.sessions],
+          });
+        }
+        return jsonResult(workflowStatusPayload(record));
+      }),
+  });
+
+  addAndRegister({
+    name: "workflow_status",
+    description:
+      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed, result?, error?, phases, logs (last 100), workspaces, sessions}. Records are process-local: status is lost on plugin unload/host restart; an unknown workflowId returns ERROR: content.",
+    input: {
+      type: "object",
+      properties: {
+        workflowId: { type: "string", minLength: 1, description: "Workflow id returned by teamwork_workflow_run." },
+      },
+      required: ["workflowId"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const recordIn = requireInputObject(input);
+        assertAllowedKeys(recordIn, ["workflowId"]);
+        const workflowId = requireNonEmptyString(recordIn, "workflowId");
+        const record = workflowRecords.get(workflowId);
+        if (record === undefined) {
+          throw new InputError(
+            `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
+          );
+        }
+        return jsonResult(workflowStatusPayload(record));
       }),
   });
 }
