@@ -60,6 +60,8 @@ interface HostControl {
   removedSessions: Set<string>;
   getBusy: Set<string>;
   getThrow: Set<string>;
+  /** Tier 3E-A: per-session `outcome` override returned by get(). */
+  getOutcome: Map<string, string>;
   createThrowAgents: Set<string>;
   promptThrowSessions: Set<string>;
   interruptThrowSessions: Set<string>;
@@ -86,6 +88,7 @@ function newHostControl(): HostControl {
     removedSessions: new Set(),
     getBusy: new Set(),
     getThrow: new Set(),
+    getOutcome: new Map(),
     createThrowAgents: new Set(),
     promptThrowSessions: new Set(),
     interruptThrowSessions: new Set(),
@@ -149,7 +152,7 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
         agent: existing?.["agent"] ?? "worker",
         model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
         tokens: host.tokensOverride ?? { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
-        outcome: busy ? undefined : "succeeded",
+        outcome: host.getOutcome.get(sessionID) ?? (busy ? undefined : "succeeded"),
         time: busy ? { busy: 12345 } : { idle: 12345 },
       };
     },
@@ -313,6 +316,7 @@ const EXPECTED_TOOLS = [
   "swarm_models",
   "swarm_title",
   "swarm_channel",
+  "monitor_wait",
   "workflow_run",
   "workflow_status",
 ] as const;
@@ -324,7 +328,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(typeof plugin.setup).toBe("function");
   });
 
-  test("setup registers the teamwork namespace and all 17 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 18 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -344,7 +348,10 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(toolByName(tools, "swarm_add").input.required).toEqual(["runId", "name", "brief"]);
     expect(toolByName(tools, "swarm_status").input.required).toEqual(["runId"]);
     expect(toolByName(tools, "swarm_kill").input.required).toEqual(["runId", "name"]);
-    expect(toolByName(tools, "swarm_model").input.required).toEqual(["runId", "model"]);
+    // Tier 3E-A: swarm_model's model is required only when effort is absent
+    // (enforced in execute); monitor_wait is the 18th tool.
+    expect(toolByName(tools, "swarm_model").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "monitor_wait").input.required).toEqual(["runId"]);
     expect(toolByName(tools, "swarm_models").input.required ?? []).toEqual([]);
     expect(toolByName(tools, "swarm_title").input.required).toEqual(["runId", "title"]);
     expect(toolByName(tools, "swarm_channel").input.required).toEqual(["runId", "op"]);
@@ -899,7 +906,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 17 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 18 tools");
   });
 
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
@@ -3358,5 +3365,383 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3E-A (§3.5/Q6/Q7): monitor_wait park loop, declared-allowance quota
+// warnings, effort→variant resolution, board_post done-kind (#187 #212 #213
+// #235 #245 #252). Real core temp store + the recording fake host seam above.
+// These FAIL on the pre-3E-A plugin (no monitor_wait tool / effort / kind) —
+// verified by stash-and-run against the pre-3E-A plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #235 #245 #252)", () => {
+  const monitorCtx = { agent: "monitor", sessionID: "ses_3ea_monitor" };
+  const coordCtx3ea = { agent: "coordinator", sessionID: "ses_3ea_coord" };
+
+  interface MonitorOutcome {
+    outcome: string;
+    reason?: string;
+    seq?: number;
+    report?: {
+      stalled: boolean;
+      cause?: string;
+      waitingOn?: string[];
+      citeSeqs: number[];
+      sinceSeq: number | null;
+      summary: string;
+    };
+  }
+
+  function monitorSetup(): Captured {
+    const captured = fakeContext({ withHostApi: true });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  function parseMonitor(result: ToolResult): MonitorOutcome {
+    return parseJsonText(result) as MonitorOutcome;
+  }
+
+  function sessionCalls(captured: Captured, method: string): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === method)
+      .map((call) => (call.arg ?? {}) as Record<string, unknown>);
+  }
+
+  function stallPosts(runDir: string): ReturnType<typeof readBoard> {
+    return readBoard(runDir, 0).filter((message) => message.text.includes("[stall]"));
+  }
+
+  test("monitor_wait schema + authority: monitor/coordinator only, timeoutMs integer in [0, 55000]", async () => {
+    const captured = monitorSetup();
+    const tool = toolByName(captured.tools, "monitor_wait");
+    expect(tool.input.required).toEqual(["runId"]);
+    const timeoutProp = tool.input.properties["timeoutMs"];
+    expect(timeoutProp?.type).toBe("integer");
+    expect(timeoutProp?.minimum).toBe(0);
+    expect(timeoutProp?.maximum).toBe(55_000);
+
+    const handle = createRun(projectDir, { goal: "tier3ea-auth" });
+    addMember(handle.runDir, { name: "alice" });
+    const wait = tool.execute;
+    const workerDenied = expectError(await wait({ runId: handle.runId, timeoutMs: 0 }, { agent: "worker", sessionID: "ses_w" }));
+    expect(workerDenied).toContain("monitor_wait denied");
+    expectError(await wait({ runId: handle.runId, timeoutMs: 0 }));
+    expectError(await wait({ runId: handle.runId, timeoutMs: 0 }, { agent: "narrator" }));
+    for (const bad of [-1, 55_001, 1.5, "100"]) {
+      expectError(await wait({ runId: handle.runId, timeoutMs: bad }, monitorCtx));
+    }
+    expectError(await wait({ runId: handle.runId, bogus: 1 }, monitorCtx));
+
+    // Coordinator authority passes and the tick runs: alice is waiting on an
+    // empty board, so the first slice alerts (idle stall).
+    const ok = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, coordCtx3ea));
+    expect(ok.outcome).toBe("alerted");
+    expect(ok.report?.stalled).toBe(true);
+    expect(ok.report?.cause).toBe("idle");
+  });
+
+  test("stall alert posts once, stays quiet, re-alerts after 3 ticks, caps at 3 per episode", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-stall" });
+    addMember(handle.runDir, { name: "coord", role: "coordinator" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("alerted");
+    expect(first.seq).toBe(2);
+    expect(first.report?.cause).toBe("unanswered-mention");
+    expect(first.report?.waitingOn).toEqual(["alice"]);
+    expect(first.report?.citeSeqs).toEqual([1]);
+    const board = readBoard(handle.runDir, 0);
+    expect(board[1]).toMatchObject({ from: "monitor" });
+    expect(board[1]?.text.startsWith("@alice [stall] ")).toBe(true);
+    expect(board[1]?.text).toContain("#1");
+
+    // Immediate repeats are quiet (state Map): waiting-ticks, no new posts.
+    for (let i = 0; i < 3; i += 1) {
+      const quiet = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(quiet.outcome).toBe("timeout");
+      expect(quiet.report?.stalled).toBe(true);
+    }
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
+
+    // Fourth subsequent slice: three-ticks re-alert (2nd alert).
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("alerted");
+    expect(second.seq).toBe(3);
+    expect(stallPosts(handle.runDir)).toHaveLength(2);
+
+    // Three more waiting slices, then the 3rd (final) alert.
+    for (let i = 0; i < 3; i += 1) {
+      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    }
+    const third = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(third.outcome).toBe("alerted");
+    expect(third.seq).toBe(4);
+    expect(stallPosts(handle.runDir)).toHaveLength(3);
+
+    // Cap reached: further slices stay quiet forever for this episode.
+    for (let i = 0; i < 4; i += 1) {
+      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    }
+    expect(stallPosts(handle.runDir)).toHaveLength(3);
+  });
+
+  test("dormant done: coordinator [done] at the board head stops the tick with no alert post", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-done" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "@coordinator hi" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "[done] all shipped", kind: "done", mentions: ["coordinator"] });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(outcome.outcome).toBe("dormant");
+    expect(outcome.reason).toBe("done");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(2);
+  });
+
+  test("dormant no-live-members: killed workers + a live monitor only", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-nolive" });
+    addMember(handle.runDir, { name: "alice" });
+    markMemberKilled(handle.runDir, "alice");
+    addMember(handle.runDir, { name: "mon", role: "monitor" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(outcome.outcome).toBe("dormant");
+    expect(outcome.reason).toBe("no-live-members");
+  });
+
+  test("dormant quiet-ticks: five non-stalled slices (working member) go dormant", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-quiet" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    for (let i = 0; i < 4; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.report?.stalled).toBe(false);
+    }
+    const fifth = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(fifth.outcome).toBe("dormant");
+    expect(fifth.reason).toBe("quiet-ticks");
+  });
+
+  test("timeoutMs budget: a working swarm parks to the deadline and returns timeout with a report", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-budget" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const t0 = Date.now();
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 300 }, monitorCtx));
+    const elapsed = Date.now() - t0;
+    expect(outcome.outcome).toBe("timeout");
+    expect(outcome.report?.stalled).toBe(false);
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeLessThan(3000);
+  });
+
+  test("slice poll-break: board+state change mid-slice re-evaluates and alerts within the same call", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-break" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const t0 = Date.now();
+    const pending = wait({ runId: handle.runId, timeoutMs: 3000 }, monitorCtx);
+    const timer = setTimeout(() => {
+      updateMember(handle.runDir, "alice", { state: "waiting" });
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice wake task" });
+    }, 120);
+    const outcome = parseMonitor(await pending);
+    clearTimeout(timer);
+    expect(outcome.outcome).toBe("alerted");
+    expect(outcome.seq).toBe(2);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
+  });
+
+  test("quota: cumulative cache-excluded tokens reaching the DECLARED allowance warns once per allowance", async () => {
+    const captured = monitorSetup();
+    captured.host.tokensOverride = { input: 100, output: 50, reasoning: 0, cache: { read: 9999, write: 9999 } };
+    const handle = createRun(projectDir, { goal: "tier3ea-quota" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_3ea_quota_alice", agent: "worker", quotaRemaining: 100 });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    addMember(handle.runDir, { name: "bob", sessionID: "ses_3ea_quota_bob", agent: "worker", quotaRemaining: 100000 });
+    updateMember(handle.runDir, "bob", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("timeout");
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({
+      from: "monitor",
+      text: "@alice [quota] declared allowance 100 tokens reached (operator-declared; host quota unknown) #0",
+    });
+
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("timeout");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("error outcome: a session ending in an error outcome posts one [error] notice", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-error" });
+    addMember(handle.runDir, { name: "carol", sessionID: "ses_3ea_err_carol", agent: "worker" });
+    updateMember(handle.runDir, "carol", { state: "working" });
+    captured.host.getOutcome.set("ses_3ea_err_carol", "error");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({ from: "monitor", text: "@carol [error] session outcome=error" });
+
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("board_post kind done reaches core structured done end-to-end (#213); kind validation", async () => {
+    const captured = fakeContext();
+    plugin.setup(captured.ctx);
+    expect(toolByName(captured.tools, "board_post").input.properties["kind"]?.enum).toEqual(["message", "done"]);
+    const handle = createRun(projectDir, { goal: "tier3ea-donekind" });
+    const post = toolByName(captured.tools, "board_post").execute;
+    const workerCtx = { agent: "worker" };
+
+    const done = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "brief complete", kind: "done" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(done).toMatchObject({ seq: 1, kind: "done", text: "[done] brief complete", mentions: ["coordinator"] });
+
+    const donePrefixed = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "[done] already prefixed", kind: "done" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(donePrefixed).toMatchObject({ seq: 2, kind: "done", text: "[done] already prefixed" });
+
+    const plain = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "plain note", kind: "message" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(plain).toMatchObject({ seq: 3, kind: "message", text: "plain note" });
+
+    expectError(await post({ runId: handle.runId, from: "alice", text: "x", kind: "brief" }, workerCtx));
+    expect(readBoard(handle.runDir, 0).map((message) => message.kind)).toEqual(["done", "done", "message"]);
+  });
+
+  test("effort on swarm_add: verified variant hits session.create + registry; miss/conflict/default/no-list/no-model errors (#235)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-effort-add" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const muse = { id: "group/muse-x", providerID: "magpie" };
+
+    const hit = parseJsonText(
+      await add({ runId: handle.runId, name: "effhit", brief: "b", model: muse, effort: "low" }, coordCtx3ea),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(hit.members[0]?.["name"]).toBe("effhit");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "low" });
+    expect(getMember(handle.runDir, "effhit").model).toEqual({ ...muse, variant: "low" });
+
+    const createsBefore = sessionCalls(captured, "create").length;
+    const miss = expectError(
+      await add({ runId: handle.runId, name: "effmiss", brief: "b", model: muse, effort: "max" }, coordCtx3ea),
+    );
+    expect(miss).toContain("max");
+    expect(miss).toContain("low,high");
+    const conflict = expectError(
+      await add(
+        { runId: handle.runId, name: "effconf", brief: "b", model: { ...muse, variant: "high" }, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(conflict).toContain("effort conflict");
+    expect(sessionCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(listMembers(handle.runDir).some((member) => member.name === "effmiss")).toBe(false);
+    expect(listMembers(handle.runDir).some((member) => member.name === "effconf")).toBe(false);
+
+    // No explicit model: ctx.model.default() is the resolution base.
+    const viaDefault = parseJsonText(
+      await add({ runId: handle.runId, name: "effdef", brief: "b", effort: "high" }, coordCtx3ea),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(viaDefault.members[0]?.["name"]).toBe("effdef");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
+    expect(getMember(handle.runDir, "effdef").model).toEqual({ ...muse, variant: "high" });
+
+    // No model list at all: explicit model + effort cannot be verified.
+    const noList = monitorSetup();
+    noList.ctx.model = undefined;
+    const noListHandle = createRun(projectDir, { goal: "tier3ea-effort-nolist" });
+    const unverifiable = expectError(
+      await toolByName(noList.tools, "swarm_add").execute(
+        { runId: noListHandle.runId, name: "effx", brief: "b", model: muse, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(unverifiable).toContain("cannot verify effort variant without model list");
+    // ...and with no model either, there is nothing to resolve against.
+    const unresolvable = expectError(
+      await toolByName(noList.tools, "swarm_add").execute(
+        { runId: noListHandle.runId, name: "effy", brief: "b", effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(unresolvable).toContain("without any resolvable model");
+    expect(listMembers(noListHandle.runDir)).toEqual([]);
+  });
+
+  test("effort on swarm_model: declared-model and default resolution, miss naming, model-still-required (#235)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-effort-model" });
+    const muse = { id: "group/muse-x", providerID: "magpie" };
+    const added = parseJsonText(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "alpha", brief: "b", model: muse },
+        coordCtx3ea,
+      ),
+    ) as { members: Array<Record<string, unknown>> };
+    const alphaSession = String(added.members[0]?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+
+    // Effort-only against the target's declared model.
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "alpha", effort: "low" }, coordCtx3ea),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("alpha");
+    expect(switched["model"]).toEqual({ ...muse, variant: "low" });
+    expect(sessionCalls(captured, "switchModel").at(-1)).toMatchObject({
+      sessionID: alphaSession,
+      model: { ...muse, variant: "low" },
+    });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ ...muse, variant: "low" });
+
+    // Explicit model whose roster entry has no variants: effort miss names it.
+    addMember(handle.runDir, { name: "gamma" });
+    const miss = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "gamma", model: { id: "plain-1", providerID: "acme" }, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(miss).toContain("low");
+    expect(miss).toContain("available variants: none");
+    expect(getMember(handle.runDir, "gamma").model).toBeNull();
+
+    // Coordinator self-switch, effort-only: resolves via ctx.model.default().
+    const self = parseJsonText(
+      await modelTool({ runId: handle.runId, effort: "high" }, { agent: "coordinator", sessionID: "ses_3ea_self" }),
+    ) as Record<string, unknown>;
+    expect(self).toMatchObject({ switched: "coordinator-self", model: { ...muse, variant: "high" } });
+
+    // Neither model nor effort is still an ERROR (unchanged pre-3E-A rule).
+    const neither = expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx3ea));
+    expect(neither).toContain("model is required");
   });
 });

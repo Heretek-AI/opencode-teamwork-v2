@@ -827,8 +827,9 @@ export interface RunRecord {
   dirty?: boolean;
   /**
    * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
-   * (e.g. `flash_lite`) → model ref. Read-only in 3D2; the 3E CLI/plugin
-   * surface owns setting it. Absent = no tiers declared.
+   * (e.g. `flash_lite`) → model ref. Consumed by `workflow_run` tier
+   * resolution; written only via {@link setWorkflowTier} (Tier 3E CLI/plugin
+   * surface owns calling it). Absent = no tiers declared.
    */
   workflowTiers?: Record<string, MemberModelRef>;
 }
@@ -2555,6 +2556,16 @@ export interface MemberRecord {
   lastReadSeq: number;
   lastPostSeq: number | null;
   parkedSinceSeq: number | null;
+  /**
+   * Operator/coordinator-DECLARED total token allowance for this member's
+   * session (Tier 3E, §Q6/Q6c — despite the name it is a declared TOTAL
+   * budget, not a remaining balance, and not a host-reported quota: the
+   * host exposes no per-model remaining-allowance surface). The monitor
+   * warns when the member's cumulative session tokens (session.get
+   * extraction, cache-excluded per GT §8) reach it. Absent = unknown, no
+   * warning. Distinct from {@link assertModelAvailable}'s caller-supplied
+   * *remaining* number (see its doc).
+   */
   quotaRemaining?: number;
   createdAt: string;
   updatedAt: string;
@@ -4384,6 +4395,15 @@ export interface ModelAvailabilityInput {
  * Refuse when the runtime-supplied allowance is exhausted (`<= 0`), unless a
  * credits flag permits proceeding. Encodes no roster (§5): the caller owns
  * model selection; this only gates on the number it reports.
+ *
+ * Naming note (Tier 3E, §Q6): `quotaRemaining` here is a caller-reported
+ * REMAINING allowance (tokens/credits left), whereas
+ * `MemberRecord.quotaRemaining` is an operator-DECLARED TOTAL token budget
+ * for one member session that the monitor compares against cumulative
+ * spend. The two are deliberately kept distinct: this gate stays a pure
+ * remaining-number check (no host quota surface exists to feed it from —
+ * §Q6c BLOCKED), and the 3E monitor warning path consumes the declared
+ * total directly instead of routing through this function.
  */
 export function assertModelAvailable(input: ModelAvailabilityInput): void {
   if (typeof input !== "object" || input === null) {
@@ -4396,4 +4416,297 @@ export function assertModelAvailable(input: ModelAvailabilityInput): void {
   if (remaining <= 0 && input.useCredits !== true && input.creditsAvailable !== true) {
     fail("quota_exhausted", `model quota exhausted (quotaRemaining=${remaining})`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor stall detection + workflow tiers (Tier 3E-A, §3.5/Q7/R6)
+// ---------------------------------------------------------------------------
+
+/** Pure stall-detection input (§3.5): the registry members, the whole board, and the last coordinator `[done]` seq. */
+export interface StallContext {
+  members: MemberRecord[];
+  board: BoardMessage[];
+  /** Last seq with `from === "coordinator"` and `kind === "done"`, or null when none was posted. */
+  doneSeq: number | null;
+}
+
+export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle";
+
+export interface StallReport {
+  stalled: boolean;
+  cause?: StallCause;
+  /** Member names that can act to break the stall; present iff `stalled`. */
+  waitingOn?: string[];
+  /** Board seqs evidencing the stall; NEVER empty when `stalled` (idle falls back to `[headSeq]`, 0 on an empty board). */
+  citeSeqs: number[];
+  /** Head seq the stall has persisted since: defined as `min(citeSeqs)` when stalled, else null. */
+  sinceSeq: number | null;
+  /** One-line human summary (cause + names, no seqs — stable across re-alert ticks so `changed` detection works). */
+  summary: string;
+}
+
+/** Re-alert reasons returned by {@link nextMonitorAlert} (§3.5, agy swarm_monitor). */
+export type MonitorAlertReason = "changed" | "three-ticks" | "not-stalled" | "alert-cap" | "waiting-ticks";
+
+const STALLED_WATCHER_STATES: ReadonlySet<MemberState> = new Set(["waiting", "stopped", "error"]);
+
+/** Wake options for one watcher, derived from its registry record (same derivation as `messagesFor`). */
+function stallWakeOptions(member: MemberRecord): WakesMemberOptions {
+  const subscribedChannels = ["main"];
+  for (const channel of member.channels) {
+    if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
+  }
+  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+}
+
+/** Total `wakesMember` probe for the pure scan: a blank/unusual member name simply never wakes. */
+function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
+  try {
+    return wakesMember(message, member.name, stallWakeOptions(member));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure stall detection (§3.5/Q7, fixes #187/#212/#245): deterministic, no
+ * I/O, no clock. `options.now` is accepted for signature symmetry with the
+ * other core calls and is intentionally IGNORED — the report carries no
+ * timestamp, so results are identical for any (or no) `now`.
+ *
+ * Stall ⇔ watchers non-empty ∧ every watcher is `waiting|stopped|error` ∧
+ * the job is not finished, where live = `state !== "killed"`, watchers =
+ * live members excluding `role === "monitor"` — the coordinator (role or
+ * name) is a watcher like any other (#187: its being asleep with unread
+ * posts is the canonical stall) — and finished ⇔ `doneSeq !== null` at the
+ * board head (`headSeq === doneSeq`; a post-`[done]` head means new work,
+ * so the stall is re-evaluated against posts after `doneSeq`).
+ *
+ * Cause classification scans the evidence window (posts with
+ * `seq > (doneSeq ?? 0)`, excluding posts authored by `monitor` — the
+ * monitor's own `[stall]`/`[quota]`/`[error]` alerts are never evidence,
+ * which also keeps summaries stable across alert ticks), in this priority:
+ * 1. `chain` — conservative wait-graph heuristic: two watchers whose EACH
+ *    latest window post wakes the other (A's last post addresses B and B's
+ *    last post addresses A, neither having posted since that post).
+ *    Cites both seqs; `waitingOn` = the pair.
+ * 2. `unanswered-mention` — a post waking a `waiting|stopped` watcher
+ *    with no later post FROM that watcher. Cites each such watcher's
+ *    latest unanswered seq; `waitingOn` = those watchers.
+ * 3. `unaddressed-result` — the newest window posts (the contiguous tail
+ *    from the head back to the first post that wakes any watcher) reach
+ *    NO watcher per {@link wakesMember}, while at least one watcher's
+ *    `lastReadSeq` lags the head. Cites the whole tail;
+ *    `waitingOn` = the lagging coordinator when there is one, else all
+ *    watchers.
+ * 4. `idle` — none of the above. Cites `[headSeq]`; `waitingOn` = all
+ *    watchers.
+ *
+ * Honest limits: mentionsOnly=false watchers wake on any subscribed-
+ * channel post, so plain results rarely strand them; `chain` only sees
+ * mutual latest-post addressing (deeper wait cycles read as
+ * `unanswered-mention`); a watcher that READ a mention without posting
+ * still counts as unanswered (board scan cannot see reads, only posts —
+ * `lastReadSeq` is used only by the unaddressed lag check).
+ */
+export function detectStall(input: StallContext, options?: { now?: string }): StallReport {
+  void options;
+  const members = input.members ?? [];
+  const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
+  const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+  const doneSeq = input.doneSeq ?? null;
+  const finished = doneSeq !== null && headSeq === doneSeq;
+
+  const live = members.filter((member) => member.state !== "killed");
+  const watchers = live.filter((member) => member.role.trim().toLowerCase() !== "monitor");
+
+  if (watchers.length === 0) {
+    return { stalled: false, citeSeqs: [], sinceSeq: null, summary: "not stalled: no live non-monitor members" };
+  }
+  if (finished) {
+    return {
+      stalled: false,
+      citeSeqs: [],
+      sinceSeq: null,
+      summary: `not stalled: job finished at #${doneSeq}`,
+    };
+  }
+  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state));
+  if (working !== undefined) {
+    return {
+      stalled: false,
+      citeSeqs: [],
+      sinceSeq: null,
+      summary: `not stalled: ${working.name} is ${working.state}`,
+    };
+  }
+
+  const memberByNormName = new Map<string, MemberRecord>();
+  for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
+  const isMonitorPost = (message: BoardMessage): boolean => {
+    const author = normalizeWakeIdentity(message.from);
+    if (author === "monitor") return true;
+    return memberByNormName.get(author)?.role.trim().toLowerCase() === "monitor";
+  };
+  const windowPosts = board.filter((message) => message.seq > (doneSeq ?? 0) && !isMonitorPost(message));
+
+  const latestPostByAuthor = new Map<string, BoardMessage>();
+  const lastPostSeqByAuthor = new Map<string, number>();
+  for (const message of windowPosts) {
+    const author = normalizeWakeIdentity(message.from);
+    latestPostByAuthor.set(author, message);
+    lastPostSeqByAuthor.set(author, message.seq);
+  }
+
+  const finish = (cause: StallCause, waitingOn: string[], citeSeqs: number[], summary: string): StallReport => ({
+    stalled: true,
+    cause,
+    waitingOn,
+    citeSeqs,
+    sinceSeq: Math.min(...citeSeqs),
+    summary,
+  });
+
+  // 1. chain: mutual latest-post addressing between two watchers.
+  for (let i = 0; i < watchers.length; i += 1) {
+    for (let j = i + 1; j < watchers.length; j += 1) {
+      const a = watchers[i];
+      const b = watchers[j];
+      if (a === undefined || b === undefined) continue;
+      const lastA = latestPostByAuthor.get(normalizeWakeIdentity(a.name));
+      const lastB = latestPostByAuthor.get(normalizeWakeIdentity(b.name));
+      if (lastA === undefined || lastB === undefined) continue;
+      if (stallWakes(lastA, b) && stallWakes(lastB, a)) {
+        const citeSeqs = [lastA.seq, lastB.seq].sort((x, y) => x - y);
+        return finish(
+          "chain",
+          [a.name, b.name],
+          citeSeqs,
+          `stalled (chain): ${a.name} and ${b.name} each addressed the other last and neither has posted since`,
+        );
+      }
+    }
+  }
+
+  // 2. unanswered-mention: woken waiting/stopped watcher with no later post from them.
+  const unanswered: Array<{ member: MemberRecord; seq: number }> = [];
+  for (const watcher of watchers) {
+    if (watcher.state !== "waiting" && watcher.state !== "stopped") continue;
+    const lastOwnSeq = lastPostSeqByAuthor.get(normalizeWakeIdentity(watcher.name)) ?? -1;
+    let latest: number | null = null;
+    for (const message of windowPosts) {
+      if (message.seq > lastOwnSeq && stallWakes(message, watcher)) latest = message.seq;
+    }
+    if (latest !== null) unanswered.push({ member: watcher, seq: latest });
+  }
+  if (unanswered.length > 0) {
+    const waitingOn = unanswered.map((entry) => entry.member.name);
+    const citeSeqs = unanswered.map((entry) => entry.seq).sort((x, y) => x - y);
+    const mentions = waitingOn.map((name) => `@${name}`).join(", ");
+    return finish(
+      "unanswered-mention",
+      waitingOn,
+      citeSeqs,
+      `stalled (unanswered-mention): ${mentions} mentioned with no reply post`,
+    );
+  }
+
+  // 3. unaddressed-result: newest posts reach nobody and a watcher's receipts lag the head.
+  const tail: BoardMessage[] = [];
+  for (let index = windowPosts.length - 1; index >= 0; index -= 1) {
+    const message = windowPosts[index];
+    if (message === undefined) continue;
+    if (watchers.some((watcher) => stallWakes(message, watcher))) break;
+    tail.unshift(message);
+  }
+  const lagging = watchers.filter((watcher) => watcher.lastReadSeq < headSeq);
+  if (tail.length > 0 && lagging.length > 0) {
+    const coordinator = watchers.find(
+      (watcher) =>
+        watcher.role.trim().toLowerCase() === "coordinator" ||
+        normalizeWakeIdentity(watcher.name) === "coordinator",
+    );
+    const waitingOn =
+      coordinator !== undefined && coordinator.lastReadSeq < headSeq
+        ? [coordinator.name]
+        : watchers.map((watcher) => watcher.name);
+    return finish(
+      "unaddressed-result",
+      waitingOn,
+      tail.map((message) => message.seq),
+      `stalled (unaddressed-result): newest posts reached no watcher; waiting on ${waitingOn.join(", ")}`,
+    );
+  }
+
+  // 4. idle: everyone waiting/stopped/error, no board evidence of a specific cause.
+  const waitingOn = watchers.map((watcher) => watcher.name);
+  return finish("idle", waitingOn, [headSeq], `stalled (idle): every live non-monitor member is waiting, stopped, or in error (${waitingOn.join(", ")})`);
+}
+
+/**
+ * Monitor re-alert gate (§3.5, agy swarm_monitor): alert iff the report is
+ * stalled AND (`changed` OR at least 3 ticks since the last alert) AND
+ * fewer than 3 alerts were already sent for this stall. Reason precedence
+ * (documented): `not-stalled` > `alert-cap` > `changed` > `three-ticks` >
+ * `waiting-ticks` (the no-alert wait state).
+ */
+export function nextMonitorAlert(input: {
+  report: StallReport;
+  ticksSinceAlert: number;
+  alertsForStall: number;
+  changed: boolean;
+}): { alert: boolean; reason: MonitorAlertReason } {
+  if (!input.report.stalled) return { alert: false, reason: "not-stalled" };
+  if (input.alertsForStall >= 3) return { alert: false, reason: "alert-cap" };
+  if (input.changed) return { alert: true, reason: "changed" };
+  if (input.ticksSinceAlert >= 3) return { alert: true, reason: "three-ticks" };
+  return { alert: false, reason: "waiting-ticks" };
+}
+
+/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, e.g. `flash_lite`. */
+export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]*$/;
+
+/**
+ * Set or clear one operator-declared workflow tier in `run.json`
+ * (`workflowTiers`, §3.4/R6 — the write surface 3D2's tier resolution
+ * consumes and the 3E CLI codes against). `ref === null` clears the tier;
+ * the `workflowTiers` key itself is deleted when the map becomes empty.
+ * Returns a copy of the stored ref, or null on clear.
+ *
+ * Validation (all `invalid_member`, the member-registry validation code —
+ * tier/ref shape failures are member-model-ref failures, not run-shape
+ * failures): `tier` must match {@link WORKFLOW_TIER_PATTERN}; `ref` must be
+ * a `{id, providerID[, variant]}` object of non-empty strings (extra keys
+ * are stripped, mirroring `run.json` parsing). Unknown/corrupt runs
+ * propagate {@link loadRun} errors (`not_found`/`invalid_json`/…) before
+ * any write. The read-modify-write runs under the board lock via the
+ * `pinRunHead` pattern ({@link mutateRunRecord}).
+ */
+export function setWorkflowTier(
+  runDir: string,
+  tier: string,
+  ref: MemberModelRef | null,
+  options?: StoreOptions,
+): MemberModelRef | null {
+  if (typeof tier !== "string" || !WORKFLOW_TIER_PATTERN.test(tier)) {
+    fail("invalid_member", `workflow tier is not a valid tier name: ${boundedEcho(tier)}`);
+  }
+  let stored: MemberModelRef | null = null;
+  if (ref !== null) {
+    const parsed = parseModelRef(ref, "workflow tier model ref");
+    if (parsed === null) fail("invalid_member", "workflow tier model ref must be an object or null");
+    stored = parsed;
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  mutateRunRecord(dir, (record) => {
+    const tiers: Record<string, MemberModelRef> = { ...(record.workflowTiers ?? {}) };
+    const next: RunRecord = { ...record };
+    if (stored === null) delete tiers[tier];
+    else tiers[tier] = { ...stored };
+    if (Object.keys(tiers).length === 0) delete next.workflowTiers;
+    else next.workflowTiers = tiers;
+    return next;
+  });
+  return stored === null ? null : { ...stored };
 }
