@@ -203,6 +203,46 @@ describe("shipped dist entries load standalone (#394)", () => {
     expect(version.stdout.trim()).toBe("0.1.0");
   }, 60_000);
 
+  test("package.json main/types fallback + exports.types exist and build emits declarations (#283/#279)", () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      main?: string;
+      types?: string;
+      exports?: Record<string, Record<string, string>>;
+      files?: string[];
+    };
+    expect(pkg.main).toBe("./dist/plugin/index.js");
+    expect(pkg.types).toBe("./dist/plugin/index.d.ts");
+    const dot = pkg.exports?.["."];
+    expect(dot?.["types"]).toBe("./dist/plugin/index.d.ts");
+    expect(dot?.["bun"]).toBe("./src/plugin/index.ts");
+    expect(dot?.["default"]).toBe("./dist/plugin/index.js");
+    // The build emits a .d.ts beside every shipped .js and the tarball
+    // whitelist ships them (plugin types may reference core types).
+    for (const rel of [
+      "dist/plugin/index.d.ts",
+      "dist/core/index.d.ts",
+      "dist/cli/index.d.ts",
+    ]) {
+      expect(pkg.files).toContain(rel);
+      const dtsPath = join(REPO_ROOT, rel);
+      expect(existsSync(dtsPath)).toBe(true);
+      expect(readFileSync(dtsPath, "utf8").length).toBeGreaterThan(0);
+    }
+    expect(readFileSync(join(REPO_ROOT, "dist/plugin/index.d.ts"), "utf8")).toContain("setup");
+    // #279: the prepack build gate is not weaker than the typecheck gate.
+    const buildCfg = JSON.parse(readFileSync(join(REPO_ROOT, "tsconfig.build.json"), "utf8")) as {
+      compilerOptions: Record<string, unknown>;
+    };
+    const checkCfg = JSON.parse(readFileSync(join(REPO_ROOT, "tsconfig.json"), "utf8")) as {
+      compilerOptions: Record<string, unknown>;
+    };
+    expect(buildCfg.compilerOptions["exactOptionalPropertyTypes"]).toBe(true);
+    expect(buildCfg.compilerOptions["exactOptionalPropertyTypes"]).toBe(
+      checkCfg.compilerOptions["exactOptionalPropertyTypes"],
+    );
+    expect(buildCfg.compilerOptions["declaration"]).toBe(true);
+  }, 60_000);
+
   test("dist/cli/index.js copied alone runs --help", () => {
     const run = runCaptured(["bun", aloneCli, "--help"], {
       env: { XDG_DATA_HOME: xdgDataHome },
