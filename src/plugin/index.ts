@@ -128,6 +128,7 @@ import {
   VIEW_STATES,
   addMember,
   appendBoardMessage,
+  assertModelAvailable,
   archiveChannel,
   bindMemberSession,
   boundedEcho,
@@ -918,6 +919,51 @@ async function monitorQuotaScan(
     }
   }
   void failures;
+}
+
+interface QuotaGateInput {
+  quotaRemaining?: number;
+  useCredits?: boolean;
+  creditsAvailable?: boolean;
+}
+
+/**
+ * Caller-supplied quota gate input (#337): the host exposes NO quota
+ * surface (GT §9/§11 BLOCKED), so the only honest remaining-allowance
+ * numbers are ones the caller (coordinator/operator) supplies itself.
+ * Absent = unknown/degraded, gate not applied — never a fabricated number.
+ */
+function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
+  const out: QuotaGateInput = {};
+  const remaining = record["quotaRemaining"];
+  if (remaining !== undefined) {
+    if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
+      throw new InputError(`quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
+    }
+    out.quotaRemaining = remaining;
+  }
+  for (const key of ["useCredits", "creditsAvailable"] as const) {
+    const value = record[key];
+    if (value !== undefined) {
+      if (typeof value !== "boolean") throw new InputError(`${key} must be a boolean: ${boundedEcho(value)}`);
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** Apply the caller-supplied quota gate via core `assertModelAvailable` (#337). */
+function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
+  if (gate.quotaRemaining === undefined) return;
+  try {
+    assertModelAvailable({
+      quotaRemaining: gate.quotaRemaining,
+      ...(gate.useCredits !== undefined ? { useCredits: gate.useCredits } : {}),
+      ...(gate.creditsAvailable !== undefined ? { creditsAvailable: gate.creditsAvailable } : {}),
+    });
+  } catch (error) {
+    throw new InputError(`${toolName} refused: ${detailText(error)} (host quota surface unavailable — remaining allowance is caller-supplied only, #337)`);
+  }
 }
 
 /** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
@@ -4041,6 +4087,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Caller-REPORTED remaining allowance for the resolved model (#337 degraded gate): 0 refuses unless useCredits/creditsAvailable. Omit when unknown — the host has no quota surface and no number is fabricated." },
+        useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
+        creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
@@ -4062,7 +4111,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork", "quotaRemaining", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
@@ -4081,6 +4130,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const effort = optionalEffort(record);
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
+        // #337 quota gate: caller-supplied remaining allowance only,
+        // refused BEFORE fork resolution or any member/session creation.
+        assertQuotaGate(optionalQuotaGate(record), "swarm_add");
         const count = parseFanoutCount(record);
         const memberNames: string[] = [];
         for (let i = 1; i <= count; i += 1) {
@@ -4322,7 +4374,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_status",
     description:
-      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -). Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
+      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -), declaredAllowance=<operator-declared TOTAL token allowance|unknown> quota=degraded (no host quota surface exists, #337 — the stored field is a declared total, never a remaining balance). Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
     input: {
       type: "object",
       properties: { runId: runIdSchema() },
@@ -4371,7 +4423,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
           const lastPostTime = hasPost ? member.updatedAt : "-";
           lines.push(
-            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime}`,
+            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded`,
           );
         }
         const boardPath = join(runDir, "board.jsonl");
@@ -4769,6 +4821,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         name: memberSchema("Target member (default: caller-bound member, else coordinator self)."),
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant; with no model, resolves against the target's declared model (else ctx.model.default() for coordinator self) (#235)." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Caller-REPORTED remaining allowance for the switch target (#337 degraded gate): 0 refuses unless useCredits/creditsAvailable. Omit when unknown — no host quota surface exists." },
+        useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
+        creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
       },
       required: ["runId"],
       additionalProperties: false,
@@ -4777,11 +4832,13 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "model", "effort"]);
+        assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const effort = optionalEffort(record);
         const explicitRef = record["model"] === undefined ? undefined : validateModelRef(record["model"]);
         if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
+        // #337 quota gate (caller-supplied only) before any switch/read.
+        assertQuotaGate(optionalQuotaGate(record), "swarm_model");
         const nameOpt = optionalString(record, "name");
         if (nameOpt !== undefined && nameOpt.trim() === "") {
           throw new InputError("name must be a non-empty string");
@@ -4876,7 +4933,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_models",
     description:
-      "List host models live (Tier 3D1, §Q6): one line per model `providerID/id variants=… quota_remaining=unknown quota_resets=unknown`, plus a `default:` line. No model ids are hardcoded and no quota numbers are fabricated (no host quota surface exists).",
+      "List host models live (Tier 3D1, §Q6/#337): one line per model `providerID/id variants=… quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`, plus a `default:` line. Quota is an honestly DECLARED degraded port (GT §11): the host exposes no quota surface, so remaining/reset are never numbers fabricated here; operator allowances live on members (declaredAllowance in swarm_status) and caller-supplied remaining can gate swarm_add/swarm_model. No model ids are hardcoded.",
     input: {
       type: "object",
       properties: {},
@@ -4920,7 +4977,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               }
             }
           }
-          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown quota_resets=unknown`;
+          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
         };
         const lines: string[] = [];
         for (const entry of entries) {

@@ -2998,13 +2998,72 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
   });
 
+  test("#337 quota is honestly degraded: swarm_models declares no-host-surface (never a fake number); status names the declared allowance as a total", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-degraded" });
+    addMember(handle.runDir, { name: "alpha", quotaRemaining: 5000 });
+    const text = resultText(await toolByName(captured.tools, "swarm_models").execute({}));
+    const modelLines = text.split("\n").filter((line) => !line.startsWith("default:"));
+    expect(modelLines.length).toBeGreaterThan(0);
+    for (const line of modelLines) {
+      expect(line).toContain("quota_remaining=unknown(degraded:no-host-quota-surface)");
+      expect(line).not.toMatch(/quota_remaining=\d/);
+      expect(line).not.toMatch(/quota_resets=\d/);
+    }
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx),
+    );
+    const alphaLine = status.split("\n").find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("declaredAllowance=5000");
+    expect(alphaLine).toContain("quota=degraded");
+    expect(alphaLine).not.toContain("quotaRemaining=");
+  });
+
+  test("#337 caller-supplied quota gate: swarm_add/swarm_model refuse exhausted (assertModelAvailable wired), credits permit", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    const exhausted = expectError(
+      await add({ runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0 }, coordCtx),
+    );
+    expect(exhausted).toContain("quota exhausted");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "alpha")).toThrow();
+
+    const credited = await add(
+      { runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0, useCredits: true },
+      coordCtx,
+    );
+    expect(resultText(credited).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").sessionID).not.toBeNull();
+
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const beforeModel = getMember(handle.runDir, "alpha").model;
+    const refused = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 0 },
+        coordCtx,
+      ),
+    );
+    expect(refused).toContain("quota exhausted");
+    expect(getMember(handle.runDir, "alpha").model).toEqual(beforeModel);
+    const permitted = await modelTool(
+      { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 10 },
+      coordCtx,
+    );
+    expect(resultText(permitted).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2" });
+  });
+
   test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
     const captured = swarmSetup();
     const models = toolByName(captured.tools, "swarm_models").execute;
     const text = resultText(await models({}));
     const lines = text.split("\n");
-    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown quota_resets=unknown");
-    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown quota_resets=unknown");
+    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
+    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(lines.at(-1)).toBe("default: magpie/group/muse-x");
 
     captured.host.listResult = [
@@ -3012,7 +3071,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     ];
     captured.host.defaultResult = { id: "bare-1", providerID: "bareprov" };
     const bare = resultText(await models({})).split("\n");
-    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown quota_resets=unknown");
+    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(bare.at(-1)).toBe("default: bareprov/bare-1");
     expectError(await models({ bogus: 1 }));
   });
