@@ -3832,6 +3832,35 @@ function gitOk(result: GitRunResult): boolean {
 }
 
 /**
+ * Per-member workspace lifecycle lock (#327/#303): serializes the whole
+ * check→git→register sequence of create/refresh/remove for one member
+ * across processes. Without it, concurrent duplicate creates raced on
+ * unlocked snapshots (`getMember`, `existedBefore`, branch probes):
+ * every racer saw "absent", losers failed the branch add, and the
+ * stale-snapshot cleanup deleted the winner's just-created worktree
+ * (and branch), leaving the persisted member record dangling. Under
+ * the lock a duplicate create re-reads the registry and returns the
+ * winner's workspace idempotently. Reuses the board-lock primitive
+ * (dead-owner stale reclaim included) on a dedicated per-member path
+ * inside the run dir — the board lock itself is non-reentrant and is
+ * only ever held briefly by the nested `updateMember` calls, so it
+ * cannot span the git work. Cross-cluster seam: the lock primitive
+ * lives in the core lock/store region (owned by another squad); this
+ * helper only calls it on a new path.
+ */
+function withMemberWorkspaceLock<T>(dir: string, memberName: string, fn: () => T): T {
+  const suffix = createHash("sha256").update(memberName).digest("hex").slice(0, 32);
+  const lockPath = join(dir, `workspace-${suffix}.lock`);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return fn();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+/**
  * Best-effort `.teamwork-workspaces/` entry in `<gitCommonDir>/info/exclude`
  * (integrator decision: exclude via info/exclude, NOT tracked .gitignore
  * edits). Idempotent; symlinked info dir/exclude file are refused rather
@@ -4062,7 +4091,14 @@ export function createMemberWorkspace(
   mode: WorkspaceMode,
   options?: WorkspaceOptions,
 ): MemberWorkspace {
-  return withGitDeadline(() => createMemberWorkspaceInner(runDir, projectDir, memberName, mode, options));
+  // Serialize per member across processes (#327/#303): lock first (the
+  // deadline starts only once this call actually runs), canonical
+  // member name from the registry record so aliases serialize together.
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => createMemberWorkspaceInner(runDir, projectDir, memberName, mode, options)),
+  );
 }
 
 function createMemberWorkspaceInner(
@@ -4225,7 +4261,11 @@ export function refreshMemberWorkspace(
   memberName: string,
   options?: WorkspaceOptions,
 ): MemberWorkspace {
-  return withGitDeadline(() => refreshMemberWorkspaceInner(runDir, memberName, options));
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => refreshMemberWorkspaceInner(runDir, memberName, options)),
+  );
 }
 
 function refreshMemberWorkspaceInner(
@@ -4320,7 +4360,11 @@ export function removeMemberWorkspace(
   memberName: string,
   options?: WorkspaceOptions,
 ): void {
-  withGitDeadline(() => removeMemberWorkspaceInner(runDir, memberName, options));
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => removeMemberWorkspaceInner(runDir, memberName, options)),
+  );
 }
 
 function removeMemberWorkspaceInner(

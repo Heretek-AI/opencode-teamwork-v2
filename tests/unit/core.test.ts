@@ -2792,6 +2792,89 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
   });
 });
 
+describe("#327/#303 concurrent createMemberWorkspace for one member converges", () => {
+  test(
+    "two racing processes: one winner, the loser returns the existing workspace, nothing is deleted",
+    async () => {
+      // Deterministic interleaving: a fake git rendezvous holds every
+      // `worktree add` until BOTH racers have arrived (3s cap), so the
+      // pre-fix unlocked check-then-act window is forced open on every
+      // run — not a timing lottery. Pre-fix the loser fails the branch
+      // add and its cleanup removes the winner's worktree. Post-fix the
+      // per-member workspace lock admits one racer at a time; the loser
+      // then re-reads the registry inside the lock and returns the
+      // winner's workspace idempotently. (The barrier timeout only
+      // bounds the winner's wait when serialization holds; the outcome
+      // assertions do not depend on it.)
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-race" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const barrierDir = join(root, "barrier");
+      mkdirSync(barrierDir, { recursive: true });
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*)',
+          `    touch ${JSON.stringify(join(barrierDir, "arrived.$$"))}`,
+          "    n=0",
+          `    while [ $n -lt 60 ]; do`,
+          `      c=$(ls ${JSON.stringify(join(barrierDir, "arrived.*"))} 2>/dev/null | wc -l)`,
+          '      if [ "$c" -ge 2 ]; then break; fi',
+          "      sleep 0.05; n=$((n+1))",
+          "    done ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "race-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  const ws = createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK ' + JSON.stringify(ws));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const env = fakeGitChildEnv(fakeBin);
+      const [first, second] = await Promise.all([
+        runChild(scriptPath, [run.runDir, project, xdg], env),
+        runChild(scriptPath, [run.runDir, project, xdg], env),
+      ]);
+      const results = [first, second];
+      for (const result of results) {
+        expect(result.stderr).not.toContain("Cannot find");
+        expect(result.stdout).not.toContain("CHILD_THROW");
+        expect(result.code).toBe(0);
+      }
+      const paths = results.map((result) => {
+        const line = result.stdout.split("\n").find((entry) => entry.startsWith("CHILD_OK ")) ?? "";
+        return (JSON.parse(line.slice("CHILD_OK ".length)) as { path?: unknown }).path;
+      });
+      expect(paths[0]).toBeDefined();
+      expect(paths[1]).toBe(paths[0]);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-race", "alice");
+      expect(paths[0]).toBe(wsPath);
+      expect(existsSync(wsPath)).toBe(true);
+      expect(getMember(run.runDir, "alice", { dataDir: xdg }).workspace.path).toBe(wsPath);
+      expect(git(project, ["worktree", "list", "--porcelain"])).toContain(wsPath);
+    },
+    120_000,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Tier 3E-A (§3.5/Q7): pure stall detection + monitor alert gate (#187 #212 #245)
 // Fixtures are literal MemberRecord/BoardMessage objects: detectStall is pure
