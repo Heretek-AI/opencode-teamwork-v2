@@ -31,7 +31,11 @@ pre-commit:
   jobs:
     - name: no-local-paths
       run: |
-        PATTERN='file:///(home|Users|root)/|/(home|Users)/[^/[:space:]"'"'"'`<>]+/(Projects|Documents|Desktop|Downloads|\.gemini|\.claude|\.codex|\.cursor)(/|[^A-Za-z0-9_-]|$)'
+        # Any /home/<user>/... or /Users/<user>/... path (username >=2 chars and
+        # not a <placeholder>), not only known subdirs like Projects/ or .local/
+        # (#277 hole: .local/bin previously passed). Synthetic single-char
+        # fixtures such as /home/x/... stay allowed.
+        PATTERN='file:///(home|Users|root)/|/(home|Users)/[A-Za-z0-9._][A-Za-z0-9._-]+/'
         # Scan the git index (--cached), not the working tree, so the staged bytes are what
         # gets checked even when the file on disk has been edited again since staging.
         if git grep --cached -nIE "$PATTERN" -- {staged_files}; then
