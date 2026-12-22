@@ -1,0 +1,145 @@
+name: Nightly OpenCode host drift
+
+# Greenfield successor to the deleted 1.x probe (issues #101/#102 -> #114).
+# Scheduled/manual only — never on PRs. Verified host: OpenCode v2.6.6
+# (docs/GROUND_TRUTH.md §9).
+#
+# The probe job installs the LATEST published OpenCode CLI and runs the
+# no-model load/catalog checks (plugin list + debug agents) from
+# tests/e2e/runtime.test.ts against it. Model-driven scenarios are NOT run:
+# CI runners have no provider credentials, and a probe that cannot call a
+# model must say so instead of claiming green. Install/resolve failures are
+# reported as INFRASTRUCTURE failures, never as drift (#101 lesson).
+# A separate report job (issues:write) opens/updates ONE deduplicated
+# "OpenCode host drift" issue; the probe job itself is contents:read only.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe latest OpenCode CLI (no-model checks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      outcome: ${{ steps.probe.outputs.outcome }}
+      infra_reason: ${{ steps.probe.outputs.infra_reason }}
+      resolved: ${{ steps.probe.outputs.resolved }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install latest OpenCode CLI
+        id: install
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          npm install --global --no-audit --no-fund @opencode/cli@latest
+          opencode --version | head -n 1
+
+      - name: Probe plugin load + agent discovery (no model call)
+        id: probe
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          version="$(opencode --version | head -n 1)"
+          echo "resolved=$version" >> "$GITHUB_OUTPUT"
+          bun install --frozen-lockfile --ignore-scripts
+          bun run check
+          # Bundle exactly like tests/e2e/runtime.test.ts does.
+          staging="$(mktemp -d)"
+          bun build src/plugin/index.ts --target bun --outfile "$staging/teamwork.js"
+          work="$(mktemp -d)"
+          mkdir -p "$work/.opencode/plugins" "$work/.opencode/agents"
+          cp "$staging/teamwork.js" "$work/.opencode/plugins/teamwork.js"
+          cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$work/.opencode/agents/"
+          printf '%s\n' '{"experimental":{"todo":true,"subagent_depth":2}}' > "$work/opencode.json"
+          git init -q "$work"
+          found=0
+          for _attempt in $(seq 1 15); do
+            if (cd "$work" && opencode plugin list 2>/dev/null | grep -q "opencode-teamwork"); then found=1; break; fi
+            sleep 1
+          done
+          if [ "$found" != "1" ]; then
+            echo "outcome=drift" >> "$GITHUB_OUTPUT"
+            echo "plugin opencode-teamwork missing from 'opencode plugin list' under $version" >&2
+            exit 1
+          fi
+          (cd "$work" && opencode debug agents > "$RUNNER_TEMP/debug-agents.json")
+          for agent in coordinator narrator monitor verifier worker; do
+            grep -q "\"$agent\"" "$RUNNER_TEMP/debug-agents.json" || {
+              echo "outcome=drift" >> "$GITHUB_OUTPUT"
+              echo "agent $agent missing from 'opencode debug agents' under $version" >&2
+              exit 1
+            }
+          done
+          echo "outcome=ok" >> "$GITHUB_OUTPUT"
+          echo "probe ok under $version (plugin list + debug agents; model scenarios not run — no provider credentials on runners)"
+
+      - name: Classify infra failure
+        id: classify
+        if: steps.install.outcome != 'success' || steps.probe.outcome == 'failure' && steps.probe.outputs.outcome == ''
+        run: |
+          echo "outcome=infra" >> "$GITHUB_OUTPUT"
+          echo "infra_reason=latest CLI install or probe setup failed before any host check ran; see probe job log" >> "$GITHUB_OUTPUT"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f4368f810 # v4
+        with:
+          name: host-drift-diagnostics
+          path: |
+            ${{ runner.temp }}/debug-agents.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    name: Report host drift (deduplicated issue)
+    needs: probe
+    if: always() && needs.probe.outputs.outcome != 'ok'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the single drift issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.probe.outputs.outcome }}
+          INFRA_REASON: ${{ needs.probe.outputs.infra_reason }}
+          RESOLVED: ${{ needs.probe.outputs.resolved }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" = "infra" ] || [ -z "$OUTCOME" ]; then
+            title="OpenCode host drift probe infrastructure failure"
+            body="The nightly OpenCode host-drift probe could not produce a result. This is an infrastructure failure, not host drift.
+
+          Reason: ${INFRA_REASON:-probe did not complete}
+          Resolved versions: ${RESOLVED:-none}
+          Workflow run: $RUN_URL"
+          else
+            title="OpenCode host drift"
+            body="Nightly probe against the latest published OpenCode CLI failed its no-model checks (plugin list + debug agents). Verified baseline: OpenCode v2.6.6 (docs/GROUND_TRUTH.md §9); model-driven E2E scenarios are not run by this probe (no provider credentials on runners).
+
+          Resolved version: ${RESOLVED:-unknown}
+          Workflow run: $RUN_URL"
+          fi
+          existing="$(gh issue list --search "in:title \"\$title\"" --state all --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+            gh issue reopen "$existing" || true
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
