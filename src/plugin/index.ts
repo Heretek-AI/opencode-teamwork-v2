@@ -4627,7 +4627,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_model",
     description:
-      "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
+      "Switch a member's model (Tier 3D1, §Q6): coordinator, or the member that added the target (parentMember), only — mirroring swarm_kill/swarm_prompt authority (#378/#352, tool-body gate on every named-target path; a bound member may not switch its own or others' model). Bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
     input: {
       type: "object",
       properties: {
@@ -4685,6 +4685,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const target = getMember(runDir, targetName);
         if (target.state === "killed") {
           throw new InputError(`swarm_model denied: member ${target.name} is killed`);
+        }
+        // #378/#352 caller gate on the named-target path (the no-target
+        // coordinator-self branch above was already gated): only the
+        // coordinator, or the member that added the target
+        // (parentMember) — mirroring swarm_kill/swarm_prompt authority —
+        // may re-model a member. This covers named self-switches and the
+        // no-name path after it resolves to the caller-bound member, so a
+        // bound worker can no longer re-price its own or others' model.
+        const modelAuthorized =
+          isCoordinatorAgent(callCtx) ||
+          callerMember?.name === "coordinator" ||
+          (callerMember !== null && target.parentMember === callerMember.name);
+        if (!modelAuthorized) {
+          throw new InputError(
+            `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+          );
         }
         // Effort-only switch resolves against the target's declared model,
         // else the host default (#235); explicit model always wins. An

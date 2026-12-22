@@ -3007,14 +3007,17 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const switchCalls = hostCalls(captured, "switchModel");
     expect(switchCalls.at(-1)).toMatchObject({ sessionID: alphaSession, model: { id: "m2", providerID: "p2", variant: "low" } });
 
-    // Member self-switch without a name targets the caller-bound member.
-    const selfViaMember = parseJsonText(
+    // #378/#352: a bound member may NOT switch its own model — the
+    // coordinator chose it (agents/worker.md). No-name self-targeting is
+    // refused in the tool body and leaves the registry untouched.
+    const selfDenied = expectError(
       await modelTool(
         { runId: handle.runId, model: { id: "m3", providerID: "p3" } },
         { agent: "worker", sessionID: alphaSession },
       ),
-    ) as Record<string, unknown>;
-    expect(selfViaMember["switched"]).toBe("alpha");
+    );
+    expect(selfDenied).toContain("swarm_model denied");
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     // Unbound member: registry-only, no switchModel call.
     addMember(handle.runDir, { name: "gamma" });
@@ -3038,10 +3041,55 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       sessionID: "ses_3d1_coord_self",
       model: { id: "m5", providerID: "p5" },
     });
-    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m3", providerID: "p3" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     expectError(await modelTool({ runId: handle.runId, name: "alpha", model: { id: 7, providerID: "p" } }, coordCtx));
     expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
+  });
+
+  test("#378/#352 swarm_model named-target switch requires coordinator/parent caller in the tool body", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue378-model-gate" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const evil = { id: "evil-model", providerID: "evil-prov" };
+
+    // Bound worker re-modelling a NAMED other member: refused, no
+    // switchModel call, registry untouched.
+    const switchesBefore = hostCalls(captured, "switchModel").length;
+    const workerOther = expectError(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerOther).toContain("swarm_model denied");
+    // Bound worker re-modelling ITSELF by name: also refused.
+    const workerSelf = expectError(
+      await modelTool({ runId: handle.runId, name: "alpha", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerSelf).toContain("swarm_model denied");
+    // Unbound narrator / general callers: refused the same way.
+    for (const callCtx of [
+      { agent: "narrator", sessionID: "ses_378_narrator" },
+      { agent: "general", sessionID: "ses_378_general" },
+    ]) {
+      const denied = expectError(await modelTool({ runId: handle.runId, name: "alpha", model: evil }, callCtx));
+      expect(denied).toContain("swarm_model denied");
+    }
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
+    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+    expect(getMember(handle.runDir, "beta").model).toBeNull();
+
+    // Positive control: the coordinator switch still lands on both the
+    // live bound session and the registry.
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("beta");
+    expect(switched["sessionID"]).toBe(betaSession);
+    expect(getMember(handle.runDir, "beta").model).toEqual(evil);
+    expect(alphaSession).not.toBe("");
   });
 
   test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
