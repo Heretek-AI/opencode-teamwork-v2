@@ -100,6 +100,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { Script, createContext } from "node:vm";
 import {
   closeSync,
   constants as fsConstants,
@@ -1230,7 +1231,7 @@ function parseSessionGet(raw: unknown): ParsedSessionGet {
  * Tier 3D2 dynamic workflow (§3.4b, Q5, GT §4.2).
  *
  * `workflow_run` evaluates coordinator-authored JavaScript in this
- * process (`new Function`, top-level `return` = workflow result) with
+ * process (`node:vm` script, top-level `return` = workflow result) with
  * injected primitives. `agent()` maps to the proven host session drive
  * (create → prompt → wait → context last-assistant text → schema finish
  * gate). Records are process-local (module scope, like the bound-session
@@ -2451,37 +2452,32 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 /** Run a workflow script body; top-level `return` is the workflow result. */
 async function runWorkflowScript(rt: WorkflowRuntime, record: WorkflowRecord, script: string, argsValue: unknown): Promise<unknown> {
   const primitives = createWorkflowPrimitives(rt, record);
-  const factory = new Function(
-    "log",
-    "phase",
-    "agent",
-    "parallel",
-    "pipeline",
-    "tokens_used",
-    "with_budget",
-    "trajectory",
-    "call_tool",
-    "args",
-    "sleep",
-    "WorkflowError",
-    "BudgetExceeded",
-    `return (async () => {\n${script}\n})()`,
-  ) as (...params: unknown[]) => Promise<unknown>;
-  return factory(
-    primitives.log,
-    primitives.phase,
-    primitives.agent,
-    primitives.parallel,
-    primitives.pipeline,
-    primitives.tokens_used,
-    primitives.with_budget,
-    primitives.trajectory,
-    primitives.call_tool,
-    argsValue,
-    primitives.sleep,
+  // node:vm (not the Function constructor): script-authored code runs with
+  // no host-global access (globalThis/global/process/require/Buffer are
+  // absent; the timeout bounds synchronous execution), reaching only the
+  // injected primitives below. Top-level `return` = workflow result.
+  const context = createContext({
+    log: primitives.log,
+    phase: primitives.phase,
+    agent: primitives.agent,
+    parallel: primitives.parallel,
+    pipeline: primitives.pipeline,
+    tokens_used: primitives.tokens_used,
+    with_budget: primitives.with_budget,
+    trajectory: primitives.trajectory,
+    call_tool: primitives.call_tool,
+    args: argsValue,
+    sleep: primitives.sleep,
     WorkflowError,
     BudgetExceeded,
-  );
+    console: {
+      log: primitives.log,
+      error: primitives.log,
+      warn: primitives.log,
+    },
+  });
+  const vmScript = new Script(`(async () => {\n${script}\n})()`, { filename: "workflow-script.js" });
+  return (await vmScript.runInContext(context, { timeout: 10_000 })) as Promise<unknown>;
 }
 
 function workflowScriptByteLength(script: string): number {

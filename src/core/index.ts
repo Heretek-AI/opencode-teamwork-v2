@@ -75,7 +75,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const VERSION = "0.1.0";
 
@@ -299,10 +299,48 @@ interface GitRunResult {
   signal: string | null;
 }
 
+let cachedGitPath: string | null | undefined;
+
+/**
+ * Resolve `git` to an absolute, verified-executable path ONCE (S4036):
+ * never spawn by PATH name, where a writable PATH entry could substitute
+ * a trojan binary. Searches `PATH` entries in order but only accepts a
+ * regular non-symlink file with an execute bit; the search itself is by
+ * explicit path joins. `null` (unavailable) is cached too — a git binary
+ * appearing mid-process is not picked up (documented).
+ */
+function resolveGitPath(): string | null {
+  if (cachedGitPath !== undefined) return cachedGitPath;
+  cachedGitPath = findGitOnPath();
+  return cachedGitPath;
+}
+
+function findGitOnPath(): string | null {
+  const pathEnv = process.env["PATH"];
+  if (pathEnv === undefined || pathEnv === "") return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "") continue;
+    const candidate = join(dir, "git");
+    try {
+      const stats = lstatSync(candidate);
+      if (!stats.isFile() || stats.isSymbolicLink()) continue;
+      if ((stats.mode & 0o111) === 0) continue;
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function runGit(args: readonly string[], cwd?: string): GitRunResult {
+  const gitPath = resolveGitPath();
+  if (gitPath === null) {
+    return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
+  }
   let result: ReturnType<typeof spawnSync>;
   try {
-    result = spawnSync("git", [...args], {
+    result = spawnSync(gitPath, [...args], {
       cwd,
       timeout: GIT_TIMEOUT_MS,
       killSignal: "SIGKILL",
