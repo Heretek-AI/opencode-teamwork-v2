@@ -618,6 +618,45 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expect(narratorRead["effect"]).toBe("allow");
   });
 
+  test("#385: permission.evaluate denies obvious in-place shell mutations for verifier only", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const shell = (agent: string, resources: string[]): Record<string, unknown> => ({
+      agent,
+      action: "shell",
+      resources,
+      effect: "allow",
+    });
+    for (const cmd of [
+      "sed -i s/a/b/ src/x.ts",
+      "perl -pi -e s/a/b/ file.ts",
+      "bun test > results.txt",
+      "bun test >> results.txt",
+      "prettier --write src/",
+      "eslint --fix src/",
+      "gofmt -w ./...",
+      "bun test 2>&1 | tee out.txt",
+    ]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must deny: ${cmd}`).toBe("deny");
+    }
+    for (const cmd of ["bun test 2>&1", "bun test > /tmp/out.txt", "bun test", "cp src/a.ts /tmp/a.ts"]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must allow: ${cmd}`).toBe("allow");
+    }
+    // Non-verifier agents keep unrestricted shell; verifier read is untouched.
+    const worker = shell("worker", ["sed -i s/a/b/ src/x.ts"]);
+    handler(worker);
+    expect(worker["effect"]).toBe("allow");
+    const readOnly = { agent: "verifier", action: "read", resources: ["src/x.ts"], effect: "allow" };
+    handler(readOnly);
+    expect(readOnly["effect"]).toBe("allow");
+  });
+
   test("permission handler does not throw on a frozen event, and the unapplied deny is loud (#169)", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
@@ -685,6 +724,50 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expect(ok.ok).toBe(true);
   });
 
+  test("#384: narrator-N fan-out identity may view_write but stays board_wait/board_post denied", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "narrator fan-out" }),
+    ) as { runId: string };
+    const view = {
+      version: 1,
+      as_of_seq: 1,
+      updated_at: "2026-12-21T00:00:00.000Z",
+      headline: "fan-out check",
+      phase: { label: "build", index: 1, total: 1 },
+      attention: [],
+      workstreams: [],
+      milestones: [],
+      risks: [],
+      goal: "ship it",
+      running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }],
+      reel: { frames: ["first", "second"] },
+    };
+    const shard = parseJsonText(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-1" }),
+    ) as { ok?: unknown };
+    expect(shard.ok).toBe(true);
+    // Shard identity must not widen into posting/waiting: files-only holds.
+    expectError(
+      await toolByName(tools, "board_wait").execute(
+        { runId: created.runId, member: "narrator-1", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "narrator-1" },
+      ),
+    );
+    expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "narrator-1", text: "hi" },
+        { agent: "narrator-1" },
+      ),
+    );
+    // Lookalikes that are not narrator-<digits> shards stay refused.
+    expectError(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-x" }),
+    );
+  });
+
   test("board_post binds standing-role agents to their own member name (#113)", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
@@ -716,6 +799,33 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expectError(
       await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }, { agent: "" }),
     );
+  });
+
+  test("#375/#361: fanned verifier-N/monitor-N may post as their exact member name; coordinator stays exact-only", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "fan-out identity" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    // Host agent stays the singleton role under fan-out; memberName is the shard.
+    const shardPost = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-2", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier" }),
+    ) as { seq?: unknown };
+    expect(typeof shardPost.seq).toBe("number");
+    const shardAgent = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-1", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier-1" }),
+    ) as { seq?: unknown };
+    expect(typeof shardAgent.seq).toBe("number");
+    const monitorShard = parseJsonText(
+      await post({ runId: created.runId, from: "monitor-2", text: "@coordinator [stall] x" }, { agent: "monitor" }),
+    ) as { seq?: unknown };
+    expect(typeof monitorShard.seq).toBe("number");
+    // Coordinator remains exact-only; lookalikes and cross-role shards refuse.
+    expectError(await post({ runId: created.runId, from: "coordinator-1", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "verifier-x", text: "hi" }, { agent: "verifier" }));
+    expectError(await post({ runId: created.runId, from: "verifier-2", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "narrator-1", text: "hi" }, { agent: "narrator" }));
   });
 
   test("plan_write fails closed for non-coordinator agents (#113)", async () => {
@@ -2439,6 +2549,30 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(readBoard(handle.runDir, 0)).toEqual([]);
     const modelsError = expectError(await toolByName(captured.tools, "swarm_models").execute({}));
     expect(modelsError).toContain("host model API unavailable");
+  });
+
+  test("#383: swarm_add quotaRemaining setter declares the member allowance the monitor scans", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-quota-setter" });
+    const prop = toolByName(captured.tools, "swarm_add").input.properties["quotaRemaining"];
+    expect(prop?.type).toBe("number");
+    expect(prop?.minimum).toBe(0);
+    // Invalid values fail loud before any member is created.
+    for (const bad of [-1, "later", Number.NaN]) {
+      expectError(
+        await toolByName(captured.tools, "swarm_add").execute(
+          { runId: handle.runId, name: "alpha", brief: "do alpha", quotaRemaining: bad },
+          coordCtx,
+        ),
+      );
+    }
+    expect(listMembers(handle.runDir).map((m) => m.name)).toEqual(["coordinator"]);
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 12345 });
+    const alpha = listMembers(handle.runDir).find((m) => m.name === "alpha");
+    expect(alpha?.quotaRemaining).toBe(12345);
+    // Identical bound-resume retry re-declares the allowance (never silent).
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 999 });
+    expect(listMembers(handle.runDir).find((m) => m.name === "alpha")?.quotaRemaining).toBe(999);
   });
 
   test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
@@ -4919,6 +5053,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
     }
     expect(stallPosts(handle.runDir)).toHaveLength(3);
+  });
+
+  test("#361: monitor state is keyed per caller session, not shared by runId across callers", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-per-caller" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    // Monitor caller alerts; its immediate repeat is quiet (own episode state).
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    // A different caller session (coordinator) starts its own episode state:
+    // pre-fix runId-keyed sharing made this call quiet against the monitor's counters.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, coordCtx3ea)).outcome).toBe("alerted");
+    expect(stallPosts(handle.runDir)).toHaveLength(2);
+    // And the monitor caller's own counters remain where it left them.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
   });
 
   test("dormant done: coordinator [done] at the board head stops the tick with no alert post", async () => {

@@ -1842,6 +1842,144 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       'coordinator.md must connect its own structured kind:"done" post to the monitor dormant-done outcome (#343)',
     ).toBe(true);
   });
+
+  test("#433: wake-rule statements include @#channel subscribed wakes everywhere the rule is stated", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["worker.md", "coordinator.md", "README.md"]) {
+      const text = normalized(file);
+      expect(text.includes("@#channel"), `${file} wake rule must name @#channel wakes (#433)`).toBe(true);
+      expect(
+        /subscribed/i.test(text),
+        `${file} wake rule must scope @#channel to subscribed channels (#433)`,
+      ).toBe(true);
+    }
+    // The exhaustive-sounding old forms must not survive without the channel leg.
+    expect(normalized("coordinator.md").includes("wakes only on `@own-name|@prefix|@all`")).toBe(false);
+    expect(normalized("README.md").includes("wakes only on `@own-name\\|@prefix\\|@all`")).toBe(false);
+  });
+
+  test("#359: coordinator names only the real `budget` step kind (no with_budget)", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("with_budget"), "coordinator.md must not teach non-existent with_budget (#359)").toBe(
+      false,
+    );
+    expect(coordinator.includes("`budget` step")).toBe(true);
+  });
+
+  test("#376: brief contract documents swarm_add atomic [teamwork brief] block; manual flow labelled manual-only", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    const worker = normalized("worker.md");
+    for (const [file, text] of [
+      ["coordinator.md", coordinator],
+      ["worker.md", worker],
+    ] as const) {
+      expect(text.includes("[teamwork brief]"), `${file} must document the [teamwork brief] header (#376)`).toBe(true);
+      expect(text.includes("briefSeq:"), `${file} must document the briefSeq: field (#376)`).toBe(true);
+      expect(text.includes("memberName:"), `${file} must document the memberName: field (#376)`).toBe(true);
+    }
+    expect(coordinator.includes("createdSeq"), "coordinator.md must name swarm_add result createdSeq (#376)").toBe(true);
+    expect(
+      coordinator.includes("include that `#seq` in the spawn prompt"),
+      "coordinator.md must not present manual #seq prediction as the swarm_add path (#376)",
+    ).toBe(false);
+  });
+
+  test("#374/#348: dormant monitor resumes via teamwork_swarm_prompt; fresh spawn qualified to killed/unbound", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "monitor.md"] as const) {
+      const text = normalized(file);
+      expect(
+        text.includes("teamwork_swarm_prompt"),
+        `${file} must resume a dormant monitor via teamwork_swarm_prompt (#374/#348)`,
+      ).toBe(true);
+      expect(
+        text.includes("under a fresh name"),
+        `${file} must qualify fresh spawns to a fresh name (#374/#348)`,
+      ).toBe(true);
+    }
+    expect(normalized("coordinator.md").includes("or spawning a fresh one")).toBe(false);
+    expect(normalized("monitor.md").includes("or spawns a fresh monitor")).toBe(false);
+    // A board post alone must stay explicitly non-waking for dormant sessions.
+    expect(normalized("monitor.md").includes("a board post alone does not wake")).toBe(true);
+  });
+
+  test("#384: narrator lifecycle contract (one-shot dispatch, no park, coordinator refresh) in both prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const narrator = normalized("narrator.md");
+    expect(/one-shot per dispatch/i.test(narrator), "narrator.md must state one-shot-per-dispatch lifecycle (#384)").toBe(true);
+    expect(
+      narrator.includes("must not wait on the board") || narrator.includes("does not park"),
+      "narrator.md must state it cannot park/wait (#384)",
+    ).toBe(true);
+    expect(
+      narrator.includes("teamwork_swarm_prompt"),
+      "narrator.md must name coordinator swarm_prompt re-dispatch as refresh trigger (#384)",
+    ).toBe(true);
+    expect(narrator.includes("as_of_seq"), "narrator.md must tie freshness to as_of_seq (#384)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("teamwork_swarm_prompt"),
+      "coordinator.md must document narrator refresh via swarm_prompt (#384)",
+    ).toBe(true);
+  });
+
+  test("#383: [quota]/[error] monitor posts and the quotaRemaining setter are in the prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(coordinator.includes("quotaRemaining"), "coordinator.md must expose the swarm_add quotaRemaining setter (#383)").toBe(true);
+    expect(coordinator.includes("[quota]")).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("[quota]"), "monitor.md must document tool [quota] posts (#383)").toBe(true);
+    expect(monitor.includes("[error]"), "monitor.md must document tool [error] posts (#383)").toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("[quota]"), "worker.md must give [quota] triage (#383)").toBe(true);
+    expect(worker.includes("[error]"), "worker.md must give [error] triage (#383)").toBe(true);
+  });
+
+  test("#375/#361: verifier/monitor prompts use exact memberName identity; coordinator sizes fan-out honestly", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const verifier = normalized("verifier.md");
+    expect(verifier.includes("memberName:"), "verifier.md must take identity from memberName: (#375)").toBe(true);
+    expect(verifier.includes("verifier-1"), "verifier.md must exemplify fanned verifier-1 (#375)").toBe(true);
+    expect(verifier.includes('from="verifier" on every'), "verifier.md must drop singleton-only from (#375)").toBe(false);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("memberName:"), "monitor.md must take identity from memberName: (#361)").toBe(true);
+    expect(monitor.includes("monitor-1"), "monitor.md must exemplify fanned monitor-1 (#361)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("exactly one monitor"),
+      "coordinator.md must state one-monitor-per-run (server alerts author as monitor) (#361)",
+    ).toBe(true);
+  });
+
+  test("#385: verifier prompt states enforced shell-mutation deny + pristine-tree check, not airtightness", () => {
+    const verifier = readFileSync(join(import.meta.dir, "../../agents/verifier.md"), "utf8").replace(/\s+/g, " ");
+    expect(verifier.includes("sed -i"), "verifier.md must name denied sed -i mutations (#385)").toBe(true);
+    expect(
+      verifier.includes("git status --porcelain"),
+      "verifier.md must require a before/after git status check (#385)",
+    ).toBe(true);
+    expect(
+      verifier.includes("not airtight"),
+      "verifier.md must not claim the shell patterns are airtight (#385)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

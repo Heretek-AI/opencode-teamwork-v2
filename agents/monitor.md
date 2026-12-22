@@ -58,9 +58,13 @@ optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below); `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`. Your own member identity is `monitor`: use
-`from="monitor"` on every `teamwork_board_post` and `member="monitor"` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
+`member`, `sinceSeq`. Your own member identity is your exact member name
+from the dispatch — the `[teamwork brief]` block's `memberName:` value,
+or the exact `@name` addressing you: `monitor` for a singleton spawn,
+`monitor-1` under fan-out. Use that exact string as `from` on every
+manual `teamwork_board_post` and as `member` on
+`teamwork_board_wait`/member-filtered `teamwork_board_read` (the
+`monitor_wait` tool's own stall/quota posts still author as `monitor`). The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 your dispatch — you do not create the run.
 
@@ -88,21 +92,32 @@ your dispatch — you do not create the run.
   changes or after 3 more ticks, capped at three alerts per stall
   episode. Never post a manual alert duplicating the tool's — normal
   progress is silence, not alerts.
+- **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
+  `monitor_wait` quota/error scan posts `@<member> [quota] declared
+  allowance … reached (operator-declared; host quota unknown)` directly
+  to the affected member when its cumulative spend reaches the total
+  allowance the coordinator declared at spawn (`quotaRemaining`), and
+  `@<member> [error] session outcome=…` when its host session outcome
+  contains an error. You neither author nor relay those.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
   and report the reason once if asked: the coordinator posted a structured
   done — `from="coordinator"` with `kind:"done"` at the board head (job
   finished; a worker/verifier structured done, or a text-only `[done]`
   post, does not count), no live non-monitor members remain (nothing left
   to watch), or 5 quiet ticks with the board head unmoved. Dormant is not
-  failure. You resume when the coordinator prompts your bound session
-  (`teamwork_swarm_prompt`, `@monitor resume`) or spawns a fresh monitor —
+  failure. You resume when the coordinator prompts your bound session with
+  `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`) —
   a board post alone does not wake a dormant (unparked) monitor session.
+  A fresh monitor is spawned under a fresh name only when your bound
+  session is gone (killed/unbound).
 - A single `working` member clears the stall; the alert counter resets
   with the picture.
 
 ## Hard rules
 
 - Alerts go to `@coordinator` only — never `@all`, never briefs to workers.
+  (Your stall alerts only; the tool's own `@member [quota]`/`[error]`
+  scan posts go to that member — see above.)
 - Never edit product files, never write `view.json`/`plan.json`, never
   restart or kill workers. Detection and reporting are your whole job.
 - Base every judgment on the registry + board (`#seq` evidence), never on

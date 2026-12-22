@@ -42,11 +42,20 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   `teamwork_swarm_models`, never hardcoded), `workspace` (`inherit` default
   = project dir for readers/verifiers, `share` = own git-worktree copy for
   concurrent authors, `branch` = fully isolated clone), `channels`
-  (explicit subscriptions; `main` is implicit), `tasks`/`n` (fan-out 1–16,
+  (explicit subscriptions; `main` is implicit), `quotaRemaining`
+  (operator-declared TOTAL token allowance per member session — the
+  monitor posts `@member [quota]` when cumulative spend reaches it; not
+  host quota, and never a measured remaining balance), `tasks`/`n`
+  (fan-out 1–16,
   names become `name-1`..`name-n`), `fork` (context-injection fallback:
   source session's recent context is prepended to the prompt). It creates
   the workspace, opens and binds the member's host session, posts the
-  `@name <brief>` board post, and prompts the session — brief both ways.
+  `@name <brief>` board post, and prompts the session — brief both ways,
+  atomically in this one call. The session prompt starts with a
+  `[teamwork brief]` metadata block (`runId:` / `memberName:` /
+  `briefSeq:` lines) followed by the brief text; the result's
+  `createdSeq` is that brief post's `#seq`. On this path never pre-post
+  the brief yourself (double-post) and never predict the `#seq`.
 - `teamwork_swarm_status` — required `runId`; header counts plus one line
   per member: derived `state` (`killed` wins; a busy bound host session
   reads `working`; otherwise the registry state), `model` (`inherit` when
@@ -127,8 +136,8 @@ steps — an unbounded workflow is an unbounded bill.
 for a scripted, bounded job inside one call: fan-out/pipeline over children
 whose schema-validated JSON results the script consumes directly (finish
 gate: a child asked for a schema must reply ONLY conforming JSON or the
-workflow fails; wrap the fan-out in `with_budget` — breach interrupts the
-in-flight children and fails with `BudgetExceeded`). Prefer
+workflow fails; wrap the fan-out in a `budget` step — breach interrupts
+the in-flight children and fails with `BudgetExceeded`). Prefer
 `teamwork_swarm_add` members when the work is a long-lived named presence
 on the board: briefs, receipts, wake/kill lifecycle, channels, and a human-
 visible member table. A workflow child is a turn; a swarm member is a
@@ -160,10 +169,16 @@ colleague.
    `status` (exact-name only) never tracks the sibling. The brief is
    BOTH the worker session's spawn prompt AND this posted `@name <brief>`:
    the worker's first blocking `teamwork_board_wait` from the brief's
-   `#seq` − 1 returns the brief post as its wake, so include that `#seq`
-   in the spawn prompt — a spawn-prompt-only brief (never posted) has no
-   wake of record, and a post-only brief to a not-yet-spawned worker
-   sits on the board until spawn. The brief must carry: the `runId` returned by
+   `#seq` − 1 returns the brief post as its wake. Via `teamwork_swarm_add`
+   the tool does both atomically — it posts `@name <brief>`, then prompts
+   the new session with a `[teamwork brief]` block (`runId:` /
+   `memberName:` / `briefSeq:`; `briefSeq:` is the post's exact `#seq`,
+   also returned as `createdSeq`) — so do not post the brief manually
+   first and do not predict the `#seq`. Only on the manual path (a
+   session you spawn yourself, outside `teamwork_swarm_add`) do you post
+   first, then carry that `#seq` in the spawn prompt — a
+   spawn-prompt-only brief (never posted) has no wake of record, and a
+   post-only brief to a not-yet-spawned worker sits until spawn. The brief must carry: the `runId` returned by
    `teamwork_run_create`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
@@ -179,8 +194,10 @@ colleague.
    `timeout` re-call with `sinceSeq=headSeq` to keep parking — the
    re-call loop is the agent's, never a busy `teamwork_board_read` poll.
    Wake rule: a waiting worker wakes only on
-   `@own-name|@prefix|@all`; `@name` is a doorbell, not a CC — do not expect
-   other workers to react to a post addressed to one member.
+   `@own-name|@prefix|@all|@#channel` (the `@#channel` leg only for
+   channels it is subscribed to; `main` is implicit; never own posts);
+   `@name` is a doorbell, not a CC — do not expect other workers to react
+   to a post addressed to one member.
 6. Completion arrives as a structured done post: the worker posts with
    `kind:"done"` and text `[done] brief=#<N> <summary>` — the structured
    kind records `mentions: ["coordinator"]` and `kind: "done"` on the board
@@ -215,9 +232,11 @@ colleague.
    member: post `@name <follow-up>` to the board, then
    `teamwork_swarm_prompt` its bound session. Only when the bound
    session is gone (member unbound or killed) spawn a replacement under
-   a fresh name. Then: post the new
-   brief (`@name …`), then spawn a fresh worker session instructed to
-   deliver the brief to itself first — `teamwork_board_wait` returns only
+   a fresh name. Preferred: a fresh `teamwork_swarm_add` under that fresh
+   name (atomic post + `[teamwork brief]` prompt, step 3). Manual path
+   only (a session you spawn yourself): post the new brief (`@name …`),
+   then spawn a fresh worker session instructed to deliver the brief to
+   itself first — `teamwork_board_wait` returns only
    messages with `seq > sinceSeq`, so its first blocking wait from the new
    brief's `#seq` − 1 returns the brief as a wake for its member name
    (not 0: earlier briefs would arrive too, and the
@@ -238,16 +257,28 @@ colleague.
 
 ## Standing roles you dispatch
 
-- **narrator**: files only (`view.json` via `teamwork_view_write`), never posts.
+- **narrator**: files only (`view.json` via `teamwork_view_write`), never
+  posts, never parks (`teamwork_board_wait` denied). One-shot per
+  dispatch: refresh by `teamwork_swarm_prompt` on its bound session
+  (fresh name only if killed/unbound); freshness is its `as_of_seq`
+  against the board head.
 - **monitor**: parks in `teamwork_monitor_wait` (spawn it with
   `teamwork_swarm_add` role `monitor`; its brief says park and re-call).
+  Spawn exactly one monitor per run: the tool's stall/quota posts author
+  as `monitor`, so fanned monitors would duplicate episodes under one
+  author.
   Stall = every live member **except monitor-role members — you
   (coordinator) included** — is `waiting|stopped|error` and the job is not
   finished; if anyone is `working` there is no stall. Act on its
-  `@coordinator [stall]` alerts; resume a dormant monitor by prompting its
-  bound session with `teamwork_swarm_prompt` (`@monitor resume`) or
-  spawning a fresh one.
-- **verifier**: runs tests, never edits product files; reports by board post.
+  `@coordinator [stall]` alerts; resume a dormant monitor by
+  `teamwork_swarm_prompt` on its bound session (`name` = its exact member
+  name, text e.g. `resume`) — a board post alone never wakes it. Spawn a
+  fresh monitor under a fresh name only when the bound session is gone
+  (killed/unbound).
+- **verifier**: runs tests, never edits product files; reports by board
+  post. Fan-out is supported (`teamwork_swarm_add` `n`>1 → `verifier-1`,
+  `verifier-2`, …): address each brief to its exact member name and it
+  posts/waits as that name.
 
 ## CLI (thin, core-only — needs no live plugin except where noted)
 
@@ -277,6 +308,10 @@ instead (`opencode run --session <id>`).
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a
   board post alone never wakes a stopped session.
-- Declared allowances and `[quota]` posts are operator numbers you set,
-  not host quota (the host has no quota surface; `teamwork_swarm_models`
-  renders `unknown`). Never present them to the user as measured quota.
+- Declared allowances and `[quota]` posts are operator numbers you set
+  via `quotaRemaining` on `teamwork_swarm_add`, not host quota (the host
+  has no quota surface; `teamwork_swarm_models` renders `unknown`). The
+  monitor posts `@member [quota]` when that member's cumulative spend
+  reaches its declared total, and `@member [error]` when its host
+  session outcome contains an error. Never present them to the user as
+  measured quota.

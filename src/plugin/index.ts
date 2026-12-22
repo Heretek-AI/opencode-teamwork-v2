@@ -837,11 +837,12 @@ interface MonitorRunState {
   warnedQuota: Set<string>;
 }
 
-/** Process-local monitor state by runId (lost on unload — documented above). */
+/** Process-local monitor state by runId+caller (#361 keying; lost on unload). */
 const monitorRunStates = new Map<string, MonitorRunState>();
 
-function monitorStateFor(runId: string): MonitorRunState {
-  let state = monitorRunStates.get(runId);
+function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
+  const key = `${runId}::${callerKey}`;
+  let state = monitorRunStates.get(key);
   if (state === undefined) {
     state = {
       ticksSinceAlert: 0,
@@ -851,7 +852,7 @@ function monitorStateFor(runId: string): MonitorRunState {
       quietHeadSeq: null,
       warnedQuota: new Set<string>(),
     };
-    monitorRunStates.set(runId, state);
+    monitorRunStates.set(key, state);
   }
   return state;
 }
@@ -3177,7 +3178,10 @@ function agentTokens(agent: string): string[] {
  * Deny paths (read-only shell) keep token matching in the safe direction.
  */
 function isViewWriteAgent(agent: string): boolean {
-  return VIEW_WRITE_AGENTS.has(agent.trim().toLowerCase());
+  const lower = agent.trim().toLowerCase();
+  // #384: a fanned-out narrator-N identity keeps the narrator write right;
+  // non-digit lookalikes (narrator-x, worker-coordinator) stay refused.
+  return VIEW_WRITE_AGENTS.has(lower) || /^narrator-\d+$/.test(lower);
 }
 
 /** Allow-gate for plan_write: exact coordinator only (§8 artifact), fail closed (#113). */
@@ -3192,10 +3196,13 @@ function isPlanWriteAgent(agent: string): boolean {
  * - a sharded/lookalike identity containing a standing-role token
  *   (`narrator-1`, `team/monitor`, `worker-coordinator`): REFUSED;
  * - an exact standing role (coordinator/narrator/monitor/verifier,
- *   case-insensitive): bound — must post as itself;
+ *   case-insensitive): bound — must post as itself (verifier/monitor may
+ *   also post as a `<role>-<digits>` fan-out member name, #375/#361;
+ *   coordinator remains exact-only);
  * - #373 inverse: a standing-role author name in `from` may only be used
- *   by that exact identity — worker/general/shard callers posting as
- *   coordinator/monitor/verifier/narrator (incl. kind "done") are refused;
+ *   by that exact identity (or a same-role verifier/monitor fan-out shard,
+ *   #375/#361) — worker/general/cross-role callers posting as another
+ *   standing role (incl. kind "done") are refused;
  * - any other named identity (`worker`, a member name, a member shard):
  *   unconstrained, so worker instance member names (@alice wake routing)
  *   keep working.
@@ -3210,7 +3217,15 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   const identity = raw.trim();
   const lower = identity.toLowerCase();
   const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
-  if (roleToken !== undefined && lower !== roleToken) {
+  // #375/#361: fanned subagent standing roles (verifier-N/monitor-N member
+  // sessions, host agent still the singleton role) may post as their exact
+  // member name. Coordinator stays exact-only; narrator shards are denied
+  // outright below.
+  const shardOfRole =
+    roleToken === "verifier" || roleToken === "monitor"
+      ? new RegExp(`^${roleToken}-\\d+$`).test(lower)
+      : false;
+  if (roleToken !== undefined && lower !== roleToken && !shardOfRole) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} is not a bound standing-role identity`,
     );
@@ -3219,22 +3234,34 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   // view_write, but never post, even as itself. Frontmatter denies this
   // too, but custom-tool actions may not be permission-checked by the
   // host, so the tool itself refuses (mirroring the view/plan gates).
-  if (lower === "narrator") {
+  if (lower === "narrator" || /^narrator-\d+$/.test(lower)) {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
   const author = from.trim().replace(/^@/, "").toLowerCase();
-  if (STANDING_ROLE_AGENTS.has(lower) && author !== lower) {
-    throw new InputError(
-      `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
-    );
+  if (STANDING_ROLE_AGENTS.has(lower) || shardOfRole) {
+    const role = roleToken ?? lower;
+    const authorOk =
+      author === lower ||
+      ((role === "verifier" || role === "monitor") && new RegExp(`^${role}(-\\d+)?$`).test(author));
+    if (!authorOk) {
+      throw new InputError(
+        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
+      );
+    }
   }
   // #373 inverse binding: a standing-role AUTHOR name may only be used by
-  // that exact role identity. Without this, any worker/general session
-  // could forge coordinator briefs/[title] posts, structured done
-  // completions, and monitor/verifier posts by simply naming them in
-  // `from` — the caller-bound check above only ever constrained callers
-  // who themselves claimed a standing role.
-  if (STANDING_ROLE_AGENTS.has(author) && author !== lower) {
+  // that exact role identity (or a same-role verifier/monitor fan-out
+  // shard, #375/#361). Without this, any worker/general session could
+  // forge coordinator briefs/[title] posts, structured done completions,
+  // and monitor/verifier posts by simply naming them in `from` — the
+  // caller-bound check above only ever constrained callers who themselves
+  // claimed a standing role.
+  const callerOwnsRole =
+    author === lower ||
+    (shardOfRole &&
+      (author === "verifier" || author === "monitor") &&
+      new RegExp(`^${author}-\\d+$`).test(lower));
+  if (STANDING_ROLE_AGENTS.has(author) && !callerOwnsRole) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} must not post as standing role ${author}`,
     );
@@ -3320,7 +3347,9 @@ function isBoardWaitTool(toolName: string): boolean {
 }
 
 function isNarratorAgentString(agent: string): boolean {
-  return agent.trim().toLowerCase() === "narrator";
+  const lower = agent.trim().toLowerCase();
+  // #384: narrator fan-out shards (narrator-1, …) are files-only too.
+  return lower === "narrator" || /^narrator-\d+$/.test(lower);
 }
 
 /**
@@ -3834,7 +3863,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // and view_write, but must not wait on the board either. Denied
         // before any binding or polling (hook Tier 2B mirrors this).
         const rawAgent = rawAgentValue(callCtx);
-        if (typeof rawAgent === "string" && rawAgent.trim().toLowerCase() === "narrator") {
+        if (typeof rawAgent === "string" && isNarratorAgentString(rawAgent)) {
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
         const runDir = runDirFor(ctx, runId);
@@ -3987,6 +4016,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Operator-declared TOTAL token allowance for the member session (#383): monitor_wait posts `@member [quota]` when cumulative spend reaches it. Not host quota (no host surface exists)." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
@@ -4006,7 +4036,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
@@ -4044,6 +4074,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const effort = optionalEffort(record);
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
+        // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
+        // mirror), validated before any member is created.
+        let quotaRemaining: number | undefined;
+        if (record["quotaRemaining"] !== undefined) {
+          const quotaRaw = record["quotaRemaining"];
+          if (typeof quotaRaw !== "number" || !Number.isFinite(quotaRaw) || quotaRaw < 0) {
+            throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(quotaRaw)}`);
+          }
+          quotaRemaining = quotaRaw;
+        }
         const count = parseFanoutCount(record);
         const memberNames: string[] = [];
         for (let i = 1; i <= count; i += 1) {
@@ -4183,6 +4223,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
               );
             }
+            // #383: a re-declared allowance applies on the bound-resume
+            // retry too — never silently ignored.
+            if (quotaRemaining !== undefined) {
+              try {
+                updateMember(runDir, memberName, { quotaRemaining });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+                );
+              }
+            }
             const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
             if (!completedSwarmAddKeys.has(completionKey)) {
               const resumeMetadata =
@@ -4216,9 +4267,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 workspace: { mode: workspaceMode },
                 ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
                 ...(channels !== undefined ? { channels } : {}),
+                ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
               });
             } catch (error) {
               throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
+            }
+          }
+          // Resume declaring an allowance: set it on the unbound record
+          // before bind (#383), mirroring the effort-model re-declare.
+          if (existing !== null && quotaRemaining !== undefined) {
+            try {
+              updateMember(runDir, memberName, { quotaRemaining });
+            } catch (error) {
+              throw new InputError(
+                `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+              );
             }
           }
           // Resume with an effort-resolved model: re-declare it so the
@@ -5069,7 +5132,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "monitor_wait",
     description:
-      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId (lost on plugin unload).",
+      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId+caller session (lost on plugin unload).",
     input: {
       type: "object",
       properties: {
@@ -5102,7 +5165,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           );
         }
         const runDir = runDirFor(ctx, runId);
-        const state = monitorStateFor(runId);
+        // #361: episode state is per caller session (fallback: agent), so a
+        // monitor caller and a coordinator caller never interleave counters.
+        const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
         const callDeadline = Date.now() + timeoutMs;
         let lastReport: StallReport | null = null;
         for (;;) {
@@ -5445,6 +5510,51 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   });
 }
 
+/**
+ * #385: verifier never-edit backstop for shell. The `edit` tool is denied
+ * by frontmatter, but shell runs tests — so blanket shell denial would
+ * break verification. Instead deny only obvious in-place mutations in the
+ * command resources (the live §9 B1 shape carries the command string):
+ * redirection/`tee` into worktree files (outside /tmp, /dev/null),
+ * `sed -i`/`perl -i*`, formatter `--write`/`--fix`, `gofmt -w`,
+ * `clang-format -i`. NOT airtight by design (e.g. `cp`, interpreter
+ * writes) — the prompt pairs this with a before/after `git status` check.
+ * Returns a short pattern label, or null when no mutation is visible.
+ */
+function verifierShellMutation(event: unknown): string | null {
+  const resources = safeGet(event, "resources");
+  const parts: string[] = [];
+  if (Array.isArray(resources)) {
+    for (const r of resources) if (typeof r === "string") parts.push(r);
+  } else if (typeof resources === "string") {
+    parts.push(resources);
+  }
+  const cmd = parts.join(" ");
+  if (cmd.trim() === "") return null;
+  const allowedTarget = (target: string): boolean => {
+    const t = target.replace(/^["']|["']$/g, "");
+    return t.startsWith("&") || t === "/dev/null" || t === "/tmp" || t.startsWith("/tmp/") || t.startsWith("/var/tmp/");
+  };
+  for (const m of cmd.matchAll(/>>?\s*([^\s;&|]+)/g)) {
+    const target = m[1];
+    if (target !== undefined && !allowedTarget(target)) return "output redirection into a file";
+  }
+  for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
+    const target = m[1];
+    if (target !== undefined && !allowedTarget(target)) return "tee into a file";
+  }
+  const patterns: Array<[RegExp, string]> = [
+    [/\b(?:sed|perl)\b[^;&|]*\s-[a-zA-Z]*i(?:[\s.]|$)/, "in-place editor (sed/perl -i)"],
+    [/\s--(?:write|fix)(?:\s|=|$)/, "formatter write flag (--write/--fix)"],
+    [/\bgofmt\b[^;&|]*\s-w(?:\s|$)/, "gofmt -w"],
+    [/\bclang-format\b[^;&|]*\s-i(?:\s|$)/, "clang-format -i"],
+  ];
+  for (const [pattern, label] of patterns) {
+    if (pattern.test(cmd)) return label;
+  }
+  return null;
+}
+
 function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
     try {
@@ -5458,6 +5568,16 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
         markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
+      }
+      // #385: verifier shell stays available for tests, but obvious
+      // in-place mutations are denied here (permission.evaluate deny is
+      // the split-proven enforced surface, GT §9).
+      const isVerifier = agentTokensForDeny(event).some((token) => token === "verifier");
+      if (isVerifier && (valueHintsShell(action) || valueHintsShell(tool))) {
+        const mutation = verifierShellMutation(event);
+        if (mutation !== null) {
+          markDenied(event, notes, `permission shell denied for verifier (${mutation})`, hostCtx, "permission.evaluate");
+        }
       }
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
