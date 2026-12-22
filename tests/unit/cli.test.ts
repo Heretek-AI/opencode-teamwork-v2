@@ -1402,13 +1402,15 @@ describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)
     expect(err[0]).toStartWith("ERROR:");
   });
 
-  test("REAL core monitor with no members prints stall: none (BLOCKED on 3E-A detectStall pre-integration)", async () => {
+  test("REAL core monitor with only the coordinator record reports idle stall on coordinator", async () => {
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "monitor real none", xdgDataHome: xdg });
     const { io, out, err } = captureIO({ env, projectDir: xdg });
-    expect(await main(["monitor", handle.runId], io)).toBe(0);
-    expect(out).toEqual(["stall: none"]);
+    // The trusted coordinator record (waiting, empty board) is the sole
+    // watcher, so the real detectStall reports an idle stall on it.
+    expect(await main(["monitor", handle.runId], io)).toBe(3);
+    expect(out[0]).toBe("stall: idle waitingOn=coordinator cite=#0 since=0");
     expect(err).toEqual([]);
   });
 });

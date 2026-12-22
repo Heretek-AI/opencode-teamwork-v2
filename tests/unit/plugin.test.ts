@@ -2169,8 +2169,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       }),
     );
     expect(addError).toContain("host session API unavailable");
-    // Preflight fails before any member/board side effect.
-    expect(listMembers(handle.runDir)).toEqual([]);
+    // Preflight fails before any member/board side effect (only the
+    // trusted coordinator record from createRun is present).
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
     expect(readBoard(handle.runDir, 0)).toEqual([]);
     const modelsError = expectError(await toolByName(captured.tools, "swarm_models").execute({}));
     expect(modelsError).toContain("host model API unavailable");
@@ -2211,7 +2212,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       model: { id: "m1", providerID: "p1", variant: "high" },
       location: { directory: record.workspace.path },
     });
-    expect(promptTextFor(captured, sessionID)).toBe("do alpha work");
+    expect(promptTextFor(captured, sessionID)).toBe(
+      `[teamwork brief]\nrunId: ${handle.runId}\nmemberName: alpha\nbriefSeq: 1\n\ndo alpha work`,
+    );
     const methods = captured.host.calls.filter((c) => c.api === "session").map((c) => c.method);
     expect(methods.indexOf("create")).toBeLessThan(methods.indexOf("prompt"));
   });
@@ -2340,6 +2343,30 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
   });
 
+  test("swarm_add fork tail is capped at 32,768 UTF-8 bytes, whole characters only", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fork-bytes" });
+    const [source] = await addViaTool(captured, handle.runId, { name: "source", brief: "original work" });
+    const sourceSessionID = String(source?.["sessionID"] ?? "");
+    const messages = Array.from({ length: 20 }, () => ({ role: "user", content: "界".repeat(2000) }));
+    captured.host.contexts.set(sourceSessionID, messages);
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "child",
+      brief: "continue from fork",
+      fork: { fromMember: "source" },
+    });
+    const childPrompt = promptTextFor(captured, String(child?.["sessionID"] ?? ""));
+    const section = childPrompt.slice(
+      childPrompt.indexOf("--- forked context"),
+      childPrompt.indexOf("--- end forked context"),
+    );
+    expect(section).toContain("界");
+    // Header line + tail: the tail portion is at most 32,768 UTF-8 bytes
+    // (each 界 is 3 bytes; UTF-16 length counting would allow ~98KB).
+    expect(new TextEncoder().encode(section).length).toBeLessThanOrEqual(32_768 + 80);
+    expect(section.endsWith("界\n")).toBe(true);
+  });
+
   test("swarm_status derives working/waiting/stopped/killed and degrades per-member on get failure", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-status" });
@@ -2362,7 +2389,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
     const lines = text.split("\n");
     expect(lines[0]).toContain(`runId=${handle.runId}`);
-    expect(lines[0]).toContain("members=5");
+    expect(lines[0]).toContain("members=6");
     expect(lines[0]).toContain("bound=4");
     expect(lines[0]).toContain("killed=1");
     const byName = new Map(lines.slice(1).map((line) => [line.split(" ")[0], line] as const));
@@ -2386,7 +2413,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const degraded = resultText(
       await toolByName(noHost.tools, "swarm_status").execute({ runId: handle.runId }),
     );
-    expect(degraded.split("\n")[0]).toContain("members=5");
+    expect(degraded.split("\n")[0]).toContain("members=6");
     const degradedBusy = degraded.split("\n").find((line) => line.startsWith("busyone "));
     expect(degradedBusy).toContain("state=waiting");
     expect(degradedBusy).toContain("tokens=unknown");
@@ -2720,7 +2747,12 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     );
     expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", channels: ["Bad Channel"] }, coordCtx));
     expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", bogus: true }, coordCtx));
-    expect(listMembers(handle.runDir)).toEqual([]);
+    // Unsupported workspace shapes are input errors, never a silent inherit.
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: false }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: 42 }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: null }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: [] }, coordCtx));
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
 
     const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
     void alpha;
@@ -3150,6 +3182,87 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(hostCreateArgs(captured)).toHaveLength(1);
   });
 
+  test("workflow schema const/enum compare JSON values structurally (objects/arrays by value)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.includes("constobj")) return '{"n":1}';
+      if (text.includes("enumarr")) return "[1,2]";
+      return undefined;
+    };
+    const out = await runWorkflow(captured, {
+      description: "schema-structural",
+      script: [
+        'const r = await agent("constobj", {const: {n: 1}});',
+        'const e = await agent("enumarr", {enum: [[1, 2], {k: "v"}]});',
+        "return [r, e];",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([{ n: 1 }, [1, 2]]);
+  });
+
+  test("with_budget: reused sessionID turn is not charged against max_agents", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-reuse",
+      script: [
+        "try {",
+        "  return await with_budget(async () => {",
+        '    const a = await agent("create-one", {type:"object", required:["n"]});',
+        '    const b = await agent("reuse-one", {type:"object", required:["n"]}, {sessionID: "ses_fixedturn"});',
+        "    return [a.n, b.n];",
+        "  }, {max_agents: 1});",
+        "} catch (e) { return {name: e.name}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([1, 1]);
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("with_budget: parallel calls reserve max_agents slots before awaiting (no double-create)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-parallel-reserve",
+      script: [
+        "try {",
+        "  await with_budget(async () => {",
+        '    return await parallel([1, 2], async (i) => await agent("par-one " + i, {type:"object", required:["n"]}));',
+        "  }, {max_agents: 1});",
+        '  return "no-breach";',
+        "} catch (e) { return {name: e.name}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("with_budget: expired scope stays cancelled for the callback's later primitive calls", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-scope-cancel",
+      script: [
+        "try {",
+        "  await with_budget(async () => {",
+        "    await sleep(120);",
+        '    return await agent("late-work", {type:"object"});',
+        "  }, {max_seconds: 0.02});",
+        '  return "no-breach";',
+        "} catch (e) { return {name: e.name}; }",
+      ].join("\n"),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    // Give the detached callback time to (incorrectly) create a session.
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 300));
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+    expect(captured.host.calls.filter((c) => c.api === "session" && c.method === "prompt")).toHaveLength(0);
+  });
+
   test("with_budget: max_seconds breach interrupts the in-flight agent and throws BudgetExceeded", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("secslow") ? '{"n":1}' : undefined);
@@ -3350,8 +3463,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       });
       expect(out["status"]).toBe("completed");
       const members = listMembers(handle.runDir);
-      expect(members).toHaveLength(1);
-      const member = members[0] as (typeof members)[number];
+      expect(members).toHaveLength(2);
+      const member = members.find((entry) => /^wf-[0-9a-f]{8}-1$/.test(entry.name)) as (typeof members)[number];
+      expect(member).toBeDefined();
       expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
       expect(member.parentMember).toBe("coordinator");
       expect(member.workspace.mode).toBe("share");
@@ -3459,7 +3573,8 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(first.report?.citeSeqs).toEqual([1]);
     const board = readBoard(handle.runDir, 0);
     expect(board[1]).toMatchObject({ from: "monitor" });
-    expect(board[1]?.text.startsWith("@alice [stall] ")).toBe(true);
+    expect(board[1]?.text.startsWith("@coordinator [stall] ")).toBe(true);
+    expect(board[1]?.text).toContain("(waitingOn: alice)");
     expect(board[1]?.text).toContain("#1");
 
     // Immediate repeats are quiet (state Map): waiting-ticks, no new posts.
@@ -3510,6 +3625,9 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const handle = createRun(projectDir, { goal: "tier3ea-nolive" });
     addMember(handle.runDir, { name: "alice" });
     markMemberKilled(handle.runDir, "alice");
+    // The trusted coordinator record is a live watcher too; killing it is
+    // what leaves only the monitor live for this dormant path.
+    markMemberKilled(handle.runDir, "coordinator");
     addMember(handle.runDir, { name: "mon", role: "monitor" });
     const wait = toolByName(captured.tools, "monitor_wait").execute;
     const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
@@ -3694,7 +3812,7 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       ),
     );
     expect(unresolvable).toContain("without any resolvable model");
-    expect(listMembers(noListHandle.runDir)).toEqual([]);
+    expect(listMembers(noListHandle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
   });
 
   test("effort on swarm_model: declared-model and default resolution, miss naming, model-still-required (#235)", async () => {

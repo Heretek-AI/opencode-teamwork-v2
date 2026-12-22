@@ -98,6 +98,7 @@
  * successful registration emits `[teamwork] registered N tools` on the same
  * channel so the host-drift smoke can assert positive evidence (#201).
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -548,6 +549,21 @@ function registryMember(runDir: string, memberRaw: string): MemberRecord | null 
 }
 
 /**
+ * Registry-derived wake options for one member record (same derivation as
+ * core's registryWakeFor): stored channels are explicit subscriptions with
+ * `"main"` implicit. Null (unregistered) yields undefined = legacy
+ * defaults at the wakesMember call site.
+ */
+function wakeOptionsOfMember(member: MemberRecord | null): { mentionsOnly: boolean; subscribedChannels: string[] } | undefined {
+  if (member === null) return undefined;
+  const subscribedChannels = ["main"];
+  for (const channel of member.channels) {
+    if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
+  }
+  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+}
+
+/**
  * Best-effort registry patch (receipts/state): failures are recorded in
  * `failures` and swallowed by design (see the section comment) — the
  * caller's board delivery/post already happened and must not fail on
@@ -628,6 +644,13 @@ function applyFirstTouchBinding(
       throw new InputError(`member ${boundedEcho(member.name)} is killed`);
     }
     return { member, killed: true };
+  }
+  // The trusted coordinator record never binds a host session: the
+  // coordinator session must stay spawn-capable (swarm_add/workflow), and
+  // binding it would put it in the bound-member spawn-denial set. Its
+  // receipts still update via the best-effort patches at the call sites.
+  if (member.name === "coordinator") {
+    return { member, killed: false };
   }
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) {
@@ -710,6 +733,8 @@ interface MonitorRunState {
   alertsForStall: number;
   lastSummary: string;
   quietStreak: number;
+  /** Board head the current quiet episode is pinned to; null = no quiet episode. */
+  quietHeadSeq: number | null;
   /** Warned keys: `<member>:<declaredAllowance>` for quota, `error:<member>` for error outcomes. */
   warnedQuota: Set<string>;
 }
@@ -720,10 +745,61 @@ const monitorRunStates = new Map<string, MonitorRunState>();
 function monitorStateFor(runId: string): MonitorRunState {
   let state = monitorRunStates.get(runId);
   if (state === undefined) {
-    state = { ticksSinceAlert: 0, alertsForStall: 0, lastSummary: "", quietStreak: 0, warnedQuota: new Set<string>() };
+    state = {
+      ticksSinceAlert: 0,
+      alertsForStall: 0,
+      lastSummary: "",
+      quietStreak: 0,
+      quietHeadSeq: null,
+      warnedQuota: new Set<string>(),
+    };
     monitorRunStates.set(runId, state);
   }
   return state;
+}
+
+const SYNTHETIC_COORDINATOR_TS = "1970-01-01T00:00:00.000Z";
+
+/**
+ * Legacy-run coordinator watcher for stall detection: runs created before
+ * createRun registered the trusted coordinator record have no coordinator
+ * in members.json, so monitor_wait synthesizes one from board evidence
+ * (working iff the coordinator authored the board head post, else
+ * waiting; receipts pinned at its last post). New runs carry the real
+ * record and this is a no-op. Never persisted.
+ */
+function withSynthesizedCoordinator(members: MemberRecord[], board: readonly BoardMessage[]): MemberRecord[] {
+  const hasCoordinator = members.some(
+    (member) =>
+      member.name === "coordinator" || member.role.trim().toLowerCase() === "coordinator",
+  );
+  if (hasCoordinator) return members;
+  let headSeq = 0;
+  let lastCoordinatorSeq = 0;
+  for (const message of board) {
+    headSeq = Math.max(headSeq, message.seq);
+    const author = message.from.trim().replace(/^@+/, "").toLowerCase();
+    if (author === "coordinator") lastCoordinatorSeq = Math.max(lastCoordinatorSeq, message.seq);
+  }
+  const synthesized: MemberRecord = {
+    name: "coordinator",
+    role: "coordinator",
+    parentMember: null,
+    state: board.length > 0 && lastCoordinatorSeq === headSeq && headSeq > 0 ? "working" : "waiting",
+    sessionID: null,
+    agent: null,
+    model: null,
+    workspace: { mode: "inherit" },
+    channels: [],
+    mentionsOnly: true,
+    createdSeq: 0,
+    lastReadSeq: lastCoordinatorSeq,
+    lastPostSeq: lastCoordinatorSeq > 0 ? lastCoordinatorSeq : null,
+    parkedSinceSeq: null,
+    createdAt: SYNTHETIC_COORDINATOR_TS,
+    updatedAt: SYNTHETIC_COORDINATOR_TS,
+  };
+  return [synthesized, ...members];
 }
 
 /** Last coordinator `[done]` seq on the board (stall `doneSeq`, §3.5), or null. */
@@ -993,8 +1069,16 @@ function optionalModelRef(input: Record<string, unknown>): MemberModelRef | unde
 /** Workspace mode: `"inherit"|"share"|"branch"` string or `{mode}` object; default inherit. */
 function parseWorkspaceMode(value: unknown): WorkspaceMode {
   if (value === undefined) return "inherit";
-  const rawMode = typeof value === "string" ? value : isRecord(value) ? safeGet(value, "mode") : undefined;
-  if (isRecord(value)) assertAllowedKeys(value, ["mode"]);
+  let rawMode: unknown;
+  if (typeof value === "string") {
+    rawMode = value;
+  } else if (isRecord(value)) {
+    assertAllowedKeys(value, ["mode"]);
+    rawMode = safeGet(value, "mode");
+  } else {
+    // null/number/boolean/array are input errors, never a silent default.
+    throw new InputError(`workspace must be a mode string or a {mode} object: ${boundedEcho(value)}`);
+  }
   if (rawMode === undefined) return "inherit";
   if (rawMode === "inherit" || rawMode === "share" || rawMode === "branch") return rawMode;
   throw new InputError(`workspace mode must be inherit, share, or branch: ${boundedEcho(rawMode)}`);
@@ -1069,12 +1153,23 @@ function contextMessageText(message: unknown): string {
   return collectParts(safeGet(message, "parts"));
 }
 
-/** Fork tail: last 20 context messages, text-joined, capped at 32KB (keeps the tail). */
+/** Fork tail: last 20 context messages, text-joined, capped at 32,768 UTF-8 BYTES (keeps the tail, whole characters only). */
 function forkContextTail(raw: unknown): string {
   if (!Array.isArray(raw)) throw new InputError("host session API unavailable: ctx.session.context did not return an array");
   const texts = raw.slice(-20).map((message) => contextMessageText(message)).filter((text) => text.trim() !== "");
   const joined = texts.join("\n");
-  return joined.length > 32_768 ? joined.slice(-32_768) : joined;
+  const encoder = new TextEncoder();
+  if (encoder.encode(joined).length <= 32_768) return joined;
+  const chars = Array.from(joined);
+  let bytes = 0;
+  let start = chars.length;
+  while (start > 0) {
+    const charBytes = encoder.encode(chars[start - 1] as string).length;
+    if (bytes + charBytes > 32_768) break;
+    bytes += charBytes;
+    start -= 1;
+  }
+  return chars.slice(start).join("");
 }
 
 /** `session.create` result id (`{id}` proven; `{sessionID}` tolerated). */
@@ -1160,6 +1255,27 @@ class BudgetExceeded extends WorkflowError {
   }
 }
 
+/**
+ * Per-`with_budget`-scope cancellation token, carried by
+ * AsyncLocalStorage so the callback's own async continuations keep seeing
+ * it after the deadline race rejects and the budget leaves the record:
+ * a callback that resumes after its deadline (sleep, model resolution…)
+ * and calls a primitive hits {@link assertBudgetScopeActive} and is
+ * rejected instead of creating/prompting sessions post-failure. Nested
+ * scopes replace the store, so an inner expiry never cancels outer work.
+ */
+interface BudgetScopeState {
+  cancelled: boolean;
+}
+
+const workflowBudgetScope = new AsyncLocalStorage<BudgetScopeState>();
+
+function assertBudgetScopeActive(): void {
+  if (workflowBudgetScope.getStore()?.cancelled === true) {
+    throw new BudgetExceeded("workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)");
+  }
+}
+
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
 const MAX_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
 /** `waitMsBeforeAsync` cap (agy/GT §4.2). */
@@ -1193,6 +1309,8 @@ interface WorkflowRecord {
   workspaces: string[];
   sessions: Set<string>;
   createdSessions: Set<string>;
+  /** Synchronous agent-creation reservations held between the cap check and session creation (parallel calls cannot both pass). */
+  reservedSessions: number;
   inFlight: Set<string>;
   snapshots: Map<string, TokenSnapshot>;
   budgets: BudgetState[];
@@ -1231,6 +1349,23 @@ function workflowStatusPayload(record: WorkflowRecord): Record<string, unknown> 
   return payload;
 }
 
+/** Structural JSON-value equality for `const`/`enum` (parsed objects never share references). */
+function jsonValueEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((entry, index) => jsonValueEqual(entry, b[index]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    return (
+      aKeys.length === bKeys.length &&
+      aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && jsonValueEqual(a[key], b[key]))
+    );
+  }
+  return false;
+}
+
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
  * const, required, properties, items (schema form), additionalProperties
@@ -1259,11 +1394,11 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     const matches = wanted.some((name) => name === actual || (name === "number" && actual === "integer"));
     if (wanted.length > 0 && !matches) failAt(`expected type ${wanted.join("|")}, got ${actual}`);
   }
-  if ("const" in schema && !Object.is(value, schema["const"])) {
+  if ("const" in schema && !jsonValueEqual(value, schema["const"])) {
     failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
   }
   const enumValues = schema["enum"];
-  if (Array.isArray(enumValues) && !enumValues.some((entry) => Object.is(entry, value))) {
+  if (Array.isArray(enumValues) && !enumValues.some((entry) => jsonValueEqual(entry, value))) {
     failAt("value is not in enum");
   }
   if (typeof value === "number") {
@@ -1509,15 +1644,23 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
  * enforces max_tokens (cumulative snapshots), max_agents, and deadline.
  * A breach interrupts in-flight sessions and throws `BudgetExceeded`.
  */
-async function checkBudgets(rt: WorkflowRuntime, record: WorkflowRecord, mode: "start" | "complete"): Promise<void> {
+async function checkBudgets(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  mode: "start" | "complete",
+  options?: { skipAgentCap?: boolean },
+): Promise<void> {
   const breaches: string[] = [];
   for (const budget of record.budgets) {
     if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
       breaches.push("max_seconds deadline exceeded");
     }
-    if (budget.maxAgents !== undefined) {
+    if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
       const created = record.createdSessions.size;
-      if (mode === "start" && created >= budget.maxAgents) {
+      // Start-mode cap counts live reservations too, so parallel agent()
+      // calls cannot both pass the check before either creates a session.
+      const counted = mode === "start" ? created + record.reservedSessions : created;
+      if (mode === "start" && counted >= budget.maxAgents) {
         breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
       }
       if (mode === "complete" && created > budget.maxAgents) {
@@ -1533,6 +1676,17 @@ async function checkBudgets(rt: WorkflowRuntime, record: WorkflowRecord, mode: "
     await interruptInFlight(rt, record);
     throw new BudgetExceeded(`workflow budget exceeded: ${breaches.join("; ")}`);
   }
+}
+
+/**
+ * Synchronous creation-cap probe for the reservation in `agent()`: true
+ * when no active budget's max_agents is already reached by created +
+ * reserved sessions. Called and incremented with no await between, so
+ * concurrent parallel calls cannot both reserve the last slot.
+ */
+function hasAgentSlot(record: WorkflowRecord): boolean {
+  const counted = record.createdSessions.size + record.reservedSessions;
+  return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
 }
 
 /** Resolve a loaded run dir for the workflow (cached; loud WorkflowError). */
@@ -1831,6 +1985,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   };
 
   const wfAgent = async (promptArg: unknown, schemaArg?: unknown, optsArg?: unknown): Promise<unknown> => {
+    assertBudgetScopeActive();
     let schemaRaw = schemaArg;
     let optsRaw = optsArg;
     // Two-arg convenience: agent(prompt, opts) when the second argument
@@ -1849,12 +2004,30 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     const opts = parseAgentOpts(optsRaw);
     const schema = parseWorkflowSchema(schemaRaw);
-    await checkBudgets(rt, record, "start");
+    const reuseSession = opts.sessionID !== undefined;
+    // Deadline/token discipline applies to reused sessions too; only the
+    // creation cap is skipped for them (reuse creates nothing).
+    await checkBudgets(rt, record, "start", { skipAgentCap: true });
+    // Reserve a creation slot synchronously (no await between check and
+    // increment) so parallel agent() calls cannot both pass max_agents
+    // before either session exists. Released on creation failure and in
+    // the inFlight finally below.
+    let slotReserved = false;
+    if (!reuseSession) {
+      assertBudgetScopeActive();
+      if (!hasAgentSlot(record)) {
+        await checkBudgets(rt, record, "start");
+        throw new BudgetExceeded("workflow budget exceeded: max_agents reached");
+      }
+      record.reservedSessions += 1;
+      slotReserved = true;
+    }
     const requestedType = opts.typeName ?? opts.role;
     const agentName =
       requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
 
     let sessionID: string;
+    try {
     if (opts.sessionID !== undefined) {
       // Reuse: skip create (and workspace/tier resolution); prompt/wait/
       // context run on the existing session, keeping its conversation.
@@ -1863,6 +2036,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     } else {
       const modelRef = await resolveTier(rt, opts.model);
       const resolved = await resolveWorkspace(opts, agentName);
+      assertBudgetScopeActive();
       const createFn = wfSessionFn(rt, "create");
       let created: unknown;
       try {
@@ -1890,6 +2064,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         }
         registerBoundSessionID(sessionID);
       }
+    }
+    assertBudgetScopeActive();
+    } catch (error) {
+      if (slotReserved) {
+        record.reservedSessions -= 1;
+        slotReserved = false;
+      }
+      throw error;
     }
 
     record.inFlight.add(sessionID);
@@ -1945,7 +2127,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         );
       }
       if (schema === undefined) {
-        await checkBudgets(rt, record, "complete");
+        await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
         return text;
       }
       let parsed: unknown;
@@ -1962,19 +2144,24 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           `agent reply failed schema validation (finish gate, session ${boundedEcho(sessionID)}): ${violations.slice(0, 3).join("; ")}`,
         );
       }
-      await checkBudgets(rt, record, "complete");
+      await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
       return parsed;
     } finally {
       record.inFlight.delete(sessionID);
+      if (slotReserved) record.reservedSessions -= 1;
     }
   };
 
   const wfParallel = async (items: unknown, fn: unknown): Promise<unknown[]> => {
+    assertBudgetScopeActive();
     if (!Array.isArray(items)) throw new WorkflowError("parallel(items, fn) requires an array of items");
     if (typeof fn !== "function") throw new WorkflowError("parallel(items, fn) requires a function");
     const callItem = fn as (item: unknown, index: number) => unknown;
     const promises = items.map((item, index) =>
-      Promise.resolve().then(async () => callItem(item, index)),
+      Promise.resolve().then(async () => {
+        assertBudgetScopeActive();
+        return callItem(item, index);
+      }),
     );
     try {
       return (await Promise.all(promises)) as unknown[];
@@ -1989,6 +2176,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   };
 
   const wfPipeline = async (items: unknown, ...stages: unknown[]): Promise<unknown[]> => {
+    assertBudgetScopeActive();
     if (!Array.isArray(items)) throw new WorkflowError("pipeline(items, …stages) requires an array of items");
     if (stages.length === 0 || stages.some((stage) => typeof stage !== "function")) {
       throw new WorkflowError("pipeline(items, …stages) requires at least one stage function");
@@ -1997,6 +2185,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     for (let index = 0; index < items.length; index += 1) {
       let value: unknown = items[index];
       for (const stage of stages) {
+        assertBudgetScopeActive();
         value = await (stage as (input: unknown, index: number) => unknown)(value, index);
       }
       results.push(value);
@@ -2058,10 +2247,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const budgetMaxAgents = limitNumber("max_agents");
     if (budgetMaxAgents !== undefined) budget.maxAgents = budgetMaxAgents;
     if (seconds !== undefined) budget.deadlineMs = Date.now() + seconds * 1000;
+    // The callback runs inside its budget scope (AsyncLocalStorage): when the deadline
+    // fires below, scopeState.cancelled stays observable to the callback's
+    // later primitive calls even after this budget leaves record.budgets.
+    const scopeState: BudgetScopeState = { cancelled: false };
     let fnPromise: Promise<unknown>;
     if (typeof fnArg === "function") {
       const callable = fnArg as (scopeArg: unknown) => unknown;
-      fnPromise = Promise.resolve().then(async () => callable(scope));
+      fnPromise = Promise.resolve().then(async () => workflowBudgetScope.run(scopeState, () => callable(scope)));
     } else if (fnArg !== null && typeof fnArg === "object") {
       fnPromise = Promise.resolve(fnArg as PromiseLike<unknown>);
     } else {
@@ -2079,6 +2272,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       const deadlinePromise = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           fired = true;
+          scopeState.cancelled = true;
           reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
         }, Math.max(0, budget.deadlineMs as number - Date.now()));
       });
@@ -2184,6 +2378,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   };
 
   const wfCallTool = async (nameArg: unknown, argsArg?: unknown): Promise<string> => {
+    assertBudgetScopeActive();
     if (typeof nameArg !== "string" || nameArg.trim() === "") {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
@@ -2951,7 +3146,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           readReceiptFailures.push(errorMessage(error));
         }
         void readReceiptFailures;
-        return jsonResult(messages.map((message) => ({ ...message, wakes: wakesMember(message, member) })));
+        // Wake annotation uses the member's registry-derived options (the
+        // same derivation board_wait parks on), not the legacy defaults.
+        const wakeOptions = wakeOptionsOfMember(registryMember(runDir, member));
+        return jsonResult(
+          messages.map((message) => ({ ...message, wakes: wakesMember(message, member, wakeOptions) })),
+        );
       }),
   });
 
@@ -3021,7 +3221,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (current !== null && current.state === "killed") {
             return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
           }
-          const messages = messagesFor(member, runDir, sinceSeq);
+          // One board snapshot per poll drives BOTH the wake set and the
+          // timeout headSeq: a post landing between two separate reads
+          // could otherwise be skipped forever by the exclusive timeout
+          // cursor (`sinceSeq=headSeq` on re-call).
+          const snapshot = readBoard(runDir, sinceSeq);
+          const messages = messagesFor(member, snapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
           if (messages.length > 0) {
             const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
             if (current !== null) {
@@ -3040,15 +3245,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           const now = Date.now();
           if (now >= deadline) {
-            let headSeq = sinceSeq;
-            try {
-              const board = readBoard(runDir, sinceSeq);
-              const last = board[board.length - 1];
-              if (last !== undefined) headSeq = last.seq;
-            } catch (error) {
-              receiptFailures.push(errorMessage(error));
-            }
-            return jsonResult({ outcome: "timeout", messages: [], headSeq });
+            // headSeq from the SAME snapshot the wake scan just checked:
+            // every post up to it was scanned and did not wake this member.
+            const last = snapshot[snapshot.length - 1];
+            return jsonResult({ outcome: "timeout", messages: [], headSeq: last !== undefined ? last.seq : sinceSeq });
           }
           await sleepMs(Math.min(BOARD_WAIT_POLL_MS, deadline - now));
         }
@@ -3324,8 +3524,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
             );
           }
+          // Brief metadata block: the worker's first board_wait contract
+          // needs its exact member name and the brief seq; the coordinator
+          // only learns createdSeq from the result, the child never would.
+          const briefMetadata = `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefMessage.seq}\n\n`;
           try {
-            await promptFn({ sessionID, text: `${forkPrefix}${brief}` });
+            await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${brief}` });
           } catch (error) {
             throw new InputError(
               `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
@@ -3424,6 +3628,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         }
         const runDir = runDirFor(ctx, runId);
         const target = getMember(runDir, name);
+        // The trusted coordinator record is not a swarm member and can
+        // never be killed through this tool.
+        if (target.name === "coordinator") {
+          throw new InputError("swarm_kill denied: the coordinator cannot be killed");
+        }
         const callerMember = callerBoundMember(runDir, callCtx);
         const authorized =
           isCoordinatorAgent(callCtx) ||
@@ -3434,25 +3643,74 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           );
         }
         if (target.state === "killed") {
+          // Resume unfinished host cleanup: the first kill marks the
+          // member before interrupt/wait/remove run, and any of those may
+          // have failed (or the process died mid-protocol). Re-running the
+          // idempotent host steps here lets a retry finish the job; a
+          // fully-cleaned retry simply re-confirms each step.
+          const resumeDetails: string[] = [];
+          let interrupted = false;
+          const sessionID = target.sessionID;
+          if (sessionID !== null) {
+            const interruptFn = hostFn(ctx, "session", "interrupt");
+            if (interruptFn === undefined) {
+              resumeDetails.push("interrupt: host session API unavailable");
+            } else {
+              try {
+                const interruptResult = await interruptFn({ sessionID });
+                const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+                interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
+              } catch (error) {
+                resumeDetails.push(`interrupt: ${detailText(error)}`);
+              }
+            }
+            const waitFn = hostFn(ctx, "session", "wait");
+            if (waitFn === undefined) {
+              resumeDetails.push("wait: host session API unavailable");
+            } else {
+              try {
+                await waitFn({ sessionID });
+              } catch (error) {
+                resumeDetails.push(`wait: ${detailText(error)}`);
+              }
+            }
+          }
           let workspaceRemoved = true;
-          let detail: string | undefined;
           if (target.workspace.mode !== "inherit" && target.workspace.path !== undefined) {
             try {
               removeMemberWorkspace(runDir, target.name);
               workspaceRemoved = getMember(runDir, target.name).workspace.path === undefined;
-              if (!workspaceRemoved) detail = "workspace: path remains after removal";
+              if (!workspaceRemoved) resumeDetails.push("workspace: path remains after removal");
             } catch (error) {
               workspaceRemoved = false;
-              detail = `workspace: ${detailText(error)}`;
+              resumeDetails.push(`workspace: ${detailText(error)}`);
             }
+          }
+          if (sessionID !== null) {
+            const removeFn = hostFn(ctx, "session", "remove");
+            if (removeFn === undefined) {
+              resumeDetails.push("session.remove: host session API unavailable");
+            } else {
+              try {
+                await removeFn({ sessionID });
+              } catch (error) {
+                resumeDetails.push(`session.remove: ${detailText(error)}`);
+              }
+            }
+          }
+          try {
+            appendBoardMessage(runDir, { from: "coordinator", text: `@coordinator [killed] ${target.name}` });
+          } catch (error) {
+            resumeDetails.push(`board notice: ${detailText(error)}`);
           }
           return jsonResult({
             outcome: "killed",
             alreadyKilled: true,
             name: target.name,
-            interrupted: false,
+            interrupted,
             workspaceRemoved,
-            ...(detail !== undefined ? { detail } : {}),
+            ...(sessionID !== null ? { sessionID } : {}),
+            ...(resumeDetails.length > 0 ? { detail: resumeDetails.join("; ") } : {}),
           });
         }
         // Land guard (§Q2): refresh commits-ahead before flagging the kill;
@@ -3594,8 +3852,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           throw new InputError(`swarm_model denied: member ${target.name} is killed`);
         }
         // Effort-only switch resolves against the target's declared model,
-        // else the host default (#235); explicit model always wins.
-        const targetBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
+        // else the host default (#235); explicit model always wins. An
+        // INHERITED (stored) variant is discarded when effort overrides it
+        // — the caller supplied no conflicting input; conflict rejection
+        // stays for an explicitly supplied model.variant ≠ effort.
+        const inheritedBase = explicitRef ?? target.model ?? null;
+        const resolvedBase = inheritedBase ?? (await defaultModelRef(ctx));
+        const targetBase =
+          effort !== undefined && explicitRef === undefined && target.model !== null && resolvedBase !== null
+            ? { id: resolvedBase.id, providerID: resolvedBase.providerID }
+            : resolvedBase;
         if (targetBase === null) {
           throw new InputError(
             "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
@@ -3830,7 +4096,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "monitor_wait",
     description:
-      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@<actor> [stall] …` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId (lost on plugin unload).",
+      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId (lost on plugin unload).",
     input: {
       type: "object",
       properties: {
@@ -3868,8 +4134,8 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         let lastReport: StallReport | null = null;
         for (;;) {
           // --- one slice: load, detect, dormant checks, quota scan, alert gate.
-          const members = loadMembers(runDir).members;
           const board = readBoard(runDir, 0);
+          const members = withSynthesizedCoordinator(loadMembers(runDir).members, board);
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
           const report = detectStall({ members, board, doneSeq });
@@ -3877,19 +4143,44 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const hasLiveNonMonitor = members.some(
             (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
           );
-          if (!hasLiveNonMonitor) return jsonResult({ outcome: "dormant", reason: "no-live-members" });
-          if (doneSeq !== null && headSeq === doneSeq) return jsonResult({ outcome: "dormant", reason: "done" });
+          if (!hasLiveNonMonitor) {
+            state.quietStreak = 0;
+            state.quietHeadSeq = null;
+            return jsonResult({ outcome: "dormant", reason: "no-live-members" });
+          }
+          if (doneSeq !== null && headSeq === doneSeq) {
+            state.quietStreak = 0;
+            state.quietHeadSeq = null;
+            return jsonResult({ outcome: "dormant", reason: "done" });
+          }
           await monitorQuotaScan(ctx, runDir, state, members, headSeq);
+          // The quota scan awaits host calls: re-check the call deadline
+          // before any alert post so an expired budget never posts late.
+          // (timeoutMs=0 is the one-slice form whose deadline is already
+          // past by construction — its alert path stays intact.)
+          if (timeoutMs > 0 && Date.now() >= callDeadline) {
+            return jsonResult({ outcome: "timeout", report });
+          }
           if (!report.stalled) {
+            // Quiet ticks count only while the board head is unmoved:
+            // a new head starts a fresh quiet episode.
+            if (state.quietHeadSeq !== headSeq) {
+              state.quietHeadSeq = headSeq;
+              state.quietStreak = 0;
+            }
             state.quietStreak += 1;
             state.ticksSinceAlert += 1;
             state.alertsForStall = 0;
             state.lastSummary = "";
             if (state.quietStreak >= MONITOR_QUIET_TICKS) {
+              // Consume the quiet episode so a later resume re-parks fresh.
+              state.quietStreak = 0;
+              state.quietHeadSeq = null;
               return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
             }
           } else {
             state.quietStreak = 0;
+            state.quietHeadSeq = null;
             const changed = report.summary !== state.lastSummary;
             if (changed) state.alertsForStall = 0;
             const decision = nextMonitorAlert({
@@ -3899,11 +4190,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               changed,
             });
             if (decision.alert) {
-              const actor = report.waitingOn?.[0] ?? "coordinator";
+              // Route to the coordinator, not waitingOn[0]: the
+              // coordinator is parked in board_wait and only a
+              // @coordinator doorbell wakes it; waitingOn members are
+              // cited in the text (plain names, no extra doorbells).
+              const waitingOn = report.waitingOn ?? [];
               const cites = (report.citeSeqs.length > 0 ? report.citeSeqs : [headSeq]).join(",");
               const posted = appendBoardMessage(runDir, {
                 from: "monitor",
-                text: `@${actor} [stall] ${report.summary} #${cites}`,
+                text: `@coordinator [stall] ${report.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
               });
               state.alertsForStall += 1;
               state.ticksSinceAlert = 0;
@@ -3940,7 +4235,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             // Fresh report for the timeout return (no extra tick, no alert past the deadline).
             const freshBoard = readBoard(runDir, 0);
             const freshReport = detectStall({
-              members: loadMembers(runDir).members,
+              members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
               board: freshBoard,
               doneSeq: monitorDoneSeq(freshBoard),
             });
@@ -4035,6 +4330,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           workspaces: [],
           sessions: new Set(),
           createdSessions: new Set(),
+          reservedSessions: 0,
           inFlight: new Set(),
           snapshots: new Map(),
           budgets: [],
