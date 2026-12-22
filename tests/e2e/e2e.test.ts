@@ -18,7 +18,7 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(VERSION.length).toBeGreaterThan(0);
   });
 
-  test("setup registers all 17 tools and ping executes (direct import, no host loader)", async () => {
+  test("setup registers all 18 tools and ping executes (direct import, no host loader)", async () => {
     const tools: Array<{
       name: string;
       execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
@@ -52,6 +52,7 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
       "swarm_models",
       "swarm_title",
       "swarm_channel",
+      "monitor_wait",
       "workflow_run",
       "workflow_status",
     ]);
