@@ -64,6 +64,14 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest('test.only("x", () => {});')).toBe(true);
   });
 
+  test("postfix ++/-- before a division slash does not mask later code as a regex", () => {
+    expect(hasFocusedOrSkippedTest('let n = 4; const rate = n++ / 2; test.only("x", () => {}); // tail')).toBe(true);
+    expect(hasFocusedOrSkippedTest('let n = 4; const rate = n-- / 2; test.only("x", () => {}); // tail')).toBe(true);
+    expect(hasEmptyCatch("let n = 4; const rate = n++ / 2; try { g(); } catch {} // tail")).toBe(true);
+    // Genuine regex literals stay masked.
+    expect(hasFocusedOrSkippedTest('const re = /test\\.only\\(/; const x = 1 / 2;')).toBe(false);
+  });
+
   test("does not flag ordinary calls or lookalikes", () => {
     expect(hasFocusedOrSkippedTest('test("x", () => {});')).toBe(false);
     expect(hasFocusedOrSkippedTest('exit("x");')).toBe(false);

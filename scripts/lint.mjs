@@ -200,6 +200,8 @@ export function maskNonCode(text) {
   /** @type {{kind: string, depth: number}[]} */
   const stack = [];
   let prevChar = "";
+  let postfixPair = false;
+  let signSawOperand = false;
   let prevWord = "";
   let wordOpen = false;
 
@@ -218,11 +220,15 @@ export function maskNonCode(text) {
   };
   const noteOperandEnd = () => {
     prevChar = ")";
+    postfixPair = false;
+    signSawOperand = false;
     prevWord = "";
     wordOpen = false;
   };
   const resetPrev = () => {
     prevChar = "";
+    postfixPair = false;
+    signSawOperand = false;
     prevWord = "";
     wordOpen = false;
   };
@@ -231,8 +237,19 @@ export function maskNonCode(text) {
    */
   const noteCodeChar = (ch) => {
     if (isWhitespace(ch)) {
+      // Whitespace breaks a potential adjacent `++`/`--` pair, but never
+      // clears an already-completed postfix pair (`n++ / 2`).
+      signSawOperand = false;
       wordOpen = false;
       return;
+    }
+    const isSign = ch === "+" || ch === "-";
+    if (isSign && prevChar === ch && signSawOperand) {
+      postfixPair = true;
+      signSawOperand = false;
+    } else {
+      postfixPair = false;
+      signSawOperand = isSign && (isIdChar(prevChar) || prevChar === ")" || prevChar === "]");
     }
     if (isIdChar(ch)) {
       prevWord = wordOpen ? prevWord + ch : ch;
@@ -246,6 +263,9 @@ export function maskNonCode(text) {
   };
   const regexAllowed = () => {
     if (prevChar === "") return true;
+    // Postfix `++`/`--` end an operand (`n++ / 2` is division, not a regex
+    // start); a single binary/unary `+`/`-` leaves a regex allowed.
+    if (postfixPair) return false;
     if (prevChar === ")" || prevChar === "]" || prevChar === ".") return false;
     if (isIdChar(prevChar)) return REGEX_ALLOWED_WORDS.has(prevWord);
     return true;
