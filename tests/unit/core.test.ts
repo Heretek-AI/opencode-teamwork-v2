@@ -2903,6 +2903,23 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  test("GIT_CEILING_DIRECTORIES does not split projectKey/store bucket subdir-vs-root (#320)", () => {
+    const { xdg, project } = makeGitRepo();
+    const deep = join(project, "sub", "deep");
+    mkdirSync(deep, { recursive: true });
+    const common = join(realpathSync(project), ".git");
+    const rootKey = projectKeyForProjectDir(project);
+    expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+    withPoisonedEnv({ GIT_CEILING_DIRECTORIES: project }, () => {
+      expect(gitCommonDirFor(deep)).toBe(common);
+      expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+      expect(projectKeyForProjectDir(project)).toBe(rootKey);
+      const run = createRun(deep, { dataDir: xdg, runId: "run-ceiling" });
+      expect(run.runDir).toContain(join("opencode", "teamwork", rootKey, "run-ceiling"));
+      expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId)).toContain("run-ceiling");
+    });
+  });
+
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
     const { root, project } = makeGitRepo();
     const linked = join(root, "linked");
