@@ -44,12 +44,15 @@
  * filesystem scans in hooks, by design).
  *
  * Tier 3D2 dynamic workflow (§3.4b, Q5/R1, GT §4.2): `workflow_run`
- * executes coordinator-authored JavaScript in this process with injected
- * primitives (`log, phase, agent, parallel, pipeline, tokens_used,
- * with_budget, trajectory, call_tool, sleep` + `args`) over the guarded
- * host session seam; `workflow_status` polls the process-local record.
- * Same trust as any other tool argument (like shell): the script is code
- * the coordinator session chose to run. Script failures are returned as
+ * executes a coordinator-authored declarative JSON spec in this process
+ * (data only — no code evaluation; see `runWorkflowSpec`): steps (`log,
+ * phase, sleep, call, agent, agentMany, budget, tokens_used, trajectory,
+ * bindings, return`) and JSON expressions are walked by fixed TypeScript
+ * over the guarded host session seam, so nothing the coordinator
+ * supplied is ever evaluated as code (unlike a shell command);
+ * `allowCode:true` is always rejected — JS evaluation was removed for
+ * S1523 and specs are declarative only. `workflow_status` polls the
+ * process-local record. Spec failures are returned as
  * `{status:"failed", …}` JSON (never thrown into the host); tool-level
  * misuse is `ERROR:` content. Workflow records live only in this
  * process — status is lost on plugin unload/host restart.
