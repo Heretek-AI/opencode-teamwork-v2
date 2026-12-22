@@ -1768,6 +1768,15 @@ const MAX_WORKFLOW_ARGS_BYTES = 256 * 1024;
 const DEFAULT_WORKFLOW_MAX_AGENTS = 64;
 /** `waitMsBeforeAsync` cap (agy/GT §4.2). */
 const MAX_WORKFLOW_WAIT_MS = 10_000;
+/**
+ * Success-path echo caps (#402): short human/tool strings that flow back
+ * into model context verbatim (ping message echo, workflow description)
+ * are bounded in schema AND runtime, like every other echoed payload —
+ * error text was already capped, these were not. (Workflow `args` shares
+ * the script's 256KiB serialized ceiling above, #408.)
+ */
+const MAX_PING_MESSAGE_CHARS = 1024;
+const MAX_WORKFLOW_DESCRIPTION_CHARS = 1024;
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -4130,7 +4139,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        message: { type: "string", description: "Optional message to echo after pong." },
+        message: {
+          type: "string",
+          maxLength: MAX_PING_MESSAGE_CHARS,
+          description: `Optional message to echo after pong (at most ${MAX_PING_MESSAGE_CHARS} characters, #402).`,
+        },
       },
       additionalProperties: false,
     },
@@ -4140,6 +4153,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         const message = optionalString(record, "message");
+        if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
+          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
+        }
         return textResult(message ? `pong:${message}` : "pong");
       }),
   });
@@ -5931,7 +5947,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       properties: {
         script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
-        description: { type: "string", minLength: 1, description: "Short workflow description." },
+        description: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_WORKFLOW_DESCRIPTION_CHARS,
+          description: `Short workflow description (at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters, #402).`,
+        },
         args: { description: "Optional JSON value injected into the script as `args` (serialized ≤256KiB, #408)." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
@@ -5955,7 +5976,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           "runId",
           "allowCode",
         ]);
-        requireNonEmptyString(recordIn, "description");
+        // #402: description is capped like every other echoed/stored
+        // payload (args already share the 256KiB script ceiling, #408).
+        const workflowDescription = requireNonEmptyString(recordIn, "description");
+        if (workflowDescription.length > MAX_WORKFLOW_DESCRIPTION_CHARS) {
+          throw new InputError(
+            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescription.length})`,
+          );
+        }
         // #424: deprecated allowCode is validated BEFORE any script read
         // or record storage. Any present non-boolean ("true", 1, null, {})
         // is refused loudly — checking only `=== true` silently executed

@@ -398,6 +398,17 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(echoed.content).toEqual([{ type: "text", text: "pong:hi" }]);
   });
 
+  test("#402 ping message is capped in schema and runtime; oversized echoes are refused, not amplified", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const ping = toolByName(tools, "ping");
+    expect(ping.input.properties["message"]?.maxLength).toBe(1024);
+    const atCap = await ping.execute({ message: "x".repeat(1024) });
+    expect(atCap.content[0]?.text).toHaveLength(1029);
+    expectError(await ping.execute({ message: "x".repeat(1025) }));
+    expectError(await ping.execute({ message: "x".repeat(200_000) }));
+  });
+
   test("ping rejects invalid message type and unknown fields with ERROR content", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
@@ -5220,6 +5231,20 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
     expect(fromInline["status"]).toBe("failed");
     expect(errorOf(fromInline).message).not.toContain("CANARYSECRET123");
+  });
+
+  test("#402 workflow_run description is capped in schema and runtime (args cap already enforced by #408)", async () => {
+    const captured = wfSetup();
+    const wf = toolByName(captured.tools, "workflow_run");
+    expect(wf.input.properties["description"]?.maxLength).toBe(1024);
+    const validScript = JSON.stringify({ steps: [{ return: 1 }] });
+    const atCap = await runWorkflow(captured, { description: "x".repeat(1024), script: validScript });
+    expect(atCap["status"]).toBe("completed");
+    const over = expectError(
+      await wf.execute({ description: "x".repeat(1025), script: validScript }, wfCoordCtx),
+    );
+    expect(over).toContain("description");
+    expectError(await wf.execute({ description: "x".repeat(10_000), script: validScript }, wfCoordCtx));
   });
 
   test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
