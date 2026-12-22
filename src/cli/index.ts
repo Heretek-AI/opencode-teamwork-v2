@@ -1486,7 +1486,8 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     return 0;
   }
   // Exit-code contract (#156/#172): status is unhealthy (exit 1) when any
-  // corrupt entry, unreadable/missing board or stale board lock is reported.
+  // corrupt entry, unreadable/missing board or stale/unknown board lock
+  // is reported.
   let unhealthy = false;
   for (const c of corrupt) {
     unhealthy = true;
@@ -1549,6 +1550,14 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
             `${s.runId} board lock stale: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
           );
           io.stderr(`WARN: stale board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
+        } else if (lock.state === "unknown") {
+          unhealthy = true;
+          const hint =
+            "recovery: confirm no live writer holds this run, then remove the malformed/empty lock file (status/doctor never delete it)";
+          io.stdout(
+            `${s.runId} board lock unknown: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+          );
+          io.stderr(`WARN: unknown board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
         }
       } catch (error) {
         io.stderr(`WARN: cannot check board lock for ${s.runId}: ${errorMessageOf(error)}`);

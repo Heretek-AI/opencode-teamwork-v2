@@ -902,6 +902,21 @@ describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () =
     expect(s2.out.some((l) => l.includes("board lock stale"))).toBe(false);
   });
 
+  test("unknown (empty/garbage) board lock prints a status line with recovery hint and exit 1 (#302)", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const lockPath = join(runDir, "board.jsonl.lock");
+    const unknown = detailedCore({
+      runs: [{ runId: "run-unknown1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-unknown1": [] },
+      lock: { state: "unknown", lockPath, ownerPid: null },
+    });
+    const s = captureIO({ core: unknown });
+    expect(await main(["status"], s.io)).toBe(1);
+    expect(s.out.some((l) => l.includes("run-unknown1") && l.includes("board lock unknown") && l.includes(lockPath) && l.includes("ownerPid=unknown") && l.includes("recovery:"))).toBe(true);
+    expect(s.err.some((l) => l.includes("WARN") && l.includes("unknown board lock for run-unknown1") && l.includes(lockPath))).toBe(true);
+  });
+
   test("symlink-broken corrupt entry does not break the remaining listing", async () => {
     const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
     writeFileSync(join(runDir, "board.jsonl"), "");
