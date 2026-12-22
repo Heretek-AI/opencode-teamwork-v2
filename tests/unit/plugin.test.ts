@@ -521,6 +521,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
       await toolByName(tools, "run_create").execute({}),
     ) as { runId: string };
     const runId = created.runId;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
     const post = toolByName(tools, "board_post").execute;
     await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
     await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
@@ -817,6 +818,7 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
       await toolByName(tools, "run_create").execute({ goal: "identity" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
     // Standing-role sessions must post as themselves (no spoofed authorship).
     const spoofed = expectError(
       await post({ runId: created.runId, from: "alice", text: "@alice fake brief" }, { agent: "coordinator" }),
@@ -850,6 +852,9 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
       await toolByName(tools, "run_create").execute({ goal: "fan-out identity" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "verifier-1" });
+    addMember((created as unknown as { path: string }).path, { name: "verifier-2" });
+    addMember((created as unknown as { path: string }).path, { name: "monitor-2" });
     // Host agent stays the singleton role under fan-out; memberName is the shard.
     const shardPost = parseJsonText(
       await post({ runId: created.runId, from: "verifier-2", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier" }),
@@ -1436,13 +1441,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
 // Tier 1C regression suites (#168/#169/#243). Each test below fails on the
 // pre-fix plugin (verified by stash-and-run against the base sources).
 describe("board_post identity fail-closed (#168)", () => {
-  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string }> {
+  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string; runDir: string }> {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
     const created = parseJsonText(
       await toolByName(tools, "run_create").execute({ goal: "identity matrix" }),
-    ) as { runId: string };
-    return { post: toolByName(tools, "board_post").execute, runId: created.runId };
+    ) as { runId: string; path: string };
+    return { post: toolByName(tools, "board_post").execute, runId: created.runId, runDir: created.path };
   }
 
   test("unknown/empty/object-shaped/sharded agents are refused for every author", async () => {
@@ -1472,7 +1477,9 @@ describe("board_post identity fail-closed (#168)", () => {
   });
 
   test("legitimate coordinator and named-member identities still post", async () => {
-    const { post, runId } = await setupRun();
+    const { post, runId, runDir } = await setupRun();
+    addMember(runDir, { name: "alice" });
+    addMember(runDir, { name: "alice-1" });
     // #238 supersedes the old "exact narrator as itself" ok-case: the
     // narrator is files-only and its board_post is now refused (Tier 2B
     // suite below pins the denial with its reason).
@@ -1506,6 +1513,8 @@ describe("board_post identity fail-closed (#168)", () => {
       await toolByName(tools, "run_create").execute({ goal: "issue373-forge" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
+    addMember((created as unknown as { path: string }).path, { name: "verifier" });
     const read = toolByName(tools, "board_read").execute;
 
     const forgeries: Array<[unknown, string, Record<string, unknown> | undefined]> = [
@@ -1885,6 +1894,7 @@ describe("narrator files-only role binding (#238)", () => {
       await toolByName(tools, "run_create").execute({ goal: "narrator gate" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
 
     const denied = expectError(
       await post({ runId: created.runId, from: "narrator", text: "@all hi" }, { agent: "narrator" }),
@@ -1932,6 +1942,7 @@ describe("narrator files-only role binding (#238)", () => {
 describe("Tier 2C #216: board_read over a directly core-seeded store", () => {
   test("peer brief visible by seq, per-message wakes exact, sinceSeq slicing exact", async () => {
     const handle = createRun(projectDir, { goal: "tier2c-seed" });
+    addMember(handle.runDir, { name: "alice" });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice first brief"],
       ["coordinator", "@bob peer brief for bob"],
@@ -6199,6 +6210,7 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     plugin.setup(captured.ctx);
     expect(toolByName(captured.tools, "board_post").input.properties["kind"]?.enum).toEqual(["message", "done"]);
     const handle = createRun(projectDir, { goal: "tier3ea-donekind" });
+    addMember(handle.runDir, { name: "alice" });
     const post = toolByName(captured.tools, "board_post").execute;
     const workerCtx = { agent: "worker" };
 

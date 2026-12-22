@@ -1322,6 +1322,8 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "real board lines", xdgDataHome: xdg });
+    // #312: core appends require a registered author (alice seed below).
+    addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice brief one"],
       ["coordinator", "@bob brief two"],

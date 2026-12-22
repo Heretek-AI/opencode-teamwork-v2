@@ -12,15 +12,19 @@
  * projectKey rule: canonicalize the project dir with `realpathSync.native`
  * when it exists (lexical `resolve` otherwise); lowercase it; collapse every
  * run of characters outside `[a-z0-9]` to a single `-`; trim leading/trailing
- * `-` (falling back to `project`); truncate to 31 chars; append `-` plus the
- * first 8 hex chars of the SHA-256 of the canonical path. The suffix keeps
- * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
- * always matches `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git
- * checkout the same slug+hash rule is applied to the canonical git common
- * dir's parent (the main checkout path), so main checkouts and linked
- * worktrees share one store key; non-repos keep the canonical-dir (v1)
- * rule above. Listing/resolve dual-read the legacy v1 store (see
- * {@link listRunsDetailed}). Runs also pin HEAD/branch/dirty into
+ * `-` (falling back to `project`); truncate the slug to 23 chars; append `-`
+ * plus the first 16 hex chars (64-bit) of the SHA-256 of the canonical path
+ * (#310: the legacy 32-bit suffix collided under birthday search, sharing
+ * one store between distinct projects). The suffix keeps distinct paths
+ * that slugify alike (e.g. `a/b` vs `a-b`) apart. The result always matches
+ * `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git checkout the same
+ * slug+hash rule is applied to the canonical git common dir's parent (the
+ * main checkout path), so main checkouts and linked worktrees share one
+ * store key; non-repos keep the canonical-dir rule. Listing/resolve
+ * dual-read the legacy stores (v1 checkout-dir and v2 git-parent keys, both
+ * with the old 31-char slug + 8-hex suffix) while new writes use the wide
+ * key; {@link listRunsDetailed} also flags a run whose record `projectDir`
+ * does not key back to the store segment it was found under. Runs also pin HEAD/branch/dirty into
  * `run.json` at creation and on {@link pinRunHead} (#186).
  *
  * Containment: a run dir must be exactly
@@ -290,15 +294,22 @@ function trimHyphensEnd(value: string): string {
 
 /**
  * Sanitized slug of a canonical path (rule in the module header): slugified
- * canonical path, truncated, plus an 8-hex-char SHA-256 suffix of that path.
+ * canonical path, truncated, plus a hex-char SHA-256 suffix of that path.
+ * Defaults are the legacy v1/v2 shape (31-char slug, 8-hex suffix); the wide
+ * v3 write key passes (23, 16) so the total stays within the 40-char cap.
  */
-function projectKeyFromCanonical(canonical: string): string {
+function projectKeyFromCanonical(canonical: string, slugChars = 31, suffixChars = 8): string {
   const slugRaw = trimHyphensEnd(
     trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
   );
-  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
-  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, slugChars));
+  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, suffixChars);
   return `${slug}-${suffix}`;
+}
+
+/** Wide v3 key material (#310): 23-char slug + 16-hex (64-bit) suffix. */
+function wideProjectKeyFromCanonical(canonical: string): string {
+  return projectKeyFromCanonical(canonical, 23, 16);
 }
 
 /**
@@ -742,34 +753,51 @@ export function gitCommonDirFor(projectDir: string): string | null {
 }
 
 /**
- * Project key v2 (#183, design §Q4d): when `projectDir` is inside a git
- * checkout, the slug rule is applied to the canonical git common dir's
- * parent — the main checkout path for a standard `.git` dir (the common
- * dir itself for a bare repo, whose common dir *is* the repo root). Main
- * checkouts therefore keep their v1 key, and every linked worktree of the
- * same repo collides to that one key. Genuine non-repo dirs fall back to
- * the v1 canonical-checkout-dir rule; a broken git probe (incl. a missing
- * git binary) throws `io` instead of silently changing identity (#392).
- * The result always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ * Key material path for a project (#183, design §Q4d): when `projectDir` is
+ * inside a git checkout, the canonical git common dir's parent — the main
+ * checkout path for a standard `.git` dir (the common dir itself for a bare
+ * repo, whose common dir *is* the repo root) — so every linked worktree of
+ * the same repo keys alike. Genuine non-repo dirs key on themselves; a
+ * broken git probe (incl. a missing git binary) throws `io` instead of
+ * silently changing identity (#392).
  */
-export function projectKeyForProjectDir(projectDir: string): string {
+function projectKeyInputFor(projectDir: string): string {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
     fail("invalid_project_dir", "projectDir must be a non-empty string");
   }
   const canonical = canonicalIfExists(projectDir);
   const commonDir = gitCommonDirFor(canonical);
   if (commonDir !== null) {
-    const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
-    return projectKeyFromCanonical(keyInput);
+    return basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
   }
-  return projectKeyFromCanonical(canonical);
+  return canonical;
 }
 
-/** Both store keys for a project, v2 first; a single entry when v1 === v2. */
+/**
+ * Project key (wide v3, #310): the v2 key-input rule above with a 64-bit
+ * SHA-256 suffix (23-char slug + 16 hex), replacing the legacy 32-bit
+ * suffix that birthday-collided distinct projects into one shared store.
+ * The result always stays `^[a-z0-9-]{1,40}$`. New writes use this key;
+ * listing/resolve dual-read the legacy keys (see {@link projectStoreKeys}).
+ */
+export function projectKeyForProjectDir(projectDir: string): string {
+  return wideProjectKeyFromCanonical(projectKeyInputFor(projectDir));
+}
+
+/**
+ * All store keys for a project, write key (wide v3) first, then the legacy
+ * v2 (git-parent, 31+8) and v1 (checkout-dir, 31+8) keys, de-duplicated.
+ * Listing/resolve enumerate every entry; creation writes only to the first
+ * and refuses runIds already present under any key.
+ */
 function projectStoreKeys(projectDir: string): string[] {
-  const v2 = projectKeyForProjectDir(projectDir);
-  const v1 = legacyProjectKeyForProjectDir(projectDir);
-  return v1 === v2 ? [v2] : [v2, v1];
+  const keyInput = projectKeyInputFor(projectDir);
+  const keys = [
+    wideProjectKeyFromCanonical(keyInput),
+    projectKeyFromCanonical(keyInput),
+    legacyProjectKeyForProjectDir(projectDir),
+  ];
+  return [...new Set(keys)];
 }
 
 /** Existence probe for store paths: ENOENT/ENOTDIR are "absent", not errors. */
@@ -885,9 +913,13 @@ function canonicalProjectDir(projectDir: string): string {
   return canonical;
 }
 
-/** Generated run id: `run-<base36 time>-<6 hex>`; always §8-valid. */
+/**
+ * Generated run id: `run-<base36 time>-<16 hex>`; always §8-valid. The
+ * suffix carries 64-bit entropy (#311: the legacy 24-bit suffix collided
+ * under same-millisecond bursts, and creation never retried).
+ */
 export function generateRunId(): string {
-  const id = `run-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+  const id = `run-${Date.now().toString(36)}-${randomBytes(8).toString("hex")}`;
   if (!isValidRunId(id)) fail("io", `generated invalid run id: ${id}`);
   return id;
 }
@@ -1111,7 +1143,12 @@ function readTextNoFollow(filePath: string): string {
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
 
-/** Age after which an atomic-write tmp sibling is provably orphaned (no live writer holds it that long). */
+/**
+ * Age after which an atomic-write tmp sibling becomes sweepable when its
+ * writer cannot be proven alive (#309): since #309 the embedded writer
+ * pid is checked first, so age alone never deletes a paused live
+ * writer's temp.
+ */
 const ATOMIC_TMP_STALE_MS = 60_000;
 
 /**
@@ -1121,10 +1158,14 @@ const ATOMIC_TMP_STALE_MS = 60_000;
  * fresh sibling may belong to ANOTHER process mid-write (atomic writes
  * that do not take the board lock — e.g. run initialization — still
  * race each other here), and deleting it would fail that writer's
- * chmod/rename. Age is the proven-inactive proxy — a writer
- * killed after the sweep window still has its orphan reclaimed by a later
- * sweep once it ages out. Symlinks are unlinked, never followed;
- * directories are left alone.
+ * chmod/rename. #309: a sibling whose name embeds another process's pid
+ * is spared at ANY age unless that pid is proven dead (`kill(pid, 0)`
+ * ESRCH, the same proof as stale-lock reclaim) — a writer SIGSTOPed or
+ * GC-paused past the age gate is still live and its temp is not orphaned.
+ * Same-pid siblings are this process's own stranded temps (writes are
+ * synchronous, so none can be mid-flight during this call) and sweep by
+ * age as before; unparsable-pid siblings also sweep by age only.
+ * Symlinks are unlinked, never followed; directories are left alone.
  */
 function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const dir = dirname(filePath);
@@ -1140,6 +1181,20 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const staleBefore = Date.now() - ATOMIC_TMP_STALE_MS;
   for (const entry of entries) {
     if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
+    // #309: spare a temp whose embedded writer pid is another process
+    // that cannot be proven dead — age alone does not orphan it.
+    const pidMatch = /^([0-9]+)-/.exec(entry.name.slice(prefix.length));
+    if (pidMatch !== null && pidMatch[1] !== undefined) {
+      const writerPid = Number(pidMatch[1]);
+      if (
+        Number.isSafeInteger(writerPid) &&
+        writerPid > 0 &&
+        writerPid !== process.pid &&
+        !isPidProvenDead(writerPid)
+      ) {
+        continue;
+      }
+    }
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     const stalePath = join(dir, entry.name);
     let mtimeMs: number;
@@ -1317,6 +1372,12 @@ export interface CreateRunOptions extends StoreOptions {
   runId?: string;
   goal?: string;
   now?: Date | string;
+  /**
+   * Generated-id source when `runId` is absent (test seam, same pattern as
+   * `now`): supplies each candidate id, including collision retries.
+   * Ignored when an explicit `runId` is given (explicit ids never retry).
+   */
+  runIdGenerator?: () => string;
 }
 
 function parseRunRecord(raw: unknown, runDir: string): RunRecord {
@@ -1413,7 +1474,7 @@ function readJsonFile(filePath: string): unknown {
 }
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
-  const runId = options?.runId ?? generateRunId();
+  const runId = options?.runId ?? options?.runIdGenerator?.() ?? generateRunId();
   if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   return runId;
 }
@@ -1463,13 +1524,205 @@ function refuseExistingRunDir(runDir: string): never {
   return fail("already_exists", `run already exists: ${runDir}`);
 }
 
+/**
+ * Creator marker for mid-create orphans (#308): written into the fresh
+ * run dir immediately after mkdir and removed once `run.json` publishes
+ * (the run is then discoverable and no longer an orphan). A SIGKILLed
+ * creator leaves `{pid}:{hex}` behind, letting a later reap prove the
+ * creator dead instead of guessing from age alone.
+ */
+const CREATE_OWNER_FILE = "create-owner";
+const CREATE_ORPHAN_GRACE_MS = 60_000;
+const CREATE_ORPHAN_RECHECK_MS = 100;
+
+function writeCreateOwnerMarker(runDir: string): void {
+  const markerPath = join(runDir, CREATE_OWNER_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      markerPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    writeAllSync(fd, Buffer.from(boardLockToken(), "utf8"));
+    fsyncSync(fd);
+  } catch (error) {
+    if (fd !== undefined) closeSyncGuarded(fd);
+    fail("io", `cannot write create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  closeSyncGuarded(fd);
+}
+
+interface OrphanSnapshot {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  entries: string[];
+  marker: string | null;
+}
+
+/**
+ * Identity+content snapshot of a candidate orphan dir, or null when it
+ * is missing, symlinked, not a directory, unreadable, or its marker is
+ * present-but-unreadable/symlinked — all never-reapable states.
+ */
+function orphanSnapshot(runDir: string): OrphanSnapshot | null {
+  let stats;
+  try {
+    stats = lstatSync(runDir);
+  } catch {
+    return null;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return null;
+  let entries: string[];
+  try {
+    entries = readdirSync(runDir).sort();
+  } catch {
+    return null;
+  }
+  let marker: string | null = null;
+  if (entries.includes(CREATE_OWNER_FILE)) {
+    try {
+      marker = readTextNoFollow(join(runDir, CREATE_OWNER_FILE));
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") marker = null;
+      else return null;
+    }
+  }
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker };
+}
+
+/**
+ * An orphan holds only createRun's own initialization files and never a
+ * published `run.json`; anything else (operator files, a live run) is
+ * not reapable.
+ */
+function orphanEntriesReapable(entries: readonly string[]): boolean {
+  return entries.every(
+    (name) =>
+      name !== "run.json" &&
+      (name === "board.jsonl" ||
+        name === "members.json" ||
+        name === CREATE_OWNER_FILE ||
+        name === "board.jsonl.lock" ||
+        name.startsWith("board.jsonl.quarantine-") ||
+        /\.tmp-[0-9]+-[0-9a-f]+$/.test(name)),
+  );
+}
+
+/**
+ * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
+ * no `run.json`, only initialization files, AND either a creator marker
+ * whose pid is proven dead (`kill(pid, 0)` ESRCH — a live pid, including
+ * our own, is never reaped) or (legacy/malformed-marker dirs) the dir
+ * aged past {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck.
+ * Race-safe like stale-lock reclaim (#224): the dir is renamed aside and
+ * re-verified before deletion; on mismatch it is renamed back (or, when
+ * the path was reoccupied meanwhile, the moved copy is dropped — the
+ * bounded residual is a spurious io for a creator paused across the
+ * whole window, never split-brain: unpublished dirs hold no posts).
+ * Caller must have containment-verified `runDir` already.
+ */
+function tryReapOrphanRunDir(runDir: string): boolean {
+  const snap1 = orphanSnapshot(runDir);
+  if (snap1 === null || !orphanEntriesReapable(snap1.entries)) return false;
+  const markerPid = snap1.marker === null ? null : parseLockTokenPid(snap1.marker);
+  let markerToken: string | null = null;
+  if (markerPid !== null) {
+    if (markerPid === process.pid) return false;
+    if (!isPidProvenDead(markerPid)) {
+      // A live creator owns this dir — age never overrides pid proof.
+      return false;
+    }
+    markerToken = snap1.marker;
+  } else {
+    if (Date.now() - snap1.mtimeMs < CREATE_ORPHAN_GRACE_MS) return false;
+    spinBoardLockWait(CREATE_ORPHAN_RECHECK_MS);
+    const snap2 = orphanSnapshot(runDir);
+    if (
+      snap2 === null ||
+      snap2.dev !== snap1.dev ||
+      snap2.ino !== snap1.ino ||
+      snap2.mtimeMs !== snap1.mtimeMs ||
+      snap2.entries.join("\n") !== snap1.entries.join("\n") ||
+      snap2.marker !== snap1.marker
+    ) {
+      return false;
+    }
+  }
+  const trashPath = `${runDir}.orphan-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(runDir, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reap orphan run dir ${runDir}: ${errorMessage(error)}`);
+  }
+  const moved = orphanSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    orphanEntriesReapable(moved.entries) &&
+    moved.entries.join("\n") === snap1.entries.join("\n") &&
+    (markerToken === null || moved.marker === markerToken);
+  if (matches) {
+    try {
+      rmSync(trashPath, { recursive: true, force: true });
+    } catch (error) {
+      fail("io", `cannot remove reaped orphan run dir ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // Contents changed under us (a creator resumed): restore the pathname
+  // when free; when a fresh dir already reoccupies it, drop our copy.
+  try {
+    renameSync(trashPath, runDir);
+  } catch {
+    try {
+      rmSync(trashPath, { recursive: true, force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot restore orphan run dir ${runDir} after reap mismatch; removing moved copy failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+  }
+  return false;
+}
+
+/**
+ * Reap a proven mid-create orphan for a contained run dir (#308):
+ * returns true iff an orphan (no `run.json`, initialization files only,
+ * creator proven dead or aged+stable) was removed. Published runs,
+ * live creators' dirs, symlinks, and dirs holding unknown files return
+ * false untouched. After a reap, `createRun` with the same id succeeds
+ * instead of failing `already_exists` forever.
+ */
+export function reapOrphanRunDir(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return tryReapOrphanRunDir(dir);
+}
+
 function mkdirRunDir(runDir: string): void {
   try {
     mkdirSync(runDir, { mode: DIR_MODE });
     chmodDirOwnerOnly(runDir);
   } catch (error) {
     if (error instanceof RunError) throw error;
-    if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
+    if (errorCode(error) === "EEXIST") {
+      // #308: a proven mid-create orphan does not brick the runId —
+      // reap it and retry the mkdir once; anything else refuses as before.
+      if (tryReapOrphanRunDir(runDir)) {
+        try {
+          mkdirSync(runDir, { mode: DIR_MODE });
+          chmodDirOwnerOnly(runDir);
+          return;
+        } catch (retryError) {
+          if (retryError instanceof RunError) throw retryError;
+          if (errorCode(retryError) === "EEXIST") refuseExistingRunDir(runDir);
+          fail("io", `cannot create run dir ${runDir}: ${errorMessage(retryError)}`);
+        }
+      }
+      refuseExistingRunDir(runDir);
+    }
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
 }
@@ -1524,26 +1777,56 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   return withGitDeadline(() => createRunInner(projectDir, options));
 }
 
+/** Bounded generated-id attempts (#311): a collision retries with a fresh id. */
+const GENERATED_RUN_ID_ATTEMPTS = 5;
+
 function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
-  const runId = resolveCreateRunId(options);
   validateGoalOption(options);
   const createdAt = resolveCreatedAt(options);
+  // #311: only GENERATED ids retry — an explicit caller-chosen runId that
+  // collides must surface already_exists unchanged (never silently mint a
+  // different run than the caller asked for).
+  const attempts = options?.runId !== undefined ? 1 : GENERATED_RUN_ID_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const runId = resolveCreateRunId(options);
+    try {
+      return createRunAttempt(canonicalProject, runId, createdAt, options);
+    } catch (error) {
+      if (
+        attempt + 1 < attempts &&
+        error instanceof RunError &&
+        error.code === "already_exists"
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return fail("io", "createRun exhausted generated run id attempts");
+}
 
+function createRunAttempt(
+  canonicalProject: string,
+  runId: string,
+  createdAt: string,
+  options?: CreateRunOptions,
+): RunHandle {
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(canonicalProject);
   const projectStore = join(base, "opencode", "teamwork", key);
   const runDir = join(projectStore, runId);
   assertInside(base, runDir, "runDir");
   ensureDirectoryWithin(base, projectStore);
-  // Dual-key existence (#183 stores): a runId already present under the
-  // legacy v1 key (linked checkout created it before the v2 key existed)
-  // must refuse as already_exists instead of shadowing it with a fresh v2
-  // run. The v2 dir itself keeps the mkdir EEXIST path below.
+  // Dual-key existence (#183 stores): a runId already present under a
+  // legacy key must refuse as already_exists instead of shadowing it with
+  // a fresh write-key run — unless that dir is a proven mid-create
+  // orphan (#308), which is reaped first. The write-key dir itself keeps
+  // the mkdir EEXIST path below.
   for (const storeKey of projectStoreKeys(canonicalProject)) {
     const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
     if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
-      refuseExistingRunDir(dualKeyDir);
+      if (!tryReapOrphanRunDir(dualKeyDir)) refuseExistingRunDir(dualKeyDir);
     }
   }
 
@@ -1554,11 +1837,18 @@ function createRunInner(projectDir: string, options?: CreateRunOptions): RunHand
   // touched: it was not created by us. (A SIGKILL cannot run cleanup at
   // all; #446: run.json publishes LAST, after the pin survey, so a killed
   // create leaves an unpublished dir that surfaces as a corrupt
-  // `not_found` entry via listRunsDetailed — never a healthy run.)
+  // `not_found` entry via listRunsDetailed — never a healthy run. Such
+  // orphans carry the create-owner marker (#308) and are reaped by
+  // reapOrphanRunDir / a later createRun once proven dead; until then
+  // they surface as corrupt entries via listRunsDetailed.)
   let createdByUs = false;
   try {
     mkdirRunDir(runDir);
     createdByUs = true;
+    // #308+#446 combined: owner marker first (orphan reaping evidence),
+    // board/members init WITHOUT run.json, survey, then the single
+    // atomic publish last; the marker drops only after publish.
+    writeCreateOwnerMarker(runDir);
     initializeRunDir(runDir, base, record.createdAt);
     // Tier 3B (#186): survey HEAD/branch/dirty BEFORE publishing run.json.
     // surveyRunHead itself swallows the not-a-repo case (returns null:
@@ -1574,6 +1864,8 @@ function createRunInner(projectDir: string, options?: CreateRunOptions): RunHand
       if (survey.dirty !== undefined) record.dirty = survey.dirty;
     }
     writeJsonAtomic(join(runDir, "run.json"), record);
+    // run.json is published: no longer an orphan, drop the marker.
+    rmSync(join(runDir, CREATE_OWNER_FILE), { force: true });
   } catch (error) {
     if (createdByUs) {
       try {
@@ -1745,16 +2037,37 @@ export interface RunListing {
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  // Tier 3B dual-read (#183): enumerate the v2 store first, then the legacy
-  // v1 store when its key differs (identical keys are enumerated once).
-  // Collision rule (deterministic): when the same runId exists in both
-  // stores, the v2 entry wins and the v1 copy surfaces as a corrupt entry
-  // with code "duplicate_store" — never silently dropped, never double-
-  // listed as a run.
+  // Dual-read (#183, widened #310): enumerate the wide write-key store
+  // first, then the legacy v2/v1 stores (identical keys enumerated once).
+  // Collision rule (deterministic): when the same runId exists in several
+  // stores, the write-key entry wins and later copies surface as corrupt
+  // entries with code "duplicate_store" — never silently dropped, never
+  // double-listed as a run. A loaded record whose projectDir does not key
+  // back to its store segment surfaces as "project_mismatch" (#310).
   const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
   const corrupt: CorruptRun[] = [];
   const seenRunIds = new Set<string>();
+  // #310 defense in depth: a loaded record whose `projectDir` does not key
+  // back to the store segment it was found under is a foreign/planted run
+  // sharing this store — surface it as corrupt instead of listing it as
+  // this project's. Key computation for the record's project is cached;
+  // a record project whose git probe now fails (broken repo) skips the
+  // check (null) rather than hiding an otherwise-loadable run.
+  const recordKeyCache = new Map<string, string[] | null>();
+  const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
+    const cached = recordKeyCache.get(recordProjectDir);
+    if (cached !== undefined) return cached;
+    let computed: string[] | null;
+    try {
+      computed = projectStoreKeys(recordProjectDir);
+    } catch (error) {
+      if (error instanceof RunError) computed = null;
+      else throw error;
+    }
+    recordKeyCache.set(recordProjectDir, computed);
+    return computed;
+  };
   for (let storeIndex = 0; storeIndex < keys.length; storeIndex += 1) {
     const key = keys[storeIndex] as string;
     const projectStore = join(base, "opencode", "teamwork", key);
@@ -1774,7 +2087,7 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
           runDir: candidate,
           runId: entry.name,
           code: "duplicate_store",
-          error: `duplicate runId in legacy v1 store (${boundedEcho(candidate)}); v2 entry wins`,
+          error: `duplicate runId in legacy store (${boundedEcho(candidate)}); write-key entry wins`,
         });
         continue;
       }
@@ -1790,7 +2103,18 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
       }
       if (!entry.isDirectory()) continue;
       try {
-        runs.push(loadRun(candidate, options));
+        const handle = loadRun(candidate, options);
+        const recordKeys = storeKeysForRecord(handle.projectDir);
+        if (recordKeys !== null && !recordKeys.includes(key)) {
+          corrupt.push({
+            runDir: candidate,
+            runId: entry.name,
+            code: "project_mismatch",
+            error: `run record projectDir does not match its store key (${boundedEcho(candidate)})`,
+          });
+          continue;
+        }
+        runs.push(handle);
       } catch (error) {
         // Per-entry isolation (#172): any RunError loading this one run
         // (invalid_json, not_found, symlink run.json, containment, io)
@@ -2081,6 +2405,11 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   // #226/#228: an unlocked reader can observe a partially written append.
   // Ignore ONLY an invalid unterminated final line (the torn tail); any
   // newline-terminated invalid line still fails closed exactly as before.
+  // #313: that tolerance needs at least one valid message before the tail —
+  // a garbage-only unterminated board is corruption, not a healthy empty
+  // board, and read-only observers (status/monitor) must fail closed on it
+  // instead of reporting messages=0. Writers heal it via repairBoard (#306),
+  // which quarantines the dropped line.
   const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
@@ -2094,6 +2423,7 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
     } catch (error) {
       if (
         isUnterminatedFinalLine &&
+        messages.length > 0 &&
         error instanceof RunError &&
         error.code === "invalid_board_message"
       ) {
@@ -2209,6 +2539,20 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   const channel =
     input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
+  // #312: kind "done" is a structured completion signal, not a free-form
+  // label — core refuses shapeless done posts so direct core callers
+  // cannot forge the [done] completion shape stall/monitor logic trusts.
+  // doneMessage() always produces this shape; hand-built done inputs must
+  // carry the "[done]" text prefix and a coordinator mention (explicit
+  // or @coordinator in text, already collected above).
+  if (kind === "done") {
+    if (!input.text.startsWith("[done]")) {
+      fail("invalid_board_message", "done message text must start with [done]");
+    }
+    if (!mentions.includes("coordinator")) {
+      fail("invalid_board_message", "done message must mention coordinator");
+    }
+  }
   return { from, text: input.text, kind, mentions, channel, channels };
 }
 
@@ -2971,6 +3315,19 @@ function appendMessageToBoard(
   }
 }
 
+/**
+ * System board authors exempt from the registry check (#312): the
+ * plugin-internal posts that must land even when no member record exists
+ * for the name — coordinator briefs/notices (also a registered record)
+ * and `monitor` alert/quota posts from `monitor_wait` (the monitor
+ * member may be registered under a shard name, or not at all on legacy
+ * runs). Name-based trust, like coordinator posts always were; every
+ * other author must be a live registered member. The plugin's
+ * identity/standing-role gates still govern WHO may use these names
+ * through the tool surface.
+ */
+const SYSTEM_BOARD_AUTHORS: ReadonlySet<string> = new Set(["coordinator", "monitor"]);
+
 function appendUnderLock(
   boardPath: string,
   validated: ValidatedBoardInput,
@@ -2982,11 +3339,27 @@ function appendUnderLock(
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
+  // #312: registry enforcement at the core seam, under the same lock as
+  // registry mutations (so a kill cannot race the check). Unregistered
+  // authors and killed members never mint board records through core;
+  // a corrupt members.json fails closed via the loader (repairMembers
+  // is the recovery surface, #307). System authors pass by name (above).
+  if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
+    const registry = loadMembersUnlocked(dirname(boardPath));
+    const author = registry.members.find((member) => member.name === validated.from);
+    if (author === undefined) {
+      fail("invalid_board_message", `unregistered board author: ${validated.from}`);
+    }
+    if (author.state === "killed") {
+      fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
+    }
+  }
   // #306: appendable must imply readable. The tail-only allocation below
   // cannot see mid-board corruption (a garbage/dup-seq line), so validate
   // the WHOLE board first — same parser and fail-closed semantics as
-  // readBoard (the unterminated torn tail still heals via the tail path
-  // below). This reintroduces an O(n) parse under the lock, deliberately:
+  // readBoard (the unterminated torn tail after valid lines still heals
+  // via the tail path below; a garbage-only board fails here per #313 and
+  // is healed only via repairBoard). This reintroduces an O(n) parse under the lock, deliberately:
   // extending a board no member can read or wake from is worse than the
   // parse cost. Corrupt boards are healed explicitly via repairBoard.
   let content: string;
@@ -3027,7 +3400,11 @@ function appendUnderLock(
  * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
  * so a missing board fails closed instead of silently restarting seq at
  * 1) and validates `run.json` via {@link loadRun} first (#230): board
- * appends only ever land in a real, published run.
+ * appends only ever land in a real, published run. Core also enforces
+ * the member registry (#312): the author must be a live registered
+ * member (system authors `coordinator`/`monitor` excepted), a corrupt
+ * `members.json` fails closed, and `kind: "done"` requires the `[done]`
+ * shape (see `validateBoardInput`).
  */
 export function appendBoardMessage(
   runDir: string,
@@ -3159,6 +3536,82 @@ export function repairBoard(runDir: string, options?: StoreOptions): BoardRepair
   } finally {
     releaseBoardLock(lock, lockPath);
   }
+}
+
+/** Operator-supplied replacement fields for {@link repairRun} (#307). */
+export interface RunRepairInput {
+  /** The project the run belongs to (record `projectDir`, canonicalized on write). */
+  projectDir: string;
+  /** Replacement `createdAt` (Date or ISO string); defaults to now. */
+  createdAt?: Date | string;
+  /** Replacement `goal?` (capped like `createRun`'s). */
+  goal?: string;
+}
+
+/** Outcome of {@link repairRun}: whether a record was rebuilt, and where the corrupt bytes were quarantined. */
+export interface RunRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `run.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt `run.json` (#307, the repairBoard-pattern surface for the
+ * run record): under the board lock, quarantine the corrupt bytes
+ * verbatim to a sibling `run.json.quarantine-<pid>-<rand>.log` written
+ * atomically BEFORE the replacement, then publish a rebuilt record
+ * (`runId` from the directory segment, `projectDir`/`createdAt`/`goal`
+ * from the operator input — the original values are unrecoverable from
+ * corrupt bytes, which is exactly why they are quarantined, not edited).
+ * A healthy record is left untouched (`restored: false`). A MISSING
+ * `run.json` fails `not_found`: that is a mid-create orphan (#308),
+ * adopted by {@link reapOrphanRunDir} + `createRun`, not by inventing a
+ * record here. Symlink/io corruption fails closed without quarantining.
+ * Repair the run before {@link repairMembers} (which gates on loadRun).
+ */
+export function repairRun(
+  runDir: string,
+  input: RunRepairInput,
+  options?: StoreOptions,
+): RunRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  if (typeof input !== "object" || input === null) {
+    fail("invalid_input", "repairRun input must be an object with a projectDir");
+  }
+  if (typeof input.projectDir !== "string" || input.projectDir.trim() === "") {
+    fail("invalid_input", "repairRun projectDir must be a non-empty string");
+  }
+  const canonicalProject = canonicalIfExists(resolve(input.projectDir));
+  if (input.goal !== undefined) validateGoalOption({ goal: input.goal });
+  const createdAt =
+    input.createdAt === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: input.createdAt });
+  const runPath = join(dir, "run.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    try {
+      parseRunRecord(readJsonFile(runPath), dir);
+      return { restored: false, quarantinePath: null };
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail(
+          "not_found",
+          `run.json missing in ${dir}; use reapOrphanRunDir/createRun for mid-create orphans (#308)`,
+        );
+      }
+      if (!(error instanceof RunError && error.code === "invalid_json")) throw error;
+    }
+    const raw = readTextNoFollow(runPath);
+    const quarantinePath = `${runPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeTextAtomic(quarantinePath, raw);
+    assertBoardLockOwned(lock, lockPath);
+    const rebuilt: RunRecord = {
+      runId: resolve(dir).split(sep).at(-1) as string,
+      projectDir: canonicalProject,
+      createdAt,
+    };
+    if (input.goal !== undefined) rebuilt.goal = input.goal;
+    writeJsonAtomic(runPath, rebuilt);
+    return { restored: true, quarantinePath };
+  });
 }
 
 /**
@@ -3917,6 +4370,70 @@ function registryWakeFor(
 export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
   const dir = assertContainedRunDir(runDir, options);
   return loadMembersUnlocked(dir);
+}
+
+/** Outcome of {@link repairMembers}: whether the registry was restored, and where corrupt bytes were quarantined. */
+export interface MembersRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `members.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt or missing `members.json` (#307, the repairBoard-pattern
+ * surface for the registry): under the board lock (same serialization as
+ * every registry mutation), quarantine corrupt bytes verbatim to a
+ * sibling `members.json.quarantine-<pid>-<rand>.log` written atomically
+ * BEFORE the replacement, then publish the initial registry
+ * (coordinator + `main` channel, as `createRun` writes) so member
+ * lifecycle works again without blind `rm` silently downgrading to an
+ * empty registry. Quarantined bindings can be merged back by hand from
+ * the quarantine file. A missing file restores the initial registry
+ * with no quarantine; a healthy file is left untouched
+ * (`restored: false`). Symlink/io corruption fails closed. Gates on
+ * {@link loadRun} first — repair a corrupt `run.json` via
+ * {@link repairRun} before repairing members.
+ */
+export function repairMembers(runDir: string, options?: MembersOptions): MembersRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  const record = loadRun(dir, options);
+  const membersPath = membersFilePath(dir);
+  return withBoardLock(dir, (lock, lockPath) => {
+    // Missing is indistinguishable from healthy-empty via the loader
+    // (legacy compat), so probe existence explicitly: a missing file
+    // restores the initial registry below with no quarantine.
+    let present = true;
+    try {
+      lstatSync(membersPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") present = false;
+      else fail("io", `cannot inspect ${membersPath}: ${errorMessage(error)}`);
+    }
+    let raw: string | null = null;
+    if (present) {
+      try {
+        loadMembersUnlocked(dir);
+        return { restored: false, quarantinePath: null };
+      } catch (error) {
+        if (
+          error instanceof RunError &&
+          (error.code === "invalid_json" || error.code === "invalid_member")
+        ) {
+          raw = readTextNoFollow(membersPath);
+        } else {
+          throw error;
+        }
+      }
+    }
+    let quarantinePath: string | null = null;
+    if (raw !== null) {
+      quarantinePath = `${membersPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+      writeTextAtomic(quarantinePath, raw);
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(membersPath, initialMembersFile(record.createdAt));
+    return { restored: true, quarantinePath };
+  });
 }
 
 /** Members in file (insertion) order. */
