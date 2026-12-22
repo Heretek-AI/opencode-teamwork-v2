@@ -25,18 +25,34 @@
  * §4.1 wake rule (messages waking that member: @all/@exact/@`prefix-N`, own
  * posts excluded) — audit F5 fixed the earlier author-filter drift. The
  * normalized BoardMessage carries `mentions` for the CLI-side wake filter.
- * No shell interpolation anywhere: version probes use execFileSync with an argv array.
+ * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isValidRunId } from "../core/index.js";
+import { isValidRunId, VERSION } from "../core/index.js";
+
+/** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
+export const PACKAGE_VERSION = VERSION;
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
   "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name]>";
+
+/** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
+export const HELP_LINES: readonly string[] = [
+  USAGE,
+  "Commands:",
+  "  doctor                                  versions, config and plugin diagnostics (always exits 0; problems are WARN lines)",
+  "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete); exit 1 if any run is corrupt or its board is unreadable/missing",
+  "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
+  "  board <runId> [--since N] [--member name] [--project <dir>]   print board messages as #seq from: text",
+  "  --help, -h                              show this help (exit 0)",
+  "  --version                               print the package version (exit 0)",
+  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; duplicate single-value flags are rejected.",
+];
 
 export interface ExperimentalConfig {
   todo: boolean | "unknown";
@@ -79,43 +95,228 @@ export interface DoctorInfo {
   experimental: ExperimentalConfig;
   pluginPath?: string;
   pluginFound?: boolean;
+  /** Discriminated probe result when available (drives the opencode WARN line). */
+  opencodeProbe?: VersionProbeResult;
+  /** Project-level opencode.json (README setup location), when a project dir is known. */
+  projectConfigPath?: string;
+  projectConfigFound?: boolean;
+  projectConfigError?: string | null;
+  /** Every plugin location searched, in order (debuggability for #142). */
+  pluginLocations?: readonly string[];
+  /** Why a found plugin candidate was rejected (empty file / directory), if any. */
+  pluginInvalidReason?: string;
+  /** process.cwd() failure message (deleted cwd, #145); project checks degrade to WARN. */
+  cwdError?: string | null;
+}
+
+/**
+ * Discriminated version-probe outcome (#143/#151/#152): a missing binary, a
+ * broken/rate-limited binary, a hang, a signal death and output that fails to parse
+ * must never collapse into one another (or into a false "ok").
+ */
+export type VersionProbeResult =
+  | { status: "ok"; version: string }
+  | { status: "not_found" }
+  | { status: "failed"; exitCode: number | null; stderrFirstLine: string }
+  | { status: "timeout" }
+  | { status: "signal"; signal: string }
+  | { status: "unparsed"; output: string };
+
+const SEMVERISH = /\d+\.\d+\.\d+/;
+
+function firstLine(text: string): string {
+  return text.split("\n")[0]?.trim() ?? "";
+}
+
+/** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
+export function normalizeProbeResult(raw: unknown): VersionProbeResult {
+  if (typeof raw === "object" && raw !== null && "status" in raw) {
+    const rec = raw as Record<string, unknown>;
+    if (rec["status"] === "ok" && typeof rec["version"] === "string") {
+      return { status: "ok", version: rec["version"] };
+    }
+    if (rec["status"] === "not_found") return { status: "not_found" };
+    if (rec["status"] === "failed") {
+      return {
+        status: "failed",
+        exitCode: typeof rec["exitCode"] === "number" ? rec["exitCode"] : null,
+        stderrFirstLine: typeof rec["stderrFirstLine"] === "string" ? rec["stderrFirstLine"] : "",
+      };
+    }
+    if (rec["status"] === "timeout") return { status: "timeout" };
+    if (rec["status"] === "signal" && typeof rec["signal"] === "string") {
+      return { status: "signal", signal: rec["signal"] };
+    }
+    if (rec["status"] === "unparsed") {
+      return { status: "unparsed", output: typeof rec["output"] === "string" ? rec["output"] : "" };
+    }
+    return { status: "unparsed", output: "" };
+  }
+  if (typeof raw === "string") {
+    const line = firstLine(raw);
+    if (line === "" || line === "not found") return { status: "not_found" };
+    return SEMVERISH.test(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  }
+  return { status: "unparsed", output: "" };
+}
+
+function probeDisplayLine(probe: VersionProbeResult): string {
+  switch (probe.status) {
+    case "ok":
+      return `opencode: ${probe.version}`;
+    case "not_found":
+      return "opencode: not found";
+    case "failed":
+      return `opencode: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${probe.stderrFirstLine}` : ""}`;
+    case "timeout":
+      return "opencode: timeout (version probe exceeded its time budget)";
+    case "signal":
+      return `opencode: terminated by signal ${probe.signal}`;
+    case "unparsed":
+      return `opencode: unparsed version output: ${probe.output !== "" ? probe.output : "(empty)"}`;
+  }
 }
 
 export function doctorLines(info: DoctorInfo): string[] {
   const lines = [
-    `opencode: ${info.opencode}`,
+    info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${info.opencode}`,
     `bun: ${info.bun}`,
     `node: ${info.node}`,
     `config: ${info.configPath} (${info.configFound ? "found" : "not found"})`,
   ];
+  if (info.projectConfigPath !== undefined) {
+    lines.push(
+      `project config: ${info.projectConfigPath} (${info.projectConfigFound === true ? "found" : "not found"})`,
+    );
+  }
   lines.push(
-    ...(info.configError !== null ? [`config error: ${info.configError}`] : []),
+    ...(info.configError !== null && info.configError !== undefined
+      ? [`config error: ${info.configError}`]
+      : []),
+    ...(info.projectConfigError !== null && info.projectConfigError !== undefined
+      ? [`project config error: ${info.projectConfigError}`]
+      : []),
     `experimental.todo: ${String(info.experimental.todo)}`,
     `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
   );
+  const searched = info.pluginLocations !== undefined && info.pluginLocations.length > 0 ? info.pluginLocations : undefined;
   if (info.pluginPath !== undefined) {
-    lines.push(`plugin: ${info.pluginPath} (${info.pluginFound === true ? "found" : "not found"})`);
+    if (info.pluginFound === true) {
+      lines.push(`plugin: ${info.pluginPath} (found)`);
+    } else if (info.pluginInvalidReason !== undefined) {
+      lines.push(`plugin: ${info.pluginPath} (invalid: ${info.pluginInvalidReason})`);
+    } else {
+      lines.push(`plugin: ${info.pluginPath} (not found)`);
+    }
+  } else if (searched !== undefined) {
+    lines.push("plugin: none found in the searched locations");
+  }
+  if (searched !== undefined) {
+    lines.push(`plugin searched: ${searched.join("; ")}`);
   }
   // doctor never fails the process (§11: diagnostics only); problems are WARN lines.
-  if (info.opencode === "not found") {
+  if (info.cwdError !== null && info.cwdError !== undefined && info.cwdError !== "") {
+    lines.push(
+      `WARN: cannot determine current working directory: ${info.cwdError} (project config and plugin checks degraded; doctor still exits 0)`,
+    );
+  }
+  const probe = info.opencodeProbe;
+  if (probe !== undefined) {
+    if (probe.status === "not_found") {
+      lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
+    } else if (probe.status === "failed") {
+      lines.push(
+        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${probe.stderrFirstLine}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
+      );
+    } else if (probe.status === "timeout") {
+      lines.push("WARN: opencode --version timed out (binary present but hung; doctor still exits 0)");
+    } else if (probe.status === "signal") {
+      lines.push(`WARN: opencode --version terminated by signal ${probe.signal} (doctor still exits 0)`);
+    } else if (probe.status === "unparsed") {
+      lines.push(
+        `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? probe.output : "(empty)"} (doctor still exits 0)`,
+      );
+    }
+  } else if (info.opencode === "not found") {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
-  if (!info.configFound) {
-    lines.push("WARN: opencode config not found (experimental values unknown; doctor still exits 0)");
+  if (info.configError !== null && info.configError !== undefined) {
+    lines.push(`WARN: opencode config error at ${info.configPath}: ${info.configError} (doctor still exits 0)`);
   }
-  if (info.pluginPath !== undefined && info.pluginFound !== true) {
-    lines.push("WARN: plugin entry not found (doctor still exits 0)");
+  if (info.projectConfigError !== null && info.projectConfigError !== undefined && info.projectConfigPath !== undefined) {
+    lines.push(
+      `WARN: project opencode config error at ${info.projectConfigPath}: ${info.projectConfigError} (doctor still exits 0)`,
+    );
+  }
+  const anyConfigFound = info.configFound || info.projectConfigFound === true;
+  if (!anyConfigFound) {
+    const where =
+      info.projectConfigPath !== undefined ? ` (searched ${info.configPath} and ${info.projectConfigPath})` : "";
+    lines.push(`WARN: opencode config not found${where} (experimental values unknown; doctor still exits 0)`);
+  } else {
+    if (info.experimental.todo !== true) {
+      lines.push(
+        `WARN: experimental.todo is ${String(info.experimental.todo)} (expected true per README setup; doctor still exits 0)`,
+      );
+    }
+    if (info.experimental.subagentDepth !== 2) {
+      lines.push(
+        `WARN: experimental.subagent_depth is ${String(info.experimental.subagentDepth)} (expected 2 per README setup; doctor still exits 0)`,
+      );
+    }
+  }
+  if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
+    lines.push(
+      `WARN: plugin at ${info.pluginPath} is invalid: ${info.pluginInvalidReason} (doctor still exits 0)`,
+    );
+  } else if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
+    lines.push(
+      `WARN: plugin entry not found${searched !== undefined ? ` (searched: ${searched.join("; ")})` : ""} (doctor still exits 0)`,
+    );
   }
   return lines;
 }
 
-/** Default version probe: execFile argv array + timeout, never a shell string. */
-export function defaultVersionProbe(command: string, args: readonly string[]): string {
+/**
+ * Default version probe: spawnSync argv array + timeout with SIGKILL escalation
+ * (SIGTERM alone never bounds a SIGTERM-ignoring child, #152), never a shell
+ * string. Non-zero exit is `failed` even when stdout printed a version (#143).
+ */
+export function defaultVersionProbe(
+  command: string,
+  args: readonly string[],
+  timeoutMs = 5000,
+): VersionProbeResult {
   try {
-    const out = execFileSync(command, [...args], { timeout: 5000, encoding: "utf8" });
-    return out.trim().split("\n")[0]?.trim() ?? "not found";
-  } catch {
-    return "not found";
+    const result = spawnSync(command, [...args], {
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+    });
+    const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    // Order matters: a timed-out probe also carries a kill signal.
+    if (errCode === "ETIMEDOUT") return { status: "timeout" };
+    if (errCode === "ENOENT") return { status: "not_found" };
+    if (result.signal !== null && result.signal !== undefined) {
+      return { status: "signal", signal: result.signal };
+    }
+    if (result.error !== undefined) {
+      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(String(result.error.message)) };
+    }
+    if (result.status !== 0) {
+      return {
+        status: "failed",
+        exitCode: result.status,
+        stderrFirstLine: firstLine(typeof result.stderr === "string" ? result.stderr : ""),
+      };
+    }
+    const line = firstLine(typeof result.stdout === "string" ? result.stdout : "");
+    return SEMVERISH.test(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.includes("ENOENT")
+      ? { status: "not_found" }
+      : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
   }
 }
 
@@ -125,11 +326,16 @@ export interface CliIO {
   stderr?: (line: string) => void;
   projectDir?: string;
   env?: EnvMap;
-  probeVersion?: (command: string, args: readonly string[]) => string;
+  /** Legacy string returns are normalized (semver-ish => ok, "not found" => not_found). */
+  probeVersion?: (command: string, args: readonly string[]) => VersionProbeResult | string;
   bunVersion?: string;
   nodeVersion?: string;
   configPath?: string;
+  /** Project opencode.json override; defaults to <projectDir>/opencode.json. */
+  projectConfigPath?: string;
   pluginPath?: string;
+  /** process.cwd() failure carried from resolveIO (deleted cwd, #145). */
+  cwdError?: string;
   core?: Partial<CoreSeam>;
 }
 
@@ -151,10 +357,21 @@ export interface ReadBoardInput {
   member?: string;
 }
 
+/** Board-lock status for one run dir (Tier 1A core contract, normalized defensively). */
+export interface BoardLockStatus {
+  state: "none" | "live" | "stale" | "unknown";
+  lockPath: string;
+  ownerPid: number | null;
+}
+
 /** Team 1 core contract as assumed by this CLI (see header). Returns are normalized defensively. */
 export interface CoreSeam {
   createRun: (input: CreateRunInput) => unknown;
   listRuns: (input: ListRunsInput) => unknown;
+  /** Tier 1A: { runs, corrupt } listing; preferred by status when the core provides it. */
+  listRunsDetailed?: (input: ListRunsInput) => unknown;
+  /** Tier 1A: board lock liveness for one run dir (#189 status surface). */
+  boardLockStatus?: (runDir: string, input: { projectDir: string; env: EnvMap }) => unknown;
   readBoard: (runId: string, input: ReadBoardInput) => unknown;
   appendBoardMessage?: (
     runId: string,
@@ -175,6 +392,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     return {
       createRun: injected["createRun"] as CoreSeam["createRun"],
       listRuns: injected["listRuns"] as CoreSeam["listRuns"],
+      ...(typeof injected["listRunsDetailed"] === "function"
+        ? { listRunsDetailed: injected["listRunsDetailed"] as CoreSeam["listRunsDetailed"] }
+        : {}),
+      ...(typeof injected["boardLockStatus"] === "function"
+        ? { boardLockStatus: injected["boardLockStatus"] as CoreSeam["boardLockStatus"] }
+        : {}),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
   }
@@ -204,27 +427,57 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     runId: string,
     options?: StoreOptions,
   ) => string;
+  // Tier 1A contract (listRunsDetailed/boardLockStatus): wired when the core
+  // module provides them; absent pre-integration, status uses the legacy path.
+  const listRunsDetailedT =
+    typeof mod["listRunsDetailed"] === "function"
+      ? (mod["listRunsDetailed"] as (projectDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const boardLockStatusT =
+    typeof mod["boardLockStatus"] === "function"
+      ? (mod["boardLockStatus"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
+    if (!Array.isArray(rawRuns)) return rawRuns;
+    // Team 1 RunHandle has no message count; enrich for `status` via readBoard length.
+    return rawRuns.map((handle) => {
+      const rec = asRecord(handle);
+      const runDir = rec === null ? undefined : pickString(rec, ["runDir", "path", "dir"]);
+      let messageCount: number | undefined;
+      if (runDir !== undefined) {
+        try {
+          const messages = readBoardT(runDir, 0, opts);
+          messageCount = Array.isArray(messages) ? messages.length : undefined;
+        } catch {
+          // Per-run isolation: an unreadable board degrades its own count only.
+          messageCount = undefined;
+        }
+      }
+      return rec === null ? { messageCount } : { ...rec, messageCount };
+    });
+  };
   return {
     createRun: (input) => createRunT(input.projectDir, { goal: input.goal, ...storeOpts(input.env) }),
+    ...(listRunsDetailedT !== undefined
+      ? {
+          listRunsDetailed: (input: ListRunsInput) => {
+            const opts = storeOpts(input.env);
+            const raw = listRunsDetailedT(input.projectDir, opts);
+            const detailed = asRecord(raw);
+            if (detailed === null) return raw;
+            return { ...detailed, runs: enrichRuns(detailed["runs"], opts) };
+          },
+        }
+      : {}),
+    ...(boardLockStatusT !== undefined
+      ? {
+          boardLockStatus: (runDir: string, input: { projectDir: string; env: EnvMap }) =>
+            boardLockStatusT(runDir, storeOpts(input.env)),
+        }
+      : {}),
     listRuns: (input) => {
       const opts = storeOpts(input.env);
-      const handles = listRunsT(input.projectDir, opts);
-      if (!Array.isArray(handles)) return handles;
-      // Team 1 RunHandle has no message count; enrich for `status` via readBoard length.
-      return handles.map((handle) => {
-        const rec = asRecord(handle);
-        const runDir = rec === null ? undefined : pickString(rec, ["runDir", "path", "dir"]);
-        let messageCount: number | undefined;
-        if (runDir !== undefined) {
-          try {
-            const messages = readBoardT(runDir, 0, opts);
-            messageCount = Array.isArray(messages) ? messages.length : undefined;
-          } catch {
-            messageCount = undefined;
-          }
-        }
-        return rec === null ? { messageCount } : { ...rec, messageCount };
-      });
+      return enrichRuns(listRunsT(input.projectDir, opts), opts);
     },
     readBoard: (runId, input) =>
       readBoardT(
@@ -242,38 +495,154 @@ function bunVersion(): string {
   return fromVersions ?? "not found";
 }
 
+/** process.cwd() throws on a deleted cwd (#145); doctor must degrade, never crash. */
+function safeCwd(): { cwd: string | undefined; cwdError: string | undefined } {
+  try {
+    return { cwd: process.cwd(), cwdError: undefined };
+  } catch (error) {
+    return {
+      cwd: undefined,
+      cwdError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+interface ConfigRead {
+  found: boolean;
+  error: string | null;
+  experimental: ExperimentalConfig;
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function readConfigFile(path: string): ConfigRead {
+  const unknown: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { found: false, error: null, experimental: unknown };
+    return { found: true, error: errorMessageOf(error), experimental: unknown };
+  }
+  if (stat.isDirectory()) return { found: true, error: "config path is a directory", experimental: unknown };
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { found: true, error: "config root is not an object", experimental: unknown };
+    }
+    return { found: true, error: null, experimental: parseExperimentalConfig(parsed) };
+  } catch (error) {
+    return { found: true, error: errorMessageOf(error), experimental: unknown };
+  }
+}
+
+type PluginCheck =
+  | { state: "ok"; path: string }
+  | { state: "missing"; path: string }
+  | { state: "invalid"; path: string; reason: string };
+
+function checkPluginCandidate(path: string): PluginCheck {
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { state: "missing", path };
+    return { state: "invalid", path, reason: errorMessageOf(error) };
+  }
+  if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
+  if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
+  if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
+  return { state: "ok", path };
+}
+
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const env = io.env ?? process.env;
   const configPath = io.configPath ?? opencodeConfigPath(env);
-  const pluginPath = io.pluginPath ?? defaultPluginPath();
-  let configFound = false;
-  let configError: string | null = null;
-  let experimental: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
-  if (existsSync(configPath)) {
-    configFound = true;
-    try {
-      experimental = parseExperimentalConfig(JSON.parse(readFileSync(configPath, "utf8")) as unknown);
-    } catch (error) {
-      configError = error instanceof Error ? error.message : String(error);
+  const cwdResolved = io.projectDir !== undefined ? { cwd: io.projectDir, cwdError: undefined } : safeCwd();
+  const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
+  const projectDir = cwdResolved.cwd;
+
+  const globalConfig = readConfigFile(configPath);
+  const projectConfigPath =
+    io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
+  const projectConfig =
+    projectConfigPath !== undefined
+      ? readConfigFile(projectConfigPath)
+      : { found: false, error: null, experimental: { todo: "unknown", subagentDepth: "unknown" } as ExperimentalConfig };
+  // Project config wins when it parsed (OpenCode merges project over global);
+  // a corrupt project config still WARNs via projectConfigError below.
+  const experimental =
+    projectConfig.found && projectConfig.error === null ? projectConfig.experimental : globalConfig.experimental;
+
+  const probeFn = io.probeVersion ?? defaultVersionProbe;
+  let opencodeProbe: VersionProbeResult;
+  try {
+    opencodeProbe = normalizeProbeResult(probeFn("opencode", ["--version"]));
+  } catch (error) {
+    const message = errorMessageOf(error);
+    opencodeProbe = message.includes("ENOENT")
+      ? { status: "not_found" }
+      : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+  }
+  const opencode =
+    opencodeProbe.status === "ok"
+      ? opencodeProbe.version
+      : opencodeProbe.status === "not_found"
+        ? "not found"
+        : probeDisplayLine(opencodeProbe).slice("opencode: ".length);
+
+  // Plugin locations (#142): the installed locations from README setup —
+  // <project>/.opencode/plugins/teamwork.js, then the global config plugins
+  // dir — not the package's own source tree. An explicitly injected
+  // pluginPath replaces the search list (test seam, legacy behavior).
+  const pluginLocations: string[] =
+    io.pluginPath !== undefined
+      ? [io.pluginPath]
+      : [
+          ...(projectDir !== undefined ? [join(projectDir, ".opencode", "plugins", "teamwork.js")] : []),
+          join(dirname(configPath), "plugins", "teamwork.js"),
+        ];
+  let pluginPath: string | undefined;
+  let pluginFound = false;
+  let pluginInvalidReason: string | undefined;
+  for (const candidate of pluginLocations) {
+    const check = checkPluginCandidate(candidate);
+    if (check.state === "ok") {
+      pluginPath = check.path;
+      pluginFound = true;
+      pluginInvalidReason = undefined;
+      break;
+    }
+    if (check.state === "invalid" && pluginInvalidReason === undefined) {
+      pluginPath = check.path;
+      pluginInvalidReason = check.reason;
     }
   }
-  const probe = io.probeVersion ?? defaultVersionProbe;
-  let opencode = "not found";
-  try {
-    opencode = probe("opencode", ["--version"]);
-  } catch {
-    opencode = "not found";
-  }
+
   return {
     opencode,
+    opencodeProbe,
     bun: io.bunVersion ?? bunVersion(),
     node: io.nodeVersion ?? process.version,
     configPath,
-    configFound,
-    configError,
+    configFound: globalConfig.found,
+    configError: globalConfig.error,
+    ...(projectConfigPath !== undefined
+      ? {
+          projectConfigPath,
+          projectConfigFound: projectConfig.found,
+          projectConfigError: projectConfig.error,
+        }
+      : {}),
     experimental,
-    pluginPath,
-    pluginFound: existsSync(pluginPath),
+    pluginLocations,
+    ...(pluginPath !== undefined ? { pluginPath, pluginFound } : { pluginFound: false }),
+    ...(pluginInvalidReason !== undefined ? { pluginInvalidReason } : {}),
+    cwdError,
   };
 }
 
@@ -295,6 +664,63 @@ export interface RunSummary {
   runId: string;
   createdAt: string;
   messageCount: number | "unknown";
+  /** Run dir when the core listing carries one (board-presence + lock checks). */
+  runDir?: string;
+}
+
+/** One corrupt entry from the Tier 1A `listRunsDetailed` contract. */
+export interface CorruptRunSummary {
+  runDir: string;
+  runId: string;
+  code: string;
+  error: string;
+}
+
+export interface DetailedRunListing {
+  runs: RunSummary[];
+  corrupt: CorruptRunSummary[];
+}
+
+/** Normalize a `listRunsDetailed` result; a bare array is treated as all-valid runs. */
+export function normalizeDetailedRuns(raw: unknown): DetailedRunListing {
+  const runs = normalizeRunSummaries(raw);
+  const rec = asRecord(raw);
+  const corruptRaw = rec === null ? undefined : rec["corrupt"];
+  const corrupt: CorruptRunSummary[] = [];
+  if (Array.isArray(corruptRaw)) {
+    for (const entry of corruptRaw) {
+      const entryRec = asRecord(entry);
+      if (entryRec === null) continue;
+      const runDir = pickString(entryRec, ["runDir", "path", "dir"]) ?? "";
+      const runId =
+        pickString(entryRec, ["runId", "id", "run_id", "name"]) ??
+        (runDir !== "" ? basename(runDir) : undefined) ??
+        "unknown";
+      corrupt.push({
+        runDir,
+        runId,
+        code: pickString(entryRec, ["code"]) ?? "unknown",
+        error: pickString(entryRec, ["error", "message"]) ?? "unknown error",
+      });
+    }
+  }
+  return { runs, corrupt };
+}
+
+/** Normalize a `boardLockStatus` result; anything unrecognized degrades to "unknown". */
+export function normalizeBoardLockStatus(raw: unknown, runDir: string): BoardLockStatus {
+  const rec = asRecord(raw);
+  if (rec === null) return { state: "unknown", lockPath: "", ownerPid: null };
+  const stateRaw = rec["state"];
+  const state: BoardLockStatus["state"] =
+    stateRaw === "none" || stateRaw === "live" || stateRaw === "stale" || stateRaw === "unknown"
+      ? stateRaw
+      : "unknown";
+  return {
+    state,
+    lockPath: pickString(rec, ["lockPath", "path"]) ?? join(runDir, "board.jsonl.lock"),
+    ownerPid: typeof rec["ownerPid"] === "number" ? rec["ownerPid"] : null,
+  };
 }
 
 export function normalizeRunSummaries(raw: unknown): RunSummary[] {
@@ -319,7 +745,8 @@ export function normalizeRunSummaries(raw: unknown): RunSummary[] {
     if (typeof direct === "number") messageCount = direct;
     else if (Array.isArray(rec["messages"])) messageCount = (rec["messages"] as unknown[]).length;
     else if (typeof rec["messages"] === "number") messageCount = rec["messages"];
-    out.push({ runId, createdAt, messageCount });
+    const runDir = pickString(rec, ["runDir", "path", "dir"]);
+    out.push(runDir !== undefined ? { runId, createdAt, messageCount, runDir } : { runId, createdAt, messageCount });
   }
   return out;
 }
@@ -487,30 +914,55 @@ export function normalizeCreatedRun(raw: unknown): { runId: string | undefined; 
 
 // ---- argv parsing ----
 
-/** Extracts `--project <dir>` / `--project=<dir>` tokens; returns remainder. */
-function takeProjectFlag(args: string[]): { projectDir: string | undefined; rest: string[]; error: boolean } {
+interface ProjectFlagResult {
+  projectDir: string | undefined;
+  rest: string[];
+  /** Human-readable rejection reason; callers emit ERROR + usage and exit 2. */
+  error: string | undefined;
+}
+
+/**
+ * Extracts `--project <dir>` / `--project=<dir>` tokens; returns remainder.
+ * Strict (#146): empty values, a flag-like value token, a missing value and
+ * duplicates are all errors instead of silent last-wins / swallowed flags.
+ */
+function takeProjectFlag(args: string[]): ProjectFlagResult {
   const rest: string[] = [];
   let projectDir: string | undefined;
+  let seen = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] as string;
-    if (arg === "--project") {
-      const next = args[i + 1];
-      if (next === undefined) return { projectDir, rest, error: true };
-      projectDir = next;
-      i += 1;
-    } else if (arg.startsWith("--project=")) {
-      projectDir = arg.slice("--project=".length);
+    if (arg === "--project" || arg.startsWith("--project=")) {
+      if (seen) return { projectDir, rest, error: "--project given more than once" };
+      seen = true;
+      let value: string | undefined;
+      if (arg === "--project") {
+        const next = args[i + 1];
+        if (next === undefined || next.startsWith("--") || next === "-h") {
+          return { projectDir, rest, error: "--project requires a non-empty directory value" };
+        }
+        value = next;
+        i += 1;
+      } else {
+        value = arg.slice("--project=".length);
+      }
+      if (value.trim() === "") {
+        return { projectDir, rest, error: "--project requires a non-empty directory value" };
+      }
+      projectDir = value;
     } else {
       rest.push(arg);
     }
   }
-  return { projectDir, rest, error: false };
+  return { projectDir, rest, error: undefined };
 }
 
 interface ResolvedIO {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
-  projectDir: string;
+  /** Undefined only when cwd resolution failed (deleted cwd) and none was injected. */
+  projectDir: string | undefined;
+  cwdError: string | undefined;
   env: EnvMap;
   raw: CliIO;
 }
@@ -519,10 +971,13 @@ function resolveIO(ioOrPrint: CliIO | ((line: string) => void)): ResolvedIO {
   // Legacy M2 signature: main(argv, print) sent everything (incl. usage) to one sink.
   const raw: CliIO =
     typeof ioOrPrint === "function" ? { stdout: ioOrPrint, stderr: ioOrPrint } : ioOrPrint;
+  // process.cwd() must never escape before main's guard (#145: deleted cwd).
+  const cwdResolved = raw.projectDir !== undefined ? { cwd: raw.projectDir, cwdError: undefined } : safeCwd();
   return {
     stdout: raw.stdout ?? ((line: string) => console.log(line)),
     stderr: raw.stderr ?? ((line: string) => console.error(line)),
-    projectDir: raw.projectDir ?? process.cwd(),
+    projectDir: cwdResolved.cwd,
+    cwdError: raw.cwdError ?? cwdResolved.cwdError,
     env: raw.env ?? process.env,
     raw,
   };
@@ -533,55 +988,169 @@ function usageExit(io: ResolvedIO): number {
   return 2;
 }
 
-function runDoctor(io: ResolvedIO): number {
-  for (const line of doctorLines(collectDoctorInfo(io.raw))) io.stdout(line);
-  return 0; // diagnostics only: doctor exits 0 always, problems are WARN lines (see header)
+/** Malformed-flag rejection: ERROR line + usage, exit 2 (usage-error contract). */
+function flagErrorExit(io: ResolvedIO, message: string): number {
+  io.stderr(`ERROR: ${message}`);
+  io.stderr(USAGE);
+  return 2;
 }
 
-async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
-  const { projectDir, rest, error } = takeProjectFlag(args);
-  if (error || rest.length > 0) return usageExit(io);
-  const core = await loadCore(io.raw);
-  const summaries = normalizeRunSummaries(
-    await core.listRuns({ projectDir: projectDir ?? io.projectDir, env: io.env }),
-  );
-  if (summaries.length === 0) {
-    io.stdout("no runs");
-    return 0;
+/** Effective project dir (flag wins); emits ERROR and returns undefined when unknowable. */
+function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): string | undefined {
+  const dir = flagProject ?? io.projectDir;
+  if (dir === undefined || dir === "") {
+    io.stderr(
+      `ERROR: cannot determine project directory${flagProject === undefined ? `: ${io.cwdError ?? "no --project given and cwd unavailable"}` : ": --project value is empty"}`,
+    );
+    return undefined;
   }
-  for (const s of summaries) {
-    // Per-run isolation (mirrors the listRuns enrichment catch): one
-    // unreadable board must not abort status for the remaining runs.
-    let incompleteText = "unknown";
-    try {
-      const board = normalizeBoardMessages(
-        await core.readBoard(s.runId, { projectDir: projectDir ?? io.projectDir, env: io.env }),
-      );
-      const incomplete = incompleteMembers(board);
-      incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
-    } catch (error) {
-      io.stderr(
-        `error: cannot read board for ${s.runId}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+  return dir;
+}
+
+/**
+ * Validates an explicit `--project` argument for status (#144): a nonexistent
+ * or non-directory path is an error, unlike a missing project *store* under an
+ * existing project dir, which is a legitimate "no runs".
+ */
+function explicitProjectError(io: ResolvedIO, flagProject: string | undefined): number | undefined {
+  if (flagProject === undefined) return undefined;
+  let isDir = false;
+  try {
+    isDir = statSync(flagProject).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    io.stderr(`ERROR: project dir does not exist: ${flagProject}`);
+    return 1;
+  }
+  return undefined;
+}
+
+function runDoctor(io: ResolvedIO): number {
+  // Diagnostics only: doctor exits 0 always; every failure degrades to WARN (#145).
+  try {
+    const infoIo: CliIO = {
+      ...io.raw,
+      env: io.env,
+      ...(io.projectDir !== undefined ? { projectDir: io.projectDir } : {}),
+      ...(io.cwdError !== undefined ? { cwdError: io.cwdError } : {}),
+    };
+    for (const line of doctorLines(collectDoctorInfo(infoIo))) io.stdout(line);
+  } catch (error) {
     io.stdout(
-      `${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)} incomplete=${incompleteText}`,
+      `WARN: doctor failed to collect diagnostics: ${errorMessageOf(error)} (doctor still exits 0)`,
     );
   }
   return 0;
 }
 
+/** board.jsonl presence for a run dir: "present" | "missing" | "unreadable". */
+function boardPresence(runDir: string): "present" | "missing" | "unreadable" {
+  try {
+    lstatSync(join(runDir, "board.jsonl"));
+    return "present";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unreadable";
+  }
+}
+
+async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
+  const { projectDir: flagProject, rest, error: flagError } = takeProjectFlag(args);
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
+  if (rest.length > 0) return usageExit(io);
+  const projectError = explicitProjectError(io, flagProject);
+  if (projectError !== undefined) return projectError;
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  // Prefer the Tier 1A detailed listing (valid runs + corrupt entries);
+  // fall back to the legacy listRuns seam when the core predates it.
+  let summaries: RunSummary[];
+  let corrupt: CorruptRunSummary[] = [];
+  if (typeof core.listRunsDetailed === "function") {
+    const detailed = normalizeDetailedRuns(await core.listRunsDetailed({ projectDir, env: io.env }));
+    summaries = detailed.runs;
+    corrupt = detailed.corrupt;
+  } else {
+    summaries = normalizeRunSummaries(await core.listRuns({ projectDir, env: io.env }));
+  }
+  if (summaries.length === 0 && corrupt.length === 0) {
+    io.stdout("no runs");
+    return 0;
+  }
+  // Exit-code contract (#156/#172): status is unhealthy (exit 1) when any
+  // corrupt entry, unreadable/missing board or stale board lock is reported.
+  let unhealthy = false;
+  for (const c of corrupt) {
+    unhealthy = true;
+    io.stdout(`${c.runId} corrupt code=${c.code} error=${c.error} runDir=${c.runDir}`);
+  }
+  for (const s of summaries) {
+    // Per-run isolation: one bad run (missing/unreadable board, broken lock
+    // check, symlink debris) must not abort status for the remaining runs.
+    let incompleteText = "unknown";
+    let messageText: string = String(s.messageCount);
+    if (s.runDir !== undefined && boardPresence(s.runDir) === "missing") {
+      // createRun initializes board.jsonl before run.json, so a missing board
+      // is store damage, never an empty board (#160): unknown, not 0.
+      unhealthy = true;
+      messageText = "missing";
+      io.stderr(`WARN: board.jsonl missing for ${s.runId} (${join(s.runDir, "board.jsonl")} not found)`);
+    } else {
+      try {
+        const board = normalizeBoardMessages(
+          await core.readBoard(s.runId, { projectDir, env: io.env }),
+        );
+        const incomplete = incompleteMembers(board);
+        incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+        if (s.messageCount === "unknown") messageText = String(board.length);
+      } catch (error) {
+        unhealthy = true;
+        messageText = "unknown";
+        io.stderr(`ERROR: cannot read board for ${s.runId}: ${errorMessageOf(error)}`);
+      }
+    }
+    io.stdout(
+      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText}`,
+    );
+    if (s.runDir !== undefined && typeof core.boardLockStatus === "function") {
+      try {
+        const lock = normalizeBoardLockStatus(
+          await core.boardLockStatus(s.runDir, { projectDir, env: io.env }),
+          s.runDir,
+        );
+        if (lock.state === "stale") {
+          unhealthy = true;
+          const hint =
+            "recovery: confirm no live writer holds this run, then remove the stale lock file (status/doctor never delete it)";
+          io.stdout(
+            `${s.runId} board lock stale: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+          );
+          io.stderr(`WARN: stale board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
+        }
+      } catch (error) {
+        io.stderr(`WARN: cannot check board lock for ${s.runId}: ${errorMessageOf(error)}`);
+      }
+    }
+  }
+  return unhealthy ? 1 : 0;
+}
+
 async function runCreate(args: string[], io: ResolvedIO): Promise<number> {
-  const { projectDir, rest, error } = takeProjectFlag(args);
-  if (error) return usageExit(io);
+  const { projectDir: flagProject, rest, error: flagError } = takeProjectFlag(args);
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
   const goal = rest.join(" ").trim();
   if (goal.length === 0) return usageExit(io);
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const created = normalizeCreatedRun(
-    await core.createRun({ goal, projectDir: projectDir ?? io.projectDir, env: io.env }),
+    await core.createRun({ goal, projectDir, env: io.env }),
   );
   if (created.runId === undefined) {
-    io.stderr("error: core.createRun returned no runId");
+    io.stderr("ERROR: core.createRun returned no runId");
     return 1;
   }
   io.stdout(`runId: ${created.runId}`);
@@ -610,8 +1179,10 @@ type SinceParse = { status: "error" } | { status: "ok"; since: number };
 function parseSinceFlag(arg: string, rest: string[], i: number): SinceParse | undefined {
   if (!isFlagPresent(arg, "--since")) return undefined;
   const value = flagValue(arg, rest, i, "--since");
-  const n = value === undefined ? Number.NaN : Number(value);
-  if (!Number.isInteger(n) || n < 0) return { status: "error" };
+  // Strict decimal only (#146): Number() would also accept "", "1e2", "0x1".
+  if (value === undefined || !/^(0|[1-9][0-9]*)$/.test(value)) return { status: "error" };
+  const n = Number(value);
+  if (!Number.isSafeInteger(n)) return { status: "error" };
   return { status: "ok", since: n };
 }
 
@@ -620,7 +1191,7 @@ type MemberParse = { status: "error" } | { status: "ok"; member: string };
 function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | undefined {
   if (!isFlagPresent(arg, "--member")) return undefined;
   const value = flagValue(arg, rest, i, "--member");
-  if (value === undefined || value.length === 0) return { status: "error" };
+  if (value === undefined || value.trim().length === 0) return { status: "error" };
   return { status: "ok", member: value };
 }
 
@@ -640,21 +1211,25 @@ interface BoardFlagValues {
 // `consumed` holds indices of value tokens (`--since 1` spans two tokens)
 // that the S2310-safe caller loop must skip without mutating its counter.
 type BoardFlagStep =
-  | { status: "error" }
+  | { status: "error"; message: string }
   | { status: "ok"; since?: number; member?: string; consumed: number[] };
 
 function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFlagStep {
   const sinceResult = parseSinceFlag(arg, rest, index);
-  if (sinceResult?.status === "error") return { status: "error" };
+  if (sinceResult?.status === "error") {
+    return { status: "error", message: "--since requires a non-negative decimal integer (e.g. 0, 12)" };
+  }
   if (sinceResult?.status === "ok") {
     return { status: "ok", since: sinceResult.since, consumed: consumedIndices(arg, "--since", index) };
   }
   const memberResult = parseMemberFlag(arg, rest, index);
-  if (memberResult?.status === "error") return { status: "error" };
+  if (memberResult?.status === "error") {
+    return { status: "error", message: "--member requires a non-blank name" };
+  }
   if (memberResult?.status === "ok") {
     return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
   }
-  return { status: "error" };
+  return { status: "error", message: `unknown board flag: ${arg}` };
 }
 
 // Indices beyond `index` consumed by this flag occurrence (value token for
@@ -665,31 +1240,45 @@ function consumedIndices(arg: string, flag: string, index: number): number[] {
   return consumed;
 }
 
-function parseBoardArgs(args: string[]): ParsedBoardArgs | undefined {
+type BoardArgsParse =
+  | { ok: true; parsed: ParsedBoardArgs }
+  | { ok: false; message: string | undefined };
+
+function parseBoardArgs(args: string[]): BoardArgsParse {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return undefined;
-  const { projectDir, rest, error } = takeProjectFlag(args.slice(1));
-  if (error) return undefined;
+  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: undefined };
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  if (projectError !== undefined) return { ok: false, message: projectError };
   const values: BoardFlagValues = { since: undefined, member: undefined };
   const handled = new Set<number>();
   for (let index = 0; index < rest.length; index += 1) {
     if (handled.has(index)) continue;
     const step = parseBoardFlagStep(rest[index] as string, rest, index);
-    if (step.status === "error") return undefined;
-    if (step.since !== undefined) values.since = step.since;
-    if (step.member !== undefined) values.member = step.member;
+    if (step.status === "error") return { ok: false, message: step.message };
+    if (step.since !== undefined) {
+      if (values.since !== undefined) return { ok: false, message: "--since given more than once" };
+      values.since = step.since;
+    }
+    if (step.member !== undefined) {
+      if (values.member !== undefined) return { ok: false, message: "--member given more than once" };
+      values.member = step.member;
+    }
     for (const consumed of step.consumed) handled.add(consumed);
   }
-  return { runId, projectDir, since: values.since, member: values.member };
+  return { ok: true, parsed: { runId, projectDir, since: values.since, member: values.member } };
 }
 
 async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
-  const parsed = parseBoardArgs(args);
-  if (parsed === undefined) return usageExit(io);
-  const { runId, projectDir, since, member } = parsed;
+  const result = parseBoardArgs(args);
+  if (!result.ok) {
+    return result.message !== undefined ? flagErrorExit(io, result.message) : usageExit(io);
+  }
+  const { runId, projectDir: flagProject, since, member } = result.parsed;
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const rawMessages = await core.readBoard(runId, {
-    projectDir: projectDir ?? io.projectDir,
+    projectDir,
     env: io.env,
     since,
     member,
@@ -702,20 +1291,58 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
+function isHelpToken(token: string | undefined): boolean {
+  return token === "--help" || token === "-h";
+}
+
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   ioOrPrint: CliIO | ((line: string) => void) = {},
 ): Promise<number> {
-  const io = resolveIO(ioOrPrint);
-  const [command, ...rest] = argv;
+  // resolveIO is cwd-safe (#145); the belt-and-braces catch keeps even sink
+  // setup failures from escaping as a host stack trace.
+  let io: ResolvedIO;
   try {
+    io = resolveIO(ioOrPrint);
+  } catch (error) {
+    const raw: CliIO =
+      typeof ioOrPrint === "function" ? { stdout: ioOrPrint, stderr: ioOrPrint } : ioOrPrint;
+    io = {
+      stdout: raw.stdout ?? ((line: string) => console.log(line)),
+      stderr: raw.stderr ?? ((line: string) => console.error(line)),
+      projectDir: raw.projectDir,
+      cwdError: raw.cwdError ?? errorMessageOf(error),
+      env: raw.env ?? process.env,
+      raw,
+    };
+  }
+  const [command, ...rest] = argv;
+  const helpRequested =
+    isHelpToken(command) ||
+    command === "help" ||
+    ((command === "doctor" || command === "status" || command === "board" || command === "run") &&
+      (isHelpToken(rest[0]) || (command === "run" && rest[0] === "create" && isHelpToken(rest[1]))));
+  try {
+    if (helpRequested) {
+      for (const line of HELP_LINES) io.stdout(line);
+      return 0;
+    }
+    if (command === "--version") {
+      io.stdout(PACKAGE_VERSION);
+      return 0;
+    }
     if (command === "doctor" && rest.length === 0) return runDoctor(io);
     if (command === "status") return await runStatus(rest, io);
     if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
     if (command === "board") return await runBoard(rest, io);
     return usageExit(io);
   } catch (error) {
-    io.stderr(`error: ${error instanceof Error ? error.message : String(error)}`);
+    // Doctor failures degrade to WARN + exit 0, never a stack trace (#145).
+    if (command === "doctor") {
+      io.stdout(`WARN: doctor failed: ${errorMessageOf(error)} (doctor still exits 0)`);
+      return 0;
+    }
+    io.stderr(`ERROR: ${errorMessageOf(error)}`);
     return 1;
   }
 }
