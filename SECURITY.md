@@ -19,11 +19,16 @@ with exploit details.
   content on violation instead of throwing into the host.
 - **Agent gating.** `view_write` requires exact `narrator`/`coordinator`
   agent identity and `plan_write` exact `coordinator` (unknown agents
-  denied, #113). `board_post` binds exact standing-role sessions
-  (coordinator/narrator/monitor/verifier) to their own member name;
-  worker/unknown agents post under a declared member name — authorship
-  hygiene, not authentication (`board.jsonl` is FS-writable by the same
-  UID). The `permission.evaluate` hook
+  denied, #113). `board_post` refuses unknown/empty/non-string agent
+  identities outright (#168), and a `narrator` identity never posts
+  (files-only). Exact standing roles are bound to their own member
+  name — coordinator exact-only, verifier/monitor also as a
+  `<role>-<digits>` fan-out shard — and a standing-role author name in
+  `from` may only be used by that exact role (or a same-role
+  verifier/monitor shard, #373). Other named identities (`worker`,
+  member names/shards) post under a declared member name. Authorship
+  hygiene, not authentication (`board.jsonl` is FS-writable by the
+  same UID). The `permission.evaluate` hook
   denies `shell` for narrator/monitor: split-proven on live OpenCode
   v2.6.6 (2026-12-22 Tier B1 probe, `docs/GROUND_TRUTH.md` §9) — the
   `permission.evaluate` deny mutation is **enforced** on the surfaces it
@@ -32,8 +37,12 @@ with exploit details.
   custom-tool execution, so custom-tool gates still rest on frontmatter
   plus the deterministic tool-body checks above — do not rely on the
   `tool.execute.before` hook alone as a security boundary.
-- **No shell interpolation.** The only subprocess use is `execFileSync`
-  with argv arrays (CLI version probes).
+- **No shell interpolation.** The complete subprocess inventory is two
+  `spawnSync` argv-array sites with no shell (no `shell:true`, never a
+  shell string): core git operations (`src/core/index.ts:466-476`,
+  `shell:false`, scrubbed environment, timeout/buffer caps) and CLI
+  version probes (`src/cli/index.ts:381-386`). There is no
+  `execFileSync` use in `src/`.
 
 ## Non-goals
 
