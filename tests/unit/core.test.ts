@@ -2022,6 +2022,45 @@ describe("Tier 3B run HEAD pin (#186)", () => {
     writeFileSync(path, `${JSON.stringify(parsed)}\n`);
     expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
   });
+
+  test("workflowTiers round-trips through loadRun; malformed tiers are invalid_json (Tier 3D2)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers" });
+    const path = join(run.runDir, "run.json");
+    const base = rec(JSON.parse(readFileSync(path, "utf8")) as unknown);
+    const write = (tiers: unknown): void => {
+      const parsed = { ...base };
+      if (tiers === undefined) delete parsed["workflowTiers"];
+      else parsed["workflowTiers"] = tiers;
+      writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    };
+    // Absent is fine and stays absent.
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toBeUndefined();
+    write({
+      flash_lite: { id: "m-lite", providerID: "p1" },
+      pro: { id: "m-pro", providerID: "p2", variant: "high" },
+    });
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toEqual({
+      flash_lite: { id: "m-lite", providerID: "p1" },
+      pro: { id: "m-pro", providerID: "p2", variant: "high" },
+    });
+    for (const bad of [
+      42,
+      "flash",
+      [{ id: "m", providerID: "p" }],
+      { flash: "m1" },
+      { flash: { providerID: "p" } },
+      { flash: { id: "m" } },
+      { flash: { id: 7, providerID: "p" } },
+      { flash: { id: "m", providerID: "p", variant: 3 } },
+    ]) {
+      write(bad);
+      expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+    }
+    // Restoring absence recovers loadability (no setter exists in 3D2).
+    write(undefined);
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toBeUndefined();
+  });
 });
 
 describe("Tier 3B member workspaces (#177/#191)", () => {

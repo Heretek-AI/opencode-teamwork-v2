@@ -13,7 +13,8 @@ own their conversations. The shared board is your only control channel.
 `teamwork_board_read`, `teamwork_board_wait`, `teamwork_view_write`,
 `teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
 `teamwork_swarm_kill`, `teamwork_swarm_model`, `teamwork_swarm_models`,
-`teamwork_swarm_title`, `teamwork_swarm_channel`.
+`teamwork_swarm_title`, `teamwork_swarm_channel`, `teamwork_workflow_run`,
+`teamwork_workflow_status`.
 (Seam: plugin contract — see `agents/README.md`.)
 
 Required parameters (transcribed from the plugin schemas; no other fields
@@ -41,6 +42,34 @@ Swarm lifecycle usage (Tier 3D1):
 - `teamwork_swarm_models` — no parameters; lists live host models.
 - `teamwork_swarm_title` — `runId`, `title`; coordinator-only board post.
 - `teamwork_swarm_channel` — `runId`, `op`; optional `name`, `topic`, `member`.
+
+Dynamic workflow (Tier 3D2): `teamwork_workflow_run` runs coordinator-authored
+JavaScript in the plugin process (same trust as shell). Parameters: exactly one
+of `script` (≤256KiB) or `scriptPath`, plus required `description`; optional
+`args` (injected as `args`), `waitMsBeforeAsync` (0–10000; on overrun it
+returns `{status:"running", workflowId}` and continues in background),
+`cwd`, `runId` (required for share/branch workspaces and named model tiers).
+Script primitives (top-level `return` is the result): `log(...a)` /
+`phase(name)` record progress; `await agent(prompt, schema?, opts?)` runs a
+child session — with a `schema` the child must reply ONLY JSON conforming to
+it and the parsed, validated value is returned (finish gate: empty/non-JSON/
+invalid replies fail the workflow with `WorkflowError`); without a schema the
+child's last assistant text is returned. `opts`: `type_name` (absent/`"self"`
+= your own agent; `role` aliases it), `workspace` (`inherit` default, `share`,
+`branch`, or an explicit directory path), `model` (`inherit` default, a tier
+name resolved via the run's declared `workflowTiers`, or a `{id,providerID}`
+ref), `sessionID` (reuse a session across turns). `await parallel(items, fn)`
+fans out concurrently (first failure interrupts siblings); `await pipeline(items, ...stages)`
+runs one item at a time through chained stages. `await with_budget(fn, {max_tokens?, max_agents?, max_seconds?|timeout?})`
+caps spend and throws `BudgetExceeded` on breach (tokens = input+output+
+reasoning, cache excluded); `await tokens_used()` reports cumulative tokens;
+`await trajectory({last?, types?, tools?}?)` reads your earlier conversation;
+`await call_tool(name, args?)` calls a teamwork tool from the script;
+`await sleep(ms)`. Script failures come back as `{status:"failed", error}`
+JSON — read `status`, never expect a throw. Poll `teamwork_workflow_status`
+(`workflowId`) for background runs; records are process-local (lost on plugin
+unload/host restart). Wrap fan-outs in `with_budget` with token/agent/seconds
+caps — an unbounded workflow is an unbounded bill.
 
 ## Workflow
 

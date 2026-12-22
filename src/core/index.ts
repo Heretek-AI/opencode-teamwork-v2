@@ -825,6 +825,12 @@ export interface RunRecord {
   branch?: string;
   /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
   dirty?: boolean;
+  /**
+   * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
+   * (e.g. `flash_lite`) → model ref. Read-only in 3D2; the 3E CLI/plugin
+   * surface owns setting it. Absent = no tiers declared.
+   */
+  workflowTiers?: Record<string, MemberModelRef>;
 }
 
 /** The pinned-head fields {@link pinRunHead} surveys and persists (#186). */
@@ -886,6 +892,37 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (dirty !== undefined) {
     if (typeof dirty !== "boolean") fail("invalid_json", `run.json dirty is invalid in ${runDir}`);
     out.dirty = dirty;
+  }
+  // Tier 3D2 workflow tiers (§3.4): absent is fine; present must be a
+  // record of model refs (string id/providerID, string variant when
+  // present) — anything else is invalid_json like every other field.
+  const workflowTiers = record["workflowTiers"];
+  if (workflowTiers !== undefined) {
+    if (typeof workflowTiers !== "object" || workflowTiers === null || Array.isArray(workflowTiers)) {
+      fail("invalid_json", `run.json workflowTiers is invalid in ${runDir}`);
+    }
+    const tiers: Record<string, MemberModelRef> = {};
+    for (const [tier, ref] of Object.entries(workflowTiers as Record<string, unknown>)) {
+      if (typeof ref !== "object" || ref === null || Array.isArray(ref)) {
+        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
+      }
+      const refRecord = ref as Record<string, unknown>;
+      const id = refRecord["id"];
+      const providerID = refRecord["providerID"];
+      if (typeof id !== "string" || id.trim() === "" || typeof providerID !== "string" || providerID.trim() === "") {
+        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
+      }
+      const parsedRef: MemberModelRef = { id, providerID };
+      const variant = refRecord["variant"];
+      if (variant !== undefined) {
+        if (typeof variant !== "string") {
+          fail("invalid_json", `run.json workflowTiers.${tier}.variant is invalid in ${runDir}`);
+        }
+        parsedRef.variant = variant;
+      }
+      tiers[tier] = parsedRef;
+    }
+    out.workflowTiers = tiers;
   }
   return out;
 }
