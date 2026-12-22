@@ -3223,6 +3223,82 @@ export function repairBoard(runDir: string, options?: StoreOptions): BoardRepair
   }
 }
 
+/** Operator-supplied replacement fields for {@link repairRun} (#307). */
+export interface RunRepairInput {
+  /** The project the run belongs to (record `projectDir`, canonicalized on write). */
+  projectDir: string;
+  /** Replacement `createdAt` (Date or ISO string); defaults to now. */
+  createdAt?: Date | string;
+  /** Replacement `goal?` (capped like `createRun`'s). */
+  goal?: string;
+}
+
+/** Outcome of {@link repairRun}: whether a record was rebuilt, and where the corrupt bytes were quarantined. */
+export interface RunRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `run.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt `run.json` (#307, the repairBoard-pattern surface for the
+ * run record): under the board lock, quarantine the corrupt bytes
+ * verbatim to a sibling `run.json.quarantine-<pid>-<rand>.log` written
+ * atomically BEFORE the replacement, then publish a rebuilt record
+ * (`runId` from the directory segment, `projectDir`/`createdAt`/`goal`
+ * from the operator input — the original values are unrecoverable from
+ * corrupt bytes, which is exactly why they are quarantined, not edited).
+ * A healthy record is left untouched (`restored: false`). A MISSING
+ * `run.json` fails `not_found`: that is a mid-create orphan (#308),
+ * adopted by {@link reapOrphanRunDir} + `createRun`, not by inventing a
+ * record here. Symlink/io corruption fails closed without quarantining.
+ * Repair the run before {@link repairMembers} (which gates on loadRun).
+ */
+export function repairRun(
+  runDir: string,
+  input: RunRepairInput,
+  options?: StoreOptions,
+): RunRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  if (typeof input !== "object" || input === null) {
+    fail("invalid_input", "repairRun input must be an object with a projectDir");
+  }
+  if (typeof input.projectDir !== "string" || input.projectDir.trim() === "") {
+    fail("invalid_input", "repairRun projectDir must be a non-empty string");
+  }
+  const canonicalProject = canonicalIfExists(resolve(input.projectDir));
+  if (input.goal !== undefined) validateGoalOption({ goal: input.goal });
+  const createdAt =
+    input.createdAt === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: input.createdAt });
+  const runPath = join(dir, "run.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    try {
+      parseRunRecord(readJsonFile(runPath), dir);
+      return { restored: false, quarantinePath: null };
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail(
+          "not_found",
+          `run.json missing in ${dir}; use reapOrphanRunDir/createRun for mid-create orphans (#308)`,
+        );
+      }
+      if (!(error instanceof RunError && error.code === "invalid_json")) throw error;
+    }
+    const raw = readTextNoFollow(runPath);
+    const quarantinePath = `${runPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeTextAtomic(quarantinePath, raw);
+    assertBoardLockOwned(lock, lockPath);
+    const rebuilt: RunRecord = {
+      runId: resolve(dir).split(sep).at(-1) as string,
+      projectDir: canonicalProject,
+      createdAt,
+    };
+    if (input.goal !== undefined) rebuilt.goal = input.goal;
+    writeJsonAtomic(runPath, rebuilt);
+    return { restored: true, quarantinePath };
+  });
+}
+
 /**
  * Doorbell test (§4.1): does `message` wake `member`?
  *
@@ -3965,6 +4041,70 @@ function registryWakeFor(
 export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
   const dir = assertContainedRunDir(runDir, options);
   return loadMembersUnlocked(dir);
+}
+
+/** Outcome of {@link repairMembers}: whether the registry was restored, and where corrupt bytes were quarantined. */
+export interface MembersRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `members.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt or missing `members.json` (#307, the repairBoard-pattern
+ * surface for the registry): under the board lock (same serialization as
+ * every registry mutation), quarantine corrupt bytes verbatim to a
+ * sibling `members.json.quarantine-<pid>-<rand>.log` written atomically
+ * BEFORE the replacement, then publish the initial registry
+ * (coordinator + `main` channel, as `createRun` writes) so member
+ * lifecycle works again without blind `rm` silently downgrading to an
+ * empty registry. Quarantined bindings can be merged back by hand from
+ * the quarantine file. A missing file restores the initial registry
+ * with no quarantine; a healthy file is left untouched
+ * (`restored: false`). Symlink/io corruption fails closed. Gates on
+ * {@link loadRun} first — repair a corrupt `run.json` via
+ * {@link repairRun} before repairing members.
+ */
+export function repairMembers(runDir: string, options?: MembersOptions): MembersRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  const record = loadRun(dir, options);
+  const membersPath = membersFilePath(dir);
+  return withBoardLock(dir, (lock, lockPath) => {
+    // Missing is indistinguishable from healthy-empty via the loader
+    // (legacy compat), so probe existence explicitly: a missing file
+    // restores the initial registry below with no quarantine.
+    let present = true;
+    try {
+      lstatSync(membersPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") present = false;
+      else fail("io", `cannot inspect ${membersPath}: ${errorMessage(error)}`);
+    }
+    let raw: string | null = null;
+    if (present) {
+      try {
+        loadMembersUnlocked(dir);
+        return { restored: false, quarantinePath: null };
+      } catch (error) {
+        if (
+          error instanceof RunError &&
+          (error.code === "invalid_json" || error.code === "invalid_member")
+        ) {
+          raw = readTextNoFollow(membersPath);
+        } else {
+          throw error;
+        }
+      }
+    }
+    let quarantinePath: string | null = null;
+    if (raw !== null) {
+      quarantinePath = `${membersPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+      writeTextAtomic(quarantinePath, raw);
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(membersPath, initialMembersFile(record.createdAt));
+    return { restored: true, quarantinePath };
+  });
 }
 
 /** Members in file (insertion) order. */

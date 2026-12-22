@@ -65,6 +65,8 @@ import {
   recoverStaleBoardLock,
   refreshMemberWorkspace,
   repairBoard,
+  repairMembers,
+  repairRun,
   removeMemberWorkspace,
   resolveRunDir,
   setWorkflowTier,
@@ -1764,6 +1766,95 @@ describe("repairBoard heals corrupt boards (#306)", () => {
     writeFileSync(join(run.runDir, "board.jsonl"), "GARBAGE\n");
     writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
     expectCode(() => repairBoard(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
+});
+
+describe("repairMembers/repairRun quarantine corrupt registry/run record (#307)", () => {
+  test("corrupt members.json: quarantined verbatim, initial registry restored, lifecycle works again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1", now: "2026-12-21T00:00:00.000Z" });
+    const membersPath = join(run.runDir, "members.json");
+    writeFileSync(membersPath, "{not json");
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_json");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, { dataDir: xdg }), "invalid_json");
+
+    const result = repairMembers(run.runDir, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("{not json");
+    const registry = loadMembers(run.runDir, { dataDir: xdg });
+    expect(registry.members.map((m) => m.name)).toEqual(["coordinator"]);
+    expect(registry.channels.map((c) => c.name)).toEqual(["main"]);
+    expect(addMember(run.runDir, { name: "alice" }, { dataDir: xdg }).name).toBe("alice");
+    // Second repair on the healed file is a no-op.
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: false });
+  });
+
+  test("shape-corrupt members.json (valid JSON, wrong version) also quarantines", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "members.json"), JSON.stringify({ version: 2, members: [], channels: [] }));
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+    const result = repairMembers(run.runDir, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+  });
+
+  test("missing members.json restores the initial registry without quarantine", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "members.json"));
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: true });
+    expect(loadMembers(run.runDir, { dataDir: xdg }).members.map((m) => m.name)).toEqual(["coordinator"]);
+  });
+
+  test("healthy members.json is untouched by repair (no-op)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const before = readFileSync(join(run.runDir, "members.json"), "utf8");
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: false });
+    expect(readFileSync(join(run.runDir, "members.json"), "utf8")).toBe(before);
+  });
+
+  test("corrupt run.json: quarantined verbatim and rebuilt from operator-supplied projectDir", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1", now: "2026-12-21T00:00:00.000Z" });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "before" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), "garbage{");
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "x" }, { dataDir: xdg }),
+      "invalid_json",
+    );
+    // Members repair is gated on a loadable run: run first.
+    expectCode(() => repairMembers(run.runDir, { dataDir: xdg }), "invalid_json");
+
+    const result = repairRun(run.runDir, { projectDir: project, createdAt: "2026-12-21T00:00:00.000Z" }, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("garbage{");
+    const loaded = loadRun(run.runDir, { dataDir: xdg });
+    expect(loaded.runId).toBe("run-1");
+    expect(loaded.projectDir).toBe(run.projectDir);
+    expect(loaded.createdAt).toBe("2026-12-21T00:00:00.000Z");
+    const posted = appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg });
+    expect(posted.seq).toBe(2);
+    expect(repairRun(run.runDir, { projectDir: project }, { dataDir: xdg })).toEqual({
+      quarantinePath: null,
+      restored: false,
+    });
+  });
+
+  test("repairRun refuses a missing run.json (reap/recreate surface) and oversized goals", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "run.json"));
+    expectCode(() => repairRun(run.runDir, { projectDir: project }, { dataDir: xdg }), "not_found");
+    expectCode(
+      () => repairRun(run.runDir, { projectDir: project, goal: "g".repeat(MAX_GOAL_BYTES + 1) }, { dataDir: xdg }),
+      "invalid_input",
+    );
   });
 });
 
