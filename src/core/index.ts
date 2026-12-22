@@ -1829,6 +1829,11 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   // #226/#228: an unlocked reader can observe a partially written append.
   // Ignore ONLY an invalid unterminated final line (the torn tail); any
   // newline-terminated invalid line still fails closed exactly as before.
+  // #313: that tolerance needs at least one valid message before the tail —
+  // a garbage-only unterminated board is corruption, not a healthy empty
+  // board, and read-only observers (status/monitor) must fail closed on it
+  // instead of reporting messages=0. Writers heal it via repairBoard (#306),
+  // which quarantines the dropped line.
   const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
@@ -1842,6 +1847,7 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
     } catch (error) {
       if (
         isUnterminatedFinalLine &&
+        messages.length > 0 &&
         error instanceof RunError &&
         error.code === "invalid_board_message"
       ) {
@@ -2720,8 +2726,9 @@ function appendUnderLock(
   // #306: appendable must imply readable. The tail-only allocation below
   // cannot see mid-board corruption (a garbage/dup-seq line), so validate
   // the WHOLE board first — same parser and fail-closed semantics as
-  // readBoard (the unterminated torn tail still heals via the tail path
-  // below). This reintroduces an O(n) parse under the lock, deliberately:
+  // readBoard (the unterminated torn tail after valid lines still heals
+  // via the tail path below; a garbage-only board fails here per #313 and
+  // is healed only via repairBoard). This reintroduces an O(n) parse under the lock, deliberately:
   // extending a board no member can read or wake from is worse than the
   // parse cost. Corrupt boards are healed explicitly via repairBoard.
   let content: string;

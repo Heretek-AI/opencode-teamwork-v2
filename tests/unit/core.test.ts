@@ -1444,6 +1444,26 @@ describe("torn board tail (#226/#227/#228)", () => {
     ]);
   });
 
+  test("garbage-only unterminated board fails closed on read/append, repairBoard heals (#313)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl"), "NOTJSON{{{");
+    // A garbage-only unterminated board is corruption, not a healthy empty
+    // board: read-only observers (status/monitor) must fail closed.
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const repaired = repairBoard(run.runDir, { dataDir: xdg });
+    expect(repaired.kept).toBe(0);
+    expect(repaired.dropped).toBe(1);
+    expect(repaired.quarantinePath).not.toBeNull();
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    const healed = appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg });
+    expect(healed.seq).toBe(1);
+  });
+
   test("newline-terminated corrupt line still fails closed on read and append", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
