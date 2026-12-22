@@ -119,7 +119,24 @@ describe("cli scaffold", () => {
     expect(err).toHaveLength(1);
     expect(err[0]?.length).toBeLessThan(400);
     expect(err[0]).toContain("…");
-    expect(err[0]?.startsWith("ERROR: project dir does not exist: ")).toBe(true);
+    // #367 split: a 10k-char component is ENAMETOOLONG ("cannot inspect"),
+    // not ENOENT; the #159 contract here is the bounded/truncated echo.
+    expect(err[0]?.startsWith("ERROR: cannot inspect project dir ")).toBe(true);
+  });
+
+  test("status --project <regular-file> is 'not a directory', not 'does not exist' (#367)", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "tw-cli367-")), "afile.txt");
+    writeFileSync(file, "x");
+    const { io, out, err } = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", file], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err).toHaveLength(1);
+    expect(err[0]).toContain("project dir is not a directory:");
+    expect(err[0]).not.toContain("does not exist");
+    // A path through a regular file (ENOTDIR) is likewise not-a-directory.
+    const through = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", join(file, "child")], through.io)).toBe(1);
+    expect(through.err[0]).toContain("project dir is not a directory:");
   });
 
   test("no/unknown command prints usage and exits 2", async () => {

@@ -1595,14 +1595,27 @@ function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): s
  */
 function explicitProjectError(io: ResolvedIO, flagProject: string | undefined): number | undefined {
   if (flagProject === undefined) return undefined;
-  let isDir = false;
+  // Name the actual condition (#367, mirroring core canonicalProjectDir):
+  // ENOENT really is missing; an existing regular file (or a path through
+  // one, ENOTDIR) is "not a directory"; anything else is uninspectable.
   try {
-    isDir = statSync(flagProject).isDirectory();
-  } catch {
-    isDir = false;
-  }
-  if (!isDir) {
-    io.stderr(`ERROR: project dir does not exist: ${boundedEcho(flagProject)}`);
+    if (!statSync(flagProject).isDirectory()) {
+      io.stderr(`ERROR: project dir is not a directory: ${boundedEcho(flagProject)}`);
+      return 1;
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      io.stderr(`ERROR: project dir does not exist: ${boundedEcho(flagProject)}`);
+    } else if (code === "ENOTDIR") {
+      io.stderr(`ERROR: project dir is not a directory: ${boundedEcho(flagProject)}`);
+    } else {
+      // Code only, not the full error message: fs messages re-echo the path,
+      // which would defeat the bounded echo above for huge paths (#159).
+      io.stderr(
+        `ERROR: cannot inspect project dir ${boundedEcho(flagProject)}: ${code ?? errorMessageOf(error)}`,
+      );
+    }
     return 1;
   }
   return undefined;
