@@ -30,6 +30,19 @@
  * in `members.json` (binding refusals are hard errors; receipt writes
  * never fail a delivery). See the Tier 3C helpers below.
  *
+ * Tier 3D1 swarm lifecycle (§3.4, Q2/Q3/Q6): `swarm_add` (fan-out,
+ * fork-context injection, declared binding), `swarm_status`,
+ * `swarm_kill` (land guard + interrupt→wait→workspace→remove),
+ * `swarm_model`/`swarm_models`, `swarm_title`, `swarm_channel` run
+ * over a guarded host seam (`ctx.session.*` / `ctx.model.*` via
+ * `safeGet`; absence yields ERROR content, never a setup throw).
+ * Every session this process binds (declared or first-touch) is
+ * remembered in-process so both spawn hooks deny spawn tools from
+ * bound member sessions regardless of agent name (#243-residual):
+ * same-process only — a binding made by another process joins the
+ * set only when this plugin next binds/touches that session (no
+ * filesystem scans in hooks, by design).
+ *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
  * registered best-effort at every registrar shape the host may expose, under
  * the host's canonical SHORT names — `permission.hook("evaluate")` and
@@ -64,6 +77,7 @@
  * channel so the host-drift smoke can assert positive evidence (#201).
  */
 import {
+  CHANNEL_PATTERN,
   ID_PATTERN,
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
@@ -72,25 +86,40 @@ import {
   VIEW_KINDS,
   VIEW_SEVERITIES,
   VIEW_STATES,
+  addMember,
   appendBoardMessage,
+  archiveChannel,
   bindMemberSession,
   boundedEcho,
+  createChannel,
+  createMemberWorkspace,
   createRun,
+  getMember,
   isValidRunId,
+  listMembers,
   listRuns,
   loadMembers,
   loadRun,
+  markMemberKilled,
+  memberBySession,
   messagesFor,
   readBoard,
   readBoardForMember,
+  refreshMemberWorkspace,
+  removeMemberWorkspace,
   resolveRunDir,
   RunError,
+  subscribeMember,
+  unsubscribeMember,
   updateMember,
   wakesMember,
   writePlan,
   writeView,
+  type MemberModelRef,
   type MemberRecord,
+  type MemberWorkspace,
   type UpdateMemberPatch,
+  type WorkspaceMode,
 } from "../core/index.js";
 
 export interface PingInput {
@@ -172,6 +201,10 @@ export interface PluginContext {
   permission?: { hook?: unknown };
   hook?: unknown;
   log?: unknown;
+  /** Host session API (§3.4 proven surface); read only through the guarded accessor below. */
+  session?: unknown;
+  /** Host model API (§Q6); read only through the guarded accessor below. */
+  model?: unknown;
 }
 
 /** Cleanup returned from `setup`; also carries the handlers for hosts that read hooks off the return value. */
@@ -496,6 +529,45 @@ function bestEffortUpdateMember(
 }
 
 /**
+ * Session IDs this process has bound to swarm members (3D1,
+ * #243-residual): populated on every successful `bindMemberSession`
+ * this process performs — `swarm_add` declared binds and 3C
+ * first-touch binds both route through here. Both hook handlers deny
+ * spawn tools/actions when the event session belongs to this set,
+ * regardless of agent name (a member running under agent `general`
+ * must still not spawn). Same-process limitation, honestly: the set
+ * is memory-only, so a binding made by another process (e.g. a
+ * second `opencode` process sharing the run store) is denied only
+ * after this plugin next binds/touches that session; scanning
+ * `members.json` inside hooks was explicitly rejected (hook latency
+ * + fs in a hot path). Registration is a `Set.add`, so repeated
+ * `tool.transform` fires (R7, observed 6×) stay idempotent.
+ */
+const boundMemberSessionIDs = new Set<string>();
+
+function registerBoundSessionID(sessionID: unknown): void {
+  if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
+}
+
+/** Execute-ctx sessionID for hook events (direct / `info` / nested `session` record shapes). Never throws. */
+function eventSessionID(event: unknown): string | null {
+  const direct = callSessionID(event);
+  if (direct !== null) return direct;
+  const sessionObj = safeGet(event, "session");
+  if (isRecord(sessionObj)) {
+    const nested = safeGet(sessionObj, "id") ?? safeGet(sessionObj, "sessionID");
+    if (typeof nested === "string" && nested.trim() !== "") return nested;
+  }
+  const info = safeGet(event, "info");
+  const infoSession = isRecord(info) ? safeGet(info, "session") : undefined;
+  if (isRecord(infoSession)) {
+    const nested = safeGet(infoSession, "id") ?? safeGet(infoSession, "sessionID");
+    if (typeof nested === "string" && nested.trim() !== "") return nested;
+  }
+  return null;
+}
+
+/**
  * First-touch session binding for `board_wait`/`board_post` (§Q3 fallback
  * path). `killedPolicy: "error"` (posts) refuses a killed member with
  * ERROR content; `"outcome"` (waits) reports it via the return value so
@@ -525,6 +597,7 @@ function applyFirstTouchBinding(
   }
   if (member.sessionID === null) {
     const bound = bindMemberSession(runDir, member.name, sessionID, callAgentName(callCtx));
+    registerBoundSessionID(bound.sessionID);
     return { member: bound, killed: false };
   }
   if (member.sessionID !== sessionID) {
@@ -536,9 +609,13 @@ function applyFirstTouchBinding(
     const agent = callAgentName(callCtx);
     if (agent !== undefined) {
       const refreshed = bindMemberSession(runDir, member.name, sessionID, agent);
+      registerBoundSessionID(refreshed.sessionID);
       return { member: refreshed, killed: false };
     }
   }
+  // Already-bound session verified by this process: remember it for
+  // the #243-residual spawn denial even though no bind write was needed.
+  registerBoundSessionID(sessionID);
   return { member, killed: false };
 }
 
@@ -557,6 +634,253 @@ function optionalTimeoutMs(input: Record<string, unknown>): number {
     );
   }
   return value;
+}
+
+/**
+ * Tier 3D1 swarm lifecycle helpers (§3.4).
+ *
+ * Host seam: the setup ctx carries the proven session/model APIs
+ * (§Q5a/Q6: `ctx.session.{create,prompt,wait,get,context,interrupt,
+ * remove,switchModel}`, `ctx.model.{list,default}` — all single-object
+ * args). Every read goes through `safeGet` and every candidate is
+ * validated as a function before use; absence/misshape makes the
+ * affected tool return `ERROR: host session API unavailable…` content
+ * (`guard` converts the throw) while `setup`/`registerTools` never
+ * throw. Host errors are echoed only through `boundedEcho`.
+ */
+
+/** One validated host session/model function, called with its owner as `this`. */
+type HostFn = (arg?: unknown) => Promise<unknown>;
+
+function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefined {
+  const owner = safeGet(ctx, ownerKey);
+  const fn = safeGet(owner, name);
+  if (typeof fn !== "function") return undefined;
+  const callable = fn as (arg?: unknown) => unknown;
+  return async (arg?: unknown) => callable.call(owner, arg);
+}
+
+function requireHostSessionFn(ctx: unknown, name: string): HostFn {
+  const fn = hostFn(ctx, "session", name);
+  if (fn === undefined) {
+    throw new InputError(`host session API unavailable: ctx.session.${name} is not a function`);
+  }
+  return fn;
+}
+
+function requireHostModelFn(ctx: unknown, name: string): HostFn {
+  const fn = hostFn(ctx, "model", name);
+  if (fn === undefined) {
+    throw new InputError(`host model API unavailable: ctx.model.${name} is not a function`);
+  }
+  return fn;
+}
+
+/** Bounded one-line rendering of a host/core failure for step details. */
+function detailText(error: unknown): string {
+  return boundedEcho(errorMessage(error));
+}
+
+/**
+ * Caller-bound registry member for an execute ctx, or null when the ctx
+ * carries no usable sessionID. A corrupt registry throws through to the
+ * surrounding `guard` (ERROR content) rather than silently downgrading
+ * authority derivation to coordinator-only checks.
+ */
+function callerBoundMember(runDir: string, callCtx: unknown): MemberRecord | null {
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) return null;
+  return memberBySession(runDir, sessionID);
+}
+
+function isCoordinatorAgent(callCtx: unknown): boolean {
+  return agentOf(callCtx).trim().toLowerCase() === "coordinator";
+}
+
+/** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
+function validateModelRef(value: unknown, field = "model"): MemberModelRef {
+  if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
+  assertAllowedKeys(value, ["id", "providerID", "variant"]);
+  const id = requireNonEmptyString(value, "id");
+  const providerID = requireNonEmptyString(value, "providerID");
+  const out: MemberModelRef = { id, providerID };
+  if (value["variant"] !== undefined) out.variant = requireNonEmptyString(value, "variant");
+  return out;
+}
+
+function optionalModelRef(input: Record<string, unknown>): MemberModelRef | undefined {
+  if (input["model"] === undefined) return undefined;
+  return validateModelRef(input["model"]);
+}
+
+/** Workspace mode: `"inherit"|"share"|"branch"` string or `{mode}` object; default inherit. */
+function parseWorkspaceMode(value: unknown): WorkspaceMode {
+  if (value === undefined) return "inherit";
+  const rawMode = typeof value === "string" ? value : isRecord(value) ? safeGet(value, "mode") : undefined;
+  if (isRecord(value)) assertAllowedKeys(value, ["mode"]);
+  if (rawMode === undefined) return "inherit";
+  if (rawMode === "inherit" || rawMode === "share" || rawMode === "branch") return rawMode;
+  throw new InputError(`workspace mode must be inherit, share, or branch: ${boundedEcho(rawMode)}`);
+}
+
+function optionalChannels(input: Record<string, unknown>): string[] | undefined {
+  const value = input["channels"];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new InputError("channels must be an array of channel names");
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || !CHANNEL_PATTERN.test(entry)) {
+      throw new InputError(`channels entries must match ${CHANNEL_PATTERN.source}: ${boundedEcho(entry)}`);
+    }
+    if (!out.includes(entry)) out.push(entry);
+  }
+  return out;
+}
+
+/** Fan-out count: `tasks`/`n` integer aliases in [1, 16]; both present must agree. */
+function parseFanoutCount(input: Record<string, unknown>): number {
+  let count = 1;
+  let seen = false;
+  for (const field of ["tasks", "n"]) {
+    const value = input[field];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 16) {
+      throw new InputError(`${field} must be an integer between 1 and 16: ${boundedEcho(value)}`);
+    }
+    if (seen && value !== count) throw new InputError("tasks and n must agree when both are given");
+    count = value;
+    seen = true;
+  }
+  return count;
+}
+
+const ROLE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
+
+/** Role agent for `session.create`: same-named agents pass through unchanged (host validates loudly). */
+function roleAgentForRole(role: string): string {
+  return role;
+}
+
+/** Text of one host `context()` message across the proven shapes (string / text / payload / content parts). */
+function contextMessageText(message: unknown): string {
+  if (typeof message === "string") return message;
+  if (!isRecord(message)) return "";
+  const payload = safeGet(message, "payload");
+  if (isRecord(payload)) {
+    const payloadText = safeGet(payload, "text");
+    if (typeof payloadText === "string") return payloadText;
+  }
+  const directText = safeGet(message, "text");
+  if (typeof directText === "string") return directText;
+  const collectParts = (value: unknown): string => {
+    if (typeof value === "string") return value;
+    if (!Array.isArray(value)) return "";
+    return value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (!isRecord(part)) return "";
+        const partText = safeGet(part, "text");
+        if (typeof partText === "string") return partText;
+        const partContent = safeGet(part, "content");
+        return typeof partContent === "string" ? partContent : "";
+      })
+      .filter((part) => part !== "")
+      .join("");
+  };
+  const fromContent = collectParts(safeGet(message, "content"));
+  if (fromContent !== "") return fromContent;
+  return collectParts(safeGet(message, "parts"));
+}
+
+/** Fork tail: last 20 context messages, text-joined, capped at 32KB (keeps the tail). */
+function forkContextTail(raw: unknown): string {
+  if (!Array.isArray(raw)) throw new InputError("host session API unavailable: ctx.session.context did not return an array");
+  const texts = raw.slice(-20).map((message) => contextMessageText(message)).filter((text) => text.trim() !== "");
+  const joined = texts.join("\n");
+  return joined.length > 32_768 ? joined.slice(-32_768) : joined;
+}
+
+/** `session.create` result id (`{id}` proven; `{sessionID}` tolerated). */
+function createdSessionID(raw: unknown): string | null {
+  if (typeof raw === "string" && raw.trim() !== "") return raw;
+  if (!isRecord(raw)) return null;
+  const id = safeGet(raw, "id") ?? safeGet(raw, "sessionID");
+  return typeof id === "string" && id.trim() !== "" ? id : null;
+}
+
+/** Time-set test for host `time.busy/idle` (timestamp number or boolean when present). */
+function hostTimeIsSet(value: unknown): boolean | null {
+  if (value === undefined || value === null) return null;
+  if (value === false || value === 0 || value === "") return false;
+  return true;
+}
+
+interface ParsedSessionGet {
+  busy: boolean | null;
+  idle: boolean | null;
+  tokensTotal: number | null;
+  modelID: string | null;
+  outcome: string | null;
+}
+
+/** Defensive parse of a `session.get` record; misshapen fields degrade to null, never throw. */
+function parseSessionGet(raw: unknown): ParsedSessionGet {
+  const parsed: ParsedSessionGet = { busy: null, idle: null, tokensTotal: null, modelID: null, outcome: null };
+  if (!isRecord(raw)) return parsed;
+  const time = safeGet(raw, "time");
+  if (isRecord(time)) {
+    parsed.busy = hostTimeIsSet(safeGet(time, "busy"));
+    parsed.idle = hostTimeIsSet(safeGet(time, "idle"));
+  }
+  const tokens = safeGet(raw, "tokens");
+  if (typeof tokens === "number" && Number.isFinite(tokens)) {
+    parsed.tokensTotal = tokens;
+  } else if (isRecord(tokens)) {
+    let total: number | null = null;
+    for (const key of ["input", "output", "reasoning"]) {
+      const value = safeGet(tokens, key);
+      if (typeof value === "number" && Number.isFinite(value)) total = (total ?? 0) + value;
+    }
+    parsed.tokensTotal = total;
+  }
+  const model = safeGet(raw, "model");
+  if (typeof model === "string" && model.trim() !== "") {
+    parsed.modelID = model;
+  } else if (isRecord(model)) {
+    const modelID = safeGet(model, "id");
+    if (typeof modelID === "string" && modelID.trim() !== "") parsed.modelID = modelID;
+  }
+  const outcome = safeGet(raw, "outcome");
+  if (typeof outcome === "string" && outcome.trim() !== "") parsed.outcome = outcome;
+  return parsed;
+}
+
+/** Host schema fragments for swarm tools (model object, channel/member names). */
+function modelSchema(): ToolInputSchema {
+  return {
+    type: "object",
+    description: "Model reference: {id, providerID} required strings, optional variant. Never hardcoded by the plugin.",
+    required: ["id", "providerID"],
+    properties: {
+      id: { type: "string", minLength: 1 },
+      providerID: { type: "string", minLength: 1 },
+      variant: { type: "string", minLength: 1 },
+    },
+    additionalProperties: false,
+  };
+}
+
+function channelNameSchema(description: string): ToolInputSchema {
+  return { type: "string", pattern: CHANNEL_PATTERN.source, minLength: 1, description };
+}
+
+function workspaceModeSchema(): ToolInputSchema {
+  return {
+    type: "object",
+    description: "Workspace selection {mode: inherit|share|branch} (a bare mode string is also accepted); default inherit.",
+    properties: { mode: { type: "string", enum: ["inherit", "share", "branch"] } },
+    additionalProperties: false,
+  };
 }
 
 /** Best-effort tool name from a `tool.execute.before` event (§9 keys); never throws (#150/#163). */
@@ -1279,6 +1603,664 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         return jsonResult({ ok: true, runId });
       }),
   });
+
+  editor.add({
+    name: "swarm_add",
+    description:
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        name: memberSchema("Base member name (fan-out appends -1..-n)."),
+        brief: { type: "string", minLength: 1, description: "Brief text posted as `@name <brief>` and prompted to the new session." },
+        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
+        model: modelSchema(),
+        workspace: workspaceModeSchema(),
+        channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
+        tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
+        n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
+        fork: {
+          type: "object",
+          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session).",
+          properties: {
+            fromMember: memberSchema("Fork source member name."),
+            sessionID: { type: "string", minLength: 1, description: "Fork source host session id." },
+          },
+          additionalProperties: false,
+        },
+      },
+      required: ["runId", "name", "brief"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "workspace", "channels", "tasks", "n", "fork"]);
+        const runId = requireRunId(record);
+        const runDir = runDirFor(ctx, runId);
+        const baseName = requireNonEmptyString(record, "name");
+        if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
+          throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
+        }
+        const brief = requireNonEmptyString(record, "brief");
+        const roleOpt = optionalString(record, "role");
+        if (roleOpt !== undefined && !ROLE_NAME_PATTERN.test(roleOpt)) {
+          throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
+        }
+        const modelRef = optionalModelRef(record);
+        const workspaceMode = parseWorkspaceMode(record["workspace"]);
+        const channels = optionalChannels(record);
+        const count = parseFanoutCount(record);
+        const memberNames: string[] = [];
+        for (let i = 1; i <= count; i += 1) {
+          const memberName = count > 1 ? `${baseName}-${i}` : baseName;
+          if (!MEMBER_PATTERN.test(memberName)) {
+            throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
+          }
+          memberNames.push(memberName);
+        }
+        // Fork resolution BEFORE creating anything for any member (§R4):
+        // the source context tail is fetched first, so an unresolvable
+        // source fails with zero side effects.
+        let forkPrefix = "";
+        if (record["fork"] !== undefined) {
+          const fork = requireObjectField(record, "fork");
+          assertAllowedKeys(fork, ["fromMember", "sessionID"]);
+          const fromMember = optionalString(fork, "fromMember");
+          const forkSessionID = optionalString(fork, "sessionID");
+          let sourceSessionID: string | null = null;
+          if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
+            sourceSessionID = forkSessionID;
+          } else if (fromMember !== undefined && fromMember.trim() !== "") {
+            let sourceMember: MemberRecord | null = null;
+            try {
+              sourceMember = getMember(runDir, fromMember);
+            } catch (error) {
+              throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
+            }
+            sourceSessionID = sourceMember.sessionID;
+            if (sourceSessionID === null) {
+              throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
+            }
+          } else {
+            sourceSessionID = callSessionID(callCtx);
+          }
+          if (sourceSessionID === null || sourceSessionID.trim() === "") {
+            throw new InputError("swarm_add fork source unresolvable: no sessionID given and no caller/fork session available");
+          }
+          const contextFn = requireHostSessionFn(ctx, "context");
+          let rawContext: unknown;
+          try {
+            rawContext = await contextFn({ sessionID: sourceSessionID });
+          } catch (error) {
+            throw new InputError(
+              `swarm_add fork source unresolvable (session ${boundedEcho(sourceSessionID)}): ${detailText(error)}`,
+            );
+          }
+          const tail = forkContextTail(rawContext);
+          if (tail.trim() === "") {
+            throw new InputError(`swarm_add fork source produced no context text (session ${boundedEcho(sourceSessionID)})`);
+          }
+          forkPrefix = `--- forked context (session ${boundedEcho(sourceSessionID)}) ---\n${tail}\n--- end forked context ---\n\n`;
+        }
+        // Preflight the session functions before any member is created:
+        // absence fails clean, while a mid-sequence create *failure*
+        // leaves the unbound record for a resume retry (below).
+        const createFn = requireHostSessionFn(ctx, "create");
+        const promptFn = requireHostSessionFn(ctx, "prompt");
+        const callerMember = callerBoundMember(runDir, callCtx);
+        const parentMember = callerMember?.name ?? "coordinator";
+        const projectDir = resolveCwd(ctx);
+        const membersOut: Array<Record<string, unknown>> = [];
+        for (const memberName of memberNames) {
+          const existing = registryMember(runDir, memberName);
+          if (existing !== null && existing.state === "killed") {
+            throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
+          }
+          if (existing !== null && existing.sessionID !== null) {
+            throw new InputError(
+              `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+            );
+          }
+          if (existing === null) {
+            try {
+              addMember(runDir, {
+                name: memberName,
+                role: roleOpt ?? "worker",
+                parentMember,
+                workspace: { mode: workspaceMode },
+                ...(modelRef !== undefined ? { model: modelRef } : {}),
+                ...(channels !== undefined ? { channels } : {}),
+              });
+            } catch (error) {
+              throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
+            }
+          }
+          const effectiveRole = roleOpt ?? existing?.role ?? "worker";
+          const roleAgent = roleAgentForRole(effectiveRole);
+          let workspace: MemberWorkspace;
+          try {
+            workspace = createMemberWorkspace(runDir, projectDir, memberName, workspaceMode);
+          } catch (error) {
+            throw new InputError(
+              `swarm_add workspace step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
+            );
+          }
+          const wsPath = workspace.path ?? projectDir;
+          let sessionID: string;
+          try {
+            const created = await createFn({
+              agent: roleAgent,
+              location: { directory: wsPath },
+              ...(modelRef !== undefined ? { model: modelRef } : {}),
+            });
+            const createdID = createdSessionID(created);
+            if (createdID === null) throw new Error("session.create returned no session id");
+            sessionID = createdID;
+          } catch (error) {
+            throw new InputError(
+              `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
+            );
+          }
+          try {
+            bindMemberSession(runDir, memberName, sessionID, roleAgent);
+          } catch (error) {
+            throw new InputError(
+              `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+            );
+          }
+          registerBoundSessionID(sessionID);
+          let briefMessage;
+          try {
+            briefMessage = appendBoardMessage(runDir, { from: "coordinator", text: `@${memberName} ${brief}` });
+          } catch (error) {
+            throw new InputError(
+              `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
+            );
+          }
+          try {
+            await promptFn({ sessionID, text: `${forkPrefix}${brief}` });
+          } catch (error) {
+            throw new InputError(
+              `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
+            );
+          }
+          membersOut.push({
+            name: memberName,
+            sessionID,
+            workspace: wsPath,
+            workspaceMode: workspace.mode,
+            role: effectiveRole,
+            createdSeq: briefMessage.seq,
+          });
+        }
+        return jsonResult({ members: membersOut });
+      }),
+  });
+
+  editor.add({
+    name: "swarm_status",
+    description:
+      "Render swarm member status (Tier 3D1): one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels and receipts. Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
+    input: {
+      type: "object",
+      properties: { runId: runIdSchema() },
+      required: ["runId"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId"]);
+        const runId = requireRunId(record);
+        const runDir = runDirFor(ctx, runId);
+        const members = listMembers(runDir);
+        const getFn = hostFn(ctx, "session", "get");
+        let boundCount = 0;
+        let killedCount = 0;
+        const lines: string[] = [];
+        for (const member of members) {
+          if (member.sessionID !== null) boundCount += 1;
+          if (member.state === "killed") killedCount += 1;
+          let parsedGet: ParsedSessionGet | null = null;
+          if (member.sessionID !== null && getFn !== undefined) {
+            try {
+              parsedGet = parseSessionGet(await getFn({ sessionID: member.sessionID }));
+            } catch {
+              parsedGet = null;
+            }
+          }
+          let derivedState: string = member.state;
+          if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
+            derivedState = "working";
+          }
+          const modelText = member.model?.id ?? parsedGet?.modelID ?? "inherit";
+          const workspaceText = member.workspace.path ?? member.workspace.mode;
+          const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
+          const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
+          const sessionText = member.sessionID === null ? "unbound" : "bound";
+          const tokensText =
+            parsedGet !== null && parsedGet.tokensTotal !== null ? String(parsedGet.tokensTotal) : "unknown";
+          lines.push(
+            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText}`,
+          );
+        }
+        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount}`;
+        return textResult([header, ...lines].join("\n"));
+      }),
+  });
+
+  editor.add({
+    name: "swarm_kill",
+    description:
+      "Kill a swarm member (Tier 3D1, §Q2): coordinator, or the member that added the target (parentMember), only. Land guard refuses unlanded workspace commits unless force:true. Protocol: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        name: memberSchema("Member to kill."),
+        force: { type: "boolean", description: "Override the unlanded-commits land guard." },
+      },
+      required: ["runId", "name"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "name", "force"]);
+        const runId = requireRunId(record);
+        const name = requireNonEmptyString(record, "name");
+        const force = record["force"];
+        if (force !== undefined && typeof force !== "boolean") {
+          throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
+        }
+        const runDir = runDirFor(ctx, runId);
+        const target = getMember(runDir, name);
+        const callerMember = callerBoundMember(runDir, callCtx);
+        const authorized =
+          isCoordinatorAgent(callCtx) ||
+          (callerMember !== null && target.parentMember === callerMember.name);
+        if (!authorized) {
+          throw new InputError(
+            `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+          );
+        }
+        if (target.state === "killed") {
+          let workspaceRemoved = true;
+          let detail: string | undefined;
+          if (target.workspace.mode !== "inherit" && target.workspace.path !== undefined) {
+            try {
+              removeMemberWorkspace(runDir, target.name);
+              workspaceRemoved = getMember(runDir, target.name).workspace.path === undefined;
+              if (!workspaceRemoved) detail = "workspace: path remains after removal";
+            } catch (error) {
+              workspaceRemoved = false;
+              detail = `workspace: ${detailText(error)}`;
+            }
+          }
+          return jsonResult({
+            outcome: "killed",
+            alreadyKilled: true,
+            name: target.name,
+            interrupted: false,
+            workspaceRemoved,
+            ...(detail !== undefined ? { detail } : {}),
+          });
+        }
+        // Land guard (§Q2): refresh commits-ahead before flagging the kill;
+        // a refresh failure here fails with ERROR content, member NOT flagged.
+        let workspaceNow = target.workspace;
+        if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
+          workspaceNow = refreshMemberWorkspace(runDir, target.name);
+        }
+        if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
+          throw new InputError(
+            `swarm_kill refused: member ${target.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
+          );
+        }
+        const marked = markMemberKilled(runDir, target.name);
+        const sessionID = marked.sessionID;
+        const details: string[] = [];
+        let interrupted = false;
+        if (sessionID !== null) {
+          const interruptFn = hostFn(ctx, "session", "interrupt");
+          if (interruptFn === undefined) {
+            details.push("interrupt: host session API unavailable");
+          } else {
+            try {
+              const interruptResult = await interruptFn({ sessionID });
+              const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+              interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
+            } catch (error) {
+              details.push(`interrupt: ${detailText(error)}`);
+            }
+          }
+          const waitFn = hostFn(ctx, "session", "wait");
+          if (waitFn === undefined) {
+            details.push("wait: host session API unavailable");
+          } else {
+            try {
+              await waitFn({ sessionID });
+            } catch (error) {
+              details.push(`wait: ${detailText(error)}`);
+            }
+          }
+        }
+        let workspaceRemoved = false;
+        try {
+          removeMemberWorkspace(runDir, target.name);
+          workspaceRemoved =
+            marked.workspace.mode === "inherit" || getMember(runDir, target.name).workspace.path === undefined;
+          if (!workspaceRemoved) details.push("workspace: path remains after removal");
+        } catch (error) {
+          details.push(`workspace: ${detailText(error)}`);
+        }
+        if (sessionID !== null) {
+          const removeFn = hostFn(ctx, "session", "remove");
+          if (removeFn === undefined) {
+            details.push("session.remove: host session API unavailable");
+          } else {
+            try {
+              await removeFn({ sessionID });
+            } catch (error) {
+              details.push(`session.remove: ${detailText(error)}`);
+            }
+          }
+        }
+        try {
+          appendBoardMessage(runDir, { from: "coordinator", text: `@coordinator [killed] ${target.name}` });
+        } catch (error) {
+          details.push(`board notice: ${detailText(error)}`);
+        }
+        return jsonResult({
+          outcome: "killed",
+          name: target.name,
+          interrupted,
+          workspaceRemoved,
+          sessionID,
+          ...(details.length > 0 ? { detail: details.join("; ") } : {}),
+        });
+      }),
+  });
+
+  editor.add({
+    name: "swarm_model",
+    description:
+      "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row).",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        name: memberSchema("Target member (default: caller-bound member, else coordinator self)."),
+        model: modelSchema(),
+      },
+      required: ["runId", "model"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "name", "model"]);
+        const runId = requireRunId(record);
+        if (record["model"] === undefined) throw new InputError("model is required");
+        const modelRef = validateModelRef(record["model"]);
+        const nameOpt = optionalString(record, "name");
+        if (nameOpt !== undefined && nameOpt.trim() === "") {
+          throw new InputError("name must be a non-empty string");
+        }
+        const runDir = runDirFor(ctx, runId);
+        const callerMember = callerBoundMember(runDir, callCtx);
+        const targetName = nameOpt ?? callerMember?.name;
+        if (targetName === undefined) {
+          if (!isCoordinatorAgent(callCtx)) {
+            throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
+          }
+          const selfSessionID = callSessionID(callCtx);
+          if (selfSessionID === null) {
+            throw new InputError("swarm_model denied: coordinator self-switch requires the caller sessionID");
+          }
+          const switchFn = requireHostSessionFn(ctx, "switchModel");
+          try {
+            await switchFn({ sessionID: selfSessionID, model: modelRef });
+          } catch (error) {
+            throw new InputError(
+              `swarm_model self-switch failed for session ${boundedEcho(selfSessionID)}: ${detailText(error)}`,
+            );
+          }
+          return jsonResult({ switched: "coordinator-self", model: modelRef });
+        }
+        const target = getMember(runDir, targetName);
+        if (target.state === "killed") {
+          throw new InputError(`swarm_model denied: member ${target.name} is killed`);
+        }
+        if (target.sessionID !== null) {
+          const getFn = requireHostSessionFn(ctx, "get");
+          let parsedGet: ParsedSessionGet;
+          try {
+            parsedGet = parseSessionGet(await getFn({ sessionID: target.sessionID }));
+          } catch (error) {
+            throw new InputError(
+              `swarm_model cannot verify member ${target.name} is not busy (session.get failed): ${detailText(error)}`,
+            );
+          }
+          if (parsedGet.busy === true && parsedGet.idle !== true) {
+            throw new InputError(`swarm_model refused: member ${target.name} is busy; wait for it to stop`);
+          }
+          const switchFn = requireHostSessionFn(ctx, "switchModel");
+          try {
+            await switchFn({ sessionID: target.sessionID, model: modelRef });
+          } catch (error) {
+            throw new InputError(
+              `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+            );
+          }
+          try {
+            updateMember(runDir, target.name, { model: modelRef });
+          } catch (error) {
+            throw new InputError(
+              `swarm_model switched session ${boundedEcho(target.sessionID)} for member ${target.name} but the registry update failed: ${detailText(error)}`,
+            );
+          }
+          return jsonResult({ switched: target.name, name: target.name, model: modelRef, sessionID: target.sessionID });
+        }
+        updateMember(runDir, target.name, { model: modelRef });
+        return jsonResult({ switched: target.name, name: target.name, model: modelRef, sessionID: null });
+      }),
+  });
+
+  editor.add({
+    name: "swarm_models",
+    description:
+      "List host models live (Tier 3D1, §Q6): one line per model `providerID/id variants=… quota_remaining=unknown quota_resets=unknown`, plus a `default:` line. No model ids are hardcoded and no quota numbers are fabricated (no host quota surface exists).",
+    input: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, []);
+        const listFn = requireHostModelFn(ctx, "list");
+        let rawList: unknown;
+        try {
+          rawList = await listFn(undefined);
+        } catch (error) {
+          throw new InputError(`host model API unavailable: ctx.model.list failed: ${detailText(error)}`);
+        }
+        const entries: unknown[] = Array.isArray(rawList)
+          ? rawList
+          : isRecord(rawList) && Array.isArray(safeGet(rawList, "data"))
+            ? (safeGet(rawList, "data") as unknown[])
+            : [];
+        if (entries.length === 0) {
+          throw new InputError("host model API unavailable: ctx.model.list returned no model records");
+        }
+        const renderModel = (entry: unknown): string | null => {
+          if (!isRecord(entry)) return null;
+          const providerID = safeGet(entry, "providerID");
+          const id = safeGet(entry, "id") ?? safeGet(entry, "modelID");
+          if (typeof providerID !== "string" || providerID.trim() === "" || typeof id !== "string" || id.trim() === "") {
+            return null;
+          }
+          const variantsRaw = safeGet(entry, "variants");
+          const variantIDs: string[] = [];
+          if (Array.isArray(variantsRaw)) {
+            for (const variant of variantsRaw) {
+              if (typeof variant === "string" && variant.trim() !== "") variantIDs.push(variant);
+              else if (isRecord(variant)) {
+                const variantID = safeGet(variant, "id");
+                if (typeof variantID === "string" && variantID.trim() !== "") variantIDs.push(variantID);
+              }
+            }
+          }
+          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown quota_resets=unknown`;
+        };
+        const lines: string[] = [];
+        for (const entry of entries) {
+          const line = renderModel(entry);
+          if (line !== null) lines.push(line);
+        }
+        if (lines.length === 0) {
+          throw new InputError("host model API unavailable: ctx.model.list returned no usable model records");
+        }
+        let defaultText = "unknown";
+        const defaultFn = hostFn(ctx, "model", "default");
+        if (defaultFn !== undefined) {
+          try {
+            const rawDefault = await defaultFn(undefined);
+            const recordDefault = isRecord(rawDefault) && isRecord(safeGet(rawDefault, "data"))
+              ? (safeGet(rawDefault, "data") as Record<string, unknown>)
+              : rawDefault;
+            if (isRecord(recordDefault)) {
+              const providerID = safeGet(recordDefault, "providerID");
+              const id = safeGet(recordDefault, "id") ?? safeGet(recordDefault, "modelID");
+              if (typeof providerID === "string" && typeof id === "string" && providerID.trim() !== "" && id.trim() !== "") {
+                defaultText = `${providerID}/${id}`;
+              }
+            }
+          } catch {
+            defaultText = "unknown";
+          }
+        }
+        lines.push(`default: ${defaultText}`);
+        return textResult(lines.join("\n"));
+      }),
+  });
+
+  editor.add({
+    name: "swarm_title",
+    description:
+      "Set the run title as a board post from coordinator with text `[title] <title>` (Tier 3D1); returns JSON {seq}. Coordinator agent only. No run.json field is mutated (honest board-post port of agy's UI title).",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        title: { type: "string", minLength: 1, description: "Run title text." },
+      },
+      required: ["runId", "title"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "title"]);
+        const runId = requireRunId(record);
+        const title = requireNonEmptyString(record, "title");
+        if (!isCoordinatorAgent(callCtx)) {
+          const agent = agentOf(callCtx);
+          throw new InputError(
+            `swarm_title denied: coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+          );
+        }
+        const message = appendBoardMessage(runDirFor(ctx, runId), { from: "coordinator", text: `[title] ${title}` });
+        return jsonResult({ seq: message.seq });
+      }),
+  });
+
+  editor.add({
+    name: "swarm_channel",
+    description:
+      "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags.",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"], description: "Channel operation." },
+        name: channelNameSchema("Channel name (required except for list)."),
+        topic: { type: "string", description: "Channel topic for create." },
+        member: memberSchema("Target member for subscribe/unsubscribe."),
+      },
+      required: ["runId", "op"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "op", "name", "topic", "member"]);
+        const runId = requireRunId(record);
+        const op = requireNonEmptyString(record, "op");
+        if (op !== "create" && op !== "subscribe" && op !== "unsubscribe" && op !== "list" && op !== "archive") {
+          throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
+        }
+        const runDir = runDirFor(ctx, runId);
+        const coordinator = isCoordinatorAgent(callCtx);
+        const callerMember = callerBoundMember(runDir, callCtx);
+        if (op === "list") {
+          const channels = loadMembers(runDir).channels.map((channel) => ({ ...channel }));
+          return jsonResult({ channels });
+        }
+        const channelName = requireNonEmptyString(record, "name");
+        if (!CHANNEL_PATTERN.test(channelName)) {
+          throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
+        }
+        if (op === "create" || op === "archive") {
+          if (!coordinator) {
+            throw new InputError(`swarm_channel ${op} denied: coordinator only`);
+          }
+          if (op === "create") {
+            const topic = optionalString(record, "topic") ?? "";
+            const created = createChannel(runDir, { name: channelName, topic, creator: "coordinator" });
+            return jsonResult({ op, channel: created.name, record: created });
+          }
+          archiveChannel(runDir, channelName);
+          return jsonResult({ op, channel: channelName, archived: true });
+        }
+        // subscribe / unsubscribe: coordinator for any member; a bound
+        // member only for itself.
+        const memberOpt = optionalString(record, "member");
+        if (memberOpt !== undefined && memberOpt.trim() === "") {
+          throw new InputError("member must be a non-empty string");
+        }
+        let targetMember: string | undefined;
+        if (coordinator) {
+          targetMember = memberOpt;
+          if (targetMember === undefined) {
+            throw new InputError(`swarm_channel ${op} denied: member is required`);
+          }
+        } else if (callerMember !== null) {
+          targetMember = memberOpt ?? callerMember.name;
+          if (targetMember !== callerMember.name) {
+            throw new InputError(
+              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${callerMember.name})`,
+            );
+          }
+        } else {
+          throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
+        }
+        if (op === "subscribe") subscribeMember(runDir, targetMember, channelName);
+        else unsubscribeMember(runDir, targetMember, channelName);
+        return jsonResult({ op, channel: channelName, member: targetMember });
+      }),
+  });
 }
 
 function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
@@ -1297,8 +2279,22 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       }
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
-      if (isSwarmSubagentRoleAgent(event) && (isSpawnTool(action) || isSpawnTool(tool))) {
+      const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
+      if (spawnAction && isSwarmSubagentRoleAgent(event)) {
         markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx);
+      } else if (spawnAction) {
+        // #243-residual (3D1): a session this process bound to a member
+        // must not spawn regardless of its agent name (e.g. `general`).
+        // Missing sessionID in the event falls through to the role rule.
+        const boundSessionID = eventSessionID(event);
+        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+          markDenied(
+            event,
+            notes,
+            `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
+            hostCtx,
+          );
+        }
       }
     } catch (error) {
       notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
@@ -1342,6 +2338,17 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
           `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
           hostCtx,
         );
+      } else if (isSpawnTool(toolName)) {
+        // #243-residual (3D1): bound member sessions never spawn, any agent.
+        const boundSessionID = eventSessionID(event);
+        if (boundSessionID !== null && boundMemberSessionIDs.has(boundSessionID)) {
+          markDenied(
+            event,
+            notes,
+            `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
+            hostCtx,
+          );
+        }
       }
     } catch (error) {
       notes.push(`tool.execute.before handler ignored malformed event (${errorMessage(error)})`);

@@ -11,7 +11,10 @@ own their conversations. The shared board is your only control channel.
 
 `teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
 `teamwork_board_read`, `teamwork_board_wait`, `teamwork_view_write`,
-`teamwork_plan_write`. (Seam: plugin contract — see `agents/README.md`.)
+`teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
+`teamwork_swarm_kill`, `teamwork_swarm_model`, `teamwork_swarm_models`,
+`teamwork_swarm_title`, `teamwork_swarm_channel`.
+(Seam: plugin contract — see `agents/README.md`.)
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_run_create` — none required, optional `goal`
@@ -27,6 +30,17 @@ on `teamwork_board_wait`/member-filtered `teamwork_board_read`. `runId` is
 the `runId` returned by `teamwork_run_create`; pass that same value to every
 other tool and include it in every brief/dispatch so the recipient can call
 the run-scoped tools.
+
+Swarm lifecycle usage (Tier 3D1):
+
+- `teamwork_swarm_add` — required `runId`, `name`, `brief`; optional `role`,
+  `model`, `workspace`, `channels`, `tasks`/`n` (fan-out 1–16), `fork`.
+- `teamwork_swarm_status` — required `runId`; renders member states/models.
+- `teamwork_swarm_kill` — `runId`, `name`, optional `force` (land guard).
+- `teamwork_swarm_model` — `runId`, `model`; optional `name` (omit = self).
+- `teamwork_swarm_models` — no parameters; lists live host models.
+- `teamwork_swarm_title` — `runId`, `title`; coordinator-only board post.
+- `teamwork_swarm_channel` — `runId`, `op`; optional `name`, `topic`, `member`.
 
 ## Workflow
 

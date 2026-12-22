@@ -202,7 +202,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
-    "model drives all eight teamwork tools in order; XDG store persisted",
+    "model drives the eight core teamwork tools in order; XDG store persisted",
     async () => {
       const project = makeProject(bundlePath);
 
@@ -227,7 +227,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(list?.stdout).toContain("opencode-teamwork");
       expect(list?.stdout).toContain(join(project.dir, ".opencode/plugins/teamwork.js"));
 
-      // #222: exercise ALL EIGHT registered tools in one root session, in
+      // #222: exercise the eight core tools in one root session, in
       // order. The prompt must be literal: the model copies the view/plan
       // fixtures below verbatim as tool arguments.
       const viewFixture =
@@ -382,6 +382,92 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       for (const ping of pings) expect(ping.output).toBe("pong:depth2");
       expect(parsed.texts.join("\n")).toContain("pong:depth2");
       expect(parsed.sessionIDs.size).toBeGreaterThanOrEqual(2);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "Tier 3D1 lifecycle: coordinator run_create -> swarm_add alpha -> swarm_status -> swarm_kill on the real host",
+    async () => {
+      const project = makeProject(bundlePath);
+      // The root session runs AS the coordinator agent (`--agent coordinator`)
+      // so execute ctx agent === "coordinator": swarm_kill authority and the
+      // coordinator board authorship come from the real identity seam. The
+      // worker session swarm_add creates runs agents/worker.md (the harness
+      // copies agents/*.md) and is parked/interrupted deterministically by
+      // swarm_kill — assertions scope to deterministic artifacts only
+      // (members.json binding, board brief, status line, killed record),
+      // never to worker model text.
+      const prompt =
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        '1. teamwork_run_create with goal "tier3d1 lifecycle". Take the runId from its JSON output.\n' +
+        '2. teamwork_swarm_add with runId set to that runId, name "alpha", no model/workspace overrides, and brief set to exactly: "Worker alpha task for run RUNID_LITERAL: call teamwork_board_wait with member alpha sinceSeq 0, then reply with exactly ALPHA_OK and stop." Replace RUNID_LITERAL with the runId from step 1.\n' +
+        "3. teamwork_swarm_status with that runId.\n" +
+        '4. teamwork_swarm_kill with that runId and name "alpha".\n' +
+        "Then reply with ONLY the runId and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario3-lifecycle.jsonl", run.stdout);
+      saveEvidence("scenario3-lifecycle.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario3-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const created = completedTool(parsed, "teamwork_run_create");
+      const added = completedTool(parsed, "teamwork_swarm_add");
+      const status = completedTool(parsed, "teamwork_swarm_status");
+      const killed = completedTool(parsed, "teamwork_swarm_kill");
+
+      const createOut = JSON.parse(created.output) as Record<string, unknown>;
+      const runId = String(createOut["runId"] ?? "");
+      expect(runId).toMatch(/^[a-z0-9-]{1,40}$/);
+
+      const addOut = JSON.parse(added.output) as { members?: Array<Record<string, unknown>> };
+      expect(Array.isArray(addOut.members)).toBe(true);
+      expect(addOut.members).toHaveLength(1);
+      expect(addOut.members?.[0]?.["name"]).toBe("alpha");
+      const boundSessionID = String(addOut.members?.[0]?.["sessionID"] ?? "");
+      expect(boundSessionID).toMatch(/^ses_/);
+
+      expect(status.output).toContain("alpha ");
+      expect(status.output).toContain("session=bound");
+
+      const killOut = JSON.parse(killed.output) as Record<string, unknown>;
+      expect(killOut["outcome"]).toBe("killed");
+      expect(killOut["name"]).toBe("alpha");
+      expect(killOut["workspaceRemoved"]).toBe(true);
+
+      const storeRoot = join(project.xdg, "opencode", "teamwork");
+      expect(existsSync(storeRoot)).toBe(true);
+      let runDir: string | undefined;
+      for (const key of readdirSync(storeRoot)) {
+        const candidate = join(storeRoot, key, runId);
+        if (existsSync(candidate)) runDir = candidate;
+      }
+      if (runDir === undefined) throw new Error(`run dir for ${runId} not found under ${storeRoot}`);
+
+      const members = JSON.parse(readFileSync(join(runDir, "members.json"), "utf8")) as {
+        members?: Array<Record<string, unknown>>;
+      };
+      const alpha = members.members?.find((m) => m["name"] === "alpha");
+      expect(alpha).toBeDefined();
+      expect(alpha?.["sessionID"]).toBe(boundSessionID);
+      expect(alpha?.["state"]).toBe("killed");
+      expect(alpha?.["parentMember"]).toBe("coordinator");
+
+      const boardRaw = readFileSync(join(runDir, "board.jsonl"), "utf8");
+      saveEvidence("scenario3-board.jsonl", boardRaw);
+      expect(boardRaw).toContain("@alpha Worker alpha task");
+      expect(boardRaw).toContain("[killed] alpha");
     },
     TEST_TIMEOUT_MS,
   );
