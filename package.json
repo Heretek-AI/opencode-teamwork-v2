@@ -49,10 +49,12 @@
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint.mjs",
     "build": "node scripts/build.mjs",
+    "preinstall": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'bun.exe':'bun',['--version'],{encoding:'utf8'});const v=String(r.stdout||'').trim().split('.').map(Number);const ok=!r.error&&r.status===0&&v.length>=3&&v.every((n)=>Number.isFinite(n))&&(v[0]>1||(v[0]===1&&(v[1]>4||(v[1]===4&&v[2]>=4))));if(!ok){console.error('opencode-teamwork-v2 requires bun >=1.4.4 on PATH: its opencode-teamwork bin runs under a bun shebang and dies exit 127 on node-only machines. Install bun from https://bun.sh and retry.');process.exit(1)}\"",
+    "prepare": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
-    "check": "bun run typecheck && bun run lint && bun run test:unit"
+    "check": "bun run typecheck && bun run lint && bun run test:unit && bun run build"
   },
   "dependencies": {},
   "devDependencies": {

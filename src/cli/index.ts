@@ -60,6 +60,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
+  WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
   isValidRunId,
@@ -90,7 +91,7 @@ export const HELP_LINES: readonly string[] = [
   "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
-  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; spec splits variant at the last '#' and provider at the first '/')",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
   "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected.",
@@ -1662,7 +1663,9 @@ export function normalizeStallReport(raw: unknown): StallReportSummary {
   };
 }
 
-const TIER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// Single source of truth (#339): the CLI gate is the core pattern, so a
+// name the CLI accepts can never be rejected by core as runtime exit 1.
+const TIER_NAME_PATTERN = WORKFLOW_TIER_PATTERN;
 
 export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error: string };
 
@@ -1700,12 +1703,14 @@ export function parseTierModelSpec(spec: string): TierSpecParse {
 }
 
 /**
- * One `tiers --list` line: `<tier>=<provider>/<model>[#<variant>|#managed]`.
- * `#managed` marks a declared tier with no variant (the declared-ref shape
- * has no variant to show); a present variant renders as `#<variant>`.
+ * One `tiers --list` line: `<tier>=<provider>/<model>[#<variant>]`.
+ * A present variant renders as `#<variant>`; no variant renders bare, so
+ * the output round-trips through `tiers set` without minting one (#345) —
+ * the old `#managed` sentinel collided with a real variant named
+ * `managed`, making the two stored shapes indistinguishable.
  */
 export function formatTierLine(tier: string, ref: TierModelRef): string {
-  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "#managed";
+  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "";
   return `${tier}=${ref.providerID}/${ref.id}${variant}`;
 }
 
@@ -1803,6 +1808,17 @@ function usageExit(io: ResolvedIO): number {
   return 2;
 }
 
+/**
+ * A `<runId>` token must not be flag-like (#331): the core ID_PATTERN
+ * (`^[a-z0-9-]{1,40}$`) allows a leading `-`, so `--bogus`/`--project`
+ * otherwise validate and surface as a runtime "run dir does not exist"
+ * (exit 1) instead of malformed usage (exit 2). Generated runIds never
+ * start with `-`, so no legitimate id is excluded.
+ */
+function isRunIdToken(token: string | undefined): token is string {
+  return token !== undefined && !token.startsWith("-") && isValidRunId(token);
+}
+
 /** Malformed-flag rejection: ERROR line + usage, exit 2 (usage-error contract). */
 function flagErrorExit(io: ResolvedIO, message: string): number {
   io.stderr(`ERROR: ${boundedEcho(message)}`);
@@ -1829,14 +1845,27 @@ function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): s
  */
 function explicitProjectError(io: ResolvedIO, flagProject: string | undefined): number | undefined {
   if (flagProject === undefined) return undefined;
-  let isDir = false;
+  // Name the actual condition (#367, mirroring core canonicalProjectDir):
+  // ENOENT really is missing; an existing regular file (or a path through
+  // one, ENOTDIR) is "not a directory"; anything else is uninspectable.
   try {
-    isDir = statSync(flagProject).isDirectory();
-  } catch {
-    isDir = false;
-  }
-  if (!isDir) {
-    io.stderr(`ERROR: project dir does not exist: ${boundedEcho(flagProject)}`);
+    if (!statSync(flagProject).isDirectory()) {
+      io.stderr(`ERROR: project dir is not a directory: ${boundedEcho(flagProject)}`);
+      return 1;
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      io.stderr(`ERROR: project dir does not exist: ${boundedEcho(flagProject)}`);
+    } else if (code === "ENOTDIR") {
+      io.stderr(`ERROR: project dir is not a directory: ${boundedEcho(flagProject)}`);
+    } else {
+      // Code only, not the full error message: fs messages re-echo the path,
+      // which would defeat the bounded echo above for huge paths (#159).
+      io.stderr(
+        `ERROR: cannot inspect project dir ${boundedEcho(flagProject)}: ${code ?? errorMessageOf(error)}`,
+      );
+    }
     return 1;
   }
   return undefined;
@@ -2049,7 +2078,11 @@ type MemberParse = { status: "error" } | { status: "ok"; member: string };
 function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | undefined {
   if (!isFlagPresent(arg, "--member")) return undefined;
   const value = flagValue(arg, rest, i, "--member");
-  if (value === undefined || value.trim().length === 0) return { status: "error" };
+  // Flag-like values are a missing-value typo, not a member named '--since'
+  // (#365): reject like --project/--clear and the kill/wake/add member
+  // positionals, which all refuse '-'-led tokens. Valid member names never
+  // start with '-'.
+  if (value === undefined || value.trim().length === 0 || value.startsWith("-")) return { status: "error" };
   return { status: "ok", member: value };
 }
 
@@ -2096,7 +2129,7 @@ function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFl
   }
   const memberResult = parseMemberFlag(arg, rest, index);
   if (memberResult?.status === "error") {
-    return { status: "error", message: "--member requires a non-blank name" };
+    return { status: "error", message: "--member requires a non-blank name (a flag-like token is not a value)" };
   }
   if (memberResult?.status === "ok") {
     return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
@@ -2125,7 +2158,7 @@ type BoardArgsParse =
 
 function parseBoardArgs(args: string[]): BoardArgsParse {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: undefined };
+  if (!isRunIdToken(runId)) return { ok: false, message: undefined };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return { ok: false, message: projectError };
   const values: BoardFlagValues = { since: undefined, member: undefined, channel: undefined };
@@ -2246,7 +2279,7 @@ function seamRequired<T>(fn: T | undefined, name: string): T {
 
 async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  if (!isRunIdToken(runId)) return usageExit(io);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (rest.length > 0) return flagErrorExit(io, `unknown monitor argument: ${boundedEcho(rest[0] as string)}`);
@@ -2297,7 +2330,7 @@ async function appendAndPrint(
 
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  if (!isRunIdToken(runId)) return usageExit(io);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const from = rest[0];
@@ -2317,8 +2350,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     member === undefined ||
     member.trim() === "" ||
     member.startsWith("-")
@@ -2357,8 +2389,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const name = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     name === undefined ||
     name.trim() === "" ||
     name.startsWith("-")
@@ -2442,8 +2473,7 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     member === undefined ||
     member.trim() === "" ||
     member.startsWith("--") ||
@@ -2470,6 +2500,12 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // Fail closed on a corrupt run (#335): `status` declares a run with an
+  // unparsable run.json corrupt, so kill must not mutate members.json
+  // inside it. Load/validate run.json first, exactly like `tiers` does;
+  // a load failure is a runtime ERROR exit 1 via main, before any flag.
+  const loadRunFn = seamRequired(core.loadRun, "loadRun");
+  await loadRunFn(runDir, { projectDir, env: io.env });
   const getMemberFn = seamRequired(core.getMember, "getMember");
   const landFn = seamRequired(core.landMemberWorkspace, "landMemberWorkspace");
   const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
@@ -2514,7 +2550,7 @@ type TiersArgsParse = { ok: true; parsed: ParsedTiersArgs } | { ok: false; messa
 
 function parseTiersArgs(args: string[]): TiersArgsParse {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: "usage" };
+  if (!isRunIdToken(runId)) return { ok: false, message: "usage" };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return { ok: false, message: projectError };
   let seenList = false;
@@ -2630,7 +2666,13 @@ export async function main(
       raw,
     };
   }
-  const [command, ...rest] = argv;
+  // One leading `--` is an end-of-options separator on every interpreter
+  // (#369): bun strips it before script argv, node does not, so normalizing
+  // here keeps one usage contract for the identical shipped file. Only the
+  // first token is special; a mid-argv `--` keeps its existing per-command
+  // meaning (unknown flag / goal text).
+  const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
+  const [command, ...rest] = normalizedArgv;
   const helpRequested =
     isHelpToken(command) ||
     command === "help" ||

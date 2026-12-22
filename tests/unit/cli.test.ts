@@ -120,7 +120,24 @@ describe("cli scaffold", () => {
     expect(err).toHaveLength(1);
     expect(err[0]?.length).toBeLessThan(400);
     expect(err[0]).toContain("…");
-    expect(err[0]?.startsWith("ERROR: project dir does not exist: ")).toBe(true);
+    // #367 split: a 10k-char component is ENAMETOOLONG ("cannot inspect"),
+    // not ENOENT; the #159 contract here is the bounded/truncated echo.
+    expect(err[0]?.startsWith("ERROR: cannot inspect project dir ")).toBe(true);
+  });
+
+  test("status --project <regular-file> is 'not a directory', not 'does not exist' (#367)", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "tw-cli367-")), "afile.txt");
+    writeFileSync(file, "x");
+    const { io, out, err } = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", file], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err).toHaveLength(1);
+    expect(err[0]).toContain("project dir is not a directory:");
+    expect(err[0]).not.toContain("does not exist");
+    // A path through a regular file (ENOTDIR) is likewise not-a-directory.
+    const through = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", join(file, "child")], through.io)).toBe(1);
+    expect(through.err[0]).toContain("project dir is not a directory:");
   });
 
   test("no/unknown command prints usage and exits 2", async () => {
@@ -1082,6 +1099,11 @@ describe("strict flag parsing (#146)", () => {
     ["board", "run-fake", "--member", " "],
     ["board", "run-fake", "--member="],
     ["board", "run-fake", "--member"],
+    ["board", "run-fake", "--member", "--since"],
+    ["board", "run-fake", "--member", "--bogus"],
+    ["board", "run-fake", "--member", "--help"],
+    ["board", "run-fake", "--member", "--since", "1"],
+    ["board", "run-fake", "--member=--since"],
     ["board", "run-fake", "--since", "0", "--since", "1"],
     ["board", "run-fake", "--member", "alice", "--member", "bob"],
     ["board", "run-fake", "--project", "/tmp/x", "--project", "/tmp/y"],
@@ -1099,6 +1121,30 @@ describe("strict flag parsing (#146)", () => {
       expect(await main(argv, io)).toBe(2);
       expect(out).toEqual([]);
       expect(err[0]).toStartWith("ERROR:");
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("flag-like tokens where <runId> belongs are usage errors exit 2, not runtime exit 1 (#331)", async () => {
+    // Core ID_PATTERN allows a leading '-', so '--bogus'/'--project' validate
+    // as runIds; the CLI must reject flag-like runId tokens as malformed
+    // usage (§11: exit 2) instead of a runtime 'run dir does not exist'.
+    for (const argv of [
+      ["board", "--bogus"],
+      ["board", "--project", "/tmp/x"],
+      ["board", "-"],
+      ["monitor", "--bogus"],
+      ["tiers", "--list"],
+      ["tiers", "--bogus"],
+      ["kill", "--force", "x"],
+      ["kill", "--bogus", "x"],
+      ["post", "--bogus", "coordinator", "hi"],
+      ["wake", "--bogus", "alpha"],
+      ["add", "--bogus", "beta"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fakeCore().core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
       expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
     }
   });
@@ -1145,6 +1191,28 @@ describe("--help / --version (#148 cli part)", () => {
     expect(await main(["--version"], io)).toBe(0);
     expect(err).toEqual([]);
     expect(out).toEqual([pkg.version]);
+  });
+
+  test("leading '--' is one separator on every interpreter (#369: bun strips it, node does not)", async () => {
+    // doctor leg: `-- doctor` must behave exactly like `doctor` (exit 0).
+    const doctor = captureIO({
+      probeVersion: () => "opencode v9.9.9-test",
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-cli369-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["--", "doctor"], doctor.io)).toBe(0);
+    expect(doctor.out[0]).toBe("opencode: opencode v9.9.9-test");
+    // `-- --help` / `-- --version` behave like their bare forms.
+    const help = captureIO({});
+    expect(await main(["--", "--help"], help.io)).toBe(0);
+    expect(help.out[0]).toStartWith("Usage:");
+    const ver = captureIO({});
+    expect(await main(["--", "--version"], ver.io)).toBe(0);
+    expect(ver.out).toEqual([PACKAGE_VERSION]);
+    // A lone `--` is an empty command line: usage exit 2 on both interpreters.
+    const lone = captureIO({});
+    expect(await main(["--"], lone.io)).toBe(2);
+    expect(lone.err.some((l) => l.startsWith("Usage:"))).toBe(true);
   });
 });
 
@@ -1951,6 +2019,24 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
     expect(ghost.err[0]).toContain("ERROR:");
   });
+
+  test("corrupt run.json: kill fails closed exit 1 and never flags the member (#335)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "kill corrupt", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "run.json"), "GARBAGE{{{");
+
+    const corrupt = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha", "--force"], corrupt.io)).toBe(1);
+    expect(corrupt.out).toEqual([]);
+    expect(corrupt.err[0]).toContain("ERROR:");
+    expect(corrupt.err[0]).toContain("invalid JSON");
+    const members = JSON.parse(readFileSync(join(handle.runDir, "members.json"), "utf8")) as {
+      members: Array<{ name: string; state: string }>;
+    };
+    expect(members.members.find((m) => m.name === "alpha")?.state).toBe("waiting");
+  });
 });
 
 describe("P2 #334: CLI status title/head/open_board parity", () => {
@@ -2085,9 +2171,10 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     expect(parseTierModelSpec("/model").ok).toBe(false);
     expect(parseTierModelSpec("prov/").ok).toBe(false);
     expect(parseTierModelSpec("prov/model#").ok).toBe(false);
-    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe(
-      "pro=magpie/group/muse#managed",
-    );
+    // #345: no variant renders bare (round-trips to no-variant); a real
+    // variant literally named "managed" renders '#managed' — distinct.
+    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe("pro=magpie/group/muse");
+    expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "managed" })).toBe("pro=p/m#managed");
     expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "high" })).toBe("pro=p/m#high");
   });
 
@@ -2100,7 +2187,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     }
   });
 
-  test("list prints declared tiers in order with #managed/#variant suffixes", async () => {
+  test("list prints declared tiers in order: bare = no variant, #<variant> when present (#345)", async () => {
     const fake = tierFakeCore({
       tiers: {
         flash: { id: "group/muse", providerID: "magpie" },
@@ -2109,7 +2196,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     });
     const { io, out } = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--list"], io)).toBe(0);
-    expect(out).toEqual(["flash=magpie/group/muse#managed", "pro=p/m2#high"]);
+    expect(out).toEqual(["flash=magpie/group/muse", "pro=p/m2#high"]);
   });
 
   test("set parses provider-at-first-slash and variant-at-last-hash; clear sends null", async () => {
@@ -2124,7 +2211,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
 
     const plain = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "flash_lite", "magpie/group/muse-ember"], plain.io)).toBe(0);
-    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember#managed"]);
+    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember"]);
 
     const cleared = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--clear", "pro"], cleared.io)).toBe(0);
@@ -2158,6 +2245,36 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
       expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
     }
     expect(fake.calls.setTier).toEqual([]);
+  });
+
+  test("tier names the core rejects are CLI usage errors exit 2, charset documented (#339)", async () => {
+    // CLI pattern was /^[A-Za-z0-9][A-Za-z0-9_-]*$/ while core requires
+    // /^[a-z][a-z0-9_-]*$/: 'Fast'/'9lives' passed the CLI and died in core
+    // as runtime exit 1, while '_flash' was usage exit 2. One pattern now:
+    // every invalid name is exit 2 at the CLI, before any core call.
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["tiers", "run-1", "Fast", "p/m"],
+      ["tiers", "run-1", "FlashLite", "p/m"],
+      ["tiers", "run-1", "9lives", "p/m"],
+      ["tiers", "run-1", "_flash", "p/m"],
+      ["tiers", "run-1", "--clear", "9lives"],
+      ["tiers", "run-1", "--clear", "Fast"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.includes("tier name is invalid"))).toBe(true);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.setTier).toEqual([]);
+    // Valid core-shaped names still work at the CLI.
+    const ok = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "ok-tier_2", "p/m"], ok.io)).toBe(0);
+    // The accepted charset is documented in --help.
+    const help = captureIO({});
+    expect(await main(["--help"], help.io)).toBe(0);
+    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]*"))).toBe(true);
   });
 
   test("real core: tiers --list on a fresh run is empty (loadRun surface, works pre-3E-A)", async () => {
