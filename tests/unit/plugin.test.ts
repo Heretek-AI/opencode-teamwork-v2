@@ -876,19 +876,25 @@ describe("permission hook shape variants + verified deny (#169)", () => {
 });
 
 describe("workers must not spawn subagents (#243)", () => {
-  test("tool.execute.before denies spawn tools for non-coordinators and allows coordinator", () => {
+  // Corrected spec (integration E2E regression): denial is keyed to swarm
+  // SUBAGENT-ROLE agents, not "everyone except coordinator". A coordinator-
+  // only gate denied the default-agent root session's legitimate spawn in
+  // tests/e2e depth-2 (`Permission denied: subagent`). Primary/default/
+  // general/unknown sessions keep the host spawn contract (subagent_depth
+  // bounds nesting); Tier-3 member-session binding will close the
+  // worker-running-as-general residual.
+  test("tool.execute.before denies spawn tools for swarm subagent roles and allows coordinator/primary", () => {
     const { ctx, beforeHandlers } = fakeContext();
     captureWarnLines(() => plugin.setup(ctx));
     const handler = beforeHandlers[0];
     if (!handler) throw new Error("tool.execute.before handler not registered");
     const denyCases: Array<Record<string, unknown>> = [
       { tool: "task", agent: "worker", effect: "allow" },
-      { tool: "subagent", agent: "alice", effect: "allow" },
       { tool: "teamwork_task", agent: "narrator", effect: "allow" },
       { tool: { name: "spawn" }, agent: "monitor", effect: "allow" },
-      { tool: "task", effect: "allow" },
-      { tool: "task", agent: { name: "coordinator" }, effect: "allow" },
-      { tool: "subagent_spawn", agent: "coordinator-1", effect: "allow" },
+      { tool: "subagent", agent: "verifier", effect: "allow" },
+      { tool: "task", agent: { name: "worker" }, effect: "allow" },
+      { tool: "subagent_spawn", agent: "worker-alpha", effect: "allow" },
     ];
     for (const event of denyCases) {
       handler(event);
@@ -897,6 +903,12 @@ describe("workers must not spawn subagents (#243)", () => {
     const allowCases: Array<Record<string, unknown>> = [
       { tool: "task", agent: "coordinator", effect: "allow" },
       { tool: "teamwork_subagent", agent: "Coordinator", effect: "allow" },
+      { tool: "task", agent: { name: "coordinator" }, effect: "allow" },
+      { tool: "subagent_spawn", agent: "coordinator-1", effect: "allow" },
+      { tool: "subagent", agent: "alice", effect: "allow" },
+      { tool: "task", effect: "allow" },
+      { tool: "subagent", agent: "general", effect: "allow" },
+      { tool: "task", agent: "build", effect: "allow" },
       { tool: "todowrite", agent: "worker", effect: "allow" },
       { tool: "board_post", agent: "worker", effect: "allow" },
     ];
@@ -906,24 +918,32 @@ describe("workers must not spawn subagents (#243)", () => {
     }
   });
 
-  test("permission.evaluate denies spawn actions for non-coordinators only", () => {
+  test("permission.evaluate denies spawn actions for swarm subagent roles only", () => {
     const { ctx, permissionHandlers } = fakeContext();
     captureWarnLines(() => plugin.setup(ctx));
     const handler = permissionHandlers.get("evaluate");
     if (!handler) throw new Error("permission evaluate handler not registered");
     const deniedCases: Array<Record<string, unknown>> = [
       { agent: "worker", action: "subagent", effect: "allow" },
-      { agent: "alice", action: "task", effect: "allow" },
-      { action: "spawn", effect: "allow" },
+      { agent: "narrator", action: "spawn", effect: "allow" },
+      { agent: "monitor", action: "task", effect: "allow" },
       { agent: "verifier", tool: "task", effect: "allow" },
+      { agent: { name: "worker" }, action: "subagent", effect: "allow" },
     ];
     for (const event of deniedCases) {
       handler(event);
       expect(event["effect"]).toBe("deny");
     }
-    const allowed: Record<string, unknown> = { agent: "coordinator", action: "subagent", effect: "allow" };
-    handler(allowed);
-    expect(allowed["effect"]).toBe("allow");
+    const allowedCases: Array<Record<string, unknown>> = [
+      { agent: "coordinator", action: "subagent", effect: "allow" },
+      { agent: "alice", action: "task", effect: "allow" },
+      { action: "spawn", effect: "allow" },
+      { agent: "general", action: "subagent", effect: "allow" },
+    ];
+    for (const event of allowedCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
   });
 });
 

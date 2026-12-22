@@ -37,7 +37,13 @@
  * mutation is unverified (GROUND_TRUTH §9: deny mutation not exercised in
  * the spike) — see `markDenied`. `board_post` authorship fails closed on
  * unknown/object/sharded agent identities (#168), and subagent-spawn tools
- * are denied for every non-coordinator agent (#243).
+ * are denied for swarm subagent-role agents (worker/narrator/monitor/
+ * verifier, #243). Coordinator and primary/default sessions may spawn —
+ * a coordinator-only gate broke the host depth-2 contract for every
+ * non-swarm session (real-runtime E2E regression, `Permission denied:
+ * subagent` on a default-agent root spawn); host `subagent_depth` bounds
+ * nesting, and Tier-3 member-session binding will deny spawns from actual
+ * member sessions regardless of the agent-config name they run under.
  *
  * Never-throw invariant (#149/#150/#163/#199): `setup` and both hook
  * handlers tolerate any host object shape — missing/nullish context,
@@ -167,6 +173,8 @@ const VIEW_WRITE_AGENTS: ReadonlySet<string> = new Set(["narrator", "coordinator
 const PLAN_WRITE_AGENTS: ReadonlySet<string> = new Set(["coordinator"]);
 /** Standing roles whose board authorship is bound to their own name (#113). */
 const STANDING_ROLE_AGENTS: ReadonlySet<string> = new Set(["coordinator", "narrator", "monitor", "verifier"]);
+/** Subagent-mode swarm agents that must never spawn further subagents (#243). */
+const SWARM_SUBAGENT_ROLES: ReadonlySet<string> = new Set(["worker", "narrator", "monitor", "verifier"]);
 
 class InputError extends Error {
   constructor(message: string) {
@@ -466,9 +474,16 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   }
 }
 
-/** Spawn/coordinator allow-gate: exact coordinator identity only (#243). */
-function isCoordinatorAgent(agent: string): boolean {
-  return agent.trim().toLowerCase() === "coordinator";
+/**
+ * Spawn deny-gate (#243): swarm subagent-role agents (worker/narrator/
+ * monitor/verifier) must not spawn. Deny-direction token matching (like
+ * the read-only shell gate): object-shaped or sharded identities that
+ * carry a role token still count. Coordinator and primary/default agents
+ * may spawn — host depth config bounds nesting; unbeknownst-agent
+ * fail-closed here broke unrelated primary sessions (E2E depth-2).
+ */
+function isSwarmSubagentRoleAgent(event: unknown): boolean {
+  return agentTokensForDeny(event).some((token) => SWARM_SUBAGENT_ROLES.has(token));
 }
 
 /**
@@ -1001,10 +1016,10 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
         markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx);
       }
-      // Spawn denial (#243): only an exact coordinator identity may spawn
-      // subagents; unknown/object/sharded identities fail closed.
-      if (!isCoordinatorAgent(agent) && (isSpawnTool(action) || isSpawnTool(tool))) {
-        markDenied(event, notes, `subagent spawn denied for non-coordinator agent ${display}`, hostCtx);
+      // Spawn denial (#243): swarm subagent-role agents must not spawn.
+      // Primary/default/coordinator sessions keep the host spawn contract.
+      if (isSwarmSubagentRoleAgent(event) && (isSpawnTool(action) || isSpawnTool(tool))) {
+        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx);
       }
     } catch (error) {
       notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
@@ -1040,12 +1055,12 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
         markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx);
       }
-      // Workers (and every non-coordinator) must not spawn subagents (#243).
-      if (isSpawnTool(toolName) && !isCoordinatorAgent(agent)) {
+      // Swarm subagent-role agents must not spawn subagents (#243).
+      if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(event)) {
         markDenied(
           event,
           notes,
-          `subagent spawn denied for non-coordinator agent ${display} (tool ${boundedEcho(toolName)})`,
+          `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
           hostCtx,
         );
       }
