@@ -5202,8 +5202,14 @@ function validateViewThreads(view: Record<string, unknown>): void {
  * in the view (phase, reel frames, nested extras — not only list/thread
  * items) must match `^[a-z0-9-]{1,40}$`. Runs after the strict JSON gate, so
  * the document is acyclic; the walk is iterative regardless.
+ *
+ * Uniqueness (#422, residual of #164): ids key downstream state in ONE
+ * namespace across attention/workstreams/milestones/risks/threads/reel
+ * frames, so any duplicate `id` anywhere in the view fails closed instead
+ * of shadowing another entry (threads were already checked above).
  */
 function validateViewAllIds(view: Record<string, unknown>): void {
+  const seenIds = new Set<string>();
   const stack: unknown[] = [view];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -5212,7 +5218,11 @@ function validateViewAllIds(view: Record<string, unknown>): void {
       continue;
     }
     if (!isRecord(current)) continue;
-    if (hasKey(current, "id")) requireId("invalid_view", current["id"], "view id");
+    if (hasKey(current, "id")) {
+      const id = requireId("invalid_view", current["id"], "view id");
+      if (seenIds.has(id)) fail("invalid_view", `view contains duplicate id "${id}"`);
+      seenIds.add(id);
+    }
     for (const entryValue of Object.values(current)) stack.push(entryValue);
   }
 }

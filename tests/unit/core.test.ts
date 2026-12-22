@@ -1223,6 +1223,31 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expectCode(() => writeView(run.runDir, overBoundary, { dataDir: xdg }), "invalid_view");
   });
 
+  test("duplicate ids refused in every view list and reel frames (#422)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const listKey of ["attention", "workstreams", "milestones", "risks"] as const) {
+      const view = validView();
+      view[listKey] = [{ id: "dup-1" }, { id: "dup-1" }];
+      const err = catchRunError(() => validateView(view));
+      expect(err.code).toBe("invalid_view");
+      expect(err.message).toContain("duplicate");
+      expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
+    }
+    // Reel frame ids: duplicates across frames refuse.
+    const framed = validView();
+    framed["reel"] = { frames: [{ id: "frame-1", headline: "a" }, { id: "frame-1", headline: "b" }] };
+    expectCode(() => validateView(framed), "invalid_view");
+    expectCode(() => writeView(run.runDir, framed, { dataDir: xdg }), "invalid_view");
+    // An item id colliding with a thread id refuses (ids key one namespace).
+    const colliding = validView();
+    colliding["attention"] = [{ id: "thread-1" }];
+    const collideErr = catchRunError(() => validateView(colliding));
+    expect(collideErr.code).toBe("invalid_view");
+    expect(collideErr.message).toContain("duplicate");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
   test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
