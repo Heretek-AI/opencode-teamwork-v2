@@ -768,11 +768,19 @@ function assertFileSafe(filePath: string): void {
  * window for a swapped-in link or file to exploit. The caller owns the
  * fd and reads from it (never re-opens by pathname); a missing file
  * fails `not_found`, matching the historical read-path codes/messages.
+ * `O_NONBLOCK` is load-bearing (#379): a plain blocking `O_RDONLY` open
+ * of a FIFO waits forever for a writer, so the `fstat` regular-file
+ * guard would never execute — the nonblocking open returns at once and
+ * the guard refuses the FIFO as `invalid_input`. Regular files are
+ * unaffected by the flag.
  */
 function openRegularFileNoFollow(filePath: string): number {
   let fd: number;
   try {
-    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${filePath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
@@ -2164,7 +2172,11 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
     try {
       const fd = openSync(
         lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          noFollow |
+          (fsConstants.O_NONBLOCK ?? 0),
         FILE_MODE,
       );
       try {
@@ -2361,7 +2373,9 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // there is no stat-by-path -> read-by-path window to swap into.
   let fd: number;
   try {
-    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
+    // O_NONBLOCK (#379): a FIFO board must fail the fstat guard below at
+    // once, never block this open waiting for a writer.
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
@@ -2470,7 +2484,13 @@ function appendMessageToBoard(
     // No O_CREAT (#230): createRun initializes board.jsonl, so a missing
     // board at append time is corruption to fail closed on, never a
     // silent restart of seq at 1.
-    fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+    // O_NONBLOCK (#379): a FIFO planted at the board path fails fast
+    // (ENXIO with no reader, or the fstat guard with one) instead of
+    // blocking the append open forever.
+    fd = openSync(
+      boardPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow | (fsConstants.O_NONBLOCK ?? 0),
+    );
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
     rollbackSize = fdStats.size;

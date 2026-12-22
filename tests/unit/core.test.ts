@@ -1348,6 +1348,37 @@ describe("torn board tail (#226/#227/#228)", () => {
   });
 });
 
+describe("FIFO/non-regular store files fail closed instead of hanging (#379)", () => {
+  function plantFifo(path: string): void {
+    const result = spawnSync("mkfifo", [path], { encoding: "utf8" });
+    expect(result.status, `mkfifo ${path}: ${String(result.stderr)}`).toBe(0);
+  }
+
+  test("readBoard on a FIFO board.jsonl fails invalid_input promptly, never blocks in open", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "board.jsonl"));
+    plantFifo(join(run.runDir, "board.jsonl"));
+    const started = Date.now();
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_input");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  test("loadRun/loadMembers on FIFO run.json/members.json fail invalid_input promptly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "run.json"));
+    plantFifo(join(run.runDir, "run.json"));
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_input");
+
+    const second = createRun(project, { dataDir: xdg, runId: "run-2" });
+    rmSync(join(second.runDir, "members.json"));
+    plantFifo(join(second.runDir, "members.json"));
+    expectCode(() => loadMembers(second.runDir, { dataDir: xdg }), "invalid_input");
+  }, 15_000);
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();

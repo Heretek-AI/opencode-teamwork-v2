@@ -35,7 +35,15 @@
  * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -719,7 +727,9 @@ function readConfigFile(path: string): ConfigRead {
   // same fd — never a stat-by-path followed by a read-by-path.
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    // O_NONBLOCK (#379 CLI twin): a FIFO at the config path must fail the
+    // fstat regular-file guard below at once, never block this open.
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return absent;
@@ -727,8 +737,11 @@ function readConfigFile(path: string): ConfigRead {
   }
   let result: ConfigRead;
   try {
-    if (fstatSync(fd).isDirectory()) {
+    const fdStats = fstatSync(fd);
+    if (fdStats.isDirectory()) {
       result = { found: true, error: "config path is a directory", experimental: unknown, present: {} };
+    } else if (!fdStats.isFile()) {
+      result = { found: true, error: "config path is not a regular file", experimental: unknown, present: {} };
     } else {
       const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
