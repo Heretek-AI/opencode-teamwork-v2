@@ -4340,7 +4340,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
           type: "object",
-          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session).",
+          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session). A present-but-empty field is an error, never a fallback (#428).",
           properties: {
             fromMember: memberSchema("Fork source member name."),
             sessionID: { type: "string", minLength: 1, description: "Fork source host session id." },
@@ -4439,6 +4439,20 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           assertAllowedKeys(fork, ["fromMember", "sessionID"]);
           const fromMember = optionalString(fork, "fromMember");
           const forkSessionID = optionalString(fork, "sessionID");
+          // #428: fallback to the caller is for OMITTED fields only. A
+          // present-but-empty/blank field is invalid input (schema
+          // minLength 1) and must fail loudly — never silently fork a
+          // different (the caller's) session than the caller named.
+          if (forkSessionID !== undefined && forkSessionID.trim() === "") {
+            throw new InputError(
+              "swarm_add fork sessionID is present but empty: omit sessionID to fall back, or pass a non-empty session id",
+            );
+          }
+          if (fromMember !== undefined && fromMember.trim() === "") {
+            throw new InputError(
+              "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
+            );
+          }
           let sourceSessionID: string | null = null;
           if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
             // #377: an explicit fork source session must be the caller's

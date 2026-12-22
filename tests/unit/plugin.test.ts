@@ -3023,6 +3023,32 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
   });
 
+  test("#428 swarm_add fork: present-but-empty sessionID/fromMember ERROR instead of silently forking the caller; omitted fields still fall back", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue428-fork-empty" });
+    captured.host.contexts.set("ses_3d1_coord_root", [{ role: "user", content: "CALLERCTX" }]);
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    for (const fork of [
+      { sessionID: "" },
+      { sessionID: "   " },
+      { fromMember: "" },
+      { fromMember: "  " },
+      { sessionID: "", fromMember: "" },
+    ]) {
+      const err = expectError(
+        await add({ runId: handle.runId, name: "emptyfork", brief: "x", fork }, coordCtx),
+      );
+      expect(err).toContain("fork");
+      expect(err).toContain("empty");
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "emptyfork")).toThrow();
+    // Omitted-only fallback (documented) is preserved: fork:{} forks the caller.
+    const [child] = await addViaTool(captured, handle.runId, { name: "omitfork", brief: "x", fork: {} });
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("CALLERCTX");
+  });
+
   test("swarm_add fork tail is capped at 32,768 UTF-8 bytes, whole characters only", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-fork-bytes" });
