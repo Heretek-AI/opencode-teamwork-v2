@@ -2283,6 +2283,20 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   const channel =
     input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
+  // #312: kind "done" is a structured completion signal, not a free-form
+  // label — core refuses shapeless done posts so direct core callers
+  // cannot forge the [done] completion shape stall/monitor logic trusts.
+  // doneMessage() always produces this shape; hand-built done inputs must
+  // carry the "[done]" text prefix and a coordinator mention (explicit
+  // or @coordinator in text, already collected above).
+  if (kind === "done") {
+    if (!input.text.startsWith("[done]")) {
+      fail("invalid_board_message", "done message text must start with [done]");
+    }
+    if (!mentions.includes("coordinator")) {
+      fail("invalid_board_message", "done message must mention coordinator");
+    }
+  }
   return { from, text: input.text, kind, mentions, channel, channels };
 }
 
@@ -3032,6 +3046,19 @@ function appendMessageToBoard(
   }
 }
 
+/**
+ * System board authors exempt from the registry check (#312): the
+ * plugin-internal posts that must land even when no member record exists
+ * for the name — coordinator briefs/notices (also a registered record)
+ * and `monitor` alert/quota posts from `monitor_wait` (the monitor
+ * member may be registered under a shard name, or not at all on legacy
+ * runs). Name-based trust, like coordinator posts always were; every
+ * other author must be a live registered member. The plugin's
+ * identity/standing-role gates still govern WHO may use these names
+ * through the tool surface.
+ */
+const SYSTEM_BOARD_AUTHORS: ReadonlySet<string> = new Set(["coordinator", "monitor"]);
+
 function appendUnderLock(
   boardPath: string,
   validated: ValidatedBoardInput,
@@ -3043,6 +3070,21 @@ function appendUnderLock(
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
+  // #312: registry enforcement at the core seam, under the same lock as
+  // registry mutations (so a kill cannot race the check). Unregistered
+  // authors and killed members never mint board records through core;
+  // a corrupt members.json fails closed via the loader (repairMembers
+  // is the recovery surface, #307). System authors pass by name (above).
+  if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
+    const registry = loadMembersUnlocked(dirname(boardPath));
+    const author = registry.members.find((member) => member.name === validated.from);
+    if (author === undefined) {
+      fail("invalid_board_message", `unregistered board author: ${validated.from}`);
+    }
+    if (author.state === "killed") {
+      fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
+    }
+  }
   // #306: appendable must imply readable. The tail-only allocation below
   // cannot see mid-board corruption (a garbage/dup-seq line), so validate
   // the WHOLE board first — same parser and fail-closed semantics as
@@ -3089,7 +3131,11 @@ function appendUnderLock(
  * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
  * so a missing board fails closed instead of silently restarting seq at
  * 1) and validates `run.json` via {@link loadRun} first (#230): board
- * appends only ever land in a real, published run.
+ * appends only ever land in a real, published run. Core also enforces
+ * the member registry (#312): the author must be a live registered
+ * member (system authors `coordinator`/`monitor` excepted), a corrupt
+ * `members.json` fails closed, and `kind: "done"` requires the `[done]`
+ * shape (see `validateBoardInput`).
  */
 export function appendBoardMessage(
   runDir: string,

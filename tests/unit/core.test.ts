@@ -644,6 +644,8 @@ describe("board append/read and wake rule", () => {
   test("append assigns sequence numbers and readBoard filters by sinceSeq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "beta-1" }, { dataDir: xdg });
     const first = appendBoardMessage(
       run.runDir,
       {
@@ -733,9 +735,48 @@ describe("board append/read and wake rule", () => {
     expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
   });
 
+  test("core append enforces the member registry and done shape (#312)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Unregistered author: refused at the core seam, not just in the plugin.
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "ghost", text: "@all boo" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Registered author posts fine.
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const alice = appendBoardMessage(run.runDir, { from: "alice", text: "hi @coordinator" }, { dataDir: xdg });
+    expect(alice.seq).toBe(1);
+    // System authors keep working without a registry entry: coordinator
+    // briefs and the plugin-internal monitor posts (monitor_wait/quota).
+    expect(appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice brief" }, { dataDir: xdg }).seq).toBe(2);
+    expect(appendBoardMessage(run.runDir, { from: "monitor", text: "@alice [quota] x" }, { dataDir: xdg }).seq).toBe(3);
+    // A killed member cannot post.
+    markMemberKilled(run.runDir, "alice", { dataDir: xdg });
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "alice", text: "zombie" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // kind=done requires the structured shape: [done] prefix + coordinator mention.
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "bob", text: "all done folks", kind: "done" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "bob", text: "[done] no mention", kind: "done" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const done = appendBoardMessage(run.runDir, doneMessage("shipped", "bob"), { dataDir: xdg });
+    expect(done.kind).toBe("done");
+    expect(done.seq).toBe(4);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+  });
+
   test("wake rule: own name, @prefix sharded name, @all; others do not wake", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }, { dataDir: xdg }); // 1
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }, { dataDir: xdg }); // 2 prefix
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }, { dataDir: xdg }); // 3 own
@@ -852,6 +893,7 @@ describe("board append/read and wake rule", () => {
   test("#318 readBoardForChannel filters by home channel; '*' reads all; sinceSeq composes", () => {
     const { xdg, project } = makeTemp();
     const handle = createRun(project, { dataDir: xdg, runId: "run-318" });
+    addMember(handle.runDir, { name: "alice" }, { dataDir: xdg });
     const opts = { dataDir: xdg };
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, opts);
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, opts);
@@ -964,6 +1006,7 @@ describe("board append/read and wake rule", () => {
   test("doneMessage builds a structured done post for the coordinator", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
     expect(doneMessage("tests pass")).toEqual({
       from: "coordinator",
       text: "[done] tests pass",
@@ -1130,6 +1173,7 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
   test("board text cap (#153): exactly-at-cap accepted, cap+1 rejected, multibyte counted in bytes", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
     const atCap = appendBoardMessage(
       run.runDir,
       { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES) },
@@ -1399,6 +1443,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("dead-pid lock reports stale, recovers once, then appends with monotonic seq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "before crash" }, { dataDir: xdg });
     const lockPath = join(run.runDir, "board.jsonl.lock");
     writeFileSync(lockPath, deadLockToken());
@@ -1422,6 +1467,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("append reclaims a dead-owner lock immediately instead of timing out", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "board.jsonl.lock"), deadLockToken());
     const started = Date.now();
     const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
@@ -1461,6 +1507,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("aged empty lock is unknown, recoverable, and appends without the 10s wedge (#302)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const lockPath = join(run.runDir, "board.jsonl.lock");
     writeFileSync(lockPath, "");
     const aged = new Date(Date.now() - 10_000);
@@ -1481,6 +1528,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("fresh empty lock is reclaimed by append after the grace window, not at the 10s deadline (#302)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "board.jsonl.lock"), "");
     const started = Date.now();
     const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
@@ -1492,6 +1540,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("fresh garbage lock is reclaimed by a writer after the grace window, not at the 10s deadline (#435)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const lockPath = join(run.runDir, "board.jsonl.lock");
     // Exact Wave-2 repro shape: unparsable token at the real lock path,
     // written moments before the writer runs.
@@ -1545,6 +1594,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("unterminated torn final line is ignored on read and healed on append", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
     appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":3,"from":"w1","text":"torn-no-newline');
@@ -1582,6 +1632,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("newline-terminated corrupt line still fails closed on read and append", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":2,"from":"w1",broken\n');
     expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
@@ -1594,6 +1645,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("valid final line without trailing newline is repaired on append, not corrupted", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const first = { seq: 1, from: "w1", text: "no-nl", mentions: [] as string[], kind: "message" as const };
     writeFileSync(join(run.runDir, "board.jsonl"), JSON.stringify(first));
     expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
@@ -1608,6 +1660,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("tail seq allocation stays correct (and heals) beyond the 64KiB window", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const lines: string[] = [];
     for (let i = 1; i <= 5000; i += 1) {
       lines.push(JSON.stringify({ seq: i, from: "w1", text: `m${i}`, mentions: [], kind: "message" }));
@@ -1634,6 +1687,7 @@ describe("FIFO/non-regular store files fail closed instead of hanging (#379)", (
   test("readBoard on a FIFO board.jsonl fails invalid_input promptly, never blocks in open", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     rmSync(join(run.runDir, "board.jsonl"));
     plantFifo(join(run.runDir, "board.jsonl"));
@@ -1660,6 +1714,7 @@ describe("corrupt board lines fail closed consistently on read AND append (#306)
   test("mid-board corrupt line: append refuses instead of minting seqs on an unreadable board", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
@@ -1696,6 +1751,7 @@ describe("repairBoard heals corrupt boards (#306)", () => {
   test("terminated garbage tail: repair drops+quarantines it, then reads/appends work again", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     const boardPath = join(run.runDir, "board.jsonl");
     writeFileSync(boardPath, `${readFileSync(boardPath, "utf8")}GARBAGE\n`);
@@ -1719,6 +1775,7 @@ describe("repairBoard heals corrupt boards (#306)", () => {
   test("mid-board corruption: repair keeps valid lines verbatim (seq gap preserved) and quarantines the bad line", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
@@ -1739,6 +1796,7 @@ describe("repairBoard heals corrupt boards (#306)", () => {
   test("duplicate seq: repair drops the later duplicate and appends continue from the kept seq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const boardPath = join(run.runDir, "board.jsonl");
     const line = (seq: number, text: string) =>
       JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
@@ -1752,6 +1810,7 @@ describe("repairBoard heals corrupt boards (#306)", () => {
   test("healthy board: repair is a byte-identical no-op with no quarantine file", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     const boardPath = join(run.runDir, "board.jsonl");
     const before = readFileSync(boardPath, "utf8");
@@ -2028,6 +2087,7 @@ describe("readBoard never split-brains from loadRun (#434/#323)", () => {
   test("corrupt run.json: readBoard fails invalid_json instead of serving the board", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "run.json"), "GARBAGE{{{");
     expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
@@ -2038,6 +2098,7 @@ describe("readBoard never split-brains from loadRun (#434/#323)", () => {
   test("missing run.json: readBoard fails not_found", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
     rmSync(join(run.runDir, "run.json"));
     expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "not_found");
@@ -2046,6 +2107,7 @@ describe("readBoard never split-brains from loadRun (#434/#323)", () => {
   test("runId-mismatched run.json: readBoard fails invalid_json", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
     const record = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
     record["runId"] = "run-other";
@@ -2208,6 +2270,7 @@ describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
     expectCode(
@@ -2223,6 +2286,7 @@ describe("run.json/board lineage on append (#230)", () => {
   test("append after board deletion fails closed as board missing, never seq 1", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     for (const text of ["a", "b", "c"]) {
       appendBoardMessage(run.runDir, { from: "w1", text }, { dataDir: xdg });
     }
@@ -2366,6 +2430,7 @@ describe("agy board parity (#249)", () => {
   test("genuine agy-shaped lines parse: agent alias, kind brief, derived mentions", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "beta" }, { dataDir: xdg });
     // Synthetic lines in the exact agy 1.6.1 board shape (agent/kind/time/
     // request_id; done posts carry no kind). No bundle files committed.
     const lines = [
@@ -2452,6 +2517,7 @@ describe("exact-base containment (#166)", () => {
     process.env["XDG_DATA_HOME"] = xdg;
     try {
       const run = createRun(project, { runId: "run-env1" });
+      addMember(run.runDir, { name: "w1" });
       expect(loadRun(run.runDir).runId).toBe("run-env1");
       expect(appendBoardMessage(run.runDir, { from: "w1", text: "via env base" }).seq).toBe(1);
     } finally {
@@ -2494,6 +2560,7 @@ describe("owner-only file modes (#174)", () => {
   test("created dirs are 0700 and created files are 0600", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-mode1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     writeView(run.runDir, validView(), { dataDir: xdg });
     writePlan(run.runDir, validPlan(), { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "mode check" }, { dataDir: xdg });
@@ -2585,6 +2652,7 @@ describe("read-side TOCTOU race (#165)", () => {
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-race1" });
+      addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
       appendBoardMessage(run.runDir, { from: "w1", text: "legit" }, { dataDir: xdg });
       const boardPath = join(run.runDir, "board.jsonl");
       const victim = join(root, "victim.jsonl");
