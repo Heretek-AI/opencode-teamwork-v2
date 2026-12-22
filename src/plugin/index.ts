@@ -147,7 +147,7 @@ import {
   messagesFor,
   nextMonitorAlert,
   readBoard,
-  readBoardForMember,
+  readBoardForChannel,
   refreshMemberWorkspace,
   removeMemberWorkspace,
   resolveRunDir,
@@ -605,6 +605,38 @@ function bestEffortUpdateMember(
  */
 const boundMemberSessionIDs = new Set<string>();
 
+/**
+ * Host `subagent_depth` budget (v2.6.6 runtime default 2, GROUND_TRUTH §9)
+ * and plugin-side spawn-depth accounting (#322): `session.create` is
+ * parentless (no parentID field in the proven shape), so the host depth
+ * walk never sees teamwork-created sessions. Each session this process
+ * creates via `workflow_run`/`swarm_add` is recorded at caller-depth + 1;
+ * a caller already at the budget may not spawn another session. Bound
+ * swarm members are denied outright (see `assertSpawnAllowed`), so in
+ * practice the depth map binds workflow-created children. Process-local
+ * like the workflow records: lost on unload, never persisted.
+ */
+const HOST_SUBAGENT_DEPTH_BUDGET = 2;
+const workflowSessionDepths = new Map<string, number>();
+
+function spawnDepthOfSession(sessionID: string | null): number {
+  return sessionID === null ? 0 : (workflowSessionDepths.get(sessionID) ?? 0);
+}
+
+/**
+ * Swarm-add completions recorded by this process (#388): key
+ * `<runDir> <member> <sessionID> <briefSeq>` for members whose brief was
+ * posted AND whose prompt was delivered. A fan-out retry that finds a
+ * bound member with a matching brief post consults this set: recorded
+ * members resume without a duplicate prompt; unrecorded ones (prompt-step
+ * failure, or a prior process) are re-prompted exactly once on retry.
+ */
+const completedSwarmAddKeys = new Set<string>();
+
+function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: string, briefSeq: number): string {
+  return `${runDir} ${memberName} ${sessionID} ${briefSeq}`;
+}
+
 function registerBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
 }
@@ -1011,12 +1043,61 @@ async function applyEffortVariant(
 /** One validated host session/model function, called with its owner as `this`. */
 type HostFn = (arg?: unknown) => Promise<unknown>;
 
+/**
+ * Host-call timeouts (#390): every host session/model await goes through
+ * `hostFn` (plus `tool.call` in workflow `call_tool`), and a hung host call
+ * previously wedged the tool call — and, in `parallel`, the first-failure
+ * `allSettled` — forever. Control-plane calls (create/prompt/get/context/
+ * interrupt/remove/switchModel/list/default) must return promptly: 30s.
+ * `wait` awaits a whole agent turn, so its bound is generous (600s) but
+ * still finite. `TEAMWORK_HOST_TIMEOUT_MS` (integer 1..600000) overrides
+ * both bounds when set (operator/test knob); invalid values fall back to
+ * the defaults above so a typo can never unbound the calls.
+ */
+const HOST_CALL_TIMEOUT_MS = 30_000;
+const HOST_WAIT_TIMEOUT_MS = 600_000;
+
+function hostCallTimeoutMs(method: string): number {
+  const raw = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+  if (raw !== undefined && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= HOST_WAIT_TIMEOUT_MS) return parsed;
+  }
+  return method === "wait" ? HOST_WAIT_TIMEOUT_MS : HOST_CALL_TIMEOUT_MS;
+}
+
+/**
+ * Race a host call against its deadline. The underlying promise may settle
+ * later (its late rejection is absorbed by the race subscription); the
+ * caller always settles within the bound with a `timed out` error that
+ * existing step wrappers surface through `detailText`.
+ */
+async function withHostTimeout<T>(
+  call: () => Promise<T> | T,
+  label: string,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(call), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefined {
   const owner = safeGet(ctx, ownerKey);
   const fn = safeGet(owner, name);
   if (typeof fn !== "function") return undefined;
   const callable = fn as (arg?: unknown) => unknown;
-  return async (arg?: unknown) => callable.call(owner, arg);
+  // #390: every call through this seam is deadline-bounded (see above).
+  return async (arg?: unknown) =>
+    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, hostCallTimeoutMs(name));
 }
 
 function requireHostSessionFn(ctx: unknown, name: string): HostFn {
@@ -1054,6 +1135,52 @@ function callerBoundMember(runDir: string, callCtx: unknown): MemberRecord | nul
 
 function isCoordinatorAgent(callCtx: unknown): boolean {
   return agentOf(callCtx).trim().toLowerCase() === "coordinator";
+}
+
+/**
+ * Spawn gate for the teamwork spawn surfaces (`swarm_add`, `workflow_run`)
+ * — #322. The permission/`tool.execute.before` hooks deny bound-member and
+ * swarm-role spawns by tool token, but `teamwork_swarm_add` /
+ * `teamwork_workflow_run` carry no spawn token and the execute.before deny
+ * mutation is not honoured for custom-tool execution on v2.6.6
+ * (GROUND_TRUTH §9), so the tool bodies must enforce the same denial:
+ * - a caller session bound to a non-coordinator registry member is denied
+ *   regardless of its claimed agent name (the binding is the authority);
+ *   without a runDir, this process's bound-session set is the fallback;
+ * - an unbound swarm subagent-role caller (worker/narrator/monitor/
+ *   verifier, deny-direction tokens like the hooks) is denied;
+ * - a caller already at the host `subagent_depth` budget (plugin-accounted
+ *   for workflow-created sessions) is denied.
+ * Returns the caller spawn depth (0 for a fresh primary/coordinator
+ * session). A corrupt registry throws through `callerBoundMember` to the
+ * surrounding guard (ERROR content) — fail closed, never coordinator.
+ */
+function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolName: string): number {
+  const sessionID = callSessionID(callCtx);
+  if (runDir !== undefined) {
+    const caller = callerBoundMember(runDir, callCtx);
+    if (caller !== null && caller.name !== "coordinator") {
+      throw new InputError(
+        `${toolName} spawn denied: bound member ${caller.name} (session ${boundedEcho(sessionID ?? "")}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+      );
+    }
+  } else if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+    );
+  }
+  if (isSwarmSubagentRoleAgent(callCtx)) {
+    throw new InputError(
+      `${toolName} spawn denied: swarm subagent role agent ${boundedEcho(agentOf(callCtx) || "<unknown>")} must not spawn sessions`,
+    );
+  }
+  const depth = spawnDepthOfSession(sessionID);
+  if (depth >= HOST_SUBAGENT_DEPTH_BUDGET) {
+    throw new InputError(
+      `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${HOST_SUBAGENT_DEPTH_BUDGET}); creating another session would exceed the depth budget`,
+    );
+  }
+  return depth;
 }
 
 /** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
@@ -1102,6 +1229,36 @@ function optionalChannels(input: Record<string, unknown>): string[] | undefined 
     if (!out.includes(entry)) out.push(entry);
   }
   return out;
+}
+
+/**
+ * Channel-scoped data plane (#318) input parsing. Write side
+ * (`optionalHomeChannel`): a strict channel name (optional `@#` prefix
+ * stripped, pattern-checked — core re-validates on append). Read side
+ * (`optionalChannelFilter`): `"*"` (all channels) or a comparison-normalized
+ * name (lowercased like core's read path). Both return undefined when the
+ * field is absent (historical defaults: home `"main"`, reads unfiltered).
+ */
+function optionalHomeChannel(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const name = raw.trim().replace(/^@#/, "");
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
+}
+
+function optionalChannelFilter(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "*") return "*";
+  const name = trimmed.replace(/^@#/, "").toLowerCase();
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
 }
 
 /** Fan-out count: `tasks`/`n` integer aliases in [1, 16]; both present must agree. */
@@ -1284,6 +1441,16 @@ function assertBudgetScopeActive(): void {
 
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
 const MAX_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
+/**
+ * Fan-out bounds (#408): one `agentMany`/`parallel` step may fan out to at
+ * most 16 concurrent sessions (mirrors the `swarm_add` 1..16 fan-out), and
+ * one `workflow_run` call may create at most 64 sessions in total unless an
+ * active `with_budget` declares its own `max_agents`. Serialized `args`
+ * share the script's 256KiB ceiling.
+ */
+const MAX_WORKFLOW_AGENT_FANOUT = 16;
+const MAX_WORKFLOW_ARGS_BYTES = 256 * 1024;
+const DEFAULT_WORKFLOW_MAX_AGENTS = 64;
 /** `waitMsBeforeAsync` cap (agy/GT §4.2). */
 const MAX_WORKFLOW_WAIT_MS = 10_000;
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
@@ -1335,6 +1502,8 @@ interface WorkflowRuntime {
   callCtx: unknown;
   callerSessionID: string | null;
   callerAgent: string | undefined;
+  /** Plugin-accounted spawn depth of the workflow caller (#322). */
+  callerDepth: number;
   setupLocationDir: string;
   cwdOpt?: string;
   runId?: string;
@@ -1692,7 +1861,13 @@ async function checkBudgets(
  */
 function hasAgentSlot(record: WorkflowRecord): boolean {
   const counted = record.createdSessions.size + record.reservedSessions;
-  return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
+  // #408: an active budget that declares max_agents governs (checkBudgets
+  // enforces it as BudgetExceeded); with no declared cap the per-workflow
+  // default binds, so one call can never mint unbounded sessions.
+  if (record.budgets.some((budget) => budget.maxAgents !== undefined)) {
+    return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
+  }
+  return counted < DEFAULT_WORKFLOW_MAX_AGENTS;
 }
 
 /** Resolve a loaded run dir for the workflow (cached; loud WorkflowError). */
@@ -2022,8 +2197,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (!reuseSession) {
       assertBudgetScopeActive();
       if (!hasAgentSlot(record)) {
+        // A declared budget cap breaches here as BudgetExceeded; reaching
+        // this line means the #408 default per-workflow cap is the binder.
         await checkBudgets(rt, record, "start");
-        throw new BudgetExceeded("workflow budget exceeded: max_agents reached");
+        throw new WorkflowError(
+          `workflow agent cap exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
+        );
       }
       record.reservedSessions += 1;
       slotReserved = true;
@@ -2059,6 +2238,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       sessionID = createdID;
       record.sessions.add(sessionID);
       record.createdSessions.add(sessionID);
+      // #322: account this child's spawn depth so a depth-budget caller
+      // session cannot reset depth by spawning parentless grandchildren.
+      workflowSessionDepths.set(sessionID, rt.callerDepth + 1);
       // Creation succeeded: the reservation converts to the creation
       // count above — release it here so a live session is never counted
       // twice against max_agents. Released exactly once.
@@ -2165,6 +2347,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   const wfParallel = async (items: unknown, fn: unknown): Promise<unknown[]> => {
     assertBudgetScopeActive();
     if (!Array.isArray(items)) throw new WorkflowError("parallel(items, fn) requires an array of items");
+    // #408: concurrent fan-out is bounded per step regardless of caller.
+    if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
+      throw new WorkflowError(
+        `parallel items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
+      );
+    }
     if (typeof fn !== "function") throw new WorkflowError("parallel(items, fn) requires a function");
     const callItem = fn as (item: unknown, index: number) => unknown;
     const promises = items.map((item, index) =>
@@ -2406,10 +2594,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const hostCall = safeGet(hostTool, "call");
     if (typeof hostCall === "function") {
       try {
-        const raw = await (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-          hostTool,
-          name,
-          callArgs,
+        // #390: host tool.call is a host await outside the hostFn seam —
+        // bound it with the same control-plane deadline.
+        const raw = await withHostTimeout(
+          () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+            hostTool,
+            name,
+            callArgs,
+          ),
+          `host tool.call ${name}`,
+          hostCallTimeoutMs("call"),
         );
         return toolResultText(raw);
       } catch (hostError) {
@@ -2629,6 +2823,13 @@ async function runWorkflowSpec(
         if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema?, opts?, mode?}");
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
+        // #408: agentMany fan-out (parallel AND pipeline) is capped per
+        // step — items arrive via {$args:true} or literals alike.
+        if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
+          throw new WorkflowError(
+            `agentMany items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
+          );
+        }
         const mode = body["mode"] === undefined ? "parallel" : body["mode"];
         if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
         const runOne = async (item: unknown, index: number): Promise<unknown> =>
@@ -3287,6 +3488,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             'Post kind (default "message"). "done" posts a structured completion via core doneMessage: kind "done", mentions ["coordinator"], text prefixed "[done] " when absent (#213).',
         },
+        channel: channelNameSchema(
+          'Home channel for this post (#318; default "main"). Channel-scoped wake: subscribers wake on addressed posts in their channel, and mentionsOnly:false members wake on any post homed there.',
+        ),
       },
       required: ["runId", "from", "text"],
       additionalProperties: false,
@@ -3295,11 +3499,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "from", "text", "kind"]);
+        assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel"]);
         const runId = requireRunId(record);
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
         const kind = optionalString(record, "kind");
+        const homeChannel = optionalHomeChannel(record);
         if (kind !== undefined && kind !== "message" && kind !== "done") {
           throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
         }
@@ -3314,7 +3519,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding run before either append).
-        const message = appendBoardMessage(runDir, kind === "done" ? doneMessage(text, from) : { from, text });
+        // #318: the explicit home channel reaches core (done posts via the
+        // channel-aware doneMessage; absent = historical "main" home).
+        const message = appendBoardMessage(
+          runDir,
+          kind === "done"
+            ? doneMessage(text, from, homeChannel)
+            : { from, text, ...(homeChannel !== undefined ? { channel: homeChannel } : {}) },
+        );
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
@@ -3342,6 +3554,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         member: memberSchema(
           "Optional member name; when present, annotate each message with `wakes` for that member. Omit to read the whole board.",
         ),
+        channel: {
+          type: "string",
+          description:
+            'Optional home-channel filter (#318): a channel name returns only posts homed there; "*" (or omitted) reads every channel. A channel-filtered member read does not advance lastReadSeq.',
+        },
       },
       required: ["runId"],
       additionalProperties: false,
@@ -3350,10 +3567,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "sinceSeq", "member"]);
+        assertAllowedKeys(record, ["runId", "sinceSeq", "member", "channel"]);
         const runId = requireRunId(record);
         const sinceSeq = optionalSinceSeq(record) ?? 0;
         const member = optionalString(record, "member");
+        // #318: optional home-channel filter ("*" or absent = every channel).
+        const channelFilter = optionalChannelFilter(record);
         const runDir = runDirFor(ctx, runId);
         // #155/#251 split: board_read is the VISIBILITY view — every post
         // after sinceSeq, for every member (readBoardForMember no longer
@@ -3363,16 +3582,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // validated by core (e.g. "@" fails invalid_input -> ERROR content)
         // and annotates each message with its wake status for that member.
         if (member === undefined || member.trim() === "") {
-          return jsonResult(readBoard(runDir, sinceSeq));
+          return jsonResult(readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq));
         }
-        const messages = readBoardForMember(runDir, member, sinceSeq);
+        // Core validates the wake member even on an empty filtered result
+        // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
+        wakesMember({ text: "" }, member);
+        const messages = readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
         // member's bound session or the member is still unbound — a read
         // by a different session must not advance someone else's receipt.
         const readReceiptFailures: string[] = [];
         try {
-          if (messages.length > 0) {
+          // #318: a channel-filtered read must not advance the global
+          // lastReadSeq receipt past unreturned channels' messages.
+          if (messages.length > 0 && (channelFilter === undefined || channelFilter === "*")) {
             const current = registryMember(runDir, member);
             const sessionID = callSessionID(callCtx);
             const sessionMatches =
@@ -3418,6 +3642,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             "Park duration in ms (0..55000, default 25000). 0 returns a single immediate snapshot. On outcome timeout, re-call (with sinceSeq=headSeq) to keep parking.",
         },
+        channel: {
+          type: "string",
+          description:
+            'Optional home-channel scope (#318): only wake on posts homed in this channel ("*" or omitted = every channel). The timeout headSeq cursor still advances over the full snapshot.',
+        },
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
@@ -3426,11 +3655,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs"]);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
+        const channelFilter = optionalChannelFilter(record);
         // #238: the narrator is files-only (GT §4.1) — it may board_read
         // and view_write, but must not wait on the board either. Denied
         // before any binding or polling (hook Tier 2B mirrors this).
@@ -3472,7 +3702,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           // could otherwise be skipped forever by the exclusive timeout
           // cursor (`sinceSeq=headSeq` on re-call).
           const snapshot = readBoard(runDir, sinceSeq);
-          const messages = messagesFor(member, snapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
+          // #318: optional home-channel scope over the SAME snapshot (the
+          // timeout headSeq below still derives from the full snapshot, so
+          // the re-call cursor invariant holds for filtered waits too).
+          const wakeSnapshot =
+            channelFilter !== undefined && channelFilter !== "*"
+              ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
+              : snapshot;
+          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
           if (messages.length > 0) {
             const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
             if (current !== null) {
@@ -3569,7 +3806,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
     input: {
       type: "object",
       properties: {
@@ -3603,6 +3840,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
+        // #322 spawn gate (before fork/effort host reads and any creation):
+        // bound members and swarm-role agents must not spawn via this tool.
+        const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add");
         const baseName = requireNonEmptyString(record, "name");
         if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
           throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
@@ -3689,8 +3929,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
-        const parentMember = callerMember?.name ?? "coordinator";
+        // #322: the spawn gate above already refused bound-member callers,
+        // so every member created here is a coordinator child.
+        const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];
         for (const memberName of memberNames) {
@@ -3699,9 +3940,47 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
           if (existing !== null && existing.sessionID !== null) {
-            throw new InputError(
-              `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+            // #388 idempotent resume: an identical retry of a partially
+            // failed fan-out finds earlier members already bound. When the
+            // member's coordinator brief post matches this call's brief
+            // exactly, the bound member is resumed in place (no new
+            // session/brief) and the loop continues to the failed member —
+            // instead of dying on member 1 as before. Members this process
+            // already prompted are not re-prompted; others (prompt-step
+            // failure, prior process) are re-prompted once with the same
+            // brief metadata. A different brief still refuses, preserving
+            // the kill-before-replacement guard.
+            const briefPost = readBoard(runDir, 0).find(
+              (m) => m.from === "coordinator" && m.text === `@${memberName} ${brief}`,
             );
+            if (briefPost === undefined) {
+              throw new InputError(
+                `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+              );
+            }
+            const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
+            if (!completedSwarmAddKeys.has(completionKey)) {
+              const resumeMetadata =
+                `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
+              try {
+                await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${brief}` });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist, brief board seq ${briefPost.seq}): ${detailText(error)}`,
+                );
+              }
+              completedSwarmAddKeys.add(completionKey);
+            }
+            membersOut.push({
+              name: memberName,
+              sessionID: existing.sessionID,
+              workspace: existing.workspace.path ?? projectDir,
+              workspaceMode: existing.workspace.mode,
+              role: existing.role,
+              createdSeq: briefPost.seq,
+              resumed: true,
+            });
+            continue;
           }
           if (existing === null) {
             try {
@@ -3762,9 +4041,20 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             );
           }
           registerBoundSessionID(sessionID);
+          workflowSessionDepths.set(sessionID, callerSpawnDepth + 1);
           let briefMessage;
           try {
-            briefMessage = appendBoardMessage(runDir, { from: "coordinator", text: `@${memberName} ${brief}` });
+            // #318: the brief lands in the member's first channel (its
+            // first explicit subscription — the channels passed here for a
+            // new member, the stored channels for a resumed unbound one;
+            // "main" when it has none).
+            const memberChannels = existing !== null ? existing.channels : (channels ?? []);
+            const briefChannel = memberChannels[0] ?? "main";
+            briefMessage = appendBoardMessage(runDir, {
+              from: "coordinator",
+              text: `@${memberName} ${brief}`,
+              channel: briefChannel,
+            });
           } catch (error) {
             throw new InputError(
               `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
@@ -3781,6 +4071,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
             );
           }
+          completedSwarmAddKeys.add(swarmAddCompletionKey(runDir, memberName, sessionID, briefMessage.seq));
           membersOut.push({
             name: memberName,
             sessionID,
@@ -3850,7 +4141,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_kill",
     description:
-      "Kill a swarm member (Tier 3D1, §Q2): coordinator, or the member that added the target (parentMember), only. Land guard refuses unlanded workspace commits unless force:true. Protocol: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
     input: {
       type: "object",
       properties: {
@@ -3888,6 +4179,111 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
           );
         }
+        // #336 subtree: collect the target's parentMember descendants
+        // (post-order, deepest first, cycle-guarded) and preflight the
+        // land guard for every LIVE member of the subtree BEFORE anything
+        // is flagged — an unlanded descendant refuses the whole kill
+        // (unless force) with no partial marking. Already-killed members
+        // skip the guard (their cleanup resumes below regardless).
+        const subtreePostOrder: MemberRecord[] = [];
+        {
+          const childrenByParent = new Map<string, MemberRecord[]>();
+          for (const member of listMembers(runDir)) {
+            if (member.parentMember !== null) {
+              const siblings = childrenByParent.get(member.parentMember) ?? [];
+              siblings.push(member);
+              childrenByParent.set(member.parentMember, siblings);
+            }
+          }
+          const visited = new Set<string>();
+          const visit = (rec: MemberRecord): void => {
+            if (visited.has(rec.name)) return;
+            visited.add(rec.name);
+            for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
+            subtreePostOrder.push(rec);
+          };
+          visit(target);
+        }
+        for (const rec of subtreePostOrder) {
+          if (rec.state === "killed") continue;
+          let workspaceNow = rec.workspace;
+          if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
+            workspaceNow = refreshMemberWorkspace(runDir, rec.name);
+          }
+          if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
+            throw new InputError(
+              `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
+            );
+          }
+        }
+        const descendantNames = subtreePostOrder.filter((rec) => rec.name !== target.name).map((rec) => rec.name);
+        // Kill every descendant deepest-first with the same protocol as
+        // the target branches below (mark -> interrupt -> wait -> remove
+        // workspace -> remove session -> [killed] notice). Failures are
+        // collected as prefixed details; the registry kill still lands.
+        const killDescendants = async (): Promise<string[]> => {
+          const details: string[] = [];
+          for (const rec of subtreePostOrder) {
+            if (rec.name === target.name) continue;
+            const prefix = `${rec.name}: `;
+            const marked = rec.state === "killed" ? rec : markMemberKilled(runDir, rec.name);
+            const sid = marked.sessionID;
+            if (sid !== null) {
+              const interruptFn = hostFn(ctx, "session", "interrupt");
+              if (interruptFn === undefined) {
+                details.push(`${prefix}interrupt: host session API unavailable`);
+              } else {
+                try {
+                  await interruptFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}interrupt: ${detailText(error)}`);
+                }
+              }
+              const waitFn = hostFn(ctx, "session", "wait");
+              if (waitFn === undefined) {
+                details.push(`${prefix}wait: host session API unavailable`);
+              } else {
+                try {
+                  await waitFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}wait: ${detailText(error)}`);
+                }
+              }
+            }
+            if (marked.workspace.mode !== "inherit" && marked.workspace.path !== undefined) {
+              try {
+                removeMemberWorkspace(runDir, rec.name);
+                if (getMember(runDir, rec.name).workspace.path !== undefined) {
+                  details.push(`${prefix}workspace: path remains after removal`);
+                }
+              } catch (error) {
+                details.push(`${prefix}workspace: ${detailText(error)}`);
+              }
+            }
+            if (sid !== null) {
+              const removeFn = hostFn(ctx, "session", "remove");
+              if (removeFn === undefined) {
+                details.push(`${prefix}session.remove: host session API unavailable`);
+              } else {
+                try {
+                  await removeFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}session.remove: ${detailText(error)}`);
+                }
+              }
+            }
+            try {
+              const noticeText = `@coordinator [killed] ${rec.name}`;
+              const alreadyNoticed = readBoard(runDir, 0).some(
+                (m) => m.from === "coordinator" && m.text === noticeText,
+              );
+              if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
+            } catch (error) {
+              details.push(`${prefix}board notice: ${detailText(error)}`);
+            }
+          }
+          return details;
+        };
         if (target.state === "killed") {
           // Resume unfinished host cleanup: the first kill marks the
           // member before interrupt/wait/remove run, and any of those may
@@ -3955,12 +4351,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           } catch (error) {
             resumeDetails.push(`board notice: ${detailText(error)}`);
           }
+          // #336: a repeat kill also resumes/finishes the descendant sweep
+          // (orphans left by a pre-#336 target-only kill are cleaned here).
+          resumeDetails.push(...(await killDescendants()));
           return jsonResult({
             outcome: "killed",
             alreadyKilled: true,
             name: target.name,
             interrupted,
             workspaceRemoved,
+            descendants: descendantNames,
             ...(sessionID !== null ? { sessionID } : {}),
             ...(resumeDetails.length > 0 ? { detail: resumeDetails.join("; ") } : {}),
           });
@@ -4034,14 +4434,85 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         } catch (error) {
           details.push(`board notice: ${detailText(error)}`);
         }
+        // #336: propagate the kill to the descendant subtree (deepest
+        // first) before reporting — descendants keep no live session.
+        details.push(...(await killDescendants()));
         return jsonResult({
           outcome: "killed",
           name: target.name,
           interrupted,
           workspaceRemoved,
+          descendants: descendantNames,
           sessionID,
           ...(details.length > 0 ? { detail: details.join("; ") } : {}),
         });
+      }),
+  });
+
+  addAndRegister({
+    name: "swarm_prompt",
+    description:
+      "Revive/prompt a bound swarm member's existing host session (#316): sends `text` via session.prompt to the member's bound session (conversation and session id kept — the stopped-member revival path; a board post alone never wakes a stopped session). Coordinator, or the member that added the target (parentMember), only — mirroring swarm_kill authority. Killed members and unbound members (no session to prompt; use swarm_add resume) are refused. On success the member's registry state becomes working (best-effort receipt).",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        name: memberSchema("Member whose bound session is prompted."),
+        text: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_BOARD_TEXT_BYTES,
+          description: "Prompt text delivered to the bound session.",
+        },
+      },
+      required: ["runId", "name", "text"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "name", "text"]);
+        const runId = requireRunId(record);
+        const name = requireNonEmptyString(record, "name");
+        const text = requireNonEmptyString(record, "text");
+        if (new TextEncoder().encode(text).length > MAX_BOARD_TEXT_BYTES) {
+          throw new InputError(`text exceeds the ${MAX_BOARD_TEXT_BYTES}-byte cap`);
+        }
+        const runDir = runDirFor(ctx, runId);
+        const target = getMember(runDir, name);
+        if (target.state === "killed") {
+          throw new InputError(`swarm_prompt denied: member ${target.name} is killed`);
+        }
+        if (target.sessionID === null) {
+          throw new InputError(
+            `swarm_prompt denied: member ${target.name} is unbound (no session to prompt); create/resume it with swarm_add first`,
+          );
+        }
+        const callerMember = callerBoundMember(runDir, callCtx);
+        const authorized =
+          isCoordinatorAgent(callCtx) ||
+          (callerMember !== null && target.parentMember === callerMember.name);
+        if (!authorized) {
+          throw new InputError(
+            `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
+          );
+        }
+        const promptFn = requireHostSessionFn(ctx, "prompt");
+        try {
+          await promptFn({ sessionID: target.sessionID, text });
+        } catch (error) {
+          throw new InputError(
+            `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+          );
+        }
+        registerBoundSessionID(target.sessionID);
+        // Best-effort receipt: the prompt already landed, so a registry
+        // write failure never fails the revival (board/session are truth).
+        const receiptFailures: string[] = [];
+        bestEffortUpdateMember(runDir, target.name, { state: "working" }, receiptFailures);
+        void receiptFailures;
+        return jsonResult({ outcome: "prompted", name: target.name, sessionID: target.sessionID });
       }),
   });
 
@@ -4505,14 +4976,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
     input: {
       type: "object",
       properties: {
         script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: { type: "string", minLength: 1, description: "Short workflow description." },
-        args: { description: "Optional JSON value injected into the script as `args`." },
+        args: { description: "Optional JSON value injected into the script as `args` (serialized ≤256KiB, #408)." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
@@ -4573,6 +5044,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           // Fail fast on an unresolvable run (tier/workspace ops need it).
           runDir = runDirFor(ctx, runId);
         }
+        // #322 spawn gate (before any record is stored): bound members,
+        // swarm-role agents, and depth-budget sessions must not spawn
+        // workflow children through this surface either.
+        const callerDepth = assertSpawnAllowed(runDir, callCtx, "workflow_run");
         let script: string;
         if (hasScript) {
           const value = recordIn["script"];
@@ -4610,12 +5085,27 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
           );
         }
+        // #408 args byte cap — also BEFORE storing any record (same
+        // lingering-running-record hazard as allowCode above). Serialized
+        // size is the bound that matters for fan-out via {$args:true}.
+        if (recordIn["args"] !== undefined) {
+          let serializedArgs: string | undefined;
+          try {
+            serializedArgs = JSON.stringify(recordIn["args"]) as string | undefined;
+          } catch (serializeError) {
+            throw new InputError(`args must be a JSON-serializable value: ${detailText(serializeError)}`);
+          }
+          if (serializedArgs !== undefined && workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
+            throw new InputError(`args exceeds the ${MAX_WORKFLOW_ARGS_BYTES}-byte cap`);
+          }
+        }
         workflowRecords.set(workflowId, record);
         const rt: WorkflowRuntime = {
           hostCtx: ctx,
           callCtx: callCtx ?? {},
           callerSessionID: callSessionID(callCtx),
           callerAgent: callAgentName(callCtx),
+          callerDepth,
           setupLocationDir,
           ...(cwdOpt !== undefined ? { cwdOpt } : {}),
           ...(runId !== undefined ? { runId } : {}),

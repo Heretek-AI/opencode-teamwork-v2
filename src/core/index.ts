@@ -1667,7 +1667,7 @@ function validateSinceSeq(sinceSeq: number): number {
  * `{ kind: "done", mentions: ["coordinator"], text: "[done] <text>" }`.
  * Defaults the author to `coordinator`; pass a worker name for its own post.
  */
-export function doneMessage(text: string, from = "coordinator"): BoardMessageInput {
+export function doneMessage(text: string, from = "coordinator", channel?: string): BoardMessageInput {
   if (typeof text !== "string" || text.trim() === "") {
     fail("invalid_board_message", "done message text must be a non-empty string");
   }
@@ -1681,7 +1681,16 @@ export function doneMessage(text: string, from = "coordinator"): BoardMessageInp
       `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${bodyBytes})`,
     );
   }
-  return { from: author, text: body, mentions: ["coordinator"], kind: "done" };
+  // #318: an explicit home channel rides along (validated like any write);
+  // absent keeps the historical keyless shape (home defaults to "main").
+  const homeChannel = channel === undefined ? undefined : requireChannelName(channel, "done message channel");
+  return {
+    from: author,
+    text: body,
+    mentions: ["coordinator"],
+    kind: "done",
+    ...(homeChannel !== undefined ? { channel: homeChannel } : {}),
+  };
 }
 
 interface ValidatedBoardInput {
@@ -2710,6 +2719,38 @@ export function readBoardForMember(
 ): BoardMessage[] {
   requireWakeMember(member);
   return readBoard(runDir, validateSinceSeq(sinceSeq), options);
+}
+
+/**
+ * Channel-scoped visibility read (#318): messages with `seq > sinceSeq`
+ * whose HOME channel (`message.channel`, default `"main"`) equals
+ * `channel`. The wildcard `"*"` reads every channel (the agy
+ * `read_board{channel:"*"}` form). The channel argument is normalized for
+ * comparison (trim, `@#`/`@`/`#` strip, lowercase — same leniency as the
+ * wake path) and must then be a valid channel name; blank/invalid values
+ * fail `invalid_input`. This is a visibility filter over the single
+ * global-seq board: seqs stay global, so callers must not advance a
+ * global `lastReadSeq` receipt from a channel-filtered max seq (plugin
+ * `board_read` honours that by not receipting filtered reads).
+ */
+export function readBoardForChannel(
+  runDir: string,
+  channel: string,
+  sinceSeq = 0,
+  options?: StoreOptions,
+): BoardMessage[] {
+  if (typeof channel !== "string" || channel.trim() === "") {
+    fail("invalid_input", "channel must be a non-empty channel name or \"*\"");
+  }
+  const since = validateSinceSeq(sinceSeq);
+  const messages = readBoard(runDir, since, options);
+  const trimmed = channel.trim();
+  if (trimmed === "*") return messages;
+  const wanted = normalizeChannelForCompare(trimmed);
+  if (wanted === "" || !CHANNEL_PATTERN.test(wanted)) {
+    fail("invalid_input", `channel is not a valid channel name: ${boundedEcho(channel)}`);
+  }
+  return messages.filter((message) => normalizeChannelForCompare(message.channel ?? "main") === wanted);
 }
 
 // ---------------------------------------------------------------------------

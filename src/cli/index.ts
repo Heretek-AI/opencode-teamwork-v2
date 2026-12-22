@@ -4,7 +4,7 @@
  *   doctor                          versions + OpenCode config + plugin check (always exits 0, WARN lines)
  *   status [--project <dir>]        list runs (runId, createdAt, message count) or "no runs"
  *   run create <goal...>            create a run via the core seam, print runId/path
- *   board <runId> [--since N] [--member name]
+ *   board <runId> [--since N] [--member name] [--channel name]
  *                                   print board messages as `#seq from: text`
  *   monitor <runId> [--project <dir>] one-shot stall check (exit 0 = no stall, 3 = stalled)
  *   kill <runId> <member> [--force] cooperative-flag kill (host interrupt needs a live plugin session)
@@ -40,6 +40,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CHANNEL_PATTERN,
   boundedEcho,
   channelsFromText,
   isValidRunId,
@@ -53,7 +54,7 @@ export const PACKAGE_VERSION = VERSION;
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -62,13 +63,13 @@ export const HELP_LINES: readonly string[] = [
   "  doctor                                  versions, config and plugin diagnostics (always exits 0; problems are WARN lines)",
   "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete) with member sublines when members exist; exit 1 if any run is corrupt or its board/members are unreadable/missing",
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
-  "  board <runId> [--since N] [--member name] [--project <dir>]   print board messages as #seq from: text",
+  "  board <runId> [--since N] [--member name] [--channel <name|*>] [--project <dir>]   print board messages as #seq from: text (home-channel filtered with --channel)",
   "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); land guard refuses unlanded work unless --force",
   "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
-  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; duplicate single-value flags are rejected.",
+  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected.",
 ];
 
 export interface ExperimentalConfig {
@@ -1624,16 +1625,30 @@ function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | 
   return { status: "ok", member: value };
 }
 
+type ChannelParse = { status: "error" } | { status: "ok"; channel: string };
+
+/** `#318` `--channel`: `"*"` (all) or a strict core channel name. */
+function parseChannelFlag(arg: string, rest: string[], i: number): ChannelParse | undefined {
+  if (!isFlagPresent(arg, "--channel")) return undefined;
+  const value = flagValue(arg, rest, i, "--channel");
+  if (value === undefined || value.trim().length === 0) return { status: "error" };
+  const trimmed = value.trim();
+  if (trimmed !== "*" && !CHANNEL_PATTERN.test(trimmed)) return { status: "error" };
+  return { status: "ok", channel: trimmed };
+}
+
 interface ParsedBoardArgs {
   runId: string;
   projectDir: string | undefined;
   since: number | undefined;
   member: string | undefined;
+  channel: string | undefined;
 }
 
 interface BoardFlagValues {
   since: number | undefined;
   member: string | undefined;
+  channel: string | undefined;
 }
 
 // One token step of board-flag parsing. Returns undefined on usage error;
@@ -1641,7 +1656,7 @@ interface BoardFlagValues {
 // that the S2310-safe caller loop must skip without mutating its counter.
 type BoardFlagStep =
   | { status: "error"; message: string }
-  | { status: "ok"; since?: number; member?: string; consumed: number[] };
+  | { status: "ok"; since?: number; member?: string; channel?: string; consumed: number[] };
 
 function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFlagStep {
   const sinceResult = parseSinceFlag(arg, rest, index);
@@ -1657,6 +1672,13 @@ function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFl
   }
   if (memberResult?.status === "ok") {
     return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
+  }
+  const channelResult = parseChannelFlag(arg, rest, index);
+  if (channelResult?.status === "error") {
+    return { status: "error", message: "--channel requires a channel name or *" };
+  }
+  if (channelResult?.status === "ok") {
+    return { status: "ok", channel: channelResult.channel, consumed: consumedIndices(arg, "--channel", index) };
   }
   return { status: "error", message: `unknown board flag: ${boundedEcho(arg)}` };
 }
@@ -1678,7 +1700,7 @@ function parseBoardArgs(args: string[]): BoardArgsParse {
   if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: undefined };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return { ok: false, message: projectError };
-  const values: BoardFlagValues = { since: undefined, member: undefined };
+  const values: BoardFlagValues = { since: undefined, member: undefined, channel: undefined };
   const handled = new Set<number>();
   for (let index = 0; index < rest.length; index += 1) {
     if (handled.has(index)) continue;
@@ -1692,9 +1714,13 @@ function parseBoardArgs(args: string[]): BoardArgsParse {
       if (values.member !== undefined) return { ok: false, message: "--member given more than once" };
       values.member = step.member;
     }
+    if (step.channel !== undefined) {
+      if (values.channel !== undefined) return { ok: false, message: "--channel given more than once" };
+      values.channel = step.channel;
+    }
     for (const consumed of step.consumed) handled.add(consumed);
   }
-  return { ok: true, parsed: { runId, projectDir, since: values.since, member: values.member } };
+  return { ok: true, parsed: { runId, projectDir, since: values.since, member: values.member, channel: values.channel } };
 }
 
 async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
@@ -1702,7 +1728,7 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   if (!result.ok) {
     return result.message !== undefined ? flagErrorExit(io, result.message) : usageExit(io);
   }
-  const { runId, projectDir: flagProject, since, member } = result.parsed;
+  const { runId, projectDir: flagProject, since, member, channel } = result.parsed;
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -1757,6 +1783,11 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
         : messagesFor(member, messages, since ?? 0);
   } else if (since !== undefined) {
     messages = messages.filter((m) => m.seq > since);
+  }
+  // #318: CLI-side home-channel filter (composes after since/member);
+  // "*" reads every channel. Normalized messages carry `channel`.
+  if (channel !== undefined && channel !== "*") {
+    messages = messages.filter((m) => (m.channel ?? "main").toLowerCase() === channel);
   }
   for (const m of messages) io.stdout(`#${m.seq} ${m.from}: ${m.text}`);
   return 0;
