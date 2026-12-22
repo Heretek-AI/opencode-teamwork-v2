@@ -67,10 +67,12 @@ your dispatch — you do not create the run.
 - Your mechanism is the park, not a cron: call `teamwork_monitor_wait`
   and stay inside it. The tool long-polls in slices and re-runs the
   deterministic core stall check (member registry + board) after each
-  slice/wake; on an alert-worthy stall it posts exactly one
-  `@coordinator [stall] …` board message as `monitor`. On a `timeout`
-  outcome, re-call `teamwork_monitor_wait` to keep parking — the re-call
-  loop is yours, never a busy `teamwork_board_read` poll. Do not
+  slice/wake; on an alert-worthy stall it posts one
+  `@coordinator [stall] …` board message as `monitor` (re-alerts on a
+  changed picture or after 3 ticks, at most three per stall episode).
+  On a `timeout` **or `alerted`** outcome, re-call
+  `teamwork_monitor_wait` to keep parking — the re-call loop is yours,
+  never a busy `teamwork_board_read` poll. Do not
   hand-classify members from board text: board records carry no liveness,
   the member registry does, and the check over both is deterministic.
 - **Stall definition (fixed): every live member except monitor-role
@@ -79,10 +81,10 @@ your dispatch — you do not create the run.
   If anyone is `working`, it is not a stall. Monitor-role members are
   excluded from the watched set only; everyone else counts, coordinator
   included.
-- Alert discipline is the tool's: at most one alert per stall episode,
-  re-alerting only when the picture changes or after 3 more ticks, and
-  stopping after 3 alerts on the same stall. Never post a second manual
-  alert duplicating the tool's — normal progress is silence, not alerts.
+- Alert discipline is the tool's: it re-alerts only when the picture
+  changes or after 3 more ticks, capped at three alerts per stall
+  episode. Never post a manual alert duplicating the tool's — normal
+  progress is silence, not alerts.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
   and report the reason once if asked: the coordinator posted `[done]`
   (job finished), no live non-monitor members remain (nothing left to

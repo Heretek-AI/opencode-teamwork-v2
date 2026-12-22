@@ -1585,15 +1585,19 @@ describe("read-side TOCTOU race (#165)", () => {
       const victim = join(root, "victim.jsonl");
       writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
       const bak = join(root, "board.bak");
+      const readyPath = join(root, "swapper.ready");
+      const swappedPath = join(root, "swapper.swapped");
       const swapperPath = join(root, "swapper.ts");
       writeFileSync(
         swapperPath,
         [
-          "import { renameSync, rmSync, symlinkSync } from 'node:fs';",
-          "const [board, victimPath, bakPath] = process.argv.slice(2);",
+          "import { renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
+          "const [board, victimPath, bakPath, readyPath, swappedPath] = process.argv.slice(2);",
+          "writeFileSync(readyPath, 'ready\\n');",
+          "let marked = false;",
           "for (let i = 0; i < 4000; i++) {",
           "  try { renameSync(board, bakPath); } catch { continue; }",
-          "  try { symlinkSync(victimPath, board); } catch { /* raced */ }",
+          "  try { symlinkSync(victimPath, board); if (!marked) { marked = true; try { writeFileSync(swappedPath, 'swapped\\n'); } catch { /* raced */ } } } catch { /* raced */ }",
           "  const until = Date.now() + 1;",
           "  while (Date.now() < until) { /* hold the symlink window */ }",
           "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
@@ -1602,25 +1606,50 @@ describe("read-side TOCTOU race (#165)", () => {
           "",
         ].join("\n"),
       );
-      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak], { stdio: "ignore" });
-      child.once("error", () => {
-        // A swapper that cannot start cannot leak either; reads below stand.
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, readyPath, swappedPath], {
+        stdio: "ignore",
       });
-      await new Promise((resolveWait) => setTimeout(resolveWait, 120));
+      let childError: Error | null = null;
+      child.once("error", (error) => {
+        childError = error;
+      });
+      const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+        child.once("exit", (code, signal) => resolveExit({ code, signal }));
+      });
       let leaked = 0;
       let completed = 0;
-      const total = 3000;
-      for (let i = 0; i < total; i++) {
-        try {
-          const messages = readBoard(run.runDir, 0, { dataDir: xdg });
-          if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
-        } catch {
-          // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+      let exitInfo: { code: number | null; signal: string | null } | null = null;
+      try {
+        // Readiness: the swapper must actually be running before the read
+        // loop means anything (a child that never started must fail here,
+        // not pass vacuously below).
+        const readyDeadline = Date.now() + 5_000;
+        while (!existsSync(readyPath) && childError === null && Date.now() < readyDeadline) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
-        completed += 1;
+        expect(childError).toBeNull();
+        expect(existsSync(readyPath)).toBe(true);
+        const total = 3000;
+        for (let i = 0; i < total; i++) {
+          try {
+            const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+            if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
+          } catch {
+            // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+          }
+          completed += 1;
+        }
+        expect(completed).toBe(total);
+      } finally {
+        child.kill();
+        exitInfo = await exitPromise;
       }
-      child.kill();
-      expect(completed).toBe(total);
+      expect(childError).toBeNull();
+      // The child was stopped by our SIGTERM (or finished its full loop):
+      // it did not die silently mid-run.
+      expect(exitInfo?.signal === "SIGTERM" || exitInfo?.code === 0).toBe(true);
+      // Evidence a symlink swap actually happened during the read loop.
+      expect(existsSync(swappedPath)).toBe(true);
       expect(leaked).toBe(0);
     },
     60_000,

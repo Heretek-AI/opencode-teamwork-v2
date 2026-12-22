@@ -106,7 +106,16 @@ redact() { # redact <src> <dst>
   python3 - "$1" "$2" <<'PYEOF'
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
+# Order matters: quoted JSON credentials and complete Authorization
+# values are scrubbed BEFORE the generic key/value rule can partially
+# consume them (e.g. leave a Bearer token behind). Keep this list in
+# sync with the copy in write_command_json below.
 patterns = [
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
@@ -114,7 +123,6 @@ patterns = [
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
-    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
 ]
 try:
     text = open(src, "rb").read().decode("utf-8", "replace")
@@ -386,10 +394,37 @@ write_command_json() { # write_command_json <exit> <end_iso> <extra_note>
   python3 - "$BUNDLE/command.json" "$TEAM_ID" "$RUN_ID" "$WORKSPACE" "$AGY_BIN" "$AGY_SHA256" \
     "$LOCKED_MODEL" "$LOCK_MODE" "$LOCK_DECISION" "$LOCK_REASON" "$START_ISO" "$2" "$1" "$3" \
     "${AGY_ARGS[@]}" <<'PYEOF'
-import json, os, sys
+import json, os, re, sys
 (out, team, run_id, workspace, agy_bin, agy_sha, locked, lock_mode, decision,
  reason, start, end, exit_code, note) = sys.argv[1:15]
 argv = sys.argv[15:]
+# Scrub credential-bearing metadata (the prompt argv above all) BEFORE
+# serialization, on both accepted and rejected paths — the same patterns
+# as redact() above; keep in sync.
+_redact_patterns = [
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
+    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
+    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+]
+def _redact_text(s):
+    if not isinstance(s, str):
+        return s
+    for _pat, _repl in _redact_patterns:
+        s = re.sub(_pat, _repl, s)
+    return s
+argv = [_redact_text(a) for a in argv]
+note = _redact_text(note)
+reason = _redact_text(reason)
+workspace = _redact_text(workspace)
 env_names = sorted(k for k in os.environ.keys())
 doc = {
   "team_id": team, "run_id": run_id, "workspace": workspace,
@@ -543,7 +578,7 @@ mkdir -p "$BUNDLE/agent-traces"
     mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
     cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
   done)
-(cd "$WORKSPACE" && find . -type f \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \
+(cd "$WORKSPACE" && find . -path './.audit-traces' -prune -o -type f \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \
   ! -path './.git/*' ! -path './node_modules/*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
     mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
     cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
@@ -583,7 +618,7 @@ fi
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
   echo "# scope: files newer than the start marker under brain/ and conversations/ that were not copied into agent-traces/"
-  echo "# format: <path><TAB><reason>  reason=size (exceeds the existing -size -10M copy cap) | filter (extension not in copy allowlist)"
+  echo "# format: <path><TAB><reason>  reason=size (exceeds the existing -size -10M copy cap) | filter (extension not in copy allowlist); workspace/<path> entries appended by the workspace redaction pass below use reason=size|binary"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
@@ -606,11 +641,28 @@ fi
 sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
 echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
 # Redact copied workspace traces in place (they may contain pasted tokens).
-# Binary conversation DBs are excluded: text redaction would corrupt them.
-find "$BUNDLE/agent-traces" -type f -size -10M ! -name '*.db' ! -name '*.sqlite' ! -name '*.sqlite3' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+# Binary conversation DBs (*.db/*.sqlite*) stay byte-for-byte: text
+# redaction would corrupt them (bundle is local-only, see above).
+# Oversized (>=10M) and binary copies are OMITTED and recorded in
+# skipped-files.log — never left in the bundle unredacted, and binaries
+# never pass through text decoding (which would alter their bytes).
+find "$BUNDLE/agent-traces" -type f ! -name '*.db' ! -name '*.sqlite' ! -name '*.sqlite3' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  fsize="$(stat -c %s "$f" 2>/dev/null || echo 0)"
+  rel="/${f#"$BUNDLE"/agent-traces/}"
+  if [ "$fsize" -ge 10485760 ]; then
+    printf 'workspace%s\tsize (oversized >=10M; omitted unredacted)\n' "$rel" >>"$BUNDLE/skipped-files.log"
+    rm -f "$f"
+    continue
+  fi
+  if ! python3 -c 'import sys; data = open(sys.argv[1], "rb").read(); data.decode("utf-8"); sys.exit(1 if b"\x00" in data[:8192] else 0)' "$f" 2>/dev/null; then
+    printf 'workspace%s\tbinary (omitted; not safely text-redactable)\n' "$rel" >>"$BUNDLE/skipped-files.log"
+    rm -f "$f"
+    continue
+  fi
   redact "$f" "$RAW_DIR/tmp-copy"
   cat "$RAW_DIR/tmp-copy" >"$f" 2>/dev/null || true
 done
+echo "# workspace skipped count: $(grep -c '^workspace/' "$BUNDLE/skipped-files.log" 2>/dev/null || echo 0)" >>"$BUNDLE/skipped-files.log"
 
 write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE"
 finish_manifest

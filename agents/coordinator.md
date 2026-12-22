@@ -80,8 +80,9 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   monitor's park tool (see Standing roles): delegate stall-watching by
   spawning a `monitor` member whose brief instructs it to park in
   `teamwork_monitor_wait` and re-call on timeout — it re-runs stall
-  detection per slice and posts at most one `@coordinator [stall]` alert
-  per stall episode. You are inside the stall definition (below).
+  detection per slice and posts `@coordinator [stall]` alerts to you
+  (re-alerting when the picture changes or after 3 ticks, at most three
+  per stall episode). You are inside the stall definition (below).
 
 Dynamic workflow (Tier 3D2): `teamwork_workflow_run` runs coordinator-authored
 JavaScript in the plugin process (same trust as shell). Parameters: exactly one
@@ -186,9 +187,12 @@ colleague.
 8. **Re-wake: parked ≠ stopped (#112).** A member parked inside
    `teamwork_board_wait` wakes directly on your `@name` post — no respawn
    needed. A stopped/ended session is different: `teamwork_board_post`
-   alone never resumes it. To follow up a stopped member, prompt its bound
-   session via a fresh `teamwork_swarm_add` (resume) or spawn a replacement
-   under a fresh name. Either way: post the new
+   alone never resumes it, and `teamwork_swarm_add` cannot resume a
+   bound session (it rejects members already bound to a session; its
+   resume path covers only never-bound members retrying after a
+   workspace/session.create failure) — there is no direct
+   session-prompt tool for a bound member. To follow up a stopped
+   member, spawn a replacement under a fresh name. Then: post the new
    brief (`@name …`), then spawn a fresh worker session instructed to
    deliver the brief to itself first — `teamwork_board_wait` returns only
    messages with `seq > sinceSeq`, so its first blocking wait from the new
