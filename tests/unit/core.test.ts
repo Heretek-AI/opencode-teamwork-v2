@@ -61,6 +61,7 @@ import {
   readBoard,
   readBoardForChannel,
   readBoardForMember,
+  reapOrphanRunDir,
   recoverStaleBoardLock,
   refreshMemberWorkspace,
   repairBoard,
@@ -440,6 +441,51 @@ describe("run lifecycle", () => {
     expect(listing.runs).toEqual([]);
     expect(listing.corrupt).toHaveLength(1);
     expect(listing.corrupt[0]).toMatchObject({ runId: "run-foreign", code: "project_mismatch" });
+  });
+
+  test("SIGKILL mid-create orphans are reaped, live/foreign dirs are not (#308)", () => {
+    const { xdg, project } = makeTemp();
+    const aged = new Date(Date.now() - 120_000);
+    const deadToken = `${spawnSync("true", []).pid}:deadbeef`;
+
+    // (a) Empty orphan dir: fresh it refuses; aged + stable it reaps and
+    // createRun with the same id succeeds (the id is not bricked forever).
+    const first = createRun(project, { dataDir: xdg, runId: "run-orphan-a" });
+    rmSync(first.runDir, { recursive: true, force: true });
+    mkdirSync(first.runDir);
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-orphan-a" }), "already_exists");
+    utimesSync(first.runDir, aged, aged);
+    const recreated = createRun(project, { dataDir: xdg, runId: "run-orphan-a" });
+    expect(recreated.runId).toBe("run-orphan-a");
+    // A successful create leaves no creator marker behind.
+    expect(existsSync(join(recreated.runDir, "create-owner"))).toBe(false);
+
+    // (b) Orphan with a dead creator's marker: reaped immediately.
+    const second = createRun(project, { dataDir: xdg, runId: "run-orphan-b" });
+    rmSync(join(second.runDir, "run.json"));
+    writeFileSync(join(second.runDir, "create-owner"), deadToken);
+    expect(reapOrphanRunDir(second.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(second.runDir)).toBe(false);
+
+    // (c) Live creator's marker (parent pid): never reaped, even aged.
+    const third = createRun(project, { dataDir: xdg, runId: "run-orphan-c" });
+    rmSync(join(third.runDir, "run.json"));
+    writeFileSync(join(third.runDir, "create-owner"), `${process.ppid}:beef`);
+    utimesSync(third.runDir, aged, aged);
+    expect(reapOrphanRunDir(third.runDir, { dataDir: xdg })).toBe(false);
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-orphan-c" }), "already_exists");
+
+    // (d) Unknown files in the dir: operator data, never reaped.
+    const fourth = createRun(project, { dataDir: xdg, runId: "run-orphan-d" });
+    rmSync(join(fourth.runDir, "run.json"));
+    writeFileSync(join(fourth.runDir, "create-owner"), deadToken);
+    writeFileSync(join(fourth.runDir, "notes.txt"), "operator data");
+    expect(reapOrphanRunDir(fourth.runDir, { dataDir: xdg })).toBe(false);
+
+    // (e) A published run (run.json present) is never an orphan.
+    const fifth = createRun(project, { dataDir: xdg, runId: "run-orphan-e" });
+    expect(reapOrphanRunDir(fifth.runDir, { dataDir: xdg })).toBe(false);
+    expect(loadRun(fifth.runDir, { dataDir: xdg }).runId).toBe("run-orphan-e");
   });
 
   test("createRun refuses a missing project dir and an invalid run id", () => {

@@ -1319,13 +1319,205 @@ function refuseExistingRunDir(runDir: string): never {
   return fail("already_exists", `run already exists: ${runDir}`);
 }
 
+/**
+ * Creator marker for mid-create orphans (#308): written into the fresh
+ * run dir immediately after mkdir and removed once `run.json` publishes
+ * (the run is then discoverable and no longer an orphan). A SIGKILLed
+ * creator leaves `{pid}:{hex}` behind, letting a later reap prove the
+ * creator dead instead of guessing from age alone.
+ */
+const CREATE_OWNER_FILE = "create-owner";
+const CREATE_ORPHAN_GRACE_MS = 60_000;
+const CREATE_ORPHAN_RECHECK_MS = 100;
+
+function writeCreateOwnerMarker(runDir: string): void {
+  const markerPath = join(runDir, CREATE_OWNER_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      markerPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    writeAllSync(fd, Buffer.from(boardLockToken(), "utf8"));
+    fsyncSync(fd);
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd);
+    fail("io", `cannot write create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  closeSync(fd);
+}
+
+interface OrphanSnapshot {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  entries: string[];
+  marker: string | null;
+}
+
+/**
+ * Identity+content snapshot of a candidate orphan dir, or null when it
+ * is missing, symlinked, not a directory, unreadable, or its marker is
+ * present-but-unreadable/symlinked — all never-reapable states.
+ */
+function orphanSnapshot(runDir: string): OrphanSnapshot | null {
+  let stats;
+  try {
+    stats = lstatSync(runDir);
+  } catch {
+    return null;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return null;
+  let entries: string[];
+  try {
+    entries = readdirSync(runDir).sort();
+  } catch {
+    return null;
+  }
+  let marker: string | null = null;
+  if (entries.includes(CREATE_OWNER_FILE)) {
+    try {
+      marker = readTextNoFollow(join(runDir, CREATE_OWNER_FILE));
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") marker = null;
+      else return null;
+    }
+  }
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker };
+}
+
+/**
+ * An orphan holds only createRun's own initialization files and never a
+ * published `run.json`; anything else (operator files, a live run) is
+ * not reapable.
+ */
+function orphanEntriesReapable(entries: readonly string[]): boolean {
+  return entries.every(
+    (name) =>
+      name !== "run.json" &&
+      (name === "board.jsonl" ||
+        name === "members.json" ||
+        name === CREATE_OWNER_FILE ||
+        name === "board.jsonl.lock" ||
+        name.startsWith("board.jsonl.quarantine-") ||
+        /\.tmp-[0-9]+-[0-9a-f]+$/.test(name)),
+  );
+}
+
+/**
+ * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
+ * no `run.json`, only initialization files, AND either a creator marker
+ * whose pid is proven dead (`kill(pid, 0)` ESRCH — a live pid, including
+ * our own, is never reaped) or (legacy/malformed-marker dirs) the dir
+ * aged past {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck.
+ * Race-safe like stale-lock reclaim (#224): the dir is renamed aside and
+ * re-verified before deletion; on mismatch it is renamed back (or, when
+ * the path was reoccupied meanwhile, the moved copy is dropped — the
+ * bounded residual is a spurious io for a creator paused across the
+ * whole window, never split-brain: unpublished dirs hold no posts).
+ * Caller must have containment-verified `runDir` already.
+ */
+function tryReapOrphanRunDir(runDir: string): boolean {
+  const snap1 = orphanSnapshot(runDir);
+  if (snap1 === null || !orphanEntriesReapable(snap1.entries)) return false;
+  const markerPid = snap1.marker === null ? null : parseLockTokenPid(snap1.marker);
+  let markerToken: string | null = null;
+  if (markerPid !== null) {
+    if (markerPid === process.pid) return false;
+    if (!isPidProvenDead(markerPid)) {
+      // A live creator owns this dir — age never overrides pid proof.
+      return false;
+    }
+    markerToken = snap1.marker;
+  } else {
+    if (Date.now() - snap1.mtimeMs < CREATE_ORPHAN_GRACE_MS) return false;
+    spinBoardLockWait(CREATE_ORPHAN_RECHECK_MS);
+    const snap2 = orphanSnapshot(runDir);
+    if (
+      snap2 === null ||
+      snap2.dev !== snap1.dev ||
+      snap2.ino !== snap1.ino ||
+      snap2.mtimeMs !== snap1.mtimeMs ||
+      snap2.entries.join("\n") !== snap1.entries.join("\n") ||
+      snap2.marker !== snap1.marker
+    ) {
+      return false;
+    }
+  }
+  const trashPath = `${runDir}.orphan-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(runDir, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reap orphan run dir ${runDir}: ${errorMessage(error)}`);
+  }
+  const moved = orphanSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    orphanEntriesReapable(moved.entries) &&
+    moved.entries.join("\n") === snap1.entries.join("\n") &&
+    (markerToken === null || moved.marker === markerToken);
+  if (matches) {
+    try {
+      rmSync(trashPath, { recursive: true, force: true });
+    } catch (error) {
+      fail("io", `cannot remove reaped orphan run dir ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // Contents changed under us (a creator resumed): restore the pathname
+  // when free; when a fresh dir already reoccupies it, drop our copy.
+  try {
+    renameSync(trashPath, runDir);
+  } catch {
+    try {
+      rmSync(trashPath, { recursive: true, force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot restore orphan run dir ${runDir} after reap mismatch; removing moved copy failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+  }
+  return false;
+}
+
+/**
+ * Reap a proven mid-create orphan for a contained run dir (#308):
+ * returns true iff an orphan (no `run.json`, initialization files only,
+ * creator proven dead or aged+stable) was removed. Published runs,
+ * live creators' dirs, symlinks, and dirs holding unknown files return
+ * false untouched. After a reap, `createRun` with the same id succeeds
+ * instead of failing `already_exists` forever.
+ */
+export function reapOrphanRunDir(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return tryReapOrphanRunDir(dir);
+}
+
 function mkdirRunDir(runDir: string): void {
   try {
     mkdirSync(runDir, { mode: DIR_MODE });
     chmodDirOwnerOnly(runDir);
   } catch (error) {
     if (error instanceof RunError) throw error;
-    if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
+    if (errorCode(error) === "EEXIST") {
+      // #308: a proven mid-create orphan does not brick the runId —
+      // reap it and retry the mkdir once; anything else refuses as before.
+      if (tryReapOrphanRunDir(runDir)) {
+        try {
+          mkdirSync(runDir, { mode: DIR_MODE });
+          chmodDirOwnerOnly(runDir);
+          return;
+        } catch (retryError) {
+          if (retryError instanceof RunError) throw retryError;
+          if (errorCode(retryError) === "EEXIST") refuseExistingRunDir(runDir);
+          fail("io", `cannot create run dir ${runDir}: ${errorMessage(retryError)}`);
+        }
+      }
+      refuseExistingRunDir(runDir);
+    }
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
 }
@@ -1413,14 +1605,15 @@ function createRunAttempt(
   const runDir = join(projectStore, runId);
   assertInside(base, runDir, "runDir");
   ensureDirectoryWithin(base, projectStore);
-  // Dual-key existence (#183 stores): a runId already present under the
-  // legacy v1 key (linked checkout created it before the v2 key existed)
-  // must refuse as already_exists instead of shadowing it with a fresh v2
-  // run. The v2 dir itself keeps the mkdir EEXIST path below.
+  // Dual-key existence (#183 stores): a runId already present under a
+  // legacy key must refuse as already_exists instead of shadowing it with
+  // a fresh write-key run — unless that dir is a proven mid-create
+  // orphan (#308), which is reaped first. The write-key dir itself keeps
+  // the mkdir EEXIST path below.
   for (const storeKey of projectStoreKeys(canonicalProject)) {
     const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
     if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
-      refuseExistingRunDir(dualKeyDir);
+      if (!tryReapOrphanRunDir(dualKeyDir)) refuseExistingRunDir(dualKeyDir);
     }
   }
 
@@ -1429,12 +1622,17 @@ function createRunAttempt(
   // and rethrow the original error, so a caught failure never strands an
   // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
   // touched: it was not created by us. (A SIGKILL cannot run cleanup at
-  // all; such orphans surface as corrupt entries via listRunsDetailed.)
+  // all; such orphans carry the create-owner marker and are reaped by
+  // reapOrphanRunDir / a later createRun once proven dead (#308); until
+  // then they surface as corrupt entries via listRunsDetailed.)
   let createdByUs = false;
   try {
     mkdirRunDir(runDir);
     createdByUs = true;
+    writeCreateOwnerMarker(runDir);
     initializeRunDir(runDir, base, record);
+    // run.json is published: no longer an orphan, drop the marker.
+    rmSync(join(runDir, CREATE_OWNER_FILE), { force: true });
     // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
     // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
     // nothing), so creation in a plain temp dir never fails on git; a
