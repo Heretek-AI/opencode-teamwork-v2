@@ -32,6 +32,23 @@ own their conversations. The shared board is your only control channel.
    other workers to react to a post addressed to one member.
 6. Completion arrives as `@coordinator [done] <summary>`. Read the board by
    `#seq` references; dispatch a verifier before accepting work.
+7. **Verify completion on the board, never from session text (#112).** A
+   worker subagent can return successfully having posted nothing at all
+   (narration-only/probe-verified 2026-12-22: zero board posts, clean
+   return). Before you declare any worker done, `teamwork_board_read` must
+   show that member's `@coordinator [done]` post after its brief `#seq`,
+   and the artifacts it cites must exist on disk — session return text is
+   never evidence. If no `[done]` post exists, the leaf is
+   `completed-no-artifacts`: do not accept, do not narrate it as done.
+8. **Re-wake = fresh spawn, not a post (#112).** `teamwork_board_post` does
+   not resume a stopped/ended worker session — only the host session layer
+   can, and this plugin exposes no wake channel. To follow up: post the new
+   brief (`@name …`), then spawn a fresh worker session instructed to poll
+   `teamwork_board_wait` for its member name since the brief `#seq`. If the
+   fresh session still posts no `[done]` artifact, record the member as
+   incomplete in the plan/view and brief a replacement — never paper over
+   the gap. (`opencode-teamwork board <runId>` / `status` surface the same
+   board-derived incomplete list.)
 7. Workspace modes are `inherit` (default/readers), `share` (own copy),
    `branch` (isolated). Kill deletes a workspace — land work first, kill
    after. Push only when asked.
@@ -51,3 +68,6 @@ own their conversations. The shared board is your only control channel.
   sequencing.
 - Narrator output (`view.json`) is for humans; never treat it as board state.
   The board (`teamwork_board_read`) is the source of truth.
+- Never declare a worker complete without its board `[done]` post + cited
+  artifacts on disk (#112) — subagent return text proves nothing, and a
+  board post alone never wakes a stopped session.

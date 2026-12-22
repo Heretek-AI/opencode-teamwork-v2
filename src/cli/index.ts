@@ -349,6 +349,34 @@ export function wakesCliMember(message: BoardMessage, member: string): boolean {
   });
 }
 
+/** Advisory member-name normalization for status derivation (trim, strip one "@", lowercase). */
+function statusMemberName(raw: string): string {
+  return raw.trim().replace(/^@/, "").toLowerCase();
+}
+
+/**
+ * Briefed-but-unfinished members derived purely from board state (#112):
+ * members @mentioned in coordinator posts (excluding @all/coordinator)
+ * with no `[done]` post of their own. This is the honest
+ * completed-no-artifacts surface — board records carry no liveness
+ * signal (monitor observation limit), so none is invented here.
+ */
+export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
+  const briefed = new Set<string>();
+  const done = new Set<string>();
+  for (const message of messages) {
+    const author = statusMemberName(message.from);
+    if (author === "coordinator") {
+      for (const mention of message.mentions) {
+        const name = statusMemberName(mention);
+        if (name !== "" && name !== "all" && name !== "coordinator") briefed.add(name);
+      }
+    }
+    if (message.text.includes("[done]")) done.add(author);
+  }
+  return [...briefed].filter((name) => !done.has(name)).sort((a, b) => a.localeCompare(b));
+}
+
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
   // Preserve stored mentions verbatim (as core parseBoardMessage does);
   // normalization happens once, in wakesCliMember. Text tokens use core's
@@ -471,7 +499,14 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     return 0;
   }
   for (const s of summaries) {
-    io.stdout(`${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)}`);
+    const board = normalizeBoardMessages(
+      await core.readBoard(s.runId, { projectDir: projectDir ?? io.projectDir, env: io.env }),
+    );
+    const incomplete = incompleteMembers(board);
+    const incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+    io.stdout(
+      `${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)} incomplete=${incompleteText}`,
+    );
   }
   return 0;
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   doctorLines,
+  incompleteMembers,
   main,
   normalizeBoardMessages,
   parseExperimentalConfig,
@@ -289,5 +290,40 @@ describe("cli wake mirror conformance with core (#113)", () => {
     expect(cliMessages.filter((m) => wakesCliMember(m, "name-1")).map((m) => m.seq)).toEqual([1]);
     expect(messagesFor("namex", coreMessages, 0)).toEqual([]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "namex"))).toEqual([]);
+  });
+});
+
+describe("status incomplete derivation (#112)", () => {
+  test("incompleteMembers: briefed without [done] post, case/@-normalized", () => {
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@Alice first brief", mentions: ["Alice"] },
+      { seq: 2, from: "coordinator", text: "@bob brief", mentions: ["bob"] },
+      { seq: 3, from: "coordinator", text: "@all broadcast", mentions: ["all"] },
+      { seq: 4, from: "Alice", text: "@coordinator [done] alice landed", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(messages)).toEqual(["bob"]);
+  });
+
+  test("incompleteMembers: narration-only leaf (brief, no worker post) is incomplete", () => {
+    // Mirrors the 2026-12-22 real-runtime probe board after spawn 1.
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@lazyworker PROBE1: narration only", mentions: ["lazyworker"] },
+    ]);
+    expect(incompleteMembers(messages)).toEqual(["lazyworker"]);
+    expect(incompleteMembers([])).toEqual([]);
+  });
+
+  test("status prints the board-derived incomplete= list", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [{ runId: "run-fake", createdAt: "2026-12-21T00:00:00.000Z", messages: 2 }],
+      readBoard: () => [
+        { seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] },
+        { seq: 2, from: "coordinator", text: "@all heads up", mentions: ["all"] },
+      ],
+    };
+    const parsed = captureIO({ core });
+    expect(await main(["status"], parsed.io)).toBe(0);
+    expect(parsed.out[0]).toContain("incomplete=parser");
   });
 });
