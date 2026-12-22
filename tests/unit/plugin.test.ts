@@ -4101,7 +4101,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
   });
 
-  test("call_tool: registry dispatch, host tool.call surface, host-throw fallback, unknown tool", async () => {
+  test("call_tool: registry dispatch, host tool.call surface, host-throw fails without re-execution, unknown tool (#398)", async () => {
     const captured = wfSetup();
     const viaRegistry = await runWorkflow(captured, {
       description: "call-registry",
@@ -4125,22 +4125,55 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(viaHost["status"]).toBe("completed");
     expect(viaHost["result"]).toBe("host:external_thing:1");
 
+    // #398(a): a host tool.call that throws must fail the workflow WITHOUT
+    // re-executing through the registry — the host side may already have
+    // run the tool (partial failure), so a fallback dispatch duplicates
+    // side effects. Proof: the host stub executes board_post once (seq 1)
+    // and then throws; the board must hold exactly that one post.
+    const runHandle = createRun(projectDir, { goal: "issue398-calltool" });
+    const boardPost = toolByName(captured.tools, "board_post").execute;
     const throwingCtx = {
       sessionID: "ses_wfcaller",
       agent: "coordinator",
       tool: {
-        call: async () => {
+        call: async (_name: string, callArgs: Record<string, unknown>) => {
+          await boardPost(callArgs, { agent: "coordinator", sessionID: "ses_wfcaller" });
           throw new Error("host-call-boom");
         },
       },
     };
-    const viaFallback = await runWorkflow(
+    const viaThrow = await runWorkflow(
       captured,
-      { description: "call-fallback", script: JSON.stringify({ steps: [{ call: ["ping", { message: "fb" }] }] }) },
+      {
+        description: "call-host-throw",
+        script: JSON.stringify({
+          steps: [{ call: ["board_post", { runId: runHandle.runId, from: "coordinator", text: "@alpha dup-check" }] }],
+        }),
+      },
       throwingCtx,
     );
-    expect(viaFallback["status"]).toBe("completed");
-    expect(viaFallback["result"]).toBe("pong:fb");
+    expect(viaThrow["status"]).toBe("failed");
+    expect(errorOf(viaThrow).name).toBe("WorkflowError");
+    expect(errorOf(viaThrow).message).toContain("host-call-boom");
+    expect(readBoard(runHandle.runDir, 0).map((m) => m.text)).toEqual(["@alpha dup-check"]);
+
+    // #398(b): host-path ERROR: text is a failure, exactly like the
+    // registry path — never a successful workflow value.
+    const errorTextCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async () => ({ content: [{ type: "text", text: "ERROR: denied-host" }] }),
+      },
+    };
+    const viaErrorText = await runWorkflow(
+      captured,
+      { description: "call-host-error-text", script: JSON.stringify({ steps: [{ call: ["ping", { message: "x" }] }] }) },
+      errorTextCtx,
+    );
+    expect(viaErrorText["status"]).toBe("failed");
+    expect(errorOf(viaErrorText).name).toBe("WorkflowError");
+    expect(errorOf(viaErrorText).message).toContain("ERROR: denied-host");
 
     const unknown = await runWorkflow(captured, {
       description: "call-unknown",

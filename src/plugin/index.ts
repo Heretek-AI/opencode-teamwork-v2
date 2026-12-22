@@ -2606,16 +2606,21 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       callArgs = argsArg;
     }
     // Host in-call surface first when present (probed shape: an object
-    // with a `call` function, §Q3) — probed defensively; any failure or
-    // unusable shape falls back to the plugin tool registry for our own
-    // tools, and fails loudly otherwise.
+    // with a `call` function, §Q3) — probed defensively. #398: a host
+    // failure NEVER falls back to registry re-dispatch — the host call may
+    // have partially executed (e.g. a board post already appended), so
+    // re-executing would duplicate side effects with no idempotency key.
+    // The registry path below is reached only when no usable host surface
+    // exists at all. Host-path ERROR: text is a failure exactly like the
+    // registry path (below), never a successful workflow value.
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
     if (typeof hostCall === "function") {
+      let raw: unknown;
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
         // bound it with the same control-plane deadline.
-        const raw = await withHostTimeout(
+        raw = await withHostTimeout(
           () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
             hostTool,
             name,
@@ -2624,17 +2629,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           `host tool.call ${name}`,
           hostCallTimeoutMs("call"),
         );
-        return toolResultText(raw);
       } catch (hostError) {
-        const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
-        const executeFn = toolExecuteRegistry.get(bare);
-        if (executeFn === undefined) {
-          throw new WorkflowError(
-            `call_tool ${boundedEcho(name)} failed via host tool.call and is not a registered teamwork tool: ${detailText(hostError)}`,
-          );
-        }
-        record.logs.push(boundedEcho(`call_tool ${name} fell back to registry after host call failed: ${detailText(hostError)}`));
+        throw new WorkflowError(
+          `call_tool ${boundedEcho(name)} failed via host tool.call (not re-executed): ${detailText(hostError)}`,
+        );
       }
+      const hostText = toolResultText(raw);
+      if (hostText.startsWith("ERROR:")) {
+        throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(hostText))}`);
+      }
+      return hostText;
     }
     const bare = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
     const executeFn = toolExecuteRegistry.get(bare);
