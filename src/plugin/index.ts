@@ -3858,7 +3858,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
     input: {
       type: "object",
       properties: {
@@ -3895,6 +3895,25 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // #322 spawn gate (before fork/effort host reads and any creation):
         // bound members and swarm-role agents must not spawn via this tool.
         const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add");
+        // #377 positive authorization: swarm_add posts its brief AS
+        // coordinator and stamps parentMember="coordinator" — that
+        // attribution is only truthful for a real coordinator caller.
+        // #322 denied bound members + swarm-role agents; this refuses the
+        // remaining unbound non-coordinator identities (general/build/
+        // unknown) in the tool body (the hooks carry no spawn token for
+        // this tool and their deny mutation is not honoured for custom
+        // tools on v2.6.6, GROUND_TRUTH §9). A caller session bound to the
+        // coordinator registry record also qualifies.
+        {
+          const callerMember = callerBoundMember(runDir, callCtx);
+          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+          if (!coordinatorAuthorized) {
+            const agent = agentOf(callCtx);
+            throw new InputError(
+              `swarm_add denied: only the coordinator may spawn swarm members (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+            );
+          }
+        }
         const baseName = requireNonEmptyString(record, "name");
         if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
           throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
@@ -3943,6 +3962,26 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const forkSessionID = optionalString(fork, "sessionID");
           let sourceSessionID: string | null = null;
           if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
+            // #377: an explicit fork source session must be the caller's
+            // own session or a session bound to a member of this run —
+            // never an arbitrary foreign session whose context tail would
+            // be copied into a member the caller controls.
+            const callerSessionID = callSessionID(callCtx);
+            let boundSource: MemberRecord | null = null;
+            if (forkSessionID !== callerSessionID) {
+              try {
+                boundSource = memberBySession(runDir, forkSessionID);
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
+                );
+              }
+              if (boundSource === null) {
+                throw new InputError(
+                  `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
+                );
+              }
+            }
             sourceSessionID = forkSessionID;
           } else if (fromMember !== undefined && fromMember.trim() !== "") {
             let sourceMember: MemberRecord | null = null;
@@ -3996,8 +4035,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
         }
-        // #322: the spawn gate above already refused bound-member callers,
-        // so every member created here is a coordinator child.
+        // #322/#377: the spawn gate + coordinator authorization above
+        // already refused bound-member and non-coordinator callers, so
+        // every member created here is a coordinator child and the
+        // coordinator brief attribution below is truthful.
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];

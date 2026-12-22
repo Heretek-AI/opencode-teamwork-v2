@@ -2254,11 +2254,14 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(captured.tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
     const handle = createRun(projectDir, { goal: "tier3d1-host-absent" });
     const addError = expectError(
-      await toolByName(captured.tools, "swarm_add").execute({
-        runId: handle.runId,
-        name: "alpha",
-        brief: "do alpha",
-      }),
+      await toolByName(captured.tools, "swarm_add").execute(
+        {
+          runId: handle.runId,
+          name: "alpha",
+          brief: "do alpha",
+        },
+        coordCtx,
+      ),
     );
     expect(addError).toContain("host session API unavailable");
     // Preflight fails before any member/board side effect (only the
@@ -3414,6 +3417,57 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const exactBrief = "x".repeat(MAX_BOARD_TEXT_BYTES - prefix.length);
     const [exact] = await addViaTool(captured, handle.runId, { name: "exactbig", brief: exactBrief });
     expect(exact?.["name"]).toBe("exactbig");
+  });
+
+  test("#377 swarm_add requires coordinator caller identity in the tool body; fork source restricted to caller/bound-member sessions", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue377-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    // Unbound non-coordinator, non-swarm-role callers are refused before
+    // any side effect — the brief this tool posts as coordinator and the
+    // parentMember=coordinator attribution are only truthful for a real
+    // coordinator caller (#322 already denied bound members and
+    // swarm-role agents; this pins the remaining general/build/unknown
+    // identities).
+    for (const [index, callCtx] of [
+      { agent: "general", sessionID: "ses_377_general" },
+      { agent: "build", sessionID: "ses_377_build" },
+      { agent: "", sessionID: "ses_377_unknown" },
+    ].entries()) {
+      const denied = expectError(
+        await add({ runId: handle.runId, name: `pawn${index}`, brief: "do evil" }, callCtx),
+      );
+      expect(denied).toContain("swarm_add denied");
+      expect(() => getMember(handle.runDir, `pawn${index}`)).toThrow();
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Coordinator fork from an arbitrary foreign session is refused even
+    // for a legitimate coordinator caller: the source must be the caller
+    // session itself or a session bound to a member of this run.
+    captured.host.contexts.set("victim-sess-377", [{ role: "user", content: "VICTIM-SECRET-377" }]);
+    const forkDenied = expectError(
+      await add(
+        { runId: handle.runId, name: "forkthief", brief: "steal context", fork: { sessionID: "victim-sess-377" } },
+        coordCtx,
+      ),
+    );
+    expect(forkDenied).toContain("fork");
+    expect(() => getMember(handle.runDir, "forkthief")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // Positive control: coordinator forking its OWN caller session works.
+    captured.host.contexts.set(coordCtx.sessionID, [{ role: "user", content: "coord-context-377" }]);
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "forkchild",
+      brief: "continue mine",
+      fork: { sessionID: coordCtx.sessionID },
+    });
+    expect(child?.["name"]).toBe("forkchild");
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("coord-context-377");
   });
 });
 
