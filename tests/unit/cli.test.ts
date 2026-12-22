@@ -1804,13 +1804,13 @@ const CLI_ENTRY = join(import.meta.dir, "../../src/cli/index.ts");
 
 function runCliSubprocess(
   args: string[],
-  opts: { cwd: string; xdg: string },
+  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string },
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync("bun", [CLI_ENTRY, ...args], {
+  const result = spawnSync(opts.executable ?? "bun", [CLI_ENTRY, ...args], {
     cwd: opts.cwd,
     encoding: "utf8",
     timeout: 60_000,
-    env: { ...process.env, XDG_DATA_HOME: opts.xdg, XDG_CONFIG_HOME: opts.xdg },
+    env: { ...process.env, XDG_DATA_HOME: opts.xdg, XDG_CONFIG_HOME: opts.xdg, ...(opts.env ?? {}) },
   });
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
@@ -1884,5 +1884,157 @@ describe("CLI subprocess exit codes (#401 process.exit glue)", () => {
     // (Monitor exit 0 / "stall: none" shares the success glue pinned by the
     // run create/board/status subprocesses above; the in-process fake-core
     // monitor tests cover the none report itself.)
+  }, 60_000);
+});
+
+// ---- #392: any git failure must surface loudly, never silently ----
+// Wave-2 repro (fake-git exit-128 PATH): a run created in a linked worktree
+// with real git became invisible to `status` (healthy-empty "no runs",
+// exit 0) and `run create` succeeded with no headSha/branch/dirty pin and
+// zero stderr. These subprocess tests replay that shape at the OS level:
+// the CLI is launched by absolute bun path so the child's PATH can shadow
+// (or remove) git entirely.
+
+describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", () => {
+  function gitOk(cwd: string, args: readonly string[]): void {
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[name];
+    const result = spawnSync("git", [...args], { cwd, env, encoding: "utf8" });
+    if (result.status !== 0) {
+      throw new Error(`setup git ${args.join(" ")} failed in ${cwd}: ${String(result.stderr)}`);
+    }
+  }
+
+  function makeFixture(withLinked: boolean): { root: string; xdg: string; project: string; linked: string } {
+    const root = mkdtempSync(join(tmpdir(), "tw-392-"));
+    const xdg = join(root, "xdg");
+    const project = join(root, "proj");
+    const linked = join(root, "wt1");
+    mkdirSync(project, { recursive: true });
+    gitOk(project, ["init", "-q", "-b", "main", "."]);
+    writeFileSync(join(project, "file.txt"), "hi\n");
+    gitOk(project, ["add", "file.txt"]);
+    gitOk(project, ["-c", "user.email=t@example.com", "-c", "user.name=Tester", "commit", "-qm", "init"]);
+    if (withLinked) gitOk(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    return { root, xdg, project, linked };
+  }
+
+  function fakeGitPath(root: string, script: string): string {
+    const bin = join(root, "fakebin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "git"), script);
+    chmodSync(join(bin, "git"), 0o755);
+    return `${bin}:/usr/bin:/bin`;
+  }
+
+  const EXIT128 = "#!/bin/sh\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n";
+
+  test("fake git exit 128: status from a linked worktree fails loud instead of healthy 'no runs'", () => {
+    const { root, xdg, linked } = makeFixture(true);
+    try {
+      const created = runCliSubprocess(["run", "create", "--project", linked, "healthy-goal"], {
+        cwd: linked,
+        xdg,
+      });
+      expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      expect(runIdLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+
+      const healthy = runCliSubprocess(["status", "--project", linked], { cwd: linked, xdg });
+      expect(healthy.status).toBe(0);
+      expect(healthy.stdout).toContain(runId);
+
+      const broken = runCliSubprocess(["status", "--project", linked], {
+        cwd: linked,
+        xdg,
+        executable: process.execPath,
+        env: { PATH: fakeGitPath(root, EXIT128) },
+      });
+      expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
+      expect(broken.stdout).not.toContain("no runs");
+      expect(broken.stderr).toContain("ERROR:");
+      expect(broken.stderr).toMatch(/git/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fake git exit 128: run create fails loud and writes no silently-unpinned run", () => {
+    const { root, xdg, project } = makeFixture(false);
+    try {
+      const broken = runCliSubprocess(["run", "create", "--project", project, "fake-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        env: { PATH: fakeGitPath(root, EXIT128) },
+      });
+      expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
+      expect(broken.stdout).not.toContain("runId:");
+      expect(broken.stderr).toContain("ERROR:");
+      expect(broken.stderr).toMatch(/git/);
+      // Nothing was created silently: a healthy status still sees no runs.
+      const after = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(after.status).toBe(0);
+      expect(after.stdout.trim()).toBe("no runs");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("git dying by signal / git missing: run create fails loud, never silently unpinned", () => {
+    const { root, xdg, project } = makeFixture(false);
+    try {
+      const signalDeath = runCliSubprocess(["run", "create", "--project", project, "signal-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        env: { PATH: fakeGitPath(root, "#!/bin/sh\nkill -9 $$\n") },
+      });
+      expect(signalDeath.status, `stdout=${signalDeath.stdout} stderr=${signalDeath.stderr}`).toBe(1);
+      expect(signalDeath.stderr).toContain("ERROR:");
+
+      const emptyBin = join(root, "emptybin");
+      mkdirSync(emptyBin, { recursive: true });
+      const missing = runCliSubprocess(["run", "create", "--project", project, "missing-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        env: { PATH: emptyBin },
+      });
+      expect(missing.status, `stdout=${missing.stdout} stderr=${missing.stderr}`).toBe(1);
+      expect(missing.stderr).toContain("ERROR:");
+      expect(missing.stderr).toMatch(/git/);
+
+      const after = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(after.status).toBe(0);
+      expect(after.stdout.trim()).toBe("no runs");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("control: genuine not-a-repo (real git) still creates and lists normally", () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-392plain-"));
+    const xdg = join(root, "xdg");
+    const project = join(root, "plain");
+    mkdirSync(project, { recursive: true });
+    try {
+      const empty = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(empty.status).toBe(0);
+      expect(empty.stdout.trim()).toBe("no runs");
+      const created = runCliSubprocess(["run", "create", "--project", project, "plain-goal"], {
+        cwd: project,
+        xdg,
+      });
+      expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      expect(runIdLine).toBeDefined();
+      const listed = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(listed.status).toBe(0);
+      expect(listed.stdout).toContain((runIdLine as string).slice("runId: ".length).trim());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 60_000);
 });

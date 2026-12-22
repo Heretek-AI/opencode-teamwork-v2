@@ -2192,6 +2192,50 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
   });
 });
 
+describe("#392 broken git must fail closed (probe/pin paths)", () => {
+  test("corrupt .git gitfile: common-dir probe throws io instead of collapsing to null", () => {
+    // Real git rejects a dangling gitfile with exit 128 and a stderr that is
+    // NOT the genuine "not a git repository" verdict ("fatal: gitfile does
+    // not point to a valid repository: ..."). Collapsing that to null made
+    // the v2->v1 key fall back, hiding linked-worktree runs from status.
+    const { root } = makeTemp();
+    const broken = join(root, "broken");
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, ".git"), "gitdir: /nonexistent/deep/.git/worktrees/x\n");
+    const err = catchRunError(() => gitCommonDirFor(broken));
+    expect(err.code).toBe("io");
+    expect(err.message).toMatch(/git/);
+  });
+
+  test("broken git changes no identity silently: key/list/create throw io; plain dir still v1", () => {
+    const { root, xdg } = makeTemp();
+    const broken = join(root, "broken");
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, ".git"), "total garbage\n");
+    expectCode(() => projectKeyForProjectDir(broken), "io");
+    expectCode(() => listRunsDetailed(broken, { dataDir: xdg }), "io");
+    expectCode(() => createRun(broken, { dataDir: xdg, runId: "run-broken" }), "io");
+    // No silently-unpinned run was written under the v1 fallback key either.
+    expect(existsSync(join(xdg, "opencode", "teamwork", legacyProjectKey(broken), "run-broken"))).toBe(false);
+    // A genuine not-a-repo (real git exit 128, "not a git repository") is
+    // untouched: null common dir, v1 identity, unpinned-by-design runs.
+    const plain = join(root, "plain");
+    mkdirSync(plain, { recursive: true });
+    expect(gitCommonDirFor(plain)).toBeNull();
+    expect(projectKeyForProjectDir(plain)).toBe(legacyProjectKey(plain));
+  });
+
+  test("pinRunHead throws io when the repo breaks after creation (no silent unpin)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-pin392" });
+    expect(run.headSha).toBeDefined();
+    // Break the repo after creation: .git dir -> garbage gitfile.
+    rmSync(join(project, ".git"), { recursive: true, force: true });
+    writeFileSync(join(project, ".git"), "total garbage\n");
+    expectCode(() => pinRunHead(run.runDir, { dataDir: xdg }), "io");
+  });
+});
+
 describe("Tier 3B run HEAD pin (#186)", () => {
   test("createRun pins head/branch/clean; re-pin sees dirty then detached", () => {
     const { xdg, project, head } = makeGitRepo();

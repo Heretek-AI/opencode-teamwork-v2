@@ -363,6 +363,11 @@ export const GIT_LOCATION_ENV_VARS: readonly string[] = [
 function scrubbedGitEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  // Deterministic (English) git diagnostics: the not-a-repo verdict in
+  // gitCommonDirFor is matched on stderr text (#392), so a localized git
+  // must not turn a genuine non-repo into a spurious io failure.
+  env["LC_ALL"] = "C";
+  env["LANGUAGE"] = "C";
   return env;
 }
 
@@ -409,16 +414,27 @@ function gitFirstLine(result: GitRunResult): string {
   return result.stdout.split("\n")[0]?.trim() ?? "";
 }
 
+/** True when git's stderr is its genuine not-a-repo verdict (LC_ALL=C, above). */
+function isNotAGitRepository(stderr: string): boolean {
+  return stderr.toLowerCase().includes("not a git repository");
+}
+
 /**
  * Canonical git common dir for `projectDir` (Tier 3B, §Q4d/#183): runs
  * `git -C <dir> rev-parse --git-common-dir` as an argv array, resolves a
  * relative answer against `dir`, and canonicalizes with
  * `realpathSync.native`. Main checkouts answer `.git`, linked worktrees the
  * main checkout's absolute `.git`, and subdirectories a path like `../.git`
- * — all canonicalize to the one common dir. Returns `null` when the dir is
- * missing/not a directory, git is absent (`ENOENT`), git exits non-zero
- * (not a repo), times out, or answers empty: callers that *need* git fail
- * later at their own operation, never here.
+ * — all canonicalize to the one common dir. Returns `null` ONLY when the
+ * dir is missing/not a directory or git itself delivers the genuine
+ * not-a-repo verdict (non-zero exit whose stderr says so). Every other git
+ * outcome — missing binary (`ENOENT`), spawn error, timeout, death by
+ * signal, any other non-zero exit (e.g. safe.directory / corrupt `.git`),
+ * an empty answer, or an answer that does not resolve to a real path —
+ * is a broken identity probe and fails closed with `RunError("io")`
+ * (#392): collapsing it to `null` silently flipped linked-worktree runs
+ * to the v1 store key (invisible to status) and dropped HEAD pins.
+ * Hygiene-only callers (workspace exclude) catch and degrade on their own.
  */
 export function gitCommonDirFor(projectDir: string): string | null {
   if (typeof projectDir !== "string" || projectDir.trim() === "") return null;
@@ -433,17 +449,30 @@ export function gitCommonDirFor(projectDir: string): string | null {
   if (!stats.isDirectory()) return null;
   const result = runGit(["-C", resolved, "rev-parse", "--git-common-dir"]);
   if (result.spawnErrorCode !== undefined || result.signal !== null || result.status !== 0) {
-    return null;
+    if (
+      result.spawnErrorCode === undefined &&
+      result.signal === null &&
+      result.status !== 0 &&
+      isNotAGitRepository(result.stderr)
+    ) {
+      return null;
+    }
+    return failGitIo(`git rev-parse --git-common-dir failed in ${boundedEcho(resolved)}`, result);
   }
   const answer = result.stdout.trim();
-  if (answer === "") return null;
+  if (answer === "") {
+    return fail("io", `git rev-parse --git-common-dir returned no path in ${boundedEcho(resolved)}`);
+  }
   const target = isAbsolute(answer) ? answer : resolve(resolved, answer);
   try {
     return realpathSync.native(target);
   } catch {
-    // A rev-parse answer that does not resolve to a real path is not a
-    // usable common dir (corrupt `.git` pointer); treat as not-a-repo.
-    return null;
+    // A rev-parse answer that does not resolve to a real path is a broken
+    // repo (corrupt `.git` pointer), not a genuine not-a-repo.
+    return fail(
+      "io",
+      `git common dir does not resolve to a real path in ${boundedEcho(resolved)}: ${boundedEcho(answer)}`,
+    );
   }
 }
 
@@ -453,9 +482,10 @@ export function gitCommonDirFor(projectDir: string): string | null {
  * parent — the main checkout path for a standard `.git` dir (the common
  * dir itself for a bare repo, whose common dir *is* the repo root). Main
  * checkouts therefore keep their v1 key, and every linked worktree of the
- * same repo collides to that one key. Non-repo dirs (and a missing git
- * binary) fall back to the v1 canonical-checkout-dir rule. The result
- * always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ * same repo collides to that one key. Genuine non-repo dirs fall back to
+ * the v1 canonical-checkout-dir rule; a broken git probe (incl. a missing
+ * git binary) throws `io` instead of silently changing identity (#392).
+ * The result always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
  */
 export function projectKeyForProjectDir(projectDir: string): string {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
@@ -1192,19 +1222,19 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 /**
  * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
- * `null` for a non-repo (incl. missing git binary / missing dir): the
- * caller treats that as "pin nothing". Inside a repo, an unborn HEAD
- * (`rev-parse HEAD` failing) and a detached HEAD (empty
+ * `null` only for a genuine non-repo / missing dir: the caller treats
+ * that as "pin nothing". A broken git probe throws `io` from
+ * `gitCommonDirFor` (#392) — never a silent unpin. Inside a repo, an
+ * unborn HEAD (`rev-parse HEAD` failing) and a detached HEAD (empty
  * `branch --show-current`) simply leave those fields absent; a failing
- * `status --porcelain` is an io error (fail-closed), as is a spawn
- * timeout/signal on any survey leg.
+ * `status --porcelain` is an io error (fail-closed), as is any spawn
+ * error/timeout/signal on any survey leg.
  */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
   const target = resolve(projectDir);
   if (gitCommonDirFor(target) === null) return null;
   const pin: RunHeadPin = {};
   const head = runGit(["-C", target, "rev-parse", "HEAD"]);
-  if (head.spawnErrorCode === "ENOENT") return null;
   if (head.spawnErrorCode !== undefined || head.signal !== null) {
     fail("io", `git rev-parse HEAD failed in ${boundedEcho(target)}: ${boundedEcho(head.stderr.trim())}`);
   }
@@ -1213,7 +1243,6 @@ function surveyRunHead(projectDir: string): RunHeadPin | null {
     if (GIT_SHA_PATTERN.test(sha)) pin.headSha = sha;
   }
   const branchResult = runGit(["-C", target, "branch", "--show-current"]);
-  if (branchResult.spawnErrorCode === "ENOENT") return null;
   if (branchResult.spawnErrorCode !== undefined || branchResult.signal !== null) {
     fail("io", `git branch --show-current failed in ${boundedEcho(target)}: ${boundedEcho(branchResult.stderr.trim())}`);
   }
