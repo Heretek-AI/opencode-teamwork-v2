@@ -1411,6 +1411,16 @@ function assertBudgetScopeActive(): void {
 
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
 const MAX_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
+/**
+ * Fan-out bounds (#408): one `agentMany`/`parallel` step may fan out to at
+ * most 16 concurrent sessions (mirrors the `swarm_add` 1..16 fan-out), and
+ * one `workflow_run` call may create at most 64 sessions in total unless an
+ * active `with_budget` declares its own `max_agents`. Serialized `args`
+ * share the script's 256KiB ceiling.
+ */
+const MAX_WORKFLOW_AGENT_FANOUT = 16;
+const MAX_WORKFLOW_ARGS_BYTES = 256 * 1024;
+const DEFAULT_WORKFLOW_MAX_AGENTS = 64;
 /** `waitMsBeforeAsync` cap (agy/GT §4.2). */
 const MAX_WORKFLOW_WAIT_MS = 10_000;
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
@@ -1821,7 +1831,13 @@ async function checkBudgets(
  */
 function hasAgentSlot(record: WorkflowRecord): boolean {
   const counted = record.createdSessions.size + record.reservedSessions;
-  return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
+  // #408: an active budget that declares max_agents governs (checkBudgets
+  // enforces it as BudgetExceeded); with no declared cap the per-workflow
+  // default binds, so one call can never mint unbounded sessions.
+  if (record.budgets.some((budget) => budget.maxAgents !== undefined)) {
+    return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
+  }
+  return counted < DEFAULT_WORKFLOW_MAX_AGENTS;
 }
 
 /** Resolve a loaded run dir for the workflow (cached; loud WorkflowError). */
@@ -2151,8 +2167,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (!reuseSession) {
       assertBudgetScopeActive();
       if (!hasAgentSlot(record)) {
+        // A declared budget cap breaches here as BudgetExceeded; reaching
+        // this line means the #408 default per-workflow cap is the binder.
         await checkBudgets(rt, record, "start");
-        throw new BudgetExceeded("workflow budget exceeded: max_agents reached");
+        throw new WorkflowError(
+          `workflow agent cap exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
+        );
       }
       record.reservedSessions += 1;
       slotReserved = true;
@@ -2297,6 +2317,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   const wfParallel = async (items: unknown, fn: unknown): Promise<unknown[]> => {
     assertBudgetScopeActive();
     if (!Array.isArray(items)) throw new WorkflowError("parallel(items, fn) requires an array of items");
+    // #408: concurrent fan-out is bounded per step regardless of caller.
+    if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
+      throw new WorkflowError(
+        `parallel items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
+      );
+    }
     if (typeof fn !== "function") throw new WorkflowError("parallel(items, fn) requires a function");
     const callItem = fn as (item: unknown, index: number) => unknown;
     const promises = items.map((item, index) =>
@@ -2767,6 +2793,13 @@ async function runWorkflowSpec(
         if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema?, opts?, mode?}");
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
+        // #408: agentMany fan-out (parallel AND pipeline) is capped per
+        // step — items arrive via {$args:true} or literals alike.
+        if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
+          throw new WorkflowError(
+            `agentMany items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
+          );
+        }
         const mode = body["mode"] === undefined ? "parallel" : body["mode"];
         if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
         const runOne = async (item: unknown, index: number): Promise<unknown> =>
@@ -4800,14 +4833,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
     input: {
       type: "object",
       properties: {
         script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: { type: "string", minLength: 1, description: "Short workflow description." },
-        args: { description: "Optional JSON value injected into the script as `args`." },
+        args: { description: "Optional JSON value injected into the script as `args` (serialized ≤256KiB, #408)." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
@@ -4908,6 +4941,20 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           throw new InputError(
             "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
           );
+        }
+        // #408 args byte cap — also BEFORE storing any record (same
+        // lingering-running-record hazard as allowCode above). Serialized
+        // size is the bound that matters for fan-out via {$args:true}.
+        if (recordIn["args"] !== undefined) {
+          let serializedArgs: string | undefined;
+          try {
+            serializedArgs = JSON.stringify(recordIn["args"]) as string | undefined;
+          } catch (serializeError) {
+            throw new InputError(`args must be a JSON-serializable value: ${detailText(serializeError)}`);
+          }
+          if (serializedArgs !== undefined && workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
+            throw new InputError(`args exceeds the ${MAX_WORKFLOW_ARGS_BYTES}-byte cap`);
+          }
         }
         workflowRecords.set(workflowId, record);
         const rt: WorkflowRuntime = {

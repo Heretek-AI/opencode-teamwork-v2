@@ -3574,6 +3574,65 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(pipePrompts).toEqual([expect.stringContaining("pipe=a"), expect.stringContaining("pipe=b")]);
   });
 
+  test("#408 agentMany fan-out is capped: 60 items via $args creates zero sessions", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "ok-child";
+    const out = await runWorkflow(captured, {
+      description: "agentmany-cap",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: { $args: true },
+              prompt: { $template: "hi {{item}}" },
+              opts: { model: { id: "m", providerID: "p" } },
+            },
+          },
+        ],
+      }),
+      args: Array.from({ length: 60 }, (_, i) => `item-${i}`),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("cap");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#408 workflow args byte cap: oversized args are refused before any record runs", async () => {
+    const captured = wfSetup();
+    const text = resultText(
+      await toolByName(captured.tools, "workflow_run").execute(
+        {
+          description: "args-cap",
+          script: JSON.stringify({ steps: [{ log: ["hello"] }] }),
+          args: "x".repeat(300_000),
+        },
+        wfCoordCtx,
+      ),
+    );
+    expect(text.startsWith("ERROR:")).toBe(true);
+    expect(text).toContain("args exceeds");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#408 default total agent cap: a workflow cannot mint unbounded sessions across steps", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "ok-child";
+    const step = {
+      agentMany: {
+        items: Array.from({ length: 16 }, (_, i) => i),
+        prompt: { $template: "hi {{item}}" },
+        opts: { model: { id: "m", providerID: "p" } },
+      },
+    };
+    const out = await runWorkflow(captured, {
+      description: "default-total-cap",
+      script: JSON.stringify({ steps: [step, step, step, step, step] }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("64");
+    expect(hostCreateArgs(captured)).toHaveLength(64);
+  });
+
   test("with_budget: max_tokens breach after agent completion throws BudgetExceeded", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = () => '{"n":1}';
