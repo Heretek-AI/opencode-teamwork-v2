@@ -3906,6 +3906,38 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(opsWait.messages.map((m) => m["channel"])).toEqual(["ops"]);
   });
 
+  test("#427 swarm_channel: mistyped fields present for any op ERROR up front (list/create/archive/subscribe)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue427-channel-fields" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    // list never reads name/topic/member — mistyped present fields still ERROR.
+    expectError(await channel({ runId: handle.runId, op: "list", name: 123, topic: {}, member: [] }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", name: "Bad Name" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", member: "Bad Member" }, coordCtx));
+    // create never reads member — a mistyped member is refused and creates nothing.
+    expectError(await channel({ runId: handle.runId, op: "create", name: "chan-a", member: 777 }, coordCtx));
+    const afterBadCreate = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string }>;
+    };
+    expect(afterBadCreate.channels.map((c) => c.name)).not.toContain("chan-a");
+    // Valid create, then archive with a mistyped topic is refused and archives nothing.
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "chan-a" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "archive", name: "chan-a", topic: 123 }, coordCtx));
+    const afterBadArchive = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string; archived: boolean }>;
+    };
+    expect(afterBadArchive.channels.find((c) => c.name === "chan-a")?.archived).toBe(false);
+    // subscribe never reads topic — mistyped topic is refused.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    void alpha;
+    expectError(
+      await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha", topic: {} }, coordCtx),
+    );
+    // Correctly-typed fields for the op still work.
+    parseJsonText(await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha" }, coordCtx));
+    parseJsonText(await channel({ runId: handle.runId, op: "archive", name: "chan-a" }, coordCtx));
+  });
+
   test("#322 bound members and swarm-role agents cannot spawn via swarm_add/workflow_run tool bodies", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue322-spawn-gate" });

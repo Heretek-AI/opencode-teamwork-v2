@@ -5436,7 +5436,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_channel",
     description:
-      "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags.",
+      "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags. Mistyped name/topic/member values present for any op are refused even when that op does not read them (#427).",
     input: {
       type: "object",
       properties: {
@@ -5458,6 +5458,26 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const op = requireNonEmptyString(record, "op");
         if (op !== "create" && op !== "subscribe" && op !== "unsubscribe" && op !== "list" && op !== "archive") {
           throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
+        }
+        // #427: every declared field PRESENT is type/pattern-checked up
+        // front, regardless of op — a mistyped stale-op field must never
+        // silently succeed when the host schema is bypassed (direct
+        // execute / workflow call_tool dispatch). Required-ness per op
+        // stays in the branches below.
+        if (record["name"] !== undefined) {
+          const presentName = optionalString(record, "name") as string;
+          if (!CHANNEL_PATTERN.test(presentName)) {
+            throw new InputError(`name is not a valid channel name: ${boundedEcho(presentName)}`);
+          }
+        }
+        if (record["topic"] !== undefined) {
+          optionalString(record, "topic");
+        }
+        if (record["member"] !== undefined) {
+          const presentMember = optionalString(record, "member") as string;
+          if (!MEMBER_PATTERN.test(presentMember)) {
+            throw new InputError(`member is not a valid member name: ${boundedEcho(presentMember)}`);
+          }
         }
         const runDir = runDirFor(ctx, runId);
         const coordinator = isCoordinatorAgent(callCtx);
