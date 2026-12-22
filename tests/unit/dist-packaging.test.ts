@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -228,4 +228,45 @@ describe("shipped dist entries load standalone (#394)", () => {
     expectRunOk(status, "copied-alone dist cli status");
     expect(status.stdout).toContain(runId);
   }, 60_000);
+
+  // #418: pin the PACKED artifact laurels — the tarball must carry the bin
+  // entry with its bun shebang, and the unpacked bin must EXECUTE. npm pack
+  // runs prepack (scripts/build.mjs) so the tarball is the real shipped
+  // shape. Known build-side gap (reported, misc-core owns the fix): the
+  // build emits dist/cli/index.js mode 644 with no chmod step, so the
+  // tarball stores it 644 and a bare unpacked direct exec fails EACCES —
+  // the consumer path works because npm bin-linking chmods the target on
+  // install (verified: consumer install lands 755 and `.bin` runs 0.1.0).
+  // This test mirrors that install step (chmod 755) before direct exec; it
+  // pins packed content + shebang + executability-through-shebang, and
+  // stays green wherever the build-side mode is fixed.
+  test("packed tarball carries bin with shebang; unpacked bin executes --version (#418)", () => {
+    const packDir = join(scratch, "pack");
+    const unpackDir = join(scratch, "unpacked");
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(unpackDir, { recursive: true });
+    const pack = runCaptured(["npm", "pack", "--pack-destination", packDir]);
+    expectRunOk(pack, "npm pack");
+    const tarballName = readdirSync(packDir).find((entry) => entry.endsWith(".tgz"));
+    if (!tarballName) throw new Error(`npm pack produced no tarball in ${packDir}; stdout:\n${pack.stdout}`);
+    const tarball = join(packDir, tarballName);
+    const listing = runCaptured(["tar", "-tzf", tarball]);
+    expectRunOk(listing, "tar -tzf packed tarball");
+    expect(listing.stdout).toContain("package/dist/cli/index.js");
+    const unpack = runCaptured(["tar", "-xzf", tarball, "-C", unpackDir]);
+    expectRunOk(unpack, "unpack packed tarball");
+    const unpackedBin = join(unpackDir, "package", "dist", "cli", "index.js");
+    expect(existsSync(unpackedBin)).toBe(true);
+    const firstLine = readFileSync(unpackedBin, "utf8").split("\n")[0];
+    expect(firstLine).toBe("#!/usr/bin/env bun");
+    const viaBun = runCaptured(["bun", unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
+    expectRunOk(viaBun, "unpacked bin via bun --version");
+    expect(viaBun.stdout.trim()).toBe("0.1.0");
+    // npm bin-link equivalent (chmod on install), then DIRECT exec through
+    // the shebang — the kernel/env path a `.bin` symlink relies on.
+    chmodSync(unpackedBin, 0o755);
+    const direct = runCaptured([unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
+    expectRunOk(direct, "unpacked bin direct exec --version");
+    expect(direct.stdout.trim()).toBe("0.1.0");
+  }, 180_000);
 });
