@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -179,6 +179,16 @@ describe("shipped dist entries load standalone (#394)", () => {
     // The bin entry keeps its bun shebang in the shipped bundle.
     const binFirstLine = readFileSync(resolvedBin, "utf8").split("\n")[0];
     expect(binFirstLine).toBe("#!/usr/bin/env bun");
+    // #451: the shipped bin must be executable AS SHIPPED (mode 755 from
+    // the build, so it also lands executable in the npm tarball). Mode
+    // 644 made direct execution fail EACCES before main() ever ran; only
+    // npm install's chmod masked it.
+    expect(statSync(resolvedBin).mode & 0o777).toBe(0o755);
+    const directExec = runCaptured([resolvedBin, "--version"], {
+      env: { XDG_DATA_HOME: xdgDataHome },
+    });
+    expectRunOk(directExec, "direct exec of shipped bin --version");
+    expect(directExec.stdout.trim()).toBe("0.1.0");
     // Execute the exports.default target in place (not the alone copy):
     // a layout/import regression confined to dist/ fails here.
     const script = [
