@@ -1558,6 +1558,17 @@ function usageExit(io: ResolvedIO): number {
   return 2;
 }
 
+/**
+ * A `<runId>` token must not be flag-like (#331): the core ID_PATTERN
+ * (`^[a-z0-9-]{1,40}$`) allows a leading `-`, so `--bogus`/`--project`
+ * otherwise validate and surface as a runtime "run dir does not exist"
+ * (exit 1) instead of malformed usage (exit 2). Generated runIds never
+ * start with `-`, so no legitimate id is excluded.
+ */
+function isRunIdToken(token: string | undefined): token is string {
+  return token !== undefined && !token.startsWith("-") && isValidRunId(token);
+}
+
 /** Malformed-flag rejection: ERROR line + usage, exit 2 (usage-error contract). */
 function flagErrorExit(io: ResolvedIO, message: string): number {
   io.stderr(`ERROR: ${boundedEcho(message)}`);
@@ -1863,7 +1874,7 @@ type BoardArgsParse =
 
 function parseBoardArgs(args: string[]): BoardArgsParse {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: undefined };
+  if (!isRunIdToken(runId)) return { ok: false, message: undefined };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return { ok: false, message: projectError };
   const values: BoardFlagValues = { since: undefined, member: undefined, channel: undefined };
@@ -1985,7 +1996,7 @@ function seamRequired<T>(fn: T | undefined, name: string): T {
 
 async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  if (!isRunIdToken(runId)) return usageExit(io);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (rest.length > 0) return flagErrorExit(io, `unknown monitor argument: ${boundedEcho(rest[0] as string)}`);
@@ -2036,7 +2047,7 @@ async function appendAndPrint(
 
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  if (!isRunIdToken(runId)) return usageExit(io);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const from = rest[0];
@@ -2056,8 +2067,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     member === undefined ||
     member.trim() === "" ||
     member.startsWith("-")
@@ -2096,8 +2106,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const name = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     name === undefined ||
     name.trim() === "" ||
     name.startsWith("-")
@@ -2181,8 +2190,7 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
   if (
-    runId === undefined ||
-    !isValidRunId(runId) ||
+    !isRunIdToken(runId) ||
     member === undefined ||
     member.trim() === "" ||
     member.startsWith("--") ||
@@ -2253,7 +2261,7 @@ type TiersArgsParse = { ok: true; parsed: ParsedTiersArgs } | { ok: false; messa
 
 function parseTiersArgs(args: string[]): TiersArgsParse {
   const runId = args[0];
-  if (runId === undefined || !isValidRunId(runId)) return { ok: false, message: "usage" };
+  if (!isRunIdToken(runId)) return { ok: false, message: "usage" };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
   if (projectError !== undefined) return { ok: false, message: projectError };
   let seenList = false;

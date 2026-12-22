@@ -1070,6 +1070,30 @@ describe("strict flag parsing (#146)", () => {
     }
   });
 
+  test("flag-like tokens where <runId> belongs are usage errors exit 2, not runtime exit 1 (#331)", async () => {
+    // Core ID_PATTERN allows a leading '-', so '--bogus'/'--project' validate
+    // as runIds; the CLI must reject flag-like runId tokens as malformed
+    // usage (§11: exit 2) instead of a runtime 'run dir does not exist'.
+    for (const argv of [
+      ["board", "--bogus"],
+      ["board", "--project", "/tmp/x"],
+      ["board", "-"],
+      ["monitor", "--bogus"],
+      ["tiers", "--list"],
+      ["tiers", "--bogus"],
+      ["kill", "--force", "x"],
+      ["kill", "--bogus", "x"],
+      ["post", "--bogus", "coordinator", "hi"],
+      ["wake", "--bogus", "alpha"],
+      ["add", "--bogus", "beta"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fakeCore().core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
   test("canonical decimal --since and non-blank --member still work", async () => {
     const fake = fakeCore();
     expect(await main(["run", "create", "goal"], captureIO({ core: fake.core }).io)).toBe(0);
