@@ -720,6 +720,19 @@ describe("listRunsDetailed corrupt visibility (#154/#229)", () => {
     expect(listRuns(project, { dataDir: xdg }).map((r) => r.runId)).toEqual(["run-good"]);
   });
 
+  test("symlinked run.json file is a corrupt entry and does not hide valid runs (#172)", () => {
+    const { xdg, project } = makeTemp();
+    const good = createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
+    const linked = createRun(project, { dataDir: xdg, runId: "run-linked", now: "2026-01-02T00:00:00.000Z" });
+    rmSync(join(linked.runDir, "run.json"));
+    symlinkSync(join(xdg, "no-such-target"), join(linked.runDir, "run.json"));
+
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(listing.corrupt.map((c) => `${c.runId}:${c.code}`)).toEqual(["run-linked:symlink"]);
+    expect(listing.corrupt[0]?.error).toContain("symlink");
+  });
+
   test("missing project store yields empty listing", () => {
     const { root, xdg } = makeTemp();
     expect(listRunsDetailed(join(root, "never-run"), { dataDir: xdg })).toEqual({

@@ -700,8 +700,11 @@ export interface RunListing {
  * invalid (`not_found`/`invalid_json`/invalid-record) becomes a
  * {@link CorruptRun} entry instead of being silently dropped; a symlinked
  * entry with a valid runId name becomes `{ code: "symlink" }` and is never
- * followed. A missing project store yields empty lists; other io errors
- * still fail closed. A symlinked project store dir is refused.
+ * followed. Per-entry `loadRun` failures of any `RunError` code (including
+ * a symlinked `run.json` file, refused as `symlink`) are likewise isolated
+ * as corrupt entries — one bad entry must never hide the valid runs
+ * (#172). A missing project store yields empty lists; a symlinked project
+ * store dir is refused.
  */
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
@@ -734,7 +737,10 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
     try {
       runs.push(loadRun(candidate, options));
     } catch (error) {
-      if (error instanceof RunError && (error.code === "invalid_json" || error.code === "not_found")) {
+      // Per-entry isolation (#172): any RunError loading this one run
+      // (invalid_json, not_found, symlink run.json, containment, io)
+      // becomes a corrupt entry; only unexpected non-RunError throws escape.
+      if (error instanceof RunError) {
         corrupt.push({ runDir: candidate, runId: entry.name, code: error.code, error: error.message });
         continue;
       }
