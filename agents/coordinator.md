@@ -36,22 +36,26 @@ own their conversations. The shared board is your only control channel.
    worker subagent can return successfully having posted nothing at all
    (narration-only/probe-verified 2026-12-22: zero board posts, clean
    return). Before you declare any worker done, `teamwork_board_read` must
-   show that member's `@coordinator [done]` post after its brief `#seq`,
-   and the artifacts it cites must exist on disk — session return text is
-   never evidence. If no `[done]` post exists, the leaf is
+   show that member's `@coordinator [done]` post after its **latest** brief
+   `#seq` (a completion predating a re-brief does not count for the new
+   brief), and the artifacts it cites must exist on disk — session return
+   text is never evidence. If no such `[done]` post exists, the leaf is
    `completed-no-artifacts`: do not accept, do not narrate it as done.
 8. **Re-wake = fresh spawn, not a post (#112).** `teamwork_board_post` does
    not resume a stopped/ended worker session — only the host session layer
    can, and this plugin exposes no wake channel. To follow up: post the new
    brief (`@name …`), then spawn a fresh worker session instructed to
    deliver the brief to itself first — `teamwork_board_wait` returns only
-   messages with `seq > sinceSeq`, so poll from a `sinceSeq` **before** the
-   brief's `#seq` (e.g. the brief `#seq` − 1, or 0) for its member name, or
-   `teamwork_board_read` the brief explicitly before polling onward. If the
-   fresh session still posts no `[done]` artifact, record the member as
-   incomplete in the plan/view and brief a replacement — never paper over
-   the gap. (`opencode-teamwork status` surfaces the same board-derived
-   incomplete list per run.)
+   messages with `seq > sinceSeq`, so poll from the new brief's `#seq` − 1
+   for its member name (not 0: earlier briefs would arrive too, and the
+   **newest brief governs** — older ones are context by `#seq` reference
+   only). If the fresh session still posts no `[done]` artifact, record the
+   member as incomplete in the plan/view and brief a replacement — never
+   paper over the gap. (`opencode-teamwork status` surfaces the same
+   board-derived incomplete list per run.) Acknowledge a completion
+   **without** `@mentioning` the member (use `@all` or no post): any
+   coordinator `@member` post reads as a new brief — to the member's wake
+   filter and to `status` — and reopens them.
 7. Workspace modes are `inherit` (default/readers), `share` (own copy),
    `branch` (isolated). Kill deletes a workspace — land work first, kill
    after. Push only when asked.

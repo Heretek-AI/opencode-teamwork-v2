@@ -363,7 +363,10 @@ function isDonePost(text: string): boolean {
  * Briefed-but-unfinished members derived purely from board state (#112):
  * members @mentioned in coordinator posts (excluding @all/coordinator)
  * whose latest brief has no following protocol `[done]` post (quoted
- * markers and pre-brief completions do not count). This is the honest
+ * markers and pre-brief completions do not count). Documented rule: ANY
+ * coordinator `@member` post counts as a (re-)brief — the coordinator
+ * protocol therefore acknowledges completions without @mentioning the
+ * member. This is the honest
  * completed-no-artifacts surface — board records carry no liveness
  * signal (monitor observation limit), so none is invented here.
  */

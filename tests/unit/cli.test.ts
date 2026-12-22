@@ -337,6 +337,17 @@ describe("status incomplete derivation (#112)", () => {
     expect(incompleteMembers(completed)).toEqual([]);
   });
 
+  test("documented rule: coordinator @member ack after [done] reopens the member (#112 CR)", () => {
+    // Any coordinator @member post counts as a (re-)brief; coordinators
+    // acknowledge without @mentioning (coordinator.md step 8).
+    const acked = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice thanks!", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(acked)).toEqual(["alice"]);
+  });
+
   test("status prints incomplete=unknown per run when its board is unreadable (#112 CR)", async () => {
     const core: CoreSeam = {
       createRun: () => ({}),
