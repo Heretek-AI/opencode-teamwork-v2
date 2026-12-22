@@ -764,6 +764,37 @@ describe("doctor plugin check (#142)", () => {
     expect(dirRun.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
   });
 
+  test("#437 garbage plugin file is invalid via parse probe, not '(found)'", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-plugin-garbage-"));
+    const garbagePath = join(dir, "teamwork.js");
+    writeFileSync(garbagePath, "not a plugin {{{\n");
+    const garbageRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: garbagePath,
+    });
+    expect(await main(["doctor"], garbageRun.io)).toBe(0);
+    expect(garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes("(found)"))).toBe(false);
+    expect(
+      garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes(garbagePath) && l.includes("invalid:")),
+    ).toBe(true);
+    expect(garbageRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    // Control: syntactically valid JS/TS remains "(found)" with no WARN.
+    const validPath = join(dir, "valid.ts");
+    writeFileSync(validPath, "export default { id: \"x\" };\n");
+    const validRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: validPath,
+    });
+    expect(await main(["doctor"], validRun.io)).toBe(0);
+    expect(validRun.out.some((l) => l.startsWith("plugin:") && l.includes(validPath) && l.includes("(found)"))).toBe(
+      true,
+    );
+    expect(validRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(false);
+  });
+
   test("default search covers project .opencode/plugins and the global plugins dir, reporting both", async () => {
     const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
     const projectPlugin = join(projectDir, ".opencode", "plugins", "teamwork.js");

@@ -764,6 +764,47 @@ type PluginCheck =
   | { state: "missing"; path: string }
   | { state: "invalid"; path: string; reason: string };
 
+/**
+ * Parse-only syntax probe for a plugin candidate (#437): `doctor` must
+ * not report a garbage/truncated file as "(found)", but it must also
+ * never EXECUTE or import the candidate — doctor is a diagnostic, and
+ * the candidate is operator-supplied code the host has not loaded.
+ * `Bun.Transpiler.transformSync` parses/transpiles without executing
+ * (the shipped runtime is Bun: `engines` + the `#!/usr/bin/env bun`
+ * shebang + `--target=bun` dist bundles), so a syntax error is
+ * reported invalid while valid JS/TS stays "found". Residual, stated
+ * honestly: a syntactically valid file that is not a plugin still
+ * reads "found" here — the load verdict belongs to the host, whose
+ * "failed to load plugin" log is the backstop; this probe removes the
+ * silent pass for files that cannot even parse. Without a Bun
+ * transpiler the probe fails closed (invalid) rather than reverting
+ * to the old stat-only pass.
+ */
+function pluginSyntaxError(path: string): string | null {
+  type TranspilerCtor = new (options: { loader: string }) => { transformSync: (code: string) => unknown };
+  const transpilerCtor = (globalThis as { Bun?: { Transpiler?: unknown } }).Bun?.Transpiler;
+  if (typeof transpilerCtor !== "function") return "parse probe unavailable (Bun runtime required)";
+  let code: string;
+  try {
+    code = readFileSync(path, "utf8");
+  } catch (error) {
+    return errorMessageOf(error);
+  }
+  const loader = path.endsWith(".tsx")
+    ? "tsx"
+    : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")
+      ? "ts"
+      : path.endsWith(".jsx")
+        ? "jsx"
+        : "js";
+  try {
+    new (transpilerCtor as TranspilerCtor)({ loader }).transformSync(code);
+    return null;
+  } catch (error) {
+    return `does not parse: ${errorMessageOf(error)}`;
+  }
+}
+
 function checkPluginCandidate(path: string): PluginCheck {
   let stat;
   try {
@@ -776,6 +817,8 @@ function checkPluginCandidate(path: string): PluginCheck {
   if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
   if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
   if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
+  const syntaxError = pluginSyntaxError(path);
+  if (syntaxError !== null) return { state: "invalid", path, reason: syntaxError };
   return { state: "ok", path };
 }
 
