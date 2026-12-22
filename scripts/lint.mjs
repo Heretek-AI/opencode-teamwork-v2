@@ -29,11 +29,19 @@
  *    block). Anything else (return/throw/assign/call/control flow/...)
  *    is effectful and never flagged. Promise handlers are flagged only
  *    for the documented swallow shapes: an arrow/function body that is
- *    a noop body, `() => void <operand>`, or `() => undefined`. An
- *    identifier handler (`.catch(handler)`) is judged only when the same
- *    file binds that name to a noop handler (#280: function declaration,
- *    const/let/var initialiser, or alias of one); imported, unknown and
- *    member handlers cannot be resolved locally and are not judged.
+ *    a noop body, `() => void <operand>`, `() => undefined`, or an
+ *    expression body that is a pure literal/operand (`() => null`,
+ *    `() => 42`, `() => x`, `() => ({})`, ... — #450, the exact
+ *    try/catch bare-literal family in arrow form). Two-arg
+ *    `.then(ok, onRejected)` judges the SECOND argument the same way;
+ *    the first (fulfilled) argument is never a rejection handler
+ *    (`runPromise.then(() => true)` race tags stay legal). Block bodies
+ *    with an explicit `return` are deliberate handlers and stay
+ *    unflagged, mirroring `catch { return 1; }`. An identifier handler
+ *    (`.catch(handler)`) is judged only when the same file binds that
+ *    name to a noop handler (#280: function declaration, const/let/var
+ *    initialiser, or alias of one); imported, unknown and member
+ *    handlers cannot be resolved locally and are not judged.
  *  - .skip/.only are recognised after `.` or `[...]` (bracket contents
  *    are read back from the original text at the masked offsets), each
  *    followed — after optional whitespace/comments and optional further
@@ -560,11 +568,105 @@ function findTopLevelArrow(s) {
 }
 
 /**
+ * Split masked text on top-level `delim` occurrences (depth tracked over
+ * (), [] and {}). Always returns at least one part.
+ * @param {string} text
+ * @param {string} delim
+ * @returns {string[]}
+ */
+function splitTopLevel(text, delim) {
+  /** @type {string[]} */
+  const parts = [];
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === delim && paren === 0 && bracket === 0 && brace === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/**
+ * One object-literal entry (`key: value` or shorthand) is pure iff its
+ * value side is a pure literal expression. Spread entries are rejected:
+ * copying properties can run getters, so they are not judged pure.
+ * @param {string} raw masked entry
+ * @returns {boolean}
+ */
+function isPureObjectEntry(raw) {
+  const s = trimWhitespace(raw);
+  if (s === "") return true; // trailing comma
+  if (s.startsWith("...")) return false;
+  const parts = splitTopLevel(s, ":");
+  if (parts.length === 1) return isSimpleOperand(s);
+  if (parts.length !== 2) return false;
+  const key = trimWhitespace(parts[0] ?? "");
+  if (key === "") return false;
+  // Key: identifier, masked string, or number — a computed `[expr]` key
+  // is rejected (it can run arbitrary code).
+  if (!isSimpleOperand(key)) return false;
+  return isPureLiteralExpression(parts[1] ?? "");
+}
+
+/**
+ * A masked expression with no possible side effect: a simple operand
+ * (literal / identifier / property path, parenthesized), a unary
+ * application thereof, or an object/array literal built only from
+ * pure literal expressions (#450). Any call, computed key, spread, or
+ * operator expression is NOT pure and keeps the handler unflagged.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function isPureLiteralExpression(raw) {
+  let s = trimWhitespace(raw);
+  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+    if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
+    s = trimWhitespace(s.slice(1, s.length - 1));
+    if (s === "") return false;
+  }
+  if (s === "") return false;
+  if (isSimpleOperand(s)) return true;
+  const first = s[0] ?? "";
+  if (first === "-" || first === "+" || first === "!" || first === "~") {
+    const rest = trimWhitespace(s.slice(1));
+    return rest !== "" && isPureLiteralExpression(rest);
+  }
+  if (first === "{") {
+    const close = findMatching(s, 0, "{", "}");
+    if (close !== s.length - 1) return false;
+    return splitTopLevel(s.slice(1, close), ",").every((entry) => isPureObjectEntry(entry));
+  }
+  if (first === "[") {
+    const close = findMatching(s, 0, "[", "]");
+    if (close !== s.length - 1) return false;
+    return splitTopLevel(s.slice(1, close), ",").every((entry) => {
+      const part = trimWhitespace(entry);
+      return part === "" || isPureLiteralExpression(part);
+    });
+  }
+  return false;
+}
+
+/**
  * Handler shapes that swallow a promise rejection with no effect:
- * arrow/function with a noop `{...}` body, `=> void <operand>`, or
- * `=> undefined`, plus an identifier bound in the same file to one of
- * those shapes (#280, see collectNoopHandlerNames). Everything else is
- * left alone.
+ * arrow/function with a noop `{...}` body, `=> void <operand>`,
+ * `=> undefined`, or an expression body that is a pure literal
+ * expression (`=> null`, `=> 42`, `=> x`, `=> ({})`, ... — the #450
+ * family mirroring try/catch bare literals), plus an identifier bound
+ * in the same file to one of those shapes (#280, see
+ * collectNoopHandlerNames). Everything else is left alone.
  * @param {string} rawArg masked handler argument (first call argument)
  * @param {Set<string>} [noopNames] same-file noop handler names
  * @returns {boolean}
@@ -601,7 +703,8 @@ function isNoopPromiseHandler(rawArg, noopNames) {
     const rest = trimWhitespace(rhs.slice(4));
     return rest !== "" && isSimpleOperand(rest);
   }
-  return rhs === "undefined";
+  if (rhs === "undefined") return true;
+  return isPureLiteralExpression(rhs);
 }
 
 /**
@@ -721,34 +824,37 @@ function collectNoopHandlerNames(masked) {
 }
 
 /**
- * True when the call at `parenAt` in masked text has a noop first handler.
+ * Text of the `argIndex`-th top-level argument of the call at `parenAt`
+ * in masked text, or null when the call has fewer arguments.
  * @param {string} masked
  * @param {number} parenAt
+ * @param {number} argIndex
+ * @returns {string | null}
+ */
+function callArgText(masked, parenAt, argIndex) {
+  const close = findMatching(masked, parenAt, "(", ")");
+  if (close === -1) return null;
+  const args = splitTopLevel(masked.slice(parenAt + 1, close), ",");
+  if (argIndex >= args.length) return null;
+  return args[argIndex] ?? null;
+}
+
+
+/**
+ * True when the call at `parenAt` in masked text has a noop handler at
+ * `argIndex` (0 for `.catch(fn)`, 1 for `.then(ok, onRejected)` — #450:
+ * a two-arg `.then` rejection handler swallows exactly like `.catch`),
+ * additionally resolving same-file noop handler names (#280).
+ * @param {string} masked
+ * @param {number} parenAt
+ * @param {number} argIndex
  * @param {Set<string>} [noopNames] same-file noop handler names (#280)
  * @returns {boolean}
  */
-function callHasNoopHandler(masked, parenAt, noopNames) {
-  const close = findMatching(masked, parenAt, "(", ")");
-  if (close === -1) return false;
-  // First top-level argument only.
-  let paren = 0;
-  let bracket = 0;
-  let brace = 0;
-  let argEnd = close;
-  for (let i = parenAt + 1; i < close; i += 1) {
-    const ch = masked[i] ?? "";
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren = Math.max(0, paren - 1);
-    else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket = Math.max(0, bracket - 1);
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") brace = Math.max(0, brace - 1);
-    else if (ch === "," && paren === 0 && bracket === 0 && brace === 0) {
-      argEnd = i;
-      break;
-    }
-  }
-  return isNoopPromiseHandler(masked.slice(parenAt + 1, argEnd), noopNames);
+function callHasNoopHandler(masked, parenAt, argIndex, noopNames) {
+  const arg = callArgText(masked, parenAt, argIndex);
+  if (arg === null) return false;
+  return isNoopPromiseHandler(arg, noopNames);
 }
 
 /**
@@ -772,7 +878,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (prev === ".") {
       // Promise handler: `.catch(...)` / `?.catch(...)`.
       const parenAt = skipWhitespace(masked, at + "catch".length);
-      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, noopNames)) offsets.push(at);
+      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 0, noopNames)) offsets.push(at);
       continue;
     }
     if (isIdChar(masked[at + "catch".length])) continue; // e.g. `catcher`
@@ -787,16 +893,35 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (close === -1) continue;
     if (isNoopBody(masked.slice(i + 1, close))) offsets.push(at);
   }
-  // Bracketed promise form: `p["catch"](() => {})`.
+  // Two-arg promise form (#450): `.then(onFulfilled, onRejected)` —
+  // only the SECOND argument is a rejection handler. The first argument
+  // is a fulfilment mapper (e.g. Promise.race tags) and is never judged.
+  let tFrom = 0;
+  for (;;) {
+    const at = masked.indexOf("then", tFrom);
+    if (at === -1) break;
+    tFrom = at + "then".length;
+    if (isIdChar(masked[at - 1])) continue;
+    if (masked[at - 1] !== ".") continue;
+    if (!startsWithWord(masked, at, "then")) continue;
+    const parenAt = skipWhitespace(masked, at + "then".length);
+    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 1, noopNames)) offsets.push(at);
+  }
+  // Bracketed promise forms: `p["catch"](() => {})`, `p["then"](ok, () => {})`.
   let bFrom = 0;
   for (;;) {
     const at = masked.indexOf("[", bFrom);
     if (at === -1) break;
     bFrom = at + 1;
     const br = bracketString(original, masked, at);
-    if (br === undefined || br.content !== "catch") continue;
+    if (br === undefined || (br.content !== "catch" && br.content !== "then")) continue;
     const parenAt = skipWhitespace(masked, br.end);
-    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, noopNames)) offsets.push(at);
+    if (
+      masked[parenAt] === "(" &&
+      callHasNoopHandler(masked, parenAt, br.content === "catch" ? 0 : 1, noopNames)
+    ) {
+      offsets.push(at);
+    }
   }
   return offsets;
 }

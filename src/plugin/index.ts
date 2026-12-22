@@ -411,6 +411,10 @@ function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): 
   } catch (error) {
     failures.push(errorMessage(error));
   }
+  // Terminal channel (#440): every delivery attempt above already
+  // failed (log candidates and console.warn); no further visible
+  // channel exists, so the collected failures are dropped here by
+  // necessity — unlike the receipt/scan callers, which report theirs.
   void failures;
 }
 
@@ -617,9 +621,30 @@ function allWakeEpisodeSignature(messages: readonly BoardMessage[]): string {
   return messages.map((message) => `${message.from}\u0000${message.text}`).join("\u0001");
 }
 
+/**
+ * Maximum delay a single `setTimeout` honours: beyond 2^31-1 ms the
+ * runtime clamps/overflows and fires ~immediately (with a warning), so
+ * an unbounded sleep silently becomes no sleep (#444).
+ */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function sleepMs(ms: number): Promise<void> {
+  // Chunked (#444): slice the wait into <=60s timers against a deadline
+  // so the waited duration stays faithful for any finite input instead
+  // of overflowing a single 32-bit setTimeout delay. Internal callers
+  // pass small bounded values; wfSleep additionally refuses workflow
+  // values beyond MAX_TIMEOUT_MS outright (visible WorkflowError).
+  const deadline = Date.now() + ms;
   return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+    const tick = (): void => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        resolve();
+        return;
+      }
+      setTimeout(tick, Math.min(remaining, 60_000));
+    };
+    tick();
   });
 }
 
@@ -677,10 +702,26 @@ function wakeOptionsOfMember(member: MemberRecord | null): { mentionsOnly: boole
 }
 
 /**
+ * Operator-visible report for collected best-effort failures (#440):
+ * receipts/quota scans must never fail the delivery they ride along
+ * with (the board/session is truth), but a failure list that is merely
+ * voided is invisible — a persistently failing scan left zero trace.
+ * Failures surface through the {@link loudSignal} channel; callers'
+ * outcomes are unchanged.
+ */
+function reportBestEffortFailures(ctx: unknown, context: string, failures: readonly string[]): void {
+  if (failures.length === 0) return;
+  const shown = failures.slice(0, 3).join("; ");
+  const suffix = failures.length > 3 ? ` (+${failures.length - 3} more)` : "";
+  loudSignal(ctx, "warn", `[teamwork] WARN: ${context} best-effort failures (delivery unaffected): ${shown}${suffix}`);
+}
+
+/**
  * Best-effort registry patch (receipts/state): failures are recorded in
  * `failures` and swallowed by design (see the section comment) — the
  * caller's board delivery/post already happened and must not fail on
- * bookkeeping. Binding refusals are NOT routed through here.
+ * bookkeeping. Binding refusals are NOT routed through here. Callers
+ * surface the collected failures via {@link reportBestEffortFailures}.
  */
 function bestEffortUpdateMember(
   runDir: string,
@@ -1047,7 +1088,10 @@ async function monitorQuotaScan(
       }
     }
   }
-  void failures;
+  // #440: surface scan failures (session.get, alert post, registry
+  // write) instead of voiding them — a persistently failing scan is
+  // now visible in the log while the tick outcome is unchanged.
+  reportBestEffortFailures(ctx, "monitor quota/error scan", failures);
 }
 
 interface QuotaGateInput {
@@ -3114,6 +3158,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (typeof msArg !== "number" || !Number.isFinite(msArg) || msArg < 0) {
       throw new WorkflowError("sleep(ms) requires a non-negative finite number of milliseconds");
     }
+    // #444: beyond the setTimeout ceiling the delay would overflow and
+    // fire immediately — a silent timing-semantics corruption. Refuse
+    // visibly (workflow fails) instead of pretending to sleep.
+    if (msArg > MAX_TIMEOUT_MS) {
+      throw new WorkflowError(
+        `sleep(ms) exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${msArg})`,
+      );
+    }
     return sleepMs(msArg);
   };
 
@@ -4102,7 +4154,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         } catch (error) {
           postReceiptFailures.push(errorMessage(error));
         }
-        void postReceiptFailures;
+        reportBestEffortFailures(ctx, "board_post receipt", postReceiptFailures);
         return jsonResult(message);
       }),
   });
@@ -4190,7 +4242,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         } catch (error) {
           readReceiptFailures.push(errorMessage(error));
         }
-        void readReceiptFailures;
+        reportBestEffortFailures(ctx, "board_read receipt", readReceiptFailures);
         // Wake annotation uses the member's registry-derived options (the
         // same derivation board_wait parks on), not the legacy defaults.
         const wakeOptions = wakeOptionsOfMember(registryMember(runDir, member));
@@ -4293,6 +4345,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // here — the loop answers with the killed outcome below.
         const binding = applyFirstTouchBinding(runDir, member, callCtx, "outcome");
         const receiptFailures: string[] = [];
+        // #440: collected receipt failures are reported (loud signal)
+        // before every outcome return below — previously the array was
+        // written but never read, so receipt failures vanished.
+        const reportReceipts = (): void => {
+          if (receiptFailures.length === 0) return;
+          reportBestEffortFailures(ctx, "board_wait receipt", receiptFailures);
+          receiptFailures.length = 0;
+        };
         // Park entry (best-effort): a registered member is now `waiting`,
         // parked at the sinceSeq it is waiting past. Receipt write
         // failures never fail the wait — the board is the source of truth.
@@ -4314,10 +4374,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         let suppressedAllEpisode = false;
         for (;;) {
           if (callAborted(callCtx)) {
+            reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
           const current = registryMember(runDir, member);
           if (current !== null && current.state === "killed") {
+            reportReceipts();
             return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
           }
           // One board snapshot per poll drives BOTH the wake set and the
@@ -4379,6 +4441,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
                   receiptFailures,
                 );
               }
+              reportReceipts();
               return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
             }
           }
@@ -4388,6 +4451,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // every post up to it was scanned and did not wake this member
             // (or was breaker-suppressed, #372 — flagged below).
             const last = snapshot[snapshot.length - 1];
+            reportReceipts();
             return jsonResult({
               outcome: "timeout",
               messages: [],
@@ -5309,7 +5373,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // write failure never fails the revival (board/session are truth).
         const receiptFailures: string[] = [];
         bestEffortUpdateMember(runDir, target.name, { state: "working" }, receiptFailures);
-        void receiptFailures;
+        reportBestEffortFailures(ctx, "swarm_prompt receipt", receiptFailures);
         return jsonResult({ outcome: "prompted", name: target.name, sessionID: target.sessionID });
       }),
   });

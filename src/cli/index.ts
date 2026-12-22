@@ -40,7 +40,9 @@
  * `wakesMember`, #247 parity: stored `mentions: []` foreign/agy lines derive
  * mentions from text at parse and wake identically here and in the plugin).
  * The normalized BoardMessage carries `mentions`/`channel`/`channels`.
- * No shell interpolation anywhere: version probes use spawnSync with an argv array.
+ * No shell interpolation anywhere: version probes spawn argv arrays only
+ * (bare names first resolve to absolute canonical paths, #445; the probe
+ * runs under a supervisor settling on child exit, not pipe EOF, #452).
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -50,12 +52,15 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -481,9 +486,10 @@ export function doctorLines(info: DoctorInfo): string[] {
 }
 
 /**
- * Default version probe: spawnSync argv array + timeout with SIGKILL escalation
- * (SIGTERM alone never bounds a SIGTERM-ignoring child, #152), never a shell
- * string. Non-zero exit is `failed` even when stdout printed a version (#143).
+ * Bare-name probe resolution is core's trusted-dir discipline
+ * (`resolveTrustedExecutable`; see `defaultVersionProbe`): the
+ * #445 absolute-only walk that lived here was superseded by #342/#347
+ * (tmpdir/PATH shadows are refused, not merely deprioritised).
  */
 /**
  * Buffer ceiling for version probes (#431). Real `--version` output is one
@@ -494,6 +500,153 @@ export function doctorLines(info: DoctorInfo): string[] {
  * a spewing-but-healthy binary was mislabeled "terminated by signal".
  */
 const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Probe supervisor (#452): a tiny standalone script run via
+ * `process.execPath` that spawns the probe target async and settles on
+ * the target's `exit` — NOT on pipe EOF/`close`. A daemonized grandchild
+ * inheriting the target's stdout pipe keeps that pipe open after the
+ * direct child printed its version and exited; a plain `spawnSync`
+ * waits for EOF, burns the full timeout, and discards the good version.
+ * The supervisor does not inherit into the grandchild (the grandchild
+ * inherits only the target's pipes), and it exits as soon as the target
+ * exits (+ a short drain grace for already-buffered pipe data), so the
+ * parent `spawnSync` returns promptly with the captured output. The
+ * supervisor enforces the same timeout SIGKILL (#152) and per-stream
+ * byte cap (#431, overflow kills the target) and reports one JSON line.
+ * Written to a fresh 0600 temp dir per probe and removed afterwards;
+ * if it cannot run, the caller falls back to the direct spawnSync path.
+ */
+const PROBE_SUPERVISOR_SOURCE = `
+import { spawn } from "node:child_process";
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const timeoutMs = Number(argv[1]);
+const maxBytes = Number(argv[2]);
+const args = argv.slice(3);
+let stdout = "";
+let stderr = "";
+let outBytes = 0;
+let errBytes = 0;
+let overflow = false;
+let timedOut = false;
+let errorCode = null;
+let errorMessage = "";
+let done = false;
+function killTarget() {
+  try { child.kill("SIGKILL"); } catch (killError) { void killError; }
+}
+function finish(code, signal) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  try { child.stdout.destroy(); } catch (destroyError) { void destroyError; }
+  try { child.stderr.destroy(); } catch (destroyError) { void destroyError; }
+  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdout: stdout, stderr: stderr }) + "\\n");
+}
+let child;
+try {
+  child = spawn(cmd, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] });
+} catch (spawnError) {
+  errorCode = spawnError && spawnError.code ? String(spawnError.code) : "ERR";
+  errorMessage = String(spawnError && spawnError.message ? spawnError.message : spawnError);
+  child = { kill: function () {}, stdout: { destroy: function () {} }, stderr: { destroy: function () {} } };
+  finish(null, null);
+  process.exit(0);
+}
+const timer = setTimeout(function () { timedOut = true; killTarget(); }, timeoutMs);
+child.on("error", function (err) {
+  errorCode = err && err.code ? String(err.code) : "ERR";
+  errorMessage = String(err && err.message ? err.message : err);
+  finish(null, null);
+});
+child.stdout.on("data", function (chunk) {
+  outBytes += chunk.length;
+  if (outBytes <= maxBytes) { stdout += chunk.toString("utf8"); }
+  else if (!overflow) { overflow = true; killTarget(); }
+});
+child.stderr.on("data", function (chunk) {
+  errBytes += chunk.length;
+  if (errBytes <= maxBytes) { stderr += chunk.toString("utf8"); }
+  else if (!overflow) { overflow = true; killTarget(); }
+});
+child.on("exit", function (code, signal) {
+  setTimeout(function () { finish(code, signal); }, 25);
+});
+`;
+
+/**
+ * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
+ * JSON report onto the discriminated probe result (same ordering as the
+ * direct path: timeout > not_found > ENOBUFS > signal > error > exit
+ * code > parse). Returns null when the supervisor could not run or its
+ * report is unusable — the caller then falls back to direct spawnSync.
+ */
+function probeViaSupervisor(
+  resolvedCommand: string,
+  args: readonly string[],
+  timeoutMs: number,
+): VersionProbeResult | null {
+  let dir: string | undefined;
+  let cleanupFailed = false;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    const scriptPath = join(dir, "probe.mjs");
+    writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
+    const result = spawnSync(
+      process.execPath,
+      [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
+      {
+        timeout: timeoutMs + 5000,
+        killSignal: "SIGKILL",
+        maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
+        encoding: "utf8",
+        shell: false,
+      },
+    );
+    const outText = typeof result.stdout === "string" ? result.stdout : "";
+    const lastLine = outText.trim().split("\n").pop() ?? "";
+    let report: unknown;
+    try {
+      report = JSON.parse(lastLine) as unknown;
+    } catch {
+      return null;
+    }
+    if (typeof report !== "object" || report === null) return null;
+    const rec = report as Record<string, unknown>;
+    const reportStdout = typeof rec["stdout"] === "string" ? rec["stdout"] : "";
+    const reportStderr = typeof rec["stderr"] === "string" ? rec["stderr"] : "";
+    if (rec["timedOut"] === true) return { status: "timeout" };
+    if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
+    if (rec["overflow"] === true) {
+      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+    }
+    if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
+      return { status: "signal", signal: rec["signal"] };
+    }
+    if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
+      const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
+      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+    }
+    const status = typeof rec["status"] === "number" ? rec["status"] : null;
+    if (status !== 0) {
+      return { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
+    }
+    const line = firstLine(reportStdout);
+    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  } catch {
+    return null;
+  } finally {
+    if (dir !== undefined) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        cleanupFailed = true;
+      }
+    }
+    void cleanupFailed;
+  }
+}
 
 export function defaultVersionProbe(
   command: string,
@@ -514,6 +667,11 @@ export function defaultVersionProbe(
     target = resolved;
   }
   try {
+    // #452: settle on child exit via the supervisor when available, so a
+    // grandchild holding the stdout pipe cannot discard a good version;
+    // resolution above already applied #342 trusted-dir discipline.
+    const supervised = probeViaSupervisor(target, args, timeoutMs);
+    if (supervised !== null) return supervised;
     const result = spawnSync(target, [...args], {
       timeout: timeoutMs,
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
@@ -671,6 +829,9 @@ export interface CoreSeam {
   ) => unknown;
   writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
   writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
+  /** #448: stored-artifact validators for status (absent = undefined, corrupt throws). */
+  loadView?: (runDir: string, input: RunDirInput) => unknown;
+  loadPlan?: (runDir: string, input: RunDirInput) => unknown;
 }
 
 async function loadCore(io: CliIO): Promise<CoreSeam> {
@@ -701,6 +862,8 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("setWorkflowTier"),
       ...passThrough("appendBoardMessage"),
       ...passThrough("addMember"),
+      ...passThrough("loadView"),
+      ...passThrough("loadPlan"),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
   }
@@ -796,6 +959,15 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const addMemberT =
     typeof mod["addMember"] === "function"
       ? (mod["addMember"] as (runDir: string, member: Record<string, unknown>, options?: StoreOptions) => unknown)
+      : undefined;
+  // #448 stored-artifact validators (status corruption surface).
+  const loadViewT =
+    typeof mod["loadView"] === "function"
+      ? (mod["loadView"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const loadPlanT =
+    typeof mod["loadPlan"] === "function"
+      ? (mod["loadPlan"] as (runDir: string, options?: StoreOptions) => unknown)
       : undefined;
   const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
     if (!Array.isArray(rawRuns)) return rawRuns;
@@ -906,6 +1078,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
             input: RunDirInput,
           ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOpts(input.env)),
         }
+      : {}),
+    ...(loadViewT !== undefined
+      ? { loadView: (runDir: string, input: RunDirInput) => loadViewT(runDir, storeOpts(input.env)) }
+      : {}),
+    ...(loadPlanT !== undefined
+      ? { loadPlan: (runDir: string, input: RunDirInput) => loadPlanT(runDir, storeOpts(input.env)) }
       : {}),
   };
 }
@@ -1988,6 +2166,23 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
         io.stderr(`WARN: members.json corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
       }
     }
+    // #448: stored artifacts validate when present (absent = legitimate
+    // pre-write state). A corrupt view/plan WARNs and counts unhealthy
+    // like a corrupt board/members — never a silent healthy status.
+    const checkStoredArtifact = async (
+      load: ((runDir: string, input: RunDirInput) => unknown) | undefined,
+      label: string,
+    ): Promise<void> => {
+      if (s.runDir === undefined || load === undefined) return;
+      try {
+        await load(s.runDir, { projectDir, env: io.env });
+      } catch (error) {
+        unhealthy = true;
+        io.stderr(`WARN: ${label} corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+      }
+    };
+    await checkStoredArtifact(core.loadView, "view.json");
+    await checkStoredArtifact(core.loadPlan, "plan.json");
     if (s.runDir !== undefined && typeof core.boardLockStatus === "function") {
       try {
         const lock = normalizeBoardLockStatus(

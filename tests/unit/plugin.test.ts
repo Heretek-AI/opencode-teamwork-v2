@@ -4525,6 +4525,40 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     return dir;
   }
 
+  test("sleep beyond the setTimeout ceiling fails visibly instead of firing immediately (#444)", async () => {
+    const captured = wfSetup();
+    const started = Date.now();
+    const out = await runWorkflow(captured, {
+      description: "sleep-overflow",
+      script: JSON.stringify({
+        steps: [{ return: { "$sleep": 3_000_000_000 } }],
+      }),
+    });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("sleep");
+    expect(errorOf(out).message).toContain("2147483647");
+    // The step form (`sleep` step kind) is bound the same way.
+    const stepOut = await runWorkflow(captured, {
+      description: "sleep-step-overflow",
+      script: JSON.stringify({
+        steps: [{ sleep: 3_000_000_000 }, { return: 1 }],
+      }),
+    });
+    expect(stepOut["status"]).toBe("failed");
+    expect(errorOf(stepOut).message).toContain("2147483647");
+    // An ordinary small sleep still works and actually waits.
+    const okStarted = Date.now();
+    const okOut = await runWorkflow(captured, {
+      description: "sleep-ok",
+      script: JSON.stringify({
+        steps: [{ sleep: 30 }, { return: 7 }],
+      }),
+    });
+    expect(okOut["status"]).toBe("completed");
+    expect(Date.now() - okStarted).toBeGreaterThanOrEqual(25);
+  });
+
   test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
@@ -6110,6 +6144,32 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
     expect(second.outcome).toBe("timeout");
     expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("quota scan failures surface via loud signal instead of vanishing (#440), tick outcome unaffected", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-quota-fail" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_3ea_quota_fail", agent: "worker", quotaRemaining: 100 });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    captured.host.getThrow.add("ses_3ea_quota_fail");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const lines: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(" "));
+    };
+    let outcome: MonitorOutcome;
+    try {
+      outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    } finally {
+      console.warn = originalWarn;
+    }
+    // Delivery semantics unchanged: the tick still completes; only the
+    // previously-voided failure is now operator-visible.
+    expect(outcome.outcome).toBe("timeout");
+    expect(lines.join("\n")).toContain("[teamwork] WARN:");
+    expect(lines.join("\n")).toContain("monitor quota/error scan");
+    expect(lines.join("\n")).toContain("boom-get");
   });
 
   test("error outcome: a session ending in an error outcome posts one [error] notice", async () => {

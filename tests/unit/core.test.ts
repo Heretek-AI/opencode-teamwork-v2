@@ -48,7 +48,9 @@ import {
   listRuns,
   listRunsDetailed,
   loadMembers,
+  loadPlan,
   loadRun,
+  loadView,
   markMemberKilled,
   markWorkspaceLanded,
   memberBySession,
@@ -1810,6 +1812,32 @@ describe("power-loss durability: fsync on atomic writes and board appends (#304)
   });
 });
 
+describe("#442 closeSync must not mask primary errors or turn success into failure", () => {
+  // A throwing close at a finally site replaced both the in-flight
+  // RunError and successful outcomes (sharpest: a landed board append
+  // reported as io failure, retried into a duplicate post). Forcing a
+  // real closeSync failure at those exact sites needs fd fault
+  // injection this harness has no seam for, so — like the #304 pin
+  // above — the regression guard is at the code level: every core
+  // finally/catch close goes through closeSyncGuarded, and the only
+  // bare closeSync( lines left are the helper itself, the two
+  // combined-report catch cleanups, and writeTextAtomic's
+  // primary-close site. A new bare site fails here for review.
+  test("all core close paths are guarded except the reviewed combined-report sites", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    const bareLines = source
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /(?<![\w$])closeSync\(/.test(line))
+      .sort();
+    expect(bareLines).toEqual(["closeSync(closingFd);", "closeSync(fd);", "closeSync(fd);", "closeSync(tmpFd);"]);
+    expect(source.match(/closeSyncGuarded\(/g)?.length ?? 0).toBeGreaterThanOrEqual(10);
+    // The sharpest site (appendMessageToBoard finally) is guarded.
+    const appendStart = source.indexOf("function appendMessageToBoard");
+    expect(source.indexOf("closeSyncGuarded(fd)", appendStart)).toBeGreaterThan(appendStart);
+  });
+});
+
 describe("empty/relative XDG_DATA_HOME (#319)", () => {
   function withXdgEnv(value: string | undefined, fn: () => void): void {
     const previous = process.env["XDG_DATA_HOME"];
@@ -2709,19 +2737,44 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expect(messagesFor("alice", 0, run.runDir, opts, { mentionsOnly: true })).toEqual([]);
   });
 
-  test("legacy run without members.json loads empty and wakes with legacy defaults", () => {
+  test("missing members.json fails not_found everywhere, never healthy-empty (#448, mirrors #434 board rule)", () => {
     const { run, opts } = setupRun();
-    rmSync(join(run.runDir, "members.json"));
-    expect(loadMembers(run.runDir, opts)).toEqual({
-      version: 1,
-      members: [],
-      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
-    });
-    expect(listMembers(run.runDir, opts)).toEqual([]);
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    rmSync(join(run.runDir, "members.json"));
+    expectCode(() => loadMembers(run.runDir, opts), "not_found");
+    expectCode(() => listMembers(run.runDir, opts), "not_found");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "not_found");
+    expectCode(() => undeliveredFor(run.runDir, "alice", opts), "not_found");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "not_found");
+    // Present-but-empty registry (the #434 present-empty analogue) loads.
+    writeFileSync(
+      join(run.runDir, "members.json"),
+      `${JSON.stringify({
+        version: 1,
+        members: [],
+        channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+      })}\n`,
+    );
+    expect(loadMembers(run.runDir, opts).members).toEqual([]);
+    expect(listMembers(run.runDir, opts)).toEqual([]);
+    // Absent MEMBER in a present registry still uses legacy wake defaults.
     expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
-    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("loadView/loadPlan: absent = undefined, present-corrupt fails closed, valid round-trips (#448)", () => {
+    const { run, opts } = setupRun();
+    expect(loadView(run.runDir, opts)).toBeUndefined();
+    expect(loadPlan(run.runDir, opts)).toBeUndefined();
+    writeFileSync(join(run.runDir, "view.json"), "{not json\n");
+    expectCode(() => loadView(run.runDir, opts), "invalid_view");
+    writeFileSync(join(run.runDir, "plan.json"), `${JSON.stringify({ nope: true })}\n`);
+    expectCode(() => loadPlan(run.runDir, opts), "invalid_plan");
+    rmSync(join(run.runDir, "view.json"));
+    writeView(run.runDir, validView(), opts);
+    expect(loadView(run.runDir, opts)).toEqual(validateView(validView()));
+    rmSync(join(run.runDir, "plan.json"));
+    writePlan(run.runDir, validPlan(), opts);
+    expect(loadPlan(run.runDir, opts)).toEqual(validatePlan(validPlan()));
   });
 
   test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
@@ -3258,6 +3311,84 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
     },
     60_000,
   );
+});
+
+describe("#446 run.json publishes only after the pin survey", () => {
+  test(
+    "SIGKILL during pin cannot leave a complete healthy orphan: run.json absent at survey time, corrupt-listed when unpublished",
+    async () => {
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const marker = join(root, "survey-marker.txt");
+      // Fake git delegates everything except `status --porcelain`, where
+      // it records whether run.json exists anywhere under the store for
+      // this deterministic runId. Pre-fix run.json was published BEFORE
+      // the pin, so a SIGKILL mid-pin left a complete, status-healthy
+      // orphan indistinguishable from a real unpinned run.
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          `    for f in ${JSON.stringify(xdg)}/opencode/teamwork/*/run-pinorder/run.json; do`,
+          `      if [ -e "$f" ]; then echo present > ${JSON.stringify(marker)}; else echo absent > ${JSON.stringify(marker)}; fi`,
+          "    done",
+          "    ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "pinorder-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          // Seam (#446 x #342): fake git via the test seam, not a PATH
+          // shadow (trusted resolution would correctly refuse tmpdir).
+          "setGitPathForTest(fakeGit);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-pinorder' });",
+          "  console.log('CHILD_OK ' + String(run.headSha ?? 'none'));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(
+        scriptPath,
+        [project, xdg, join(fakeBin, "git")],
+        scrubbedChildEnv(),
+      );
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.code).toBe(0);
+      // At survey time the run was not yet published…
+      expect(readFileSync(marker, "utf8").trim()).toBe("absent");
+      // …and after createRun completes it is published with the pin.
+      const listing = listRunsDetailed(project, { dataDir: xdg });
+      expect(listing.corrupt).toEqual([]);
+      expect(listing.runs).toHaveLength(1);
+      expect(listing.runs[0]?.headSha).toBeTruthy();
+    },
+    60_000,
+  );
+
+  test("killed-create-shaped dir (board+members, no run.json) surfaces as corrupt, never a healthy run", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-killed-shape" });
+    rmSync(join(run.runDir, "run.json"));
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs).toEqual([]);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-killed-shape", code: "not_found" });
+    expect(listRuns(project, { dataDir: xdg })).toEqual([]);
+  });
 });
 
 describe("#317 ambient git-config env must not execute through core spawns", () => {

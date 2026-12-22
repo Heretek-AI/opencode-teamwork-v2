@@ -1026,6 +1026,26 @@ function assertFileSafe(filePath: string): void {
 }
 
 /**
+ * Close `fd` without ever throwing (#442): a close failure must never
+ * mask the primary error in flight at a `finally` site, nor turn a
+ * completed read/write/ownership check into a reported failure (the
+ * sharp case: a board append that landed but whose `closeSync` threw,
+ * reported as io failure and retried into a duplicate post). Callers
+ * whose outcome is already determined by the primary work discard the
+ * result; callers that must surface a failed close fold the returned
+ * message into their primary error report. Returns the failure
+ * message, or undefined when the close succeeded.
+ */
+function closeSyncGuarded(fd: number): string | undefined {
+  try {
+    closeSync(fd);
+    return undefined;
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
+/**
  * Open a regular file for reading without following symlinks (#165
  * read-side TOCTOU): a SINGLE `openSync` with `O_NOFOLLOW` (a symlink at
  * the path is refused at open time, ELOOP → `symlink`) followed by
@@ -1081,7 +1101,9 @@ function readTextNoFollow(filePath: string): string {
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
     return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
   } finally {
-    closeSync(fd);
+    // #442: the read outcome (content or primary error) is already
+    // determined; a close failure must not mask either.
+    closeSyncGuarded(fd);
   }
 }
 
@@ -1154,7 +1176,7 @@ function fsyncDirectorySync(dirPath: string): void {
   } catch (error) {
     return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -1173,8 +1195,14 @@ function writeTextAtomic(filePath: string, content: string): void {
     // #304: the tmp file's bytes must be durable BEFORE the rename
     // publishes them — tmp+rename alone is only process-crash atomic.
     fsyncSync(tmpFd);
-    closeSync(tmpFd);
+    // #442: hand ownership to the close BEFORE attempting it, so a
+    // throwing close is reported once (as the primary write error by
+    // the catch below) instead of a masking second close attempt on
+    // the same fd. The tmp file is not yet renamed/published, so
+    // reporting the failure (and cleaning up) is correct here.
+    const closingFd = tmpFd;
     tmpFd = undefined;
+    closeSync(closingFd);
   } catch (error) {
     if (tmpFd !== undefined) {
       try {
@@ -1459,7 +1487,15 @@ function rollbackFailedCreate(runDir: string, error: unknown): never {
   return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
 }
 
-function initializeRunDir(runDir: string, base: string, record: RunRecord): void {
+/**
+ * Initialize the unpublished run dir: board + member registry only.
+ * `run.json` is the publish marker and is written LAST by
+ * {@link createRunInner} (#446) — after the HEAD pin survey — so a
+ * SIGKILL anywhere during creation leaves a dir with no `run.json`,
+ * which `listRunsDetailed` surfaces as a corrupt `not_found` entry
+ * instead of a complete, healthy-looking orphan run.
+ */
+function initializeRunDir(runDir: string, base: string, createdAt: string): void {
   try {
     assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
     // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
@@ -1470,8 +1506,7 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
     // the trusted coordinator record, so stall detection can see the
     // actual coordinator) before run.json publishes it; no board lock is
     // needed on a fresh dir.
-    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(record.createdAt));
-    writeJsonAtomic(join(runDir, "run.json"), record);
+    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(createdAt));
   } catch (error) {
     rollbackFailedCreate(runDir, error);
   }
@@ -1480,9 +1515,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
 /**
  * Create a run under the store: writes `run.json`
  * (`{runId, projectDir, createdAt, goal?, headSha?, branch?, dirty?}` — the
- * pin fields come from the best-effort Tier 3B pin after initialization)
- * and an empty `board.jsonl`. Refuses an existing run id and any symlinked
- * store component.
+ * pin fields come from the best-effort Tier 3B survey, taken BEFORE the
+ * atomic publish so a killed create never leaves a healthy-looking
+ * orphan, #446) and an empty `board.jsonl`. Refuses an existing run id
+ * and any symlinked store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
   return withGitDeadline(() => createRunInner(projectDir, options));
@@ -1516,24 +1552,28 @@ function createRunInner(projectDir: string, options?: CreateRunOptions): RunHand
   // and rethrow the original error, so a caught failure never strands an
   // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
   // touched: it was not created by us. (A SIGKILL cannot run cleanup at
-  // all; such orphans surface as corrupt entries via listRunsDetailed.)
+  // all; #446: run.json publishes LAST, after the pin survey, so a killed
+  // create leaves an unpublished dir that surfaces as a corrupt
+  // `not_found` entry via listRunsDetailed — never a healthy run.)
   let createdByUs = false;
   try {
     mkdirRunDir(runDir);
     createdByUs = true;
-    initializeRunDir(runDir, base, record);
-    // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
-    // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
-    // nothing), so creation in a plain temp dir never fails on git; a
-    // store io failure while persisting the pin (or a git status io
-    // failure inside a real repo) still fails creation and rolls back.
-    const pinned = pinRunHead(runDir, options);
-    delete record.headSha;
-    delete record.branch;
-    delete record.dirty;
-    if (pinned.headSha !== undefined) record.headSha = pinned.headSha;
-    if (pinned.branch !== undefined) record.branch = pinned.branch;
-    if (pinned.dirty !== undefined) record.dirty = pinned.dirty;
+    initializeRunDir(runDir, base, record.createdAt);
+    // Tier 3B (#186): survey HEAD/branch/dirty BEFORE publishing run.json.
+    // surveyRunHead itself swallows the not-a-repo case (returns null:
+    // pin nothing) and the unborn-HEAD case (fields absent), so creation
+    // in a plain temp dir never fails on git; a git status io failure
+    // inside a real repo still fails creation and rolls back. The pin
+    // fields ride along in the single atomic run.json publish below —
+    // no second read-modify-write after the run is already discoverable.
+    const survey = surveyRunHead(canonicalProject);
+    if (survey !== null) {
+      if (survey.headSha !== undefined) record.headSha = survey.headSha;
+      if (survey.branch !== undefined) record.branch = survey.branch;
+      if (survey.dirty !== undefined) record.dirty = survey.dirty;
+    }
+    writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     if (createdByUs) {
       try {
@@ -2268,7 +2308,7 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
     // Unreadable lock contents: unknown, never proven stale.
     return null;
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2326,7 +2366,7 @@ function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | nu
     // Unreadable lock contents: unknown, never reclaimed.
     return null;
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2559,9 +2599,14 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
         // supposedly-held lock; sync the token before publishing it.
         fsyncSync(fd);
       } catch (writeError) {
-        closeSync(fd);
+        // #442: a failing close must not mask the write error (nor skip
+        // the lock-file cleanup) — fold it into the primary report.
+        const closeFailure = closeSyncGuarded(fd);
         rmSync(lockPath, { force: true });
-        fail("io", `cannot write board lock ${lockPath}: ${errorMessage(writeError)}`);
+        fail(
+          "io",
+          `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeFailure !== undefined ? `; close failed: ${closeFailure}` : ""}`,
+        );
       }
       return { fd, token };
     } catch (error) {
@@ -2611,7 +2656,9 @@ function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
       fail("io", `board lock ownership lost before append: ${lockPath}`);
     }
   } finally {
-    closeSync(opened);
+    // #442: the ownership verdict (success or the fail above) is the
+    // reported outcome; closing the probe fd must not mask it.
+    closeSyncGuarded(opened);
   }
 }
 
@@ -2629,7 +2676,9 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     fdDev = undefined;
     fdIno = undefined;
   }
-  closeSync(lock.fd);
+  // #442: release must never throw into a caller's finally and mask the
+  // append/mutation outcome it is releasing after (see catch below).
+  closeSyncGuarded(lock.fd);
   // Unlink only if the pathname still names our inode carrying our token;
   // never delete a successor's fresh lock.
   try {
@@ -2867,7 +2916,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
     }
     return { seq: message.seq, needsSeparator: true };
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2914,7 +2963,11 @@ function appendMessageToBoard(
     }
     fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    // #442 (sharpest case): the write+fsync above already landed (or
+    // the primary error is in flight) — a throwing close must neither
+    // turn a successful append into a reported failure (retry would
+    // duplicate the post at the next seq) nor mask the primary error.
+    if (fd !== undefined) closeSyncGuarded(fd);
   }
 }
 
@@ -3201,8 +3254,9 @@ export function wakesMember(
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
  * sinceSeq?)`; the optional fifth argument carries wake options. In the
  * runDir forms with no explicit wake options, wake options are derived
- * from the Tier 3A member registry (legacy defaults when members.json is
- * missing or the member is absent; corrupt members.json fails closed).
+ * from the Tier 3A member registry (legacy defaults when the member is
+ * absent from a present registry; missing/corrupt members.json fails
+ * closed — `not_found`/`invalid_json`/`invalid_member`, #448).
  */
 export function messagesFor(
   member: string,
@@ -3242,11 +3296,11 @@ export function messagesFor(
   }
   validateSinceSeq(sinceSeq);
   // Tier 3A registry derivation (runDir forms only): with no explicit wake
-  // options, derive them from members.json when it exists (missing file or
-  // absent member = legacy defaults mentionsOnly=true/["main"]); a corrupt
-  // members.json fails closed here via loadMembers. An explicit wakeOptions
-  // argument wins and the registry is not consulted. The array form never
-  // touches the registry.
+  // options, derive them from members.json (absent member in a present
+  // registry = legacy defaults mentionsOnly=true/["main"]); a missing
+  // (#448 not_found) or corrupt members.json fails closed here via
+  // loadMembers. An explicit wakeOptions argument wins and the registry
+  // is not consulted. The array form never touches the registry.
   let effectiveWakeOptions = wakeOptions;
   if (effectiveWakeOptions === undefined && runDirForRegistry !== undefined) {
     const registry = loadMembers(runDirForRegistry, options);
@@ -3323,9 +3377,12 @@ export function readBoardForChannel(
 // unknown/duplicate/killed member, reserved or malformed name, invalid
 // patch field/value, unknown or archived channel, refusal to rebind or
 // to reuse a killed name — fails `invalid_member`. Containment/symlink/
-// io failures keep their existing codes. A MISSING members.json is the
-// one non-error absence: it loads as the empty registry (legacy compat).
-// A present-but-corrupt file is never silently treated as empty.
+// io failures keep their existing codes. A MISSING members.json fails
+// `not_found` (#448, mirroring the #434 board rule): createRun always
+// writes the registry before publishing run.json, so absence is store
+// damage, never a healthy-empty registry. A present file with an empty
+// members list loads fine; a present-but-corrupt file is never silently
+// treated as empty.
 //
 // Serialization: every mutating op load-modify-writes under the SAME board
 // lock core already uses for appends (`<boardPath>.lock`, derived from the
@@ -3482,10 +3539,6 @@ function failInvalidMember(message: string): never {
 
 function mainChannelRecord(): ChannelRecord {
   return { name: "main", topic: "", creator: "coordinator", archived: false };
-}
-
-function emptyMembersFile(): MembersFile {
-  return { version: 1, members: [], channels: [mainChannelRecord()] };
 }
 
 /**
@@ -3762,14 +3815,21 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   return { version: 1, members, channels };
 }
 
-/** Unlocked load: missing file = empty registry; corrupt file fails closed. Caller holds containment (and the lock, for writers). */
+/**
+ * Unlocked load: missing file fails `not_found` (#448 — createRun always
+ * writes the registry, so absence is damage, mirroring the #434 board
+ * rule); corrupt file fails closed. Caller holds containment (and the
+ * lock, for writers).
+ */
 function loadMembersUnlocked(dir: string): MembersFile {
   const path = membersFilePath(dir);
   let content: string;
   try {
     content = readTextNoFollow(path);
   } catch (error) {
-    if (error instanceof RunError && error.code === "not_found") return emptyMembersFile();
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `members.json missing: ${path}`);
+    }
     throw error;
   }
   let raw: unknown;
@@ -3824,9 +3884,10 @@ function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
 /**
  * Registry wake derivation: a found member contributes its `mentionsOnly`
  * and `unique(["main", ...channels])` (stored channels are explicit only;
- * "main" is implicit, never required in the stored list). A missing file
- * or absent member yields the legacy defaults with `lastReadSeq` 0 — loud
- * compat for pre-registry members; Tier 3C binding registers before use.
+ * "main" is implicit, never required in the stored list). An absent
+ * member yields the legacy defaults with `lastReadSeq` 0 — compat for
+ * unregistered authors; Tier 3C binding registers before use. (A missing
+ * FILE never reaches here: loadMembers fails `not_found`, #448.)
  */
 function registryWakeFor(
   registry: MembersFile,
@@ -3847,9 +3908,11 @@ function registryWakeFor(
 
 /**
  * Load and validate `members.json` from a contained run dir. A missing
- * file loads as the empty registry `{version:1, members:[], channels:[main]}`
- * (legacy compat); corrupt JSON fails `invalid_json`, wrong shape/version
- * or invalid records fail `invalid_member` — never a silent empty.
+ * file fails `not_found` (#448: createRun always writes the registry
+ * before publishing run.json, so absence is store damage — the #434
+ * board rule); a present registry with no members loads normally.
+ * Corrupt JSON fails `invalid_json`, wrong shape/version or invalid
+ * records fail `invalid_member` — never a silent empty.
  */
 export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
   const dir = assertContainedRunDir(runDir, options);
@@ -4285,9 +4348,9 @@ export function unsubscribeMember(
 /**
  * Undelivered wake set for a member (#184 receipts): messages waking the
  * member (registry-derived wake options) with `seq > member.lastReadSeq`.
- * Missing members.json or an absent member uses legacy defaults
- * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); corrupt
- * members.json fails closed.
+ * An absent member in a present registry uses legacy defaults
+ * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); a missing (#448
+ * `not_found`) or corrupt members.json fails closed.
  */
 export function undeliveredFor(
   runDir: string,
@@ -4424,7 +4487,7 @@ function ensureWorkspaceExclude(canonicalProject: string): boolean {
     try {
       writeAllSync(fd, Buffer.from(`${prefix}${WORKSPACE_EXCLUDE_LINE}\n`, "utf8"));
     } finally {
-      closeSync(fd);
+      closeSyncGuarded(fd);
     }
     return true;
   } catch {
@@ -5536,6 +5599,33 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   });
 }
 
+/**
+ * Load and validate the stored `view.json` (#448): absent (never written
+ * by the narrator yet) returns `undefined`; present-but-corrupt fails
+ * `invalid_view`. Unlike `members.json`/`board.jsonl` — create-time
+ * artifacts whose absence is `not_found` damage (#434/#448) —
+ * `view.json` is written on demand, so absence is legitimate; a
+ * present artifact must never read as healthy-empty.
+ */
+export function loadView(runDir: string, options?: StoreOptions): ViewArtifact | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const viewPath = join(dir, "view.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt`);
+  }
+  return validateView(raw);
+}
+
 function wordCount(text: string): number {
   const trimmed = text.trim();
   return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
@@ -5706,6 +5796,31 @@ export function writePlan(runDir: string, plan: unknown, options?: WritePlanOpti
     writeTextAtomic(planPath, content);
     return validated;
   });
+}
+
+/**
+ * Load and validate the stored `plan.json` (#448): absent (never written
+ * by the coordinator yet) returns `undefined`; present-but-corrupt
+ * fails `invalid_plan`. Absence is legitimate for this on-demand
+ * artifact; a present-but-corrupt plan must never read as healthy.
+ */
+export function loadPlan(runDir: string, options?: StoreOptions): Plan | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const planPath = join(dir, "plan.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(planPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt`);
+  }
+  return validatePlan(raw);
 }
 
 // ---------------------------------------------------------------------------

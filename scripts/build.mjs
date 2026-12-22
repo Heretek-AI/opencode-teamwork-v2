@@ -26,7 +26,7 @@
  * `bun run build` / `prepack` regenerate it.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -89,4 +89,15 @@ runStep("bun build (cli)", "bun", [
   "--outfile=dist/cli/index.js",
 ]);
 
-console.log("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone)");
+// #451: the shipped `bin` entry must be executable as shipped. `dist/`
+// is gitignored build output, so the mode cannot ride in git; the build
+// sets 0755 on the bundle and `npm pack` preserves that mode in the
+// tarball. At 0644, direct execution (`./dist/cli/index.js doctor`)
+// died EACCES before main() ran — only npm install's chmod masked it.
+try {
+  chmodSync(join(DIST_DIR, "cli", "index.js"), 0o755);
+} catch (error) {
+  fail(`chmod 0755 on dist/cli/index.js failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+console.log("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");

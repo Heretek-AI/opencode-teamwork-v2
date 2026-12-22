@@ -685,6 +685,56 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
     }
   });
 
+  test("#452: a grandchild holding the stdout pipe does not discard the printed version", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-grandchild-"));
+    // Direct child prints its version, backgrounds a sleeper inheriting
+    // stdout, and exits 0 at once. spawnSync waits for pipe EOF (held by
+    // the grandchild), so the pre-fix probe burned the full timeout and
+    // reported `timeout`, discarding the good version.
+    const daemonBin = writeProbeScript(
+      dir,
+      "oc-daemon",
+      "#!/bin/sh\necho 'opencode v9.9.9'\n(sleep 6) &\nexit 0\n",
+    );
+    const started = Date.now();
+    expect(defaultVersionProbe(daemonBin, ["--version"], 600)).toEqual({
+      status: "ok",
+      version: "opencode v9.9.9",
+    });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("#445: bare probe names resolve via absolute PATH entries only (never a relative/cwd entry)", () => {
+    const dir = mkdtempSync(join(homedir(), ".tw-probe-path-"));
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeProbeScript(binDir, "oc-pathprobe", "#!/bin/sh\necho 'opencode v8.8.8'\n");
+    const savedPath = process.env["PATH"];
+    const savedCwd = process.cwd();
+    try {
+      // Absolute entry: the bare name resolves to that absolute file.
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({
+        status: "ok",
+        version: "opencode v8.8.8",
+      });
+      // Relative entries ("." / a bare relative dir) are never honoured:
+      // a binary planted in the cwd must not be picked up by bare name.
+      process.chdir(binDir);
+      process.env["PATH"] = ".";
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+      process.chdir(savedCwd);
+      // A non-executable PATH entry does not count as found.
+      chmodSync(join(binDir, "oc-pathprobe"), 0o644);
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
   test("slash-relative probe command is never spawned from cwd (#347)", () => {
     const dir = mkdtempSync(join(tmpdir(), "tw-probe-rel-"));
     const marker = join(dir, "rel.marker");
@@ -1897,6 +1947,36 @@ describe("Tier 3E-B #214: status member table", () => {
     expect(await main(["status"], bad.io)).toBe(1);
     expect(bad.out.some((l) => l.startsWith(handle.runId))).toBe(true);
     expect(bad.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
+  });
+
+  test("#448: missing members.json and garbage view/plan make real-core status unhealthy with WARNs", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-artifacts-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "artifact status real", xdgDataHome: xdg });
+
+    // Garbage view.json: previously never read back anywhere (healthy).
+    writeFileSync(join(handle.runDir, "view.json"), "{garbage\n");
+    const badView = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badView.io)).toBe(1);
+    expect(badView.err.some((l) => l.startsWith("WARN:") && l.includes("view.json"))).toBe(true);
+    rmSync(join(handle.runDir, "view.json"));
+
+    // Garbage plan.json likewise.
+    writeFileSync(join(handle.runDir, "plan.json"), "{garbage\n");
+    const badPlan = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badPlan.io)).toBe(1);
+    expect(badPlan.err.some((l) => l.startsWith("WARN:") && l.includes("plan.json"))).toBe(true);
+    rmSync(join(handle.runDir, "plan.json"));
+
+    // Absent view/plan (never written) is legitimate: healthy again.
+    const clean = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], clean.io)).toBe(0);
+
+    // Deleted members.json: was a silent healthy-empty registry.
+    rmSync(join(handle.runDir, "members.json"));
+    const missing = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], missing.io)).toBe(1);
+    expect(missing.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
   });
 });
 
