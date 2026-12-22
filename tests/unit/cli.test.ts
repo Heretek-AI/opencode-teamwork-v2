@@ -2180,6 +2180,32 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "verifier.md must not claim the shell patterns are airtight (#385)",
     ).toBe(true);
   });
+
+  test("#360: coordinator transcriptions name ping, swarm_add effort + fork shape, and swarm_model's real required set", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("`teamwork_ping`"), "coordinator.md inventory must include teamwork_ping (#360)").toBe(
+      true,
+    );
+    expect(
+      coordinator.includes("`effort` (string; resolves to a verified variant"),
+      "coordinator.md swarm_add must transcribe the optional effort parameter (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`fork` (`{fromMember?, sessionID?}`"),
+      "coordinator.md swarm_add must give the fork object shape (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("required `runId`, `model`"),
+      "coordinator.md must not state swarm_model requires model (#360)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("required `runId`; `model` is required only when `effort` is absent"),
+      "coordinator.md swarm_model must state model-or-effort (#360)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

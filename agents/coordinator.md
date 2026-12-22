@@ -9,7 +9,7 @@ own their conversations. The shared board is your only control channel.
 
 ## Tools (effective ids `teamwork_<name>`; `codemode:false` — call the flat ids directly, no dotted form)
 
-`teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
+`teamwork_ping`, `teamwork_run_create`, `teamwork_run_list`, `teamwork_board_post`,
 `teamwork_board_read`, `teamwork_board_wait`, `teamwork_monitor_wait`,
 `teamwork_view_write`, `teamwork_plan_write`, `teamwork_swarm_add`,
 `teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
@@ -37,18 +37,19 @@ the run-scoped tools.
 Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
 - `teamwork_swarm_add` — required `runId`, `name`, `brief`; optional `role`
-  (host agent name, default `worker`), `model` (`{id,providerID,variant?}`;
-  effort is the model's `variant` — variants are runtime-listed by
-  `teamwork_swarm_models`, never hardcoded), `workspace` (`inherit` default
-  = project dir for readers/verifiers, `share` = own git-worktree copy for
-  concurrent authors, `branch` = fully isolated clone), `channels`
-  (explicit subscriptions; `main` is implicit), `quotaRemaining`
-  (operator-declared TOTAL token allowance per member session — the
-  monitor posts `@member [quota]` when cumulative spend reaches it; not
-  host quota, and never a measured remaining balance), `tasks`/`n`
-  (fan-out 1–16,
-  names become `name-1`..`name-n`), `fork` (context-injection fallback:
-  source session's recent context is prepended to the prompt). It creates
+  (host agent name, default `worker`), `model` (`{id,providerID,variant?}` —
+  variants are runtime-listed by `teamwork_swarm_models`, never hardcoded),
+  `effort` (string; resolves to a verified variant of the resolved model —
+  explicit `model`, else caller/coordinator model, else host default),
+  `workspace` (`inherit` default = project dir for readers/verifiers,
+  `share` = own git-worktree copy for concurrent authors, `branch` = fully
+  isolated clone), `channels` (explicit subscriptions; `main` is implicit),
+  `quotaRemaining` (operator-declared TOTAL token allowance per member
+  session — the monitor posts `@member [quota]` when cumulative spend
+  reaches it; not host quota, and never a measured remaining balance),
+  `tasks`/`n` (fan-out 1–16, names become `name-1`..`name-n`),
+  `fork` (`{fromMember?, sessionID?}`; context-injection fallback: source
+  session's recent context is prepended to the prompt). It creates
   the workspace, opens and binds the member's host session, posts the
   `@name <brief>` board post, and prompts the session — brief both ways,
   atomically in this one call. The session prompt starts with a
@@ -76,11 +77,13 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   member that added the target, only; killed and unbound members are
   refused. This is the stopped-member follow-up path: post the brief to
   the board, then prompt the bound session.
-- `teamwork_swarm_model` — required `runId`, `model`; optional `name`
-  (omit = switch yourself as coordinator; the conversation and session id
-  are kept). Switching a bound member refuses while it is busy ("wait for
-  it to stop") — switch others only when waiting/stopped; an unbound
-  member's registry declaration updates only.
+- `teamwork_swarm_model` — required `runId`; `model` is required only when
+  `effort` is absent (effort-only resolves against the target's declared
+  model, else the host default); optional `name`, `effort` (omit `name` =
+  switch yourself as coordinator; the conversation and session id are
+  kept). Switching a bound member refuses while it is busy ("wait for it
+  to stop") — switch others only when waiting/stopped; an unbound member's
+  registry declaration updates only.
 - `teamwork_swarm_models` — no parameters; lists live host models
   (`providerID/id`, variants, a `default:` line). `quota_remaining` and
   `quota_resets` always render `unknown`: the host exposes no quota
