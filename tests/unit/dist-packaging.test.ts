@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 /**
  * #394: the shipped `dist/` entries must load standalone — copied ALONE
@@ -88,12 +88,13 @@ afterAll(() => {
 });
 
 describe("shipped dist entries load standalone (#394)", () => {
-  test("dist/plugin/index.js copied alone imports and registers tools", () => {
+  test("dist/plugin/index.js copied alone imports and registers the exact 19 tools with teamwork namespace + codemode:false (#406/#407)", () => {
     const script = [
       "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
       "const p = mod.default;",
-      "const names = [];",
-      "const editor = { namespace() {}, add(t) { names.push(t.name); } };",
+      "const tools = [];",
+      "const namespaceNames = [];",
+      "const editor = { namespace(ns) { namespaceNames.push(ns && ns.name); }, add(t) { tools.push({ name: t.name, namespace: t.options && t.options.namespace, codemode: t.options && t.options.codemode }); } };",
       "let cleanupType = 'none';",
       "try {",
       "  const cleanup = p.setup({ tool: { transform(fn) { fn(editor); } } });",
@@ -107,7 +108,8 @@ describe("shipped dist entries load standalone (#394)", () => {
       "  id: p.id,",
       "  setup: typeof p.setup,",
       "  cleanupType,",
-      "  toolCount: names.length,",
+      "  namespaceNames,",
+      "  tools,",
       "}));",
     ].join("\n");
     const run = runCaptured(["bun", "-e", script], {
@@ -120,13 +122,85 @@ describe("shipped dist entries load standalone (#394)", () => {
       id: string;
       setup: string;
       cleanupType: string;
-      toolCount: number;
+      namespaceNames: unknown[];
+      tools: Array<{ name: unknown; namespace: unknown; codemode: unknown }>;
     };
     expect(summary.type).toBe("object");
     expect(summary.id).toBe("opencode-teamwork");
     expect(summary.setup).toBe("function");
     expect(summary.cleanupType).toBe("function");
-    expect(summary.toolCount).toBeGreaterThan(0);
+    expect(summary.namespaceNames).toContain("teamwork");
+    // Exact inventory + registration options on the SHIPPED bundle
+    // (#407 bundle leg; the src fake-editor twin lives in
+    // tests/e2e/e2e.test.ts). A renamed/dropped tool or a codemode flip
+    // in src/plugin fails here after the beforeAll rebuild.
+    expect(summary.tools.map((tool) => tool.name)).toEqual([
+      "ping",
+      "run_create",
+      "run_list",
+      "board_post",
+      "board_read",
+      "board_wait",
+      "view_write",
+      "plan_write",
+      "swarm_add",
+      "swarm_status",
+      "swarm_kill",
+      "swarm_prompt",
+      "swarm_model",
+      "swarm_models",
+      "swarm_title",
+      "swarm_channel",
+      "monitor_wait",
+      "workflow_run",
+      "workflow_status",
+    ]);
+    for (const tool of summary.tools) {
+      expect(tool.namespace).toBe("teamwork");
+      expect(tool.codemode).toBe(false);
+    }
+  }, 60_000);
+
+  test("package.json exports.default + bin resolve to the shipped dist entries and execute (#406)", () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      exports?: Record<string, Record<string, string>>;
+      bin?: Record<string, string>;
+    };
+    const defaultRel = pkg.exports?.["."]?.["default"];
+    const binRel = pkg.bin?.["opencode-teamwork"];
+    expect(defaultRel).toBe("./dist/plugin/index.js");
+    expect(binRel).toBe("./dist/cli/index.js");
+    const resolvedPlugin = resolve(REPO_ROOT, defaultRel as string);
+    const resolvedBin = resolve(REPO_ROOT, binRel as string);
+    expect(resolvedPlugin).toBe(DIST_PLUGIN);
+    expect(resolvedBin).toBe(DIST_CLI);
+    expect(existsSync(resolvedPlugin)).toBe(true);
+    expect(existsSync(resolvedBin)).toBe(true);
+    // The bin entry keeps its bun shebang in the shipped bundle.
+    const binFirstLine = readFileSync(resolvedBin, "utf8").split("\n")[0];
+    expect(binFirstLine).toBe("#!/usr/bin/env bun");
+    // Execute the exports.default target in place (not the alone copy):
+    // a layout/import regression confined to dist/ fails here.
+    const script = [
+      "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
+      "const p = mod.default;",
+      "console.log(JSON.stringify({ id: p.id, setup: typeof p.setup }));",
+    ].join("\n");
+    const run = runCaptured(["bun", "-e", script], {
+      env: { TEAMWORK_DIST_PLUGIN: resolvedPlugin },
+    });
+    expectRunOk(run, "import exports.default dist plugin in place");
+    const lines = run.stdout.trim().split("\n");
+    expect(JSON.parse(lines[lines.length - 1] as string)).toEqual({
+      id: "opencode-teamwork",
+      setup: "function",
+    });
+    // Execute the bin target in place.
+    const version = runCaptured(["bun", resolvedBin, "--version"], {
+      env: { XDG_DATA_HOME: xdgDataHome },
+    });
+    expectRunOk(version, "exports bin --version");
+    expect(version.stdout.trim()).toBe("0.1.0");
   }, 60_000);
 
   test("dist/cli/index.js copied alone runs --help", () => {
