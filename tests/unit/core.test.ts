@@ -34,6 +34,7 @@ import {
   createChannel,
   createMemberWorkspace,
   createRun,
+  detectStall,
   doneMessage,
   getMember,
   gitCommonDirFor,
@@ -49,6 +50,7 @@ import {
   memberBySession,
   mentionsFromText,
   messagesFor,
+  nextMonitorAlert,
   pinRunHead,
   projectKeyForProjectDir,
   readBoard,
@@ -57,6 +59,7 @@ import {
   refreshMemberWorkspace,
   removeMemberWorkspace,
   resolveRunDir,
+  setWorkflowTier,
   subscribeMember,
   undeliveredFor,
   unsubscribeMember,
@@ -66,7 +69,11 @@ import {
   wakesMember,
   writePlan,
   writeView,
+  type BoardMessage,
+  type MemberModelRef,
+  type MemberRecord,
   type RunErrorCode,
+  type StallReport,
 } from "../../src/core/index.ts";
 
 const tempRoots: string[] = [];
@@ -2199,5 +2206,338 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
     expect(existsSync(join(project, ".teamwork-workspaces"))).toBe(false);
     expectCode(() => createMemberWorkspace(run.runDir, project, "ghost", "share", opts), "invalid_member");
     expectCode(() => refreshMemberWorkspace(run.runDir, "ghost", opts), "invalid_member");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3E-A (§3.5/Q7): pure stall detection + monitor alert gate (#187 #212 #245)
+// Fixtures are literal MemberRecord/BoardMessage objects: detectStall is pure
+// (no store), so names like the reserved "coordinator" are exercised as the
+// role/name the registry would never store as a member name.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3E-A detectStall (#187 #212 #245)", () => {
+  const TS = "2026-01-01T00:00:00.000Z";
+
+  function stallMember(patch: Partial<MemberRecord> & { name: string }): MemberRecord {
+    return {
+      role: "worker",
+      parentMember: null,
+      state: "waiting",
+      sessionID: null,
+      agent: null,
+      model: null,
+      workspace: { mode: "inherit" },
+      channels: [],
+      mentionsOnly: true,
+      createdSeq: 0,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: TS,
+      updatedAt: TS,
+      ...patch,
+    };
+  }
+
+  function stallPost(
+    seq: number,
+    from: string,
+    text: string,
+    mentions: string[] = [],
+    kind: BoardMessage["kind"] = "message",
+  ): BoardMessage {
+    return { seq, from, text, mentions, channel: "main", channels: [], kind };
+  }
+
+  function coordinator(patch: Partial<MemberRecord> = {}): MemberRecord {
+    return stallMember({ name: "coordinator", role: "coordinator", ...patch });
+  }
+
+  test("#187: coordinator waiting + workers waiting/stopped is STALLED (coordinator included), cause idle on an empty board", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice" }), stallMember({ name: "bob", state: "stopped" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("idle");
+    expect(report.waitingOn).toEqual(["coordinator", "alice", "bob"]);
+    expect(report.citeSeqs).toEqual([0]);
+    expect(report.sinceSeq).toBe(0);
+    expect(report.summary).toContain("idle");
+    expect(report.summary).toContain("coordinator");
+  });
+
+  test("any watcher working is not stalled; cause/waitingOn are absent and cites are empty", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice", state: "working" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(false);
+    expect(report.cause).toBeUndefined();
+    expect(report.waitingOn).toBeUndefined();
+    expect(report.citeSeqs).toEqual([]);
+    expect(report.sinceSeq).toBeNull();
+    expect(report.summary).toContain("alice is working");
+  });
+
+  test("killed members are excluded from watchers; monitor-role members are excluded even when working/only-live", () => {
+    const killedExcluded = detectStall({
+      members: [
+        coordinator(),
+        stallMember({ name: "alice", state: "killed" }),
+        stallMember({ name: "bob" }),
+        stallMember({ name: "mon", role: "monitor", state: "working" }),
+      ],
+      board: [],
+      doneSeq: null,
+    });
+    expect(killedExcluded.stalled).toBe(true);
+    expect(killedExcluded.waitingOn).toEqual(["coordinator", "bob"]);
+
+    const monitorWorkingIgnored = detectStall({
+      members: [stallMember({ name: "alice" }), stallMember({ name: "mon", role: "monitor", state: "working" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(monitorWorkingIgnored.stalled).toBe(true);
+    expect(monitorWorkingIgnored.waitingOn).toEqual(["alice"]);
+
+    const onlyMonitorLive = detectStall({
+      members: [
+        stallMember({ name: "alice", state: "killed" }),
+        stallMember({ name: "mon", role: "monitor", state: "working" }),
+      ],
+      board: [],
+      doneSeq: null,
+    });
+    expect(onlyMonitorLive.stalled).toBe(false);
+    expect(onlyMonitorLive.summary).toContain("no live non-monitor members");
+  });
+
+  test("error-state watchers still count toward a stall", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice", state: "error" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("idle");
+    expect(report.waitingOn).toEqual(["coordinator", "alice"]);
+  });
+
+  test("finished (doneSeq at head) is not stalled; a post-done head re-evaluates as new work", () => {
+    const members = [coordinator({ lastReadSeq: 2 }), stallMember({ name: "alice", lastReadSeq: 2 })];
+    const board = [
+      stallPost(1, "coordinator", "@alice task", ["alice"]),
+      stallPost(2, "alice", "@coordinator ack", ["coordinator"]),
+      stallPost(3, "coordinator", "[done] shipped", ["coordinator"], "done"),
+    ];
+    const finished = detectStall({ members, board, doneSeq: 3 });
+    expect(finished.stalled).toBe(false);
+    expect(finished.summary).toContain("finished at #3");
+
+    const reopened = detectStall({
+      members,
+      board: [...board, stallPost(4, "coordinator", "@alice follow-up task", ["alice"])],
+      doneSeq: 3,
+    });
+    expect(reopened.stalled).toBe(true);
+    expect(reopened.cause).toBe("unanswered-mention");
+    expect(reopened.waitingOn).toEqual(["alice"]);
+    expect(reopened.citeSeqs).toEqual([4]);
+    expect(reopened.sinceSeq).toBe(4);
+  });
+
+  test("unanswered-mention: @mention to a waiting watcher with no later post from them", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice do the task", ["alice"])],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("unanswered-mention");
+    expect(report.waitingOn).toEqual(["alice"]);
+    expect(report.citeSeqs).toEqual([1]);
+    expect(report.sinceSeq).toBe(1);
+    expect(report.summary).toContain("@alice");
+  });
+
+  test("unaddressed-result: newest post reaches no watcher while the coordinator's receipts lag", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice", lastReadSeq: 1 })],
+      board: [
+        stallPost(1, "coordinator", "@alice do the task", ["alice"]),
+        stallPost(2, "alice", "result ready, files changed, no mentions here"),
+      ],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("unaddressed-result");
+    expect(report.waitingOn).toEqual(["coordinator"]);
+    expect(report.citeSeqs).toEqual([2]);
+    expect(report.sinceSeq).toBe(2);
+    expect(report.summary).toContain("coordinator");
+  });
+
+  test("chain: two watchers whose latest posts each address the other, neither posted since", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 3 }), stallMember({ name: "alice" }), stallMember({ name: "bob" })],
+      board: [
+        stallPost(1, "coordinator", "@alice start", ["alice"]),
+        stallPost(2, "alice", "@bob need your part first", ["bob"]),
+        stallPost(3, "bob", "@alice waiting on your output", ["alice"]),
+      ],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("chain");
+    expect(report.waitingOn).toEqual(["alice", "bob"]);
+    expect(report.citeSeqs).toEqual([2, 3]);
+    expect(report.sinceSeq).toBe(2);
+  });
+
+  test("monitor-authored alert posts are never stall evidence (summaries stay stable across ticks)", () => {
+    const base = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice do the task", ["alice"])],
+      doneSeq: null,
+    });
+    const withAlert = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [
+        stallPost(1, "coordinator", "@alice do the task", ["alice"]),
+        stallPost(2, "monitor", "@alice [stall] stalled (unanswered-mention): @alice mentioned with no reply post #1", [
+          "alice",
+        ]),
+      ],
+      doneSeq: null,
+    });
+    expect(withAlert).toEqual(base);
+  });
+
+  test("options.now is accepted and ignored (identical report)", () => {
+    const input = {
+      members: [coordinator(), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice task", ["alice"])],
+      doneSeq: null,
+    };
+    expect(detectStall(input, { now: "2030-01-01T00:00:00.000Z" })).toEqual(detectStall(input));
+  });
+});
+
+describe("Tier 3E-A nextMonitorAlert (#212)", () => {
+  const stalled: StallReport = { stalled: true, cause: "idle", waitingOn: ["alice"], citeSeqs: [1], sinceSeq: 1, summary: "s" };
+  const notStalled: StallReport = { stalled: false, citeSeqs: [], sinceSeq: null, summary: "ok" };
+
+  test("not stalls never alerts, whatever the counters", () => {
+    expect(nextMonitorAlert({ report: notStalled, ticksSinceAlert: 99, alertsForStall: 0, changed: true })).toEqual({
+      alert: false,
+      reason: "not-stalled",
+    });
+  });
+
+  test("changed alerts immediately and beats three-ticks; ticks>=3 re-alerts otherwise", () => {
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 0, alertsForStall: 1, changed: true })).toEqual({
+      alert: true,
+      reason: "changed",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 5, alertsForStall: 1, changed: true })).toEqual({
+      alert: true,
+      reason: "changed",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 3, alertsForStall: 2, changed: false })).toEqual({
+      alert: true,
+      reason: "three-ticks",
+    });
+  });
+
+  test("below the tick threshold it waits; the 3-alert cap wins over changed and ticks", () => {
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 2, alertsForStall: 0, changed: false })).toEqual({
+      alert: false,
+      reason: "waiting-ticks",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 99, alertsForStall: 3, changed: true })).toEqual({
+      alert: false,
+      reason: "alert-cap",
+    });
+  });
+});
+
+describe("Tier 3E-A setWorkflowTier (#236 tier surface, R6)", () => {
+  test("set, overwrite, clear-one, clear-last deletes the key; loadRun round-trips", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-set" });
+    const opts = { dataDir: xdg };
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+
+    const lite: MemberModelRef = { id: "m-lite", providerID: "p1" };
+    expect(setWorkflowTier(run.runDir, "flash_lite", lite, opts)).toEqual(lite);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite });
+
+    const pro: MemberModelRef = { id: "m-pro", providerID: "p2", variant: "high" };
+    expect(setWorkflowTier(run.runDir, "pro", pro, opts)).toEqual(pro);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite, pro });
+
+    // Overwrite one tier in place.
+    const lite2: MemberModelRef = { id: "m-lite-2", providerID: "p1", variant: "low" };
+    expect(setWorkflowTier(run.runDir, "flash_lite", lite2, opts)).toEqual(lite2);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite2, pro });
+
+    // Clear one: the other survives, return is null.
+    expect(setWorkflowTier(run.runDir, "pro", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite2 });
+
+    // Clear the last: the workflowTiers key is deleted from run.json entirely.
+    expect(setWorkflowTier(run.runDir, "flash_lite", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+    const raw = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+    expect("workflowTiers" in raw).toBe(false);
+
+    // Clearing an absent tier is a null no-op (key stays absent).
+    expect(setWorkflowTier(run.runDir, "flash_lite", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+  });
+
+  test("tier shape and ref shape failures are invalid_member; nothing is written", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-bad" });
+    const opts = { dataDir: xdg };
+    const good: MemberModelRef = { id: "m", providerID: "p" };
+    for (const badTier of ["", "Flash", "1flash", "-flash", "_flash", "flash lite", "flash!"]) {
+      expectCode(() => setWorkflowTier(run.runDir, badTier, good, opts), "invalid_member");
+    }
+    const badRefs: unknown[] = [
+      { id: "", providerID: "p" },
+      { id: "m" },
+      { providerID: "p" },
+      { id: 7, providerID: "p" },
+      { id: "m", providerID: "p", variant: "" },
+      { id: "m", providerID: "p", variant: 3 },
+      "m@p",
+      42,
+      ["m"],
+    ];
+    for (const badRef of badRefs) {
+      expectCode(() => setWorkflowTier(run.runDir, "flash", badRef as MemberModelRef, opts), "invalid_member");
+    }
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+  });
+
+  test("unknown and corrupt runs propagate loadRun errors (not_found / invalid_json)", () => {
+    const { xdg, project } = makeTemp();
+    const opts = { dataDir: xdg };
+    const good: MemberModelRef = { id: "m", providerID: "p" };
+    expectCode(() => setWorkflowTier(resolveRunDir(project, "run-nope", opts), "flash", good, opts), "not_found");
+
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-corrupt" });
+    const path = join(run.runDir, "run.json");
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    parsed["workflowTiers"] = 42;
+    writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    expectCode(() => setWorkflowTier(run.runDir, "flash", good, opts), "invalid_json");
+    expectCode(() => setWorkflowTier(run.runDir, "flash", null, opts), "invalid_json");
   });
 });

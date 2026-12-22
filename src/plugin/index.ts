@@ -54,6 +54,17 @@
  * misuse is `ERROR:` content. Workflow records live only in this
  * process — status is lost on plugin unload/host restart.
  *
+ * Tier 3E-A monitor/quota/effort (§3.5/Q6/Q7, #187/#212/#213/#235/#245/#252):
+ * `monitor_wait` park-slice loop over core `detectStall` (posts at most one
+ * `[stall]` alert per `nextMonitorAlert` rules, dormant on done/no-live/
+ * quiet ticks; alert state is process-local per runId like workflow
+ * records); declared-allowance `[quota]` warnings and `[error]` outcome
+ * posts from the same slices (`MemberRecord.quotaRemaining` = operator-
+ * declared TOTAL token budget, §Q6c host quota is unknown); `effort` on
+ * `swarm_add`/`swarm_model` resolves to a verified model `variant` via the
+ * live `ctx.model.list()` roster; `board_post{kind:"done"}` wires core's
+ * structured done post end-to-end.
+ *
  * Hooks: `permission.evaluate` and `tool.execute.before` handlers are
  * registered best-effort at every registrar shape the host may expose, under
  * the host's canonical SHORT names — `permission.hook("evaluate")` and
@@ -116,6 +127,8 @@ import {
   createChannel,
   createMemberWorkspace,
   createRun,
+  detectStall,
+  doneMessage,
   getMember,
   isValidRunId,
   listMembers,
@@ -125,6 +138,7 @@ import {
   markMemberKilled,
   memberBySession,
   messagesFor,
+  nextMonitorAlert,
   readBoard,
   readBoardForMember,
   refreshMemberWorkspace,
@@ -137,9 +151,11 @@ import {
   wakesMember,
   writePlan,
   writeView,
+  type BoardMessage,
   type MemberModelRef,
   type MemberRecord,
   type MemberWorkspace,
+  type StallReport,
   type UpdateMemberPatch,
   type WorkspaceMode,
 } from "../core/index.js";
@@ -656,6 +672,245 @@ function optionalTimeoutMs(input: Record<string, unknown>): number {
     );
   }
   return value;
+}
+
+/**
+ * Tier 3E-A monitor helpers (§3.5/Q6/Q7, #187/#212/#245/#252).
+ *
+ * `monitor_wait` re-runs core `detectStall` once per park slice (≤25s
+ * slices inside one call, 250ms input-change polls between slices) and
+ * posts at most one `[stall]` alert per `nextMonitorAlert` decision.
+ * Alert/quiet/quota-warning state is process-local per runId (like the
+ * 3D2 workflow records): lost on plugin unload/host restart, and a fresh
+ * process re-alerts from scratch — documented, no persistence invented.
+ * A stall "episode" (summary + its 3-alert budget) resets when the
+ * summary changes or a slice finds the swarm not stalled.
+ *
+ * Quota semantics (§Q6c degraded design): `MemberRecord.quotaRemaining`
+ * is an operator/coordinator-DECLARED total token allowance for that
+ * member's session (core doc) — never a host-reported remaining balance
+ * (no host surface exists). Each slice, bound members with a declared
+ * allowance are metered through the guarded `session.get` seam using the
+ * 3D2 `tokenSnapshotOf` extraction (cache-excluded); cumulative tokens
+ * reaching the declared total posts one `[quota]` warning per
+ * member+allowance. A session `outcome` string containing "error" posts
+ * one `[error]` notice per member (labelled by what it is, not quota).
+ * The seam-caution get/post failures here never fail the slice: they are
+ * recorded locally and retried next slice (warned keys are only set after
+ * a post lands).
+ */
+
+/** Park slice length inside one `monitor_wait` call (§3.5: ≤55s calls, 25s slices). */
+const MONITOR_SLICE_MS = 25_000;
+/** Quiet slices in a row (with no stall) before `monitor_wait` goes dormant. */
+const MONITOR_QUIET_TICKS = 5;
+
+interface MonitorRunState {
+  ticksSinceAlert: number;
+  alertsForStall: number;
+  lastSummary: string;
+  quietStreak: number;
+  /** Warned keys: `<member>:<declaredAllowance>` for quota, `error:<member>` for error outcomes. */
+  warnedQuota: Set<string>;
+}
+
+/** Process-local monitor state by runId (lost on unload — documented above). */
+const monitorRunStates = new Map<string, MonitorRunState>();
+
+function monitorStateFor(runId: string): MonitorRunState {
+  let state = monitorRunStates.get(runId);
+  if (state === undefined) {
+    state = { ticksSinceAlert: 0, alertsForStall: 0, lastSummary: "", quietStreak: 0, warnedQuota: new Set<string>() };
+    monitorRunStates.set(runId, state);
+  }
+  return state;
+}
+
+/** Last coordinator `[done]` seq on the board (stall `doneSeq`, §3.5), or null. */
+function monitorDoneSeq(board: readonly BoardMessage[]): number | null {
+  let doneSeq: number | null = null;
+  for (const message of board) {
+    const author = message.from.trim().replace(/^@+/, "").toLowerCase();
+    if (author === "coordinator" && message.kind === "done") doneSeq = message.seq;
+  }
+  return doneSeq;
+}
+
+/** Slice-change signature: board head + every member's state/updatedAt (§3.5 poll-break rule). */
+function monitorSignature(members: readonly MemberRecord[], headSeq: number): string {
+  return JSON.stringify([headSeq, members.map((member) => [member.name, member.state, member.updatedAt])]);
+}
+
+/**
+ * Per-slice quota/error scan (see the section comment). Posts land via
+ * core `appendBoardMessage` as `monitor`; the monitor's own posts are
+ * excluded from `detectStall` evidence, so they never churn the stall
+ * summary they report on.
+ */
+async function monitorQuotaScan(
+  ctx: unknown,
+  runDir: string,
+  state: MonitorRunState,
+  members: readonly MemberRecord[],
+  headSeq: number,
+): Promise<void> {
+  const getFn = hostFn(ctx, "session", "get");
+  if (getFn === undefined) return;
+  const failures: string[] = [];
+  for (const member of members) {
+    if (member.sessionID === null || member.state === "killed") continue;
+    const declared = member.quotaRemaining;
+    const needsTokens = declared !== undefined;
+    const quotaKey = declared !== undefined ? `${member.name}:${declared}` : null;
+    const errorKey = `error:${member.name}`;
+    const mustWarnQuota = needsTokens && quotaKey !== null && !state.warnedQuota.has(quotaKey);
+    const mustWarnError = !state.warnedQuota.has(errorKey);
+    if (!mustWarnQuota && !mustWarnError) continue;
+    let rawGet: unknown;
+    try {
+      rawGet = await getFn({ sessionID: member.sessionID });
+    } catch (error) {
+      failures.push(detailText(error));
+      continue;
+    }
+    if (mustWarnQuota && quotaKey !== null && declared !== undefined) {
+      const spent = tokenSnapshotOf(isRecord(rawGet) ? safeGet(rawGet, "tokens") : undefined).total;
+      if (spent >= declared) {
+        try {
+          appendBoardMessage(runDir, {
+            from: "monitor",
+            text: `@${member.name} [quota] declared allowance ${declared} tokens reached (operator-declared; host quota unknown) #${headSeq}`,
+          });
+          state.warnedQuota.add(quotaKey);
+        } catch (error) {
+          failures.push(detailText(error));
+        }
+      }
+    }
+    if (mustWarnError) {
+      const outcome = parseSessionGet(rawGet).outcome;
+      if (outcome !== null && outcome.toLowerCase().includes("error")) {
+        try {
+          appendBoardMessage(runDir, {
+            from: "monitor",
+            text: `@${member.name} [error] session outcome=${boundedEcho(outcome)}`,
+          });
+          state.warnedQuota.add(errorKey);
+        } catch (error) {
+          failures.push(detailText(error));
+        }
+      }
+    }
+  }
+  void failures;
+}
+
+/** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
+function optionalEffort(input: Record<string, unknown>): string | undefined {
+  if (input["effort"] === undefined) return undefined;
+  return requireNonEmptyString(input, "effort").trim();
+}
+
+/** Host `ctx.model.list()` entries across the proven envelopes (bare array or `{data:[...]}`). */
+function modelListEntries(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (isRecord(raw) && Array.isArray(safeGet(raw, "data"))) return safeGet(raw, "data") as unknown[];
+  return [];
+}
+
+/** Variant ids of one `model.list()` entry: string entries or `{id}` records (mirrors `swarm_models`). */
+function variantIDsOfEntry(entry: unknown): string[] {
+  if (!isRecord(entry)) return [];
+  const variantsRaw = safeGet(entry, "variants");
+  const out: string[] = [];
+  if (Array.isArray(variantsRaw)) {
+    for (const variant of variantsRaw) {
+      if (typeof variant === "string" && variant.trim() !== "") out.push(variant);
+      else if (isRecord(variant)) {
+        const variantID = safeGet(variant, "id");
+        if (typeof variantID === "string" && variantID.trim() !== "") out.push(variantID);
+      }
+    }
+  }
+  return out;
+}
+
+/** The host default model as a ref (`ctx.model.default()`, envelope-unwrapped), or null when unresolvable. */
+async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
+  const defaultFn = hostFn(ctx, "model", "default");
+  if (defaultFn === undefined) return null;
+  let raw: unknown;
+  try {
+    raw = await defaultFn(undefined);
+  } catch {
+    return null;
+  }
+  const recordDefault =
+    isRecord(raw) && isRecord(safeGet(raw, "data")) ? (safeGet(raw, "data") as Record<string, unknown>) : raw;
+  return extractModelRef(recordDefault);
+}
+
+/**
+ * Effort → variant resolution (#235, §Q6): verifies `effort` against the
+ * LIVE `ctx.model.list()` roster for `base` (match on providerID +
+ * id/modelID) and returns `{...base, variant: effort}`. Failures are loud
+ * `InputError`s: a conflicting explicit variant, no usable model list
+ * (`cannot verify effort variant without model list`), the model missing
+ * from the roster, or the effort not among the model's listed variants
+ * (naming the effort and the available variants). No variant ids are ever
+ * hardcoded — the roster is runtime-governed (GT §5).
+ */
+async function applyEffortVariant(
+  ctx: unknown,
+  base: MemberModelRef,
+  effort: string,
+  tool: string,
+): Promise<MemberModelRef> {
+  if (base.variant !== undefined && base.variant !== effort) {
+    throw new InputError(
+      `${tool} effort conflict: model variant ${boundedEcho(base.variant)} differs from effort ${boundedEcho(effort)}; pass one or the other`,
+    );
+  }
+  const listFn = hostFn(ctx, "model", "list");
+  if (listFn === undefined) {
+    throw new InputError("cannot verify effort variant without model list: ctx.model.list is not a function");
+  }
+  let rawList: unknown;
+  try {
+    rawList = await listFn(undefined);
+  } catch (error) {
+    throw new InputError(`cannot verify effort variant without model list: ctx.model.list failed: ${detailText(error)}`);
+  }
+  const entries = modelListEntries(rawList);
+  if (entries.length === 0) {
+    throw new InputError("cannot verify effort variant without model list: ctx.model.list returned no model records");
+  }
+  const wantedID = `${base.providerID}/${base.id}`;
+  let matched: unknown;
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    const providerID = safeGet(entry, "providerID");
+    if (typeof providerID === "string" && providerID.trim() !== "" && providerID !== base.providerID) continue;
+    const entryID = safeGet(entry, "id");
+    const entryModelID = safeGet(entry, "modelID");
+    if (entryID === base.id || entryModelID === base.id || entryID === wantedID || entryModelID === wantedID) {
+      matched = entry;
+      break;
+    }
+  }
+  const modelText = `${base.providerID}/${base.id}`;
+  if (matched === undefined) {
+    throw new InputError(
+      `${tool} effort ${boundedEcho(effort)} cannot be verified for model ${modelText}: model not found in ctx.model.list`,
+    );
+  }
+  const available = variantIDsOfEntry(matched);
+  if (!available.includes(effort)) {
+    throw new InputError(
+      `${tool} effort ${boundedEcho(effort)} is not a variant of model ${modelText} (available variants: ${available.length > 0 ? available.join(",") : "none"})`,
+    );
+  }
+  return { ...base, variant: effort };
 }
 
 /**
@@ -2585,6 +2840,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           maxLength: MAX_BOARD_TEXT_BYTES,
           description: `Message text (non-empty, at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes).`,
         },
+        kind: {
+          type: "string",
+          enum: ["message", "done"],
+          description:
+            'Post kind (default "message"). "done" posts a structured completion via core doneMessage: kind "done", mentions ["coordinator"], text prefixed "[done] " when absent (#213).',
+        },
       },
       required: ["runId", "from", "text"],
       additionalProperties: false,
@@ -2593,10 +2854,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "from", "text"]);
+        assertAllowedKeys(record, ["runId", "from", "text", "kind"]);
         const runId = requireRunId(record);
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
+        const kind = optionalString(record, "kind");
+        if (kind !== undefined && kind !== "message" && kind !== "done") {
+          throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
+        }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
@@ -2605,7 +2870,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // here and nothing is appended. Unregistered authors (incl. the
         // reserved coordinator name) keep legacy behavior.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
-        const message = appendBoardMessage(runDir, { from, text });
+        // Tier 3E-A (#213): kind "done" reaches core's structured done post
+        // end-to-end (author rules above apply unchanged — identity and
+        // first-touch binding run before either append).
+        const message = appendBoardMessage(runDir, kind === "done" ? doneMessage(text, from) : { from, text });
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
@@ -2855,7 +3123,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
     input: {
       type: "object",
       properties: {
@@ -2864,6 +3132,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         brief: { type: "string", minLength: 1, description: "Brief text posted as `@name <brief>` and prompted to the new session." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
+        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
@@ -2885,7 +3154,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "workspace", "channels", "tasks", "n", "fork"]);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         const baseName = requireNonEmptyString(record, "name");
@@ -2898,6 +3167,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
         }
         const modelRef = optionalModelRef(record);
+        const effort = optionalEffort(record);
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
         const count = parseFanoutCount(record);
@@ -2958,6 +3228,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // leaves the unbound record for a resume retry (below).
         const createFn = requireHostSessionFn(ctx, "create");
         const promptFn = requireHostSessionFn(ctx, "prompt");
+        // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
+        // any member is created (a miss/conflict fails with zero side
+        // effects, like the fork preflight above). With no explicit model
+        // the host default model is the base; with neither, effort is an
+        // ERROR (never silently dropped).
+        let effectiveModelRef = modelRef;
+        if (effort !== undefined) {
+          const baseRef = modelRef ?? (await defaultModelRef(ctx));
+          if (baseRef === null) {
+            throw new InputError(
+              "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+            );
+          }
+          effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
+        }
         const callerMember = callerBoundMember(runDir, callCtx);
         const parentMember = callerMember?.name ?? "coordinator";
         const projectDir = resolveCwd(ctx);
@@ -2979,11 +3264,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 role: roleOpt ?? "worker",
                 parentMember,
                 workspace: { mode: workspaceMode },
-                ...(modelRef !== undefined ? { model: modelRef } : {}),
+                ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
                 ...(channels !== undefined ? { channels } : {}),
               });
             } catch (error) {
               throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
+            }
+          }
+          // Resume with an effort-resolved model: re-declare it so the
+          // registry matches the session about to be created (#235).
+          if (existing !== null && effort !== undefined && effectiveModelRef !== undefined) {
+            try {
+              updateMember(runDir, memberName, { model: effectiveModelRef });
+            } catch (error) {
+              throw new InputError(
+                `swarm_add effort model update failed for member ${memberName}: ${detailText(error)}`,
+              );
             }
           }
           const effectiveRole = roleOpt ?? existing?.role ?? "worker";
@@ -3002,7 +3298,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             const created = await createFn({
               agent: roleAgent,
               location: { directory: wsPath },
-              ...(modelRef !== undefined ? { model: modelRef } : {}),
+              ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
             });
             const createdID = createdSessionID(created);
             if (createdID === null) throw new Error("session.create returned no session id");
@@ -3238,25 +3534,27 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_model",
     description:
-      "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row).",
+      "Switch a member's model (Tier 3D1, §Q6): bound members switch only when not busy (session stays the same, conversation kept), then the registry declaration updates; unbound members update the registry only. The coordinator may omit name to switch its own session (no registry row). model is required unless effort is given (Tier 3E-A, #235): effort resolves to a variant verified against the live ctx.model.list() roster for the explicit model, else the target's declared model, else ctx.model.default() (coordinator self).",
     input: {
       type: "object",
       properties: {
         runId: runIdSchema(),
         name: memberSchema("Target member (default: caller-bound member, else coordinator self)."),
         model: modelSchema(),
+        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant; with no model, resolves against the target's declared model (else ctx.model.default() for coordinator self) (#235)." },
       },
-      required: ["runId", "model"],
+      required: ["runId"],
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "model"]);
+        assertAllowedKeys(record, ["runId", "name", "model", "effort"]);
         const runId = requireRunId(record);
-        if (record["model"] === undefined) throw new InputError("model is required");
-        const modelRef = validateModelRef(record["model"]);
+        const effort = optionalEffort(record);
+        const explicitRef = record["model"] === undefined ? undefined : validateModelRef(record["model"]);
+        if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
         const nameOpt = optionalString(record, "name");
         if (nameOpt !== undefined && nameOpt.trim() === "") {
           throw new InputError("name must be a non-empty string");
@@ -3272,6 +3570,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (selfSessionID === null) {
             throw new InputError("swarm_model denied: coordinator self-switch requires the caller sessionID");
           }
+          // Effort-only self-switch resolves against the host default model (#235).
+          const selfBase = explicitRef ?? (await defaultModelRef(ctx));
+          if (selfBase === null) {
+            throw new InputError(
+              "swarm_model effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+            );
+          }
+          const modelRef =
+            effort !== undefined ? await applyEffortVariant(ctx, selfBase, effort, "swarm_model") : selfBase;
           const switchFn = requireHostSessionFn(ctx, "switchModel");
           try {
             await switchFn({ sessionID: selfSessionID, model: modelRef });
@@ -3286,6 +3593,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         if (target.state === "killed") {
           throw new InputError(`swarm_model denied: member ${target.name} is killed`);
         }
+        // Effort-only switch resolves against the target's declared model,
+        // else the host default (#235); explicit model always wins.
+        const targetBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
+        if (targetBase === null) {
+          throw new InputError(
+            "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
+          );
+        }
+        const modelRef =
+          effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
         if (target.sessionID !== null) {
           const getFn = requireHostSessionFn(ctx, "get");
           let parsedGet: ParsedSessionGet;
@@ -3507,6 +3824,130 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         if (op === "subscribe") subscribeMember(runDir, targetMember, channelName);
         else unsubscribeMember(runDir, targetMember, channelName);
         return jsonResult({ op, channel: channelName, member: targetMember });
+      }),
+  });
+
+  addAndRegister({
+    name: "monitor_wait",
+    description:
+      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@<actor> [stall] …` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId (lost on plugin unload).",
+    input: {
+      type: "object",
+      properties: {
+        runId: runIdSchema(),
+        timeoutMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: BOARD_WAIT_MAX_TIMEOUT_MS,
+          description:
+            "Per-call budget in ms (0..55000, default 25000). 0 evaluates exactly one slice and returns timeout/dormant/alerted immediately. timeoutMs is a call budget, not a slice length: slices are at most 25s and break early when the board head or a member state/updatedAt changes.",
+        },
+      },
+      required: ["runId"],
+      additionalProperties: false,
+    },
+    options: { namespace: "teamwork", codemode: false },
+    execute: (input, callCtx) =>
+      guard(async () => {
+        const record = requireInputObject(input);
+        assertAllowedKeys(record, ["runId", "timeoutMs"]);
+        const runId = requireRunId(record);
+        const timeoutMs = optionalTimeoutMs(record);
+        // Authority (Tier 3E-A): posting as `monitor` is privileged — only
+        // the monitor or coordinator agent may run the tick (§3.5). The
+        // fail-closed agent check mirrors plan_write/swarm_title.
+        const agent = agentOf(callCtx).trim().toLowerCase();
+        if (agent !== "monitor" && agent !== "coordinator") {
+          throw new InputError(
+            `monitor_wait denied: monitor or coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+          );
+        }
+        const runDir = runDirFor(ctx, runId);
+        const state = monitorStateFor(runId);
+        const callDeadline = Date.now() + timeoutMs;
+        let lastReport: StallReport | null = null;
+        for (;;) {
+          // --- one slice: load, detect, dormant checks, quota scan, alert gate.
+          const members = loadMembers(runDir).members;
+          const board = readBoard(runDir, 0);
+          const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+          const doneSeq = monitorDoneSeq(board);
+          const report = detectStall({ members, board, doneSeq });
+          lastReport = report;
+          const hasLiveNonMonitor = members.some(
+            (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
+          );
+          if (!hasLiveNonMonitor) return jsonResult({ outcome: "dormant", reason: "no-live-members" });
+          if (doneSeq !== null && headSeq === doneSeq) return jsonResult({ outcome: "dormant", reason: "done" });
+          await monitorQuotaScan(ctx, runDir, state, members, headSeq);
+          if (!report.stalled) {
+            state.quietStreak += 1;
+            state.ticksSinceAlert += 1;
+            state.alertsForStall = 0;
+            state.lastSummary = "";
+            if (state.quietStreak >= MONITOR_QUIET_TICKS) {
+              return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
+            }
+          } else {
+            state.quietStreak = 0;
+            const changed = report.summary !== state.lastSummary;
+            if (changed) state.alertsForStall = 0;
+            const decision = nextMonitorAlert({
+              report,
+              ticksSinceAlert: state.ticksSinceAlert,
+              alertsForStall: state.alertsForStall,
+              changed,
+            });
+            if (decision.alert) {
+              const actor = report.waitingOn?.[0] ?? "coordinator";
+              const cites = (report.citeSeqs.length > 0 ? report.citeSeqs : [headSeq]).join(",");
+              const posted = appendBoardMessage(runDir, {
+                from: "monitor",
+                text: `@${actor} [stall] ${report.summary} #${cites}`,
+              });
+              state.alertsForStall += 1;
+              state.ticksSinceAlert = 0;
+              state.lastSummary = report.summary;
+              return jsonResult({ outcome: "alerted", report, seq: posted.seq });
+            }
+            state.ticksSinceAlert += 1;
+            state.lastSummary = report.summary;
+          }
+          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report });
+          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report });
+          // --- sleep the remainder of the slice, breaking early on input change.
+          // The change baseline is re-read after the quota scan so our own
+          // monitor posts do not masquerade as external changes.
+          const baselineBoard = readBoard(runDir, 0);
+          const baselineHead = baselineBoard.length > 0 ? (baselineBoard[baselineBoard.length - 1]?.seq ?? 0) : 0;
+          const baselineMembers = loadMembers(runDir).members;
+          const baseline = monitorSignature(baselineMembers, baselineHead);
+          const sliceDeadline = Math.min(Date.now() + MONITOR_SLICE_MS, callDeadline);
+          let aborted = false;
+          while (Date.now() < sliceDeadline) {
+            await sleepMs(Math.min(BOARD_WAIT_POLL_MS, sliceDeadline - Date.now()));
+            if (callAborted(callCtx)) {
+              aborted = true;
+              break;
+            }
+            const nowMembers = loadMembers(runDir).members;
+            const nowBoard = readBoard(runDir, 0);
+            const nowHead = nowBoard.length > 0 ? (nowBoard[nowBoard.length - 1]?.seq ?? 0) : 0;
+            if (monitorSignature(nowMembers, nowHead) !== baseline) break;
+          }
+          if (aborted) return jsonResult({ outcome: "aborted", report: lastReport });
+          if (Date.now() >= callDeadline) {
+            // Fresh report for the timeout return (no extra tick, no alert past the deadline).
+            const freshBoard = readBoard(runDir, 0);
+            const freshReport = detectStall({
+              members: loadMembers(runDir).members,
+              board: freshBoard,
+              doneSeq: monitorDoneSeq(freshBoard),
+            });
+            return jsonResult({ outcome: "timeout", report: freshReport });
+          }
+          // Slice elapsed or inputs changed: evaluate the next slice.
+        }
       }),
   });
 
