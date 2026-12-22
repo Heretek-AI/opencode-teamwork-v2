@@ -369,6 +369,57 @@ describe("containment and symlinks", () => {
     );
   });
 
+  // #404 per-layer pins: each test below is constructed so exactly ONE
+  // containment layer is the barrier (the other layers either pass by
+  // construction or are not invoked on that code path), so gutting that
+  // layer's refusal — with every other layer intact — turns exactly that
+  // test red. Sabotage-proven 2026-12-22: gutting
+  // assertNoSymlinkComponents' refusal fails only the resolveRunDir test;
+  // gutting assertTailComponentsUnsymlinked's refusal fails only the
+  // alias-key test; gutting either leaves the other test green.
+  // assertInside has no sole-barrier public path (every call site is
+  // backed by assertNoSymlinkComponents, an exact canonical compare, or
+  // by-construction-inside targets), so no public-API test can isolate
+  // it without a src test seam — see the #404 report; the conjunction
+  // tests in this describe still cover it jointly.
+  test("#404 layer: resolveRunDir refuses a symlinked store component below the base (assertNoSymlinkComponents sole barrier)", () => {
+    const { root, xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Shadow store whose `teamwork` component is a symlink to the real
+    // store's teamwork dir. resolveRunDir's only symlink layer on this
+    // path is assertNoSymlinkComponents (no tail check, no canonical
+    // exact-compare, runId is valid, target is lexically inside), so
+    // that layer alone must refuse.
+    const shadowXdg = join(root, "shadow-xdg");
+    mkdirSync(join(shadowXdg, "opencode"), { recursive: true });
+    symlinkSync(join(xdg, "opencode", "teamwork"), join(shadowXdg, "opencode", "teamwork"), "dir");
+    expectCode(() => resolveRunDir(project, "run-1", { dataDir: shadowXdg }), "symlink");
+    // Control: the same run resolves under the real (unlinked) store.
+    expect(resolveRunDir(project, "run-1", { dataDir: xdg })).toBe(run.runDir);
+  });
+
+  test("#404 layer: a symlinked projectKey alias is refused (assertTailComponentsUnsymlinked sole barrier)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Alias key segment -> symlink to the real key dir. The canonical
+    // path is the genuine run dir (exact compare passes) and its
+    // components are all real dirs (assertNoSymlinkComponents passes);
+    // the final component is a real directory (the run-dir check
+    // passes). Only the lexical tail walk sees the symlinked
+    // intermediate `alias-key` component.
+    const keyDir = dirname(run.runDir);
+    const aliasKey = join(dirname(keyDir), "alias-key");
+    symlinkSync(keyDir, aliasKey, "dir");
+    const aliasRunDir = join(aliasKey, "run-1");
+    expectCode(() => loadRun(aliasRunDir, { dataDir: xdg }), "symlink");
+    expectCode(
+      () => appendBoardMessage(aliasRunDir, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
+      "symlink",
+    );
+    // Control: the genuine run dir loads fine.
+    expect(loadRun(run.runDir, { dataDir: xdg }).runId).toBe("run-1");
+  });
+
   test("symlinked run entries are refused and skipped, never followed", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
