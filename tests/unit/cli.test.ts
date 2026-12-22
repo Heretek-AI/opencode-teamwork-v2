@@ -1,17 +1,30 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  defaultVersionProbe,
   doctorLines,
   incompleteMembers,
   main,
   normalizeBoardMessages,
+  normalizeProbeResult,
+  PACKAGE_VERSION,
   parseExperimentalConfig,
   wakesCliMember,
   type CliIO,
   type CoreSeam,
   type DoctorInfo,
+  type VersionProbeResult,
 } from "../../src/cli/index.ts";
 import { messagesFor, type BoardMessage } from "../../src/core/index.ts";
 
@@ -420,7 +433,8 @@ describe("status incomplete derivation (#112)", () => {
       },
     };
     const parsed = captureIO({ core });
-    expect(await main(["status"], parsed.io)).toBe(0);
+    // #156: an unreadable per-run board is unhealthy status -> exit 1 (was 0).
+    expect(await main(["status"], parsed.io)).toBe(1);
     expect(parsed.out[0]).toContain("run-bad");
     expect(parsed.out[0]).toContain("incomplete=unknown");
     expect(parsed.out[1]).toContain("incomplete=parser");
@@ -439,5 +453,483 @@ describe("status incomplete derivation (#112)", () => {
     const parsed = captureIO({ core });
     expect(await main(["status"], parsed.io)).toBe(0);
     expect(parsed.out[0]).toContain("incomplete=parser");
+  });
+});
+
+// ---- Tier 1E: doctor probe/config/plugin, deleted cwd, flags, help/version ----
+
+function writeProbeScript(dir: string, name: string, body: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function missingConfigPath(): string {
+  return join(mkdtempSync(join(tmpdir(), "tw-doctor-")), "opencode.json");
+}
+
+describe("version probe discriminated states (#143/#151/#152)", () => {
+  test("normalizeProbeResult maps legacy strings and discriminated objects", () => {
+    expect(normalizeProbeResult("opencode v2.6.6")).toEqual({ status: "ok", version: "opencode v2.6.6" });
+    expect(normalizeProbeResult("not found")).toEqual({ status: "not_found" });
+    expect(normalizeProbeResult("totally not a version")).toEqual({
+      status: "unparsed",
+      output: "totally not a version",
+    });
+    expect(normalizeProbeResult({ status: "timeout" })).toEqual({ status: "timeout" });
+  });
+
+  test("real spawnSync probe: ENOENT, ok, failed-with-output, garbage, signal, SIGTERM-ignoring timeout", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    expect(defaultVersionProbe(join(dir, "no-such-binary"), ["--version"])).toEqual({ status: "not_found" });
+
+    const okBin = writeProbeScript(dir, "oc-ok", "#!/bin/sh\necho 'opencode v2.6.6'\n");
+    expect(defaultVersionProbe(okBin, ["--version"])).toEqual({ status: "ok", version: "opencode v2.6.6" });
+
+    // #143: non-zero exit must NOT parse as ok even when stdout printed a version.
+    const failBin = writeProbeScript(
+      dir,
+      "oc-fail",
+      "#!/bin/sh\necho 9.9.9\necho '429 rate limit exceeded' >&2\nexit 42\n",
+    );
+    const failed = defaultVersionProbe(failBin, ["--version"]);
+    expect(failed.status).toBe("failed");
+    if (failed.status === "failed") {
+      expect(failed.exitCode).toBe(42);
+      expect(failed.stderrFirstLine).toContain("429");
+    }
+
+    const garbageBin = writeProbeScript(dir, "oc-garbage", "#!/bin/sh\necho 'totally not a version'\n");
+    expect(defaultVersionProbe(garbageBin, ["--version"])).toEqual({
+      status: "unparsed",
+      output: "totally not a version",
+    });
+
+    const killBin = writeProbeScript(dir, "oc-kill", "#!/bin/sh\nkill -9 $$\n");
+    expect(defaultVersionProbe(killBin, ["--version"])).toEqual({ status: "signal", signal: "SIGKILL" });
+
+    // #152: SIGTERM-ignoring child must still stop at the timeout (SIGKILL).
+    const ignBin = writeProbeScript(dir, "oc-ignore-term", "#!/bin/sh\ntrap '' TERM\necho starting\nsleep 30\n");
+    const started = Date.now();
+    expect(defaultVersionProbe(ignBin, ["--version"], 300)).toEqual({ status: "timeout" });
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test("doctor lines distinguish all probe states and still exit 0", async () => {
+    const cases: Array<{ probe: VersionProbeResult; line: string; warn: string }> = [
+      { probe: { status: "ok", version: "2.6.6" }, line: "opencode: 2.6.6", warn: "" },
+      { probe: { status: "not_found" }, line: "opencode: not found", warn: "WARN: opencode not found" },
+      {
+        probe: { status: "failed", exitCode: 42, stderrFirstLine: "429 rate limit exceeded" },
+        line: "opencode: failed exit=42: 429 rate limit exceeded",
+        warn: "WARN: opencode --version failed (exit 42: 429 rate limit exceeded",
+      },
+      {
+        probe: { status: "timeout" },
+        line: "opencode: timeout (version probe exceeded its time budget)",
+        warn: "WARN: opencode --version timed out",
+      },
+      {
+        probe: { status: "signal", signal: "SIGKILL" },
+        line: "opencode: terminated by signal SIGKILL",
+        warn: "WARN: opencode --version terminated by signal SIGKILL",
+      },
+      {
+        probe: { status: "unparsed", output: "hello world" },
+        line: "opencode: unparsed version output: hello world",
+        warn: "WARN: opencode --version output is not a recognizable version: hello world",
+      },
+    ];
+    for (const c of cases) {
+      const { io, out } = captureIO({
+        probeVersion: () => c.probe,
+        configPath: missingConfigPath(),
+        pluginPath: PLUGIN_PATH,
+      });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(out[0]).toBe(c.line);
+      if (c.warn !== "") expect(out.some((l) => l.startsWith(c.warn))).toBe(true);
+      else
+        expect(
+          out.some((l) => l.startsWith("WARN: opencode not found") || l.startsWith("WARN: opencode --version")),
+        ).toBe(false);
+    }
+  });
+
+  test("injected probe throwing a non-ENOENT error surfaces as failed, not 'not found'", async () => {
+    const { io, out } = captureIO({
+      probeVersion: () => {
+        throw new Error("429 quota exceeded");
+      },
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out[0]).toContain("failed");
+    expect(out.some((l) => l.includes("429 quota exceeded"))).toBe(true);
+  });
+});
+
+describe("doctor config checks (#141)", () => {
+  test("corrupt global config WARNs loudly (parse error)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "{not json");
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("config error:"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("wrong-shaped (non-object) config WARNs as not-an-object", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "[1,2,3]");
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.includes("config root is not an object"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("wrong experimental values WARN with the expected README values", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: false, subagent_depth: 99 } }));
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("WARN: experimental.todo is false"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: experimental.subagent_depth is 99"))).toBe(true);
+  });
+
+  test("project-level opencode.json is honored when the global config is absent", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("project config:") && l.includes("(found)"))).toBe(true);
+    expect(out).toContain("experimental.todo: true");
+    expect(out).toContain("experimental.subagent_depth: 2");
+    expect(out.some((l) => l.startsWith("WARN: opencode config not found"))).toBe(false);
+    expect(out.some((l) => l.startsWith("WARN: experimental"))).toBe(false);
+  });
+
+  test("corrupt project config WARNs even when the global config parses", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    writeFileSync(join(projectDir, "opencode.json"), "{broken");
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("project config error:"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: project opencode config error at"))).toBe(true);
+  });
+});
+
+describe("doctor plugin check (#142)", () => {
+  test("empty plugin file and plugin directory are invalid, not '(found)'", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-plugin-"));
+    const emptyPath = join(dir, "teamwork.js");
+    writeFileSync(emptyPath, "");
+    const emptyRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: emptyPath,
+    });
+    expect(await main(["doctor"], emptyRun.io)).toBe(0);
+    expect(emptyRun.out.some((l) => l.startsWith("plugin:") && l.includes("(invalid: empty file)"))).toBe(true);
+    expect(emptyRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    const dirRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: dir,
+    });
+    expect(await main(["doctor"], dirRun.io)).toBe(0);
+    expect(dirRun.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
+  });
+
+  test("default search covers project .opencode/plugins and the global plugins dir, reporting both", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    const projectPlugin = join(projectDir, ".opencode", "plugins", "teamwork.js");
+    mkdirSync(join(projectDir, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(projectPlugin, "export default {};\n");
+    const globalConfig = missingConfigPath();
+    const globalPlugin = join(join(globalConfig, ".."), "plugins", "teamwork.js");
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: globalConfig,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("plugin:") && l.includes(projectPlugin) && l.includes("(found)"))).toBe(true);
+    const searched = out.find((l) => l.startsWith("plugin searched:"));
+    expect(searched).toContain(projectPlugin);
+    expect(searched).toContain(globalPlugin);
+  });
+
+  test("no plugin anywhere WARNs and lists the searched locations", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    const globalConfig = missingConfigPath();
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: globalConfig,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+    expect(out.some((l) => l.includes(".opencode") && l.includes("teamwork.js"))).toBe(true);
+  });
+});
+
+describe("doctor with a deleted cwd (#145)", () => {
+  test("main(['doctor']) exits 0 with a WARN and no throw when cwd is deleted", async () => {
+    const originalCwd = process.cwd();
+    const doomed = mkdtempSync(join(tmpdir(), "tw-gone-"));
+    const { io, out } = captureIO({
+      probeVersion: () => ({ status: "ok", version: "2.6.6" }) as VersionProbeResult,
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+    });
+    try {
+      process.chdir(doomed);
+      rmSync(doomed, { recursive: true, force: true });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(out.some((l) => l.startsWith("WARN: cannot determine current working directory"))).toBe(true);
+      expect(out.some((l) => l.startsWith("experimental.todo:"))).toBe(true);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+});
+
+describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () => {
+  function detailedCore(options: {
+    runs: unknown[];
+    corrupt?: unknown[];
+    boards?: Record<string, unknown>;
+    lock?: unknown;
+  }): CoreSeam {
+    return {
+      createRun: () => ({}),
+      listRuns: () => options.runs,
+      listRunsDetailed: () => ({ runs: options.runs, corrupt: options.corrupt ?? [] }),
+      boardLockStatus: () => options.lock ?? { state: "none", lockPath: "", ownerPid: null },
+      readBoard: (runId) => {
+        const board = options.boards?.[runId];
+        if (board === "throw") throw new Error("invalid JSON on board line 1");
+        return board ?? [];
+      },
+    };
+  }
+
+  test("corrupt entries print code+error, valid runs still print, exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core = detailedCore({
+      runs: [{ runId: "run-good1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      corrupt: [
+        { runDir: "/x/run-corrupt1", runId: "run-corrupt1", code: "invalid_json", error: "invalid JSON in run.json" },
+      ],
+      boards: { "run-good1": [] },
+    });
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-corrupt1") && l.includes("corrupt") && l.includes("code=invalid_json") && l.includes("invalid JSON in run.json"))).toBe(true);
+    expect(out.some((l) => l.startsWith("run-good1"))).toBe(true);
+  });
+
+  test("missing board.jsonl reports messages=missing (not 0) with a WARN and exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-")); // no board.jsonl written
+    const core = detailedCore({
+      runs: [{ runId: "run-gone1", createdAt: "2026-12-21T00:00:00.000Z", messages: [], runDir }],
+      boards: { "run-gone1": [] }, // legacy core returns [] for ENOENT; CLI must still flag it
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-gone1") && l.includes("messages=missing"))).toBe(true);
+    expect(out.some((l) => l.includes("messages=0"))).toBe(false);
+    expect(err.some((l) => l.startsWith("WARN: board.jsonl missing for run-gone1"))).toBe(true);
+  });
+
+  test("unreadable board reports messages=unknown and exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "NOTJSON\n");
+    const core = detailedCore({
+      runs: [{ runId: "run-bad1", createdAt: "2026-12-21T00:00:00.000Z", messages: 1, runDir }],
+      boards: { "run-bad1": "throw" },
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-bad1") && l.includes("messages=unknown") && l.includes("incomplete=unknown"))).toBe(true);
+    expect(err.some((l) => l.includes("cannot read board for run-bad1"))).toBe(true);
+  });
+
+  test("stale board lock prints a status line with recovery hint and exit 1; live lock is quiet exit 0", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const lockPath = join(runDir, "board.jsonl.lock");
+    const stale = detailedCore({
+      runs: [{ runId: "run-lock1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-lock1": [] },
+      lock: { state: "stale", lockPath, ownerPid: 424242 },
+    });
+    const s1 = captureIO({ core: stale });
+    expect(await main(["status"], s1.io)).toBe(1);
+    expect(s1.out.some((l) => l.includes("run-lock1") && l.includes("board lock stale") && l.includes(lockPath) && l.includes("ownerPid=424242") && l.includes("recovery:"))).toBe(true);
+
+    const live = detailedCore({
+      runs: [{ runId: "run-lock1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-lock1": [] },
+      lock: { state: "live", lockPath, ownerPid: 424242 },
+    });
+    const s2 = captureIO({ core: live });
+    expect(await main(["status"], s2.io)).toBe(0);
+    expect(s2.out.some((l) => l.includes("board lock stale"))).toBe(false);
+  });
+
+  test("symlink-broken corrupt entry does not break the remaining listing", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core = detailedCore({
+      runs: [{ runId: "run-good1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      corrupt: [
+        { runDir: "/x/run-symlink1", runId: "run-symlink1", code: "symlink", error: "refusing symlinked run.json" },
+      ],
+      boards: { "run-good1": [] },
+    });
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.startsWith("run-good1"))).toBe(true);
+    expect(out.some((l) => l.includes("run-symlink1") && l.includes("code=symlink"))).toBe(true);
+  });
+
+  test("empty detailed listing still prints 'no runs' exit 0; nonexistent --project is an error", async () => {
+    const empty = captureIO({ core: detailedCore({ runs: [] }) });
+    expect(await main(["status"], empty.io)).toBe(0);
+    expect(empty.out).toEqual(["no runs"]);
+
+    const missingDir = join(mkdtempSync(join(tmpdir(), "tw-proj-")), "nope-proj");
+    const bad = captureIO({ core: detailedCore({ runs: [] }) });
+    expect(await main(["status", "--project", missingDir], bad.io)).toBe(1);
+    expect(bad.err.some((l) => l.startsWith("ERROR: project dir does not exist:"))).toBe(true);
+    expect(bad.out).toEqual([]);
+  });
+});
+
+describe("status against the real core store (post-1A contract)", () => {
+  test("corrupt run.json, missing board and symlinked run.json surface without hiding valid runs", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const runIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const created = captureIO({ env, projectDir: xdg });
+      expect(await main(["run", "create", `goal ${i}`], created.io)).toBe(0);
+      runIds.push((created.out.find((l) => l.startsWith("runId: ")) as string).slice("runId: ".length).trim());
+    }
+    const storeRoot = join(xdg, "opencode", "teamwork");
+    const keyName = readdirSync(storeRoot)[0];
+    if (typeof keyName !== "string") throw new Error("expected one project store key dir");
+    const keyDir = join(storeRoot, keyName);
+    const dirOf = (runId: string): string => join(keyDir, runId);
+    writeFileSync(join(dirOf(runIds[0] as string), "run.json"), "{broken");
+    rmSync(join(dirOf(runIds[1] as string), "board.jsonl"));
+    rmSync(join(dirOf(runIds[2] as string), "run.json"));
+    symlinkSync(join(xdg, "no-such-target"), join(dirOf(runIds[2] as string), "run.json"));
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+    const joined = status.out.join("\n");
+    expect(joined).toContain(runIds[0] as string);
+    expect(joined).toContain("code=");
+    expect(joined).toContain(runIds[1] as string);
+    expect(joined).toContain("messages=missing");
+  });
+});
+
+describe("strict flag parsing (#146)", () => {
+  const badArgv: string[][] = [
+    ["board", "run-fake", "--since="],
+    ["board", "run-fake", "--since", ""],
+    ["board", "run-fake", "--since", "1e2"],
+    ["board", "run-fake", "--since", "0x1"],
+    ["board", "run-fake", "--since", "-1"],
+    ["board", "run-fake", "--since", "1.5"],
+    ["board", "run-fake", "--since", "01"],
+    ["board", "run-fake", "--since"],
+    ["board", "run-fake", "--member", " "],
+    ["board", "run-fake", "--member="],
+    ["board", "run-fake", "--member"],
+    ["board", "run-fake", "--since", "0", "--since", "1"],
+    ["board", "run-fake", "--member", "alice", "--member", "bob"],
+    ["board", "run-fake", "--project", "/tmp/x", "--project", "/tmp/y"],
+    ["board", "run-fake", "--bogus"],
+    ["status", "--project="],
+    ["status", "--project"],
+    ["status", "--project", "--since"],
+    ["run", "create", "--project", "--since", "goal"],
+    ["run", "create", "goal", "--project="],
+  ];
+
+  test("malformed/duplicate flags are ERROR + usage exit 2", async () => {
+    for (const argv of badArgv) {
+      const { io, out, err } = captureIO({ core: fakeCore().core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err[0]).toStartWith("ERROR:");
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("canonical decimal --since and non-blank --member still work", async () => {
+    const fake = fakeCore();
+    expect(await main(["run", "create", "goal"], captureIO({ core: fake.core }).io)).toBe(0);
+    const zero = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since", "0"], zero.io)).toBe(0);
+    expect(zero.out).toHaveLength(3);
+    const ten = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since=10"], ten.io)).toBe(0);
+    expect(ten.out).toEqual([]);
+  });
+});
+
+describe("--help / --version (#148 cli part)", () => {
+  test("--help/-h/help and per-command --help print usage to stdout exit 0", async () => {
+    const argvs: string[][] = [
+      ["--help"],
+      ["-h"],
+      ["help"],
+      ["doctor", "--help"],
+      ["status", "--help"],
+      ["board", "--help"],
+      ["run", "--help"],
+    ];
+    for (const argv of argvs) {
+      const { io, out, err } = captureIO({});
+      expect(await main(argv, io)).toBe(0);
+      expect(err).toEqual([]);
+      expect(out[0]).toStartWith("Usage:");
+      expect(out.some((l) => l === "Commands:")).toBe(true);
+      expect(out.some((l) => l.includes("--version"))).toBe(true);
+    }
+  });
+
+  test("--version prints the package.json version", async () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(PACKAGE_VERSION).toBe(pkg.version);
+    const { io, out, err } = captureIO({});
+    expect(await main(["--version"], io)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out).toEqual([pkg.version]);
   });
 });
