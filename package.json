@@ -43,10 +43,11 @@
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint.mjs",
     "build": "node scripts/build.mjs",
+    "prepare": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
-    "check": "bun run typecheck && bun run lint && bun run test:unit"
+    "check": "bun run typecheck && bun run lint && bun run test:unit && bun run build"
   },
   "dependencies": {},
   "devDependencies": {
