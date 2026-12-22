@@ -1050,6 +1050,35 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
     });
   });
+
+  // #286: on tool.execute.before the host hands handlers a copy and
+  // copies back only tool/input (binary-proven, GROUND_TRUTH §9/B1), so
+  // effect/denied read-back on the copy is false confidence. The deny
+  // must be loud-unverified on that surface; permission.evaluate keeps
+  // the read-back-verified path (host passes the original object there).
+  test("#286: tool.execute.before deny is unverified-by-construction; permission.evaluate stays read-back verified", () => {
+    const { ctx } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const permission = cleanup.hooks["permission.evaluate"];
+    const before = cleanup.hooks["tool.execute.before"];
+    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+
+    const beforeLines = captureWarnLines(() => {
+      before({ tool: "teamwork_board_post", agent: "narrator" });
+    });
+    expect(beforeLines.join("\n")).toContain("[teamwork] WARN: tool.execute.before deny unverified");
+    expect(beforeLines.join("\n")).toContain("discards effect/denied");
+
+    const permissionLines = captureWarnLines(() => {
+      permission({ agent: "narrator", action: "shell" });
+    });
+    expect(permissionLines.join("\n")).not.toContain("tool.execute.before deny unverified");
+    expect(permissionLines.join("\n")).not.toContain("deny not applied");
+
+    const notes = cleanup().join("\n");
+    expect(notes).toContain("deny marked unverified");
+    expect(notes).toContain("deny marked: permission shell denied");
+  });
 });
 
 // Tier 1C regression suites (#168/#169/#243). Each test below fails on the

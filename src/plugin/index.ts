@@ -74,8 +74,11 @@
  * isolated so one registrar failure cannot break `setup` (but is loud via
  * the guarded `[teamwork] WARN` signal, #169). The returned `hooks` record
  * keeps the long-name keys for compatibility. Deny here mutates
- * (`effect: "deny"` / `denied: true`) the event object, read back to verify
- * it took effect — see `markDenied`. Live-host verdict (2026-12-22 Tier B1
+ * (`effect: "deny"` / `denied: true`) the event object; read-back
+ * verifies it only on `permission.evaluate` — on
+ * `tool.execute.before` the host discards both fields (copy-back is
+ * tool/input only), so that deny is loud-unverified by construction
+ * (#286) — see `markDenied`. Live-host verdict (2026-12-22 Tier B1
  * probe, GROUND_TRUTH §9, v2.6.6): the `permission.evaluate` mutation IS
  * honoured (narrator shell permission-rejected under allow-all
  * frontmatter; worker-identity control executed), but the
@@ -3193,24 +3196,38 @@ function eventIsNarrator(event: unknown): boolean {
 }
 
 /**
- * Mutate `effect`/`denied` on the event when the host object allows it,
- * then READ BACK to verify the mutation actually took effect (#169). On
- * frozen/non-extensible events or silent set failures the deny is loud
- * (`[teamwork] WARN` through the guarded signal) instead of silently
- * allowing execution. Never throws into the host (#150/#163).
+ * Mutate `effect`/`denied` on the event when the host object allows it.
+ * The two hook surfaces differ fundamentally (#286, binary-proven on
+ * v2.6.6/v2.6.7 copy-back analysis + the Tier B1 live probe,
+ * GROUND_TRUTH §9):
  *
- * Live-host verdict (2026-12-22 Tier B1 probe, GROUND_TRUTH §9, opencode
- * v2.6.6): the `permission.evaluate` mutation IS honoured — a narrator
- * shell attempt under allow-all frontmatter was permission-rejected after
- * this mutation read back, while a worker-identity control executed. The
- * `tool.execute.before` mutation was observed NOT blocking in the same
- * probe (the custom tool body still ran and its own gate denied) —
- * enforcement on that surface rests on the tool-body checks of
- * teamwork-owned tools, not this mutation. The loud signal below covers
- * the not-applied case on either
- * surface.
+ * - `permission.evaluate`: the host passes the ORIGINAL event object
+ *   and its evaluator reads back `effect`. The mutation is honoured
+ *   (narrator shell attempt under allow-all frontmatter was
+ *   permission-rejected; worker control executed), so READ BACK here
+ *   verifies the mutation took effect (#169). On
+ *   frozen/non-extensible events or silent set failures the deny is
+ *   loud (`[teamwork] WARN` through the guarded signal) instead of
+ *   silently allowing execution.
+ * - `tool.execute.before`: the host hands handlers a COPY and copies
+ *   back only `tool`/`input`; `effect`/`denied` are discarded and the
+ *   consumer reads only `tool`/`input`. Read-back on the copy therefore
+ *   proves NOTHING on this surface (#286 false confidence) — the deny
+ *   is unverified-by-construction here: it is still marked (defence in
+ *   depth for any host that does honour it) but always emitted as a
+ *   loud unverified WARN, and enforcement rests on the deterministic tool-body
+ *   gates of teamwork-owned tools, never on this mutation. No wording
+ *   in this file may claim execute.before enforcement.
+ *
+ * Never throws into the host (#150/#163).
  */
-function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?: unknown): void {
+function markDenied(
+  event: HookEvent,
+  notes: string[],
+  reason: string,
+  hostCtx: unknown,
+  surface: "permission.evaluate" | "tool.execute.before",
+): void {
   const loudNotApplied = (detail: string): void => {
     loudSignal(
       hostCtx,
@@ -3229,6 +3246,15 @@ function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?:
     if (safeGet(event, "effect") !== "deny" || safeGet(event, "denied") !== true) {
       notes.push(`deny not applied (mutation unverified): ${reason}`);
       loudNotApplied("mutation unverified");
+      return;
+    }
+    if (surface === "tool.execute.before") {
+      notes.push(`deny marked unverified (tool.execute.before host discards effect/denied): ${reason}`);
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: tool.execute.before deny unverified (host discards effect/denied, copies back only tool/input): ${reason} — this denial may not block execution; enforcement rests on tool-body gates of teamwork-owned tools (GROUND_TRUTH §9 Tier B1, #286)`,
+      );
       return;
     }
     notes.push(`deny marked: ${reason}`);
@@ -5206,13 +5232,13 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       // bash/shell.execute/tool-field shell variants must not slip past.
       const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
-        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx);
+        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
       }
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
       const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
       if (spawnAction && isSwarmSubagentRoleAgent(event)) {
-        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx);
+        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx, "permission.evaluate");
       } else if (spawnAction) {
         // #243-residual (3D1): a session this process bound to a member
         // must not spawn regardless of its agent name (e.g. `general`).
@@ -5224,6 +5250,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
             hostCtx,
+            "permission.evaluate",
           );
         }
       }
@@ -5245,10 +5272,10 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       // actions may not be permission-checked by the host. All other
       // agents keep their existing rules (no general role table here).
       if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
-        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       if (isBoardWaitTool(toolName) && eventIsNarrator(event)) {
-        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
         markDenied(
@@ -5256,10 +5283,11 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
           notes,
           `view_write requires narrator/coordinator (agent: ${display})`,
           hostCtx,
+          "tool.execute.before",
         );
       }
       if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
-        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       // Swarm subagent-role agents must not spawn subagents (#243).
       if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(event)) {
@@ -5268,6 +5296,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
           notes,
           `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
           hostCtx,
+          "tool.execute.before",
         );
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
@@ -5278,6 +5307,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
             hostCtx,
+            "tool.execute.before",
           );
         }
       }
