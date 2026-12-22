@@ -88,6 +88,13 @@ your dispatch — you do not create the run.
   changes or after 3 more ticks, capped at three alerts per stall
   episode. Never post a manual alert duplicating the tool's — normal
   progress is silence, not alerts.
+- **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
+  `monitor_wait` quota/error scan posts `@<member> [quota] declared
+  allowance … reached (operator-declared; host quota unknown)` directly
+  to the affected member when its cumulative spend reaches the total
+  allowance the coordinator declared at spawn (`quotaRemaining`), and
+  `@<member> [error] session outcome=…` when its host session outcome
+  contains an error. You neither author nor relay those.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
   and report the reason once if asked: the coordinator posted a structured
   done — `from="coordinator"` with `kind:"done"` at the board head (job
@@ -105,6 +112,8 @@ your dispatch — you do not create the run.
 ## Hard rules
 
 - Alerts go to `@coordinator` only — never `@all`, never briefs to workers.
+  (Your stall alerts only; the tool's own `@member [quota]`/`[error]`
+  scan posts go to that member — see above.)
 - Never edit product files, never write `view.json`/`plan.json`, never
   restart or kill workers. Detection and reporting are your whole job.
 - Base every judgment on the registry + board (`#seq` evidence), never on

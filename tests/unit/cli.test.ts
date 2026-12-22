@@ -1881,6 +1881,21 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "coordinator.md must document narrator refresh via swarm_prompt (#384)",
     ).toBe(true);
   });
+
+  test("#383: [quota]/[error] monitor posts and the quotaRemaining setter are in the prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(coordinator.includes("quotaRemaining"), "coordinator.md must expose the swarm_add quotaRemaining setter (#383)").toBe(true);
+    expect(coordinator.includes("[quota]")).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("[quota]"), "monitor.md must document tool [quota] posts (#383)").toBe(true);
+    expect(monitor.includes("[error]"), "monitor.md must document tool [error] posts (#383)").toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("[quota]"), "worker.md must give [quota] triage (#383)").toBe(true);
+    expect(worker.includes("[error]"), "worker.md must give [error] triage (#383)").toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

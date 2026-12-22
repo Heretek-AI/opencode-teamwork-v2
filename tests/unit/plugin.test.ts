@@ -2235,6 +2235,27 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(modelsError).toContain("host model API unavailable");
   });
 
+  test("#383: swarm_add quotaRemaining setter declares the member allowance the monitor scans", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-quota-setter" });
+    const prop = toolByName(captured.tools, "swarm_add").input.properties["quotaRemaining"];
+    expect(prop?.type).toBe("number");
+    expect(prop?.minimum).toBe(0);
+    // Invalid values fail loud before any member is created.
+    for (const bad of [-1, "later", Number.NaN]) {
+      expectError(
+        await toolByName(captured.tools, "swarm_add").execute(
+          { runId: handle.runId, name: "alpha", brief: "do alpha", quotaRemaining: bad },
+          coordCtx,
+        ),
+      );
+    }
+    expect(listMembers(handle.runDir).map((m) => m.name)).toEqual(["coordinator"]);
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 12345 });
+    const alpha = listMembers(handle.runDir).find((m) => m.name === "alpha");
+    expect(alpha?.quotaRemaining).toBe(12345);
+  });
+
   test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-add" });

@@ -3823,6 +3823,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Operator-declared TOTAL token allowance for the member session (#383): monitor_wait posts `@member [quota]` when cumulative spend reaches it. Not host quota (no host surface exists)." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
@@ -3842,7 +3843,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
@@ -3861,6 +3862,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const effort = optionalEffort(record);
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
+        // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
+        // mirror), validated before any member is created.
+        let quotaRemaining: number | undefined;
+        if (record["quotaRemaining"] !== undefined) {
+          const quotaRaw = record["quotaRemaining"];
+          if (typeof quotaRaw !== "number" || !Number.isFinite(quotaRaw) || quotaRaw < 0) {
+            throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(quotaRaw)}`);
+          }
+          quotaRemaining = quotaRaw;
+        }
         const count = parseFanoutCount(record);
         const memberNames: string[] = [];
         for (let i = 1; i <= count; i += 1) {
@@ -3996,9 +4007,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 workspace: { mode: workspaceMode },
                 ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
                 ...(channels !== undefined ? { channels } : {}),
+                ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
               });
             } catch (error) {
               throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
+            }
+          }
+          // Resume declaring an allowance: set it on the unbound record
+          // before bind (#383), mirroring the effort-model re-declare.
+          if (existing !== null && quotaRemaining !== undefined) {
+            try {
+              updateMember(runDir, memberName, { quotaRemaining });
+            } catch (error) {
+              throw new InputError(
+                `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+              );
             }
           }
           // Resume with an effort-resolved model: re-declare it so the

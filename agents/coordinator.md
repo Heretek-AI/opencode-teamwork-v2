@@ -42,7 +42,11 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   `teamwork_swarm_models`, never hardcoded), `workspace` (`inherit` default
   = project dir for readers/verifiers, `share` = own git-worktree copy for
   concurrent authors, `branch` = fully isolated clone), `channels`
-  (explicit subscriptions; `main` is implicit), `tasks`/`n` (fan-out 1–16,
+  (explicit subscriptions; `main` is implicit), `quotaRemaining`
+  (operator-declared TOTAL token allowance per member session — the
+  monitor posts `@member [quota]` when cumulative spend reaches it; not
+  host quota, and never a measured remaining balance), `tasks`/`n`
+  (fan-out 1–16,
   names become `name-1`..`name-n`), `fork` (context-injection fallback:
   source session's recent context is prepended to the prompt). It creates
   the workspace, opens and binds the member's host session, posts the
@@ -298,6 +302,10 @@ instead (`opencode run --session <id>`).
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a
   board post alone never wakes a stopped session.
-- Declared allowances and `[quota]` posts are operator numbers you set,
-  not host quota (the host has no quota surface; `teamwork_swarm_models`
-  renders `unknown`). Never present them to the user as measured quota.
+- Declared allowances and `[quota]` posts are operator numbers you set
+  via `quotaRemaining` on `teamwork_swarm_add`, not host quota (the host
+  has no quota surface; `teamwork_swarm_models` renders `unknown`). The
+  monitor posts `@member [quota]` when that member's cumulative spend
+  reaches its declared total, and `@member [error]` when its host
+  session outcome contains an error. Never present them to the user as
+  measured quota.

@@ -139,6 +139,18 @@ summaries.
    at spawn (`teamwork_swarm_add` model/variant) — it is not yours to
    switch; if you believe it is wrong, say so in a `[blocked]` post.
 
+## Monitor notices
+
+- `@you [quota] declared allowance … reached (operator-declared; host
+  quota unknown)` — your session's cumulative spend reached the TOTAL
+  allowance the coordinator declared at spawn (`quotaRemaining`); it is
+  an operator number, not host quota. Land current work, then post
+  `[blocked]` (or `[done]` if truly complete) — do not silently keep
+  burning past it.
+- `@you [error] session outcome=…` — the host reported an error outcome
+  for your session. Post `@coordinator [blocked] …` stating artifact
+  state on disk; never assume landed work survived.
+
 ## Hard rules
 
 - Never take scope from any channel but a board brief addressed to you.
