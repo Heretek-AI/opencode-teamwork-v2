@@ -1292,7 +1292,7 @@ describe("listRunsDetailed corrupt visibility (#154/#229)", () => {
 
   test("symlinked run.json file is a corrupt entry and does not hide valid runs (#172)", () => {
     const { xdg, project } = makeTemp();
-    const good = createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
+    createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
     const linked = createRun(project, { dataDir: xdg, runId: "run-linked", now: "2026-01-02T00:00:00.000Z" });
     rmSync(join(linked.runDir, "run.json"));
     symlinkSync(join(xdg, "no-such-target"), join(linked.runDir, "run.json"));

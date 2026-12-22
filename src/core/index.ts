@@ -54,7 +54,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   closeSync,
   constants as fsConstants,
@@ -659,23 +658,16 @@ function assertFileSafe(filePath: string): void {
 }
 
 /**
- * Open a regular file for reading without following a symlink swapped in
- * after the `lstat` check (#165 read-side TOCTOU): `O_NOFOLLOW` refuses a
- * symlink at open time (ELOOP → `symlink`), and the fd `fstatSync` must
- * confirm a regular file whose dev+ino match the `lstat`. The caller owns
- * the fd and reads from it (never re-opens by pathname); a missing file
+ * Open a regular file for reading without following symlinks (#165
+ * read-side TOCTOU): a SINGLE `openSync` with `O_NOFOLLOW` (a symlink at
+ * the path is refused at open time, ELOOP → `symlink`) followed by
+ * `fstatSync` on the opened fd confirming a regular file — never a
+ * stat-by-path followed by a read-by-path, so there is no check/use
+ * window for a swapped-in link or file to exploit. The caller owns the
+ * fd and reads from it (never re-opens by pathname); a missing file
  * fails `not_found`, matching the historical read-path codes/messages.
  */
 function openRegularFileNoFollow(filePath: string): number {
-  let expected: ReturnType<typeof lstatSync>;
-  try {
-    expected = lstatSync(filePath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
-    return fail("io", `cannot inspect file ${filePath}: ${errorMessage(error)}`);
-  }
-  if (expected.isSymbolicLink()) fail("symlink", `refusing symlinked file: ${filePath}`);
-  if (!expected.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
   let fd: number;
   try {
     fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -687,9 +679,6 @@ function openRegularFileNoFollow(filePath: string): number {
   try {
     const actual = fstatSync(fd);
     if (!actual.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
-    if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
-      fail("io", `file changed while opening ${filePath}: refusing swapped file`);
-    }
   } catch (error) {
     let closeFailed = false;
     let closeError: unknown;
@@ -2110,24 +2099,10 @@ function parseTailSegment(
  * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
-  // Pin the board's identity before opening (#165): a symlink swapped in
-  // after this lstat is refused by O_NOFOLLOW at open, and a regular file
-  // swapped in is caught by the dev+ino fstat comparison below.
-  let expected: ReturnType<typeof lstatSync> | undefined;
-  try {
-    expected = lstatSync(boardPath);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") {
-      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
-    }
-    expected = undefined;
-  }
-  if (expected !== undefined && expected.isSymbolicLink()) {
-    fail("symlink", `refusing symlinked file: ${boardPath}`);
-  }
-  if (expected !== undefined && !expected.isFile()) {
-    fail("invalid_input", `not a regular file: ${boardPath}`);
-  }
+  // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
+  // refuses a symlink at the path at open time (ELOOP -> symlink) and the
+  // fd fstat must confirm a regular file; reads then use only the fd, so
+  // there is no stat-by-path -> read-by-path window to swap into.
   let fd: number;
   try {
     fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
@@ -2139,12 +2114,6 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   try {
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
-    if (
-      expected !== undefined &&
-      (fdStats.dev !== expected.dev || fdStats.ino !== expected.ino)
-    ) {
-      fail("io", `board changed while reading ${boardPath}: refusing swapped file`);
-    }
     const size = fdStats.size;
     if (size === 0) return { seq: 0, needsSeparator: false };
     let windowBytes = 64 * 1024;

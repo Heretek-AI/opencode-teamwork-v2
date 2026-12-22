@@ -104,7 +104,6 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
-  lstatSync,
   openSync,
   readFileSync,
   statSync,
@@ -2067,10 +2066,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     assertBudgetScopeActive();
     } catch (error) {
-      if (slotReserved) {
-        record.reservedSessions -= 1;
-        slotReserved = false;
-      }
+      if (slotReserved) record.reservedSessions -= 1;
       throw error;
     }
 
@@ -2493,32 +2489,20 @@ function workflowScriptByteLength(script: string): number {
 }
 
 /**
- * `scriptPath` read with core's fd discipline (§4): lstat first (refuse
- * symlinks and non-files), open with `O_NOFOLLOW`, verify the fd
- * `fstat` dev+ino matches the lstat, then read. The 256KiB cap is
- * enforced on the lstat size, the fstat size, and the final content.
+ * `scriptPath` read with core's fd discipline (§4): a SINGLE open with
+ * `O_NOFOLLOW` (symlinks refused at open) plus `fstat` on the opened fd
+ * — never a stat-by-path followed by a read-by-path. The 256KiB cap is
+ * enforced on the fstat size and the final content.
  */
 function readWorkflowScriptFile(absolutePath: string): string {
-  let expected: ReturnType<typeof lstatSync>;
-  try {
-    expected = lstatSync(absolutePath);
-  } catch (error) {
-    throw new InputError(`scriptPath is unreadable: ${boundedEcho(absolutePath)}: ${detailText(error)}`);
-  }
-  if (expected.isSymbolicLink() || !expected.isFile()) {
-    throw new InputError(`scriptPath must be a regular file (symlinks refused): ${boundedEcho(absolutePath)}`);
-  }
-  if (expected.size > MAX_WORKFLOW_SCRIPT_BYTES) {
-    throw new InputError(`scriptPath exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap: ${boundedEcho(absolutePath)}`);
-  }
   let fd: number | undefined;
   try {
     fd = openSync(absolutePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     const actual = fstatSync(fd);
-    if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
-      throw new InputError(`scriptPath changed during read (refusing): ${boundedEcho(absolutePath)}`);
+    if (!actual.isFile()) {
+      throw new InputError(`scriptPath must be a regular file (symlinks refused): ${boundedEcho(absolutePath)}`);
     }
-    if (!actual.isFile() || actual.size > MAX_WORKFLOW_SCRIPT_BYTES) {
+    if (actual.size > MAX_WORKFLOW_SCRIPT_BYTES) {
       throw new InputError(`scriptPath exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap: ${boundedEcho(absolutePath)}`);
     }
     const content = readFileSync(fd, "utf8");
