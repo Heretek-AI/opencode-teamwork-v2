@@ -109,10 +109,16 @@ your dispatch — you do not create the run.
   in `teamwork_monitor_wait`: the coordinator posted a structured
   done — `from="coordinator"` with `kind:"done"` at the board head (job
   finished; a worker/verifier structured done, or a text-only `[done]`
-  post, does not count), no live non-monitor members remain (nothing left
-  to watch), or 5 quiet ticks with the board head unmoved. Dormant is not
-  failure. For `done`/`no-live-members`, report the reason once if asked
-  and stop (terminal). For `quiet-ticks`, do not go blind: park in
+  post, does not count), 5 quiet ticks with the board head unmoved, or
+  every non-monitor member killed including the coordinator record
+  (`no-live-members`). That last reason does not fire when the tool
+  synthesizes a coordinator (`waiting|working`, never killed) that always
+  counts as a live non-monitor member, and in normal operation the real
+  coordinator record is live too (`swarm_kill` refuses the coordinator)
+  — so a zero-member run never goes dormant `no-live-members`; do not
+  wait for it. Dormant is not failure. For `done`/`no-live-members`,
+  report the reason once if asked and stop (terminal). For
+  `quiet-ticks`, do not go blind: park in
   `teamwork_board_wait` with your exact member name as `member`,
   `mentionsOnly: false`, and `sinceSeq` at the current board head — ANY
   new post wakes you (#321 revival park), then re-enter

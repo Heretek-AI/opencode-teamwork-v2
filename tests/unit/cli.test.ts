@@ -2319,6 +2319,34 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "README.md worker row must state plugins/MCP are not stripped by swarm_add (#454)",
     ).toBe(true);
   });
+
+  test("#453: monitor dormant wording states synthesized-coordinator liveness truth", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("no live non-monitor members remain (nothing left"),
+      "monitor.md must not present no-live-members as a normal dormant path (#453)",
+    ).toBe(false);
+    expect(
+      monitor.includes("synthesizes a coordinator (`waiting|working`, never killed)"),
+      "monitor.md must state the synthesized coordinator is never killed (#453)",
+    ).toBe(true);
+    expect(
+      monitor.includes("a zero-member run never goes dormant `no-live-members`"),
+      "monitor.md must state zero-member runs never go dormant no-live-members (#453)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("dormant on `[done]`/no live members/5 quiet ticks"),
+      "README.md must not list no-live-members dormant unqualified (#453)",
+    ).toBe(false);
+    expect(
+      readme.includes("unreachable while a synthesized/live coordinator counts"),
+      "README.md must qualify no-live-members reachability (#453)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----
