@@ -1919,6 +1919,12 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   const addChannel = (channel: string): void => {
     if (!channels.includes(channel)) channels.push(channel);
   };
+  // #415: a present non-array mentions (number/object/string/null from a
+  // JS caller) fails closed with a coded RunError — never a raw TypeError
+  // from iterating it, and a string must not persist per-character.
+  if (input.mentions !== undefined && !Array.isArray(input.mentions)) {
+    fail("invalid_board_message", `mentions must be an array of member names: ${boundedEcho(input.mentions)}`);
+  }
   for (const raw of input.mentions ?? []) {
     if (typeof raw === "string" && raw.trim().startsWith("@#")) {
       addChannel(requireChannelName(raw, "mention channel"));
@@ -1952,7 +1958,9 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
       `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
     );
   }
-  const kind = input.kind ?? "message";
+  // #415: only an ABSENT kind defaults; null/non-string kinds fail closed
+  // like channel:null already did, instead of silently posting "message".
+  const kind = input.kind === undefined ? "message" : input.kind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }

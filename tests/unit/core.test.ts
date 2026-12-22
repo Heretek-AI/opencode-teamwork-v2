@@ -1045,6 +1045,35 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expect(multibyteAtCap.text.length).toBe(MAX_BOARD_TEXT_BYTES / 2);
   });
 
+  test("appendBoardMessage mentions/kind type confusion fails with coded RunError, never raw TypeError (#415)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const asInput = (value: unknown): never => value as never;
+    for (const mentions of [123, {}, "alice", null, [123], [null]]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, asInput({ from: "alice", text: "hi", mentions }), { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    for (const kind of [null, 123, {}]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, asInput({ from: "alice", text: "hi", kind }), { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    // Nothing was persisted by the refused posts.
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    // Correctly-typed mentions (member + @#channel routing) still work.
+    const ok = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "hi", mentions: ["bob", "@#ops"] },
+      { dataDir: xdg },
+    );
+    expect(ok.mentions).toContain("bob");
+    expect(ok.channels).toContain("ops");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toHaveLength(1);
+  });
+
   test("doneMessage respects the board text cap (#153)", () => {
     expect(doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES - "[done] ".length)).text.length).toBe(
       MAX_BOARD_TEXT_BYTES,
