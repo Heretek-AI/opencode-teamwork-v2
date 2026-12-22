@@ -1806,6 +1806,17 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     expect(normalized("coordinator.md").includes("wakes only on `@own-name|@prefix|@all`")).toBe(false);
     expect(normalized("README.md").includes("wakes only on `@own-name\\|@prefix\\|@all`")).toBe(false);
   });
+
+  test("#359: coordinator names only the real `budget` step kind (no with_budget)", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("with_budget"), "coordinator.md must not teach non-existent with_budget (#359)").toBe(
+      false,
+    );
+    expect(coordinator.includes("`budget` step")).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

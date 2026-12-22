@@ -127,8 +127,8 @@ steps — an unbounded workflow is an unbounded bill.
 for a scripted, bounded job inside one call: fan-out/pipeline over children
 whose schema-validated JSON results the script consumes directly (finish
 gate: a child asked for a schema must reply ONLY conforming JSON or the
-workflow fails; wrap the fan-out in `with_budget` — breach interrupts the
-in-flight children and fails with `BudgetExceeded`). Prefer
+workflow fails; wrap the fan-out in a `budget` step — breach interrupts
+the in-flight children and fails with `BudgetExceeded`). Prefer
 `teamwork_swarm_add` members when the work is a long-lived named presence
 on the board: briefs, receipts, wake/kill lifecycle, channels, and a human-
 visible member table. A workflow child is a turn; a swarm member is a
