@@ -1274,6 +1274,7 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
   test("appendBoardMessage mentions/kind type confusion fails with coded RunError, never raw TypeError (#415)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg }); // #312 registry seam
     const asInput = (value: unknown): never => value as never;
     for (const mentions of [123, {}, "alice", null, [123], [null]]) {
       expectCode(

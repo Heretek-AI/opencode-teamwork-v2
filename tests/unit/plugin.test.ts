@@ -2955,7 +2955,8 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
         { agent: "worker", sessionID: "ses_evil" },
       ),
     );
-    expect(deniedAll).toContain("board_wait denied");
+    // Seam (#381 x #417): the member-name gate now refuses "all" first.
+    expect(deniedAll).toContain("not a valid member name");
     expectError(
       await wait(
         { runId: handle.runId, member: "all", sinceSeq: 0, timeoutMs: 0 },
