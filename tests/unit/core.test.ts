@@ -19,17 +19,26 @@ import {
   MAX_PLAN_BYTES,
   RunError,
   VERSION,
+  addMember,
   appendBoardMessage,
+  archiveChannel,
+  bindMemberSession,
   boundedEcho,
   assertModelAvailable,
   boardLockStatus,
   channelsFromText,
+  createChannel,
   createRun,
   doneMessage,
+  getMember,
   isValidRunId,
+  listMembers,
   listRuns,
   listRunsDetailed,
+  loadMembers,
   loadRun,
+  markMemberKilled,
+  memberBySession,
   mentionsFromText,
   messagesFor,
   projectKeyForProjectDir,
@@ -37,6 +46,10 @@ import {
   readBoardForMember,
   recoverStaleBoardLock,
   resolveRunDir,
+  subscribeMember,
+  undeliveredFor,
+  unsubscribeMember,
+  updateMember,
   validatePlan,
   validateView,
   wakesMember,
@@ -1541,4 +1554,281 @@ describe("read-side TOCTOU race (#165)", () => {
     },
     60_000,
   );
+});
+
+describe("member registry (Tier 3A, §3.1)", () => {
+  function setupRun(runId = "run-reg") {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId, now: "2026-12-22T00:00:00.000Z" });
+    return { xdg, run, opts: { dataDir: xdg } };
+  }
+
+  test("createRun writes members.json (0600) with the empty registry and main channel", () => {
+    const { run, opts } = setupRun();
+    const membersPath = join(run.runDir, "members.json");
+    expect(statSync(membersPath).mode & 0o777).toBe(0o600);
+    expect(loadMembers(run.runDir, opts)).toEqual({
+      version: 1,
+      members: [],
+      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+    });
+  });
+
+  test("addMember defaults: waiting worker, explicit channels only, ISO timestamps from options.now", () => {
+    const { run, opts } = setupRun();
+    const member = addMember(run.runDir, { name: "alice" }, { ...opts, now: "2026-12-22T01:00:00.000Z" });
+    expect(member).toMatchObject({
+      name: "alice",
+      role: "worker",
+      parentMember: null,
+      state: "waiting",
+      sessionID: null,
+      agent: null,
+      model: null,
+      workspace: { mode: "inherit" },
+      channels: [],
+      mentionsOnly: true,
+      createdSeq: 0,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: "2026-12-22T01:00:00.000Z",
+      updatedAt: "2026-12-22T01:00:00.000Z",
+    });
+    expect(member.killedAt).toBeUndefined();
+    expect(member.quotaRemaining).toBeUndefined();
+    // The stored file matches and stays owner-only.
+    expect(statSync(join(run.runDir, "members.json")).mode & 0o777).toBe(0o600);
+    expect(getMember(run.runDir, "alice", opts)).toEqual(member);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alice"]);
+    expect(memberBySession(run.runDir, "ses-none", opts)).toBeNull();
+  });
+
+  test("addMember refuses reserved, malformed, and duplicate names", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "all" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "Alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "alice_1" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "1alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "bob", role: "Bad Role" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "bob", parentMember: "Bad Parent" }, opts), "invalid_member");
+    expectCode(() => getMember(run.runDir, "nobody", opts), "invalid_member");
+  });
+
+  test("bindMemberSession binds once: idempotent same-session, refuses rebind and session reuse", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    addMember(run.runDir, { name: "bob" }, opts);
+    const bound = bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts);
+    expect(bound.sessionID).toBe("ses-a");
+    expect(bound.agent).toBe("worker");
+    expect(bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts)).toEqual(bound);
+    expectCode(() => bindMemberSession(run.runDir, "alice", "ses-other", "worker", opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "bob", "ses-a", "worker", opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "nobody", "ses-x", "worker", opts), "invalid_member");
+    expect(memberBySession(run.runDir, "ses-a", opts)?.name).toBe("alice");
+    expect(memberBySession(run.runDir, "ses-unbound", opts)).toBeNull();
+    // The refused rebind left the original binding intact.
+    expect(getMember(run.runDir, "alice", opts).sessionID).toBe("ses-a");
+  });
+
+  test("markMemberKilled is idempotent and killed names stay tombstoned forever", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts);
+    const killed = markMemberKilled(run.runDir, "alice", { ...opts, now: "2026-12-22T02:00:00.000Z" });
+    expect(killed.state).toBe("killed");
+    expect(killed.killedAt).toBe("2026-12-22T02:00:00.000Z");
+    const again = markMemberKilled(run.runDir, "alice", { ...opts, now: "2026-12-22T03:00:00.000Z" });
+    expect(again).toEqual(killed);
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "alice", "ses-b", "worker", opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { state: "working" }, opts), "invalid_member");
+    // An empty patch is a no-op read on a killed member.
+    expect(updateMember(run.runDir, "alice", {}, opts)).toEqual(killed);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alice"]);
+  });
+
+  test("updateMember validates the whitelist and values, then applies valid patches", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => updateMember(run.runDir, "alice", { state: "bogus" } as never, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { role: "boss" } as never, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { sessionID: "ses-x" } as never, opts), "invalid_member");
+    expectCode(
+      () => updateMember(run.runDir, "alice", { model: { id: "m1" } } as never, opts),
+      "invalid_member",
+    );
+    expectCode(
+      () => updateMember(run.runDir, "alice", { model: { id: "", providerID: "p1" } }, opts),
+      "invalid_member",
+    );
+    expectCode(() => updateMember(run.runDir, "alice", { quotaRemaining: -1 }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { quotaRemaining: Number.NaN }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { lastReadSeq: -1 }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { channels: ["Bad_chan"] }, opts), "invalid_member");
+    expectCode(
+      () => updateMember(run.runDir, "alice", { workspace: { mode: "bogus" } } as never, opts),
+      "invalid_member",
+    );
+    expectCode(
+      () => updateMember(run.runDir, "alice", { workspace: { path: 42 } } as never, opts),
+      "invalid_member",
+    );
+    const updated = updateMember(
+      run.runDir,
+      "alice",
+      {
+        state: "working",
+        model: { id: "m1", providerID: "p1", variant: "high" },
+        mentionsOnly: false,
+        lastReadSeq: 2,
+        quotaRemaining: 5,
+        workspace: { mode: "share" },
+      },
+      { ...opts, now: "2026-12-22T04:00:00.000Z" },
+    );
+    expect(updated.state).toBe("working");
+    expect(updated.model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+    expect(updated.mentionsOnly).toBe(false);
+    expect(updated.lastReadSeq).toBe(2);
+    expect(updated.quotaRemaining).toBe(5);
+    expect(updated.workspace).toEqual({ mode: "share" });
+    expect(updated.updatedAt).toBe("2026-12-22T04:00:00.000Z");
+    // Runtime also accepts a partial workspace patch and merges present fields.
+    const merged = updateMember(run.runDir, "alice", { workspace: { path: "/ws/alice" } } as never, opts);
+    expect(merged.workspace).toEqual({ mode: "share", path: "/ws/alice" });
+    const cleared = updateMember(run.runDir, "alice", { quotaRemaining: undefined } as never, opts);
+    expect(cleared.quotaRemaining).toBeUndefined();
+    expect(getMember(run.runDir, "alice", opts).model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+  });
+
+  test("channels: create/duplicate, subscribe/unsubscribe rules, archive refusals", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    const dev = createChannel(run.runDir, { name: "dev", topic: "Dev work", creator: "alice" }, opts);
+    expect(dev).toEqual({ name: "dev", topic: "Dev work", creator: "alice", archived: false });
+    expectCode(() => createChannel(run.runDir, { name: "main", creator: "alice" }, opts), "invalid_member");
+    expectCode(() => createChannel(run.runDir, { name: "dev", creator: "alice" }, opts), "invalid_member");
+    expectCode(() => createChannel(run.runDir, { name: "Bad_Chan", creator: "alice" }, opts), "invalid_member");
+
+    expect(subscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["dev"]);
+    expect(subscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["dev"]);
+    // Subscribing main records an explicit stored subscription.
+    expect(subscribeMember(run.runDir, "alice", "main", opts).channels).toEqual(["dev", "main"]);
+    expectCode(() => unsubscribeMember(run.runDir, "alice", "main", opts), "invalid_member");
+    expectCode(() => subscribeMember(run.runDir, "alice", "nope", opts), "invalid_member");
+    expectCode(() => subscribeMember(run.runDir, "nobody", "dev", opts), "invalid_member");
+    expectCode(() => unsubscribeMember(run.runDir, "alice", "nope", opts), "invalid_member");
+
+    expect(unsubscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["main"]);
+
+    expectCode(() => archiveChannel(run.runDir, "main", opts), "invalid_member");
+    expectCode(() => archiveChannel(run.runDir, "nope", opts), "invalid_member");
+    archiveChannel(run.runDir, "dev", opts);
+    archiveChannel(run.runDir, "dev", opts);
+    const loaded = loadMembers(run.runDir, opts);
+    expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
+    expectCode(() => subscribeMember(run.runDir, "alice", "dev", opts), "invalid_member");
+  });
+
+  test("messagesFor(runDir) derives wake options from the registry; undeliveredFor honours lastReadSeq", () => {
+    const { run, opts } = setupRun();
+    createChannel(run.runDir, { name: "dev", topic: "", creator: "coordinator" }, opts);
+    addMember(run.runDir, { name: "alice" }, opts);
+    addMember(run.runDir, { name: "bob", mentionsOnly: false }, opts);
+    subscribeMember(run.runDir, "alice", "dev", opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain main status" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@#dev parser update", channel: "dev" }, opts);
+    appendBoardMessage(run.runDir, { from: "bob", text: "@all bob speaking" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice direct task" }, opts);
+
+    // alice: mentionsOnly=true + dev subscription (messagesFor registry form).
+    // Seq 3 is bob's "@all" post, which wakes alice (never bob himself).
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([2, 3, 4]);
+    // bob: mentionsOnly=false wakes on any main post, but never his own post.
+    expect(messagesFor("bob", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1, 4]);
+
+    // Receipts: undeliveredFor filters seq > lastReadSeq.
+    expect(undeliveredFor(run.runDir, "bob", opts).map((m) => m.seq)).toEqual([1, 4]);
+    updateMember(run.runDir, "bob", { lastReadSeq: 1 }, opts);
+    expect(undeliveredFor(run.runDir, "bob", opts).map((m) => m.seq)).toEqual([4]);
+    updateMember(run.runDir, "bob", { lastReadSeq: 4 }, opts);
+    expect(undeliveredFor(run.runDir, "bob", opts)).toEqual([]);
+    // Restart durability: receipts survive a reload.
+    expect(getMember(run.runDir, "bob", opts).lastReadSeq).toBe(4);
+    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([2, 3, 4]);
+  });
+
+  test("explicit wake options still win over the registry in the runDir forms", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice", mentionsOnly: false }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("alice", run.runDir, 0, opts, { mentionsOnly: true })).toEqual([]);
+    expect(messagesFor("alice", 0, run.runDir, opts, { mentionsOnly: true })).toEqual([]);
+  });
+
+  test("legacy run without members.json loads empty and wakes with legacy defaults", () => {
+    const { run, opts } = setupRun();
+    rmSync(join(run.runDir, "members.json"));
+    expect(loadMembers(run.runDir, opts)).toEqual({
+      version: 1,
+      members: [],
+      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+    });
+    expect(listMembers(run.runDir, opts)).toEqual([]);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
+    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
+    const { run, opts } = setupRun();
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
+    const membersPath = join(run.runDir, "members.json");
+    writeFileSync(membersPath, "{not json\n");
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_json");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "invalid_json");
+    expectCode(() => undeliveredFor(run.runDir, "alice", opts), "invalid_json");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_json");
+    writeFileSync(membersPath, `${JSON.stringify({ version: 2, members: [], channels: [] })}\n`);
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_member");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "invalid_member");
+    writeFileSync(membersPath, `${JSON.stringify({ version: 1, members: "nope", channels: [] })}\n`);
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_member");
+  });
+
+  test("alternating mutating ops lose no updates (locked read-modify-write)", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alpha" }, opts);
+    addMember(run.runDir, { name: "beta" }, opts);
+    bindMemberSession(run.runDir, "alpha", "ses-alpha", "worker", opts);
+    createChannel(run.runDir, { name: "dev", topic: "", creator: "coordinator" }, opts);
+    subscribeMember(run.runDir, "alpha", "dev", opts);
+    updateMember(run.runDir, "beta", { mentionsOnly: false }, opts);
+    bindMemberSession(run.runDir, "beta", "ses-beta", "worker", opts);
+    updateMember(run.runDir, "alpha", { lastReadSeq: 3 }, opts);
+    updateMember(run.runDir, "beta", { quotaRemaining: 9 }, opts);
+    archiveChannel(run.runDir, "dev", opts);
+
+    const alpha = getMember(run.runDir, "alpha", opts);
+    expect(alpha.sessionID).toBe("ses-alpha");
+    expect(alpha.channels).toEqual(["dev"]);
+    expect(alpha.lastReadSeq).toBe(3);
+    const beta = getMember(run.runDir, "beta", opts);
+    expect(beta.sessionID).toBe("ses-beta");
+    expect(beta.mentionsOnly).toBe(false);
+    expect(beta.quotaRemaining).toBe(9);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alpha", "beta"]);
+    const loaded = loadMembers(run.runDir, opts);
+    expect(loaded.channels.map((channel) => channel.name)).toEqual(["main", "dev"]);
+    expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
+    expect(memberBySession(run.runDir, "ses-beta", opts)?.name).toBe("beta");
+  });
 });
