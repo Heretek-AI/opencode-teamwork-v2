@@ -1,0 +1,8 @@
+# agents/README.md is repository documentation, not an installable agent:
+# copying it into .opencode/agents/ would register a bogus "README" agent.
+# npm-packlist <=10 re-applies its strict always-include README rule in
+# every subdirectory, overriding the root "files" whitelist and any
+# negation there, so this per-directory ignore is the mechanism that
+# excludes it under those versions (harmless under npm-packlist >=11,
+# where the root whitelist already excludes it).
+README.md
