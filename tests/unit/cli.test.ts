@@ -347,8 +347,12 @@ describe("cli wake mirror conformance with core (#113)", () => {
       // parse but the wake compare normalizes it — "@alice" IS own-post for
       // alice, so this @all does not wake her, on either path.
       { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
-      // Stored "@@alice" mention still normalizes once to "@alice" — no wake.
+      // Stored "@@alice" mention: #382 uniform normalization strips ALL
+      // leading @ at every layer — wakes alice on BOTH paths (previously
+      // the direct core path missed it while the board-parse path woke).
       { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
+      // Email-shaped text token: no standalone doorbell on either path (#382).
+      { seq: 13, from: "coordinator", text: "mail user@alice.com details", mentions: [] },
       // "@@alice" as AUTHOR is own under the strip-all-@ author compare.
       { seq: 11, from: "@@alice", text: "broadcast", mentions: ["all"] },
       // Text-only @#channel address with stored mentions=[] wakes via the
@@ -370,7 +374,7 @@ describe("cli wake mirror conformance with core (#113)", () => {
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7, 12]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 10, 12]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
@@ -1198,6 +1202,23 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const alice = captureIO({ env, projectDir: xdg });
     expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
     expect(alice.out).toEqual(["#1 coordinator: @#ops deploy window", "#2 coordinator: ops plain chatter"]);
+  });
+
+  test("#391: board --member fails closed (exit 1) on corrupt members.json, never legacy wake defaults", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "corrupt registry board", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "members.json"), "{ corrupt json");
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(1);
+    expect(alice.out).toEqual([]);
+    expect(alice.err.join("\n")).toContain("members.json");
+    // Unfiltered board visibility is unaffected (same as status's board leg).
+    const all = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], all.io)).toBe(0);
+    expect(all.out).toEqual(["#1 coordinator: @alice brief"]);
   });
 
   test("#318 board --channel filters by home channel over the real core store", async () => {

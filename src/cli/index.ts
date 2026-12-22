@@ -63,6 +63,7 @@ import {
   boundedEcho,
   channelsFromText,
   isValidRunId,
+  mentionsFromText,
   messagesFor,
   wakesMember,
   storeRootPath,
@@ -1503,8 +1504,10 @@ function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
   // Preserve stored mentions verbatim (normalization happens once, in core
   // wakesMember); `@#channel` stored entries are channel routing, not member
   // mentions, so they are excluded here (channelsOf picks them up). Text
-  // tokens use core's mentionsFromText regex (alphanumeric start) so
-  // "@-alice" is no mention and "@#chan" never matches as a member token.
+  // tokens use core's mentionsFromText itself (#382: standalone-token
+  // boundary + MEMBER_PATTERN filter) so "@-alice" is no mention,
+  // "@#chan" never matches as a member token, and email-shaped
+  // "user@alice.com" never manufactures a mention on this path either.
   // This text union is what keeps status derivation (#112) and the
   // messagesFor parity (#247) working on `mentions: []` foreign lines.
   const out: string[] = [];
@@ -1517,10 +1520,7 @@ function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
       if (typeof value === "string" && !value.trim().startsWith("@#")) add(value);
     }
   }
-  for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
-    const token = match[1];
-    if (token !== undefined) add(token);
-  }
+  for (const token of mentionsFromText(text)) add(token);
   return out;
 }
 
@@ -2175,35 +2175,34 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   // its record, exactly as the plugin's board_wait does; seams without
   // resolveRunDir/listMembers (test fakes) or unregistered members keep
   // the legacy defaults (mentionsOnly=true, ["main"]).
+  // #391: when BOTH seam ops exist, a derivation failure (corrupt
+  // members.json) fails CLOSED — it propagates to main's ERROR/exit 1
+  // exactly like `status`, never silently degrading to legacy wake
+  // defaults (the plugin's board_wait / core messagesFor fail closed on
+  // the same corrupt registry, so the CLI wake view must not diverge).
   let messages = normalizeBoardMessages(rawMessages);
   if (member !== undefined) {
     let wakeOptions: { mentionsOnly: boolean; subscribedChannels: string[] } | undefined;
-    try {
+    if (typeof core.resolveRunDir === "function" && typeof core.listMembers === "function") {
       const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-      if (typeof core.listMembers === "function") {
-        const records = normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env: io.env }));
-        const key = member.trim().replace(/^@+/, "").toLowerCase();
-        const found = records.find((rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key);
-        if (found !== undefined) {
-          const channelsRaw = found["channels"];
-          const subscribedChannels = ["main"];
-          if (Array.isArray(channelsRaw)) {
-            for (const channel of channelsRaw) {
-              if (typeof channel === "string" && channel !== "main" && !subscribedChannels.includes(channel)) {
-                subscribedChannels.push(channel);
-              }
+      const records = normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env: io.env }));
+      const key = member.trim().replace(/^@+/, "").toLowerCase();
+      const found = records.find((rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key);
+      if (found !== undefined) {
+        const channelsRaw = found["channels"];
+        const subscribedChannels = ["main"];
+        if (Array.isArray(channelsRaw)) {
+          for (const channel of channelsRaw) {
+            if (typeof channel === "string" && channel !== "main" && !subscribedChannels.includes(channel)) {
+              subscribedChannels.push(channel);
             }
           }
-          wakeOptions = {
-            mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
-            subscribedChannels,
-          };
         }
+        wakeOptions = {
+          mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
+          subscribedChannels,
+        };
       }
-    } catch {
-      // Registry derivation is best-effort here: any seam failure degrades
-      // to the legacy-default wake options (the read itself already landed).
-      wakeOptions = undefined;
     }
     messages =
       wakeOptions !== undefined

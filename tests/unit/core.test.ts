@@ -682,6 +682,42 @@ describe("board append/read and wake rule", () => {
     expect(channelsFromText("no tokens")).toEqual([]);
   });
 
+  test("#382: email-shaped tokens never wake; @@ normalization is uniform; text tokens MEMBER_PATTERN-filtered", () => {
+    // Email-shaped @tokens are not standalone doorbells.
+    expect(mentionsFromText("mail user@alice.com")).toEqual([]);
+    expect(mentionsFromText("mail user@example.com")).toEqual([]);
+    expect(mentionsFromText("@alice.com")).toEqual([]);
+    expect(wakesMember({ from: "coordinator", text: "mail user@alice.com", mentions: [] }, "alice")).toBe(false);
+    expect(wakesMember({ from: "coordinator", text: "mail user@example.com", mentions: [] }, "example")).toBe(false);
+    expect(channelsFromText("mail user@#ops.example")).toEqual([]);
+    // Standalone controls still wake (start, space, punctuation boundaries).
+    expect(mentionsFromText("@alice hi")).toEqual(["alice"]);
+    expect(mentionsFromText("(@alice) hi")).toEqual(["alice"]);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "alice-1")).toBe(true);
+    // @@alice: identical normalization on text, stored-mention, and parse paths.
+    expect(mentionsFromText("@@alice hi")).toEqual(["alice"]);
+    expect(wakesMember({ from: "coordinator", text: "@@alice hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["@@alice"] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@@all hi", mentions: [] }, "bob")).toBe(true);
+    // Non-MEMBER_PATTERN text tokens are filtered (write-path parity): the
+    // whole underscore token must not wake via its `alice` prefix either.
+    expect(mentionsFromText("hi @alice_1 @9lives")).toEqual([]);
+    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice")).toBe(false);
+    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice_1")).toBe(false);
+    // Stored (explicit) legacy mentions stay lenient on the read path (#251).
+    expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["alice_1"] }, "alice_1")).toBe(true);
+  });
+
+  test("#382: appended email-shaped post stores no member mention for the addressee", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-382" });
+    const posted = appendBoardMessage(run.runDir, { from: "coordinator", text: "mail user@alice.com for details" }, { dataDir: xdg });
+    expect(posted.mentions).toEqual([]);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messagesFor("alice", all, 0)).toEqual([]);
+  });
+
   test("@#channel wake rules (#251): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });

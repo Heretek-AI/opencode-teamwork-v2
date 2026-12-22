@@ -1635,7 +1635,10 @@ export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 function normalizeMemberName(raw: string): string {
-  return raw.trim().replace(/^@/, "");
+  // #382: strip ALL leading `@` (not one) so `@@alice` normalizes to
+  // `alice` identically at every layer — write path, stored-mention
+  // parse, and wakesMember candidates — matching normalizeWakeIdentity.
+  return raw.trim().replace(/^@+/, "");
 }
 
 /**
@@ -1689,13 +1692,25 @@ function normalizeChannelForCompare(raw: string): string {
  * Member `@mentions` found in free text, normalized lowercase, de-duplicated
  * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
  * are NOT member mentions (see {@link channelsFromText}).
+ *
+ * #382 boundary rule (§4.1 doorbell = standalone `@name` tokens only): the
+ * `@` run must not be preceded by an email-local-part character
+ * (`[A-Za-z0-9._%+\-@]`) and the token must not be followed by `.`+letter
+ * (domain-shaped). `user@alice.com`, `user@example.com`, and `@alice.com`
+ * therefore produce NO mention (previously they false-woke `alice` /
+ * `example`), while `@@alice` still parses as `alice` (all leading `@`
+ * stripped, one normalization at every layer). Only tokens matching
+ * {@link MEMBER_PATTERN} survive — the same filter the write path applies
+ * in `collectMentionsAndChannels` — so `alice_1` / digit-leading handles in
+ * prose never become wake candidates.
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
+    if (!MEMBER_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
@@ -1704,13 +1719,16 @@ export function mentionsFromText(text: string): string[] {
 /**
  * `@#channel` targets found in free text, normalized lowercase,
  * de-duplicated in first-seen order. Member `@mentions` are excluded.
+ * Same standalone-token boundary as {@link mentionsFromText} (#382), and
+ * only {@link CHANNEL_PATTERN} tokens survive.
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/@#([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+#([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
+    if (!CHANNEL_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
@@ -2917,13 +2935,14 @@ export function repairBoard(runDir: string, options?: StoreOptions): BoardRepair
  * Defaults: `mentionsOnly=true`, `subscribedChannels=["main"]`. An
  * empty/blank member fails `invalid_input` (never wake-on-everything).
  *
- * Residual ping-pong (#242, core part only): own-exclusion stops an agent
- * waking on its OWN `@all`, but "coordinator posts `@all ack`" legitimately
- * wakes the completed member and that member's `@all` reply legitimately
- * wakes the coordinator — an agent-to-agent `@all` ack loop is a
- * prompt/discipline + Tier-3 wake-dedupe problem. The predicate cannot
- * distinguish a kickoff `@all` from an ack `@all` without inventing
- * loop-counter hacks, so none are added here.
+ * Residual ping-pong (#242/#372): own-exclusion stops an agent waking on
+ * its OWN `@all`, but "coordinator posts `@all ack`" legitimately wakes
+ * the completed member and that member's `@all` reply legitimately wakes
+ * the coordinator. The predicate cannot distinguish a kickoff `@all`
+ * from an ack `@all` (and stays a pure, counter-free predicate here);
+ * the Tier-3 circuit breaker lives in the plugin's `board_wait` layer
+ * (#372: consecutive-@all-only wake budget + identical-episode dedupe,
+ * suppressed episodes flagged `breaker:"all-ack-loop"` on timeout).
  */
 export function wakesMember(
   message: Pick<BoardMessage, "text"> & {
@@ -2949,7 +2968,10 @@ export function wakesMember(
       if (channel !== "") addressedChannels.add(channel);
       continue;
     }
-    candidates.add(normalizeMemberName(mention).toLowerCase());
+    // #382: stored candidates normalize exactly like wake identities
+    // (trim, strip ALL leading `@`, lowercase) so a raw stored `@@alice`
+    // wakes `alice` on the direct-API path too, not only via board parse.
+    candidates.add(normalizeWakeIdentity(mention));
   }
   for (const mention of mentionsFromText(message.text)) {
     candidates.add(mention);

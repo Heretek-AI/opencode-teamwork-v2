@@ -159,10 +159,12 @@ import {
   isValidRunId,
   listMembers,
   listRuns,
+  listRunsDetailed,
   loadMembers,
   loadRun,
   markMemberKilled,
   memberBySession,
+  mentionsFromText,
   messagesFor,
   nextMonitorAlert,
   readBoard,
@@ -555,6 +557,66 @@ const BOARD_WAIT_POLL_MS = 250;
 const BOARD_WAIT_DEFAULT_TIMEOUT_MS = 25_000;
 const BOARD_WAIT_MAX_TIMEOUT_MS = 55_000;
 
+/**
+ * `@all` ack ping-pong breaker (#372, Tier-3 layer — core `wakesMember`
+ * stays a pure predicate per its #242 doc). Mechanism: per
+ * (runDir, member, caller-session) process-local state counting
+ * CONSECUTIVE delivered wake episodes whose every message wakes the
+ * member only via `@all` (no direct/prefix mention, no
+ * mentionsOnly:false any-post wake in the batch). Legitimate `@all`
+ * doorbells are unaffected until the budget trips: the first
+ * {@link BOARD_WAIT_MAX_CONSECUTIVE_ALL_WAKES} consecutive `@all`-only
+ * episodes deliver normally; after that, further `@all`-only episodes
+ * are suppressed (the park keeps polling to its deadline and returns a
+ * plain `timeout` whose headSeq cursor has still scanned past them, so
+ * the caller does not re-deliver them). A repeated episode with an
+ * identical (from, text) signature to the last delivered `@all`-only
+ * episode is deduped immediately. Any non-`@all`-only delivered wake
+ * (direct mention, channel wake, any-post wake) resets the counter and
+ * the dedupe signature — a real kickoff/brief after an ack exchange
+ * always wakes. Suppressed episodes never advance receipts.
+ */
+const BOARD_WAIT_MAX_CONSECUTIVE_ALL_WAKES = 3;
+
+interface AllWakeBreakerState {
+  consecutiveAllWakes: number;
+  lastAllSignature: string | null;
+}
+
+const allWakeBreakerStates = new Map<string, AllWakeBreakerState>();
+
+function allWakeBreakerFor(runDir: string, targetKey: string, callCtx: unknown): AllWakeBreakerState {
+  const callerKey = callSessionID(callCtx) ?? agentOf(callCtx) ?? "anonymous";
+  const key = `${runDir}::${targetKey}::${callerKey}`;
+  let state = allWakeBreakerStates.get(key);
+  if (state === undefined) {
+    state = { consecutiveAllWakes: 0, lastAllSignature: null };
+    allWakeBreakerStates.set(key, state);
+  }
+  return state;
+}
+
+/** True when `message` wakes `targetKey` only through its `@all` doorbell (#372 classification). */
+function isAllOnlyWake(message: BoardMessage, targetKey: string): boolean {
+  const candidates = new Set<string>();
+  for (const mention of message.mentions ?? []) {
+    const trimmed = mention.trim();
+    if (trimmed.startsWith("@#")) continue;
+    candidates.add(trimmed.replace(/^@+/, "").toLowerCase());
+  }
+  for (const mention of mentionsFromText(message.text)) candidates.add(mention);
+  if (!candidates.has("all")) return false;
+  if (candidates.has(targetKey)) return false;
+  for (const candidate of candidates) {
+    if (candidate !== "" && targetKey.startsWith(`${candidate}-`)) return false;
+  }
+  return true;
+}
+
+function allWakeEpisodeSignature(messages: readonly BoardMessage[]): string {
+  return messages.map((message) => `${message.from}\u0000${message.text}`).join("\u0001");
+}
+
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -849,8 +911,16 @@ interface MonitorRunState {
   alertsForStall: number;
   lastSummary: string;
   quietStreak: number;
-  /** Board head the current quiet episode is pinned to; null = no quiet episode. */
-  quietHeadSeq: number | null;
+  /**
+   * Input signature (board head + every member's state/updatedAt, see
+   * `monitorSignature`) the current quiet episode is pinned to; null = no
+   * quiet episode. #371: receipt/board CHURN changes this signature every
+   * slice, so a churning run can never accumulate quiet ticks — previously
+   * only the board head was pinned, so receipt-only churn (updatedAt
+   * bumps breaking every 25s slice early) collapsed 5 nominal quiet ticks
+   * into ~1.25s and parked the watchdog dormant on an ACTIVE run.
+   */
+  quietSignature: string | null;
   /** Warned keys: `<member>:<declaredAllowance>` for quota, `error:<member>` for error outcomes. */
   warnedQuota: Set<string>;
 }
@@ -867,7 +937,7 @@ function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
       alertsForStall: 0,
       lastSummary: "",
       quietStreak: 0,
-      quietHeadSeq: null,
+      quietSignature: null,
       warnedQuota: new Set<string>(),
     };
     monitorRunStates.set(key, state);
@@ -875,49 +945,20 @@ function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
   return state;
 }
 
-const SYNTHETIC_COORDINATOR_TS = "1970-01-01T00:00:00.000Z";
-
 /**
- * Legacy-run coordinator watcher for stall detection: runs created before
- * createRun registered the trusted coordinator record have no coordinator
- * in members.json, so monitor_wait synthesizes one from board evidence
- * (working iff the coordinator authored the board head post, else
- * waiting; receipts pinned at its last post). New runs carry the real
- * record and this is a no-op. Never persisted.
- */
-function withSynthesizedCoordinator(members: MemberRecord[], board: readonly BoardMessage[]): MemberRecord[] {
-  const hasCoordinator = members.some(
-    (member) =>
-      member.name === "coordinator" || member.role.trim().toLowerCase() === "coordinator",
-  );
-  if (hasCoordinator) return members;
-  let headSeq = 0;
-  let lastCoordinatorSeq = 0;
-  for (const message of board) {
-    headSeq = Math.max(headSeq, message.seq);
-    const author = message.from.trim().replace(/^@+/, "").toLowerCase();
-    if (author === "coordinator") lastCoordinatorSeq = Math.max(lastCoordinatorSeq, message.seq);
-  }
-  const synthesized: MemberRecord = {
-    name: "coordinator",
-    role: "coordinator",
-    parentMember: null,
-    state: board.length > 0 && lastCoordinatorSeq === headSeq && headSeq > 0 ? "working" : "waiting",
-    sessionID: null,
-    agent: null,
-    model: null,
-    workspace: { mode: "inherit" },
-    channels: [],
-    mentionsOnly: true,
-    createdSeq: 0,
-    lastReadSeq: lastCoordinatorSeq,
-    lastPostSeq: lastCoordinatorSeq > 0 ? lastCoordinatorSeq : null,
-    parkedSinceSeq: null,
-    createdAt: SYNTHETIC_COORDINATOR_TS,
-    updatedAt: SYNTHETIC_COORDINATOR_TS,
-  };
-  return [synthesized, ...members];
-}
+ * #370: NO synthesized coordinator. Legacy runs (created before createRun
+ * registered the trusted coordinator record) simply have no coordinator
+ * watcher in the stall input — the verdict rests on the real member
+ * registry + board only, exactly as agents/monitor.md describes
+ * ("deterministic core stall check (member registry + board)").
+ * The previous board-head heuristic fabricated state AND epoch
+ * (1970-01-01) timestamps: a coordinator whose post was the board head
+ * read `working` (with a #344-hung epoch receipt, masking or falsely
+ * hanging the verdict), while any other post — or no post, e.g. a
+ * coordinator actively calling swarm_add — read `waiting` and falsely
+ * contributed to a stall. Both directions were wrong; absence is the
+ * honest legacy input. New runs carry the real coordinator record and
+ * are unaffected. `detectStall` itself is unchanged (pure function).
 
 /** Last coordinator `[done]` seq on the board (stall `doneSeq`, §3.5), or null. */
 function monitorDoneSeq(board: readonly BoardMessage[]): number | null {
@@ -3653,13 +3694,17 @@ function isNarratorAgentString(agent: string): boolean {
 }
 
 /**
- * Narrator detection for DENY-direction hook checks (#238): exact identity
- * via `agentOf`, plus exact candidates hidden in object-shaped agent values
- * (the same extraction the shell denial uses). Never throws.
+ * Narrator detection for DENY-direction hook checks (#238/#380): exact
+ * identity via `agentOf`, plus exact candidates hidden in object-shaped
+ * agent values (the same extraction the shell denial uses), plus any
+ * deny-token `narrator` in those candidates (slashed/sharded shapes like
+ * `team/narrator` or `narrator-x` — deny-direction only, never an allow).
+ * Never throws.
  */
 function eventIsNarrator(event: unknown): boolean {
   if (isNarratorAgentString(agentOf(event))) return true;
-  return agentNameCandidates(event).some((candidate) => isNarratorAgentString(candidate));
+  if (agentNameCandidates(event).some((candidate) => isNarratorAgentString(candidate))) return true;
+  return agentTokensForDeny(event).includes("narrator");
 }
 
 /**
@@ -3971,7 +4016,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
 
   addAndRegister({
     name: "run_list",
-    description: "List runs for the current project. Returns a JSON array of run records.",
+    description:
+      "List runs for the current project (#389). Returns JSON {runs, corrupt}: runs is the valid run records; corrupt entries {runId, runDir, code, error} surface runs with missing/invalid run.json instead of silently hiding them (the CLI status parity core listRunsDetailed provides — plugin callers must not mistake a corrupt run for an absent one).",
     input: {
       type: "object",
       properties: {},
@@ -3982,7 +4028,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
-        return jsonResult(listRuns(resolveCwd(ctx)));
+        return jsonResult(listRunsDetailed(resolveCwd(ctx)));
       }),
   });
 
@@ -4121,7 +4167,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const sessionMatches =
               current !== null &&
               (current.sessionID === null || (sessionID !== null && sessionID === current.sessionID));
-            if (current !== null && sessionMatches) {
+            // #381 (receipt side): the coordinator record never binds a
+            // session, so "unbound" alone would let ANY session advance
+            // the coordinator's lastReadSeq — a stall-detection input.
+            // Visibility stays open; only the coordinator receipt write
+            // is restricted to the coordinator caller / its bound session.
+            const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
+            const coordinatorReceiptOk =
+              memberKey !== "coordinator" ||
+              isCoordinatorAgent(callCtx) ||
+              (current !== null && current.sessionID !== null && sessionID === current.sessionID);
+            if (current !== null && sessionMatches && coordinatorReceiptOk) {
               const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
               bestEffortUpdateMember(
                 runDir,
@@ -4147,7 +4203,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "board_wait",
     description:
-      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the narrator/monitor dormant-revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) may park ONLY with mentionsOnly:false; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
+      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the narrator/monitor dormant-revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) never parks — every narrator identity shape (string/object/sharded/slashed) and every wait-as-narrator-member is denied (#380/#384); empty/missing member yields ERROR content. Reserved pseudo-members: member all is always denied, and member coordinator only for the coordinator caller (agent coordinator or a session bound to the coordinator record) — arbitrary sessions cannot consume coordinator wakes or mutate its receipts (#381). Registered members first-touch-bind to this session (a different live session is refused).",
     input: {
       type: "object",
       properties: {
@@ -4189,19 +4245,48 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
           throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
         }
-        // #238/#321: the narrator is files-only (GT §4.1) — it never posts,
-        // but agy's narrator loop is an event-driven mentions_only:false
-        // watcher park. Restricted allow: narrator board_wait parks ONLY
-        // with mentionsOnly:false (read-only any-post wake); every other
-        // shape stays denied before binding/polling (hook mirrors this).
-        // SEAM: if the agents-roles one-shot narrator contract (#384, not
-        // in this branch) intends a strict no-park narrator, this gate is
-        // the single conflict point to reconcile at merge.
-        const rawAgent = rawAgentValue(callCtx);
-        if (typeof rawAgent === "string" && isNarratorAgentString(rawAgent)) {
+        // #238/#321/#384: the narrator is files-only (GT §4.1) and never
+        // parks (one-shot contract: coordinator-driven refresh, no wait).
+        // #380 remainder: the deny must see through EVERY identity shape —
+        // object-shaped agents ({name:"narrator"}), fan-out shards
+        // (narrator-1), and slashed/lookalike forms (team/narrator) all
+        // count, via the deny-direction candidate/token extraction the
+        // hooks use. The earlier string-only check let object and slashed
+        // narrator identities park and first-touch-bind. Waiting AS a
+        // narrator member is denied for any caller on the same terms.
+        const targetKey = member.trim().replace(/^@+/, "").toLowerCase();
+        if (
+          eventIsNarrator(callCtx) ||
+          agentTokensForDeny(callCtx).includes("narrator") ||
+          isNarratorAgentString(targetKey)
+        ) {
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
         const runDir = runDirFor(ctx, runId);
+        // #381: reserved pseudo-members are refused as members forever
+        // (core RESERVED_MEMBER_NAMES), so no session may wait AS them:
+        // "all" is never waitable (it is the broadcast doorbell, not a
+        // member), and "coordinator" is waitable only by the legitimate
+        // coordinator caller (agent `coordinator`, or a session bound to
+        // the coordinator registry record). Any other session waiting as
+        // coordinator previously consumed coordinator wakes AND mutated
+        // its receipts (lastReadSeq/parkedSinceSeq/state) corruptly —
+        // denied here, before binding, parking, or any receipt write.
+        if (targetKey === "all") {
+          throw new InputError(
+            'board_wait denied: member "all" is a reserved broadcast pseudo-member, not a waitable member',
+          );
+        }
+        if (targetKey === "coordinator") {
+          const callerMember = callerBoundMember(runDir, callCtx);
+          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+          if (!coordinatorAuthorized) {
+            const agent = agentOf(callCtx);
+            throw new InputError(
+              `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+            );
+          }
+        }
         // Tier 3C first-touch binding (§Q3 fallback), before the loop: an
         // unbound registered member binds to this session; a different
         // live session is a hard ERROR. A killed member is NOT an error
@@ -4222,6 +4307,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // (legacy unregistered members skip it). This execute never
         // rejects: guard() converts any failure into ERROR content.
         const deadline = Date.now() + timeoutMs;
+        // #372 breaker state for this (run, member, caller session); a
+        // suppressed @all episode in this call is flagged on the timeout
+        // return so the suppression is diagnosable, never silent.
+        const allBreaker = allWakeBreakerFor(runDir, targetKey, callCtx);
+        let suppressedAllEpisode = false;
         for (;;) {
           if (callAborted(callCtx)) {
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
@@ -4254,27 +4344,56 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
                 };
           const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, effectiveWakeOptions);
           if (messages.length > 0) {
-            const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
-            if (current !== null) {
-              bestEffortUpdateMember(
-                runDir,
-                member,
-                {
-                  lastReadSeq: Math.max(current.lastReadSeq, maxSeq),
-                  parkedSinceSeq: sinceSeq,
-                  state: "working",
-                },
-                receiptFailures,
-              );
+            // #372: classify the episode BEFORE delivering/receipting.
+            // An @all-only episode beyond the consecutive budget — or an
+            // identical (from, text) repeat of the last delivered
+            // @all-only episode — is suppressed: no wake return, no
+            // receipt advance; the park falls through to the deadline
+            // poll below (timeout headSeq still scans past it).
+            const allOnlyEpisode = messages.every((message) => isAllOnlyWake(message, targetKey));
+            const signature = allOnlyEpisode ? allWakeEpisodeSignature(messages) : null;
+            const deduped = allOnlyEpisode && signature !== null && signature === allBreaker.lastAllSignature;
+            const overBudget =
+              allOnlyEpisode && allBreaker.consecutiveAllWakes >= BOARD_WAIT_MAX_CONSECUTIVE_ALL_WAKES;
+            if (deduped || overBudget) {
+              suppressedAllEpisode = true;
+            } else {
+              if (allOnlyEpisode) {
+                allBreaker.consecutiveAllWakes += 1;
+                allBreaker.lastAllSignature = signature;
+              } else {
+                // Any direct/channel/any-post wake breaks the ack loop.
+                allBreaker.consecutiveAllWakes = 0;
+                allBreaker.lastAllSignature = null;
+              }
+              const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
+              if (current !== null) {
+                bestEffortUpdateMember(
+                  runDir,
+                  member,
+                  {
+                    lastReadSeq: Math.max(current.lastReadSeq, maxSeq),
+                    parkedSinceSeq: sinceSeq,
+                    state: "working",
+                  },
+                  receiptFailures,
+                );
+              }
+              return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
             }
-            return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
           }
           const now = Date.now();
           if (now >= deadline) {
             // headSeq from the SAME snapshot the wake scan just checked:
-            // every post up to it was scanned and did not wake this member.
+            // every post up to it was scanned and did not wake this member
+            // (or was breaker-suppressed, #372 — flagged below).
             const last = snapshot[snapshot.length - 1];
-            return jsonResult({ outcome: "timeout", messages: [], headSeq: last !== undefined ? last.seq : sinceSeq });
+            return jsonResult({
+              outcome: "timeout",
+              messages: [],
+              headSeq: last !== undefined ? last.seq : sinceSeq,
+              ...(suppressedAllEpisode ? { breaker: "all-ack-loop" } : {}),
+            });
           }
           await sleepMs(Math.min(BOARD_WAIT_POLL_MS, deadline - now));
         }
@@ -5568,7 +5687,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         for (;;) {
           // --- one slice: load, detect, dormant checks, quota scan, alert gate.
           const board = readBoard(runDir, 0);
-          const members = withSynthesizedCoordinator(loadMembers(runDir).members, board);
+          const members = loadMembers(runDir).members;
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
           // #344: pass now so stale-working (hung) members stop masking stalls.
@@ -5579,12 +5698,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
           if (!hasLiveNonMonitor) {
             state.quietStreak = 0;
-            state.quietHeadSeq = null;
+            state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
           if (doneSeq !== null && headSeq === doneSeq) {
             state.quietStreak = 0;
-            state.quietHeadSeq = null;
+            state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
           }
           await monitorQuotaScan(ctx, runDir, state, members, headSeq);
@@ -5596,10 +5715,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             return jsonResult({ outcome: "timeout", report });
           }
           if (!report.stalled) {
-            // Quiet ticks count only while the board head is unmoved:
-            // a new head starts a fresh quiet episode.
-            if (state.quietHeadSeq !== headSeq) {
-              state.quietHeadSeq = headSeq;
+            // #371: quiet ticks count only while the FULL input signature
+            // (board head + member states/updatedAt) is unmoved since the
+            // last slice. Any receipt/board churn — a new head, a state
+            // flip, or a receipt-only updatedAt bump that broke the
+            // previous slice early — starts a fresh quiet episode instead
+            // of counting the broken slice as a full quiet tick. A truly
+            // idle run (signature stable across slices) still goes
+            // dormant after MONITOR_QUIET_TICKS slices.
+            const signature = monitorSignature(members, headSeq);
+            if (state.quietSignature !== signature) {
+              state.quietSignature = signature;
               state.quietStreak = 0;
             }
             state.quietStreak += 1;
@@ -5609,12 +5735,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             if (state.quietStreak >= MONITOR_QUIET_TICKS) {
               // Consume the quiet episode so a later resume re-parks fresh.
               state.quietStreak = 0;
-              state.quietHeadSeq = null;
+              state.quietSignature = null;
               return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
             }
           } else {
             state.quietStreak = 0;
-            state.quietHeadSeq = null;
+            state.quietSignature = null;
             const changed = report.summary !== state.lastSummary;
             if (changed) state.alertsForStall = 0;
             const decision = nextMonitorAlert({
@@ -5670,7 +5796,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const freshBoard = readBoard(runDir, 0);
             const freshReport = detectStall(
               {
-                members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
+                members: loadMembers(runDir).members,
                 board: freshBoard,
                 doneSeq: monitorDoneSeq(freshBoard),
               },
