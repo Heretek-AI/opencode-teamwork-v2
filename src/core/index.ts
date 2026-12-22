@@ -3994,6 +3994,77 @@ function gitBranchExists(canonicalProject: string, branch: string): boolean {
   return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
 }
 
+/** Current branch checked out in `dir`, or null when not on a branch / not a repo. */
+function workspaceBranchOf(dir: string): string | null {
+  const result = runGit(["-C", dir, "branch", "--show-current"]);
+  if (!gitOk(result)) return null;
+  const branch = gitFirstLine(result);
+  return branch === "" ? null : branch;
+}
+
+/** `git rev-list --count <baseHead>..HEAD` in `wsDir` (adopt-time counting, #324). */
+function countCommitsAhead(wsDir: string, baseHead: string, memberName: string): number {
+  const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot count adopted commits for member ${memberName}`, result);
+  }
+  const text = gitFirstLine(result);
+  if (!/^[0-9]+$/.test(text)) {
+    return fail("io", `cannot count adopted commits for member ${memberName}: invalid rev-list count: ${boundedEcho(text)}`);
+  }
+  return Number(text);
+}
+
+/** Tip sha of `refs/heads/<branch>` in the project repo, or null when absent/unreadable. */
+function shareBranchTipSha(canonicalProject: string, branch: string): string | null {
+  const result = runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+  if (!gitOk(result)) return null;
+  const sha = gitFirstLine(result).toLowerCase();
+  return GIT_SHA_PATTERN.test(sha) ? sha : null;
+}
+
+/**
+ * Whether a share branch may be deleted on workspace removal (#324
+ * semantics, chosen deliberately): delete only when the step cannot
+ * destroy the sole copy of member work — the branch is absent, its tip
+ * is exactly the recorded baseHead (no commits were added), the
+ * coordinator marked the workspace landed, or its tip is already an
+ * ancestor of the project HEAD. Otherwise the branch is PRESERVED and
+ * a later same-name create adopts it (see createMemberWorkspaceInner);
+ * blindly `-D`-ing on remove would compound the dirty-work loss (#332).
+ * This governs only ref retention after the worktree itself is removed;
+ * it never decides the worktree's fate.
+ */
+function shareBranchSafeToDelete(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  baseHead: string | undefined,
+): boolean {
+  const tip = shareBranchTipSha(canonicalProject, branch);
+  if (tip === null) return true;
+  if (landed === true) return true;
+  if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip === baseHead.toLowerCase()) return true;
+  const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
+  return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
+}
+
+/**
+ * Delete the share branch when {@link shareBranchSafeToDelete} allows.
+ * Best-effort like other cleanup legs: a failed delete preserves the
+ * branch, and recreate-adopt (#324) recovers from the preserved ref —
+ * a spurious leak is recoverable, destroyed commits are not.
+ */
+function deleteShareBranchIfSafe(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  baseHead: string | undefined,
+): void {
+  if (!shareBranchSafeToDelete(canonicalProject, branch, landed, baseHead)) return;
+  runGit(["-C", canonicalProject, "branch", "-D", branch]);
+}
+
 function runIdFromRunDir(dir: string): string {
   const runId = parseRunDirSegments(dir).at(-1);
   if (runId === undefined) {
@@ -4082,7 +4153,10 @@ function replaceMemberWorkspace(
  * Idempotence: a member already holding a workspace path returns it
  * unchanged when mode+path match this request, and fails `invalid_member`
  * otherwise. Git failures fail closed (`io`) with no record update and a
- * best-effort cleanup of any partially created wsDir.
+ * best-effort cleanup of any partially created wsDir. A crash-orphaned
+ * checkout/branch with no record is adopted instead of wedging (#324):
+ * `baseHead` is then the project HEAD surveyed now and `commitsAhead`
+ * counts the preserved commits.
  */
 export function createMemberWorkspace(
   runDir: string,
@@ -4179,23 +4253,49 @@ function createMemberWorkspaceInner(
   // attempt created may be deleted. For share, probe existence before the
   // `worktree add -b` so a failed add that nevertheless created the branch
   // cleans up, while a pre-existing branch is always preserved.
+  //
+  // Crash-orphan adoption (#324): a kill between the git work and the
+  // record persist (or a prior remove that preserved an unlanded branch)
+  // leaves wsDir/branch behind with no record. Retrying create must
+  // recover, not wedge forever on "branch already exists": when wsDir
+  // already is a checkout of our branch, adopt it in place; when only
+  // the branch survives, add the worktree on the EXISTING branch
+  // (createdBranch stays null so failure cleanup preserves the ref and
+  // its commits). An adopted workspace bases `baseHead` on the project
+  // HEAD surveyed now, so commitsAhead honestly counts the preserved
+  // commits as ahead instead of falsely reporting them landed.
   let createdBranch: string | null = null;
+  let adoptedExisting = false;
   if (mode === "share") {
     const branchExistedBefore = gitBranchExists(canonicalProject, branch);
-    const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
-    if (!gitOk(result)) {
-      cleanupPartialWorkspace(
-        canonicalProject,
-        wsDir,
-        wsRootParent,
-        member.name,
-        mode,
-        existedBefore,
-        branchExistedBefore ? null : branch,
-      );
-      return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+    if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+      adoptedExisting = true;
+    } else if (branchExistedBefore && !existedBefore) {
+      const result = runGit(["-C", canonicalProject, "worktree", "add", wsDir, branch]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
+        return failGitIo(`cannot adopt share branch for member ${member.name}`, result);
+      }
+      adoptedExisting = true;
+    } else {
+      const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(
+          canonicalProject,
+          wsDir,
+          wsRootParent,
+          member.name,
+          mode,
+          existedBefore,
+          branchExistedBefore ? null : branch,
+        );
+        return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+      }
+      createdBranch = branch;
     }
-    createdBranch = branch;
+  } else if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+    // Branch-mode crash orphan: clone+checkout landed, record did not.
+    adoptedExisting = true;
   } else {
     const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
@@ -4212,8 +4312,14 @@ function createMemberWorkspaceInner(
   }
 
   let baseHead: string;
+  let initialCommitsAhead = 0;
   try {
-    baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    baseHead = adoptedExisting
+      ? gitHeadSha(canonicalProject, `cannot read project HEAD to adopt orphaned workspace for member ${member.name}`)
+      : gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    if (adoptedExisting) {
+      initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
+    }
   } catch (error) {
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
     throw error;
@@ -4232,7 +4338,7 @@ function createMemberWorkspaceInner(
           branch,
           baseHead,
           dirtyAtAdd,
-          commitsAhead: 0,
+          commitsAhead: initialCommitsAhead,
           landed: false,
           rootDir: canonicalProject,
         },
@@ -4354,6 +4460,17 @@ export function markWorkspaceLanded(
  * {@link replaceMemberWorkspace}) AFTER removal is verified (directory
  * absent via lstat); on failure the path is retained and a coded `io`
  * error propagates so cleanup can be retried.
+ *
+ * Share-branch lifecycle (#324): after a verified share removal the
+ * `teamwork/<runId>/<member>` branch is deleted only when safe (tip ==
+ * baseHead, marked landed, or already an ancestor of project HEAD —
+ * see {@link shareBranchSafeToDelete}); an unlanded branch is preserved
+ * so its commits survive, and a later create adopts it. A pathless
+ * record (crash between git work and persist, or post-remove state)
+ * recovers instead of wedging on "has no workspace path": an orphan at
+ * the expected path is removed with the same verified legs, and the
+ * branch rule above applies; only a record with neither path, orphan
+ * dir, nor branch fails `invalid_member`.
  */
 export function removeMemberWorkspace(
   runDir: string,
@@ -4376,12 +4493,6 @@ function removeMemberWorkspaceInner(
   const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return;
   const stored = member.workspace.path;
-  if (stored === undefined) {
-    failInvalidMember(`member ${member.name} has no workspace path to remove`);
-  }
-  if (!isAbsolute(stored)) {
-    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
-  }
   const runId = runIdFromRunDir(dir);
   const handle = loadRun(dir, options);
   // Owning checkout: the persisted rootDir when present (creation may have
@@ -4391,6 +4502,42 @@ function removeMemberWorkspaceInner(
       ? canonicalProjectDir(member.workspace.rootDir)
       : canonicalProjectDir(handle.projectDir);
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  if (stored === undefined) {
+    // Pathless recovery (#324): crash-orphaned dir/branch at the exact
+    // expected path, or a preserved unlanded branch from a prior remove.
+    // Recover with the same verified legs instead of wedging forever.
+    const expectedWs = join(wsRootParent, member.name);
+    const branch = `teamwork/${runId}/${member.name}`;
+    const wsExists = pathExistsLstat(expectedWs);
+    const branchExists = member.workspace.mode === "share" && gitBranchExists(canonicalProject, branch);
+    if (!wsExists && !branchExists) {
+      failInvalidMember(`member ${member.name} has no workspace path to remove`);
+    }
+    assertNoSymlinkComponents(canonicalProject, expectedWs);
+    if (wsExists) {
+      if (member.workspace.mode === "share") {
+        runGit(["-C", canonicalProject, "worktree", "remove", "--force", expectedWs]);
+        removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        runGit(["-C", canonicalProject, "worktree", "prune"]);
+        if (pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`);
+        }
+      } else {
+        const containedRemoved = removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        if (!containedRemoved || pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
+        }
+      }
+    }
+    if (member.workspace.mode === "share") {
+      deleteShareBranchIfSafe(canonicalProject, branch, member.workspace.landed, member.workspace.baseHead);
+    }
+    replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
+    return;
+  }
+  if (!isAbsolute(stored)) {
+    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
+  }
   const canonicalStored = canonicalIfExists(stored);
   if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
     failInvalidMember(
@@ -4416,6 +4563,18 @@ function removeMemberWorkspaceInner(
     }
     if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
       failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
+    }
+    // Branch lifecycle (#324): the worktree is gone and verified; delete
+    // the branch only when it cannot hold the sole copy of member work.
+    // Only the exact derived branch name is ever deleted.
+    const derivedBranch = `teamwork/${runId}/${member.name}`;
+    if (member.workspace.branch === derivedBranch) {
+      deleteShareBranchIfSafe(
+        canonicalProject,
+        derivedBranch,
+        member.workspace.landed,
+        member.workspace.baseHead,
+      );
     }
   } else {
     const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);

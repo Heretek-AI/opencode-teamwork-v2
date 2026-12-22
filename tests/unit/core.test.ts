@@ -2875,6 +2875,102 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
   );
 });
 
+describe("#324 share branch lifecycle: no leak, no wedge, crash orphans recover", () => {
+  const branchTip = (project: string, runId: string, member: string): string =>
+    git(project, ["rev-parse", `refs/heads/teamwork/${runId}/${member}`]);
+
+  test("remove share with no new commits deletes the branch; same-name recreate succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmbranch2" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(ws.path as string)).toBe(false);
+    expect(() => branchTip(project, "run-rmbranch2", "alice")).toThrow();
+    // The old leak wedged every same-name recreate on "branch already exists".
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(ws.path);
+    expect(branchTip(project, "run-rmbranch2", "alice")).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("remove share preserves unlanded commits on the branch; recreate adopts them", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-keepbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+    const keptSha = commitFile(wsPath, "work.txt", "alice work\n", "alice work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    // Not landed and not contained in project HEAD: the ref (and the only
+    // copy of the commit) must survive removal.
+    expect(branchTip(project, "run-keepbranch", "alice")).toBe(keptSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(wsPath);
+    expect(recreated.baseHead).toBe(head);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(keptSha);
+    expect(readFileSync(join(wsPath, "work.txt"), "utf8")).toBe("alice work\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+
+  test("remove share deletes a landed branch (coordinator-marked)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-landbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    commitFile(ws.path as string, "work.txt", "landed work\n", "landed work");
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(() => branchTip(project, "run-landbranch", "alice")).toThrow();
+  });
+
+  test("crash-orphaned share worktree+branch with no record is adopted on retry create", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crash" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    // Simulate SIGKILL between `worktree add -b` and record persist: the
+    // worktree and branch exist, the member record does not mention them.
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crash", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crash/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+    const adopted = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(adopted.path).toBe(wsPath);
+    expect(adopted.branch).toBe("teamwork/run-crash/alice");
+    expect(adopted.baseHead).toBe(head);
+    expect(adopted.commitsAhead).toBe(1);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(readFileSync(join(wsPath, "orphan.txt"), "utf8")).toBe("orphan work\n");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBe(wsPath);
+  });
+
+  test("pathless remove recovers a crash orphan (no 'has no workspace path' wedge)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crashrm" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    updateMember(run.runDir, "alice", { workspace: { mode: "share" } }, opts);
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crashrm", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crashrm/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
+    // Unlanded orphan commit survives on the preserved branch; recreate adopts.
+    expect(branchTip(project, "run-crashrm", "alice")).toBe(orphanSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(recreated.path).toBe(wsPath);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tier 3E-A (§3.5/Q7): pure stall detection + monitor alert gate (#187 #212 #245)
 // Fixtures are literal MemberRecord/BoardMessage objects: detectStall is pure
