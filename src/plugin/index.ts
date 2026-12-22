@@ -51,7 +51,16 @@
  * channel so the host-drift smoke can assert positive evidence (#201).
  */
 import {
+  ID_PATTERN,
+  MAX_BOARD_TEXT_BYTES,
+  MAX_GOAL_BYTES,
+  MAX_PLAN_BYTES,
+  MEMBER_PATTERN,
+  VIEW_KINDS,
+  VIEW_SEVERITIES,
+  VIEW_STATES,
   appendBoardMessage,
+  boundedEcho,
   createRun,
   isValidRunId,
   listRuns,
@@ -86,12 +95,37 @@ export interface ToolCallContext {
   [key: string]: unknown;
 }
 
+/**
+ * JSON Schema accepted by the host for a tool input (#157). Deliberately a
+ * loose recursive shape: schemas mirror core constraints (runId/member
+ * patterns, sinceSeq minimum, text caps, view/plan required lists) without
+ * trying to encode the full recursive core validators — core enforcement in
+ * the execute bodies remains the invariant, the schema is advisory.
+ */
+export interface ToolInputSchema {
+  type?: string | string[];
+  description?: string;
+  pattern?: string;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  minItems?: number;
+  maxItems?: number;
+  minProperties?: number;
+  required?: string[];
+  properties?: Record<string, ToolInputSchema>;
+  items?: ToolInputSchema;
+  additionalProperties?: boolean | ToolInputSchema;
+  enum?: readonly string[];
+  [key: string]: unknown;
+}
+
 export interface ToolDefinition {
   name: string;
   description: string;
   input: {
     type: "object";
-    properties: Record<string, { type: string; description?: string }>;
+    properties: Record<string, ToolInputSchema>;
     required?: string[];
     additionalProperties?: boolean;
   };
@@ -174,8 +208,20 @@ function errorMessage(error: unknown): string {
   return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
 }
 
+/**
+ * Final bound on any ERROR text returned to the host (#159): user-controlled
+ * fragments are already capped at their source via core `boundedEcho`; this
+ * caps the whole line (512 chars, CR/LF escaped) so no unforeseen unbounded
+ * error message can flood the model context. Normal diagnostics are shorter
+ * and pass through unchanged.
+ */
+function capErrorText(message: string): string {
+  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
+}
+
 function errorResult(error: unknown): ToolResult {
-  const message = errorMessage(error);
+  const message = capErrorText(errorMessage(error));
   return textResult(message.startsWith("ERROR:") ? message : `ERROR: ${message}`);
 }
 
@@ -197,6 +243,7 @@ async function guard(fn: () => Promise<ToolResult>): Promise<ToolResult> {
  * failures are only recorded locally.
  */
 function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): void {
+  const boundedMessage = capErrorText(message);
   const failures: string[] = [];
   try {
     const logObj = safeGet(hostCtx, "log");
@@ -205,14 +252,14 @@ function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): 
       const fn = safeGet(logObj, name);
       if (typeof fn !== "function") continue;
       try {
-        (fn as (msg: string) => unknown).call(logObj, message);
+        (fn as (msg: string) => unknown).call(logObj, boundedMessage);
         return;
       } catch (error) {
         failures.push(errorMessage(error));
       }
     }
     try {
-      console.warn(message);
+      console.warn(boundedMessage);
     } catch (error) {
       failures.push(errorMessage(error));
     }
@@ -229,13 +276,13 @@ function requireInputObject(input: unknown): Record<string, unknown> {
 
 function assertAllowedKeys(input: Record<string, unknown>, allowed: readonly string[]): void {
   for (const key of Object.keys(input).sort((a, b) => a.localeCompare(b))) {
-    if (!allowed.includes(key)) throw new InputError(`unexpected input field: ${key}`);
+    if (!allowed.includes(key)) throw new InputError(`unexpected input field: ${boundedEcho(key)}`);
   }
 }
 
 function requireRunId(input: Record<string, unknown>): string {
   const runId = input["runId"];
-  if (!isValidRunId(runId)) throw new InputError(`invalid runId: ${String(runId)}`);
+  if (!isValidRunId(runId)) throw new InputError(`invalid runId: ${boundedEcho(runId)}`);
   return runId;
 }
 
@@ -399,14 +446,21 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
   if (roleToken !== undefined && lower !== roleToken) {
     throw new InputError(
-      `board_post denied: agent ${identity} is not a bound standing-role identity`,
+      `board_post denied: agent ${boundedEcho(identity)} is not a bound standing-role identity`,
     );
+  }
+  // #238: the narrator is files-only (GT §4.1) — it may board_read and
+  // view_write, but never post, even as itself. Frontmatter denies this
+  // too, but custom-tool actions may not be permission-checked by the
+  // host, so the tool itself refuses (mirroring the view/plan gates).
+  if (lower === "narrator") {
+    throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
   if (STANDING_ROLE_AGENTS.has(lower)) {
     const author = from.trim().replace(/^@/, "").toLowerCase();
     if (author !== lower) {
       throw new InputError(
-        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : author}`,
+        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
       );
     }
   }
@@ -475,6 +529,28 @@ function isPlanWriteTool(toolName: string): boolean {
   return toolName === "plan_write" || toolName.endsWith("_plan_write");
 }
 
+function isBoardPostTool(toolName: string): boolean {
+  return toolName === "board_post" || toolName.endsWith("_board_post");
+}
+
+function isBoardWaitTool(toolName: string): boolean {
+  return toolName === "board_wait" || toolName.endsWith("_board_wait");
+}
+
+function isNarratorAgentString(agent: string): boolean {
+  return agent.trim().toLowerCase() === "narrator";
+}
+
+/**
+ * Narrator detection for DENY-direction hook checks (#238): exact identity
+ * via `agentOf`, plus exact candidates hidden in object-shaped agent values
+ * (the same extraction the shell denial uses). Never throws.
+ */
+function eventIsNarrator(event: unknown): boolean {
+  if (isNarratorAgentString(agentOf(event))) return true;
+  return agentNameCandidates(event).some((candidate) => isNarratorAgentString(candidate));
+}
+
 /**
  * Mutate `effect`/`denied` on the event when the host object allows it,
  * then READ BACK to verify the mutation actually took effect (#169). On
@@ -515,6 +591,163 @@ function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?:
   }
 }
 
+/**
+ * Host schema fragments (#157), mirroring core exactly where core defines
+ * the rule: runId pattern/maxLength come from core `ID_PATTERN`
+ * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
+ * `MEMBER_PATTERN` (2A lowercase member names). Text maxLength values mirror
+ * the core UTF-8 byte caps char-for-char as a generous advisory bound;
+ * multibyte enforcement stays in core.
+ */
+function runIdSchema(): ToolInputSchema {
+  return {
+    type: "string",
+    pattern: ID_PATTERN.source,
+    minLength: 1,
+    maxLength: 40,
+    description: "Run id (^[a-z0-9-]{1,40}$).",
+  };
+}
+
+function memberSchema(description: string): ToolInputSchema {
+  return {
+    type: "string",
+    pattern: MEMBER_PATTERN.source,
+    minLength: 1,
+    maxLength: 32,
+    description,
+  };
+}
+
+function sinceSeqSchema(description: string): ToolInputSchema {
+  return { type: "integer", minimum: 0, description };
+}
+
+function viewEnumFields(): Record<string, ToolInputSchema> {
+  return {
+    state: { type: "string", enum: [...VIEW_STATES] },
+    kind: { type: "string", enum: [...VIEW_KINDS] },
+    severity: { type: "string", enum: [...VIEW_SEVERITIES] },
+  };
+}
+
+/** §8 view top-level required list + scalar/nested shapes (advisory; core validates). */
+function viewSchema(): ToolInputSchema {
+  const itemList = (): ToolInputSchema => ({
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        id: { type: "string", pattern: ID_PATTERN.source, minLength: 1, maxLength: 40 },
+        ...viewEnumFields(),
+      },
+    },
+  });
+  return {
+    type: "object",
+    description: "Narrator view artifact (§8 shape, serialized <64KB); core validator is authoritative.",
+    required: [
+      "version",
+      "as_of_seq",
+      "updated_at",
+      "headline",
+      "phase",
+      "attention",
+      "workstreams",
+      "milestones",
+      "risks",
+      "goal",
+      "running_summary",
+      "threads",
+      "reel",
+    ],
+    properties: {
+      version: { description: "Non-empty string or finite number." },
+      as_of_seq: { type: "integer", minimum: 0 },
+      updated_at: { type: "string", minLength: 1 },
+      headline: { type: "string" },
+      phase: {
+        type: "object",
+        required: ["label", "index", "total"],
+        properties: {
+          label: { type: "string" },
+          index: { type: "integer", minimum: 0 },
+          total: { type: "integer", minimum: 1 },
+        },
+      },
+      attention: itemList(),
+      workstreams: itemList(),
+      milestones: itemList(),
+      risks: itemList(),
+      goal: { type: "string", description: "Run goal as a plain string (never a {title,line} object)." },
+      running_summary: { type: "string" },
+      threads: {
+        type: "array",
+        minItems: 1,
+        maxItems: 6,
+        items: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: { type: "string", pattern: ID_PATTERN.source, minLength: 1, maxLength: 40 },
+            ...viewEnumFields(),
+          },
+        },
+      },
+      reel: {
+        type: "object",
+        required: ["frames"],
+        properties: {
+          frames: { type: "array", minItems: 2, maxItems: 24 },
+        },
+      },
+    },
+  };
+}
+
+/** §8 plan top-level required list + scalar shapes (advisory; core validates). */
+function planSchema(): ToolInputSchema {
+  return {
+    type: "object",
+    description: `Coordinator plan artifact (§8 shape, serialized at most ${MAX_PLAN_BYTES} bytes); core validator is authoritative.`,
+    required: ["goal", "tasks", "threads"],
+    properties: {
+      goal: {
+        type: "object",
+        required: ["title", "line"],
+        properties: {
+          title: { type: "string", minLength: 1, description: "4-8 words." },
+          line: { type: "string", minLength: 1, description: "At most 12 words." },
+        },
+      },
+      tasks: {
+        type: "object",
+        minProperties: 1,
+        description: "Non-empty member->non-empty-string record.",
+        additionalProperties: { type: "string", minLength: 1 },
+      },
+      threads: {
+        type: "array",
+        minItems: 1,
+        maxItems: 6,
+        items: {
+          type: "object",
+          required: ["id", "title", "goal", "tasks"],
+          properties: {
+            id: { type: "string", pattern: ID_PATTERN.source, minLength: 1, maxLength: 40 },
+            title: { type: "string", minLength: 1 },
+            goal: { type: "string", minLength: 1 },
+            tasks: {
+              description:
+                "Non-empty string, non-empty array of non-empty strings, or non-empty member->non-empty-string record.",
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
 function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.namespace({
     name: "teamwork",
@@ -547,7 +780,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "Optional run goal recorded in run.json." },
+        goal: {
+          type: "string",
+          maxLength: MAX_GOAL_BYTES,
+          description: `Optional run goal recorded in run.json (at most ${MAX_GOAL_BYTES} UTF-8 bytes).`,
+        },
       },
       additionalProperties: false,
     },
@@ -582,13 +819,18 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.add({
     name: "board_post",
     description:
-      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/narrator/monitor/verifier) must post as themselves (#113); unknown/sharded agent identities are refused (#168); workers post under their instance member name.",
+      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name.",
     input: {
       type: "object",
       properties: {
-        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
-        from: { type: "string", description: "Author member name." },
-        text: { type: "string", description: "Message text (non-empty)." },
+        runId: runIdSchema(),
+        from: { type: "string", minLength: 1, maxLength: 64, description: "Author member name." },
+        text: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_BOARD_TEXT_BYTES,
+          description: `Message text (non-empty, at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes).`,
+        },
       },
       required: ["runId", "from", "text"],
       additionalProperties: false,
@@ -614,13 +856,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
-        sinceSeq: { type: "integer", description: "Only messages with seq > sinceSeq." },
-        member: {
-          type: "string",
-          description:
-            "Optional member name; when non-empty, validate it and annotate each message with `wakes` for that member. Empty/whitespace-only = absent.",
-        },
+        runId: runIdSchema(),
+        sinceSeq: sinceSeqSchema("Only messages with seq > sinceSeq."),
+        member: memberSchema(
+          "Optional member name; when present, annotate each message with `wakes` for that member. Omit to read the whole board.",
+        ),
       },
       required: ["runId"],
       additionalProperties: false,
@@ -656,21 +896,27 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
-        member: { type: "string", description: "Waiting member name." },
-        sinceSeq: { type: "integer", description: "Only wake on messages with seq > sinceSeq." },
+        runId: runIdSchema(),
+        member: memberSchema("Waiting member name."),
+        sinceSeq: sinceSeqSchema("Only wake on messages with seq > sinceSeq."),
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "member", "sinceSeq"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
+        // #238: the narrator is files-only (GT §4.1) — it may board_read
+        // and view_write, but must not wait on the board either.
+        const rawAgent = rawAgentValue(callCtx);
+        if (typeof rawAgent === "string" && rawAgent.trim().toLowerCase() === "narrator") {
+          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+        }
         return jsonResult(messagesFor(member, runDirFor(ctx, runId), sinceSeq));
       }),
   });
@@ -681,8 +927,8 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
-        view: { type: "object", description: "Narrator view artifact (§8 shape)." },
+        runId: runIdSchema(),
+        view: viewSchema(),
       },
       required: ["runId", "view"],
       additionalProperties: false,
@@ -698,7 +944,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Fail closed (audit F2): unknown/empty agent is denied, matching the
         // tool.execute.before hook — the tool itself must not depend on it.
         if (!isViewWriteAgent(agent)) {
-          throw new InputError(`view_write denied for agent: ${agent === "" ? "<unknown>" : agent}`);
+          throw new InputError(
+            `view_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
+          );
         }
         writeView(runDirFor(ctx, runId), view);
         return jsonResult({ ok: true, runId });
@@ -712,8 +960,8 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     input: {
       type: "object",
       properties: {
-        runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
-        plan: { type: "object", description: "Coordinator plan artifact (§8 shape)." },
+        runId: runIdSchema(),
+        plan: planSchema(),
       },
       required: ["runId", "plan"],
       additionalProperties: false,
@@ -729,7 +977,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Fail closed (#113): plan.json is the coordinator artifact (§8),
         // mirroring the view_write gate — unknown/empty agent is denied.
         if (!isPlanWriteAgent(agent)) {
-          throw new InputError(`plan_write denied for agent: ${agent === "" ? "<unknown>" : agent}`);
+          throw new InputError(
+            `plan_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
+          );
         }
         writePlan(runDirFor(ctx, runId), plan);
         return jsonResult({ ok: true, runId });
@@ -742,7 +992,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
     try {
       if (!isRecord(event)) return;
       const agent = agentOf(event);
-      const display = agent === "" ? (agentNameCandidates(event)[0] ?? "<unknown>") : agent;
+      const display = boundedEcho(agent === "" ? (agentNameCandidates(event)[0] ?? "<unknown>") : agent);
       const action = asString(safeGet(event, "action"));
       const tool = toolNameOf(event);
       // Deny-direction extraction (#169): object-shaped agents and
@@ -768,7 +1018,17 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       if (!isRecord(event)) return;
       const toolName = toolNameOf(event);
       const agent = agentOf(event);
-      const display = agent === "" ? "<unknown>" : agent;
+      const display = boundedEcho(agent === "" ? "<unknown>" : agent);
+      // #238: narrator is files-only (GT §4.1) — deny board_post/board_wait
+      // in the hook as well as in the tool bodies, because custom-tool
+      // actions may not be permission-checked by the host. All other
+      // agents keep their existing rules (no general role table here).
+      if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
+        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx);
+      }
+      if (isBoardWaitTool(toolName) && eventIsNarrator(event)) {
+        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx);
+      }
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
         markDenied(
           event,
@@ -785,7 +1045,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
         markDenied(
           event,
           notes,
-          `subagent spawn denied for non-coordinator agent ${display} (tool ${toolName})`,
+          `subagent spawn denied for non-coordinator agent ${display} (tool ${boundedEcho(toolName)})`,
           hostCtx,
         );
       }
