@@ -400,11 +400,9 @@ fixed interpreter in src/plugin/index.ts — no dynamic code execution by
 default; Sonar S1523): steps `log, phase, sleep, call, agent, agentMany,
 budget, tokens_used, trajectory, bindings, return` with expressions
 `$args/$result/$var/$get/$template/$agent/$call/$tokens_used/$trajectory/$sleep`.
-**Trust boundary**: by default a spec is inert data. JS code evaluation
-exists only behind an explicit opt-in (`allowCode:true` **and** host env
-`TEAMWORK_WORKFLOW_CODE=1`, `node:vm` sandbox); when enabled, script contents
-are executable code and must be trusted exactly like shell commands. Never
-enable code mode for untrusted or model-invented-without-review scripts.
+**Trust boundary**: a spec is inert data — there is no code mode at all
+(`allowCode:true` is rejected; evaluation was removed because S1523 flags
+any dynamic-code sink, gated or not).
 
 - `agent(prompt, schema, opts{role,type_name,workspace,model})` →
   `session.create({agent: type_name==="self" ? callCtx.agent : type_name,
@@ -640,8 +638,8 @@ operator-declared via CLI `tiers`/`setWorkflowTier` (3E-B CLI landed here).
 
 **Post-merge divergence (Sonar S1523):** `workflow_run` scripts are now
 **declarative JSON specs** interpreted by fixed TypeScript (steps/exprs in
-§3.4 as amended) — no `Function`/`vm` evaluation by default. JS evaluation
-survives only behind `allowCode:true` + host env `TEAMWORK_WORKFLOW_CODE=1`.
+§3.4 as amended) — no `Function`/`vm` evaluation at all (`allowCode:true`
+fails loudly; retained in schema only so stale callers error clearly).
 Consequences vs the original §3.4b design: no try/catch (a failed step fails
 the workflow; budget breaches surface as workflow failure, not catchable
 values), no arbitrary computation (bindings/exprs only), `agentMany` replaces

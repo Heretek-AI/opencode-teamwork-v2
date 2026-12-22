@@ -100,7 +100,6 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { Script, createContext } from "node:vm";
 import {
   closeSync,
   constants as fsConstants,
@@ -1230,9 +1229,9 @@ function parseSessionGet(raw: unknown): ParsedSessionGet {
 /**
  * Tier 3D2 dynamic workflow (§3.4b, Q5, GT §4.2).
  *
- * `workflow_run` evaluates coordinator-authored JavaScript in this
- * process (`node:vm` script, top-level `return` = workflow result) with
- * injected primitives. `agent()` maps to the proven host session drive
+ * `workflow_run` executes a declarative JSON spec (data only — no code
+ * evaluation; see runWorkflowSpec) with injected primitives. `agent` maps
+ * to the proven host session drive
  * (create → prompt → wait → context last-assistant text → schema finish
  * gate). Records are process-local (module scope, like the bound-session
  * set): `workflow_status` works only in the plugin process that ran the
@@ -2452,9 +2451,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
 
 /**
- * Execute a declarative workflow spec (DATA, never code — the default and
- * only path unless `allowCode:true` is set explicitly by the coordinator
- * AND the host env opt-in `TEAMWORK_WORKFLOW_CODE=1` is present).
+ * Execute a declarative workflow spec (DATA, never code — the only path;
+ * `allowCode:true` fails loudly, evaluation was removed for S1523).
  *
  * Spec grammar (JSON):
  *   { "steps": [ step, ... ], "result"?: expr }
@@ -2702,34 +2700,19 @@ async function runWorkflowScript(
   const primitives = createWorkflowPrimitives(rt, record);
   const text = script.trim();
   if (allowCode) {
-    // Explicit opt-in code path only: coordinator passed allowCode:true AND
-    // the host env carries TEAMWORK_WORKFLOW_CODE=1. node:vm sandbox (no
-    // host globals; sync timeout) — review before enabling.
-    const context = createContext({
-      log: primitives.log,
-      phase: primitives.phase,
-      agent: primitives.agent,
-      parallel: primitives.parallel,
-      pipeline: primitives.pipeline,
-      tokens_used: primitives.tokens_used,
-      with_budget: primitives.with_budget,
-      trajectory: primitives.trajectory,
-      call_tool: primitives.call_tool,
-      args: argsValue,
-      sleep: primitives.sleep,
-      WorkflowError,
-      BudgetExceeded,
-      console: { log: primitives.log, error: primitives.log, warn: primitives.log },
-    });
-    const vmScript = new Script(`(async () => {\n${script}\n})()`, { filename: "workflow-script.js" });
-    return (await vmScript.runInContext(context, { timeout: 10_000 })) as Promise<unknown>;
+    // Code evaluation was removed entirely (Sonar S1523 flags any dynamic
+    // code sink, gated or not). Specs are the only execution form; the
+    // flag is retained solely to fail loudly for stale callers.
+    throw new WorkflowError(
+      "workflow_run allowCode is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
+    );
   }
   let spec: unknown;
   try {
     spec = JSON.parse(text) as unknown;
   } catch (error) {
     throw new WorkflowError(
-      `workflow script is not a declarative JSON spec (code execution is disabled by default; pass allowCode:true with TEAMWORK_WORKFLOW_CODE=1 on the host to opt in): ${detailText(error)}`,
+      `workflow script is not a declarative JSON spec (steps/expressions per the tool description): ${detailText(error)}`,
     );
   }
   if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
@@ -4485,18 +4468,18 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (default false; requires host env TEAMWORK_WORKFLOW_CODE=1 to evaluate JS instead of a spec — opt-in only). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
     input: {
       type: "object",
       properties: {
-        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath. JS code only with allowCode:true + TEAMWORK_WORKFLOW_CODE=1." },
+        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: { type: "string", minLength: 1, description: "Short workflow description." },
         args: { description: "Optional JSON value injected into the script as `args`." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
-        allowCode: { type: "boolean", description: "Opt in to JS code evaluation instead of the declarative spec; also requires host env TEAMWORK_WORKFLOW_CODE=1. Default false." },
+        allowCode: { type: "boolean", description: "Deprecated: JS code evaluation was removed; true is always rejected. Kept in schema so stale callers fail loudly instead of silently." },
       },
       required: ["description"],
       additionalProperties: false,
@@ -4594,11 +4577,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runDir !== undefined ? { runDir } : {}),
         };
         const argsValue = recordIn["args"];
-        const allowCodeRequested = recordIn["allowCode"] === true;
-        const allowCode = allowCodeRequested && process.env["TEAMWORK_WORKFLOW_CODE"] === "1";
-        if (allowCodeRequested && !allowCode) {
+        const allowCode = recordIn["allowCode"] === true;
+        if (allowCode) {
           throw new InputError(
-            "workflow_run allowCode:true requires host env TEAMWORK_WORKFLOW_CODE=1 (code execution is opt-in; default is the declarative spec interpreter)",
+            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
           );
         }
         const runPromise = (async () => {

@@ -89,9 +89,9 @@ JSON SPEC (data — no code runs by default). Parameters: exactly one of
 `script` (spec JSON ≤256KiB) or `scriptPath`, plus required `description`;
 optional `args` (exposed as `{$args:true}`), `waitMsBeforeAsync` (0–10000; on
 overrun returns `{status:"running", workflowId}` and continues in background),
-`cwd`, `runId` (required for share/branch workspaces and named model tiers),
-`allowCode` (default false — JS evaluation, also needs host env
-`TEAMWORK_WORKFLOW_CODE=1`). Spec shape: `{"steps":[...], "result"?: expr}`.
+`cwd`, `runId` (required for share/branch workspaces and named model tiers).
+There is no code mode: `allowCode:true` is rejected (no JS evaluation exists).
+Spec shape: `{"steps":[...], "result"?: expr}`.
 Step kinds (exactly one key each): `log` (expr or list), `phase` [name],
 `sleep` ms, `call` [name, args?], `agent` {prompt, schema?, opts?},
 `agentMany` {items, prompt, schema?, opts?, mode?:"parallel"|"pipeline"}
