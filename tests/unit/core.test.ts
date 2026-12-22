@@ -1660,6 +1660,47 @@ describe("empty/relative XDG_DATA_HOME (#319)", () => {
   });
 });
 
+describe("readBoard never split-brains from loadRun (#434/#323)", () => {
+  test("corrupt run.json: readBoard fails invalid_json instead of serving the board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), "GARBAGE{{{");
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => readBoardForMember(run.runDir, "w1", 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => messagesFor("w1", run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing run.json: readBoard fails not_found", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "run.json"));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "not_found");
+  });
+
+  test("runId-mismatched run.json: readBoard fails invalid_json", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    const record = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+    record["runId"] = "run-other";
+    writeFileSync(join(run.runDir, "run.json"), JSON.stringify(record));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing board.jsonl is damage (not_found), never an empty board; a present empty board still reads []", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Healthy empty: createRun initializes board.jsonl present-but-empty.
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    rmSync(join(run.runDir, "board.jsonl"));
+    const err = catchRunError(() => readBoard(run.runDir, 0, { dataDir: xdg }));
+    expect(err.code).toBe("not_found");
+    expect(err.message).toContain("board missing");
+  });
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();

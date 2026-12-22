@@ -2703,18 +2703,30 @@ export function appendBoardMessage(
   }
 }
 
-/** Messages with `seq > sinceSeq` (default 0 = all), in board order. */
+/**
+ * Messages with `seq > sinceSeq` (default 0 = all), in board order.
+ * Fail-closed lineage (#434/#323): the run gate ({@link loadRun}) runs
+ * first, exactly as appends have always required — a corrupt, missing,
+ * or runId-mismatched `run.json` refuses the read instead of serving
+ * board content for a run `status` calls corrupt. A missing
+ * `board.jsonl` is store damage (`not_found`), never an empty board:
+ * {@link createRun} initializes the file before publishing `run.json`,
+ * so only a present-but-empty board reads as `[]`.
+ */
 export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions): BoardMessage[] {
   const since = validateSinceSeq(sinceSeq);
   const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
   const boardPath = join(dir, "board.jsonl");
   let content: string;
   try {
     content = readTextNoFollow(boardPath);
   } catch (error) {
-    // A missing board reads as empty (historical contract); a symlinked or
-    // swapped board fails closed through the O_NOFOLLOW fd read (#165).
-    if (error instanceof RunError && error.code === "not_found") return [];
+    // A symlinked or swapped board fails closed through the O_NOFOLLOW
+    // fd read (#165); a missing board is damage, not an empty board (#160).
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
     throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
