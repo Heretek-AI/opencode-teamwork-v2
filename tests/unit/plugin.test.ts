@@ -1101,6 +1101,51 @@ describe("board_post identity fail-closed (#168)", () => {
     expectError(await post({ runId, from: "alice", text: "spoof" }, { agent: "verifier" }));
     expectError(await post({ runId, from: "coordinator", text: "spoof" }, { agent: "monitor" }));
   });
+
+  test("#373 non-standing sessions cannot forge standing-role authorship (coordinator/monitor/verifier/narrator, incl. done)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "issue373-forge" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    const read = toolByName(tools, "board_read").execute;
+
+    const forgeries: Array<[unknown, string, Record<string, unknown> | undefined]> = [
+      [{ agent: "worker" }, "coordinator", undefined],
+      [{ agent: "worker" }, "coordinator", { kind: "done" }],
+      [{ agent: "general" }, "coordinator", undefined],
+      [{ agent: "worker" }, "monitor", undefined],
+      [{ agent: "worker" }, "verifier", undefined],
+      [{ agent: "worker" }, "verifier", { kind: "done" }],
+      [{ agent: "general" }, "narrator", undefined],
+      [{ agent: "alice-1" }, "coordinator", undefined],
+    ];
+    for (const [callCtx, from, extra] of forgeries) {
+      const denied = expectError(
+        await post({ runId: created.runId, from, text: `@alice FORGED by ${from}`, ...extra }, callCtx as never),
+      );
+      expect(denied).toContain("board_post denied");
+    }
+    // Nothing was appended by any forgery attempt.
+    const board = parseJsonText(await read({ runId: created.runId })) as unknown[];
+    expect(board).toEqual([]);
+
+    // Controls still post: exact standing roles as themselves, and a
+    // worker under its instance member name.
+    for (const [from, callCtx] of [
+      ["coordinator", { agent: "coordinator" }],
+      ["monitor", { agent: "monitor" }],
+      ["verifier", { agent: "verifier" }],
+      ["alice", { agent: "worker" }],
+    ] as Array<[string, unknown]>) {
+      const posted = parseJsonText(
+        await post({ runId: created.runId, from, text: "legit post" }, callCtx as never),
+      ) as { seq?: unknown; from?: unknown };
+      expect(typeof posted.seq).toBe("number");
+      expect(posted.from).toBe(from);
+    }
+  });
 });
 
 describe("permission hook shape variants + verified deny (#169)", () => {

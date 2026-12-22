@@ -3111,6 +3111,9 @@ function isPlanWriteAgent(agent: string): boolean {
  *   (`narrator-1`, `team/monitor`, `worker-coordinator`): REFUSED;
  * - an exact standing role (coordinator/narrator/monitor/verifier,
  *   case-insensitive): bound — must post as itself;
+ * - #373 inverse: a standing-role author name in `from` may only be used
+ *   by that exact identity — worker/general/shard callers posting as
+ *   coordinator/monitor/verifier/narrator (incl. kind "done") are refused;
  * - any other named identity (`worker`, a member name, a member shard):
  *   unconstrained, so worker instance member names (@alice wake routing)
  *   keep working.
@@ -3137,13 +3140,22 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   if (lower === "narrator") {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
-  if (STANDING_ROLE_AGENTS.has(lower)) {
-    const author = from.trim().replace(/^@/, "").toLowerCase();
-    if (author !== lower) {
-      throw new InputError(
-        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
-      );
-    }
+  const author = from.trim().replace(/^@/, "").toLowerCase();
+  if (STANDING_ROLE_AGENTS.has(lower) && author !== lower) {
+    throw new InputError(
+      `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
+    );
+  }
+  // #373 inverse binding: a standing-role AUTHOR name may only be used by
+  // that exact role identity. Without this, any worker/general session
+  // could forge coordinator briefs/[title] posts, structured done
+  // completions, and monitor/verifier posts by simply naming them in
+  // `from` — the caller-bound check above only ever constrained callers
+  // who themselves claimed a standing role.
+  if (STANDING_ROLE_AGENTS.has(author) && author !== lower) {
+    throw new InputError(
+      `board_post denied: agent ${boundedEcho(identity)} must not post as standing role ${author}`,
+    );
   }
 }
 
