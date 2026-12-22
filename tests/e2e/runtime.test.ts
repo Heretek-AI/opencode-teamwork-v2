@@ -245,7 +245,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
         "3. teamwork_run_list with no arguments.\n" +
         '4. teamwork_board_post with runId set to that runId, from "coordinator", and text "@parser hello".\n' +
         "5. teamwork_board_read with that runId.\n" +
-        '6. teamwork_board_wait with that runId, member "coordinator", and sinceSeq 0.\n' +
+        '6. teamwork_board_wait with that runId, member "coordinator", sinceSeq 0, and timeoutMs 0.\n' +
         `7. teamwork_view_write with that runId and view set to exactly this JSON object: ${viewFixture}\n` +
         `8. teamwork_plan_write with that runId and plan set to exactly this JSON object: ${planFixture}\n` +
         "Then reply with ONLY the runId and nothing else.";
@@ -299,9 +299,10 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       ).toBe(true);
 
       const waited = completedTool(parsed, "teamwork_board_wait");
-      // member=coordinator, sinceSeq=0: the only post is the coordinator's
-      // own @parser brief, which never wakes its author -> exactly [].
-      expect(JSON.parse(waited.output)).toEqual([]);
+      // member=coordinator, sinceSeq=0, timeoutMs=0 (single snapshot): the
+      // only post is the coordinator's own @parser brief, which never wakes
+      // its author -> Tier 3C timeout outcome, board head at seq 1.
+      expect(JSON.parse(waited.output)).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
 
       // view_write / plan_write role gates: this root session runs under the
       // DEFAULT host agent (not "coordinator"/"narrator"), so both tools
