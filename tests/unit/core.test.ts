@@ -6,6 +6,7 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -2161,9 +2162,9 @@ describe("agy board parity (#249)", () => {
 });
 
 // Tier 1C regression suites (#165/#166/#167/#174). Each test below fails on
-// the pre-fix core (verified by stash-and-run against the base sources),
-// except the race test's leak count, which is probabilistic pre-fix and
-// deterministically zero post-fix (O_NOFOLLOW + dev/ino pinning).
+// the pre-fix core (verified by stash-and-run against the base sources);
+// the race test (#414) is barrier-synchronised so every read provably
+// overlaps a held symlink window and its refusal is counted, not timed.
 describe("exact-base containment (#166)", () => {
   test("a tail-shaped look-alike dir outside the default base is refused without options", () => {
     const { root } = makeTemp();
@@ -2327,7 +2328,7 @@ describe("owner-only file modes (#174)", () => {
 
 describe("read-side TOCTOU race (#165)", () => {
   test(
-    "board reads never return a victim file swapped in after the lstat check",
+    "barrier-held symlink during readBoard is refused every round (deterministic O_NOFOLLOW overlap, #414)",
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-race1" });
@@ -2336,28 +2337,38 @@ describe("read-side TOCTOU race (#165)", () => {
       const victim = join(root, "victim.jsonl");
       writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
       const bak = join(root, "board.bak");
-      const readyPath = join(root, "swapper.ready");
-      const swappedPath = join(root, "swapper.swapped");
+      // #414 barrier protocol: per round the swapper installs the symlink,
+      // signals ready-<r>, then HOLDS it until the parent writes go-<r>
+      // (after its read attempt), then restores the legit board and
+      // signals restored-<r>. Overlap is guaranteed by construction and
+      // counted by the parent — never inferred from timing luck.
+      const barrierDir = join(root, "barrier");
+      mkdirSync(barrierDir, { recursive: true });
       const swapperPath = join(root, "swapper.ts");
       writeFileSync(
         swapperPath,
         [
-          "import { renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
-          "const [board, victimPath, bakPath, readyPath, swappedPath] = process.argv.slice(2);",
-          "writeFileSync(readyPath, 'ready\\n');",
-          "let marked = false;",
-          "for (let i = 0; i < 4000; i++) {",
-          "  try { renameSync(board, bakPath); } catch { continue; }",
-          "  try { symlinkSync(victimPath, board); if (!marked) { marked = true; try { writeFileSync(swappedPath, 'swapped\\n'); } catch { /* raced */ } } } catch { /* raced */ }",
-          "  const until = Date.now() + 1;",
-          "  while (Date.now() < until) { /* hold the symlink window */ }",
-          "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
-          "  try { renameSync(bakPath, board); } catch { /* raced */ }",
+          "import { existsSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
+          "import { join } from 'node:path';",
+          "const [board, victimPath, bakPath, barrierDir, roundsRaw] = process.argv.slice(2);",
+          "const rounds = Number(roundsRaw);",
+          "for (let r = 0; r < rounds; r++) {",
+          "  renameSync(board, bakPath);",
+          "  symlinkSync(victimPath, board);",
+          "  writeFileSync(join(barrierDir, 'ready-' + r), 'ready\\n');",
+          "  const deadline = Date.now() + 30000;",
+          "  while (!existsSync(join(barrierDir, 'go-' + r))) {",
+          "    if (Date.now() > deadline) { try { rmSync(board, { force: true }); renameSync(bakPath, board); } catch { /* restore before exit */ } process.exit(3); }",
+          "  }",
+          "  rmSync(board, { force: true });",
+          "  renameSync(bakPath, board);",
+          "  writeFileSync(join(barrierDir, 'restored-' + r), 'restored\\n');",
           "}",
           "",
         ].join("\n"),
       );
-      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, readyPath, swappedPath], {
+      const rounds = 25;
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, barrierDir, String(rounds)], {
         stdio: "ignore",
       });
       let childError: Error | null = null;
@@ -2368,40 +2379,64 @@ describe("read-side TOCTOU race (#165)", () => {
         child.once("exit", (code, signal) => resolveExit({ code, signal }));
       });
       let leaked = 0;
-      let completed = 0;
+      let refused = 0;
+      let unexpectedOk = 0;
+      let otherErrors = 0;
+      let overlappedRounds = 0;
       let exitInfo: { code: number | null; signal: string | null } | null = null;
-      try {
-        // Readiness: the swapper must actually be running before the read
-        // loop means anything (a child that never started must fail here,
-        // not pass vacuously below).
-        const readyDeadline = Date.now() + 5_000;
-        while (!existsSync(readyPath) && childError === null && Date.now() < readyDeadline) {
-          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+      const waitForFile = async (path: string, label: string): Promise<void> => {
+        const deadline = Date.now() + 20_000;
+        while (!existsSync(path)) {
+          if (childError !== null) {
+            throw new Error(`swapper child died before barrier ${label}: ${childError.message}`);
+          }
+          if (Date.now() > deadline) {
+            throw new Error(`barrier ${label} never arrived (swapper stuck or parent desynced)`);
+          }
+          await new Promise((resolveWait) => setTimeout(resolveWait, 2));
         }
-        expect(childError).toBeNull();
-        expect(existsSync(readyPath)).toBe(true);
-        const total = 3000;
-        for (let i = 0; i < total; i++) {
+      };
+      let completedNormally = false;
+      try {
+        for (let r = 0; r < rounds; r++) {
+          await waitForFile(join(barrierDir, `ready-${r}`), `ready-${r}`);
+          // Overlap precondition, checked not assumed (#414): the board
+          // path must be a symlink at the moment this round's read starts.
+          // The swapper holds it in place until we write go-<r> below, so
+          // the read provably starts inside the swap window.
+          if (lstatSync(boardPath).isSymbolicLink()) overlappedRounds += 1;
           try {
             const messages = readBoard(run.runDir, 0, { dataDir: xdg });
             if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
-          } catch {
-            // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+            else unexpectedOk += 1;
+          } catch (error) {
+            if (error instanceof RunError && error.code === "symlink") refused += 1;
+            else otherErrors += 1;
           }
-          completed += 1;
+          writeFileSync(join(barrierDir, `go-${r}`), "go\n");
+          await waitForFile(join(barrierDir, `restored-${r}`), `restored-${r}`);
         }
-        expect(completed).toBe(total);
+        completedNormally = true;
       } finally {
-        child.kill();
+        if (!completedNormally) child.kill();
         exitInfo = await exitPromise;
       }
       expect(childError).toBeNull();
-      // The child was stopped by our SIGTERM (or finished its full loop):
-      // it did not die silently mid-run.
-      expect(exitInfo?.signal === "SIGTERM" || exitInfo?.code === 0).toBe(true);
-      // Evidence a symlink swap actually happened during the read loop.
-      expect(existsSync(swappedPath)).toBe(true);
+      // The swapper finished its full barrier loop and exited on its own.
+      expect(exitInfo?.code).toBe(0);
+      // Deterministic overlap proof (#414): EVERY round's read started
+      // while the symlink was held in place, and every such read was
+      // refused explicitly as a symlink — counted outcomes, not a leaked
+      // count inferred from timing. Removing O_NOFOLLOW from the read
+      // path makes these rounds return the victim instead (sabotage-
+      // proven red), because readBoard reads only via the O_NOFOLLOW fd.
+      expect(overlappedRounds).toBe(rounds);
+      expect(refused).toBe(rounds);
       expect(leaked).toBe(0);
+      expect(unexpectedOk).toBe(0);
+      expect(otherErrors).toBe(0);
+      // Recovery: the legit board is restored and readable again.
+      expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((message) => message.text)).toEqual(["legit"]);
     },
     60_000,
   );
