@@ -10,7 +10,9 @@
  * positionally — `createRun(projectDir, { goal? })`, `listRuns(projectDir)`,
  * `loadRun(runDir)`, `resolveRunDir(projectDir, runId)`,
  * `appendBoardMessage(runDir, { from, text })`, `readBoard(runDir, sinceSeq)`,
- * `messagesFor(member, runDir, sinceSeq)`, `writeView(runDir, view)`,
+ * `readBoardForMember(runDir, member, sinceSeq)` (visibility, not wake),
+ * `wakesMember(message, member)`, `messagesFor(member, runDir, sinceSeq)`
+ * (wake-filtered), `writeView(runDir, view)`,
  * `writePlan(runDir, plan)`, plus `RunError` / `isValidRunId`. If Team1's
  * exports change shape, only the call sites wrapped by `runDirFor` and the
  * tool bodies below need reconciliation.
@@ -59,6 +61,7 @@ import {
   readBoardForMember,
   resolveRunDir,
   RunError,
+  wakesMember,
   writePlan,
   writeView,
 } from "../core/index.js";
@@ -606,13 +609,18 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
 
   editor.add({
     name: "board_read",
-    description: "Read board messages after sinceSeq (default 0 = all) as JSON. With member, only messages that wake that member.",
+    description:
+      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): all posts are returned, including peer briefs. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split).",
     input: {
       type: "object",
       properties: {
         runId: { type: "string", description: "Run id (^[a-z0-9-]{1,40}$)." },
         sinceSeq: { type: "integer", description: "Only messages with seq > sinceSeq." },
-        member: { type: "string", description: "Optional member name; wake-filter the read to this member." },
+        member: {
+          type: "string",
+          description:
+            "Optional member name; when non-empty, validate it and annotate each message with `wakes` for that member. Empty/whitespace-only = absent.",
+        },
       },
       required: ["runId"],
       additionalProperties: false,
@@ -626,18 +634,25 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const sinceSeq = optionalSinceSeq(record) ?? 0;
         const member = optionalString(record, "member");
         const runDir = runDirFor(ctx, runId);
-        const messages =
-          member === undefined || member.trim() === ""
-            ? readBoard(runDir, sinceSeq)
-            : readBoardForMember(runDir, member, sinceSeq);
-        return jsonResult(messages);
+        // #155/#251 split: board_read is the VISIBILITY view — every post
+        // after sinceSeq, for every member (readBoardForMember no longer
+        // wake-filters). A present-but-empty/whitespace member is treated
+        // as absent (documented): there is no filter left to silently drop,
+        // and no `wakes` annotation without a member. A non-empty member is
+        // validated by core (e.g. "@" fails invalid_input -> ERROR content)
+        // and annotates each message with its wake status for that member.
+        if (member === undefined || member.trim() === "") {
+          return jsonResult(readBoard(runDir, sinceSeq));
+        }
+        const messages = readBoardForMember(runDir, member, sinceSeq);
+        return jsonResult(messages.map((message) => ({ ...message, wakes: wakesMember(message, member) })));
       }),
   });
 
   editor.add({
     name: "board_wait",
     description:
-      "Non-blocking wait: returns messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all, never own posts). Blocking wait is a host session concern, not this tool.",
+      "Non-blocking wait: returns messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts). This is the wake-filtered view, unlike board_read visibility. Blocking wait is a host session concern, not this tool. Empty/missing member yields ERROR content.",
     input: {
       type: "object",
       properties: {

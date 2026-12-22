@@ -19,12 +19,14 @@ import {
   appendBoardMessage,
   assertModelAvailable,
   boardLockStatus,
+  channelsFromText,
   createRun,
   doneMessage,
   isValidRunId,
   listRuns,
   listRunsDetailed,
   loadRun,
+  mentionsFromText,
   messagesFor,
   projectKeyForProjectDir,
   readBoard,
@@ -303,6 +305,8 @@ describe("board append/read and wake rule", () => {
       from: "coordinator",
       text: "@alpha-1 brief, see #3",
       mentions: ["alpha-1"],
+      channel: "main",
+      channels: [],
       kind: "message",
     });
     const second = appendBoardMessage(
@@ -351,6 +355,29 @@ describe("board append/read and wake rule", () => {
         ),
       "invalid_board_message",
     );
+    // #251: NEW member names must be short lowercase agy names; uppercase,
+    // underscore-leading and digit-leading authors/mentions are rejected.
+    for (const badFrom of ["Alice", "_alice", "1alice", "alice_1", "ALICE"]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, { from: badFrom, text: "hi" }, { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["Alice"] }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["@#Bad_Channel"] }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Channel names on write: ^[a-z][a-z0-9-]*$ via invalid_board_message.
+    for (const badChannel of ["Parser", "1parser", "parser_chan", "bad name", ""]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", channel: badChannel }, { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
     expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
   });
 
@@ -364,11 +391,18 @@ describe("board append/read and wake rule", () => {
     appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post, refs #2" }, { dataDir: xdg }); // 5 none
     appendBoardMessage(run.runDir, { from: "alpha-1", text: "@all my own post" }, { dataDir: xdg }); // 6 self
 
-    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
+    // #251 split: readBoardForMember is VISIBILITY (all posts after sinceSeq,
+    // including peer briefs addressed to someone else); messagesFor is the
+    // wake-filtered doorbell view.
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(readBoardForMember(run.runDir, "beta-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(readBoardForMember(run.runDir, "alpha-1", 2, { dataDir: xdg }).map((m) => m.seq)).toEqual([3, 4, 5, 6]);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messagesFor("alpha-1", all, 0).map((m) => m.seq)).toEqual([1, 2, 3]);
     // Seq 6 is alpha-1's own @all post: it wakes everyone except its author.
-    expect(readBoardForMember(run.runDir, "alpha-2", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 6]);
-    expect(readBoardForMember(run.runDir, "beta-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 4, 6]);
-    expect(readBoardForMember(run.runDir, "alpha-1", 2, { dataDir: xdg }).map((m) => m.seq)).toEqual([3]);
+    expect(messagesFor("alpha-2", all, 0).map((m) => m.seq)).toEqual([1, 2, 6]);
+    expect(messagesFor("beta-1", all, 0).map((m) => m.seq)).toEqual([1, 4, 6]);
+    expect(messagesFor("alpha-1", all, 2).map((m) => m.seq)).toEqual([3]);
     // #seq refs never wake anyone by themselves.
     expect(wakesMember({ text: "see #2", mentions: [] }, "alpha-1")).toBe(false);
     expect(wakesMember({ text: "hi", mentions: ["alpha"] }, "alpha-12")).toBe(true);
@@ -388,6 +422,163 @@ describe("board append/read and wake rule", () => {
     expectCode(() => messagesFor("alpha-1", 0), "invalid_input");
   });
 
+  test("visibility split (#251): beta reads alpha's brief by seq without waking on it", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha alpha brief" }, { dataDir: xdg }); // 1
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta beta brief" }, { dataDir: xdg }); // 2
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain context" }, { dataDir: xdg }); // 3
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(readBoardForMember(run.runDir, "beta", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(readBoardForMember(run.runDir, "beta", 1, { dataDir: xdg }).map((m) => m.seq)).toEqual([2, 3]);
+    expect(messagesFor("beta", all, 0).map((m) => m.seq)).toEqual([2]);
+    expectCode(() => readBoardForMember(run.runDir, "", 0, { dataDir: xdg }), "invalid_input");
+  });
+
+  test("mentionsFromText/channelsFromText (#251): member-only vs @#channel, lowercase, deduped", () => {
+    const text = "@Alice @alice @ALL @#Parser @#parser hi @bob-1 @#main";
+    expect(mentionsFromText(text)).toEqual(["alice", "all", "bob-1"]);
+    expect(channelsFromText(text)).toEqual(["parser", "main"]);
+    expect(mentionsFromText("@#parser only")).toEqual([]);
+    expect(channelsFromText("@bob only")).toEqual([]);
+    expect(mentionsFromText("no tokens")).toEqual([]);
+    expect(channelsFromText("no tokens")).toEqual([]);
+  });
+
+  test("@#channel wake rules (#251): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const addressedMain = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "@#main channel news" },
+      { dataDir: xdg },
+    ); // 1
+    const parserPost = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "@#parser parse this", channel: "parser" },
+      { dataDir: xdg },
+    ); // 2
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain parser post", channel: "parser" }, { dataDir: xdg }); // 3
+    const routed = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "look here", mentions: ["@#parser"] },
+      { dataDir: xdg },
+    ); // 4 (home main, addressed to parser)
+    expect(addressedMain).toMatchObject({ channel: "main", channels: ["main"], mentions: [] });
+    expect(parserPost).toMatchObject({ channel: "parser", channels: ["parser"], mentions: [] });
+    // Explicit "@#parser" in mentions routes to channels, not member mentions.
+    expect(routed).toMatchObject({ channel: "main", channels: ["parser"], mentions: [] });
+
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    // Default options (mentionsOnly=true, subscribed=["main"]): only the
+    // @#main-addressed post wakes alice; parser posts do not.
+    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([1]);
+    // mentionsOnly:false + default subscribed ["main"]: any main-home post
+    // wakes (seq 1 and seq 4); parser-home posts still do not.
+    expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([1, 4]);
+    // Subscribed to parser: addressed parser posts wake (seq 2 home+addressed,
+    // seq 4 addressed but home main — channel rule needs channels∋channel, so
+    // seq 4 does NOT wake via parser subscription); plain parser post wakes
+    // only with mentionsOnly:false.
+    expect(
+      messagesFor("alice", all, 0, undefined, { subscribedChannels: ["parser"] }).map((m) => m.seq),
+    ).toEqual([2]);
+    expect(
+      messagesFor("alice", all, 0, undefined, { mentionsOnly: false, subscribedChannels: ["parser"] }).map((m) => m.seq),
+    ).toEqual([2, 3]);
+    // Direct predicate parity on partial messages (no stored fields).
+    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice")).toBe(false);
+    expect(
+      wakesMember({ from: "coordinator", text: "plain", mentions: [], channel: "main", channels: [] }, "alice", {
+        mentionsOnly: false,
+        subscribedChannels: [],
+      }),
+    ).toBe(false);
+  });
+
+  test("own-post variants never wake (#241): case/@/space author forms are all own", () => {
+    const variants = ["alice", "ALICE", "Alice", "@alice", "@@alice", " alice ", "alice "];
+    const messages = variants.map((from, i) => ({
+      seq: i + 1,
+      from,
+      text: "@all hi",
+      mentions: ["all"],
+      channel: "main",
+      channels: [] as string[],
+      kind: "message" as const,
+    }));
+    expect(messagesFor("alice", messages, 0)).toEqual([]);
+    expect(messagesFor("ALICE", messages, 0)).toEqual([]);
+    for (const message of messages) {
+      expect(wakesMember(message, "alice")).toBe(false);
+    }
+    // Everyone else still wakes on the same @all posts.
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  test("empty/blank member fails invalid_input (#155 class): messagesFor and wakesMember never wake-on-everything", () => {
+    const messages = [
+      { seq: 1, from: "coordinator", text: "@all hi", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+    ];
+    for (const blank of ["", "   ", "@", "\u00a0"]) {
+      expectCode(() => messagesFor(blank, messages, 0), "invalid_input");
+      expectCode(() => wakesMember(messages[0] as never, blank), "invalid_input");
+    }
+    expectCode(() => messagesFor("", [], 0), "invalid_input");
+  });
+
+  test("legacy uppercase stored board parses and wakes case-insensitively (#251 read tolerance)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lines = [
+      JSON.stringify({ seq: 1, from: "Alice", text: "@BOB brief", mentions: ["BOB", "@#Parser"], kind: "message" }),
+      JSON.stringify({ seq: 2, from: "@alice", text: "@all hi", kind: "message" }),
+    ];
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+    // Stored author preserved verbatim; mentions normalized lowercase at
+    // parse, "@#Parser" routed to channels; missing channel defaults main,
+    // missing mentions derive from text.
+    expect(messages[0]).toEqual({
+      seq: 1,
+      from: "Alice",
+      text: "@BOB brief",
+      mentions: ["bob"],
+      channel: "main",
+      channels: ["parser"],
+      kind: "message",
+    });
+    expect(messages[1]).toMatchObject({ from: "@alice", mentions: ["all"], channel: "main", channels: [] });
+    // bob wakes on both (mention + @all); alice wakes on neither (both own
+    // under normalized compare, #241); lookup member case does not matter.
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2]);
+    expect(messagesFor("alice", messages, 0)).toEqual([]);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "ALICE")).toBe(true);
+    // New writes still reject uppercase authors (write path stays strict).
+    expectCode(() => appendBoardMessage(run.runDir, { from: "Alice", text: "hi" }, { dataDir: xdg }), "invalid_board_message");
+    expectCode(() => doneMessage("landed", "Alice"), "invalid_board_message");
+  });
+
+  test("@all self-ack sequence (#242 core part): own @all never wakes its author, legit cross-acks do", () => {
+    // coordinator "@all ack" wakes the completed member; the member's
+    // "@coordinator done-shape ack @all" wakes the coordinator; NO agent
+    // wakes on its OWN @all, across case/@ author variants. The residual
+    // agent-to-agent @all loop is a prompt/Tier-3 dedupe problem (see the
+    // wakesMember doc) — the predicate must not invent loop counters.
+    const messages = [
+      { seq: 1, from: "coordinator", text: "@all ack", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+      { seq: 2, from: "alice", text: "@coordinator done-shape ack @all", mentions: ["coordinator", "all"], channel: "main", channels: [], kind: "message" as const },
+      { seq: 3, from: "@Alice", text: "@all self ack variant", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+    ];
+    expect(messagesFor("alice", messages, 0).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("coordinator", messages, 0).map((m) => m.seq)).toEqual([2, 3]);
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(wakesMember(messages[0] as never, "coordinator")).toBe(false);
+    expect(wakesMember(messages[2] as never, "alice")).toBe(false);
+    expect(wakesMember(messages[2] as never, "coordinator")).toBe(true);
+  });
+
   test("doneMessage builds a structured done post for the coordinator", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
@@ -402,7 +593,10 @@ describe("board append/read and wake rule", () => {
     expect(posted.kind).toBe("done");
     expect(posted.text).toBe("[done] store implemented");
     expect(readBoardForMember(run.runDir, "coordinator", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
-    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg })).toEqual([]);
+    // #251 split: the done post is VISIBLE to alpha-1 by seq, but does not WAKE alpha-1.
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("alpha-1", run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    expect(messagesFor("coordinator", run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
     expectCode(() => doneMessage("  "), "invalid_board_message");
   });
 });
@@ -827,6 +1021,8 @@ describe("agy board parity (#249)", () => {
         from: "coordinator",
         text: "@alpha You own seed.txt only and must not touch other files.",
         mentions: ["alpha"],
+        channel: "main",
+        channels: [],
         kind: "message",
       },
       {
@@ -834,6 +1030,8 @@ describe("agy board parity (#249)", () => {
         from: "alpha",
         text: "@coordinator [done] Wrote the seed file.",
         mentions: ["coordinator"],
+        channel: "main",
+        channels: [],
         kind: "message",
       },
     ]);
