@@ -106,6 +106,9 @@ export interface SetupCleanup {
 
 const READ_ONLY_SHELL_AGENTS: ReadonlySet<string> = new Set(["narrator", "monitor"]);
 const VIEW_WRITE_AGENTS: ReadonlySet<string> = new Set(["narrator", "coordinator"]);
+const PLAN_WRITE_AGENTS: ReadonlySet<string> = new Set(["coordinator"]);
+/** Standing roles whose board authorship is bound to their own name (#113). */
+const STANDING_ROLE_AGENTS: ReadonlySet<string> = new Set(["coordinator", "narrator", "monitor", "verifier"]);
 
 class InputError extends Error {
   constructor(message: string) {
@@ -262,6 +265,38 @@ function isViewWriteAgent(agent: string): boolean {
   return VIEW_WRITE_AGENTS.has(agent.trim().toLowerCase());
 }
 
+/** Allow-gate for plan_write: exact coordinator only (§8 artifact), fail closed (#113). */
+function isPlanWriteAgent(agent: string): boolean {
+  return PLAN_WRITE_AGENTS.has(agent.trim().toLowerCase());
+}
+
+/**
+ * Board authorship binding (#113): a standing-role session (exact
+ * coordinator/narrator/monitor/verifier) must post as itself. Worker,
+ * generic, and unknown/empty agents stay unconstrained so worker instance
+ * member names (@alice wake routing) and default-agent flows keep working.
+ * Integrity hygiene against confused-model authorship, not a security
+ * boundary — board.jsonl remains directly FS-writable.
+ */
+function assertBoundPosting(from: string, agent: string): void {
+  const role = agent.trim().toLowerCase();
+  if (!STANDING_ROLE_AGENTS.has(role)) return;
+  const author = from.trim().replace(/^@/, "").toLowerCase();
+  if (author !== role) {
+    throw new InputError(
+      `board_post denied: agent ${role} must post as ${role}, not ${author === "" ? "<empty>" : author}`,
+    );
+  }
+}
+
+function isViewWriteTool(toolName: string): boolean {
+  return toolName === "view_write" || toolName.endsWith("_view_write");
+}
+
+function isPlanWriteTool(toolName: string): boolean {
+  return toolName === "plan_write" || toolName.endsWith("_plan_write");
+}
+
 /** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. */
 function markDenied(event: HookEvent, notes: string[], reason: string): void {
   if (!Object.isExtensible(event)) {
@@ -343,7 +378,8 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
 
   editor.add({
     name: "board_post",
-    description: "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell.",
+    description:
+      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/narrator/monitor/verifier) must post as themselves (#113); workers post under their instance member name.",
     input: {
       type: "object",
       properties: {
@@ -355,13 +391,14 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "from", "text"]);
         const runId = requireRunId(record);
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
+        assertBoundPosting(from, agentOf(callCtx));
         const message = appendBoardMessage(runDirFor(ctx, runId), { from, text });
         return jsonResult(message);
       }),
@@ -455,7 +492,8 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
 
   editor.add({
     name: "plan_write",
-    description: "Write the coordinator plan.json (§8) for a run. Validation is delegated to core; invalid plans fail closed.",
+    description:
+      "Write the coordinator plan.json (§8) for a run. Coordinator agent only (fail closed, #113). Validation is delegated to core; invalid plans fail closed.",
     input: {
       type: "object",
       properties: {
@@ -466,12 +504,18 @@ function registerTools(ctx: PluginContext, editor: ToolEditor): void {
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "plan"]);
         const runId = requireRunId(record);
         const plan = requireObjectField(record, "plan");
+        const agent = agentOf(callCtx);
+        // Fail closed (#113): plan.json is the coordinator artifact (§8),
+        // mirroring the view_write gate — unknown/empty agent is denied.
+        if (!isPlanWriteAgent(agent)) {
+          throw new InputError(`plan_write denied for agent: ${agent === "" ? "<unknown>" : agent}`);
+        }
         writePlan(runDirFor(ctx, runId), plan);
         return jsonResult({ ok: true, runId });
       }),
@@ -492,15 +536,19 @@ function permissionEvaluateHandler(notes: string[]): HookHandler {
 function toolExecuteBeforeHandler(notes: string[]): HookHandler {
   return (event) => {
     const toolName = toolNameOf(event);
-    if (toolName !== "view_write" && toolName !== "teamwork_view_write" && !toolName.endsWith("_view_write")) {
-      return;
-    }
     const agent = agentOf(event);
-    if (!isViewWriteAgent(agent)) {
+    if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
       markDenied(
         event,
         notes,
         `view_write requires narrator/coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+      );
+    }
+    if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
+      markDenied(
+        event,
+        notes,
+        `plan_write requires coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
       );
     }
   };

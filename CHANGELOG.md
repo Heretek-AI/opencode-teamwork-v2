@@ -2,6 +2,14 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [Unreleased]
+
+- **Board identity (#113)**: `board_post` binds standing-role agents
+  (coordinator/narrator/monitor/verifier) to their own member name — spoofed
+  authorship denied, worker instance names unaffected; `plan_write` gated to
+  exact `coordinator` (fail-closed); CLI wake mirror conforms to core
+  mention normalization. 82 unit tests.
+
 ## [0.1.0] - 2026-12-21 — Greenfield clean-room rebuild
 
 Complete rewrite on branch `greenfield/clean-rebuild` (Epic #105); the 1.x

@@ -18,7 +18,12 @@ with exploit details.
   (strict keys, runId shape, §8 artifact shapes) and returns `ERROR: …`
   content on violation instead of throwing into the host.
 - **Agent gating.** `view_write` requires exact `narrator`/`coordinator`
-  agent identity (unknown agents denied). The `permission.evaluate` hook
+  agent identity and `plan_write` exact `coordinator` (unknown agents
+  denied, #113). `board_post` binds exact standing-role sessions
+  (coordinator/narrator/monitor/verifier) to their own member name;
+  worker/unknown agents post under a declared member name — authorship
+  hygiene, not authentication (`board.jsonl` is FS-writable by the same
+  UID). The `permission.evaluate` hook
   denies `shell` for narrator/monitor **best-effort**: host deny-mutation
   on live OpenCode v2.6.6 is unverified (documented in `docs/NOTES.md`
   audit F1) — do not rely on it as a security boundary.

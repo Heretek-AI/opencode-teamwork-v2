@@ -255,7 +255,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
       threads: [{ id: "main", title: "main thread", goal: "main goal", tasks: ["t1"] }],
     };
     const planResult = parseJsonText(
-      await toolByName(tools, "plan_write").execute({ runId, plan }),
+      await toolByName(tools, "plan_write").execute({ runId, plan }, { agent: "coordinator" }),
     ) as { ok?: unknown };
     expect(planResult.ok).toBe(true);
 
@@ -268,7 +268,10 @@ describe("run + board roundtrip (temp XDG store)", () => {
     // Prove core validation (not the agent gate) rejected it: exact message.
     expect(invalidViewText).toBe('ERROR: view is missing required key "version"');
     expect(invalidViewText).not.toContain("view_write denied");
-    const invalidPlanText = expectError(await toolByName(tools, "plan_write").execute({ runId, plan: {} }));
+    // Authorize first (coordinator) so this exercises core validation, not the agent gate (#113).
+    const invalidPlanText = expectError(
+      await toolByName(tools, "plan_write").execute({ runId, plan: {} }, { agent: "coordinator" }),
+    );
     expect(invalidPlanText).toContain("plan is missing required key");
   });
 });
@@ -380,6 +383,70 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
       await viewWrite.execute({ runId: created.runId, view }, { agent: "narrator" }),
     ) as { ok?: unknown };
     expect(ok.ok).toBe(true);
+  });
+
+  test("board_post binds standing-role agents to their own member name (#113)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "identity" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    // Standing-role sessions must post as themselves (no spoofed authorship).
+    const spoofed = expectError(
+      await post({ runId: created.runId, from: "alice", text: "@alice fake brief" }, { agent: "coordinator" }),
+    );
+    expect(spoofed).toContain("board_post denied");
+    expectError(
+      await post({ runId: created.runId, from: "coordinator", text: "hi" }, { agent: "narrator" }),
+    );
+    // Exact role posting as itself passes (case-insensitive).
+    const own = parseJsonText(
+      await post({ runId: created.runId, from: "coordinator", text: "@alice brief" }, { agent: "Coordinator" }),
+    ) as { seq?: unknown };
+    expect(typeof own.seq).toBe("number");
+    // Worker sessions keep instance member names (@alice wake routing).
+    const workerPost = parseJsonText(
+      await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
+    ) as { seq?: unknown };
+    expect(typeof workerPost.seq).toBe("number");
+    // Unknown/absent agent stays unconstrained (only exact standing roles
+    // bind), matching the default-agent E2E flow.
+    const unknownPost = parseJsonText(
+      await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }),
+    ) as { seq?: unknown };
+    expect(typeof unknownPost.seq).toBe("number");
+  });
+
+  test("plan_write fails closed for non-coordinator agents (#113)", async () => {
+    const { ctx, tools, beforeHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "plan gate" }),
+    ) as { runId: string };
+    const plan = {
+      goal: { title: "ship the rebuilt plugin", line: "one line goal" },
+      tasks: { alice: "do the thing" },
+      threads: [{ id: "main", title: "main thread", goal: "main goal", tasks: ["t1"] }],
+    };
+    const planWrite = toolByName(tools, "plan_write");
+    // No call context (agent unknown): previously allowed, now denied.
+    expectError(await planWrite.execute({ runId: created.runId, plan }));
+    expectError(await planWrite.execute({ runId: created.runId, plan }, { agent: "narrator" }));
+    expectError(await planWrite.execute({ runId: created.runId, plan }, { agent: "worker-coordinator" }));
+    const ok = parseJsonText(
+      await planWrite.execute({ runId: created.runId, plan }, { agent: "coordinator" }),
+    ) as { ok?: unknown };
+    expect(ok.ok).toBe(true);
+    // The tool.execute.before hook mirrors the gate (best-effort).
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("expected a tool.execute.before handler");
+    const denied: Record<string, unknown> = { tool: "teamwork_plan_write", agent: "alice", effect: "allow" };
+    handler(denied);
+    expect(denied["effect"]).toBe("deny");
+    const allowed: Record<string, unknown> = { tool: "plan_write", agent: "coordinator", effect: "allow" };
+    handler(allowed);
+    expect(allowed["effect"]).toBe("allow");
   });
 
   test("a throwing permission registrar does not break setup; cleanup returns notes", () => {

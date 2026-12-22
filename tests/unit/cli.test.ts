@@ -5,11 +5,14 @@ import { join } from "node:path";
 import {
   doctorLines,
   main,
+  normalizeBoardMessages,
   parseExperimentalConfig,
+  wakesCliMember,
   type CliIO,
   type CoreSeam,
   type DoctorInfo,
 } from "../../src/cli/index.ts";
+import { messagesFor, type BoardMessage } from "../../src/core/index.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
 
@@ -240,5 +243,51 @@ describe("cli integration against the real core store (Team 1 seam)", () => {
     const status = captureIO({ env, projectDir: xdg });
     expect(await main(["status"], status.io)).toBe(0);
     expect(status.out.join("\n")).toContain(runId);
+  });
+});
+
+describe("cli wake mirror conformance with core (#113)", () => {
+  test("same fixture wakes identically via core messagesFor and CLI wakesCliMember", () => {
+    const raw: unknown[] = [
+      // Stored mention carrying a leading "@": core normalizes it, CLI must too.
+      { seq: 1, from: "coordinator", text: "hello", mentions: ["@alice"] },
+      // Text-only mention, case variance.
+      { seq: 2, from: "coordinator", text: "@ALICE shout", mentions: [] },
+      { seq: 3, from: "coordinator", text: "broadcast", mentions: ["all"] },
+      { seq: 4, from: "coordinator", text: "@bob hi", mentions: ["bob"] },
+      // Own post never wakes its author.
+      { seq: 5, from: "alice", text: "@alice self note", mentions: ["alice"] },
+      // "ali" is a prefix string but not a "<prefix>-" shard of "alice".
+      { seq: 6, from: "coordinator", text: "@ali hi", mentions: ["ali"] },
+      // Stored mention with surrounding whitespace: core trims it.
+      { seq: 7, from: "coordinator", text: "hi there", mentions: [" alice "] },
+      // "@-alice" is not a mention token (core regex needs alphanumeric start).
+      { seq: 8, from: "coordinator", text: "ping @-alice weird", mentions: [] },
+      // Core preserves `from` verbatim ("@alice" is not own-post for alice),
+      // so an @all post from "@alice" still wakes alice (CodeRabbit #117).
+      { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
+      // Stored "@@alice" normalizes once to "@alice" — must NOT wake alice.
+      { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
+    ];
+    const coreMessages: BoardMessage[] = raw.map((entry) => {
+      const rec = entry as { seq: number; from: string; text: string; mentions: string[] };
+      return { seq: rec.seq, from: rec.from, text: rec.text, mentions: rec.mentions, kind: "message" as const };
+    });
+    const cliMessages = normalizeBoardMessages(raw);
+    const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
+    const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 9]);
+    expect(cliSeqs).toEqual(coreSeqs);
+  });
+
+  test("prefix-shard wake agrees: @name wakes name-1 on both paths", () => {
+    const coreMessages: BoardMessage[] = [
+      { seq: 1, from: "coordinator", text: "@name brief", mentions: ["name"], kind: "message" },
+    ];
+    const cliMessages = normalizeBoardMessages(coreMessages);
+    expect(messagesFor("name-1", coreMessages, 0).map((m) => m.seq)).toEqual([1]);
+    expect(cliMessages.filter((m) => wakesCliMember(m, "name-1")).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("namex", coreMessages, 0)).toEqual([]);
+    expect(cliMessages.filter((m) => wakesCliMember(m, "namex"))).toEqual([]);
   });
 });

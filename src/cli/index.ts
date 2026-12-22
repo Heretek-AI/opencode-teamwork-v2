@@ -331,25 +331,39 @@ export interface BoardMessage {
   mentions: string[];
 }
 
-/** §4.1 wake rule CLI-side mirror: @all, exact @member, or @prefix for sharded member-N; own posts never wake. */
+/**
+ * §4.1 wake rule CLI-side mirror of core `wakesMember`/`messagesFor`
+ * (#113 conformance): @all, exact @member, or @prefix for sharded
+ * member-N; own posts never wake. This is the ONE normalization boundary:
+ * mentions get core's normalizeMemberName (trim, strip one leading "@")
+ * + lowercase here, exactly once. The author compare mirrors core
+ * `messagesFor`: raw `from` lowercased against the normalized member —
+ * core preserves `from` verbatim at parse, so no trim/strip on the author.
+ */
 export function wakesCliMember(message: BoardMessage, member: string): boolean {
-  if (message.from.toLowerCase() === member.toLowerCase()) return false;
-  const wanted = member.toLowerCase();
+  const wanted = member.trim().replace(/^@/, "").toLowerCase();
+  if (message.from.toLowerCase() === wanted) return false;
   return message.mentions.some((mention) => {
-    const token = mention.toLowerCase();
-    return token === "all" || token === wanted || wanted.startsWith(`${token}-`);
+    const token = mention.trim().replace(/^@/, "").toLowerCase();
+    return token === "all" || token === wanted || (token !== "" && wanted.startsWith(`${token}-`));
   });
 }
 
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
-  const rawList = rec["mentions"];
+  // Preserve stored mentions verbatim (as core parseBoardMessage does);
+  // normalization happens once, in wakesCliMember. Text tokens use core's
+  // mentionsFromText regex (alphanumeric start) so "@-alice" is no mention.
   const out: string[] = [];
+  const add = (token: string): void => {
+    if (!out.includes(token)) out.push(token);
+  };
+  const rawList = rec["mentions"];
   if (Array.isArray(rawList)) {
-    for (const value of rawList) if (typeof value === "string" && value !== "") out.push(value);
+    for (const value of rawList) if (typeof value === "string") add(value);
   }
-  for (const match of text.matchAll(/@([A-Za-z0-9_-]+)/g)) {
+  for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
     const token = match[1];
-    if (token !== undefined && !out.includes(token)) out.push(token);
+    if (token !== undefined) add(token);
   }
   return out;
 }

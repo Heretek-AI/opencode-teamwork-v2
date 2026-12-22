@@ -40,7 +40,10 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 `view_write`, `plan_write`. All schemas are strict
 (`additionalProperties: false`) and re-validated in `execute`; failures
 return `ERROR: …` content instead of throwing into the host.
-`view_write` is gated to exact `narrator`/`coordinator` agents (fail-closed);
+`view_write` is gated to exact `narrator`/`coordinator` agents and
+`plan_write` to exact `coordinator` (both fail-closed); standing-role agents
+must post to the board as themselves (`board_post` binding, #113) while
+worker sessions post under their instance member name.
 a `permission.evaluate` hook denies `shell` for narrator/monitor
 (best-effort — host deny-mutation is documented unverified in `docs/NOTES.md`).
 
