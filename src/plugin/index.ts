@@ -3924,7 +3924,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_kill",
     description:
-      "Kill a swarm member (Tier 3D1, §Q2): coordinator, or the member that added the target (parentMember), only. Land guard refuses unlanded workspace commits unless force:true. Protocol: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
     input: {
       type: "object",
       properties: {
@@ -3962,6 +3962,111 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
           );
         }
+        // #336 subtree: collect the target's parentMember descendants
+        // (post-order, deepest first, cycle-guarded) and preflight the
+        // land guard for every LIVE member of the subtree BEFORE anything
+        // is flagged — an unlanded descendant refuses the whole kill
+        // (unless force) with no partial marking. Already-killed members
+        // skip the guard (their cleanup resumes below regardless).
+        const subtreePostOrder: MemberRecord[] = [];
+        {
+          const childrenByParent = new Map<string, MemberRecord[]>();
+          for (const member of listMembers(runDir)) {
+            if (member.parentMember !== null) {
+              const siblings = childrenByParent.get(member.parentMember) ?? [];
+              siblings.push(member);
+              childrenByParent.set(member.parentMember, siblings);
+            }
+          }
+          const visited = new Set<string>();
+          const visit = (rec: MemberRecord): void => {
+            if (visited.has(rec.name)) return;
+            visited.add(rec.name);
+            for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
+            subtreePostOrder.push(rec);
+          };
+          visit(target);
+        }
+        for (const rec of subtreePostOrder) {
+          if (rec.state === "killed") continue;
+          let workspaceNow = rec.workspace;
+          if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
+            workspaceNow = refreshMemberWorkspace(runDir, rec.name);
+          }
+          if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
+            throw new InputError(
+              `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
+            );
+          }
+        }
+        const descendantNames = subtreePostOrder.filter((rec) => rec.name !== target.name).map((rec) => rec.name);
+        // Kill every descendant deepest-first with the same protocol as
+        // the target branches below (mark -> interrupt -> wait -> remove
+        // workspace -> remove session -> [killed] notice). Failures are
+        // collected as prefixed details; the registry kill still lands.
+        const killDescendants = async (): Promise<string[]> => {
+          const details: string[] = [];
+          for (const rec of subtreePostOrder) {
+            if (rec.name === target.name) continue;
+            const prefix = `${rec.name}: `;
+            const marked = rec.state === "killed" ? rec : markMemberKilled(runDir, rec.name);
+            const sid = marked.sessionID;
+            if (sid !== null) {
+              const interruptFn = hostFn(ctx, "session", "interrupt");
+              if (interruptFn === undefined) {
+                details.push(`${prefix}interrupt: host session API unavailable`);
+              } else {
+                try {
+                  await interruptFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}interrupt: ${detailText(error)}`);
+                }
+              }
+              const waitFn = hostFn(ctx, "session", "wait");
+              if (waitFn === undefined) {
+                details.push(`${prefix}wait: host session API unavailable`);
+              } else {
+                try {
+                  await waitFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}wait: ${detailText(error)}`);
+                }
+              }
+            }
+            if (marked.workspace.mode !== "inherit" && marked.workspace.path !== undefined) {
+              try {
+                removeMemberWorkspace(runDir, rec.name);
+                if (getMember(runDir, rec.name).workspace.path !== undefined) {
+                  details.push(`${prefix}workspace: path remains after removal`);
+                }
+              } catch (error) {
+                details.push(`${prefix}workspace: ${detailText(error)}`);
+              }
+            }
+            if (sid !== null) {
+              const removeFn = hostFn(ctx, "session", "remove");
+              if (removeFn === undefined) {
+                details.push(`${prefix}session.remove: host session API unavailable`);
+              } else {
+                try {
+                  await removeFn({ sessionID: sid });
+                } catch (error) {
+                  details.push(`${prefix}session.remove: ${detailText(error)}`);
+                }
+              }
+            }
+            try {
+              const noticeText = `@coordinator [killed] ${rec.name}`;
+              const alreadyNoticed = readBoard(runDir, 0).some(
+                (m) => m.from === "coordinator" && m.text === noticeText,
+              );
+              if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
+            } catch (error) {
+              details.push(`${prefix}board notice: ${detailText(error)}`);
+            }
+          }
+          return details;
+        };
         if (target.state === "killed") {
           // Resume unfinished host cleanup: the first kill marks the
           // member before interrupt/wait/remove run, and any of those may
@@ -4029,12 +4134,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           } catch (error) {
             resumeDetails.push(`board notice: ${detailText(error)}`);
           }
+          // #336: a repeat kill also resumes/finishes the descendant sweep
+          // (orphans left by a pre-#336 target-only kill are cleaned here).
+          resumeDetails.push(...(await killDescendants()));
           return jsonResult({
             outcome: "killed",
             alreadyKilled: true,
             name: target.name,
             interrupted,
             workspaceRemoved,
+            descendants: descendantNames,
             ...(sessionID !== null ? { sessionID } : {}),
             ...(resumeDetails.length > 0 ? { detail: resumeDetails.join("; ") } : {}),
           });
@@ -4108,11 +4217,15 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         } catch (error) {
           details.push(`board notice: ${detailText(error)}`);
         }
+        // #336: propagate the kill to the descendant subtree (deepest
+        // first) before reporting — descendants keep no live session.
+        details.push(...(await killDescendants()));
         return jsonResult({
           outcome: "killed",
           name: target.name,
           interrupted,
           workspaceRemoved,
+          descendants: descendantNames,
           sessionID,
           ...(details.length > 0 ? { detail: details.join("; ") } : {}),
         });

@@ -2556,6 +2556,96 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(alphaKilled["interrupted"]).toBe(true);
   });
 
+  test("#336 swarm_kill propagates to descendants: whole parentMember subtree is killed", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue336-descendant-kill" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    // Seed a parentMember chain alpha -> beta -> gamma -> delta plus an
+    // unrelated coordinator child (epsilon) directly in the registry:
+    // #322 now denies bound-member spawns, so legacy/pre-existing trees
+    // like the filed repro can only arrive as registry rows.
+    addMember(handle.runDir, { name: "beta", role: "worker", parentMember: "alpha", sessionID: "ses_beta_336", agent: "worker" });
+    addMember(handle.runDir, { name: "gamma", role: "worker", parentMember: "beta", sessionID: "ses_gamma_336", agent: "worker" });
+    addMember(handle.runDir, { name: "delta", role: "worker", parentMember: "gamma", sessionID: "ses_delta_336", agent: "worker" });
+    addMember(handle.runDir, { name: "epsilon", role: "worker", parentMember: "coordinator", sessionID: "ses_epsilon_336", agent: "worker" });
+
+    const killed = parseJsonText(
+      await toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(killed["outcome"]).toBe("killed");
+    expect(killed["name"]).toBe("alpha");
+    expect(killed["descendants"]).toEqual(["delta", "gamma", "beta"]);
+
+    for (const name of ["alpha", "beta", "gamma", "delta"]) {
+      expect(getMember(handle.runDir, name).state).toBe("killed");
+    }
+    expect(getMember(handle.runDir, "epsilon").state).not.toBe("killed");
+
+    const interruptSessions = hostCalls(captured, "interrupt").map((a) => String(a["sessionID"] ?? ""));
+    for (const sid of [alphaSession, "ses_beta_336", "ses_gamma_336", "ses_delta_336"]) {
+      expect(interruptSessions).toContain(sid);
+      expect(captured.host.removedSessions.has(sid)).toBe(true);
+    }
+    expect(interruptSessions).not.toContain("ses_epsilon_336");
+
+    const notices = readBoard(handle.runDir, 0).filter((m) => m.text.startsWith("@coordinator [killed]"));
+    expect(notices.map((m) => m.text).sort()).toEqual([
+      "@coordinator [killed] alpha",
+      "@coordinator [killed] beta",
+      "@coordinator [killed] delta",
+      "@coordinator [killed] gamma",
+    ]);
+  });
+
+  test("#336 descendant land guard: unlanded descendant blocks the whole kill until force", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue336-land-guard" });
+      const [parent] = await addViaTool(captured, handle.runId, {
+        name: "parent",
+        brief: "parent work",
+        workspace: { mode: "share" },
+      });
+      const wsPath = String(parent?.["workspace"] ?? "");
+      addMember(handle.runDir, {
+        name: "child",
+        role: "worker",
+        parentMember: "parent",
+        sessionID: "ses_child_336",
+        agent: "worker",
+      });
+      writeFileSync(join(wsPath, "work.txt"), "work\n", "utf8");
+      const git = (args: string[]): void => {
+        const result = spawnSync("git", args, { cwd: wsPath, env: scrubbedTestGitEnv(), encoding: "utf8" });
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+      };
+      git(["add", "work.txt"]);
+      git(["commit", "-qm", "parent work"]);
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "parent" }, coordCtx));
+      expect(refused).toContain("unlanded commits");
+      // Atomic preflight: neither parent nor descendant is flagged.
+      expect(getMember(handle.runDir, "parent").state).not.toBe("killed");
+      expect(getMember(handle.runDir, "child").state).not.toBe("killed");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "parent", force: true }, coordCtx)) as Record<
+        string,
+        unknown
+      >;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["descendants"]).toEqual(["child"]);
+      expect(getMember(handle.runDir, "parent").state).toBe("killed");
+      expect(getMember(handle.runDir, "child").state).toBe("killed");
+      expect(captured.host.removedSessions.has("ses_child_336")).toBe(true);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
   test("swarm_model: busy refusal, switch keeps the session, unbound registry-only, coordinator self-switch", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-model" });
