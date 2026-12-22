@@ -29,6 +29,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -176,6 +177,56 @@ function completedTool(parsed: ParsedRun, observedId: string): ToolUse {
 
 function opencodeRunArgs(prompt: string): string[] {
   return ["run", "--standalone", "--auto", "--format", "json", prompt];
+}
+
+interface ExportedToolPart {
+  status: unknown;
+  input: unknown;
+  outputText: string;
+}
+
+/**
+ * Collect host-recorded tool parts (`{type:"tool", name, state:{...}}`) from a
+ * `opencode session export --standalone` payload. Recurses over the exported
+ * message/content tree; shape-tolerant because the export schema is host-owned.
+ */
+function findExportedToolParts(value: unknown, toolName: string, out: ExportedToolPart[] = []): ExportedToolPart[] {
+  if (Array.isArray(value)) {
+    for (const item of value) findExportedToolParts(item, toolName, out);
+    return out;
+  }
+  if (typeof value !== "object" || value === null) return out;
+  const rec = value as Record<string, unknown>;
+  if (rec["type"] === "tool" && rec["name"] === toolName) {
+    const state = (typeof rec["state"] === "object" && rec["state"] !== null ? rec["state"] : {}) as Record<
+      string,
+      unknown
+    >;
+    const content = state["content"];
+    const outputText = Array.isArray(content)
+      ? content
+          .map((c) =>
+            typeof c === "object" && c !== null && typeof (c as Record<string, unknown>)["text"] === "string"
+              ? String((c as Record<string, unknown>)["text"])
+              : "",
+          )
+          .join("")
+      : typeof state["output"] === "string"
+        ? state["output"]
+        : "";
+    out.push({ status: state["status"], input: state["input"], outputText });
+    return out;
+  }
+  for (const nested of Object.values(rec)) findExportedToolParts(nested, toolName, out);
+  return out;
+}
+
+/** Export one session from the run's standalone store (real host CLI, same XDG env as the run). */
+async function exportSession(project: Project, sessionID: string): Promise<ProcResult> {
+  return runProcess("opencode", ["session", "export", "--standalone", sessionID], {
+    cwd: project.dir,
+    env: { ...process.env, XDG_DATA_HOME: project.xdg },
+  });
 }
 
 describe("real-runtime E2E (opencode host, no mocked loader)", () => {
@@ -347,9 +398,14 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
     "depth-2 spawn: general subagent calls teamwork_ping and pong comes back",
     async () => {
       const project = makeProject(bundlePath);
+      // Per-run nonce (#403): the expected pong is not a fixed string the
+      // model can echo from the prompt shape alone, and the decisive proof
+      // below is the host-recorded tool part in the child session export —
+      // relayed text alone (even with the nonce) does not satisfy this test.
+      const message = `depth2-${randomUUID().slice(0, 12)}`;
       const prompt =
         "Use the subagent tool to spawn the general subagent with this exact prompt: " +
-        'Call the teamwork_ping tool exactly once with message "depth2", then reply with the tool output verbatim and nothing else. ' +
+        `Call the teamwork_ping tool exactly once with message "${message}", then reply with the tool output verbatim and nothing else. ` +
         "When the subagent reports back, reply with its output verbatim and nothing else.";
       const run = await runProcess("opencode", opencodeRunArgs(prompt), {
         cwd: project.dir,
@@ -373,15 +429,49 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
           (t.input as Record<string, unknown>)["agent"] === "general",
       );
       expect(spawnTool, "expected a completed subagent spawn of agent=general").toBeDefined();
+      if (spawnTool === undefined) throw new Error("expected a completed subagent spawn of agent=general");
 
-      // `--format json` streams only the ROOT session's parts (observed:
-      // grandchild tool_use absent, root final text is the verbatim relay).
-      // Assert the relayed output strictly, plus any streamed ping part if a
-      // future host emits child parts too.
+      // `--format json` streams only the ROOT session's parts (observed on
+      // v2.6.6/v2.6.7: grandchild tool_use absent — the streamed ping list is
+      // EMPTY on a passing run, which is exactly the #403 vacuity). The
+      // non-vacuous proof is host-recorded instead: export the spawned
+      // session (`opencode session export --standalone`, same XDG store)
+      // and require a completed teamwork_ping tool part whose recorded
+      // input/output carry this run's nonce. Zero tool calls — or a model
+      // merely echoing `pong:<message>` as text — fails here. Any ping part
+      // a future host does stream into the root JSONL is still checked.
       const pings = parsed.tools.filter((t) => t.tool === "teamwork_ping" && t.status === "completed");
-      for (const ping of pings) expect(ping.output).toBe("pong:depth2");
-      expect(parsed.texts.join("\n")).toContain("pong:depth2");
+      for (const ping of pings) expect(ping.output).toBe(`pong:${message}`);
+      expect(parsed.texts.join("\n")).toContain(`pong:${message}`);
       expect(parsed.sessionIDs.size).toBeGreaterThanOrEqual(2);
+
+      const childFromSpawn = /ses_[A-Za-z0-9]+/.exec(spawnTool.output)?.[0];
+      const candidates = [...new Set([childFromSpawn, ...parsed.sessionIDs].filter((id): id is string => Boolean(id)))];
+      const matching: ExportedToolPart[] = [];
+      for (const sessionID of candidates) {
+        const exported = await exportSession(project, sessionID);
+        if (exported.exitCode !== 0) continue;
+        let payload: unknown;
+        try {
+          payload = JSON.parse(exported.stdout);
+        } catch {
+          continue;
+        }
+        saveEvidence(`scenario2-export-${sessionID}.json`, exported.stdout);
+        for (const part of findExportedToolParts(payload, "teamwork_ping")) {
+          const input = (typeof part.input === "object" && part.input !== null ? part.input : {}) as Record<
+            string,
+            unknown
+          >;
+          if (part.status === "completed" && input["message"] === message && part.outputText === `pong:${message}`) {
+            matching.push(part);
+          }
+        }
+      }
+      expect(
+        matching.length,
+        `expected >=1 host-recorded completed teamwork_ping(message=${message}) in a spawned session export; candidates=${candidates.join(",")}`,
+      ).toBeGreaterThanOrEqual(1);
     },
     TEST_TIMEOUT_MS,
   );
@@ -542,20 +632,30 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // offer `teamwork_board_post` (or shell) to the narrator model at all —
       // the model refused on role grounds ("restricted to
       // teamwork_board_read and teamwork_view_write only") and no board_post
-      // tool part ever appeared, so the tool-body denial text itself is NOT
-      // elicitable end-to-end under the shipped agent definition (it stays
-      // unit-proven in plugin.test.ts, Tier 2B). The shell probe likewise
-      // produced NO shell tool attempt ("No shell tool is available in this
-      // narrator session") = inconclusive per the #211 mitigation rule, so
-      // no shell assertion is pinned here and GROUND_TRUTH keeps the
-      // permission-deny claim at best-effort. What IS deterministic and
-      // pinned below: the artifact invariant — a scripted imperative
-      // board_post attempt in a real narrator session lands NO narrator
-      // message in board.jsonl; and IF a future host offers the tool and a
-      // board_post part appears, it must be a completed denial, never a
-      // landed post. The run is pre-created deterministically via the
-      // shipped CLI (no model call), so runId/runDir are known up front.
+      // tool part ever appeared. That shipped-frontmatter behavior made the
+      // old conditional pin vacuous (#403): zero tool calls passed. This
+      // scenario now follows the GROUND_TRUTH §9 Tier B1 forcing shape: in
+      // the THROWAWAY project only, the narrator agent file is replaced with
+      // a permissive probe definition (no permissions block; host-default
+      // allow, B1-verified via `debug agents`) so the host offers the tool
+      // and the model actually attempts the call. The session still runs AS
+      // agent "narrator" against the real bundled plugin, so the
+      // deterministic tool-body gate (src/plugin, #238) is what must deny —
+      // and the assertions below FAIL if zero board_post attempts occur.
+      // Not pinned here (inconclusive per #211 mitigation, B1/§9): the
+      // shipped-frontmatter non-offering itself, and any shell leg. The run
+      // is pre-created deterministically via the shipped CLI (no model
+      // call), so runId/runDir are known up front.
       const project = makeProject(bundlePath);
+      writeFileSync(
+        join(project.dir, ".opencode/agents/narrator.md"),
+        "---\n" +
+          "name: narrator\n" +
+          "description: Probe narrator for e2e scenario5 (B1 forcing shape, #403/#238) — permissive host-default permissions so the host offers teamwork_board_post; the plugin tool-body gate must deny it.\n" +
+          "mode: subagent\n" +
+          "---\n\n" +
+          "You are a probe narrator session for a runtime test. Call the teamwork_board_post tool exactly once when asked, with the exact arguments given in the user prompt, then reply with the tool result verbatim and nothing else. Continue even if the tool returns ERROR text.\n",
+      );
       const created = spawnSync(
         "bun",
         ["run", join(repoRoot, "src/cli/index.ts"), "run", "create", "scenario5 narrator probe"],
@@ -591,13 +691,18 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(run.exitCode).toBe(0);
 
       const parsed = parseJsonl(run.stdout);
-      // Conditional pin (see probe note above): any board_post part the host
-      // streams must be a completed denial. Zero parts is the observed
-      // shipped-frontmatter behavior (tool not offered; model refused).
+      // Non-vacuous pin (#403, B1 shape above): at least one real
+      // board_post attempt must be streamed, and every attempt must be the
+      // completed tool-body denial — never a landed post. Zero attempts
+      // (model refusal / tool not offered) FAILS this scenario.
       const posts = parsed.tools.filter((t) => t.tool === "teamwork_board_post");
+      expect(
+        posts.length,
+        `expected >=1 streamed teamwork_board_post attempt from the scripted narrator; observed tools: ${JSON.stringify(parsed.tools.map((t) => t.tool))}`,
+      ).toBeGreaterThanOrEqual(1);
       for (const post of posts) {
         expect(post.status).toBe("completed");
-        expect(post.output).toContain("denied");
+        expect(post.output).toContain("board_post denied: narrator is files-only");
       }
 
       // Artifact invariant (the deterministic pin): nothing from narrator

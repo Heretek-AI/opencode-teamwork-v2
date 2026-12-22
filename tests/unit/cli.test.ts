@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -1741,4 +1742,100 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       'coordinator.md must connect its own structured kind:"done" post to the monitor dormant-done outcome (#343)',
     ).toBe(true);
   });
+});
+
+// ---- #401: subprocess exit codes (the process.exit glue) ----
+// Every test above asserts main()'s RETURN value in-process; none spawned
+// the CLI entry, so deleting `process.exit(await main())` at the bottom of
+// src/cli/index.ts kept the whole suite green while every shell exit code
+// became 0. These tests spawn the real CLI (`bun src/cli/index.ts ...`,
+// argv array, no shell) against a temp XDG/project store and assert the
+// OS-level contract from the CLI header: usage 2, runtime 1, monitor
+// stall 3, success 0, and doctor ALWAYS 0 (documented exception).
+
+const CLI_ENTRY = join(import.meta.dir, "../../src/cli/index.ts");
+
+function runCliSubprocess(
+  args: string[],
+  opts: { cwd: string; xdg: string },
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync("bun", [CLI_ENTRY, ...args], {
+    cwd: opts.cwd,
+    encoding: "utf8",
+    timeout: 60_000,
+    env: { ...process.env, XDG_DATA_HOME: opts.xdg, XDG_CONFIG_HOME: opts.xdg },
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+describe("CLI subprocess exit codes (#401 process.exit glue)", () => {
+  test("usage errors exit 2 at the OS level (bogus command, no args, bad flags)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+    for (const args of [[], ["bogus-cmd"], ["monitor", "run-1", "--bogus"], ["board", "Bad_ID"]]) {
+      const run = runCliSubprocess(args, { cwd: projectDir, xdg });
+      expect(run.status, `argv=${JSON.stringify(args)} stdout=${run.stdout} stderr=${run.stderr}`).toBe(2);
+      expect(run.stdout).toBe("");
+      // Bogus/no-args print bare Usage; flag errors prefix an ERROR line.
+      expect(run.stderr).toContain("Usage:");
+    }
+  }, 60_000);
+
+  test("success paths exit 0 (--version, --help, run create + board + status)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+
+    const version = runCliSubprocess(["--version"], { cwd: projectDir, xdg });
+    expect(version.status).toBe(0);
+    expect(version.stdout.trim()).toBe(PACKAGE_VERSION);
+
+    const help = runCliSubprocess(["--help"], { cwd: projectDir, xdg });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toStartWith("Usage:");
+
+    const created = runCliSubprocess(["run", "create", "subprocess", "goal"], { cwd: projectDir, xdg });
+    expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+    const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+    expect(runIdLine).toBeDefined();
+    const runId = (runIdLine as string).slice("runId: ".length).trim();
+    expect(runId).toMatch(/^[a-z0-9-]{1,40}$/);
+
+    const board = runCliSubprocess(["board", runId], { cwd: projectDir, xdg });
+    expect(board.status).toBe(0);
+
+    const status = runCliSubprocess(["status"], { cwd: projectDir, xdg });
+    expect(status.status).toBe(0);
+    expect(status.stdout).toContain(runId);
+  }, 60_000);
+
+  test("doctor exits 0 at the OS level even with WARN diagnostics (documented exception)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+    const run = runCliSubprocess(["doctor"], { cwd: projectDir, xdg });
+    expect(run.status, `stdout=${run.stdout} stderr=${run.stderr}`).toBe(0);
+    expect(run.stdout).toContain("opencode:");
+    // Empty XDG config => WARN lines are expected, and doctor still exits 0.
+    expect(run.stdout).toContain("WARN:");
+    expect(run.stderr).toBe("");
+  }, 60_000);
+
+  test("runtime error exits 1 and monitor stall exits 3 at the OS level", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+
+    const missing = runCliSubprocess(["board", "no-such-run"], { cwd: projectDir, xdg });
+    expect(missing.status, `stdout=${missing.stdout} stderr=${missing.stderr}`).toBe(1);
+    expect(missing.stderr).toStartWith("ERROR:");
+
+    // Real-core stall fixture (same shape as the in-process monitor test):
+    // a fresh run's trusted coordinator record is waiting with an empty
+    // board -> idle stall on coordinator.
+    const stalled = createRun(projectDir, { goal: "subprocess stall", xdgDataHome: xdg });
+    const stall = runCliSubprocess(["monitor", stalled.runId], { cwd: projectDir, xdg });
+    expect(stall.status, `stdout=${stall.stdout} stderr=${stall.stderr}`).toBe(3);
+    expect(stall.stdout).toContain("stall: idle waitingOn=coordinator");
+    // (Monitor exit 0 / "stall: none" shares the success glue pinned by the
+    // run create/board/status subprocesses above; the in-process fake-core
+    // monitor tests cover the none report itself.)
+  }, 60_000);
 });
