@@ -4,11 +4,15 @@
  * throwaway project and asserts on JSONL tool parts + on-disk XDG artifacts.
  *
  * Harness design (probe-proven on host opencode v2.6.6, bun 1.4.4):
- * - Layout: `bun build src/plugin/index.ts --target bun` bundles plugin+core
- *   into one ESM file installed at `<tmp>/.opencode/plugins/teamwork.js`
- *   (spike-proven flat-file discovery, .scratch/spike/RESULTS.md §3; bundling
- *   avoids the `../core/index.js` relative-import layout problem and needs no
- *   symlinks). `git init` in <tmp> is required for the background service to
+ * - Layout (#366): the artifact installed at
+ *   `<tmp>/.opencode/plugins/teamwork.js` is the SHIPPED
+ *   `dist/plugin/index.js` produced by the real `bun run build`
+ *   (scripts/build.mjs), copied ALONE (no sibling dist/core tree) — the
+ *   same single file a consumer gets via package.json
+ *   `exports["."].default`. Previously this harness bun-built a scratch
+ *   bundle from src/, so a shipped-layout regression (`../core/index.js`
+ *   import, missing registration) stayed green here while consumers
+ *   broke. `git init` in <tmp> is required for the background service to
  *   enumerate project plugins via `opencode plugin list`.
  * - Env: `opencode run --standalone` gets `XDG_DATA_HOME=<tmp>/xdg` so the
  *   core store (`src/core/index.ts` xdgDataHome) lands in <tmp>; HOME/config
@@ -99,6 +103,8 @@ interface Project {
 }
 
 let bundlePath: string;
+/** Shipped CLI entry (package.json `bin`), executed for deterministic run pre-creation. */
+const distCliPath = join(repoRoot, "dist", "cli", "index.js");
 
 function makeProject(bundle: string): Project {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-e2e-")));
@@ -656,11 +662,11 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
           "---\n\n" +
           "You are a probe narrator session for a runtime test. Call the teamwork_board_post tool exactly once when asked, with the exact arguments given in the user prompt, then reply with the tool result verbatim and nothing else. Continue even if the tool returns ERROR text.\n",
       );
-      const created = spawnSync(
-        "bun",
-        ["run", join(repoRoot, "src/cli/index.ts"), "run", "create", "scenario5 narrator probe"],
-        { cwd: project.dir, encoding: "utf8", env: { ...process.env, XDG_DATA_HOME: project.xdg } },
-      );
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "scenario5 narrator probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
       expect(created.status).toBe(0);
       const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
       const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
@@ -719,20 +725,26 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 });
 
-// Bundle once, before any test builds its project. `bun build` is the bun
-// bundler (not a mocked loader): the host still loads the real file itself.
+// Build the SHIPPED artifact once (#366), before any test builds its
+// project: `bun run build` (scripts/build.mjs) emits dist/plugin/index.js
+// as a standalone single file. The host loads that real file (copied
+// alone into each throwaway project) — no scratch src bundle, no mocked
+// loader. Preflight: fail fast if the shipped file lacks the plugin id
+// or the run_create tool registration. (The effective id
+// `teamwork_run_create` never appears literally in the bundle — the host
+// joins namespace+name — so the bare tool name is the string present;
+// the exact 19-tool inventory is pinned load-bearing in
+// tests/unit/dist-packaging.test.ts and on the host in the
+// debug-agents test, not by this text smoke.)
 {
-  const staging = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-bundle-")));
-  bundlePath = join(staging, "teamwork.js");
-  const built = spawnSync(
-    "bun",
-    ["build", join(repoRoot, "src/plugin/index.ts"), "--target", "bun", "--outfile", bundlePath],
-    { encoding: "utf8" },
-  );
-  if (built.status !== 0) throw new Error(`bun build failed: ${built.stderr}`);
+  const built = spawnSync("bun", ["run", "build"], { cwd: repoRoot, encoding: "utf8" });
+  if (built.status !== 0) throw new Error(`bun run build failed: ${built.stderr}`);
+  bundlePath = join(repoRoot, "dist", "plugin", "index.js");
   const bundleText = readFileSync(bundlePath, "utf8");
-  if (!bundleText.includes("opencode-teamwork") || !bundleText.includes("teamwork_run_create") && !bundleText.includes("run_create")) {
-    throw new Error("bundle missing plugin id/tool registrations; refusing to run harness on a bad bundle");
+  const hasPluginId = bundleText.includes("opencode-teamwork");
+  const hasRunCreateTool = bundleText.includes("teamwork_run_create") || bundleText.includes("run_create");
+  if (!hasPluginId || !hasRunCreateTool) {
+    throw new Error("shipped dist bundle missing plugin id/tool registrations; refusing to run harness on a bad bundle");
   }
   mkdirSync(evidenceDir, { recursive: true });
 }
