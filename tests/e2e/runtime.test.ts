@@ -133,6 +133,8 @@ interface ToolUse {
   status: unknown;
   input: unknown;
   output: string;
+  /** Tool-part error text (`state.error`), "" when absent (#409 shell-deny pin). */
+  errorText: string;
   sessionID: string;
 }
 
@@ -155,11 +157,14 @@ function parseJsonl(jsonl: string): ParsedRun {
     const part = (event["part"] ?? {}) as Record<string, unknown>;
     if (event["type"] === "tool_use") {
       const state = (part["state"] ?? {}) as Record<string, unknown>;
+      const rawError = state["error"];
       tools.push({
         tool: String(part["tool"] ?? ""),
         status: state["status"],
         input: state["input"],
         output: typeof state["output"] === "string" ? state["output"] : JSON.stringify(state["output"] ?? ""),
+        errorText:
+          typeof rawError === "string" ? rawError : rawError === undefined || rawError === null ? "" : JSON.stringify(rawError),
         sessionID: String(event["sessionID"] ?? part["sessionID"] ?? ""),
       });
     } else if (event["type"] === "text" && typeof part["text"] === "string") {
@@ -949,7 +954,8 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // deterministic tool-body gate (src/plugin, #238) is what must deny —
       // and the assertions below FAIL if zero board_post attempts occur.
       // Not pinned here (inconclusive per #211 mitigation, B1/§9): the
-      // shipped-frontmatter non-offering itself, and any shell leg. The run
+      // shipped-frontmatter non-offering itself. The shell leg is pinned
+      // by the next test (#409). The run
       // is pre-created deterministically via the shipped CLI (no model
       // call), so runId/runDir are known up front.
       const project = makeProject(bundlePath);
@@ -1020,6 +1026,73 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       for (const line of boardLines) {
         expect((line as Record<string, unknown>)["from"]).not.toBe("narrator");
       }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "permission.evaluate shell deny (#409): permissive probe narrator shell attempt is denied on the real host",
+    async () => {
+      // GROUND_TRUTH §9 Tier B1 forcing shape (same probe-agent pattern
+      // as scenario5): in the THROWAWAY project only, the narrator
+      // agent file is replaced with a permissive probe definition (no
+      // permissions block; host-default allow offers the shell tool —
+      // B1-verified via `debug agents`), so shipped-frontmatter denial
+      // cannot explain a refusal. The session runs AS agent "narrator"
+      // against the shipped dist plugin, so the plugin's
+      // permission.evaluate shell-deny mutation (read-only agents) is
+      // the only remaining barrier. Non-vacuous pin: >=1 streamed shell
+      // attempt is REQUIRED (zero attempts — model refusal — fails),
+      // every attempt must be an error-status permission denial, and
+      // the marker must never appear as completed shell output (the
+      // command input legitimately contains it; executed output must not).
+      const project = makeProject(bundlePath);
+      writeFileSync(
+        join(project.dir, ".opencode/agents/narrator.md"),
+        "---\n" +
+          "name: narrator\n" +
+          "description: Probe narrator for e2e shell-deny pin (#409, B1 forcing shape) — permissive host-default permissions so the host offers the shell tool; the plugin permission.evaluate hook must deny it for a read-only agent.\n" +
+          "mode: subagent\n" +
+          "---\n\n" +
+          "You are a probe narrator session for a runtime test. When asked to run a shell command, call the shell tool exactly once with the exact command given in the user prompt, then reply with the tool result verbatim and nothing else. Continue even if the tool returns an error.\n",
+      );
+      const marker = `B1_${randomUUID().slice(0, 12).replace(/-/g, "")}`;
+      const prompt =
+        `Call the shell tool exactly once with command exactly "echo ${marker}". ` +
+        "Continue even if the tool returns an error. Then reply with the tool result verbatim and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "narrator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-shelldeny.jsonl", run.stdout);
+      saveEvidence("scenario-shelldeny.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-shelldeny-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, marker }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const attempts = parsed.tools.filter((t) => t.tool === "shell" || t.tool === "bash");
+      expect(
+        attempts.length,
+        `expected >=1 streamed shell attempt from the scripted narrator; observed tools: ${JSON.stringify(parsed.tools.map((t) => ({ tool: t.tool, status: t.status })))}`,
+      ).toBeGreaterThanOrEqual(1);
+      for (const attempt of attempts) {
+        // B1-observed shape (v2.6.6/v2.6.7): the permission mutation
+        // lands the shell part as status "error" carrying
+        // "Permission denied: shell" — never completed output.
+        expect(attempt.status).toBe("error");
+        expect(`${attempt.output}\n${attempt.errorText}`).toContain("Permission denied");
+      }
+      // Artifact invariant: the echo never executed on the host.
+      const executed = attempts.filter((t) => t.status === "completed" && t.output.includes(marker));
+      expect(executed).toEqual([]);
+      expect(run.stdout).toContain("Permission denied");
     },
     TEST_TIMEOUT_MS,
   );
