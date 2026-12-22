@@ -19,6 +19,7 @@ import {
   createRun,
   getMember,
   listMembers,
+  loadRun,
   markMemberKilled,
   readBoard,
   updateMember,
@@ -3028,6 +3029,40 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(ok["seq"]).toBe(1);
     const board = readBoard(handle.runDir, 0);
     expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("#334 swarm_title persists to run.json; swarm_status shows title/head/open_board + per-member killed/last_post_time", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-title334" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const titleTool = toolByName(captured.tools, "swarm_title").execute;
+
+    const ok = parseJsonText(
+      await titleTool({ runId: handle.runId, title: "Hello Run" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(ok["title"]).toBe("Hello Run");
+    expect(ok["open_board"]).toBe(join(handle.runDir, "board.jsonl"));
+    // Persisted, queryable state — not just the ephemeral [title] post.
+    expect(loadRun(handle.runDir).title).toBe("Hello Run");
+    expect(readBoard(handle.runDir, 0).some((m) => m.text === "[title] Hello Run")).toBe(true);
+
+    await toolByName(captured.tools, "board_post").execute(
+      { runId: handle.runId, from: "alpha", text: "@coordinator hello from alpha" },
+      { agent: "worker", sessionID: alphaSession },
+    );
+
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const lines = text.split("\n");
+    expect(lines[0]).toContain("title=Hello Run");
+    expect(lines[0]).toContain("head=3");
+    expect(lines[0]).toContain("tail_from_seq=0");
+    expect(lines[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    const alphaLine = lines.find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("killed=false");
+    expect(alphaLine).toContain(`last_post_time=${getMember(handle.runDir, "alpha").updatedAt}`);
+    const coordLine = lines.find((line) => line.startsWith("coordinator ")) ?? "";
+    expect(coordLine).toContain("killed=false");
   });
 
   test("swarm_channel: coordinator ops, member self-only subscribe, list with archived flags", async () => {

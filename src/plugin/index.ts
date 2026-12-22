@@ -115,7 +115,7 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -152,6 +152,7 @@ import {
   removeMemberWorkspace,
   resolveRunDir,
   RunError,
+  setRunTitle,
   subscribeMember,
   unsubscribeMember,
   updateMember,
@@ -4270,7 +4271,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_status",
     description:
-      "Render swarm member status (Tier 3D1): one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels and receipts. Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
+      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -). Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
     input: {
       type: "object",
       properties: { runId: runIdSchema() },
@@ -4285,6 +4286,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         const members = listMembers(runDir);
+        // #334 parity header inputs: persisted title + board head/authors.
+        const persistedTitle = loadRun(runDir).title;
+        const board = readBoard(runDir, 0);
+        const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+        const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
         const getFn = hostFn(ctx, "session", "get");
         let boundCount = 0;
         let killedCount = 0;
@@ -4311,11 +4317,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const sessionText = member.sessionID === null ? "unbound" : "bound";
           const tokensText =
             parsedGet !== null && parsedGet.tokensTotal !== null ? String(parsedGet.tokensTotal) : "unknown";
+          const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
+          const lastPostTime = hasPost ? member.updatedAt : "-";
           lines.push(
-            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText}`,
+            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime}`,
           );
         }
-        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount}`;
+        const boardPath = join(runDir, "board.jsonl");
+        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? persistedTitle : "-"}`;
         return textResult([header, ...lines].join("\n"));
       }),
   });
@@ -4897,7 +4906,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_title",
     description:
-      "Set the run title as a board post from coordinator with text `[title] <title>` (Tier 3D1); returns JSON {seq}. Coordinator agent only. No run.json field is mutated (honest board-post port of agy's UI title).",
+      "Set the run title (Tier 3D1/#334): persists it to run.json (queryable via swarm_status/CLI status, agy title property) AND posts `[title] <title>` as coordinator; returns JSON {seq, title, open_board}. Coordinator agent only.",
     input: {
       type: "object",
       properties: {
@@ -4920,8 +4929,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             `swarm_title denied: coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
           );
         }
-        const message = appendBoardMessage(runDirFor(ctx, runId), { from: "coordinator", text: `[title] ${title}` });
-        return jsonResult({ seq: message.seq });
+        const runDir = runDirFor(ctx, runId);
+        // #334: persist first (fails closed on a corrupt run) so the title
+        // is queryable state; the [title] post remains for board readers.
+        setRunTitle(runDir, title);
+        const message = appendBoardMessage(runDir, { from: "coordinator", text: `[title] ${title}` });
+        return jsonResult({ seq: message.seq, title, open_board: join(runDir, "board.jsonl") });
       }),
   });
 

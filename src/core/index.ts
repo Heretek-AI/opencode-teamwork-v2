@@ -927,6 +927,8 @@ export interface RunRecord {
   projectDir: string;
   createdAt: string;
   goal?: string;
+  /** Coordinator-set run title (#334, agy swarm title property); absent until `swarm_title`/`setRunTitle` sets it. */
+  title?: string;
   /** Pinned `HEAD` sha at pin time (#186, Tier 3B); absent outside a repo or on an unborn HEAD. */
   headSha?: string;
   /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
@@ -984,6 +986,12 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
+  }
+  // #334 run title: absent is fine; present must be a string.
+  const title = record["title"];
+  if (title !== undefined) {
+    if (typeof title !== "string") fail("invalid_json", `run.json title is invalid in ${runDir}`);
+    out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
   // invalid_json, consistent with every other run.json field.
@@ -5107,4 +5115,30 @@ export function setWorkflowTier(
     return next;
   });
   return stored === null ? null : { ...stored };
+}
+
+/**
+ * Set (or clear, with null/empty) the persisted run title in `run.json`
+ * (#334 — agy's swarm title property, returned by status). The title is
+ * queryable state, unlike a `[title]` board post. Validation: a set
+ * title must be a non-empty string within the goal byte cap; clearing
+ * deletes the key. The read-modify-write runs under the board lock via
+ * {@link mutateRunRecord}; corrupt/missing runs propagate load errors.
+ */
+export function setRunTitle(runDir: string, title: string | null, options?: StoreOptions): string | null {
+  if (title !== null && (typeof title !== "string" || title.trim() === "")) {
+    fail("invalid_input", "run title must be a non-empty string (or null to clear)");
+  }
+  if (title !== null && byteLength(title) > MAX_GOAL_BYTES) {
+    fail("invalid_input", `run title must be at most ${MAX_GOAL_BYTES} bytes`);
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  mutateRunRecord(dir, (record) => {
+    const next: RunRecord = { ...record };
+    if (title === null) delete next.title;
+    else next.title = title;
+    return next;
+  });
+  return title;
 }

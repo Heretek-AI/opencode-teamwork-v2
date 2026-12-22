@@ -1331,8 +1331,10 @@ describe("Tier 3E-B #214: status member table", () => {
     ]);
     const { io, out } = captureIO({ core });
     expect(await main(["status"], io)).toBe(0);
-    expect(out).toEqual([
-      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none",
+    expect(out[0]).toContain(
+      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none title=- head=0 open_board=",
+    );
+    expect(out.slice(1)).toEqual([
       "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
       "  member bob state=working role=verifier workspace=inherit lastReadSeq=0",
     ]);
@@ -1545,6 +1547,28 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     const ghost = captureIO({ env, projectDir: xdg });
     expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
     expect(ghost.err[0]).toContain("ERROR:");
+  });
+});
+
+describe("P2 #334: CLI status title/head/open_board parity", () => {
+  test("status run line carries persisted title, board head, and open_board path", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-cli334-"));
+    try {
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(xdg, { goal: "cli334", xdgDataHome: xdg });
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alpha hi" }, { xdgDataHome: xdg });
+      // Persist a title the way the plugin's swarm_title now does (run.json field).
+      const runJson = JSON.parse(readFileSync(join(handle.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+      runJson["title"] = "Hello Run";
+      writeFileSync(join(handle.runDir, "run.json"), JSON.stringify(runJson));
+      const cap = captureIO({ env, projectDir: xdg });
+      expect(await main(["status"], cap.io)).toBe(0);
+      expect(cap.out[0]).toContain(`title=Hello Run`);
+      expect(cap.out[0]).toContain("head=1");
+      expect(cap.out[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
   });
 });
 

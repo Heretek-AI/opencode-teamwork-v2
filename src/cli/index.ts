@@ -962,6 +962,8 @@ function pickString(rec: Record<string, unknown>, keys: string[]): string | unde
 export interface RunSummary {
   runId: string;
   createdAt: string;
+  /** Persisted run title (#334) when the listing carries one. */
+  title?: string;
   messageCount: number | "unknown";
   /** Run dir when the core listing carries one (board-presence + lock checks). */
   runDir?: string;
@@ -1045,7 +1047,14 @@ export function normalizeRunSummaries(raw: unknown): RunSummary[] {
     else if (Array.isArray(rec["messages"])) messageCount = (rec["messages"] as unknown[]).length;
     else if (typeof rec["messages"] === "number") messageCount = rec["messages"];
     const runDir = pickString(rec, ["runDir", "path", "dir"]);
-    out.push(runDir !== undefined ? { runId, createdAt, messageCount, runDir } : { runId, createdAt, messageCount });
+    const title = pickString(rec, ["title"]);
+    out.push({
+      runId,
+      createdAt,
+      messageCount,
+      ...(title !== undefined ? { title } : {}),
+      ...(runDir !== undefined ? { runDir } : {}),
+    });
   }
   return out;
 }
@@ -1561,6 +1570,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     // Per-run isolation: one bad run (missing/unreadable board, broken lock
     // check, symlink debris) must not abort status for the remaining runs.
     let incompleteText = "unknown";
+    let headText = "-";
     let messageText: string = String(s.messageCount);
     if (s.runDir !== undefined && boardPresence(s.runDir) === "missing") {
       // createRun initializes board.jsonl before run.json, so a missing board
@@ -1575,6 +1585,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
         );
         const incomplete = incompleteMembers(board);
         incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+        headText = String(board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0);
         if (s.messageCount === "unknown") messageText = String(board.length);
       } catch (error) {
         unhealthy = true;
@@ -1583,7 +1594,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
       }
     }
     io.stdout(
-      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText}`,
+      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText} title=${s.title ?? "-"} head=${headText} open_board=${s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-"}`,
     );
     // Tier 3E-B (#214/#191): member sublines under each run line, in file
     // order, only when members exist. A seam without listMembers (legacy
