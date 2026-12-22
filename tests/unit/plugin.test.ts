@@ -761,6 +761,33 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     );
   });
 
+  test("#375/#361: fanned verifier-N/monitor-N may post as their exact member name; coordinator stays exact-only", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "fan-out identity" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    // Host agent stays the singleton role under fan-out; memberName is the shard.
+    const shardPost = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-2", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier" }),
+    ) as { seq?: unknown };
+    expect(typeof shardPost.seq).toBe("number");
+    const shardAgent = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-1", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier-1" }),
+    ) as { seq?: unknown };
+    expect(typeof shardAgent.seq).toBe("number");
+    const monitorShard = parseJsonText(
+      await post({ runId: created.runId, from: "monitor-2", text: "@coordinator [stall] x" }, { agent: "monitor" }),
+    ) as { seq?: unknown };
+    expect(typeof monitorShard.seq).toBe("number");
+    // Coordinator remains exact-only; lookalikes and cross-role shards refuse.
+    expectError(await post({ runId: created.runId, from: "coordinator-1", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "verifier-x", text: "hi" }, { agent: "verifier" }));
+    expectError(await post({ runId: created.runId, from: "verifier-2", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "narrator-1", text: "hi" }, { agent: "narrator" }));
+  });
+
   test("plan_write fails closed for non-coordinator agents (#113)", async () => {
     const { ctx, tools, beforeHandlers } = fakeContext();
     plugin.setup(ctx);
@@ -4480,6 +4507,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
     }
     expect(stallPosts(handle.runDir)).toHaveLength(3);
+  });
+
+  test("#361: monitor state is keyed per caller session, not shared by runId across callers", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-per-caller" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    // Monitor caller alerts; its immediate repeat is quiet (own episode state).
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    // A different caller session (coordinator) starts its own episode state:
+    // pre-fix runId-keyed sharing made this call quiet against the monitor's counters.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, coordCtx3ea)).outcome).toBe("alerted");
+    expect(stallPosts(handle.runDir)).toHaveLength(2);
+    // And the monitor caller's own counters remain where it left them.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
   });
 
   test("dormant done: coordinator [done] at the board head stops the tick with no alert post", async () => {

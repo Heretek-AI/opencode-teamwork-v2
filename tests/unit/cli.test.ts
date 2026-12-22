@@ -1896,6 +1896,24 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     expect(worker.includes("[quota]"), "worker.md must give [quota] triage (#383)").toBe(true);
     expect(worker.includes("[error]"), "worker.md must give [error] triage (#383)").toBe(true);
   });
+
+  test("#375/#361: verifier/monitor prompts use exact memberName identity; coordinator sizes fan-out honestly", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const verifier = normalized("verifier.md");
+    expect(verifier.includes("memberName:"), "verifier.md must take identity from memberName: (#375)").toBe(true);
+    expect(verifier.includes("verifier-1"), "verifier.md must exemplify fanned verifier-1 (#375)").toBe(true);
+    expect(verifier.includes('from="verifier" on every'), "verifier.md must drop singleton-only from (#375)").toBe(false);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("memberName:"), "monitor.md must take identity from memberName: (#361)").toBe(true);
+    expect(monitor.includes("monitor-1"), "monitor.md must exemplify fanned monitor-1 (#361)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("exactly one monitor"),
+      "coordinator.md must state one-monitor-per-run (server alerts author as monitor) (#361)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

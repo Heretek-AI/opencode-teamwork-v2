@@ -264,6 +264,9 @@ colleague.
   against the board head.
 - **monitor**: parks in `teamwork_monitor_wait` (spawn it with
   `teamwork_swarm_add` role `monitor`; its brief says park and re-call).
+  Spawn exactly one monitor per run: the tool's stall/quota posts author
+  as `monitor`, so fanned monitors would duplicate episodes under one
+  author.
   Stall = every live member **except monitor-role members — you
   (coordinator) included** — is `waiting|stopped|error` and the job is not
   finished; if anyone is `working` there is no stall. Act on its
@@ -272,7 +275,10 @@ colleague.
   name, text e.g. `resume`) — a board post alone never wakes it. Spawn a
   fresh monitor under a fresh name only when the bound session is gone
   (killed/unbound).
-- **verifier**: runs tests, never edits product files; reports by board post.
+- **verifier**: runs tests, never edits product files; reports by board
+  post. Fan-out is supported (`teamwork_swarm_add` `n`>1 → `verifier-1`,
+  `verifier-2`, …): address each brief to its exact member name and it
+  posts/waits as that name.
 
 ## CLI (thin, core-only — needs no live plugin except where noted)
 

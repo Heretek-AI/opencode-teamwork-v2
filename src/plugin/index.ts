@@ -777,11 +777,12 @@ interface MonitorRunState {
   warnedQuota: Set<string>;
 }
 
-/** Process-local monitor state by runId (lost on unload — documented above). */
+/** Process-local monitor state by runId+caller (#361 keying; lost on unload). */
 const monitorRunStates = new Map<string, MonitorRunState>();
 
-function monitorStateFor(runId: string): MonitorRunState {
-  let state = monitorRunStates.get(runId);
+function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
+  const key = `${runId}::${callerKey}`;
+  let state = monitorRunStates.get(key);
   if (state === undefined) {
     state = {
       ticksSinceAlert: 0,
@@ -791,7 +792,7 @@ function monitorStateFor(runId: string): MonitorRunState {
       quietHeadSeq: null,
       warnedQuota: new Set<string>(),
     };
-    monitorRunStates.set(runId, state);
+    monitorRunStates.set(key, state);
   }
   return state;
 }
@@ -3061,7 +3062,9 @@ function isPlanWriteAgent(agent: string): boolean {
  * - a sharded/lookalike identity containing a standing-role token
  *   (`narrator-1`, `team/monitor`, `worker-coordinator`): REFUSED;
  * - an exact standing role (coordinator/narrator/monitor/verifier,
- *   case-insensitive): bound — must post as itself;
+ *   case-insensitive): bound — must post as itself (verifier/monitor may
+ *   also post as a `<role>-<digits>` fan-out member name, #375/#361;
+ *   coordinator remains exact-only);
  * - any other named identity (`worker`, a member name, a member shard):
  *   unconstrained, so worker instance member names (@alice wake routing)
  *   keep working.
@@ -3076,7 +3079,15 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   const identity = raw.trim();
   const lower = identity.toLowerCase();
   const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
-  if (roleToken !== undefined && lower !== roleToken) {
+  // #375/#361: fanned subagent standing roles (verifier-N/monitor-N member
+  // sessions, host agent still the singleton role) may post as their exact
+  // member name. Coordinator stays exact-only; narrator shards are denied
+  // outright below.
+  const shardOfRole =
+    roleToken === "verifier" || roleToken === "monitor"
+      ? new RegExp(`^${roleToken}-\\d+$`).test(lower)
+      : false;
+  if (roleToken !== undefined && lower !== roleToken && !shardOfRole) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} is not a bound standing-role identity`,
     );
@@ -3088,9 +3099,13 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   if (lower === "narrator" || /^narrator-\d+$/.test(lower)) {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
-  if (STANDING_ROLE_AGENTS.has(lower)) {
+  if (STANDING_ROLE_AGENTS.has(lower) || shardOfRole) {
     const author = from.trim().replace(/^@/, "").toLowerCase();
-    if (author !== lower) {
+    const role = roleToken ?? lower;
+    const authorOk =
+      author === lower ||
+      ((role === "verifier" || role === "monitor") && new RegExp(`^${role}(-\\d+)?$`).test(author));
+    if (!authorOk) {
       throw new InputError(
         `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
       );
@@ -4851,7 +4866,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "monitor_wait",
     description:
-      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId (lost on plugin unload).",
+      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId+caller session (lost on plugin unload).",
     input: {
       type: "object",
       properties: {
@@ -4884,7 +4899,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           );
         }
         const runDir = runDirFor(ctx, runId);
-        const state = monitorStateFor(runId);
+        // #361: episode state is per caller session (fallback: agent), so a
+        // monitor caller and a coordinator caller never interleave counters.
+        const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
         const callDeadline = Date.now() + timeoutMs;
         let lastReport: StallReport | null = null;
         for (;;) {

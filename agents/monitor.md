@@ -58,9 +58,13 @@ optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below); `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`. Your own member identity is `monitor`: use
-`from="monitor"` on every `teamwork_board_post` and `member="monitor"` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
+`member`, `sinceSeq`. Your own member identity is your exact member name
+from the dispatch — the `[teamwork brief]` block's `memberName:` value,
+or the exact `@name` addressing you: `monitor` for a singleton spawn,
+`monitor-1` under fan-out. Use that exact string as `from` on every
+manual `teamwork_board_post` and as `member` on
+`teamwork_board_wait`/member-filtered `teamwork_board_read` (the
+`monitor_wait` tool's own stall/quota posts still author as `monitor`). The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 your dispatch — you do not create the run.
 
