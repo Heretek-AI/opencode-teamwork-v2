@@ -5362,6 +5362,18 @@ function wordCount(text: string): number {
   return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
 }
 
+/**
+ * Plan task keys are member names by contract (§8 `tasks{member:task}`):
+ * the same MEMBER_PATTERN rule enforced for every other new member name
+ * (#419) — traversal-like, control-char, oversized, or otherwise
+ * non-conforming keys fail closed instead of persisting verbatim.
+ */
+function requirePlanTaskMemberKey(member: string, what: string): void {
+  if (!MEMBER_PATTERN.test(member)) {
+    fail("invalid_plan", `${what} key is not a valid member name: ${boundedEcho(member)}`);
+  }
+}
+
 function validatePlanThreadTasks(value: unknown, what: string): void {
   if (typeof value === "string") {
     if (value.trim() === "") fail("invalid_plan", `${what} must be a non-empty string`);
@@ -5378,16 +5390,14 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
   }
   if (isRecord(value)) {
     const entries = Object.entries(value);
-    if (
-      entries.length === 0 ||
-      entries.some(
-        ([member, task]) => member.trim() === "" || typeof task !== "string" || task.trim() === "",
-      )
-    ) {
-      fail(
-        "invalid_plan",
-        `${what} must be a non-empty member->task object with non-empty string values`,
-      );
+    if (entries.length === 0) {
+      fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+    }
+    for (const [member, task] of entries) {
+      requirePlanTaskMemberKey(member, what);
+      if (typeof task !== "string" || task.trim() === "") {
+        fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+      }
     }
     return;
   }
@@ -5433,7 +5443,8 @@ export function validatePlan(plan: unknown): Plan {
     fail("invalid_plan", "plan.tasks must be a non-empty member->task object");
   }
   for (const [member, task] of taskEntries) {
-    if (member.trim() === "" || typeof task !== "string" || task.trim() === "") {
+    requirePlanTaskMemberKey(member, "plan.tasks");
+    if (typeof task !== "string" || task.trim() === "") {
       fail(
         "invalid_plan",
         `plan.tasks["${boundedEcho(member)}"] must be a non-empty string`,

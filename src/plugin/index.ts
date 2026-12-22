@@ -4029,7 +4029,8 @@ function planSchema(): ToolInputSchema {
       tasks: {
         type: "object",
         minProperties: 1,
-        description: "Non-empty member->non-empty-string record.",
+        description: "Non-empty member->non-empty-string record (keys are member names, #419).",
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
         additionalProperties: { type: "string", minLength: 1 },
       },
       threads: {

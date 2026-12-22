@@ -1294,6 +1294,29 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expect(validateView(stringFrames) as unknown).toEqual(stringFrames);
   });
 
+  test("plan task member keys must be valid member names in top-level and thread-record forms (#419)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const key of ["../evil", "A B\nC", "@all", "🚀x", "Alice", "a_b", "a b", "-abc", "a".repeat(60_000)]) {
+      const plan = validPlan();
+      plan["tasks"] = { [key]: "do the thing" };
+      const err = catchRunError(() => validatePlan(plan));
+      expect(err.code).toBe("invalid_plan");
+      expect(err.message).toContain("member");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+    }
+    const threadBad = validPlan();
+    items(threadBad["threads"])[0]!["tasks"] = { "../evil2": "do the thing" };
+    expectCode(() => validatePlan(threadBad), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, threadBad, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // Pattern-valid keys (incl. the coordinator standing name) still pass.
+    const ok = validPlan();
+    ok["tasks"] = { coordinator: "coordinate", a: "single char" };
+    items(ok["threads"])[0]!["tasks"] = { "alpha-1": "do the thing" };
+    expect(validatePlan(ok) as unknown).toEqual(ok);
+  });
+
   test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
