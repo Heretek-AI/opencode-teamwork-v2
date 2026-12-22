@@ -7,6 +7,7 @@
  *     board.jsonl  one JSON BoardMessage per line, seq starting at 1
  *     view.json    narrator view (§8), written atomically via tmp+rename
  *     plan.json    coordinator plan (§8), written atomically via tmp+rename
+ *     members.json member registry (§3.1 Tier 3A), written atomically
  *
  * projectKey rule: canonicalize the project dir with `realpathSync.native`
  * when it exists (lexical `resolve` otherwise); lowercase it; collapse every
@@ -34,8 +35,11 @@
  * visible by `#seq` reference), while {@link messagesFor} is the wake-filtered
  * doorbell view. Interim channel contract: `channel` is the post's home
  * channel (default `"main"`) and `channels` are `@#channel` targets addressed
- * in the text/explicit routing; a member registry of subscriptions arrives
- * with Tier 3A, so wake options carry `subscribedChannels` explicitly.
+ * in the text/explicit routing. Tier 3A owns subscriptions in
+ * `members.json`: stored member `channels` are explicit subscriptions only
+ * and `"main"` is always an implicit additional read-view at wake time
+ * (see the member-registry section below); the explicit wake-options form
+ * stays for compat and wins over the registry when passed.
  *
  * Models (§5): the model roster is runtime-governed. This module encodes no
  * model ids, tiers, or aliases; {@link assertModelAvailable} only checks a
@@ -96,6 +100,7 @@ export type RunErrorCode =
   | "invalid_view"
   | "invalid_plan"
   | "invalid_board_message"
+  | "invalid_member"
   | "containment"
   | "symlink"
   | "not_found"
@@ -785,6 +790,9 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
     // run.json exists the run is discoverable/loadable, and a concurrent
     // post must never be erased by creator board initialization.
     writeTextAtomic(join(runDir, "board.jsonl"), "");
+    // Tier 3A: the fresh dir gets its empty member registry (main channel)
+    // before run.json publishes it; no board lock is needed on a fresh dir.
+    writeJsonAtomic(join(runDir, "members.json"), emptyMembersFile());
     writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     rollbackFailedCreate(runDir, error);
@@ -980,7 +988,7 @@ export interface WakesMemberOptions {
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
 export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 function normalizeMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "");
@@ -2050,7 +2058,10 @@ export function wakesMember(
  * (Visibility is {@link readBoardForMember} — do not confuse the two, #251.)
  * Call forms: `messagesFor(member, messages, sinceSeq?)`,
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
- * sinceSeq?)`; the optional fifth argument carries wake options.
+ * sinceSeq?)`; the optional fifth argument carries wake options. In the
+ * runDir forms with no explicit wake options, wake options are derived
+ * from the Tier 3A member registry (legacy defaults when members.json is
+ * missing or the member is absent; corrupt members.json fails closed).
  */
 export function messagesFor(
   member: string,
@@ -2064,6 +2075,7 @@ export function messagesFor(
   requireWakeMember(member);
   let messages: readonly BoardMessage[];
   let sinceSeq: number;
+  let runDirForRegistry: string | undefined;
   if (Array.isArray(messagesOrSinceOrRunDir)) {
     messages = messagesOrSinceOrRunDir;
     if (typeof sinceSeqOrRunDir !== "number") {
@@ -2075,21 +2087,38 @@ export function messagesFor(
       fail("invalid_input", "messagesFor(member, sinceSeq, runDir) requires a runDir string");
     }
     sinceSeq = messagesOrSinceOrRunDir;
+    runDirForRegistry = sinceSeqOrRunDir;
     messages = readBoard(sinceSeqOrRunDir, validateSinceSeq(sinceSeq), options);
   } else if (typeof messagesOrSinceOrRunDir === "string") {
     if (typeof sinceSeqOrRunDir !== "number") {
       fail("invalid_input", "messagesFor(member, runDir, sinceSeq) requires a numeric sinceSeq");
     }
     sinceSeq = sinceSeqOrRunDir;
+    runDirForRegistry = messagesOrSinceOrRunDir;
     messages = readBoard(messagesOrSinceOrRunDir, validateSinceSeq(sinceSeq), options);
   } else {
     fail("invalid_input", "messagesFor requires (member, messages, sinceSeq?), (member, sinceSeq, runDir), or (member, runDir, sinceSeq?)");
   }
   validateSinceSeq(sinceSeq);
+  // Tier 3A registry derivation (runDir forms only): with no explicit wake
+  // options, derive them from members.json when it exists (missing file or
+  // absent member = legacy defaults mentionsOnly=true/["main"]); a corrupt
+  // members.json fails closed here via loadMembers. An explicit wakeOptions
+  // argument wins and the registry is not consulted. The array form never
+  // touches the registry.
+  let effectiveWakeOptions = wakeOptions;
+  if (effectiveWakeOptions === undefined && runDirForRegistry !== undefined) {
+    const registry = loadMembers(runDirForRegistry, options);
+    const derived = registryWakeFor(registry, member);
+    effectiveWakeOptions = {
+      mentionsOnly: derived.mentionsOnly,
+      subscribedChannels: derived.subscribedChannels,
+    };
+  }
   // wakesMember performs the normalized own-post exclusion (#241), so this
   // filter needs no separate raw-author compare.
   return messages.filter(
-    (message) => message.seq > sinceSeq && wakesMember(message, member, wakeOptions),
+    (message) => message.seq > sinceSeq && wakesMember(message, member, effectiveWakeOptions),
   );
 }
 
@@ -2109,6 +2138,882 @@ export function readBoardForMember(
 ): BoardMessage[] {
   requireWakeMember(member);
   return readBoard(runDir, validateSinceSeq(sinceSeq), options);
+}
+
+// ---------------------------------------------------------------------------
+// Member registry: members.json + channels + delivery receipts (Tier 3A, §3.1)
+// ---------------------------------------------------------------------------
+//
+// Error codes for this section: corrupt JSON in members.json fails
+// `invalid_json` (same as run.json reads); every other members.json shape
+// or member-input validation failure — wrong shape, `version !== 1`,
+// unknown/duplicate/killed member, reserved or malformed name, invalid
+// patch field/value, unknown or archived channel, refusal to rebind or
+// to reuse a killed name — fails `invalid_member`. Containment/symlink/
+// io failures keep their existing codes. A MISSING members.json is the
+// one non-error absence: it loads as the empty registry (legacy compat).
+// A present-but-corrupt file is never silently treated as empty.
+//
+// Serialization: every mutating op load-modify-writes under the SAME board
+// lock core already uses for appends (`<boardPath>.lock`, derived from the
+// runDir), writing via the atomic tmp+rename helper. Internal helpers are
+// unlocked and must never call another mutating members op while the lock
+// is held (that would deadlock against our own lock file). createRun
+// writes the initial file directly: the dir is fresh, so no lock exists.
+//
+// Kill authority (who may kill whom) is NOT enforced here: core records
+// `parentMember` for the plugin (Tier 3D1) to enforce; markMemberKilled
+// itself only records the kill.
+
+export type MemberState = "waiting" | "working" | "stopped" | "killed" | "error";
+export type WorkspaceMode = "inherit" | "share" | "branch";
+
+export interface MemberModelRef {
+  id: string;
+  providerID: string;
+  variant?: string;
+}
+
+export interface MemberWorkspace {
+  mode: WorkspaceMode;
+  path?: string;
+  branch?: string;
+  baseHead?: string;
+  dirtyAtAdd?: boolean;
+  commitsAhead?: number;
+  landed?: boolean;
+}
+
+export interface MemberRecord {
+  name: string;
+  role: string;
+  parentMember: string | null;
+  state: MemberState;
+  sessionID: string | null;
+  agent: string | null;
+  model: MemberModelRef | null;
+  workspace: MemberWorkspace;
+  /** Explicit subscriptions only; "main" is implicit at wake/read time. */
+  channels: string[];
+  mentionsOnly: boolean;
+  createdSeq: number;
+  lastReadSeq: number;
+  lastPostSeq: number | null;
+  parkedSinceSeq: number | null;
+  quotaRemaining?: number;
+  createdAt: string;
+  updatedAt: string;
+  killedAt?: string;
+}
+
+export interface ChannelRecord {
+  name: string;
+  topic: string;
+  creator: string;
+  archived: boolean;
+}
+
+export interface MembersFile {
+  version: 1;
+  members: MemberRecord[];
+  channels: ChannelRecord[];
+}
+
+/** Store options plus the §createRun clock pattern (`now`, Date or ISO string). */
+export interface MembersOptions extends StoreOptions {
+  now?: Date | string;
+}
+
+export interface AddMemberInput {
+  name: string;
+  role?: string;
+  parentMember?: string | null;
+  model?: MemberModelRef | null;
+  /** Partial/mode-only accepted in 3A; Tier 3B fills the workspace fields. */
+  workspace?: Partial<MemberWorkspace>;
+  channels?: readonly string[];
+  mentionsOnly?: boolean;
+  createdSeq?: number;
+  sessionID?: string | null;
+  agent?: string | null;
+  quotaRemaining?: number;
+}
+
+export type UpdateMemberPatch = Partial<
+  Pick<
+    MemberRecord,
+    | "state"
+    | "model"
+    | "channels"
+    | "mentionsOnly"
+    | "lastReadSeq"
+    | "lastPostSeq"
+    | "parkedSinceSeq"
+    | "workspace"
+    | "quotaRemaining"
+  >
+>;
+
+export interface CreateChannelInput {
+  name: string;
+  topic?: string;
+  creator?: string;
+}
+
+const ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
+const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
+const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
+const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
+const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
+  "state",
+  "model",
+  "channels",
+  "mentionsOnly",
+  "lastReadSeq",
+  "lastPostSeq",
+  "parkedSinceSeq",
+  "workspace",
+  "quotaRemaining",
+]);
+
+function failInvalidMember(message: string): never {
+  return fail("invalid_member", message);
+}
+
+function mainChannelRecord(): ChannelRecord {
+  return { name: "main", topic: "", creator: "coordinator", archived: false };
+}
+
+function emptyMembersFile(): MembersFile {
+  return { version: 1, members: [], channels: [mainChannelRecord()] };
+}
+
+function membersFilePath(dir: string): string {
+  return join(dir, "members.json");
+}
+
+function requireRegistryMemberName(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || !MEMBER_PATTERN.test(raw)) {
+    return failInvalidMember(`${what} is not a valid member name: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireRegistryChannelName(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || !CHANNEL_PATTERN.test(raw)) {
+    return failInvalidMember(`${what} is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireNonNegativeInt(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    return failInvalidMember(`${what} must be a non-negative integer: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireNullableSeq(raw: unknown, what: string): number | null {
+  if (raw === null) return null;
+  return requireNonNegativeInt(raw, what);
+}
+
+function requireRegistryString(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return failInvalidMember(`${what} must be a non-empty string`);
+  }
+  return raw;
+}
+
+function parseModelRef(raw: unknown, what: string): MemberModelRef | null {
+  if (raw === null) return null;
+  if (!isRecord(raw)) return failInvalidMember(`${what} must be an object or null`);
+  const id = requireRegistryString(raw["id"], `${what}.id`);
+  const providerID = requireRegistryString(raw["providerID"], `${what}.providerID`);
+  const out: MemberModelRef = { id, providerID };
+  const variant = raw["variant"];
+  if (variant !== undefined) {
+    out.variant = requireRegistryString(variant, `${what}.variant`);
+  }
+  return out;
+}
+
+function parseWorkspacePresentFields(
+  raw: Record<string, unknown>,
+  what: string,
+): Partial<MemberWorkspace> {
+  const out: Partial<MemberWorkspace> = {};
+  if (raw["mode"] !== undefined) {
+    out.mode = requireEnum<WorkspaceMode>("invalid_member", raw["mode"], WORKSPACE_MODES, `${what}.mode`);
+  }
+  if (raw["path"] !== undefined) out.path = requireRegistryString(raw["path"], `${what}.path`);
+  if (raw["branch"] !== undefined) out.branch = requireRegistryString(raw["branch"], `${what}.branch`);
+  if (raw["baseHead"] !== undefined) out.baseHead = requireRegistryString(raw["baseHead"], `${what}.baseHead`);
+  if (raw["dirtyAtAdd"] !== undefined) {
+    if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
+    out.dirtyAtAdd = raw["dirtyAtAdd"];
+  }
+  if (raw["commitsAhead"] !== undefined) {
+    out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
+  }
+  if (raw["landed"] !== undefined) {
+    if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
+    out.landed = raw["landed"];
+  }
+  return out;
+}
+
+function parseWorkspaceInput(raw: unknown): MemberWorkspace {
+  if (raw === undefined) return { mode: "inherit" };
+  if (!isRecord(raw)) return failInvalidMember("workspace must be an object");
+  return { mode: "inherit", ...parseWorkspacePresentFields(raw, "workspace") };
+}
+
+function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
+  if (!isRecord(raw)) return failInvalidMember(`${what} must be an object`);
+  const fields = parseWorkspacePresentFields(raw, what);
+  if (fields.mode === undefined) return failInvalidMember(`${what}.mode is required`);
+  return fields as MemberWorkspace;
+}
+
+function parseChannelList(raw: unknown, what: string): string[] {
+  if (!Array.isArray(raw)) return failInvalidMember(`${what} must be an array of channel names`);
+  const out: string[] = [];
+  for (const entry of raw) {
+    const name = requireRegistryChannelName(entry, what);
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+function parseQuotaRemaining(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return failInvalidMember(`${what} must be a finite number >= 0: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function cloneMember(member: MemberRecord): MemberRecord {
+  return {
+    ...member,
+    model: member.model === null ? null : { ...member.model },
+    workspace: { ...member.workspace },
+    channels: [...member.channels],
+  };
+}
+
+function parseStoredMember(raw: unknown, index: number, path: string): MemberRecord {
+  const what = `members[${index}] in ${path}`;
+  if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
+  const name = requireRegistryMemberName(raw["name"], `${what}.name`);
+  if (RESERVED_MEMBER_NAMES.has(name)) {
+    return failInvalidMember(`${what}.name "${name}" is reserved`);
+  }
+  const roleRaw = raw["role"];
+  if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
+    return failInvalidMember(`${what}.role is not a valid role: ${boundedEcho(roleRaw)}`);
+  }
+  const parentRaw = raw["parentMember"];
+  const parentMember =
+    parentRaw === null ? null : requireRegistryMemberName(parentRaw, `${what}.parentMember`);
+  const state = requireEnum<MemberState>("invalid_member", raw["state"], MEMBER_STATES, `${what}.state`);
+  const sessionRaw = raw["sessionID"];
+  const sessionID = sessionRaw === null ? null : requireRegistryString(sessionRaw, `${what}.sessionID`);
+  const agentRaw = raw["agent"];
+  const agent = agentRaw === null ? null : requireRegistryString(agentRaw, `${what}.agent`);
+  const model = parseModelRef(raw["model"], `${what}.model`);
+  const workspace = parseStoredWorkspace(raw["workspace"], `${what}.workspace`);
+  const channels = parseChannelList(raw["channels"], `${what}.channels`);
+  if (typeof raw["mentionsOnly"] !== "boolean") {
+    return failInvalidMember(`${what}.mentionsOnly must be a boolean`);
+  }
+  const member: MemberRecord = {
+    name,
+    role: roleRaw,
+    parentMember,
+    state,
+    sessionID,
+    agent,
+    model,
+    workspace,
+    channels,
+    mentionsOnly: raw["mentionsOnly"],
+    createdSeq: requireNonNegativeInt(raw["createdSeq"], `${what}.createdSeq`),
+    lastReadSeq: requireNonNegativeInt(raw["lastReadSeq"], `${what}.lastReadSeq`),
+    lastPostSeq: requireNullableSeq(raw["lastPostSeq"], `${what}.lastPostSeq`),
+    parkedSinceSeq: requireNullableSeq(raw["parkedSinceSeq"], `${what}.parkedSinceSeq`),
+    createdAt: requireRegistryString(raw["createdAt"], `${what}.createdAt`),
+    updatedAt: requireRegistryString(raw["updatedAt"], `${what}.updatedAt`),
+  };
+  if (raw["quotaRemaining"] !== undefined) {
+    member.quotaRemaining = parseQuotaRemaining(raw["quotaRemaining"], `${what}.quotaRemaining`);
+  }
+  if (raw["killedAt"] !== undefined) {
+    member.killedAt = requireRegistryString(raw["killedAt"], `${what}.killedAt`);
+  }
+  return member;
+}
+
+function parseStoredChannel(raw: unknown, index: number, path: string): ChannelRecord {
+  const what = `channels[${index}] in ${path}`;
+  if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
+  const name = requireRegistryChannelName(raw["name"], `${what}.name`);
+  if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
+  if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
+  return { name, topic: raw["topic"], creator, archived: raw["archived"] };
+}
+
+function parseMembersFile(raw: unknown, path: string): MembersFile {
+  if (!isRecord(raw)) return failInvalidMember(`members.json in ${path} is not an object`);
+  if (raw["version"] !== 1) {
+    return failInvalidMember(`members.json version must be 1 in ${path}: ${boundedEcho(raw["version"])}`);
+  }
+  if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
+  if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
+  const seenMembers = new Set<string>();
+  for (const member of members) {
+    if (seenMembers.has(member.name)) {
+      return failInvalidMember(`members.json contains duplicate member "${member.name}" in ${path}`);
+    }
+    seenMembers.add(member.name);
+  }
+  const channels = raw["channels"].map((entry, index) => parseStoredChannel(entry, index, path));
+  const seenChannels = new Set<string>();
+  for (const channel of channels) {
+    if (seenChannels.has(channel.name)) {
+      return failInvalidMember(`members.json contains duplicate channel "${channel.name}" in ${path}`);
+    }
+    seenChannels.add(channel.name);
+  }
+  return { version: 1, members, channels };
+}
+
+/** Unlocked load: missing file = empty registry; corrupt file fails closed. Caller holds containment (and the lock, for writers). */
+function loadMembersUnlocked(dir: string): MembersFile {
+  const path = membersFilePath(dir);
+  let content: string;
+  try {
+    content = readTextNoFollow(path);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return emptyMembersFile();
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    // No parser detail (#174): V8 JSON errors quote a snippet of the input.
+    fail("invalid_json", `invalid JSON in ${path}`);
+  }
+  return parseMembersFile(raw, path);
+}
+
+/**
+ * Locked load-modify-write: acquire the board lock, run the unlocked
+ * mutator, write atomically iff it reports a change, always release.
+ * Mutators must not call exported mutating members ops (deadlock).
+ */
+function mutateMembers<T>(
+  dir: string,
+  mutator: (registry: MembersFile) => { value: T; changed: boolean },
+): T {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    const registry = loadMembersUnlocked(dir);
+    const outcome = mutator(registry);
+    if (outcome.changed) {
+      assertBoardLockOwned(lock, lockPath);
+      writeJsonAtomic(membersFilePath(dir), registry);
+    }
+    return outcome.value;
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+function findMemberIndex(registry: MembersFile, rawName: unknown): number {
+  if (typeof rawName !== "string") return failInvalidMember("member must be a non-empty string");
+  const key = normalizeWakeIdentity(rawName);
+  if (key === "") return failInvalidMember("member must be a non-empty string");
+  return registry.members.findIndex((member) => member.name === key);
+}
+
+function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
+  const index = findMemberIndex(registry, rawName);
+  if (index < 0) return failInvalidMember(`unknown member: ${boundedEcho(rawName)}`);
+  return index;
+}
+
+/**
+ * Registry wake derivation: a found member contributes its `mentionsOnly`
+ * and `unique(["main", ...channels])` (stored channels are explicit only;
+ * "main" is implicit, never required in the stored list). A missing file
+ * or absent member yields the legacy defaults with `lastReadSeq` 0 — loud
+ * compat for pre-registry members; Tier 3C binding registers before use.
+ */
+function registryWakeFor(
+  registry: MembersFile,
+  memberRaw: string,
+): { mentionsOnly: boolean; subscribedChannels: string[]; lastReadSeq: number } {
+  const key = normalizeWakeIdentity(memberRaw);
+  const member = registry.members.find((entry) => entry.name === key);
+  if (member === undefined) {
+    return { mentionsOnly: true, subscribedChannels: ["main"], lastReadSeq: 0 };
+  }
+  const subscribedChannels = ["main", ...member.channels.filter((channel) => channel !== "main")];
+  return {
+    mentionsOnly: member.mentionsOnly,
+    subscribedChannels,
+    lastReadSeq: member.lastReadSeq,
+  };
+}
+
+/**
+ * Load and validate `members.json` from a contained run dir. A missing
+ * file loads as the empty registry `{version:1, members:[], channels:[main]}`
+ * (legacy compat); corrupt JSON fails `invalid_json`, wrong shape/version
+ * or invalid records fail `invalid_member` — never a silent empty.
+ */
+export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
+  const dir = assertContainedRunDir(runDir, options);
+  return loadMembersUnlocked(dir);
+}
+
+/** Members in file (insertion) order. */
+export function listMembers(runDir: string, options?: MembersOptions): MemberRecord[] {
+  return loadMembers(runDir, options).members.map(cloneMember);
+}
+
+/** One member by name (normalized lookup); absent fails `invalid_member`. */
+export function getMember(runDir: string, name: string, options?: MembersOptions): MemberRecord {
+  const registry = loadMembers(runDir, options);
+  return cloneMember(registry.members[requireMemberIndex(registry, name)] as MemberRecord);
+}
+
+/** The member bound to `sessionID` (live binding preferred), else null. */
+export function memberBySession(
+  runDir: string,
+  sessionID: string,
+  options?: MembersOptions,
+): MemberRecord | null {
+  if (typeof sessionID !== "string" || sessionID.trim() === "") return null;
+  const registry = loadMembers(runDir, options);
+  const live = registry.members.find((member) => member.sessionID === sessionID && member.state !== "killed");
+  const found = live ?? registry.members.find((member) => member.sessionID === sessionID);
+  return found === undefined ? null : cloneMember(found);
+}
+
+interface ValidatedAddMemberInput {
+  name: string;
+  role: string;
+  parentMember: string | null;
+  model: MemberModelRef | null;
+  workspace: MemberWorkspace;
+  channels: string[];
+  mentionsOnly: boolean;
+  createdSeq: number;
+  sessionID: string | null;
+  agent: string | null;
+  quotaRemaining?: number;
+}
+
+function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return failInvalidMember("member input must be an object");
+  }
+  const name = requireRegistryMemberName(input.name, "member name");
+  if (RESERVED_MEMBER_NAMES.has(name)) {
+    return failInvalidMember(`member name "${name}" is reserved`);
+  }
+  let role = "worker";
+  if (input.role !== undefined) {
+    if (typeof input.role !== "string" || !ROLE_PATTERN.test(input.role)) {
+      return failInvalidMember(`member role is not valid: ${boundedEcho(input.role)}`);
+    }
+    role = input.role;
+  }
+  const parentMember =
+    input.parentMember === undefined || input.parentMember === null
+      ? null
+      : requireRegistryMemberName(input.parentMember, "parentMember");
+  const sessionID =
+    input.sessionID === undefined || input.sessionID === null
+      ? null
+      : requireRegistryString(input.sessionID, "sessionID");
+  const agent =
+    input.agent === undefined || input.agent === null ? null : requireRegistryString(input.agent, "agent");
+  const validated: ValidatedAddMemberInput = {
+    name,
+    role,
+    parentMember,
+    model: input.model === undefined ? null : parseModelRef(input.model, "model"),
+    workspace: parseWorkspaceInput(input.workspace),
+    channels: input.channels === undefined ? [] : parseChannelList(input.channels, "channels"),
+    mentionsOnly: (() => {
+      if (input.mentionsOnly === undefined) return true;
+      if (typeof input.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
+      return input.mentionsOnly;
+    })(),
+    createdSeq: input.createdSeq === undefined ? 0 : requireNonNegativeInt(input.createdSeq, "createdSeq"),
+    sessionID,
+    agent,
+  };
+  if (input.quotaRemaining !== undefined) {
+    validated.quotaRemaining = parseQuotaRemaining(input.quotaRemaining, "quotaRemaining");
+  }
+  return validated;
+}
+
+/**
+ * Add a member. Initial state is `"waiting"` (design §3.1 leaves it open;
+ * agy members start waiting for their brief). Duplicate live names and
+ * previously-killed names (tombstones are retained) are refused. Reserved
+ * names `"all"`/`"coordinator"` are refused forever. Stored `channels`
+ * are explicit subscriptions only — `"main"` is implicit at wake time.
+ */
+export function addMember(
+  runDir: string,
+  input: AddMemberInput,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateAddMemberInput(input);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const existing = registry.members.find((member) => member.name === validated.name);
+    if (existing !== undefined) {
+      if (existing.state === "killed") {
+        return failInvalidMember(`previously-killed member name cannot be reused: ${validated.name}`);
+      }
+      return failInvalidMember(`member already exists: ${validated.name}`);
+    }
+    if (
+      validated.sessionID !== null &&
+      registry.members.some((member) => member.sessionID === validated.sessionID && member.state !== "killed")
+    ) {
+      return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
+    }
+    const record: MemberRecord = {
+      name: validated.name,
+      role: validated.role,
+      parentMember: validated.parentMember,
+      state: "waiting",
+      sessionID: validated.sessionID,
+      agent: validated.agent,
+      model: validated.model,
+      workspace: validated.workspace,
+      channels: validated.channels,
+      mentionsOnly: validated.mentionsOnly,
+      createdSeq: validated.createdSeq,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (validated.quotaRemaining !== undefined) record.quotaRemaining = validated.quotaRemaining;
+    registry.members.push(record);
+    return { value: cloneMember(record), changed: true };
+  });
+}
+
+/**
+ * Bind a member to a host session (first-touch or coordinator-declared).
+ * Idempotent for the same sessionID; a live member bound to a different
+ * sessionID refuses rebind, as does a killed member.
+ */
+export function bindMemberSession(
+  runDir: string,
+  name: string,
+  sessionID: string,
+  agent?: string | null,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const boundSessionID = requireRegistryString(sessionID, "sessionID");
+  let boundAgent: string | null | undefined;
+  if (agent !== undefined) {
+    boundAgent = agent === null ? null : requireRegistryString(agent, "agent");
+  }
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") {
+      return failInvalidMember(`cannot bind a killed member: ${member.name}`);
+    }
+    if (member.sessionID !== null && member.sessionID !== boundSessionID) {
+      return failInvalidMember(`member ${member.name} is already bound to a different session`);
+    }
+    if (
+      member.sessionID === null &&
+      registry.members.some(
+        (other) =>
+          other.name !== member.name && other.sessionID === boundSessionID && other.state !== "killed",
+      )
+    ) {
+      return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
+    }
+    if (member.sessionID === boundSessionID && (boundAgent === undefined || boundAgent === member.agent)) {
+      return { value: cloneMember(member), changed: false };
+    }
+    member.sessionID = boundSessionID;
+    if (boundAgent !== undefined) member.agent = boundAgent;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+interface ValidatedMemberPatch {
+  state?: MemberState;
+  model?: MemberModelRef | null;
+  channels?: string[];
+  mentionsOnly?: boolean;
+  lastReadSeq?: number;
+  lastPostSeq?: number | null;
+  parkedSinceSeq?: number | null;
+  workspace?: Partial<MemberWorkspace>;
+  quotaRemaining?: number;
+  clearQuota?: boolean;
+}
+
+function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
+  if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
+    return failInvalidMember("member patch must be an object");
+  }
+  for (const key of Object.keys(patch)) {
+    if (!UPDATE_MEMBER_FIELDS.has(key)) {
+      return failInvalidMember(`unknown member patch field: ${boundedEcho(key)}`);
+    }
+  }
+  const out: ValidatedMemberPatch = {};
+  if (patch.state !== undefined) {
+    out.state = requireEnum<MemberState>("invalid_member", patch.state, MEMBER_STATES, "state");
+  }
+  if (patch.model !== undefined) out.model = parseModelRef(patch.model, "model");
+  if (patch.channels !== undefined) out.channels = parseChannelList(patch.channels, "channels");
+  if (patch.mentionsOnly !== undefined) {
+    if (typeof patch.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
+    out.mentionsOnly = patch.mentionsOnly;
+  }
+  if (patch.lastReadSeq !== undefined) {
+    out.lastReadSeq = requireNonNegativeInt(patch.lastReadSeq, "lastReadSeq");
+  }
+  if (patch.lastPostSeq !== undefined) out.lastPostSeq = requireNullableSeq(patch.lastPostSeq, "lastPostSeq");
+  if (patch.parkedSinceSeq !== undefined) {
+    out.parkedSinceSeq = requireNullableSeq(patch.parkedSinceSeq, "parkedSinceSeq");
+  }
+  if (patch.workspace !== undefined) {
+    if (!isRecord(patch.workspace)) return failInvalidMember("workspace must be an object");
+    out.workspace = parseWorkspacePresentFields(patch.workspace, "workspace");
+  }
+  if (hasKey(patch, "quotaRemaining")) {
+    if (patch.quotaRemaining === undefined) out.clearQuota = true;
+    else out.quotaRemaining = parseQuotaRemaining(patch.quotaRemaining, "quotaRemaining");
+  }
+  return out;
+}
+
+/**
+ * Whitelisted member patch (state/model/channels/mentionsOnly/receipt
+ * seqs/workspace/quotaRemaining; workspace merges present fields). Every
+ * value is validated fail-closed; unknown fields are refused. Killed
+ * members refuse patches (an empty patch is a no-op read, returned as-is).
+ */
+export function updateMember(
+  runDir: string,
+  name: string,
+  patch: UpdateMemberPatch,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateMemberPatch(patch);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    const hasChanges =
+      validated.state !== undefined ||
+      validated.model !== undefined ||
+      validated.channels !== undefined ||
+      validated.mentionsOnly !== undefined ||
+      validated.lastReadSeq !== undefined ||
+      validated.lastPostSeq !== undefined ||
+      validated.parkedSinceSeq !== undefined ||
+      (validated.workspace !== undefined && Object.keys(validated.workspace).length > 0) ||
+      validated.quotaRemaining !== undefined ||
+      validated.clearQuota === true;
+    if (!hasChanges) return { value: cloneMember(member), changed: false };
+    if (member.state === "killed") {
+      return failInvalidMember(`cannot update a killed member: ${member.name}`);
+    }
+    if (validated.state !== undefined) member.state = validated.state;
+    if (validated.model !== undefined) member.model = validated.model;
+    if (validated.channels !== undefined) member.channels = validated.channels;
+    if (validated.mentionsOnly !== undefined) member.mentionsOnly = validated.mentionsOnly;
+    if (validated.lastReadSeq !== undefined) member.lastReadSeq = validated.lastReadSeq;
+    if (validated.lastPostSeq !== undefined) member.lastPostSeq = validated.lastPostSeq;
+    if (validated.parkedSinceSeq !== undefined) member.parkedSinceSeq = validated.parkedSinceSeq;
+    if (validated.workspace !== undefined) {
+      member.workspace = { ...member.workspace, ...validated.workspace };
+    }
+    if (validated.clearQuota === true) delete member.quotaRemaining;
+    if (validated.quotaRemaining !== undefined) member.quotaRemaining = validated.quotaRemaining;
+    if (member.state === "killed" && member.killedAt === undefined) member.killedAt = now;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Record a kill: `state="killed"` + `killedAt`. Idempotent — a repeat kill
+ * returns the record with its original `killedAt`. Who may kill whom is
+ * plugin/Tier-3D1 authority; core records `parentMember` and does not
+ * enforce it here.
+ */
+export function markMemberKilled(
+  runDir: string,
+  name: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return { value: cloneMember(member), changed: false };
+    member.state = "killed";
+    member.killedAt = now;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/** Create a channel; `"main"` (always pre-created) and duplicates refuse. */
+export function createChannel(
+  runDir: string,
+  input: CreateChannelInput,
+  options?: MembersOptions,
+): ChannelRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return failInvalidMember("channel input must be an object");
+  }
+  const name = requireRegistryChannelName(input.name, "channel name");
+  const topic = input.topic === undefined ? "" : (() => {
+    if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    return input.topic;
+  })();
+  const creator =
+    input.creator === undefined ? "coordinator" : requireRegistryChannelName(input.creator, "channel creator");
+  return mutateMembers(dir, (registry) => {
+    if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
+      return failInvalidMember(`channel already exists: ${name}`);
+    }
+    const record: ChannelRecord = { name, topic, creator, archived: false };
+    registry.channels.push(record);
+    return { value: { ...record }, changed: true };
+  });
+}
+
+/** Archive a channel; `"main"` refuses, unknown channels refuse. Repeat archive is a no-op. */
+export function archiveChannel(runDir: string, name: string, options?: MembersOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(name, "channel name");
+  mutateMembers(dir, (registry) => {
+    if (channelName === "main") return failInvalidMember("cannot archive the main channel");
+    const channel = registry.channels.find((entry) => entry.name === channelName);
+    if (channel === undefined) return failInvalidMember(`unknown channel: ${channelName}`);
+    if (channel.archived) return { value: undefined, changed: false };
+    channel.archived = true;
+    return { value: undefined, changed: true };
+  });
+}
+
+/**
+ * Subscribe a member to a channel (explicit stored list). The channel must
+ * exist in the registry — `"main"` is always acceptable and records an
+ * explicit `"main"` subscription. Archived channels refuse; repeat
+ * subscribe is a no-op.
+ */
+export function subscribeMember(
+  runDir: string,
+  name: string,
+  channel: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(channel, "channel name");
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return failInvalidMember(`cannot subscribe a killed member: ${member.name}`);
+    if (channelName !== "main") {
+      const record = registry.channels.find((entry) => entry.name === channelName);
+      if (record === undefined) return failInvalidMember(`unknown channel: ${channelName}`);
+      if (record.archived) return failInvalidMember(`channel is archived: ${channelName}`);
+    }
+    if (member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    member.channels.push(channelName);
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Unsubscribe a member from a channel. `"main"` refuses (it is implicit
+ * and always present at wake time); unknown members/channels refuse.
+ * Unsubscribing a channel the member is not subscribed to is a no-op.
+ */
+export function unsubscribeMember(
+  runDir: string,
+  name: string,
+  channel: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(channel, "channel name");
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return failInvalidMember(`cannot unsubscribe a killed member: ${member.name}`);
+    if (channelName === "main") {
+      return failInvalidMember("cannot unsubscribe from the main channel: main is always implicit");
+    }
+    const known = registry.channels.some((entry) => entry.name === channelName);
+    if (!known && !member.channels.includes(channelName)) {
+      return failInvalidMember(`unknown channel: ${channelName}`);
+    }
+    if (!member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    member.channels = member.channels.filter((entry) => entry !== channelName);
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Undelivered wake set for a member (#184 receipts): messages waking the
+ * member (registry-derived wake options) with `seq > member.lastReadSeq`.
+ * Missing members.json or an absent member uses legacy defaults
+ * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); corrupt
+ * members.json fails closed.
+ */
+export function undeliveredFor(
+  runDir: string,
+  name: string,
+  options?: MembersOptions,
+): BoardMessage[] {
+  requireWakeMember(name);
+  const dir = assertContainedRunDir(runDir, options);
+  const registry = loadMembersUnlocked(dir);
+  const derived = registryWakeFor(registry, name);
+  const all = readBoard(dir, 0, options);
+  return messagesFor(name, all, derived.lastReadSeq, undefined, {
+    mentionsOnly: derived.mentionsOnly,
+    subscribedChannels: derived.subscribedChannels,
+  });
 }
 
 // ---------------------------------------------------------------------------
