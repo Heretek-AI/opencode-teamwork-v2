@@ -4,6 +4,10 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Leaf supervision (#112)**: real-runtime probe reproduced narration-only
+  zero-artifact completion; coordinator prompt now requires board-verified
+  `[done]` + on-disk artifacts and fresh-spawn re-wake; CLI `status`
+  derives `incomplete=<members>` from board state. 85 unit tests.
 - **Board identity (#113)**: `board_post` binds standing-role agents
   (coordinator/narrator/monitor/verifier) to their own member name — spoofed
   authorship denied, worker instance names unaffected; `plan_write` gated to

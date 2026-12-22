@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   doctorLines,
+  incompleteMembers,
   main,
   normalizeBoardMessages,
   parseExperimentalConfig,
@@ -289,5 +290,154 @@ describe("cli wake mirror conformance with core (#113)", () => {
     expect(cliMessages.filter((m) => wakesCliMember(m, "name-1")).map((m) => m.seq)).toEqual([1]);
     expect(messagesFor("namex", coreMessages, 0)).toEqual([]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "namex"))).toEqual([]);
+  });
+});
+
+describe("status incomplete derivation (#112)", () => {
+  test("incompleteMembers: briefed without [done] post, case/@-normalized", () => {
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@Alice first brief", mentions: ["Alice"] },
+      { seq: 2, from: "coordinator", text: "@bob brief", mentions: ["bob"] },
+      { seq: 3, from: "coordinator", text: "@all broadcast", mentions: ["all"] },
+      { seq: 4, from: "Alice", text: "@coordinator [done] alice landed", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(messages)).toEqual(["bob"]);
+  });
+
+  test("incompleteMembers: narration-only leaf (brief, no worker post) is incomplete", () => {
+    // Mirrors the 2026-12-22 real-runtime probe board after spawn 1.
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@lazyworker PROBE1: narration only", mentions: ["lazyworker"] },
+    ]);
+    expect(incompleteMembers(messages)).toEqual(["lazyworker"]);
+    expect(incompleteMembers([])).toEqual([]);
+  });
+
+  test("incompleteMembers: quoted [done] marker and pre-rebrief completion do not count (#112 CR)", () => {
+    const quoted = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "note: [done] is the marker, not yet", mentions: [] },
+    ]);
+    expect(incompleteMembers(quoted)).toEqual(["alice"]);
+
+    const rebriefed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] first landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(rebriefed)).toEqual(["alice"]);
+    const completed = normalizeBoardMessages([
+      ...[
+        { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+        { seq: 2, from: "alice", text: "@coordinator [done] first landed", mentions: ["coordinator"] },
+        { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+      ],
+      { seq: 4, from: "alice", text: "[done] follow-up landed", mentions: [] },
+    ]);
+    expect(incompleteMembers(completed)).toEqual([]);
+  });
+
+  test("documented rule: coordinator @member ack after [done] reopens the member (#112 CR)", () => {
+    // Any coordinator @member post counts as a (re-)brief; coordinators
+    // acknowledge without @mentioning (coordinator.md step 8).
+    const acked = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice thanks!", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(acked)).toEqual(["alice"]);
+  });
+
+  test("bound completion must name the latest brief; stale-session [done] does not satisfy re-brief (#112 CR)", () => {
+    const bound = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      // Stale earlier session reporting old work, bound to brief #1.
+      { seq: 3, from: "alice", text: "@coordinator [done] brief=#1 old work", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(bound)).toEqual(["alice"]);
+    const satisfied = normalizeBoardMessages([
+      ...[
+        { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+        { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      ],
+      { seq: 3, from: "alice", text: "@coordinator [done] brief=#2 landed", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(satisfied)).toEqual([]);
+  });
+
+  test("exact-name derivation: prefix-addressed brief is not tracked (#112 CR)", () => {
+    const prefixed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] },
+      { seq: 2, from: "parser-1", text: "@coordinator [done] brief=#1 landed", mentions: ["coordinator"] },
+    ]);
+    // "parser" (the addressed prefix) has no completion of its own; the
+    // shard's completion binds to a brief status does not track. Documented:
+    // brief exact names (coordinator.md step 3) so derivation agrees.
+    expect(incompleteMembers(prefixed)).toEqual(["parser"]);
+  });
+
+  test("quoted binding later in summary does not reclassify legacy completion (#118 CR)", () => {
+    const messages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+      // Legacy completion whose summary merely quotes an example binding.
+      { seq: 3, from: "alice", text: "[done] updated parser; example: [done] brief=#1", mentions: [] },
+    ]);
+    // Anchored parse: no leading binding -> legacy path, posted after #2.
+    expect(incompleteMembers(messages)).toEqual([]);
+  });
+
+  test("pre-brief binding rejected; legacy completion after re-brief counts despite stale binding (#118 CR)", () => {
+    const preBrief = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      // Declares brief=#3 before #3 exists: must never satisfy a later brief.
+      { seq: 2, from: "alice", text: "@coordinator [done] brief=#3 premature", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice brief two (re-brief)", mentions: ["alice"] },
+    ]);
+    expect(incompleteMembers(preBrief)).toEqual(["alice"]);
+
+    const mixed = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief one", mentions: ["alice"] },
+      { seq: 2, from: "alice", text: "@coordinator [done] brief=#1 landed", mentions: ["coordinator"] },
+      { seq: 3, from: "coordinator", text: "@alice follow-up brief", mentions: ["alice"] },
+      { seq: 4, from: "alice", text: "[done] landed", mentions: [] },
+    ]);
+    // Tracked separately: the unbound completion at #4 satisfies brief #3.
+    expect(incompleteMembers(mixed)).toEqual([]);
+  });
+
+  test("status prints incomplete=unknown per run when its board is unreadable (#112 CR)", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [
+        { runId: "run-bad", createdAt: "2026-12-21T00:00:00.000Z", messages: 1 },
+        { runId: "run-good", createdAt: "2026-12-21T00:00:00.000Z", messages: 1 },
+      ],
+      readBoard: (runId) => {
+        if (runId === "run-bad") throw new Error("board io boom");
+        return [{ seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] }];
+      },
+    };
+    const parsed = captureIO({ core });
+    expect(await main(["status"], parsed.io)).toBe(0);
+    expect(parsed.out[0]).toContain("run-bad");
+    expect(parsed.out[0]).toContain("incomplete=unknown");
+    expect(parsed.out[1]).toContain("incomplete=parser");
+    expect(parsed.err.join("\n")).toContain("run-bad");
+  });
+
+  test("status prints the board-derived incomplete= list", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [{ runId: "run-fake", createdAt: "2026-12-21T00:00:00.000Z", messages: 2 }],
+      readBoard: () => [
+        { seq: 1, from: "coordinator", text: "@parser brief", mentions: ["parser"] },
+        { seq: 2, from: "coordinator", text: "@all heads up", mentions: ["all"] },
+      ],
+    };
+    const parsed = captureIO({ core });
+    expect(await main(["status"], parsed.io)).toBe(0);
+    expect(parsed.out[0]).toContain("incomplete=parser");
   });
 });

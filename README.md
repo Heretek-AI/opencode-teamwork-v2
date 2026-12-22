@@ -18,7 +18,7 @@ product files).
 > not a delivery mechanism. Delivering briefs to a
 > live worker requires polling `teamwork_board_wait` or host-level session
 > messaging on top of this board; do not assume a post alone resumes a
-> stopped session (see issue #112).
+> stopped session (see issue #112; probe log in repo `docs/NOTES.md`).
 
 Verified against **OpenCode v2.6.6** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.

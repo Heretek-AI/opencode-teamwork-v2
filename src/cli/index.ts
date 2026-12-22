@@ -349,6 +349,85 @@ export function wakesCliMember(message: BoardMessage, member: string): boolean {
   });
 }
 
+/** Advisory member-name normalization for status derivation (trim, strip one "@", lowercase). */
+function statusMemberName(raw: string): string {
+  return raw.trim().replace(/^@/, "").toLowerCase();
+}
+
+/** Completion post per §4.1 protocol form: optional `@coordinator`, then `[done]` at text start. */
+function isDonePost(text: string): boolean {
+  return /^\s*(@coordinator\s+)?\[done\]/i.test(text);
+}
+
+/**
+ * Brief binding a completion declares: `[done] brief=#<N>` (#112 protocol).
+ * Anchored to the same leading form as `isDonePost` (optional `@coordinator`
+ * prefix, then `[done]` at text start) so a binding quoted later in the
+ * summary cannot reclassify the completion (CodeRabbit #118).
+ */
+function doneBriefBinding(text: string): number | undefined {
+  const match = /^\s*(@coordinator\s+)?\[done\]\s+brief=#(\d+)/i.exec(text);
+  return match?.[2] === undefined ? undefined : Number.parseInt(match[2], 10);
+}
+
+/**
+ * Briefed-but-unfinished members derived purely from board state (#112):
+ * exact member names @mentioned in coordinator posts (excluding
+ * @all/coordinator) whose latest brief is not satisfied by a completion.
+ * A completion satisfies the latest brief when it binds it
+ * (`[done] brief=#<latestSeq>`, protocol form); legacy unbounded `[done]`
+ * posts count by sequence order only (posted after that brief). Quoted
+ * markers and pre-brief completions never count. Documented rules: ANY
+ * coordinator `@member` post counts as a (re-)brief (acknowledge without
+ * @mentioning), and briefs must use exact member names (prefix-addressed
+ * briefs wake shards but are not tracked here). Board records carry no
+ * liveness signal (monitor observation limit), so none is invented here.
+ */
+export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
+  const briefSeq = new Map<string, number>();
+  // Latest UNBOUND (legacy) completion per author. Bound completions are
+  // tracked separately and never feed this map, so a stale binding cannot
+  // mask a valid legacy completion posted after a re-brief (CodeRabbit #118).
+  const unboundDoneSeq = new Map<string, number>();
+  const boundDone = new Map<string, Set<number>>();
+  for (const message of messages) {
+    const author = statusMemberName(message.from);
+    if (author === "coordinator") {
+      for (const mention of message.mentions) {
+        const name = statusMemberName(mention);
+        if (name !== "" && name !== "all" && name !== "coordinator") {
+          briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
+        }
+      }
+    }
+    if (isDonePost(message.text)) {
+      const binding = doneBriefBinding(message.text);
+      if (binding === undefined) {
+        unboundDoneSeq.set(author, Math.max(unboundDoneSeq.get(author) ?? -1, message.seq));
+      } else if (message.seq > binding) {
+        // Bindings posted before their referenced brief never count
+        // (CodeRabbit #118); only record post-brief bindings.
+        const set = boundDone.get(author) ?? new Set<number>();
+        set.add(binding);
+        boundDone.set(author, set);
+      }
+      // Early bound posts (seq <= binding) are simply not recorded: they
+      // neither satisfy any brief nor block the legacy sequence path.
+    }
+  }
+  return [...briefSeq.entries()]
+    .filter(([name, seq]) => {
+      if (boundDone.get(name)?.has(seq)) return false;
+      // Legacy unbounded completion: sequence order only, tracked
+      // separately from bound completions so stale bindings never mask a
+      // valid post-re-brief legacy completion (CodeRabbit #118). Bound
+      // completions naming other briefs do not satisfy this brief either.
+      return (unboundDoneSeq.get(name) ?? -1) < seq;
+    })
+    .map(([name]) => name)
+    .sort((a, b) => a.localeCompare(b));
+}
+
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
   // Preserve stored mentions verbatim (as core parseBoardMessage does);
   // normalization happens once, in wakesCliMember. Text tokens use core's
@@ -471,7 +550,23 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     return 0;
   }
   for (const s of summaries) {
-    io.stdout(`${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)}`);
+    // Per-run isolation (mirrors the listRuns enrichment catch): one
+    // unreadable board must not abort status for the remaining runs.
+    let incompleteText = "unknown";
+    try {
+      const board = normalizeBoardMessages(
+        await core.readBoard(s.runId, { projectDir: projectDir ?? io.projectDir, env: io.env }),
+      );
+      const incomplete = incompleteMembers(board);
+      incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+    } catch (error) {
+      io.stderr(
+        `error: cannot read board for ${s.runId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    io.stdout(
+      `${s.runId} createdAt=${s.createdAt} messages=${String(s.messageCount)} incomplete=${incompleteText}`,
+    );
   }
   return 0;
 }

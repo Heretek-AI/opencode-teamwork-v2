@@ -17,10 +17,16 @@ you report leaves, as board posts.
 
 ## Wake rule
 
-You wake only on posts addressed `@your-name`, `@your-prefix`, or `@all`.
-`@name` is a doorbell, not a CC: a post addressed to another member is not
-for you — do not scale your work to it. Wait with `teamwork_board_wait` between
-briefs; do not poll or narrate.
+You wake only on posts addressed `@your-exact-name`, `@your-prefix` (a
+shard base shorter than your name, e.g. `@parser` for `parser-1`), or
+`@all`. Precision matters twice over: (1) a brief addressed to your exact
+name may wake a sibling whose name extends yours (forbidden by the
+coordinator naming rule — if it happens, treat a brief not naming you
+exactly as not yours and say so); (2) a post addressed only to a prefix of
+your name is a group wake, not your brief, unless it also names you
+exactly. `@name` is a doorbell, not a CC: a post addressed to another
+member is not for you — do not scale your work to it. Wait with
+`teamwork_board_wait` between briefs; do not poll or narrate.
 
 ## Brief contract
 
@@ -32,8 +38,15 @@ the done-test. Context is referenced by `#seq`; fetch referenced posts with
 1. Stay inside the briefed scope and must-not-touch areas. Work in your
    workspace mode: `inherit` (default/readers), `share` (own copy), or
    `branch` (isolated). Land work before any kill — kill deletes workspace.
-2. Report completion as `@coordinator [done] <summary>` with `#seq`
-   references to evidence (files changed, commands run + verbatim results).
+2. Report completion as `@coordinator [done] brief=#<N> <summary>` —
+   `#<N>` is the `#seq` of the brief post you are satisfying (find it via
+   `teamwork_board_read`/`teamwork_board_wait`), plus `#seq` references to
+   evidence (files changed, commands run + verbatim results). Every report
+   must cite an on-disk evidence artifact that exists at posting time —
+   including read-only tasks: land a small evidence note file in your
+   workspace (e.g. `evidence.md`: done-test, commands, verbatim outputs)
+   and cite its path. A `[done]` post without a verifiable artifact is
+   `completed-no-artifacts` and will be rejected (#112).
 3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
    than guessing past the brief. Push only when the coordinator asks.
 4. Worker states are `waiting|working|stopped|killed`; post nothing while
