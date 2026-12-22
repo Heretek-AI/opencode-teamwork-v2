@@ -3379,6 +3379,42 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     );
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
   });
+
+  test("#400 swarm_add oversized brief is rejected before any member/session/board side effect", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue400-bigbrief" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    const promptsBefore = hostCalls(captured, "prompt").length;
+
+    const err = expectError(
+      await add({ runId: handle.runId, name: "workerbig", brief: "b".repeat(100_000) }, coordCtx),
+    );
+    expect(err).toContain(`${MAX_BOARD_TEXT_BYTES}`);
+    // No member, session, prompt, or board post was created/bound.
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(hostCalls(captured, "prompt")).toHaveLength(promptsBefore);
+    expect(() => getMember(handle.runDir, "workerbig")).toThrow();
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Byte (not char) accounting: 20,000 emoji = 80,000 UTF-8 bytes.
+    expectError(
+      await add({ runId: handle.runId, name: "emojibig", brief: "😀".repeat(20_000) }, coordCtx),
+    );
+    expect(() => getMember(handle.runDir, "emojibig")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // The name was not burned: a valid retry under the same name succeeds.
+    const [member] = await addViaTool(captured, handle.runId, { name: "workerbig", brief: "small now" });
+    expect(member?.["name"]).toBe("workerbig");
+
+    // Boundary: `@name <brief>` at exactly the byte cap passes.
+    const prefix = "@exactbig ";
+    const exactBrief = "x".repeat(MAX_BOARD_TEXT_BYTES - prefix.length);
+    const [exact] = await addViaTool(captured, handle.runId, { name: "exactbig", brief: exactBrief });
+    expect(exact?.["name"]).toBe("exactbig");
+  });
 });
 
 describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {

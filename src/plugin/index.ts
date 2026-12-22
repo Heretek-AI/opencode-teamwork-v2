@@ -3864,7 +3864,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
       properties: {
         runId: runIdSchema(),
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
-        brief: { type: "string", minLength: 1, description: "Brief text posted as `@name <brief>` and prompted to the new session." },
+        brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
@@ -3916,6 +3916,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
           }
           memberNames.push(memberName);
+        }
+        // #400: the brief lands as a board post `@<member> <brief>` whose
+        // UTF-8 byte length core caps at MAX_BOARD_TEXT_BYTES. Validate
+        // that exact post (prefix included, per fan-out member) BEFORE any
+        // side effect — otherwise an oversized brief was only detected at
+        // the board-append step, after the member/workspace/session were
+        // already created and bound, burning the name with an unprompted
+        // live session.
+        for (const memberName of memberNames) {
+          const briefPostBytes = new TextEncoder().encode(`@${memberName} ${brief}`).length;
+          if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
+            throw new InputError(
+              `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
+            );
+          }
         }
         // Fork resolution BEFORE creating anything for any member (§R4):
         // the source context tail is fetched first, so an unresolvable
