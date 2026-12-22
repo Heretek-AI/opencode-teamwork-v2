@@ -605,6 +605,24 @@ function bestEffortUpdateMember(
  */
 const boundMemberSessionIDs = new Set<string>();
 
+/**
+ * Host `subagent_depth` budget (v2.6.6 runtime default 2, GROUND_TRUTH §9)
+ * and plugin-side spawn-depth accounting (#322): `session.create` is
+ * parentless (no parentID field in the proven shape), so the host depth
+ * walk never sees teamwork-created sessions. Each session this process
+ * creates via `workflow_run`/`swarm_add` is recorded at caller-depth + 1;
+ * a caller already at the budget may not spawn another session. Bound
+ * swarm members are denied outright (see `assertSpawnAllowed`), so in
+ * practice the depth map binds workflow-created children. Process-local
+ * like the workflow records: lost on unload, never persisted.
+ */
+const HOST_SUBAGENT_DEPTH_BUDGET = 2;
+const workflowSessionDepths = new Map<string, number>();
+
+function spawnDepthOfSession(sessionID: string | null): number {
+  return sessionID === null ? 0 : (workflowSessionDepths.get(sessionID) ?? 0);
+}
+
 function registerBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
 }
@@ -1056,6 +1074,52 @@ function isCoordinatorAgent(callCtx: unknown): boolean {
   return agentOf(callCtx).trim().toLowerCase() === "coordinator";
 }
 
+/**
+ * Spawn gate for the teamwork spawn surfaces (`swarm_add`, `workflow_run`)
+ * — #322. The permission/`tool.execute.before` hooks deny bound-member and
+ * swarm-role spawns by tool token, but `teamwork_swarm_add` /
+ * `teamwork_workflow_run` carry no spawn token and the execute.before deny
+ * mutation is not honoured for custom-tool execution on v2.6.6
+ * (GROUND_TRUTH §9), so the tool bodies must enforce the same denial:
+ * - a caller session bound to a non-coordinator registry member is denied
+ *   regardless of its claimed agent name (the binding is the authority);
+ *   without a runDir, this process's bound-session set is the fallback;
+ * - an unbound swarm subagent-role caller (worker/narrator/monitor/
+ *   verifier, deny-direction tokens like the hooks) is denied;
+ * - a caller already at the host `subagent_depth` budget (plugin-accounted
+ *   for workflow-created sessions) is denied.
+ * Returns the caller spawn depth (0 for a fresh primary/coordinator
+ * session). A corrupt registry throws through `callerBoundMember` to the
+ * surrounding guard (ERROR content) — fail closed, never coordinator.
+ */
+function assertSpawnAllowed(runDir: string | undefined, callCtx: unknown, toolName: string): number {
+  const sessionID = callSessionID(callCtx);
+  if (runDir !== undefined) {
+    const caller = callerBoundMember(runDir, callCtx);
+    if (caller !== null && caller.name !== "coordinator") {
+      throw new InputError(
+        `${toolName} spawn denied: bound member ${caller.name} (session ${boundedEcho(sessionID ?? "")}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+      );
+    }
+  } else if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+    );
+  }
+  if (isSwarmSubagentRoleAgent(callCtx)) {
+    throw new InputError(
+      `${toolName} spawn denied: swarm subagent role agent ${boundedEcho(agentOf(callCtx) || "<unknown>")} must not spawn sessions`,
+    );
+  }
+  const depth = spawnDepthOfSession(sessionID);
+  if (depth >= HOST_SUBAGENT_DEPTH_BUDGET) {
+    throw new InputError(
+      `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${HOST_SUBAGENT_DEPTH_BUDGET}); creating another session would exceed the depth budget`,
+    );
+  }
+  return depth;
+}
+
 /** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
 function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
@@ -1335,6 +1399,8 @@ interface WorkflowRuntime {
   callCtx: unknown;
   callerSessionID: string | null;
   callerAgent: string | undefined;
+  /** Plugin-accounted spawn depth of the workflow caller (#322). */
+  callerDepth: number;
   setupLocationDir: string;
   cwdOpt?: string;
   runId?: string;
@@ -2059,6 +2125,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       sessionID = createdID;
       record.sessions.add(sessionID);
       record.createdSessions.add(sessionID);
+      // #322: account this child's spawn depth so a depth-budget caller
+      // session cannot reset depth by spawning parentless grandchildren.
+      workflowSessionDepths.set(sessionID, rt.callerDepth + 1);
       // Creation succeeded: the reservation converts to the creation
       // count above — release it here so a live session is never counted
       // twice against max_agents. Released exactly once.
@@ -3603,6 +3672,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "tasks", "n", "fork"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
+        // #322 spawn gate (before fork/effort host reads and any creation):
+        // bound members and swarm-role agents must not spawn via this tool.
+        const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add");
         const baseName = requireNonEmptyString(record, "name");
         if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
           throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
@@ -3689,8 +3761,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
-        const parentMember = callerMember?.name ?? "coordinator";
+        // #322: the spawn gate above already refused bound-member callers,
+        // so every member created here is a coordinator child.
+        const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];
         for (const memberName of memberNames) {
@@ -3762,6 +3835,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             );
           }
           registerBoundSessionID(sessionID);
+          workflowSessionDepths.set(sessionID, callerSpawnDepth + 1);
           let briefMessage;
           try {
             briefMessage = appendBoardMessage(runDir, { from: "coordinator", text: `@${memberName} ${brief}` });
@@ -4573,6 +4647,10 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           // Fail fast on an unresolvable run (tier/workspace ops need it).
           runDir = runDirFor(ctx, runId);
         }
+        // #322 spawn gate (before any record is stored): bound members,
+        // swarm-role agents, and depth-budget sessions must not spawn
+        // workflow children through this surface either.
+        const callerDepth = assertSpawnAllowed(runDir, callCtx, "workflow_run");
         let script: string;
         if (hasScript) {
           const value = recordIn["script"];
@@ -4616,6 +4694,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           callCtx: callCtx ?? {},
           callerSessionID: callSessionID(callCtx),
           callerAgent: callAgentName(callCtx),
+          callerDepth,
           setupLocationDir,
           ...(cwdOpt !== undefined ? { cwdOpt } : {}),
           ...(runId !== undefined ? { runId } : {}),

@@ -2523,14 +2523,18 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const alphaSession = String(alpha?.["sessionID"] ?? "");
     const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
     const betaSession = String(beta?.["sessionID"] ?? "");
-    const [helper1] = await addViaTool(
-      captured,
-      handle.runId,
-      { name: "helper1", brief: "helper one" },
-      { agent: "worker", sessionID: alphaSession },
-    );
+    // #322: a bound member (alpha) may no longer spawn helpers via
+    // swarm_add, so seed the parent-child registry row directly (core
+    // addMember) to exercise swarm_kill parent authority.
+    addMember(handle.runDir, {
+      name: "helper1",
+      role: "worker",
+      parentMember: "alpha",
+      sessionID: "ses_helper1_3d1",
+      agent: "worker",
+    });
     expect(getMember(handle.runDir, "helper1").parentMember).toBe("alpha");
-    expect(String(helper1?.["sessionID"] ?? "")).not.toBe("");
+    expect(getMember(handle.runDir, "helper1").sessionID).toBe("ses_helper1_3d1");
 
     const kill = toolByName(captured.tools, "swarm_kill").execute;
     // Stranger member (beta did not add alpha) and unbound general are refused.
@@ -2748,6 +2752,92 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const touchPerm: Record<string, unknown> = { agent: "build", action: "spawn", sessionID: "ses_touchy_3d1", effect: "allow" };
     permissionHandler(touchPerm);
     expect(touchPerm["effect"]).toBe("deny");
+  });
+
+  test("#322 bound members and swarm-role agents cannot spawn via swarm_add/workflow_run tool bodies", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue322-spawn-gate" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const add = toolByName(captured.tools, "swarm_add").execute;
+
+    // Bound member session (worker identity): swarm_add spawn denied in the
+    // tool body — the permission/tool hooks never see a spawn token on
+    // teamwork_swarm_add, and their deny mutation is not honoured for
+    // custom-tool execution on v2.6.6 (GROUND_TRUTH §9).
+    const createsBefore = hostCalls(captured, "create").length;
+    const boundWorker = expectError(
+      await add({ runId: handle.runId, name: "beta", brief: "nested" }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(boundWorker).toContain("spawn denied");
+    expect(boundWorker).toContain("bound member");
+    // Bound member under a non-swarm agent name (general): still denied —
+    // the binding, not the claimed agent name, is the authority.
+    const boundGeneral = expectError(
+      await add({ runId: handle.runId, name: "beta", brief: "nested" }, { agent: "general", sessionID: alphaSession }),
+    );
+    expect(boundGeneral).toContain("spawn denied");
+    expect(() => getMember(handle.runDir, "beta")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // Unbound swarm subagent-role callers (narrator/worker identities) are
+    // denied the same way the hooks deny them host subagent spawns.
+    for (const agent of ["narrator", "worker"]) {
+      const denied = expectError(
+        await add({ runId: handle.runId, name: "gamma", brief: "nested" }, { agent, sessionID: `ses_unbound_${agent}_322` }),
+      );
+      expect(denied).toContain("spawn denied");
+    }
+    expect(() => getMember(handle.runDir, "gamma")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // workflow_run is a spawn surface too: bound-member and narrator
+    // callers are refused before any workflow record/session is created.
+    const wfScript = JSON.stringify({ steps: [{ agent: { prompt: "child task" } }] });
+    const wfBound = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "bound-wf", script: wfScript },
+        { agent: "general", sessionID: alphaSession },
+      ),
+    );
+    expect(wfBound).toContain("spawn denied");
+    const wfNarrator = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "narrator-wf", script: wfScript },
+        { agent: "narrator", sessionID: "ses_unbound_narrator_322" },
+      ),
+    );
+    expect(wfNarrator).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
+  test("#322 workflow-created sessions carry spawn depth: depth-2 child cannot spawn depth-3", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => "child-ok";
+    const handle = createRun(projectDir, { goal: "issue322-depth" });
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task" } }] });
+    const runFrom = async (ctx: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      parseJsonText(await wf({ description: "depth-wf", script, runId: handle.runId }, ctx)) as Record<string, unknown>;
+
+    // Root (coordinator, depth 0) -> child1 (depth 1) -> child2 (depth 2):
+    // both within the host subagent_depth=2 budget.
+    const out1 = await runFrom(coordCtx);
+    expect(out1["status"]).toBe("completed");
+    const child1 = String((out1["sessions"] as string[])[0] ?? "");
+    expect(child1).not.toBe("");
+    const out2 = await runFrom({ agent: "coordinator", sessionID: child1 });
+    expect(out2["status"]).toBe("completed");
+    const child2 = String((out2["sessions"] as string[])[0] ?? "");
+    expect(child2).not.toBe("");
+
+    // Depth-2 session spawning a depth-3 session is refused in the tool
+    // body (parentless session.create carries no parentID for the host
+    // depth walk, so plugin-side accounting is the enforcement).
+    const createsBefore = hostCalls(captured, "create").length;
+    const denied = expectError(await wf({ description: "depth-wf-3", script, runId: handle.runId }, { agent: "coordinator", sessionID: child2 }));
+    expect(denied).toContain("depth");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
   });
 
   test("swarm validation: bad names, counts, models, and force values ERROR without side effects", async () => {
