@@ -30,8 +30,8 @@ nothing under the old layout exists anymore; do not resurrect it.
 ## Verify
 
 ```sh
-bun run check      # tsc --noEmit + scripts/lint.mjs + bun test tests/unit (78)
-bun run test:e2e   # real opencode runtime, bundled plugin, no mocked loader (4)
+bun run check      # typecheck + lint + unit suite
+bun run test:e2e   # real-runtime tests (tests/e2e/runtime.test.ts; bundled plugin, no mocked loader) + direct-import scaffold smoke (tests/e2e/e2e.test.ts, not host coverage)
 ```
 
 E2E quirks: `plugin list` truncates on first background contact with a fresh

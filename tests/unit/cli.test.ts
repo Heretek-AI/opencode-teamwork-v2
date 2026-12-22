@@ -12,12 +12,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  collectDoctorInfo,
+  defaultPluginPath,
   defaultVersionProbe,
   doctorLines,
   incompleteMembers,
   main,
   normalizeBoardMessages,
   normalizeProbeResult,
+  opencodeConfigPath,
   PACKAGE_VERSION,
   parseExperimentalConfig,
   wakesCliMember,
@@ -26,7 +29,13 @@ import {
   type DoctorInfo,
   type VersionProbeResult,
 } from "../../src/cli/index.ts";
-import { MAX_GOAL_BYTES, messagesFor, type BoardMessage } from "../../src/core/index.ts";
+import {
+  MAX_GOAL_BYTES,
+  appendBoardMessage,
+  createRun,
+  messagesFor,
+  type BoardMessage,
+} from "../../src/core/index.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
 
@@ -1001,5 +1010,137 @@ describe("--help / --version (#148 cli part)", () => {
     expect(await main(["--version"], io)).toBe(0);
     expect(err).toEqual([]);
     expect(out).toEqual([pkg.version]);
+  });
+});
+
+// ---- Tier 2C: real-core board output (#219) + doctor real functions (#220) ----
+// Tier 1E already covers defaultVersionProbe against temp shell scripts and
+// corrupt-config/plugin-dir paths through main(); the gaps below are the
+// REAL `bun --version` binary, the exported path resolvers, collectDoctorInfo
+// against real config files, and the CLI board output over the real store.
+
+describe("Tier 2C #219: CLI board over the real core store asserts exact lines", () => {
+  test("create run + posts via real core; board and board --member print exact #seq lines", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "real board lines", xdgDataHome: xdg });
+    const seed: Array<[string, string]> = [
+      ["coordinator", "@alice brief one"],
+      ["coordinator", "@bob brief two"],
+      ["coordinator", "@all heads up"],
+      ["alice", "@coordinator [done] brief=#1 landed"],
+    ];
+    for (const [from, text] of seed) {
+      appendBoardMessage(handle.runDir, { from, text }, { xdgDataHome: xdg });
+    }
+
+    const all = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], all.io)).toBe(0);
+    expect(all.out).toEqual([
+      "#1 coordinator: @alice brief one",
+      "#2 coordinator: @bob brief two",
+      "#3 coordinator: @all heads up",
+      "#4 alice: @coordinator [done] brief=#1 landed",
+    ]);
+
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual(["#1 coordinator: @alice brief one", "#3 coordinator: @all heads up"]);
+
+    const bob = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "bob"], bob.io)).toBe(0);
+    expect(bob.out).toEqual(["#2 coordinator: @bob brief two", "#3 coordinator: @all heads up"]);
+
+    const sliced = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--since", "2", "--member", "alice"], sliced.io)).toBe(0);
+    expect(sliced.out).toEqual(["#3 coordinator: @all heads up"]);
+  });
+});
+
+describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions", () => {
+  test("defaultVersionProbe against the real `bun --version` binary parses ok", () => {
+    const probe = defaultVersionProbe("bun", ["--version"]);
+    expect(probe.status).toBe("ok");
+    if (probe.status !== "ok") throw new Error("expected ok probe for real bun binary");
+    expect(probe.version).toMatch(/^\d+\.\d+\.\d+/);
+    const runtimeBun = (globalThis as { Bun?: { version?: string } }).Bun?.version;
+    if (typeof runtimeBun === "string") expect(probe.version).toBe(runtimeBun);
+  });
+
+  test("opencodeConfigPath / defaultPluginPath resolve to real locations", () => {
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "/tmp/tw-cfg-base" })).toBe(
+      join("/tmp/tw-cfg-base", "opencode", "opencode.json"),
+    );
+    const pluginPath = defaultPluginPath();
+    expect(pluginPath).toBe(join(import.meta.dir, "../../src/plugin/index.ts"));
+    expect(readFileSync(pluginPath, "utf8")).toContain("opencode-teamwork");
+  });
+
+  test("collectDoctorInfo reads a real temp config file: valid parses clean, corrupt WARNs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-doctor-real-"));
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-doctor-proj-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+
+    // parseExperimentalConfig over the object parsed from the real file.
+    expect(parseExperimentalConfig(JSON.parse(readFileSync(configPath, "utf8")))).toEqual({
+      todo: true,
+      subagentDepth: 2,
+    });
+
+    const valid = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir,
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(valid.configFound).toBe(true);
+    expect(valid.configError).toBeNull();
+    expect(valid.experimental).toEqual({ todo: true, subagentDepth: 2 });
+    const validLines = doctorLines(valid);
+    expect(validLines.some((l) => l.startsWith("config error:"))).toBe(false);
+    expect(validLines.some((l) => l.startsWith("WARN: opencode config error"))).toBe(false);
+    expect(validLines.some((l) => l.startsWith("WARN: experimental"))).toBe(false);
+
+    writeFileSync(configPath, "{not json");
+    const corrupt = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir,
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(corrupt.configFound).toBe(true);
+    expect(typeof corrupt.configError).toBe("string");
+    expect((corrupt.configError as string).length).toBeGreaterThan(0);
+    expect(corrupt.experimental).toEqual({ todo: "unknown", subagentDepth: "unknown" });
+    const corruptLines = doctorLines(corrupt);
+    expect(corruptLines.some((l) => l.startsWith("config error:"))).toBe(true);
+    expect(corruptLines.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("doctor plugin check: real temp file found, directory invalid, missing not found", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-doctor-plugin-"));
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-doctor-proj-"));
+    const missingConfig = join(dir, "no-config", "opencode.json");
+    const probeVersion = () => "opencode v2.6.6" as const;
+
+    const realFile = join(dir, "teamwork.js");
+    writeFileSync(realFile, "export default {};\n");
+    const found = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: realFile });
+    expect(await main(["doctor"], found.io)).toBe(0);
+    expect(found.out.some((l) => l.startsWith("plugin:") && l.includes(realFile) && l.includes("(found)"))).toBe(true);
+    expect(found.out.some((l) => l.startsWith("WARN: plugin"))).toBe(false);
+
+    const asDir = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: dir });
+    expect(await main(["doctor"], asDir.io)).toBe(0);
+    expect(asDir.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
+    expect(asDir.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    const missing = join(dir, "no-such-teamwork.js");
+    const gone = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: missing });
+    expect(await main(["doctor"], gone.io)).toBe(0);
+    expect(gone.out.some((l) => l.startsWith("plugin: none found"))).toBe(true);
+    expect(gone.out.some((l) => l.startsWith("plugin searched:") && l.includes(missing))).toBe(true);
+    expect(gone.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
   });
 });

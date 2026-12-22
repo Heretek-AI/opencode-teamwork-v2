@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -8,7 +8,14 @@ import type {
   ToolDefinition,
   ToolResult,
 } from "../../src/plugin/index.ts";
-import { MAX_BOARD_TEXT_BYTES, MAX_GOAL_BYTES, MAX_PLAN_BYTES } from "../../src/core/index.ts";
+import {
+  MAX_BOARD_TEXT_BYTES,
+  MAX_GOAL_BYTES,
+  MAX_PLAN_BYTES,
+  appendBoardMessage,
+  createRun,
+  readBoard,
+} from "../../src/core/index.ts";
 
 // Isolate the XDG store in a temp dir BEFORE importing the plugin (core
 // reads XDG_DATA_HOME at call time, but set it early regardless).
@@ -677,6 +684,11 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const registeredBefore = captured.get("execute.before");
     if (!registeredBefore) throw new Error("execute.before handler not captured");
     expect(cleanup.hooks["tool.execute.before"]).toBe(registeredBefore);
+    // #218: the handler captured via ONLY this registrar shape is callable
+    // with the right gate effect (not merely registered).
+    const gated: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
+    registeredBefore(gated);
+    expect(gated["effect"]).toBe("deny");
   });
 
   test("successful registration emits the positive [teamwork] registered line (#201)", () => {
@@ -1161,5 +1173,380 @@ describe("narrator files-only role binding (#238)", () => {
       await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
     ) as { seq?: unknown };
     expect(typeof workerPost.seq).toBe("number");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 2C test pressure (#216/#217/#218/#221). #216's visibility semantics
+// were pinned by Tier 2A's test above via plugin posts; the test below adds
+// the remaining real_remaining gap: seeding the store DIRECTLY through the
+// real core API (createRun/appendBoardMessage on disk) and exact sinceSeq
+// slicing through the plugin tool, so a wake-filter sabotage of board_read
+// (messagesFor in place of readBoardForMember) goes red here.
+// ---------------------------------------------------------------------------
+
+describe("Tier 2C #216: board_read over a directly core-seeded store", () => {
+  test("peer brief visible by seq, per-message wakes exact, sinceSeq slicing exact", async () => {
+    const handle = createRun(projectDir, { goal: "tier2c-seed" });
+    const seed: Array<[string, string]> = [
+      ["coordinator", "@alice first brief"],
+      ["coordinator", "@bob peer brief for bob"],
+      ["coordinator", "@all broadcast"],
+      ["alice", "@alice talking to myself"],
+      ["coordinator", "plain note no mention"],
+    ];
+    for (const [from, text] of seed) appendBoardMessage(handle.runDir, { from, text });
+    // Sanity: the seeding above really landed on disk through core.
+    expect(readBoard(handle.runDir).map((m) => m["text"])).toEqual(seed.map(([, t]) => t));
+
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const read = toolByName(tools, "board_read").execute;
+
+    // Visibility: alice sees bob's peer brief (#2) too; wakes says whether
+    // it wakes HER (own=false, @all=true, @other=false, plain=false).
+    const forAlice = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 0 })));
+    expect(forAlice.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    expect(forAlice.map((m) => m["text"])).toEqual(seed.map(([, t]) => t));
+    expect(forAlice.map((m) => m["wakes"])).toEqual([true, false, true, false, false]);
+
+    const forBob = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "bob", sinceSeq: 0 })));
+    expect(forBob.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    expect(forBob.map((m) => m["wakes"])).toEqual([false, true, true, false, false]);
+
+    // Exact sinceSeq slicing (2A's test only sliced at 0): seq > sinceSeq.
+    const sliced = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 2 })));
+    expect(sliced.map((m) => m["seq"])).toEqual([3, 4, 5]);
+    expect(sliced.map((m) => m["wakes"])).toEqual([true, false, false]);
+    const tail = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 4 })));
+    expect(tail.map((m) => m["seq"])).toEqual([5]);
+    expect(tail.map((m) => m["wakes"])).toEqual([false]);
+    expect(extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 5 })))).toEqual([]);
+
+    // No member: whole visible board after sinceSeq, no wakes annotation.
+    const noMember = extractMessages(parseJsonText(await read({ runId: handle.runId, sinceSeq: 2 })));
+    expect(noMember.map((m) => m["seq"])).toEqual([3, 4, 5]);
+    expect(noMember[0]?.["wakes"]).toBeUndefined();
+  });
+});
+
+describe("Tier 2C #217: hook extraction against GT §9 event shapes", () => {
+  // GT §9 live-observed keys — tool.execute.before: [tool, info, codemode,
+  // sessionID, agent, messageID, id, input]; permission.evaluate:
+  // [sessionID, agent, action, resources, metadata, source, effect];
+  // execute ctx: [sessionID, agent, messageID, id, progress, tool, signal].
+  // Tier 1C covered flat + some object/info variants; these fill the
+  // remaining full-key-set and fallback-field shapes (info.id, info.tool,
+  // tool.id-only objects, top-level name).
+  const gtKeys = {
+    codemode: false,
+    sessionID: "ses_tier2c",
+    messageID: "msg_tier2c",
+    id: "call_tier2c",
+    input: {},
+  } as const;
+
+  test("tool.execute.before: GT full-key, tool-object-id, info.id/info.tool/name shapes gate view/plan", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+
+    const denyCases: Array<Record<string, unknown>> = [
+      // Full §9 key set, flat tool/agent.
+      { ...gtKeys, tool: "teamwork_view_write", info: { name: "teamwork_view_write" }, agent: "alice", effect: "allow" },
+      // Tool-object with ONLY id (no name); agent nested in info.
+      { ...gtKeys, tool: { id: "teamwork_view_write" }, info: { agent: "alice" }, effect: "allow" },
+      // Info-only: name + agent, no top-level tool/agent keys.
+      { ...gtKeys, info: { name: "plan_write", agent: "alice" }, effect: "allow" },
+      // Info-only via info.id fallback; object-shaped nested agent.
+      { ...gtKeys, info: { id: "teamwork_plan_write", agent: { name: "alice" } }, effect: "allow" },
+      // Top-level name key (toolNameOf's event.name fallback).
+      { ...gtKeys, name: "teamwork_view_write", agent: "alice", effect: "allow" },
+      // Narrator board_post via tool-object name + info.agent.
+      { ...gtKeys, tool: { name: "board_post" }, info: { agent: "narrator" }, effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+
+    const allowCases: Array<Record<string, unknown>> = [
+      // Info.id tool name + exact coordinator agent in info.
+      { ...gtKeys, info: { id: "plan_write", agent: "coordinator" }, effect: "allow" },
+      // info.tool string fallback + narrator for view_write.
+      { ...gtKeys, info: { tool: "view_write", agent: "narrator" }, effect: "allow" },
+      // Tool-object name + coordinator for view_write.
+      { ...gtKeys, tool: { name: "teamwork_view_write" }, info: { agent: "coordinator" }, effect: "allow" },
+      // Worker board_post in a full §9 shape is not narrator-gated.
+      { ...gtKeys, tool: "teamwork_board_post", info: { agent: "worker" }, effect: "allow" },
+      // Object-shaped coordinator agent for plan_write (agentOf sees the
+      // string candidate? No: object -> "" -> deny is correct fail-closed,
+      // so this case must NOT be here; see denyCases info.id object agent.)
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("permission.evaluate: GT key set with nested shell identity denies, coordinator allows", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+
+    const denyCases: Array<Record<string, unknown>> = [
+      // tool-object id "bash" + object-shaped monitor id.
+      {
+        sessionID: "ses_tier2c", agent: { id: "monitor" }, action: "shell",
+        resources: [], metadata: {}, source: "test", tool: { id: "bash" }, effect: "allow",
+      },
+      // Shell tool name carried only in info.name; agent only in info.agent.
+      { sessionID: "ses_tier2c", info: { name: "bash", agent: "narrator" }, effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+
+    const allow: Record<string, unknown> = {
+      sessionID: "ses_tier2c", info: { name: "bash", agent: "coordinator" }, effect: "allow",
+    };
+    handler(allow);
+    expect(allow["effect"]).toBe("allow");
+  });
+
+  test("view_write/plan_write tool bodies read the agent from GT execute-ctx shapes", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const handle = createRun(projectDir, { goal: "tier2c-gate-ctx" });
+    const plan = {
+      goal: { title: "ship the ground truth", line: "one line goal" },
+      tasks: { alice: "do the thing" },
+      threads: [{ id: "main", title: "main thread", goal: "main goal", tasks: ["t1"] }],
+    };
+    const view = {
+      version: 1, as_of_seq: 0, updated_at: "2026-12-21T00:00:00.000Z", headline: "gt ctx",
+      phase: { label: "build", index: 1, total: 1 }, attention: [], workstreams: [],
+      milestones: [], risks: [], goal: "ship it", running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }], reel: { frames: ["first", "second"] },
+    };
+    const planWrite = toolByName(tools, "plan_write").execute;
+    // §9 execute ctx keys [sessionID, agent, messageID, id, progress, tool, signal].
+    const gtCtx = {
+      sessionID: "ses_tier2c", agent: "coordinator", messageID: "msg1", id: "call1",
+      progress: {}, tool: "teamwork_plan_write", signal: undefined,
+    };
+    const okPlan = parseJsonText(await planWrite({ runId: handle.runId, plan }, gtCtx)) as { ok?: unknown };
+    expect(okPlan.ok).toBe(true);
+    // Same full ctx shape but a non-coordinator / info-nested agent denies.
+    expectError(await planWrite({ runId: handle.runId, plan }, { ...gtCtx, agent: "alice" }));
+    expectError(await planWrite({ runId: handle.runId, plan }, { info: { agent: "alice" } }));
+
+    const viewWrite = toolByName(tools, "view_write").execute;
+    const okView = parseJsonText(
+      await viewWrite({ runId: handle.runId, view }, { sessionID: "ses_tier2c", info: { agent: "narrator" } }),
+    ) as { ok?: unknown };
+    expect(okView.ok).toBe(true);
+    expectError(await viewWrite({ runId: handle.runId, view }, { sessionID: "ses_tier2c", info: { agent: "worker" } }));
+  });
+});
+
+describe("Tier 2C #218: each hook registrar shape in isolation", () => {
+  function baseCtx(extra: Record<string, unknown>): { ctx: PluginContext; tools: ToolDefinition[] } {
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: (t: ToolDefinition) => void }) => void) =>
+          fn({ namespace: () => {}, add: (t: ToolDefinition) => tools.push(t) }),
+      },
+      ...extra,
+    };
+    return { ctx: ctx as PluginContext, tools };
+  }
+
+  function setupCapturing(ctx: PluginContext): ReturnType<typeof plugin.setup> {
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarnLines(() => {
+      cleanup = plugin.setup(ctx);
+    });
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    return cleanup;
+  }
+
+  test("permission.hook('evaluate') ONLY: captured handler is cleanup.hooks and denies narrator shell", () => {
+    const captured = new Map<string, HookHandler>();
+    const { ctx, tools } = baseCtx({
+      permission: { hook: (name: string, handler: HookHandler) => captured.set(name, handler) },
+    });
+    const cleanup = setupCapturing(ctx);
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
+    expect([...captured.keys()]).toEqual(["evaluate"]);
+    const handler = captured.get("evaluate");
+    if (!handler) throw new Error("evaluate handler not captured");
+    expect(cleanup.hooks["permission.evaluate"]).toBe(handler);
+    const event: Record<string, unknown> = { agent: "narrator", action: "shell", effect: "allow" };
+    handler(event);
+    expect(event["effect"]).toBe("deny");
+    expect(cleanup().join("\n")).toContain("registered: permission hook (evaluate)");
+  });
+
+  test("ctx.tool.execute.before ONLY: captured handler is cleanup.hooks and denies alice view_write", () => {
+    const captured: HookHandler[] = [];
+    const { ctx } = baseCtx({
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: () => void }) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+        execute: { before: (handler: HookHandler) => captured.push(handler) },
+      },
+    });
+    const cleanup = setupCapturing(ctx);
+    expect(captured).toHaveLength(1);
+    expect(cleanup.hooks["tool.execute.before"]).toBe(captured[0]);
+    const event: Record<string, unknown> = { tool: "view_write", agent: "alice", effect: "allow" };
+    captured[0]?.(event);
+    expect(event["effect"]).toBe("deny");
+  });
+
+  test("generic ctx.hook ONLY: both canonical names captured, identical to cleanup.hooks, callable", () => {
+    const captured = new Map<string, HookHandler>();
+    const { ctx } = baseCtx({
+      hook: (name: string, handler: HookHandler) => captured.set(name, handler),
+    });
+    const cleanup = setupCapturing(ctx);
+    expect([...captured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    expect(cleanup.hooks["permission.evaluate"]).toBe(captured.get("evaluate"));
+    expect(cleanup.hooks["tool.execute.before"]).toBe(captured.get("execute.before"));
+    const permEvent: Record<string, unknown> = { agent: "monitor", action: "bash", effect: "allow" };
+    captured.get("evaluate")?.(permEvent);
+    expect(permEvent["effect"]).toBe("deny");
+    const beforeEvent: Record<string, unknown> = { tool: "plan_write", agent: "narrator", effect: "allow" };
+    captured.get("execute.before")?.(beforeEvent);
+    expect(beforeEvent["effect"]).toBe("deny");
+  });
+
+  test("throwing permission registrar leaves tool/generic shapes registered; setup never throws", () => {
+    const toolHookCaptured = new Map<string, HookHandler>();
+    const beforeCaptured: HookHandler[] = [];
+    const genericCaptured = new Map<string, HookHandler>();
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      permission: { hook: () => { throw new Error("boom-perm-218"); } },
+      hook: (name: string, handler: HookHandler) => genericCaptured.set(name, handler),
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: (t: ToolDefinition) => void }) => void) =>
+          fn({ namespace: () => {}, add: (t: ToolDefinition) => tools.push(t) }),
+        hook: (name: string, handler: HookHandler) => toolHookCaptured.set(name, handler),
+        execute: { before: (handler: HookHandler) => beforeCaptured.push(handler) },
+      },
+    } as unknown as PluginContext;
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    const lines = captureWarnLines(() => {
+      expect(() => {
+        cleanup = plugin.setup(ctx);
+      }).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-perm-218");
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
+    // Other shapes still registered despite the throwing permission registrar.
+    expect([...toolHookCaptured.keys()]).toEqual(["execute.before"]);
+    expect(beforeCaptured).toHaveLength(1);
+    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup().join("\n")).toContain("boom-perm-218");
+    // And the surviving tool-hook handler still gates correctly.
+    const event: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
+    toolHookCaptured.get("execute.before")?.(event);
+    expect(event["effect"]).toBe("deny");
+  });
+});
+
+describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
+  interface PermissionTriple { action: string; resource: string; effect: string }
+
+  function parseAgentFrontmatter(file: string): {
+    name: string | undefined;
+    mode: string | undefined;
+    triples: PermissionTriple[];
+  } {
+    const raw = readFileSync(join(import.meta.dir, "../../agents", file), "utf8");
+    const lines = raw.split("\n");
+    if (lines[0]?.trim() !== "---") throw new Error(`${file}: missing opening frontmatter fence`);
+    const end = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
+    if (end < 0) throw new Error(`${file}: missing closing frontmatter fence`);
+    const stripQuotes = (v: string): string => v.trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
+    const top: Record<string, string> = {};
+    const triples: PermissionTriple[] = [];
+    let current: Partial<PermissionTriple> | undefined;
+    for (const line of lines.slice(1, end)) {
+      const trimmed = line.trim();
+      if (!line.startsWith(" ") && !line.startsWith("\t") && !trimmed.startsWith("-")) {
+        const m = /^([A-Za-z_-]+):\s*(.*)$/.exec(trimmed);
+        if (m?.[1] !== undefined) top[m[1].toLowerCase()] = stripQuotes(m[2] ?? "");
+        continue;
+      }
+      const actionMatch = /^-\s*action:\s*(.*)$/.exec(trimmed);
+      if (actionMatch) {
+        current = { action: stripQuotes(actionMatch[1] ?? ""), resource: "", effect: "" };
+        triples.push(current as PermissionTriple);
+        continue;
+      }
+      if (current !== undefined) {
+        const resourceMatch = /^resource:\s*(.*)$/.exec(trimmed);
+        const effectMatch = /^effect:\s*(.*)$/.exec(trimmed);
+        if (resourceMatch) current.resource = stripQuotes(resourceMatch[1] ?? "");
+        if (effectMatch) current.effect = stripQuotes(effectMatch[1] ?? "");
+      }
+    }
+    return { name: top["name"], mode: top["mode"], triples };
+  }
+
+  test("modes: coordinator primary, the other four subagent; name matches filename", () => {
+    const files = readdirSync(join(import.meta.dir, "../../agents"))
+      .filter((f) => f.endsWith(".md") && f !== "README.md")
+      .sort();
+    expect(files).toEqual(["coordinator.md", "monitor.md", "narrator.md", "verifier.md", "worker.md"]);
+    const expectedMode: Record<string, string> = {
+      "coordinator.md": "primary",
+      "monitor.md": "subagent",
+      "narrator.md": "subagent",
+      "verifier.md": "subagent",
+      "worker.md": "subagent",
+    };
+    for (const file of files) {
+      const parsed = parseAgentFrontmatter(file);
+      expect(parsed.name, `${file} name`).toBe(file.replace(/\.md$/, ""));
+      expect(parsed.mode, `${file} mode`).toBe(expectedMode[file]);
+    }
+  });
+
+  test("proven permission tails: worker subagent deny last, narrator board_post deny last, verifier edit deny in tail", () => {
+    const worker = parseAgentFrontmatter("worker.md");
+    const workerSubagent = worker.triples.findIndex((t) => t.action === "subagent" && t.effect === "deny");
+    expect(workerSubagent).toBeGreaterThanOrEqual(0);
+    expect(worker.triples[worker.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
+
+    const narrator = parseAgentFrontmatter("narrator.md");
+    expect(narrator.triples[narrator.triples.length - 1]).toMatchObject({
+      action: "teamwork_board_post",
+      resource: "*",
+      effect: "deny",
+    });
+
+    const verifier = parseAgentFrontmatter("verifier.md");
+    const editDenyIdx = verifier.triples.findIndex((t) => t.action === "edit" && t.effect === "deny");
+    const shellAllowIdx = verifier.triples.findIndex((t) => t.action === "shell" && t.effect === "allow");
+    expect(editDenyIdx).toBeGreaterThanOrEqual(0);
+    expect(shellAllowIdx).toBeGreaterThanOrEqual(0);
+    // The edit deny sits in the tail: after the shell allow, within the
+    // final two triples (edit deny, then subagent deny).
+    expect(editDenyIdx).toBeGreaterThan(shellAllowIdx);
+    expect(verifier.triples.length - editDenyIdx).toBeLessThanOrEqual(2);
+    expect(verifier.triples[verifier.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
   });
 });

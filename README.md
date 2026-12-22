@@ -35,8 +35,8 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; 8 tools under namespace `teamwork` |
 | `src/cli/index.ts` | `doctor` / `status` (incl. advisory `incomplete=`) / `run create` / `board` |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
-| `tests/unit/` | 92 tests (core/plugin/cli, bun:test) |
-| `tests/e2e/` | Real-runtime E2E: bundled plugin in a throwaway project, driven by the installed `opencode` binary (no mocked loader) |
+| `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
+| `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
 | `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs latest CLI; infra vs drift reporting) |
 
 ## Tools (`teamwork_*`)
