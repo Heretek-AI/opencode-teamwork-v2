@@ -331,25 +331,38 @@ export interface BoardMessage {
   mentions: string[];
 }
 
-/** §4.1 wake rule CLI-side mirror: @all, exact @member, or @prefix for sharded member-N; own posts never wake. */
+/**
+ * §4.1 wake rule CLI-side mirror of core `wakesMember` (#113 conformance):
+ * @all, exact @member, or @prefix for sharded member-N; own posts never wake.
+ * Names are trimmed with one leading "@" stripped, then compared
+ * case-insensitively — exactly core's normalizeMemberName + lowercase.
+ */
 export function wakesCliMember(message: BoardMessage, member: string): boolean {
-  if (message.from.toLowerCase() === member.toLowerCase()) return false;
-  const wanted = member.toLowerCase();
+  const wanted = member.trim().replace(/^@/, "").toLowerCase();
+  const author = message.from.trim().replace(/^@/, "").toLowerCase();
+  if (author === wanted) return false;
   return message.mentions.some((mention) => {
-    const token = mention.toLowerCase();
-    return token === "all" || token === wanted || wanted.startsWith(`${token}-`);
+    const token = mention.trim().replace(/^@/, "").toLowerCase();
+    return token === "all" || token === wanted || (token !== "" && wanted.startsWith(`${token}-`));
   });
 }
 
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
-  const rawList = rec["mentions"];
+  // Mirror core normalizeMemberName/mentionsFromText (#113): stored mentions
+  // are trimmed with one leading "@" stripped, and text tokens must start
+  // alphanumeric — otherwise the CLI wake mirror drifts from core.
   const out: string[] = [];
+  const add = (token: string): void => {
+    const name = token.trim().replace(/^@/, "");
+    if (name !== "" && !out.includes(name)) out.push(name);
+  };
+  const rawList = rec["mentions"];
   if (Array.isArray(rawList)) {
-    for (const value of rawList) if (typeof value === "string" && value !== "") out.push(value);
+    for (const value of rawList) if (typeof value === "string") add(value);
   }
-  for (const match of text.matchAll(/@([A-Za-z0-9_-]+)/g)) {
+  for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
     const token = match[1];
-    if (token !== undefined && !out.includes(token)) out.push(token);
+    if (token !== undefined) add(token);
   }
   return out;
 }
