@@ -5735,6 +5735,32 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(readBoard(handle.runDir, 0)).toHaveLength(1);
   });
 
+  test("quota scan failures surface via loud signal instead of vanishing (#440), tick outcome unaffected", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-quota-fail" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_3ea_quota_fail", agent: "worker", quotaRemaining: 100 });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    captured.host.getThrow.add("ses_3ea_quota_fail");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const lines: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(" "));
+    };
+    let outcome: MonitorOutcome;
+    try {
+      outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    } finally {
+      console.warn = originalWarn;
+    }
+    // Delivery semantics unchanged: the tick still completes; only the
+    // previously-voided failure is now operator-visible.
+    expect(outcome.outcome).toBe("timeout");
+    expect(lines.join("\n")).toContain("[teamwork] WARN:");
+    expect(lines.join("\n")).toContain("monitor quota/error scan");
+    expect(lines.join("\n")).toContain("boom-get");
+  });
+
   test("error outcome: a session ending in an error outcome posts one [error] notice", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "tier3ea-error" });
