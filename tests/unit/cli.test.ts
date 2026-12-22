@@ -22,6 +22,7 @@ import {
   normalizeBoardMessages,
   normalizeProbeResult,
   opencodeConfigPath,
+  pluginPathForCliDir,
   PACKAGE_VERSION,
   parseExperimentalConfig,
   formatTierLine,
@@ -1191,6 +1192,27 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     const pluginPath = defaultPluginPath();
     expect(pluginPath).toBe(join(import.meta.dir, "../../src/plugin/index.ts"));
     expect(readFileSync(pluginPath, "utf8")).toContain("opencode-teamwork");
+  });
+
+  test("#436 pluginPathForCliDir resolves in both src/ and dist/ layouts (never a phantom .ts)", () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-pluginpath-"));
+    // src layout: <root>/src/cli + <root>/src/plugin/index.ts
+    const srcCli = join(root, "src", "cli");
+    const srcPlugin = join(root, "src", "plugin", "index.ts");
+    mkdirSync(join(root, "src", "plugin"), { recursive: true });
+    writeFileSync(srcPlugin, "// src plugin\n");
+    expect(pluginPathForCliDir(srcCli)).toBe(srcPlugin);
+    // dist layout (shipped bundle, #394): <root>/dist/cli + .js only.
+    const distCli = join(root, "dist", "cli");
+    const distPlugin = join(root, "dist", "plugin", "index.js");
+    mkdirSync(join(root, "dist", "plugin"), { recursive: true });
+    writeFileSync(distPlugin, "// dist plugin\n");
+    expect(pluginPathForCliDir(distCli)).toBe(distPlugin);
+    expect(readFileSync(pluginPathForCliDir(distCli), "utf8")).toContain("dist plugin");
+    // Neither present: fall back to the historical src-layout default.
+    expect(pluginPathForCliDir(join(root, "elsewhere", "cli"))).toBe(
+      join(root, "elsewhere", "plugin", "index.ts"),
+    );
   });
 
   test("collectDoctorInfo reads a real temp config file: valid parses clean, corrupt WARNs", () => {

@@ -35,7 +35,7 @@
  * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,10 +111,29 @@ export function opencodeConfigPath(env: EnvMap = process.env): string {
   return join(base, "opencode", "opencode.json");
 }
 
-/** Repo root inferred from this file (src/cli/index.ts); plugin entry is src/plugin/index.ts. */
+/**
+ * Plugin entry for a given CLI directory, in whichever layout the CLI
+ * actually ships (#436): `src/cli/` sits beside `src/plugin/index.ts`,
+ * but the shipped bundle `dist/cli/index.js` sits beside
+ * `dist/plugin/index.js` — hardcoding `index.ts` returned a phantom
+ * path from dist. Prefer the `.ts` candidate when it exists (src
+ * layout and packed tarballs that include both), else the `.js`
+ * candidate when it exists (dist layout), else fall back to the
+ * historical `.ts` default so the return value stays deterministic
+ * for a not-yet-built tree. (`doctor` itself uses search locations,
+ * not this helper — it is the exported default for consumers.)
+ */
+export function pluginPathForCliDir(cliDir: string): string {
+  const tsCandidate = join(cliDir, "..", "plugin", "index.ts");
+  if (existsSync(tsCandidate)) return tsCandidate;
+  const jsCandidate = join(cliDir, "..", "plugin", "index.js");
+  if (existsSync(jsCandidate)) return jsCandidate;
+  return tsCandidate;
+}
+
+/** Plugin entry beside this CLI module, resolved for its own layout (#436). */
 export function defaultPluginPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "..", "plugin", "index.ts");
+  return pluginPathForCliDir(dirname(fileURLToPath(import.meta.url)));
 }
 
 export interface DoctorInfo {
