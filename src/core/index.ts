@@ -302,6 +302,33 @@ const GIT_TIMEOUT_MS = 30_000;
  */
 const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Overall git-time budget for one compound core operation (#432). The
+ * budget equals the existing per-call ceiling (30s): a healthy
+ * `createRun` issues 6 fast probes (3 of them the identical common-dir
+ * probe), so no operation is newly cut off on a call that would have
+ * succeeded within one per-call budget — what disappears is only the
+ * unbounded sum across repeated probes and best-effort cleanup legs,
+ * each of which formerly restarted a fresh 30s clock (issue evidence:
+ * 3 identical probes = 90s under a hanging git). All core operations
+ * are synchronous, so a module-level deadline stack is safe: nested
+ * operations take the earlier deadline and restore the outer one.
+ */
+const GIT_OPERATION_DEADLINE_MS = 30_000;
+
+let activeGitDeadlineMs: number | null = null;
+
+function withGitDeadline<T>(fn: () => T): T {
+  const deadlineMs = Date.now() + GIT_OPERATION_DEADLINE_MS;
+  const previous = activeGitDeadlineMs;
+  activeGitDeadlineMs = previous === null ? deadlineMs : Math.min(previous, deadlineMs);
+  try {
+    return fn();
+  } finally {
+    activeGitDeadlineMs = previous;
+  }
+}
+
 interface GitRunResult {
   status: number | null;
   stdout: string;
@@ -395,12 +422,23 @@ function runGit(args: readonly string[], cwd?: string): GitRunResult {
   if (gitPath === null) {
     return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
   }
+  // Overall operation deadline (#432): once the compound budget is
+  // spent, later calls (including best-effort cleanup legs) fail closed
+  // as ETIMEDOUT without spawning at all.
+  let timeoutMs = GIT_TIMEOUT_MS;
+  if (activeGitDeadlineMs !== null) {
+    const remainingMs = activeGitDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+    }
+    timeoutMs = Math.min(timeoutMs, remainingMs);
+  }
   let result: ReturnType<typeof spawnSync>;
   try {
     result = spawnSync(gitPath, [...args], {
       cwd,
       env: scrubbedGitEnv(),
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
@@ -1168,6 +1206,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
  * store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
+  return withGitDeadline(() => createRunInner(projectDir, options));
+}
+
+function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
   const runId = resolveCreateRunId(options);
   validateGoalOption(options);
@@ -1250,7 +1292,12 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
  * `status --porcelain` is an io error (fail-closed), as is any spawn
  * error/timeout/signal on any survey leg.
  */
+/** Survey under the shared overall git deadline (#432). */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
+  return withGitDeadline(() => surveyRunHeadInner(projectDir));
+}
+
+function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   const target = resolve(projectDir);
   if (gitCommonDirFor(target) === null) return null;
   const pin: RunHeadPin = {};
@@ -4015,6 +4062,16 @@ export function createMemberWorkspace(
   mode: WorkspaceMode,
   options?: WorkspaceOptions,
 ): MemberWorkspace {
+  return withGitDeadline(() => createMemberWorkspaceInner(runDir, projectDir, memberName, mode, options));
+}
+
+function createMemberWorkspaceInner(
+  runDir: string,
+  projectDir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
   const dir = assertContainedRunDir(runDir, options);
   const runId = runIdFromRunDir(dir);
   const member = getMember(dir, memberName, options);
@@ -4168,6 +4225,14 @@ export function refreshMemberWorkspace(
   memberName: string,
   options?: WorkspaceOptions,
 ): MemberWorkspace {
+  return withGitDeadline(() => refreshMemberWorkspaceInner(runDir, memberName, options));
+}
+
+function refreshMemberWorkspaceInner(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return { ...member.workspace };
@@ -4251,6 +4316,14 @@ export function markWorkspaceLanded(
  * error propagates so cleanup can be retried.
  */
 export function removeMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): void {
+  withGitDeadline(() => removeMemberWorkspaceInner(runDir, memberName, options));
+}
+
+function removeMemberWorkspaceInner(
   runDir: string,
   memberName: string,
   options?: WorkspaceOptions,

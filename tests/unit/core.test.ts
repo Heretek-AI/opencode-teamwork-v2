@@ -2442,6 +2442,63 @@ describe("#317 ambient git-config env must not execute through core spawns", () 
   });
 });
 
+describe("#432 compound ops carry an overall git deadline", () => {
+  test(
+    "failed share creation cleanup cannot spend 30s per cleanup call (90s total)",
+    async () => {
+      // Child process (core caches the resolved git path per process).
+      // Fake git: `worktree add` fails fast; every cleanup leg
+      // (`worktree remove`, `worktree prune`, `branch -D`) hangs. Pre-fix
+      // each cleanup spawn got its own 30s budget (~90s before the io
+      // error surfaces); with an overall operation deadline the whole
+      // createMemberWorkspace git spend is bounded by one budget (~30s).
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-deadline" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*) echo "fake add failure" >&2; exit 255 ;;',
+          '  *" worktree remove "*) sleep 120 ;;',
+          '  *" worktree prune "*) sleep 120 ;;',
+          '  *" branch -D "*) sleep 120 ;;',
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "deadline-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK');",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const started = Date.now();
+      const result = await runChild(scriptPath, [run.runDir, project, xdg], fakeGitChildEnv(fakeBin));
+      const elapsed = Date.now() - started;
+      expect(result.stdout).toContain("CHILD_THROW io");
+      expect(result.stdout).toContain("cannot create share workspace");
+      expect(elapsed).toBeLessThan(60_000);
+    },
+    180_000,
+  );
+});
+
 describe("Tier 3B run HEAD pin (#186)", () => {
   test("createRun pins head/branch/clean; re-pin sees dirty then detached", () => {
     const { xdg, project, head } = makeGitRepo();
