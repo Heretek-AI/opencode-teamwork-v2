@@ -2849,6 +2849,39 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     }
   });
 
+  test("#332 swarm_kill land guard refuses a dirty workspace without force", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue332-dirty-kill" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "make a change", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // Uncommitted work only — no commits ahead. The guard must still
+      // refuse a plain kill instead of silently deleting the dirty tree.
+      writeFileSync(join(wsPath, "uncommitted.txt"), "wip\n", "utf8");
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toContain("uncommitted");
+      expect(refused).toContain("force:true");
+      expect(getMember(handle.runDir, "author").state).not.toBe("killed");
+      expect(readFileSync(join(wsPath, "uncommitted.txt"), "utf8")).toBe("wip\n");
+
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "author", force: true }, coordCtx)) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["workspaceRemoved"]).toBe(true);
+      expect(getMember(handle.runDir, "author").state).toBe("killed");
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
   test("#316 swarm_prompt revives a stopped bound member by prompting its session", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue316-revive" });

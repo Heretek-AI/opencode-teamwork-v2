@@ -2889,6 +2889,15 @@ export interface MemberWorkspace {
   branch?: string;
   baseHead?: string;
   dirtyAtAdd?: boolean;
+  /**
+   * Last refreshed uncommitted-work state (tracked modifications or
+   * untracked files) surveyed by `refreshMemberWorkspace` (#332). Absent
+   * on inherit/legacy records = unknown. A dirty workspace is never
+   * landed: `landMemberWorkspace` reports `landed=false` while dirty
+   * even at `commitsAhead=0`, and the plugin kill guard refuses a
+   * non-force kill of a dirty workspace.
+   */
+  dirty?: boolean;
   commitsAhead?: number;
   landed?: boolean;
   /**
@@ -3114,6 +3123,10 @@ function parseWorkspacePresentFields(
   if (raw["dirtyAtAdd"] !== undefined) {
     if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
     out.dirtyAtAdd = raw["dirtyAtAdd"];
+  }
+  if (raw["dirty"] !== undefined) {
+    if (typeof raw["dirty"] !== "boolean") return failInvalidMember(`${what}.dirty must be a boolean`);
+    out.dirty = raw["dirty"];
   }
   if (raw["commitsAhead"] !== undefined) {
     out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
@@ -4313,12 +4326,14 @@ function createMemberWorkspaceInner(
 
   let baseHead: string;
   let initialCommitsAhead = 0;
+  let initialDirty = false;
   try {
     baseHead = adoptedExisting
       ? gitHeadSha(canonicalProject, `cannot read project HEAD to adopt orphaned workspace for member ${member.name}`)
       : gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
     if (adoptedExisting) {
       initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
+      initialDirty = porcelainDirty(wsDir, `cannot survey adopted workspace status for member ${member.name}`);
     }
   } catch (error) {
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
@@ -4338,6 +4353,7 @@ function createMemberWorkspaceInner(
           branch,
           baseHead,
           dirtyAtAdd,
+          dirty: initialDirty,
           commitsAhead: initialCommitsAhead,
           landed: false,
           rootDir: canonicalProject,
@@ -4355,10 +4371,11 @@ function createMemberWorkspaceInner(
 }
 
 /**
- * Refresh a share/branch workspace's `commitsAhead` (§3.2):
- * `git rev-list --count <baseHead>..HEAD` inside the workspace (an absent
- * `baseHead` refreshes to 0; a recorded-but-unreachable baseHead fails
- * `io`). Persists via `updateMember` and returns the workspace record.
+ * Refresh a share/branch workspace's `commitsAhead` and `dirty` (§3.2):
+ * `git rev-list --count <baseHead>..HEAD` plus a porcelain survey
+ * inside the workspace (an absent `baseHead` refreshes the count to 0;
+ * a recorded-but-unreachable baseHead fails `io`). Persists via
+ * `updateMember` and returns the workspace record.
  * `inherit` returns the record unchanged. The stored path is shape-checked
  * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
  */
@@ -4401,21 +4418,27 @@ function refreshMemberWorkspaceInner(
     }
     commitsAhead = Number(text);
   }
+  // Uncommitted work is member work too (#332): survey porcelain state
+  // alongside the commit count so land/kill guards can refuse to
+  // destroy dirty trees. Fails closed (io) like the rev-list leg.
+  const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
   const updated = updateMember(
     dir,
     member.name,
-    { workspace: { ...member.workspace, commitsAhead } },
+    { workspace: { ...member.workspace, commitsAhead, dirty } },
     options,
   );
   return { ...updated.workspace };
 }
 
 /**
- * Land check (§3.2): refreshes `commitsAhead`, then
- * `landed := (workspace.landed === true) || commitsAhead === 0`. Persists
- * only the refreshed `commitsAhead` (never the landed flag — explicit
+ * Land check (§3.2): refreshes `commitsAhead` and `dirty`, then
+ * `landed := !dirty && ((workspace.landed === true) || commitsAhead === 0)`.
+ * Persists only the refreshed counters (never the landed flag — explicit
  * landing is {@link markWorkspaceLanded}, asserted by the coordinator
- * after cherry-pick/merge back).
+ * after cherry-pick/merge back). Dirty work vetoes landed even when
+ * the coordinator previously marked it: uncommitted edits are not
+ * captured by any cherry-pick/merge of commits (#332).
  */
 export function landMemberWorkspace(
   runDir: string,
@@ -4424,7 +4447,8 @@ export function landMemberWorkspace(
 ): { landed: boolean; commitsAhead: number } {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
   const commitsAhead = refreshed.commitsAhead ?? 0;
-  return { landed: refreshed.landed === true || commitsAhead === 0, commitsAhead };
+  const dirty = refreshed.dirty === true;
+  return { landed: !dirty && (refreshed.landed === true || commitsAhead === 0), commitsAhead };
 }
 
 /**

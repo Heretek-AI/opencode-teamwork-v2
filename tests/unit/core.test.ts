@@ -2971,6 +2971,45 @@ describe("#324 share branch lifecycle: no leak, no wedge, crash orphans recover"
   });
 });
 
+describe("#332 dirty workspaces are visible to refresh/land (no false landed)", () => {
+  test("refresh surveys uncommitted work; land is false while dirty even at commitsAhead=0", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-dirty332" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+
+    // Untracked work only: commitsAhead stays 0, but the workspace is dirty
+    // and landMemberWorkspace must NOT report landed=true.
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip\n");
+    const dirtyRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(dirtyRefresh.commitsAhead).toBe(0);
+    expect(dirtyRefresh.dirty).toBe(true);
+    expect(getMember(run.runDir, "alice", opts).workspace.dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 0 });
+
+    // Commit the work: clean again, now unlanded by commit count.
+    commitFile(wsPath, "uncommitted.txt", "wip\n", "alice wip");
+    const cleanRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(cleanRefresh.commitsAhead).toBe(1);
+    expect(cleanRefresh.dirty).toBe(false);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+
+    // A tracked modification re-dirties the workspace.
+    writeFileSync(join(wsPath, "file.txt"), "edited\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts).landed).toBe(false);
+
+    // Coordinator-marked landed still loses to dirty work.
+    git(wsPath, ["checkout", "-q", "--", "file.txt"]);
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip2\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tier 3E-A (§3.5/Q7): pure stall detection + monitor alert gate (#187 #212 #245)
 // Fixtures are literal MemberRecord/BoardMessage objects: detectStall is pure
