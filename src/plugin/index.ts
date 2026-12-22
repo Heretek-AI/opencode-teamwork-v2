@@ -2052,6 +2052,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       sessionID = createdID;
       record.sessions.add(sessionID);
       record.createdSessions.add(sessionID);
+      // Creation succeeded: the reservation converts to the creation
+      // count above — release it here so a live session is never counted
+      // twice against max_agents. Released exactly once.
+      if (slotReserved) {
+        record.reservedSessions -= 1;
+        slotReserved = false;
+      }
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
         try {
@@ -3925,7 +3932,13 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             }
           }
           try {
-            appendBoardMessage(runDir, { from: "coordinator", text: `@coordinator [killed] ${target.name}` });
+            // Idempotent notice: repeat kills must not re-post (documented
+            // no-op repeat contract). Scan first; post only if absent.
+            const noticeText = `@coordinator [killed] ${target.name}`;
+            const alreadyNoticed = readBoard(runDir, 0).some(
+              (m) => m.from === "coordinator" && m.text === noticeText,
+            );
+            if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
           } catch (error) {
             resumeDetails.push(`board notice: ${detailText(error)}`);
           }
@@ -4000,7 +4013,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
         }
         try {
-          appendBoardMessage(runDir, { from: "coordinator", text: `@coordinator [killed] ${target.name}` });
+          const noticeText = `@coordinator [killed] ${target.name}`;
+          const alreadyNoticed = readBoard(runDir, 0).some(
+            (m) => m.from === "coordinator" && m.text === noticeText,
+          );
+          if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
         } catch (error) {
           details.push(`board notice: ${detailText(error)}`);
         }

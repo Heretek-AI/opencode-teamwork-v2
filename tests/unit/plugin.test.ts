@@ -2466,10 +2466,13 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       const board = readBoard(handle.runDir, 0);
       expect(board.some((m) => m.text.includes("[killed] author"))).toBe(true);
 
-      // Idempotent re-kill: already-killed success, no ERROR.
+      // Idempotent re-kill: already-killed success, no ERROR, and the
+      // [killed] notice is posted exactly once (no duplicate on repeat).
       const again = parseJsonText(await kill({ runId: handle.runId, name: "author" }, coordCtx)) as Record<string, unknown>;
       expect(again["outcome"]).toBe("killed");
       expect(again["alreadyKilled"]).toBe(true);
+      const notices = readBoard(handle.runDir, 0).filter((m) => m.text === "@coordinator [killed] author");
+      expect(notices).toHaveLength(1);
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
     }

@@ -319,13 +319,21 @@ function findGitOnPath(): string | null {
   const pathEnv = process.env["PATH"];
   if (pathEnv === undefined || pathEnv === "") return null;
   for (const dir of pathEnv.split(delimiter)) {
-    if (dir === "") continue;
+    // Absolute entries only: a relative entry (or ".") would resolve
+    // against the caller's cwd — attacker-controllable here.
+    if (dir === "" || !isAbsolute(dir)) continue;
     const candidate = join(dir, "git");
     try {
-      const stats = lstatSync(candidate);
+      // Canonicalize through symlinks (a PATH git reached via symlink —
+      // e.g. /usr/local/bin/git -> ../Cellar/... — is a working install,
+      // not a trojan signal), then verify the RESOLVED target is a
+      // regular executable file. The returned path is absolute+canonical,
+      // still never a bare PATH name at spawn time.
+      const resolved = realpathSync.native(candidate);
+      const stats = lstatSync(resolved);
       if (!stats.isFile() || stats.isSymbolicLink()) continue;
       if ((stats.mode & 0o111) === 0) continue;
-      return candidate;
+      return resolved;
     } catch {
       continue;
     }
