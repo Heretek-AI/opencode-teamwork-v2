@@ -61,6 +61,7 @@ import {
   readBoardForMember,
   recoverStaleBoardLock,
   refreshMemberWorkspace,
+  repairBoard,
   removeMemberWorkspace,
   resolveRunDir,
   setWorkflowTier,
@@ -1377,6 +1378,119 @@ describe("FIFO/non-regular store files fail closed instead of hanging (#379)", (
     plantFifo(join(second.runDir, "members.json"));
     expectCode(() => loadMembers(second.runDir, { dataDir: xdg }), "invalid_input");
   }, 15_000);
+});
+
+describe("corrupt board lines fail closed consistently on read AND append (#306)", () => {
+  test("mid-board corrupt line: append refuses instead of minting seqs on an unreadable board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const lines = readFileSync(boardPath, "utf8").trim().split("\n");
+    lines[1] = "GARBAGE";
+    writeFileSync(boardPath, `${lines.join("\n")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Refused append left the board byte-identical (no seq minted, no extension).
+    expect(readFileSync(boardPath, "utf8")).toBe(`${lines.join("\n")}\n`);
+  });
+
+  test("duplicate-seq line: append refuses instead of minting the duplicate seq again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "c" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expect(readFileSync(boardPath, "utf8")).toBe(`${line(1, "a")}\n${line(1, "b")}\n`);
+  });
+});
+
+describe("repairBoard heals corrupt boards (#306)", () => {
+  test("terminated garbage tail: repair drops+quarantines it, then reads/appends work again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    writeFileSync(boardPath, `${readFileSync(boardPath, "utf8")}GARBAGE\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "x" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result.kept).toBe(1);
+    expect(result.dropped).toBe(1);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:m1"]);
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg });
+    expect(posted.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  test("mid-board corruption: repair keeps valid lines verbatim (seq gap preserved) and quarantines the bad line", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8").trim().split("\n");
+    const corrupted = [...before];
+    corrupted[1] = "GARBAGE";
+    writeFileSync(boardPath, `${corrupted.join("\n")}\n`);
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readFileSync(boardPath, "utf8")).toBe(`${before[0]}\n${before[2]}\n`);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 3]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }).seq).toBe(4);
+  });
+
+  test("duplicate seq: repair drops the later duplicate and appends continue from the kept seq", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n${line(2, "c")}\n`);
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:a", "2:c"]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "d" }, { dataDir: xdg }).seq).toBe(3);
+  });
+
+  test("healthy board: repair is a byte-identical no-op with no quarantine file", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8");
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toEqual({ kept: 1, dropped: 0, quarantinePath: null });
+    expect(readFileSync(boardPath, "utf8")).toBe(before);
+  });
+
+  test("repair refuses when run.json is corrupt (same gate as append)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl"), "GARBAGE\n");
+    writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
+    expectCode(() => repairBoard(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
 });
 
 describe("run.json/board lineage on append (#230)", () => {

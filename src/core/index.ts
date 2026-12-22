@@ -2363,8 +2363,9 @@ function parseTailSegment(
  * needs a `\n` separator before the next append (#226); an unterminated
  * final line that is invalid JSON is a torn partial append to truncate
  * under lock, with seq from the previous line. A newline-terminated
- * invalid final line fails closed. Whole-board validation remains
- * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
+ * invalid final line fails closed. Whole-board validation also gates
+ * every append (#306, see `appendUnderLock`): the tail window alone must
+ * never mint seqs onto a board {@link readBoard} cannot read.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
@@ -2525,6 +2526,23 @@ function appendUnderLock(
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
+  // #306: appendable must imply readable. The tail-only allocation below
+  // cannot see mid-board corruption (a garbage/dup-seq line), so validate
+  // the WHOLE board first — same parser and fail-closed semantics as
+  // readBoard (the unterminated torn tail still heals via the tail path
+  // below). This reintroduces an O(n) parse under the lock, deliberately:
+  // extending a board no member can read or wake from is worse than the
+  // parse cost. Corrupt boards are healed explicitly via repairBoard.
+  let content: string;
+  try {
+    content = readTextNoFollow(boardPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
+    throw error;
+  }
+  parseBoardContent(content, boardPath);
   const tail = readBoardTail(boardPath, noFollow);
   const message: BoardMessage = {
     seq: tail.seq + 1,
@@ -2599,6 +2617,80 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
     throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
+}
+
+/** Outcome of {@link repairBoard}: lines kept verbatim, lines dropped, and where the dropped lines were quarantined. */
+export interface BoardRepairResult {
+  kept: number;
+  dropped: number;
+  /** Path of the quarantine file holding the dropped lines, or null when nothing was dropped. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt board (#306): under the board lock (after the same
+ * {@link loadRun} gate as appends), rewrite `board.jsonl` keeping only
+ * the lines that parse as strictly-increasing board messages — in their
+ * original bytes and order, seq gaps preserved — and quarantine every
+ * dropped line (invalid JSON, non-object, non-increasing seq, invalid
+ * fields, torn tail) verbatim into a sibling
+ * `board.jsonl.quarantine-<pid>-<rand>.log` written atomically BEFORE the
+ * board rewrite. A healthy board is left byte-identical (no rewrite, no
+ * quarantine file). Readers and appends fail closed on corruption until
+ * this runs; after it, the board reads and appends normally, with seq
+ * allocation continuing from the last kept seq. This is the ONLY heal
+ * path — appends never silently drop lines.
+ */
+export function repairBoard(runDir: string, options?: StoreOptions): BoardRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  const boardPath = join(dir, "board.jsonl");
+  assertFileSafe(boardPath);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lockPath = `${boardPath}.lock`;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    assertBoardLockOwned(lock, lockPath);
+    let content: string;
+    try {
+      content = readTextNoFollow(boardPath);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail("not_found", `board missing: ${boardPath}`);
+      }
+      throw error;
+    }
+    const keptLines: string[] = [];
+    const droppedLines: string[] = [];
+    let previousSeq = 0;
+    const lines = content.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index] ?? "";
+      if (line.trim() === "") continue;
+      try {
+        const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
+        const message = parseBoardMessage(record, index, boardPath, previousSeq);
+        previousSeq = message.seq;
+        keptLines.push(line);
+      } catch (error) {
+        if (error instanceof RunError && error.code === "invalid_board_message") {
+          droppedLines.push(line);
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (droppedLines.length === 0) {
+      return { kept: keptLines.length, dropped: 0, quarantinePath: null };
+    }
+    const quarantinePath = `${boardPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeTextAtomic(quarantinePath, `${droppedLines.join("\n")}\n`);
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(boardPath, keptLines.length === 0 ? "" : `${keptLines.join("\n")}\n`);
+    return { kept: keptLines.length, dropped: droppedLines.length, quarantinePath };
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
 }
 
 /**
