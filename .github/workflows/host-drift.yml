@@ -98,6 +98,14 @@ jobs:
             > "$RUNNER_TEMP/plugin-list.log" 2>&1 || true
           grep -q "loading plugin" "$RUNNER_TEMP/plugin-list.log"
           grep -q "teamwork.js" "$RUNNER_TEMP/plugin-list.log"
+          # Negative assertion (sabotage-proven #114): a bundle that fails
+          # validation still logs "loading plugin" and exits 0, followed by
+          # "failed to load plugin" — the greps above alone cannot tell a
+          # dead plugin from a live one.
+          if grep -q "failed to load plugin" "$RUNNER_TEMP/plugin-list.log"; then
+            echo "smoke failed: host reported plugin load failure" >&2
+            exit 1
+          fi
           # Agent catalog: all five shipped agents must parse.
           opencode debug agents --standalone > "$RUNNER_TEMP/agents.json"
           node -e '
