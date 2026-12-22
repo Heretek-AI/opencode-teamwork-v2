@@ -2296,6 +2296,79 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(getMember(handle.runDir, "beta").workspace.mode).toBe("inherit");
   });
 
+  test("#388 swarm_add fan-out partial failure: identical retry resumes past the already-bound member", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue388-fanout-resume" });
+    // Wrap the fake create: succeed call 1, throw call 2, succeed after.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origCreate = sessionApi["create"] as (arg?: unknown) => Promise<unknown>;
+    let createCalls = 0;
+    let failSecond = true;
+    sessionApi["create"] = async (arg?: unknown) => {
+      createCalls += 1;
+      if (failSecond && createCalls === 2) throw new Error("boom-create-2");
+      return origCreate(arg);
+    };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const first = expectError(
+      await add({ runId: handle.runId, name: "p", brief: "fanout brief", n: 2 }, coordCtx),
+    );
+    expect(first).toContain("session.create step failed for member p-2");
+    expect(first).toContain("retry swarm_add to resume");
+    const p1Session = getMember(handle.runDir, "p-1").sessionID;
+    expect(p1Session).not.toBeNull();
+    expect(getMember(handle.runDir, "p-2").sessionID).toBeNull();
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+
+    // Identical retry: must NOT die on already-bound p-1; it resumes p-2
+    // without re-creating/re-briefing/re-prompting p-1.
+    failSecond = false;
+    const members = await addViaTool(captured, handle.runId, { name: "p", brief: "fanout brief", n: 2 });
+    expect(members.map((m) => m["name"])).toEqual(["p-1", "p-2"]);
+    expect(members[0]?.["sessionID"]).toBe(p1Session);
+    expect(members[0]?.["createdSeq"]).toBe(1);
+    expect(members[0]?.["resumed"]).toBe(true);
+    expect(createCalls).toBe(3); // 1 ok + 1 boom + 1 ok (p-2 only on retry)
+    const board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => m.text)).toEqual(["@p-1 fanout brief", "@p-2 fanout brief"]);
+    const p1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === p1Session);
+    expect(p1Prompts).toHaveLength(1);
+
+    // A bound member re-added under a DIFFERENT brief is still refused:
+    // idempotent resume applies only to the identical retry.
+    const mismatch = expectError(
+      await add({ runId: handle.runId, name: "p-1", brief: "different brief" }, coordCtx),
+    );
+    expect(mismatch).toContain("already exists bound");
+  });
+
+  test("#388 swarm_add fan-out prompt failure: retry re-prompts the bound member, brief posted once", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue388-prompt-resume" });
+    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
+    captured.host.promptThrowSessions.add(predicted);
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const first = expectError(
+      await add({ runId: handle.runId, name: "q", brief: "prompt resume brief", n: 2 }, coordCtx),
+    );
+    expect(first).toContain("prompt step failed");
+    expect(getMember(handle.runDir, "q-1").sessionID).toBe(predicted);
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+
+    captured.host.promptThrowSessions.delete(predicted);
+    const members = await addViaTool(captured, handle.runId, { name: "q", brief: "prompt resume brief", n: 2 });
+    expect(members.map((m) => m["name"])).toEqual(["q-1", "q-2"]);
+    expect(members[0]?.["sessionID"]).toBe(predicted);
+    expect(readBoard(handle.runDir, 0).map((m) => m.text)).toEqual([
+      "@q-1 prompt resume brief",
+      "@q-2 prompt resume brief",
+    ]);
+    // q-1 prompted twice in total (failed attempt + resume re-prompt),
+    // never re-created.
+    const q1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === predicted);
+    expect(q1Prompts).toHaveLength(2);
+  });
+
   test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });

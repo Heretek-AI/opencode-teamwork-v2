@@ -623,6 +623,20 @@ function spawnDepthOfSession(sessionID: string | null): number {
   return sessionID === null ? 0 : (workflowSessionDepths.get(sessionID) ?? 0);
 }
 
+/**
+ * Swarm-add completions recorded by this process (#388): key
+ * `<runDir> <member> <sessionID> <briefSeq>` for members whose brief was
+ * posted AND whose prompt was delivered. A fan-out retry that finds a
+ * bound member with a matching brief post consults this set: recorded
+ * members resume without a duplicate prompt; unrecorded ones (prompt-step
+ * failure, or a prior process) are re-prompted exactly once on retry.
+ */
+const completedSwarmAddKeys = new Set<string>();
+
+function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: string, briefSeq: number): string {
+  return `${runDir} ${memberName} ${sessionID} ${briefSeq}`;
+}
+
 function registerBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
 }
@@ -3638,7 +3652,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure). fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
     input: {
       type: "object",
       properties: {
@@ -3772,9 +3786,47 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
           if (existing !== null && existing.sessionID !== null) {
-            throw new InputError(
-              `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+            // #388 idempotent resume: an identical retry of a partially
+            // failed fan-out finds earlier members already bound. When the
+            // member's coordinator brief post matches this call's brief
+            // exactly, the bound member is resumed in place (no new
+            // session/brief) and the loop continues to the failed member —
+            // instead of dying on member 1 as before. Members this process
+            // already prompted are not re-prompted; others (prompt-step
+            // failure, prior process) are re-prompted once with the same
+            // brief metadata. A different brief still refuses, preserving
+            // the kill-before-replacement guard.
+            const briefPost = readBoard(runDir, 0).find(
+              (m) => m.from === "coordinator" && m.text === `@${memberName} ${brief}`,
             );
+            if (briefPost === undefined) {
+              throw new InputError(
+                `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+              );
+            }
+            const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
+            if (!completedSwarmAddKeys.has(completionKey)) {
+              const resumeMetadata =
+                `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
+              try {
+                await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${brief}` });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist, brief board seq ${briefPost.seq}): ${detailText(error)}`,
+                );
+              }
+              completedSwarmAddKeys.add(completionKey);
+            }
+            membersOut.push({
+              name: memberName,
+              sessionID: existing.sessionID,
+              workspace: existing.workspace.path ?? projectDir,
+              workspaceMode: existing.workspace.mode,
+              role: existing.role,
+              createdSeq: briefPost.seq,
+              resumed: true,
+            });
+            continue;
           }
           if (existing === null) {
             try {
@@ -3855,6 +3907,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
             );
           }
+          completedSwarmAddKeys.add(swarmAddCompletionKey(runDir, memberName, sessionID, briefMessage.seq));
           membersOut.push({
             name: memberName,
             sessionID,
