@@ -41,8 +41,10 @@ import {
   addMember,
   appendBoardMessage,
   createRun,
+  getMember,
   loadRun,
   messagesFor,
+  readBoard,
   type BoardMessage,
   type MemberModelRef,
 } from "../../src/core/index.ts";
@@ -1464,8 +1466,10 @@ describe("Tier 3E-B #214: status member table", () => {
     ]);
     const { io, out } = captureIO({ core });
     expect(await main(["status"], io)).toBe(0);
-    expect(out).toEqual([
-      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none",
+    expect(out[0]).toContain(
+      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none title=- head=0 open_board=",
+    );
+    expect(out.slice(1)).toEqual([
       "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
       "  member bob state=working role=verifier workspace=inherit lastReadSeq=0",
     ]);
@@ -1598,12 +1602,12 @@ describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)
 
 describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
   const killedLine =
-    "killed alpha (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)";
+    "flagged alpha killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)";
 
-  test("landed member: sets flag and prints the plugin-session boundary verbatim", async () => {
+  test("landed member: sets flag, exits 4 (not confirmed dead), prints the plugin-session boundary verbatim", async () => {
     const fake = tierFakeCore({ members: [alphaMember], land: { landed: true, commitsAhead: 0 } });
     const { io, out } = captureIO({ core: fake.core });
-    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(4);
     expect(out).toEqual([killedLine]);
     expect(fake.calls.killed).toEqual(["alpha"]);
     expect(fake.calls.landCalls).toBe(1);
@@ -1637,7 +1641,7 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     expect(fake.calls.killed).toEqual([]);
 
     const forced = captureIO({ core: fake.core });
-    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(0);
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(4);
     expect(forced.out).toEqual([killedLine]);
     expect(fake.calls.killed).toEqual(["alpha"]);
   });
@@ -1668,7 +1672,7 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
 
     const first = captureIO({ env, projectDir: xdg });
-    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(0);
+    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(4);
     expect(first.out).toEqual([killedLine]);
 
     const again = captureIO({ env, projectDir: xdg });
@@ -1678,6 +1682,120 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     const ghost = captureIO({ env, projectDir: xdg });
     expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
     expect(ghost.err[0]).toContain("ERROR:");
+  });
+});
+
+describe("P2 #334: CLI status title/head/open_board parity", () => {
+  test("status run line carries persisted title, board head, and open_board path", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-cli334-"));
+    try {
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(xdg, { goal: "cli334", xdgDataHome: xdg });
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alpha hi" }, { xdgDataHome: xdg });
+      // Persist a title the way the plugin's swarm_title now does (run.json field).
+      const runJson = JSON.parse(readFileSync(join(handle.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+      runJson["title"] = "Hello Run";
+      writeFileSync(join(handle.runDir, "run.json"), JSON.stringify(runJson));
+      const cap = captureIO({ env, projectDir: xdg });
+      expect(await main(["status"], cap.io)).toBe(0);
+      expect(cap.out[0]).toContain(`title=Hello Run`);
+      expect(cap.out[0]).toContain("head=1");
+      expect(cap.out[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P2 #350: CLI lifecycle parity (kill exit codes, post/wake/add)", () => {
+  function realHandle(goal: string) {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-cli350-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal, xdgDataHome: xdg });
+    return { xdg, env, handle };
+  }
+
+  test("kill: first-time flag set exits 4 (NOT confirmed dead); already-killed exits 0", async () => {
+    const { xdg, env, handle } = realHandle("cli350-kill");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const first = captureIO({ env, projectDir: xdg });
+      expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(4);
+      expect(first.out[0]).toContain("NOT confirmed dead");
+      expect(first.out[0]).toContain("cooperative flag set");
+      const again = captureIO({ env, projectDir: xdg });
+      expect(await main(["kill", handle.runId, "alpha"], again.io)).toBe(0);
+      expect(again.out).toEqual(["already killed alpha"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post appends a board message readable via board; wake posts the @member doorbell", async () => {
+    const { xdg, env, handle } = realHandle("cli350-post");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const post = captureIO({ env, projectDir: xdg });
+      expect(await main(["post", handle.runId, "coordinator", "@alpha", "hello", "from", "cli"], post.io)).toBe(0);
+      expect(post.out).toEqual(["#1 coordinator: @alpha hello from cli"]);
+
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out).toEqual(["#1 coordinator: @alpha hello from cli"]);
+
+      const wake = captureIO({ env, projectDir: xdg });
+      expect(await main(["wake", handle.runId, "alpha"], wake.io)).toBe(0);
+      expect(wake.out).toEqual(["#2 coordinator: @alpha wake"]);
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => m.text)).toEqual([
+        "@alpha hello from cli",
+        "@alpha wake",
+      ]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("add registers an UNBOUND member (exit 4, no live plugin => no host session) and posts the brief", async () => {
+    const { xdg, env, handle } = realHandle("cli350-add");
+    try {
+      const added = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "beta", "--brief", "do the thing"], added.io)).toBe(4);
+      expect(added.out[0]).toContain("added-unbound beta");
+      expect(added.out[0]).toContain("no host session");
+      const member = getMember(handle.runDir, "beta", { xdgDataHome: xdg });
+      expect(member.sessionID).toBeNull();
+      expect(member.state).toBe("waiting");
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => `${m.from}: ${m.text}`)).toEqual([
+        "coordinator: @beta do the thing",
+      ]);
+
+      const dup = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "beta"], dup.io)).toBe(1);
+      expect(dup.err[0]).toContain("ERROR:");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post/wake/add usage errors exit 2", async () => {
+    const { xdg, env, handle } = realHandle("cli350-usage");
+    try {
+      for (const argv of [
+        ["post", handle.runId, "coordinator"],
+        ["post", "Bad_ID", "coordinator", "hi"],
+        ["wake", handle.runId],
+        ["wake", handle.runId, "alpha", "--text"],
+        ["add", handle.runId],
+        ["add", handle.runId, "beta", "--workspace", "bogus"],
+        ["add", handle.runId, "beta", "--role"],
+      ]) {
+        const cap = captureIO({ env, projectDir: xdg });
+        expect(await main(argv, cap.io)).toBe(2);
+        expect(cap.out).toEqual([]);
+      }
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
   });
 });
 

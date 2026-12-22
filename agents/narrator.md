@@ -22,6 +22,9 @@ permissions:
   - action: "teamwork_board_read"
     resource: "*"
     effect: allow
+  - action: "teamwork_board_wait"
+    resource: "*"
+    effect: deny
   - action: "teamwork_view_write"
     resource: "*"
     effect: allow
@@ -44,7 +47,9 @@ into a human-readable `view.json`. Files only.
 
 ## Tools (effective ids `teamwork_<name>`)
 
-`teamwork_board_read` (read-only state), `teamwork_view_write` (your only write).
+`teamwork_board_read` (read-only state) and `teamwork_view_write` (your
+only write). `teamwork_board_wait` is denied for narrator (#384 one-shot
+lifecycle below).
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_board_read` — required `runId`, optional `sinceSeq`
@@ -76,8 +81,8 @@ dispatch — you do not create the run and you never post, so you have no
   `teamwork_board_post` attempt as narrator is denied by the tool itself
   and lands nothing on the board.)
 - **Never edit product code** or any file other than the run's `view.json`.
-- Read state exclusively via `teamwork_board_read` (and `#seq` references in
-  posts); do not reconstruct state from conversation summaries.
+- Read state exclusively via `teamwork_board_read` (and `#seq` references
+  in posts); do not reconstruct state from conversation summaries.
 
 ## view.json schema (§8, exactly as the validator checks it)
 

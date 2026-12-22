@@ -1079,6 +1079,8 @@ export interface RunRecord {
   projectDir: string;
   createdAt: string;
   goal?: string;
+  /** Coordinator-set run title (#334, agy swarm title property); absent until `swarm_title`/`setRunTitle` sets it. */
+  title?: string;
   /** Pinned `HEAD` sha at pin time (#186, Tier 3B); absent outside a repo or on an unborn HEAD. */
   headSha?: string;
   /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
@@ -1136,6 +1138,12 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
+  }
+  // #334 run title: absent is fine; present must be a string.
+  const title = record["title"];
+  if (title !== undefined) {
+    if (typeof title !== "string") fail("invalid_json", `run.json title is invalid in ${runDir}`);
+    out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
   // invalid_json, consistent with every other run.json field.
@@ -5533,7 +5541,17 @@ export interface StallContext {
   doneSeq: number | null;
 }
 
-export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle";
+export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle" | "hung";
+
+/**
+ * Default staleness bound for the `hung` cause (#344): a `working` member
+ * whose registry `updatedAt` is older than this relative to `options.now`
+ * no longer masks a stall. 10 minutes of zero receipt updates is far
+ * beyond a park slice (25s) or any board_wait call (≤55s); the monitor
+ * alert is advisory, so a rare false positive on a legitimately long
+ * silent turn costs one alert, while a hang previously masked forever.
+ */
+export const DETECT_STALL_WORKING_STALE_MS = 600_000;
 
 export interface StallReport {
   stalled: boolean;
@@ -5572,10 +5590,13 @@ function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
 }
 
 /**
- * Pure stall detection (§3.5/Q7, fixes #187/#212/#245): deterministic, no
- * I/O, no clock. `options.now` is accepted for signature symmetry with the
- * other core calls and is intentionally IGNORED — the report carries no
- * timestamp, so results are identical for any (or no) `now`.
+ * Pure stall detection (§3.5/Q7, fixes #187/#212/#245, #344): deterministic,
+ * no I/O. `options.now` (ISO string) is used ONLY for the `hung` cause: a
+ * `working` watcher with no receipt update for longer than
+ * `options.workingStaleMs` (default {@link DETECT_STALL_WORKING_STALE_MS})
+ * relative to `now` is treated as hung instead of masking the stall
+ * forever. Without a parseable `now`, behavior is exactly the pre-#344
+ * scan (any `working` watcher masks). The report carries no timestamp.
  *
  * Stall ⇔ watchers non-empty ∧ every watcher is `waiting|stopped|error` ∧
  * the job is not finished, where live = `state !== "killed"`, watchers =
@@ -5612,8 +5633,10 @@ function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
  * still counts as unanswered (board scan cannot see reads, only posts —
  * `lastReadSeq` is used only by the unaddressed lag check).
  */
-export function detectStall(input: StallContext, options?: { now?: string }): StallReport {
-  void options;
+export function detectStall(
+  input: StallContext,
+  options?: { now?: string; workingStaleMs?: number },
+): StallReport {
   const members = input.members ?? [];
   const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
   const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
@@ -5634,7 +5657,21 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
       summary: `not stalled: job finished at #${doneSeq}`,
     };
   }
-  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state));
+  // #344 hung-working: stale `working` receipts stop masking (see doc).
+  const nowMs = options?.now !== undefined ? Date.parse(options.now) : Number.NaN;
+  const staleMs =
+    options?.workingStaleMs !== undefined &&
+    Number.isFinite(options.workingStaleMs) &&
+    options.workingStaleMs >= 0
+      ? options.workingStaleMs
+      : DETECT_STALL_WORKING_STALE_MS;
+  const isHungWorking = (member: MemberRecord): boolean => {
+    if (member.state !== "working" || !Number.isFinite(nowMs)) return false;
+    const updatedMs = Date.parse(member.updatedAt);
+    return Number.isFinite(updatedMs) && nowMs - updatedMs > staleMs;
+  };
+  const hung = watchers.filter(isHungWorking);
+  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state) && !isHungWorking(member));
   if (working !== undefined) {
     return {
       stalled: false,
@@ -5669,6 +5706,20 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
     sinceSeq: Math.min(...citeSeqs),
     summary,
   });
+
+  // 0. hung (#344): no fresh working watcher, but stale-working ones exist.
+  if (hung.length > 0) {
+    const waitingOn = hung.map((member) => member.name);
+    const cites = hung
+      .map((member) => member.lastPostSeq)
+      .filter((seq): seq is number => seq !== null);
+    return finish(
+      "hung",
+      waitingOn,
+      cites.length > 0 ? cites : [headSeq],
+      `stalled (hung): ${waitingOn.join(", ")} marked working with stale registry receipts (no fresh update)`,
+    );
+  }
 
   // 1. chain: mutual latest-post addressing between two watchers.
   for (let i = 0; i < watchers.length; i += 1) {
@@ -5812,4 +5863,30 @@ export function setWorkflowTier(
     return next;
   });
   return stored === null ? null : { ...stored };
+}
+
+/**
+ * Set (or clear, with null/empty) the persisted run title in `run.json`
+ * (#334 — agy's swarm title property, returned by status). The title is
+ * queryable state, unlike a `[title]` board post. Validation: a set
+ * title must be a non-empty string within the goal byte cap; clearing
+ * deletes the key. The read-modify-write runs under the board lock via
+ * {@link mutateRunRecord}; corrupt/missing runs propagate load errors.
+ */
+export function setRunTitle(runDir: string, title: string | null, options?: StoreOptions): string | null {
+  if (title !== null && (typeof title !== "string" || title.trim() === "")) {
+    fail("invalid_input", "run title must be a non-empty string (or null to clear)");
+  }
+  if (title !== null && byteLength(title) > MAX_GOAL_BYTES) {
+    fail("invalid_input", `run title must be at most ${MAX_GOAL_BYTES} bytes`);
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  mutateRunRecord(dir, (record) => {
+    const next: RunRecord = { ...record };
+    if (title === null) delete next.title;
+    else next.title = title;
+    return next;
+  });
+  return title;
 }

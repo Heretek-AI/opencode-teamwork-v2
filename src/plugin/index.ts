@@ -123,7 +123,7 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -136,6 +136,7 @@ import {
   VIEW_STATES,
   addMember,
   appendBoardMessage,
+  assertModelAvailable,
   archiveChannel,
   bindMemberSession,
   boundedEcho,
@@ -160,6 +161,7 @@ import {
   removeMemberWorkspace,
   resolveRunDir,
   RunError,
+  setRunTitle,
   subscribeMember,
   unsubscribeMember,
   updateMember,
@@ -970,6 +972,17 @@ async function monitorQuotaScan(
             from: "monitor",
             text: `@${member.name} [error] session outcome=${boundedEcho(outcome)}`,
           });
+          // #344 producer: an error outcome writes the registry error
+          // state so later slices (and status) see a stalled watcher
+          // instead of a perpetually "working" one. Best-effort: a
+          // registry failure is recorded and retried next slice via the
+          // un-warned key only when the whole block did not land — here
+          // the board post landed, so a failed write is logged, not fatal.
+          try {
+            updateMember(runDir, member.name, { state: "error" });
+          } catch (updateError) {
+            failures.push(detailText(updateError));
+          }
           state.warnedQuota.add(errorKey);
         } catch (error) {
           failures.push(detailText(error));
@@ -978,6 +991,51 @@ async function monitorQuotaScan(
     }
   }
   void failures;
+}
+
+interface QuotaGateInput {
+  quotaRemaining?: number;
+  useCredits?: boolean;
+  creditsAvailable?: boolean;
+}
+
+/**
+ * Caller-supplied quota gate input (#337): the host exposes NO quota
+ * surface (GT §9/§11 BLOCKED), so the only honest remaining-allowance
+ * numbers are ones the caller (coordinator/operator) supplies itself.
+ * Absent = unknown/degraded, gate not applied — never a fabricated number.
+ */
+function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
+  const out: QuotaGateInput = {};
+  const remaining = record["quotaRemaining"];
+  if (remaining !== undefined) {
+    if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
+      throw new InputError(`quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
+    }
+    out.quotaRemaining = remaining;
+  }
+  for (const key of ["useCredits", "creditsAvailable"] as const) {
+    const value = record[key];
+    if (value !== undefined) {
+      if (typeof value !== "boolean") throw new InputError(`${key} must be a boolean: ${boundedEcho(value)}`);
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** Apply the caller-supplied quota gate via core `assertModelAvailable` (#337). */
+function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
+  if (gate.quotaRemaining === undefined) return;
+  try {
+    assertModelAvailable({
+      quotaRemaining: gate.quotaRemaining,
+      ...(gate.useCredits !== undefined ? { useCredits: gate.useCredits } : {}),
+      ...(gate.creditsAvailable !== undefined ? { creditsAvailable: gate.creditsAvailable } : {}),
+    });
+  } catch (error) {
+    throw new InputError(`${toolName} refused: ${detailText(error)} (host quota surface unavailable — remaining allowance is caller-supplied only, #337)`);
+  }
 }
 
 /** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
@@ -1035,6 +1093,48 @@ async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
  * (naming the effort and the available variants). No variant ids are ever
  * hardcoded — the roster is runtime-governed (GT §5).
  */
+/**
+ * Caller (coordinator) model at add-time (#330): the calling session's
+ * model via `session.get` (same extraction as workflow `inherit`), with
+ * the newest-assistant context-model fallback. Null when unresolvable
+ * (no caller sessionID, get unavailable/failing, no usable model) — the
+ * caller then falls back to the host default explicitly, never silently.
+ * `extractModelRef` is declared below (function hoisting).
+ */
+async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberModelRef | null> {
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) return null;
+  const getFn = hostFn(ctx, "session", "get");
+  if (getFn !== undefined) {
+    let ref: MemberModelRef | null = null;
+    try {
+      const raw = await getFn({ sessionID });
+      ref = extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
+    } catch {
+      ref = null;
+    }
+    if (ref !== null) return ref;
+  }
+  const contextFn = hostFn(ctx, "session", "context");
+  if (contextFn !== undefined) {
+    let rawContext: unknown;
+    try {
+      rawContext = await contextFn({ sessionID });
+    } catch {
+      rawContext = undefined;
+    }
+    if (Array.isArray(rawContext)) {
+      for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+        const message = rawContext[index];
+        if (!isRecord(message)) continue;
+        const ref = extractModelRef(safeGet(message, "model"));
+        if (ref !== null) return ref;
+      }
+    }
+  }
+  return null;
+}
+
 async function applyEffortVariant(
   ctx: unknown,
   base: MemberModelRef,
@@ -1159,6 +1259,43 @@ function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefine
   // #390: every call through this seam is deadline-bounded (see above).
   return async (arg?: unknown) =>
     withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, hostCallTimeoutMs(name));
+}
+
+/**
+ * Kill-path `session.wait` bound (#340 remainder of #390): the 600s agent
+ * *turn* bound is right for workflow `agent` waits but wrong after
+ * `interrupt` in `swarm_kill` — a hung wait there blocked workspace/session
+ * cleanup for up to 10 minutes. After a successful interrupt the host turn
+ * settles in well under a second (GT §9 spike), so the kill wait gets a
+ * short grace deadline instead: `TEAMWORK_KILL_WAIT_TIMEOUT_MS` (integer
+ * 1..600000) wins, then the operator `TEAMWORK_HOST_TIMEOUT_MS` override,
+ * then a 10s default. On timeout the caller records a `wait:` detail and
+ * proceeds to workspace/session removal regardless.
+ */
+const HOST_KILL_WAIT_TIMEOUT_MS = 10_000;
+
+function parseTimeoutEnvMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= HOST_WAIT_TIMEOUT_MS ? parsed : undefined;
+}
+
+function killWaitTimeoutMs(): number {
+  return (
+    parseTimeoutEnvMs(process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"]) ??
+    parseTimeoutEnvMs(process.env["TEAMWORK_HOST_TIMEOUT_MS"]) ??
+    HOST_KILL_WAIT_TIMEOUT_MS
+  );
+}
+
+/** `session.wait` deadline-bounded for kill/cleanup paths (#340), not agent turns. */
+function hostKillWaitFn(ctx: unknown): HostFn | undefined {
+  const owner = safeGet(ctx, "session");
+  const fn = safeGet(owner, "wait");
+  if (typeof fn !== "function") return undefined;
+  const callable = fn as (arg?: unknown) => unknown;
+  return async (arg?: unknown) =>
+    withHostTimeout(() => callable.call(owner, arg), "host session.wait (kill)", killWaitTimeoutMs());
 }
 
 function requireHostSessionFn(ctx: unknown, name: string): HostFn {
@@ -1533,6 +1670,20 @@ class WorkflowError extends Error {
   }
 }
 
+/**
+ * Script-visible `call_tool` permission denial (#346, agy
+ * `ToolError.denied=True`): typed so workflow status can distinguish a
+ * denial (skip-able policy decision) from a generic tool crash. Surfaced
+ * as `{name: "ToolDeniedError", denied: true, message}` in status.
+ */
+class ToolDeniedError extends WorkflowError {
+  readonly denied = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolDeniedError";
+  }
+}
+
 /** Script-visible budget breach thrown by `with_budget` (§3.4b). */
 class BudgetExceeded extends WorkflowError {
   constructor(message: string) {
@@ -1593,16 +1744,22 @@ interface BudgetState {
   deadlineMs?: number;
 }
 
-type WorkflowStatusValue = "running" | "completed" | "failed";
+type WorkflowStatusValue = "running" | "completed" | "failed" | "cancelled";
 
 interface WorkflowRecord {
   workflowId: string;
   status: WorkflowStatusValue;
+  /** Set by workflow_status cancel / plugin unload (#333): primitives refuse new work and settle keeps `cancelled`. */
+  cancelled: boolean;
+  /** Runtime captured at launch so cancel/unload can interrupt+clean up without the launching call (#333). */
+  runtime?: WorkflowRuntime;
   result?: unknown;
-  error?: { name: string; message: string };
+  error?: { name: string; message: string; denied?: boolean };
   logs: string[];
   phases: string[];
   workspaces: string[];
+  /** Ephemeral share/branch member names created by this workflow (#341), reaped on settle. */
+  ephemeralMembers: string[];
   sessions: Set<string>;
   createdSessions: Set<string>;
   /** Synchronous agent-creation reservations held between the cap check and session creation (parallel calls cannot both pass). */
@@ -1644,6 +1801,10 @@ function workflowStatusPayload(record: WorkflowRecord): Record<string, unknown> 
   };
   if (record.status === "completed") payload["result"] = record.result ?? null;
   if (record.status === "failed" && record.error !== undefined) payload["error"] = record.error;
+  if (record.status === "cancelled") {
+    payload["cancelled"] = true;
+    if (record.error !== undefined) payload["error"] = record.error;
+  }
   return payload;
 }
 
@@ -1877,7 +2038,8 @@ async function interruptSessionsBestEffort(
   sessionIDs: Iterable<string>,
 ): Promise<void> {
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
-  const waitFn = hostFn(rt.hostCtx, "session", "wait");
+  // #333/#340: cleanup waits use the short kill deadline, never the 600s agent-turn bound.
+  const waitFn = hostKillWaitFn(rt.hostCtx);
   for (const sessionID of sessionIDs) {
     if (interruptFn !== undefined) {
       try {
@@ -1900,21 +2062,110 @@ async function interruptInFlight(rt: WorkflowRuntime, record: WorkflowRecord): P
   await interruptSessionsBestEffort(rt, record, [...record.inFlight]);
 }
 
+/** Refuse new workflow work once cancellation was requested (#333). */
+function assertNotCancelled(record: WorkflowRecord): void {
+  if (record.cancelled) throw new WorkflowError("workflow cancelled");
+}
+
 /**
- * Workflow settle cleanup (§3.4b): interrupt anything still in flight,
- * then remove every tracked session best-effort (trajectories/results
- * were already extracted). Ephemeral share/branch members and their
- * workspaces deliberately remain (paths are in the result payload).
+ * Cancel a running workflow (#333): flag first (primitives refuse new
+ * work, settle keeps `cancelled` instead of completed/failed), then
+ * interrupt in-flight sessions so their waits settle; the run's own
+ * finally-cleanup removes sessions and reaps ephemeral workspaces.
+ * Returns false when the record had already settled.
+ */
+async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord): Promise<boolean> {
+  if (record.status !== "running") return false;
+  record.cancelled = true;
+  record.status = "cancelled";
+  record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+  // Interrupt-only (no follow-up wait): the in-flight agent's own wait
+  // settles from the interrupt on the host, and the run's finally-cleanup
+  // removes the sessions. Awaiting a second wait here could re-pend on
+  // the just-ended turn and stall the cancel call itself.
+  const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
+  if (interruptFn !== undefined) {
+    for (const sessionID of [...record.inFlight]) {
+      try {
+        await interruptFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cancel interrupt ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Plugin unload (#333): cancel every still-running workflow (interrupt
+ * first, synchronously flagging each record cancelled — session removal
+ * and workspace reaping follow in the run's finally-cleanup), then clear
+ * ALL process-local state so nothing leaks for the process life. Bound
+ * *swarm* member sessions are registry-backed (members.json) and survive
+ * a reload by design (a fresh process re-derives the denial set on first
+ * touch); ephemeral workflow members are reaped via cleanupWorkflow.
+ * Cleanup is fire-and-forget async because the host cleanup signature is
+ * synchronous (`(): string[]`); every host call is deadline-bounded.
+ */
+function cancelWorkflowsForUnload(): number {
+  let cancelled = 0;
+  for (const record of workflowRecords.values()) {
+    if (record.status !== "running" || record.runtime === undefined) continue;
+    cancelled += 1;
+    const rt = record.runtime;
+    void cancelWorkflowRecord(rt, record).catch((error: unknown) => {
+      record.logs.push(boundedEcho(`unload cancel failed: ${detailText(error)}`));
+    });
+  }
+  workflowRecords.clear();
+  boundMemberSessionIDs.clear();
+  workflowSessionDepths.clear();
+  monitorRunStates.clear();
+  completedSwarmAddKeys.clear();
+  return cancelled;
+}
+
+/**
+ * Workflow settle cleanup (§3.4b, #341): interrupt anything still in
+ * flight, remove every tracked session best-effort (trajectories/results
+ * were already extracted), then reap ephemeral share/branch workspaces
+ * (agy deletes them when the agent exits): remove the workspace dir, mark
+ * the ephemeral member killed, and drop its process-local bound/depth
+ * registrations. Explicit-path and inherit workspaces are never touched;
+ * the created paths stay in the result payload as history.
  */
 async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   await interruptInFlight(rt, record);
   const removeFn = hostFn(rt.hostCtx, "session", "remove");
-  if (removeFn === undefined) return;
-  for (const sessionID of [...record.sessions]) {
+  if (removeFn !== undefined) {
+    for (const sessionID of [...record.sessions]) {
+      try {
+        await removeFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+  }
+  if (record.ephemeralMembers.length === 0) return;
+  let runDir: string;
+  try {
+    runDir = wfRunDir(rt);
+  } catch (error) {
+    record.logs.push(boundedEcho(`cleanup ephemeral reaping skipped: ${detailText(error)}`));
+    return;
+  }
+  for (const memberName of [...record.ephemeralMembers]) {
     try {
-      await removeFn({ sessionID });
+      const before = getMember(runDir, memberName);
+      if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
+      const marked = markMemberKilled(runDir, memberName);
+      const sid = marked.sessionID ?? before.sessionID;
+      if (sid !== null) {
+        boundMemberSessionIDs.delete(sid);
+        workflowSessionDepths.delete(sid);
+      }
     } catch (error) {
-      record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+      record.logs.push(boundedEcho(`cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`));
     }
   }
 }
@@ -2265,6 +2516,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           parentMember: "coordinator",
           workspace: { mode: workspace },
         });
+        // Track for settle reaping (#341) even if workspace creation fails
+        // below (the member record itself must not be stranded live).
+        record.ephemeralMembers.push(memberName);
       } catch (error) {
         throw new WorkflowError(`agent workspace "${workspace}" addMember step failed for ${memberName}: ${detailText(error)}`);
       }
@@ -2290,6 +2544,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfAgent = async (promptArg: unknown, schemaArg?: unknown, optsArg?: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     let schemaRaw = schemaArg;
     let optsRaw = optsArg;
     // Two-arg convenience: agent(prompt, opts) when the second argument
@@ -2308,6 +2563,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     const opts = parseAgentOpts(optsRaw);
     const schema = parseWorkflowSchema(schemaRaw);
+    // #346 finish gate (agy parity): a schema is REQUIRED for every
+    // agent call — schema-less agents fail visibly BEFORE any session is
+    // created instead of succeeding on bare last-assistant text.
+    if (schema === undefined) {
+      throw new WorkflowError(
+        "agent finish gate: schema is required for every agent call (no finish without a schema; pass a JSON Schema so the reply is parsed and validated)",
+      );
+    }
     const reuseSession = opts.sessionID !== undefined;
     // Deadline/token discipline applies to reused sessions too; only the
     // creation cap is skipped for them (reuse creates nothing).
@@ -2407,6 +2670,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch (error) {
         throw new WorkflowError(`agent wait step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
       }
+      // #333: a cancel landing during the wait stops this agent here
+      // instead of proceeding to context/budget-complete on a dead run.
+      assertNotCancelled(record);
       // Token snapshot + terminal outcome from the same `get` when present.
       let outcome: string | null = null;
       const getFn = hostFn(rt.hostCtx, "session", "get");
@@ -2700,6 +2966,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfCallTool = async (nameArg: unknown, argsArg?: unknown): Promise<string> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (typeof nameArg !== "string" || nameArg.trim() === "") {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
@@ -2724,8 +2991,18 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // The registry path below is reached only when no usable host surface
     // exists at all. Host-path ERROR: text is a failure exactly like the
     // registry path (below), never a successful workflow value.
+    // #346 typed denial: teamwork tool bodies (and host permission
+    // errors) mark denials with "denied" text; anything else is a generic
+    // failure. Denied calls throw ToolDeniedError (denied:true).
+    const classifyToolFailure = (failureText: string): WorkflowError => {
+      const detail = boundedEcho(failureText);
+      return /denied/i.test(failureText)
+        ? new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`)
+        : new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+    };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
+    let hostText: string | undefined;
     if (typeof hostCall === "function") {
       let raw: unknown;
       try {
@@ -2743,13 +3020,19 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           ),
         );
       } catch (hostError) {
-        throw new WorkflowError(
-          `call_tool ${boundedEcho(name)} failed via host tool.call (not re-executed): ${detailText(hostError)}`,
-        );
+        // #398 no re-execution + #346 typed denial on the failure text.
+        const failureText = errorMessage(hostError);
+        throw /denied/i.test(failureText)
+          ? new ToolDeniedError(
+              `call_tool ${boundedEcho(name)} denied via host tool.call (not re-executed): ${detailText(hostError)}`,
+            )
+          : new WorkflowError(
+              `call_tool ${boundedEcho(name)} failed via host tool.call (not re-executed): ${detailText(hostError)}`,
+            );
       }
       const hostText = toolResultText(raw);
       if (hostText.startsWith("ERROR:")) {
-        throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(hostText))}`);
+        throw classifyToolFailure(hostText);
       }
       return hostText;
     }
@@ -2761,11 +3044,11 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     try {
       result = await runAtNestedDepth(() => executeFn(callArgs, rt.callCtx as ToolCallContext));
     } catch (error) {
-      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(error)}`);
+      throw classifyToolFailure(errorMessage(error));
     }
     const text = result.content.map((item) => item.text).join("\n");
     if (text.startsWith("ERROR:")) {
-      throw new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detailText(new Error(text))}`);
+      throw classifyToolFailure(text);
     }
     return text;
   };
@@ -2804,8 +3087,8 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  *   | { "phase": [expr] }
  *   | { "sleep": expr }
  *   | { "call": [nameExpr, argsExpr?] }
- *   | { "agent": { "prompt": expr, "schema"?: expr, "opts"?: expr } }
- *   | { "agentMany": { "items": expr, "prompt": expr, "schema"?: expr, "opts"?: expr, "mode"?: "parallel"|"pipeline" } }
+ *   | { "agent": { "prompt": expr, "schema": expr, "opts"?: expr } }
+ *   | { "agentMany": { "items": expr, "prompt": expr, "schema": expr, "opts"?: expr, "mode"?: "parallel"|"pipeline" } }
  *   | { "budget": { "limits": expr, "steps": [step, ...] } }
  *   | { "tokens_used": true }
  *   | { "trajectory": expr? }
@@ -2817,7 +3100,7 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  *   | { "$var": "<name>" }
  *   | { "$get": [expr, "key"] }
  *   | { "$template": "<string with {{expr}} holes>" } // grammar: {{ident}} or {{ident.key...}}
- *   | { "$agent": {prompt, schema?, opts?} } | { "$call": [name, args?] }
+ *   | { "$agent": {prompt, schema, opts?} } | { "$call": [name, args?] }
  *   | { "$tokens_used": true } | { "$trajectory": expr? }
  *   | { "$sleep": expr }
  * Every step's evaluated value is appended (bounded) to an internal trace;
@@ -2902,7 +3185,7 @@ async function runWorkflowSpec(
       }
       if (key === "$agent") {
         const call = expr["$agent"];
-        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema?, opts?}");
+        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
         const prompt = await evalExpr(call["prompt"]);
         const schema = "schema" in call ? await evalExpr(call["schema"]) : undefined;
         const opts = "opts" in call ? await evalExpr(call["opts"]) : undefined;
@@ -2926,6 +3209,7 @@ async function runWorkflowSpec(
   };
   const runStep = async (step: unknown): Promise<{ value: unknown; returned: boolean }> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (!isRecord(step)) throw new WorkflowError("workflow spec step must be an object");
     const keys = Object.keys(step);
     if (keys.length !== 1) throw new WorkflowError(`workflow spec step must have exactly one key, got ${keys.length}`);
@@ -2951,11 +3235,11 @@ async function runWorkflowSpec(
         return { value: await primitives.call_tool(name, callArgs), returned: false };
       }
       case "agent": {
-        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema?, opts?}");
+        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
         return { value: await evalExpr({ $agent: body }), returned: false };
       }
       case "agentMany": {
-        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema?, opts?, mode?}");
+        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         // #408: agentMany fan-out (parallel AND pipeline) is capped per
@@ -3826,7 +4110,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "board_wait",
     description:
-      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Narrator is denied; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
+      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the narrator/monitor dormant-revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) may park ONLY with mentionsOnly:false; empty/missing member yields ERROR content. Registered members first-touch-bind to this session (a different live session is refused).",
     input: {
       type: "object",
       properties: {
@@ -3845,6 +4129,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             'Optional home-channel scope (#318): only wake on posts homed in this channel ("*" or omitted = every channel). The timeout headSeq cursor still advances over the full snapshot.',
         },
+        mentionsOnly: {
+          type: "boolean",
+          description:
+            "Wake filter override (#321): false wakes on any post in subscribed channels (own posts excluded; required for the narrator watcher park and dormant-monitor revival), true forces mentions-only. Absent = registry-derived.",
+        },
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
@@ -3853,15 +4142,24 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel"]);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
-        // #238: the narrator is files-only (GT §4.1) — it may board_read
-        // and view_write, but must not wait on the board either. Denied
-        // before any binding or polling (hook Tier 2B mirrors this).
+        const mentionsOnlyInput = record["mentionsOnly"];
+        if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
+          throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
+        }
+        // #238/#321: the narrator is files-only (GT §4.1) — it never posts,
+        // but agy's narrator loop is an event-driven mentions_only:false
+        // watcher park. Restricted allow: narrator board_wait parks ONLY
+        // with mentionsOnly:false (read-only any-post wake); every other
+        // shape stays denied before binding/polling (hook mirrors this).
+        // SEAM: if the agents-roles one-shot narrator contract (#384, not
+        // in this branch) intends a strict no-park narrator, this gate is
+        // the single conflict point to reconcile at merge.
         const rawAgent = rawAgentValue(callCtx);
         if (typeof rawAgent === "string" && isNarratorAgentString(rawAgent)) {
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
@@ -3907,7 +4205,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             channelFilter !== undefined && channelFilter !== "*"
               ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
               : snapshot;
-          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
+          // #321: explicit mentionsOnly overrides the registry-derived
+          // filter (channels still derive from the member record).
+          const baseWakeOptions = wakeOptionsOfMember(current);
+          const effectiveWakeOptions =
+            mentionsOnlyInput === undefined
+              ? baseWakeOptions
+              : {
+                  mentionsOnly: mentionsOnlyInput,
+                  subscribedChannels: baseWakeOptions?.subscribedChannels ?? ["main"],
+                };
+          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, effectiveWakeOptions);
           if (messages.length > 0) {
             const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
             if (current !== null) {
@@ -4004,7 +4312,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or ctx.model.default() when model is omitted) and is passed to session.create + the registry declaration. Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq}]} where createdSeq is the brief post seq.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or, when model is omitted, the caller/coordinator session's model, else ctx.model.default()) and is passed to session.create + the registry declaration. When model is omitted entirely the member inherits the caller/coordinator session's model at add-time (#330, via session.get/context; host default only when unresolvable). Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq,model?}]} where createdSeq is the brief post seq and model is the resolved model when one was determined.",
     input: {
       type: "object",
       properties: {
@@ -4013,10 +4321,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
         model: modelSchema(),
-        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
+        effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
+        useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
+        creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
-        quotaRemaining: { type: "number", minimum: 0, description: "Operator-declared TOTAL token allowance for the member session (#383): monitor_wait posts `@member [quota]` when cumulative spend reaches it. Not host quota (no host surface exists)." },
         tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
@@ -4036,7 +4346,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork"]);
+        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
@@ -4084,6 +4394,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           }
           quotaRemaining = quotaRaw;
         }
+        // #337 quota gate: caller-supplied remaining allowance only,
+        // refused BEFORE fork resolution or any member/session creation.
+        assertQuotaGate(optionalQuotaGate(record), "swarm_add");
         const count = parseFanoutCount(record);
         const memberNames: string[] = [];
         for (let i = 1; i <= count; i += 1) {
@@ -4180,17 +4493,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
         // any member is created (a miss/conflict fails with zero side
         // effects, like the fork preflight above). With no explicit model
-        // the host default model is the base; with neither, effort is an
-        // ERROR (never silently dropped).
+        // the caller/coordinator model (#330) is the base, then the host
+        // default; with neither, effort is an ERROR (never silently dropped).
         let effectiveModelRef = modelRef;
+        // #330: omitted model inherits the coordinator/caller session's
+        // model at add-time (agy parity) — resolved once before the loop.
+        const inheritedModelRef = effectiveModelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
         if (effort !== undefined) {
-          const baseRef = modelRef ?? (await defaultModelRef(ctx));
+          const baseRef = modelRef ?? inheritedModelRef ?? (await defaultModelRef(ctx));
           if (baseRef === null) {
             throw new InputError(
               "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
             );
           }
           effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
+        } else if (inheritedModelRef !== null) {
+          effectiveModelRef = inheritedModelRef;
         }
         // #322/#377: the spawn gate + coordinator authorization above
         // already refused bound-member and non-coordinator callers, so
@@ -4255,6 +4573,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               role: existing.role,
               createdSeq: briefPost.seq,
               resumed: true,
+              ...(existing.model !== null ? { model: existing.model } : {}),
             });
             continue;
           }
@@ -4274,7 +4593,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             }
           }
           // Resume declaring an allowance: set it on the unbound record
-          // before bind (#383), mirroring the effort-model re-declare.
+          // before bind (#383), mirroring the model re-declare.
           if (existing !== null && quotaRemaining !== undefined) {
             try {
               updateMember(runDir, memberName, { quotaRemaining });
@@ -4284,14 +4603,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               );
             }
           }
-          // Resume with an effort-resolved model: re-declare it so the
-          // registry matches the session about to be created (#235).
-          if (existing !== null && effort !== undefined && effectiveModelRef !== undefined) {
+          // Resume with a resolved model (effort #235 or inherited #330):
+          // re-declare it so the registry matches the session about to be created.
+          if (existing !== null && effectiveModelRef !== undefined) {
             try {
               updateMember(runDir, memberName, { model: effectiveModelRef });
             } catch (error) {
               throw new InputError(
-                `swarm_add effort model update failed for member ${memberName}: ${detailText(error)}`,
+                `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
               );
             }
           }
@@ -4367,6 +4686,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             workspaceMode: workspace.mode,
             role: effectiveRole,
             createdSeq: briefMessage.seq,
+            // #330: resolved model (agy returns it on add) — absent only
+            // when no model was resolvable and the host default applies.
+            ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
           });
         }
         return jsonResult({ members: membersOut });
@@ -4376,7 +4698,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_status",
     description:
-      "Render swarm member status (Tier 3D1): one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels and receipts. Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
+      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -), declaredAllowance=<operator-declared TOTAL token allowance|unknown> quota=degraded (no host quota surface exists, #337 — the stored field is a declared total, never a remaining balance). Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
     input: {
       type: "object",
       properties: { runId: runIdSchema() },
@@ -4391,6 +4713,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const runId = requireRunId(record);
         const runDir = runDirFor(ctx, runId);
         const members = listMembers(runDir);
+        // #334 parity header inputs: persisted title + board head/authors.
+        const persistedTitle = loadRun(runDir).title;
+        const board = readBoard(runDir, 0);
+        const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+        const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
         const getFn = hostFn(ctx, "session", "get");
         let boundCount = 0;
         let killedCount = 0;
@@ -4409,19 +4736,31 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           let derivedState: string = member.state;
           if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
             derivedState = "working";
+          } else if (
+            member.state === "working" &&
+            parsedGet !== null &&
+            parsedGet.idle === true &&
+            parsedGet.busy !== true
+          ) {
+            // #344 producer (derived): registry says working but the host
+            // session is idle — the member stopped between turns.
+            derivedState = "stopped";
           }
-          const modelText = member.model?.id ?? parsedGet?.modelID ?? "inherit";
+          const modelText = member.model?.id ?? parsedGet?.modelID ?? "unknown";
           const workspaceText = member.workspace.path ?? member.workspace.mode;
           const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
           const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
           const sessionText = member.sessionID === null ? "unbound" : "bound";
           const tokensText =
             parsedGet !== null && parsedGet.tokensTotal !== null ? String(parsedGet.tokensTotal) : "unknown";
+          const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
+          const lastPostTime = hasPost ? member.updatedAt : "-";
           lines.push(
-            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText}`,
+            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded`,
           );
         }
-        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount}`;
+        const boardPath = join(runDir, "board.jsonl");
+        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? persistedTitle : "-"}`;
         return textResult([header, ...lines].join("\n"));
       }),
   });
@@ -4429,7 +4768,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_kill",
     description:
-      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle, remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle (kill-specific deadline, default 10s, TEAMWORK_KILL_WAIT_TIMEOUT_MS / TEAMWORK_HOST_TIMEOUT_MS override — a hung wait times out into a detail and cleanup still proceeds, #340), remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
     input: {
       type: "object",
       properties: {
@@ -4532,7 +4871,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                   details.push(`${prefix}interrupt: ${detailText(error)}`);
                 }
               }
-              const waitFn = hostFn(ctx, "session", "wait");
+              const waitFn = hostKillWaitFn(ctx);
               if (waitFn === undefined) {
                 details.push(`${prefix}wait: host session API unavailable`);
               } else {
@@ -4602,7 +4941,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
                 resumeDetails.push(`interrupt: ${detailText(error)}`);
               }
             }
-            const waitFn = hostFn(ctx, "session", "wait");
+            const waitFn = hostKillWaitFn(ctx);
             if (waitFn === undefined) {
               resumeDetails.push("wait: host session API unavailable");
             } else {
@@ -4695,7 +5034,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               details.push(`interrupt: ${detailText(error)}`);
             }
           }
-          const waitFn = hostFn(ctx, "session", "wait");
+          const waitFn = hostKillWaitFn(ctx);
           if (waitFn === undefined) {
             details.push("wait: host session API unavailable");
           } else {
@@ -4830,6 +5169,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         name: memberSchema("Target member (default: caller-bound member, else coordinator self)."),
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant; with no model, resolves against the target's declared model (else ctx.model.default() for coordinator self) (#235)." },
+        quotaRemaining: { type: "number", minimum: 0, description: "Caller-REPORTED remaining allowance for the switch target (#337 degraded gate): 0 refuses unless useCredits/creditsAvailable. Omit when unknown — no host quota surface exists." },
+        useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
+        creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
       },
       required: ["runId"],
       additionalProperties: false,
@@ -4838,11 +5180,13 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "model", "effort"]);
+        assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const effort = optionalEffort(record);
         const explicitRef = record["model"] === undefined ? undefined : validateModelRef(record["model"]);
         if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
+        // #337 quota gate (caller-supplied only) before any switch/read.
+        assertQuotaGate(optionalQuotaGate(record), "swarm_model");
         const nameOpt = optionalString(record, "name");
         if (nameOpt !== undefined && nameOpt.trim() === "") {
           throw new InputError("name must be a non-empty string");
@@ -4953,7 +5297,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_models",
     description:
-      "List host models live (Tier 3D1, §Q6): one line per model `providerID/id variants=… quota_remaining=unknown quota_resets=unknown`, plus a `default:` line. No model ids are hardcoded and no quota numbers are fabricated (no host quota surface exists).",
+      "List host models live (Tier 3D1, §Q6/#337): one line per model `providerID/id variants=… quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`, plus a `default:` line. Quota is an honestly DECLARED degraded port (GT §11): the host exposes no quota surface, so remaining/reset are never numbers fabricated here; operator allowances live on members (declaredAllowance in swarm_status) and caller-supplied remaining can gate swarm_add/swarm_model. No model ids are hardcoded.",
     input: {
       type: "object",
       properties: {},
@@ -4997,7 +5341,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
               }
             }
           }
-          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown quota_resets=unknown`;
+          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
         };
         const lines: string[] = [];
         for (const entry of entries) {
@@ -5034,7 +5378,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "swarm_title",
     description:
-      "Set the run title as a board post from coordinator with text `[title] <title>` (Tier 3D1); returns JSON {seq}. Coordinator agent only. No run.json field is mutated (honest board-post port of agy's UI title).",
+      "Set the run title (Tier 3D1/#334): persists it to run.json (queryable via swarm_status/CLI status, agy title property) AND posts `[title] <title>` as coordinator; returns JSON {seq, title, open_board}. Coordinator agent only.",
     input: {
       type: "object",
       properties: {
@@ -5057,8 +5401,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             `swarm_title denied: coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
           );
         }
-        const message = appendBoardMessage(runDirFor(ctx, runId), { from: "coordinator", text: `[title] ${title}` });
-        return jsonResult({ seq: message.seq });
+        const runDir = runDirFor(ctx, runId);
+        // #334: persist first (fails closed on a corrupt run) so the title
+        // is queryable state; the [title] post remains for board readers.
+        setRunTitle(runDir, title);
+        const message = appendBoardMessage(runDir, { from: "coordinator", text: `[title] ${title}` });
+        return jsonResult({ seq: message.seq, title, open_board: join(runDir, "board.jsonl") });
       }),
   });
 
@@ -5186,7 +5534,8 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           const members = withSynthesizedCoordinator(loadMembers(runDir).members, board);
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
-          const report = detectStall({ members, board, doneSeq });
+          // #344: pass now so stale-working (hung) members stop masking stalls.
+          const report = detectStall({ members, board, doneSeq }, { now: new Date().toISOString() });
           lastReport = report;
           const hasLiveNonMonitor = members.some(
             (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
@@ -5282,11 +5631,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (Date.now() >= callDeadline) {
             // Fresh report for the timeout return (no extra tick, no alert past the deadline).
             const freshBoard = readBoard(runDir, 0);
-            const freshReport = detectStall({
-              members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
-              board: freshBoard,
-              doneSeq: monitorDoneSeq(freshBoard),
-            });
+            const freshReport = detectStall(
+              {
+                members: withSynthesizedCoordinator(loadMembers(runDir).members, freshBoard),
+                board: freshBoard,
+                doneSeq: monitorDoneSeq(freshBoard),
+              },
+              { now: new Date().toISOString() },
+            );
             return jsonResult({ outcome: "timeout", report: freshReport });
           }
           // Slice elapsed or inputs changed: evaluate the next slice.
@@ -5297,7 +5649,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -5394,9 +5746,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const record: WorkflowRecord = {
           workflowId,
           status: "running",
+          cancelled: false,
           logs: [],
           phases: [],
           workspaces: [],
+          ephemeralMembers: [],
           sessions: new Set(),
           createdSessions: new Set(),
           reservedSessions: 0,
@@ -5439,6 +5793,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runId !== undefined ? { runId } : {}),
           ...(runDir !== undefined ? { runDir } : {}),
         };
+        record.runtime = rt;
         const argsValue = recordIn["args"];
         // #329: this workflow's own execution runs under its effective
         // depth so nested spawn gates (assertSpawnAllowed) and any
@@ -5452,14 +5807,20 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
             } catch (serializeError) {
               throw new WorkflowError(`workflow result is not JSON-serializable: ${detailText(serializeError)}`);
             }
-            record.status = "completed";
-            record.result = finalResult;
+            // #333: a cancel that landed mid-run wins over completion.
+            if (!record.cancelled) {
+              record.status = "completed";
+              record.result = finalResult;
+            }
           } catch (error) {
-            record.status = "failed";
-            record.error = {
-              name: safeErrorName(error),
-              message: boundedEcho(errorMessage(error)),
-            };
+            if (!record.cancelled) {
+              record.status = "failed";
+              record.error = {
+                name: safeErrorName(error),
+                message: boundedEcho(errorMessage(error)),
+                ...(error instanceof ToolDeniedError ? { denied: true } : {}),
+              };
+            }
           } finally {
             try {
               await cleanupWorkflow(rt, record);
@@ -5494,11 +5855,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_status",
     description:
-      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed, result?, error?, phases, logs (last 100), workspaces, sessions}. Records are process-local: status is lost on plugin unload/host restart; an unknown workflowId returns ERROR: content.",
+      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed|cancelled, result?, error?, phases, logs (last 100), workspaces, sessions}. Pass cancel:true to cancel a running workflow (#333): flags it cancelled, interrupts in-flight sessions (settle cleanup removes them), and returns the payload with cancelled:true (false when it had already settled). Records are process-local: status is lost on plugin unload/host restart (unload cancels in-flight workflows first, #333); an unknown workflowId returns ERROR: content.",
     input: {
       type: "object",
       properties: {
         workflowId: { type: "string", minLength: 1, description: "Workflow id returned by teamwork_workflow_run." },
+        cancel: { type: "boolean", description: "Cancel the workflow if still running (#333): interrupt in-flight sessions and settle as cancelled. Idempotent on settled records." },
       },
       required: ["workflowId"],
       additionalProperties: false,
@@ -5507,13 +5869,23 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input) =>
       guard(async () => {
         const recordIn = requireInputObject(input);
-        assertAllowedKeys(recordIn, ["workflowId"]);
+        assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
         const workflowId = requireNonEmptyString(recordIn, "workflowId");
+        const cancel = recordIn["cancel"];
+        if (cancel !== undefined && typeof cancel !== "boolean") {
+          throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
+        }
         const record = workflowRecords.get(workflowId);
         if (record === undefined) {
           throw new InputError(
             `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
           );
+        }
+        if (cancel === true) {
+          const didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
+          const payload = workflowStatusPayload(record);
+          payload["cancelled"] = didCancel;
+          return jsonResult(payload);
         }
         return jsonResult(workflowStatusPayload(record));
       }),
@@ -5622,9 +5994,12 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       const toolName = toolNameOf(event);
       const agent = agentOf(event);
       const display = boundedEcho(agent === "" ? "<unknown>" : agent);
-      // #238: narrator is files-only (GT §4.1) — deny board_post/board_wait
-      // in the hook as well as in the tool bodies, because custom-tool
-      // actions may not be permission-checked by the host. All other
+      // #238/#384: narrator is files-only (GT §4.1) — deny board_post and
+      // board_wait in the hook as well as in the tool bodies, because
+      // custom-tool actions may not be permission-checked by the host.
+      // Narrator lifecycle is one-shot-per-dispatch with coordinator-driven
+      // refresh (#384); the mentionsOnly:false any-post park (#321) is the
+      // dormant monitor's revival mechanism, not the narrator's. All other
       // agents keep their existing rules (no general role table here).
       if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
         markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
@@ -5975,7 +6350,11 @@ const plugin = {
             );
           }
         }
+        const cancelledOnUnload = cancelWorkflowsForUnload();
         notes.push("cleanup: plugin unloaded");
+        if (cancelledOnUnload > 0) {
+          notes.push(`cleanup: cancelled ${cancelledOnUnload} running workflow(s) on unload (#333)`);
+        }
         return [...notes];
       },
       { hooks },

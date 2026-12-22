@@ -58,13 +58,16 @@ optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below); `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`. Your own member identity is your exact member name
-from the dispatch — the `[teamwork brief]` block's `memberName:` value,
-or the exact `@name` addressing you: `monitor` for a singleton spawn,
-`monitor-1` under fan-out. Use that exact string as `from` on every
-manual `teamwork_board_post` and as `member` on
+`member`, `sinceSeq`, optional `timeoutMs` and `mentionsOnly` (false =
+wake on any post — your dormant-revival park, #321). Your own member
+identity is your exact member name from the dispatch — the
+`[teamwork brief]` block's `memberName:` value, or the exact `@name`
+addressing you: `monitor` for a singleton spawn, `monitor-1` under
+fan-out. Use that exact string as `from` on every manual
+`teamwork_board_post` and as `member` on
 `teamwork_board_wait`/member-filtered `teamwork_board_read` (the
-`monitor_wait` tool's own stall/quota posts still author as `monitor`). The `runId` is
+`monitor_wait` tool's own stall/quota posts still author as `monitor`).
+The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 your dispatch — you do not create the run.
 
@@ -100,15 +103,22 @@ your dispatch — you do not create the run.
   `@<member> [error] session outcome=…` when its host session outcome
   contains an error. You neither author nor relay those.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
-  and report the reason once if asked: the coordinator posted a structured
+  in `teamwork_monitor_wait`: the coordinator posted a structured
   done — `from="coordinator"` with `kind:"done"` at the board head (job
   finished; a worker/verifier structured done, or a text-only `[done]`
   post, does not count), no live non-monitor members remain (nothing left
   to watch), or 5 quiet ticks with the board head unmoved. Dormant is not
-  failure. You resume when the coordinator prompts your bound session with
-  `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`) —
-  a board post alone does not wake a dormant (unparked) monitor session.
-  A fresh monitor is spawned under a fresh name only when your bound
+  failure. For `done`/`no-live-members`, report the reason once if asked
+  and stop (terminal). For `quiet-ticks`, do not go blind: park in
+  `teamwork_board_wait` with your exact member name as `member`,
+  `mentionsOnly: false`, and `sinceSeq` at the current board head — ANY
+  new post wakes you (#321 revival park), then re-enter
+  `teamwork_monitor_wait`. On a `timeout` from that park, re-park with
+  the returned `headSeq` — a board post alone does not wake a dormant
+  (unparked) monitor session: if you ever exit without parking, you
+  resume when the coordinator prompts your bound session with
+  `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`),
+  and a fresh monitor is spawned under a fresh name only when your bound
   session is gone (killed/unbound).
 - A single `working` member clears the stall; the alert counter resets
   with the picture.

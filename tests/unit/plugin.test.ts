@@ -19,6 +19,7 @@ import {
   createRun,
   getMember,
   listMembers,
+  loadRun,
   markMemberKilled,
   readBoard,
   updateMember,
@@ -2478,6 +2479,53 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
     expect(denied).toContain("board_wait denied");
     expect(denied).toContain("narrator");
   });
+
+  test("#321 mentionsOnly:false any-post park for members (dormant-monitor revival); narrator park denied (#384 one-shot contract); defaults unchanged", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue321-park" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief task" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "plain update, no mentions" });
+    const wait = toolByName(tools, "board_wait").execute;
+
+    // Seam (#321 x #384): the narrator-park leg is superseded by #384's
+    // one-shot narrator contract (coordinator-driven refresh, no park) —
+    // every narrator board_wait shape is denied in the tool body. The
+    // mentionsOnly:false any-post park itself ships for members below
+    // (the dormant-monitor revival mechanism).
+    for (const extra of [{ mentionsOnly: false }, {}]) {
+      const denied = expectError(
+        await wait(
+          { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0, ...extra },
+          { agent: "narrator", sessionID: "ses_321_narr" },
+        ),
+      );
+      expect(denied).toContain("board_wait denied");
+    }
+
+    // Member default (mentionsOnly from registry=true): unmentioned post does not wake.
+    const aliceCtx = { agent: "worker", sessionID: "ses_321_alice" };
+    const defaulted = parseJsonText(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0 }, aliceCtx),
+    ) as { outcome: string; messages: unknown[] };
+    expect(defaulted.outcome).toBe("timeout");
+    expect(defaulted.messages).toEqual([]);
+
+    // mentionsOnly:false: the same unmentioned post wakes (dormant-monitor revival park).
+    const anyPost = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: false },
+        aliceCtx,
+      ),
+    ) as { outcome: string; messages: Array<{ seq: number }> };
+    expect(anyPost.outcome).toBe("wake");
+    expect(anyPost.messages.map((m) => m.seq)).toEqual([2]);
+
+    // Non-boolean mentionsOnly is an input ERROR, never silently ignored.
+    expectError(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: "no" }, aliceCtx),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2804,7 +2852,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
         toolByName(captured.tools, "workflow_run").execute(
           {
             description: "hung-prompt-wf",
-            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task" } }] }),
+            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task", schema: { type: "object" } } }] }),
           },
           coordCtx,
         ),
@@ -2880,6 +2928,38 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       sessionApi["wait"] = origWait;
       if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
       else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#340 hung wait on swarm_kill: kill-specific wait bound settles promptly without the 600s agent-turn bound", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue340-kill-wait" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origWait = sessionApi["wait"] as (arg?: unknown) => Promise<unknown>;
+    const previousHostTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    const previousKillTimeout = process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+    delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = "150";
+    try {
+      sessionApi["wait"] = () => new Promise<unknown>(() => {});
+      const racedKill = await Promise.race([
+        toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(racedKill).not.toBe("STILL_PENDING");
+      const killed = parseJsonText(racedKill as ToolResult) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(String(killed["detail"] ?? "")).toContain("timed out");
+      expect(captured.host.removedSessions.has(alphaSession)).toBe(true);
+      expect(getMember(handle.runDir, "alpha").state).toBe("killed");
+    } finally {
+      sessionApi["wait"] = origWait;
+      if (previousHostTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousHostTimeout;
+      if (previousKillTimeout === undefined) delete process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+      else process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = previousKillTimeout;
     }
   });
 
@@ -3340,7 +3420,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(busy).toContain("is busy; wait for it to stop");
-    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+    // #330: alpha inherited the coordinator session's model at add-time
+    // (fake get() default host-model); the refused switch changed nothing.
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "host-model", providerID: "hostprov" });
 
     captured.host.getBusy.delete(alphaSession);
     const switched = parseJsonText(
@@ -3398,6 +3480,8 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const handle = createRun(projectDir, { goal: "issue378-model-gate" });
     const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
     const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const alphaModelBefore = getMember(handle.runDir, "alpha").model;
+    const betaModelBefore = getMember(handle.runDir, "beta").model;
     const alphaSession = String(alpha?.["sessionID"] ?? "");
     const betaSession = String(beta?.["sessionID"] ?? "");
     const modelTool = toolByName(captured.tools, "swarm_model").execute;
@@ -3424,8 +3508,11 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       expect(denied).toContain("swarm_model denied");
     }
     expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
-    expect(getMember(handle.runDir, "alpha").model).toBeNull();
-    expect(getMember(handle.runDir, "beta").model).toBeNull();
+    // Seam (#378 x #330): members may now carry the inherited coordinator
+    // model from creation; the invariant is that denied switches changed
+    // nothing (compare against the pre-switch registry state).
+    expect(getMember(handle.runDir, "alpha").model).toEqual(alphaModelBefore);
+    expect(getMember(handle.runDir, "beta").model).toEqual(betaModelBefore);
 
     // Positive control: the coordinator switch still lands on both the
     // live bound session and the registry.
@@ -3438,13 +3525,72 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(alphaSession).not.toBe("");
   });
 
+  test("#337 quota is honestly degraded: swarm_models declares no-host-surface (never a fake number); status names the declared allowance as a total", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-degraded" });
+    addMember(handle.runDir, { name: "alpha", quotaRemaining: 5000 });
+    const text = resultText(await toolByName(captured.tools, "swarm_models").execute({}));
+    const modelLines = text.split("\n").filter((line) => !line.startsWith("default:"));
+    expect(modelLines.length).toBeGreaterThan(0);
+    for (const line of modelLines) {
+      expect(line).toContain("quota_remaining=unknown(degraded:no-host-quota-surface)");
+      expect(line).not.toMatch(/quota_remaining=\d/);
+      expect(line).not.toMatch(/quota_resets=\d/);
+    }
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx),
+    );
+    const alphaLine = status.split("\n").find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("declaredAllowance=5000");
+    expect(alphaLine).toContain("quota=degraded");
+    expect(alphaLine).not.toContain("quotaRemaining=");
+  });
+
+  test("#337 caller-supplied quota gate: swarm_add/swarm_model refuse exhausted (assertModelAvailable wired), credits permit", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    const exhausted = expectError(
+      await add({ runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0 }, coordCtx),
+    );
+    expect(exhausted).toContain("quota exhausted");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "alpha")).toThrow();
+
+    const credited = await add(
+      { runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0, useCredits: true },
+      coordCtx,
+    );
+    expect(resultText(credited).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").sessionID).not.toBeNull();
+
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const beforeModel = getMember(handle.runDir, "alpha").model;
+    const refused = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 0 },
+        coordCtx,
+      ),
+    );
+    expect(refused).toContain("quota exhausted");
+    expect(getMember(handle.runDir, "alpha").model).toEqual(beforeModel);
+    const permitted = await modelTool(
+      { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 10 },
+      coordCtx,
+    );
+    expect(resultText(permitted).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2" });
+  });
+
   test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
     const captured = swarmSetup();
     const models = toolByName(captured.tools, "swarm_models").execute;
     const text = resultText(await models({}));
     const lines = text.split("\n");
-    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown quota_resets=unknown");
-    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown quota_resets=unknown");
+    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
+    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(lines.at(-1)).toBe("default: magpie/group/muse-x");
 
     captured.host.listResult = [
@@ -3452,7 +3598,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     ];
     captured.host.defaultResult = { id: "bare-1", providerID: "bareprov" };
     const bare = resultText(await models({})).split("\n");
-    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown quota_resets=unknown");
+    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(bare.at(-1)).toBe("default: bareprov/bare-1");
     expectError(await models({ bogus: 1 }));
   });
@@ -3471,6 +3617,80 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(ok["seq"]).toBe(1);
     const board = readBoard(handle.runDir, 0);
     expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("#330 swarm_add with omitted model inherits the coordinator's model at add-time (create + registry + result); effort bases on it too", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue330-inherit" });
+    // Coordinator runs a non-default model (fake get() honors a seeded session model).
+    captured.host.sessions.set("ses_3d1_coord_root", {
+      id: "ses_3d1_coord_root",
+      model: { id: "coord-model", providerID: "coordprov" },
+    });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(alphaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(alpha?.["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+
+    // Effort without an explicit model bases on the coordinator's model, not host default.
+    captured.host.listResult = {
+      data: [{ id: "coord-model", providerID: "coordprov", variants: [{ id: "low" }] }],
+    };
+    captured.host.defaultResult = { data: { id: "host-default", providerID: "hostprov" } };
+    const gammaResult = await toolByName(captured.tools, "swarm_add").execute(
+      { runId: handle.runId, name: "gamma", brief: "gamma brief", effort: "low" },
+      coordCtx,
+    );
+    expect(resultText(gammaResult).startsWith("ERROR:")).toBe(false);
+    const gammaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(gammaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov", variant: "low" });
+    expect(getMember(handle.runDir, "gamma").model).toEqual({
+      id: "coord-model",
+      providerID: "coordprov",
+      variant: "low",
+    });
+
+    // Status never renders the masking literal "inherit" for an unknown model.
+    addMember(handle.runDir, { name: "delta" });
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const deltaLine = text.split("\n").find((line) => line.startsWith("delta ")) ?? "";
+    expect(deltaLine).toContain("model=unknown");
+    expect(deltaLine).not.toContain("model=inherit");
+  });
+
+  test("#334 swarm_title persists to run.json; swarm_status shows title/head/open_board + per-member killed/last_post_time", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-title334" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const titleTool = toolByName(captured.tools, "swarm_title").execute;
+
+    const ok = parseJsonText(
+      await titleTool({ runId: handle.runId, title: "Hello Run" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(ok["title"]).toBe("Hello Run");
+    expect(ok["open_board"]).toBe(join(handle.runDir, "board.jsonl"));
+    // Persisted, queryable state — not just the ephemeral [title] post.
+    expect(loadRun(handle.runDir).title).toBe("Hello Run");
+    expect(readBoard(handle.runDir, 0).some((m) => m.text === "[title] Hello Run")).toBe(true);
+
+    await toolByName(captured.tools, "board_post").execute(
+      { runId: handle.runId, from: "alpha", text: "@coordinator hello from alpha" },
+      { agent: "worker", sessionID: alphaSession },
+    );
+
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const lines = text.split("\n");
+    expect(lines[0]).toContain("title=Hello Run");
+    expect(lines[0]).toContain("head=3");
+    expect(lines[0]).toContain("tail_from_seq=0");
+    expect(lines[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    const alphaLine = lines.find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("killed=false");
+    expect(alphaLine).toContain(`last_post_time=${getMember(handle.runDir, "alpha").updatedAt}`);
+    const coordLine = lines.find((line) => line.startsWith("coordinator ")) ?? "";
+    expect(coordLine).toContain("killed=false");
   });
 
   test("swarm_channel: coordinator ops, member self-only subscribe, list with archived flags", async () => {
@@ -3719,10 +3939,10 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
 
   test("#322 workflow-created sessions carry spawn depth: depth-2 child cannot spawn depth-3", async () => {
     const captured = swarmSetup();
-    captured.host.assistantForPrompt = () => "child-ok";
+    captured.host.assistantForPrompt = () => '"child-ok"';
     const handle = createRun(projectDir, { goal: "issue322-depth" });
     const wf = toolByName(captured.tools, "workflow_run").execute;
-    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task" } }] });
+    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task", schema: { type: "string" } } }] });
     const runFrom = async (ctx: Record<string, unknown>): Promise<Record<string, unknown>> =>
       parseJsonText(await wf({ description: "depth-wf", script, runId: handle.runId }, ctx)) as Record<string, unknown>;
 
@@ -4129,14 +4349,16 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: workflowTiers map hit, missing tier is loud, tier without runId refused, ref passes through", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "plain-text-reply";
+    captured.host.assistantForPrompt = () => '"plain-text-reply"';
     const handle = createRun(projectDir, { goal: "tier3d2-tiers" });
     setRunTiers(handle.runDir, { flash: { id: "tier-m", providerID: "tier-p", variant: "low" } });
 
     const hit = await runWorkflow(captured, {
       description: "tier-hit",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tierhit", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tierhit", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(hit["status"]).toBe("completed");
     expect(hit["result"]).toBe("plain-text-reply");
@@ -4146,7 +4368,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const missing = await runWorkflow(captured, {
       description: "tier-missing",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiermissing", opts: { model: "pro" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiermissing", schema: { type: "string" }, opts: { model: "pro" } } }],
+      }),
     });
     expect(missing["status"]).toBe("failed");
     expect(errorOf(missing).message).toContain("pro");
@@ -4154,7 +4378,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const noRun = await runWorkflow(captured, {
       description: "tier-norun",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiernorun", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiernorun", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(noRun["status"]).toBe("failed");
     expect(errorOf(noRun).message).toContain("requires runId");
@@ -4162,7 +4388,15 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const refThrough = await runWorkflow(captured, {
       description: "tier-ref",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "tierref", opts: { model: { id: "m1", providerID: "p1", variant: "high" } } } }],
+        steps: [
+          {
+            agent: {
+              prompt: "tierref",
+              schema: { type: "string" },
+              opts: { model: { id: "m1", providerID: "p1", variant: "high" } },
+            },
+          },
+        ],
       }),
     });
     expect(refThrough["status"]).toBe("completed");
@@ -4172,10 +4406,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit without a caller sessionID fails loudly; two-arg agent(prompt, opts) works", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? '"twoarg-text"' : undefined);
     const inheritFail = await runWorkflow(
       captured,
-      { description: "inherit-fail", script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit" } }] }) },
+      {
+        description: "inherit-fail",
+        script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit", schema: { type: "string" } } }] }),
+      },
       {},
     );
     expect(inheritFail["status"]).toBe("failed");
@@ -4184,7 +4421,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const twoArg = await runWorkflow(captured, {
       description: "two-arg",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "twoarg", opts: { model: { id: "m9", providerID: "p9" } } } }],
+        steps: [
+          { agent: { prompt: "twoarg", schema: { type: "string" }, opts: { model: { id: "m9", providerID: "p9" } } } },
+        ],
       }),
     });
     expect(twoArg["status"]).toBe("completed");
@@ -4195,12 +4434,12 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit accepts the live-host string caller model and the context-model fallback", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "inherit-text";
+    captured.host.assistantForPrompt = () => '"inherit-text"';
     // Live shape (R1 probe): caller get().model is "provider/model/path".
     captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
     const stringForm = await runWorkflow(captured, {
       description: "inherit-string",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr", schema: { type: "string" } } }] }),
     });
     expect(stringForm["status"]).toBe("completed");
     let creates = hostCreateArgs(captured);
@@ -4214,7 +4453,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     ]);
     const contextForm = await runWorkflow(captured, {
       description: "inherit-context",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx", schema: { type: "string" } } }] }),
     });
     expect(contextForm["status"]).toBe("completed");
     creates = hostCreateArgs(captured);
@@ -4380,11 +4619,12 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("#408 default total agent cap: a workflow cannot mint unbounded sessions across steps", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "ok-child";
+    captured.host.assistantForPrompt = () => '"ok-child"';
     const step = {
       agentMany: {
         items: Array.from({ length: 16 }, (_, i) => i),
         prompt: { $template: "hi {{item}}" },
+        schema: { type: "string" },
         opts: { model: { id: "m", providerID: "p" } },
       },
     };
@@ -4709,7 +4949,10 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       errorTextCtx,
     );
     expect(viaErrorText["status"]).toBe("failed");
-    expect(errorOf(viaErrorText).name).toBe("WorkflowError");
+    // Seam (#398 x #346): denied-text host ERROR: surfaces as the typed
+    // denial (ToolDeniedError, denied:true), not a generic WorkflowError.
+    expect(errorOf(viaErrorText).name).toBe("ToolDeniedError");
+    expect((errorOf(viaErrorText) as Record<string, unknown>)["denied"]).toBe(true);
     expect(errorOf(viaErrorText).message).toContain("ERROR: denied-host");
 
     const unknown = await runWorkflow(captured, {
@@ -4723,8 +4966,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("#329 call_tool workflow_run recursion is depth-bounded: depth-1 nesting works, depth-2 denied before any session", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "child-ok";
-    const leaf = JSON.stringify({ steps: [{ agent: { prompt: "leaf task" } }] });
+    captured.host.assistantForPrompt = () => '"child-ok"';
+    // Seam (#329 x #346): agent steps require a schema (finish gate).
+    const leaf = JSON.stringify({ steps: [{ agent: { prompt: "leaf task", schema: { type: "string" } } }] });
 
     // Positive leg: one level of workflow_run nesting (outer depth 0 ->
     // inner depth 1) runs its agent step within the depth budget.
@@ -4915,6 +5159,155 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
   });
 
+  test("#346 agent without schema fails the workflow visibly (finish gate requires schema, agy parity)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "plain text reply";
+    const noSchema = await runWorkflow(captured, {
+      description: "no-schema-agent",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "noschema task" } }] }),
+    });
+    expect(noSchema["status"]).toBe("failed");
+    expect(errorOf(noSchema).name).toBe("WorkflowError");
+    expect(errorOf(noSchema).message).toContain("finish gate");
+    expect(errorOf(noSchema).message).toContain("schema");
+    // No session was created for a schema-less agent either.
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+
+    const manyNoSchema = await runWorkflow(captured, {
+      description: "no-schema-many",
+      script: JSON.stringify({
+        steps: [{ agentMany: { items: ["x"], prompt: { $template: "{{item}}" } } }],
+      }),
+    });
+    expect(manyNoSchema["status"]).toBe("failed");
+    expect(errorOf(manyNoSchema).message).toContain("schema");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#346 call_tool denial is typed denied:true; generic tool failure is not", async () => {
+    const captured = wfSetup();
+    const handle = createRun(projectDir, { goal: "issue346-denied" });
+    const generalCtx = { agent: "general", sessionID: "ses_wfcaller" };
+    const denied = await runWorkflow(
+      captured,
+      {
+        description: "denied-call",
+        script: JSON.stringify({
+          steps: [
+            {
+              call: [
+                "plan_write",
+                {
+                  runId: handle.runId,
+                  plan: {
+                    goal: { title: "one two three four", line: "goal line" },
+                    threads: [{ id: "t1", title: "thread", goal: "g", tasks: [] }],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      },
+      generalCtx,
+    );
+    expect(denied["status"]).toBe("failed");
+    const deniedError = denied["error"] as { name: string; message: string; denied?: boolean };
+    expect(deniedError.name).toBe("ToolDeniedError");
+    expect(deniedError.denied).toBe(true);
+    expect(deniedError.message).toContain("denied");
+
+    const generic = await runWorkflow(
+      captured,
+      {
+        description: "generic-call-failure",
+        script: JSON.stringify({ steps: [{ call: ["board_read", { runId: "run-404040" }] }] }),
+      },
+      generalCtx,
+    );
+    expect(generic["status"]).toBe("failed");
+    const genericError = generic["error"] as { name: string; message: string; denied?: boolean };
+    expect(genericError.name).toBe("WorkflowError");
+    expect(genericError.denied).toBeUndefined();
+  });
+
+  test("#333 workflow_status cancel:true interrupts in-flight child, settles cancelled, removes sessions, creates nothing new", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowcancel") ? 60_000 : 0);
+    const first = await runWorkflow(captured, {
+      description: "cancel-me",
+      waitMsBeforeAsync: 10,
+      script: JSON.stringify({
+        steps: [
+          { agent: { prompt: "slowcancel task", schema: { type: "object" } } },
+          { agent: { prompt: "should-not-run task", schema: { type: "object" } } },
+        ],
+      }),
+    });
+    expect(first["status"]).toBe("running");
+    const workflowId = String(first["workflowId"] ?? "");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    const cancelled = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(cancelled["status"]).toBe("cancelled");
+    expect(cancelled["cancelled"]).toBe(true);
+    expect(interruptedSessions(captured)).toContain(child);
+    // Settle: cleanup removed the child session and no further session was created.
+    for (let attempt = 0; attempt < 50 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    const settled = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    expect(settled["status"]).toBe("cancelled");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+    // Idempotent: cancelling a settled record returns it unchanged.
+    const again = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(again["status"]).toBe("cancelled");
+    expect(again["cancelled"]).toBe(false);
+    expectError(await statusTool({ workflowId, cancel: "yes" }, wfCoordCtx));
+  });
+
+  test("#333 plugin unload cancels running workflows (interrupt+remove child) and clears process-local state", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    const cleanup = plugin.setup(captured.ctx);
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowunload") ? 60_000 : 0);
+    const first = parseJsonText(
+      await toolByName(captured.tools, "workflow_run").execute(
+        {
+          description: "unload-me",
+          waitMsBeforeAsync: 10,
+          script: JSON.stringify({
+            steps: [{ agent: { prompt: "slowunload task", schema: { type: "object" } } }],
+          }),
+        },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(first["status"]).toBe("running");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const notes = cleanup();
+    expect(notes.join("\n")).toContain("cleanup: plugin unloaded");
+    // Unload initiates cancellation asynchronously: poll for the interrupt+remove.
+    for (let attempt = 0; attempt < 75 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(interruptedSessions(captured)).toContain(child);
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    expect(
+      (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount(),
+    ).toBe(0);
+  });
+
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
     const captured = wfSetup();
     const execute = toolByName(captured.tools, "workflow_run").execute;
@@ -4928,7 +5321,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await execute({ description: "x", script: "return 1;", bogus: true }, wfCoordCtx));
   });
 
-  test("share workspace: requires runId; with runId creates ephemeral member+workspace that remain after cleanup", async () => {
+  test("share workspace: requires runId; with runId creates ephemeral member+workspace that are reaped after cleanup (#341)", async () => {
     const gitDir = makeGitProject();
     try {
       const deniedSetup = wfSetup({ projectDir: gitDir });
@@ -4960,13 +5353,52 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
       expect(member.parentMember).toBe("coordinator");
       expect(member.workspace.mode).toBe("share");
-      const wsPath = member.workspace.path as string;
-      expect(existsSync(wsPath)).toBe(true);
+      const wsPath = (hostCreateArgs(captured)[0]?.["location"] as Record<string, unknown>)?.["directory"] as string;
+      expect(wsPath).toBeDefined();
       expect(hostCreateArgs(captured)[0]).toMatchObject({ location: { directory: wsPath } });
       expect(out["workspaces"]).toEqual([wsPath]);
-      // Cleanup removed the session; member + workspace deliberately remain.
+      // #341: settle cleanup removed the session AND reaped the ephemeral
+      // workspace (dir gone, path cleared, member marked killed); the
+      // created path remains only as payload history.
       expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
-      expect(existsSync(wsPath)).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+      const reaped = listMembers(handle.runDir).find((entry) => entry.name === member.name);
+      expect(reaped?.state).toBe("killed");
+      expect(reaped?.workspace.path).toBeUndefined();
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#341 workflow settle reaps ephemeral share/branch workspaces and kills the ephemeral member", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = wfSetup({ projectDir: gitDir });
+      captured.host.assistantForPrompt = () => '{"ok":true}';
+      const handle = createRun(gitDir, { goal: "wf-reap" });
+      const out = await runWorkflow(captured, {
+        description: "share-reap",
+        runId: handle.runId,
+        script: JSON.stringify({
+          steps: [
+            { agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } },
+            { agent: { prompt: "branchme", schema: { type: "object" }, opts: { workspace: "branch" } } },
+          ],
+        }),
+      });
+      expect(out["status"]).toBe("completed");
+      const workspaces = (out["workspaces"] as string[]).slice().sort();
+      expect(workspaces).toHaveLength(2);
+      for (const wsPath of workspaces) {
+        expect(existsSync(wsPath)).toBe(false);
+      }
+      const ephemeral = listMembers(handle.runDir).filter((entry) => entry.name.startsWith("wf-"));
+      expect(ephemeral).toHaveLength(2);
+      for (const member of ephemeral) {
+        expect(member.state).toBe("killed");
+        expect(member.workspace.path).toBeUndefined();
+        expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
+      }
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
     }
@@ -5018,6 +5450,56 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
   function stallPosts(runDir: string): ReturnType<typeof readBoard> {
     return readBoard(runDir, 0).filter((message) => message.text.includes("[stall]"));
   }
+
+  test("#344 hung working member does not mask stall: aged working receipts stall as hung; fresh working does not", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-hung" });
+    const aged = "2020-01-01T00:00:00.000Z";
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_344_alice", agent: "worker" }, { now: aged });
+    updateMember(handle.runDir, "alice", { state: "working" }, { now: aged });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const hung = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(hung.outcome).toBe("alerted");
+    expect(hung.report?.stalled).toBe(true);
+    expect(hung.report?.cause).toBe("hung");
+    expect(hung.report?.waitingOn).toEqual(["alice"]);
+
+    // Fresh working member (receipt just now) still masks a stall honestly.
+    const fresh = createRun(projectDir, { goal: "issue344-fresh" });
+    addMember(fresh.runDir, { name: "bob", sessionID: "ses_344_bob", agent: "worker" });
+    updateMember(fresh.runDir, "bob", { state: "working" });
+    const alive = parseMonitor(await wait({ runId: fresh.runId, timeoutMs: 0 }, monitorCtx));
+    expect(alive.outcome).toBe("timeout");
+    expect(alive.report?.stalled).toBe(false);
+  });
+
+  test("#344 monitor writes error state on error outcome (producer); swarm_status derives stopped for idle working members", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-error" });
+    addMember(handle.runDir, { name: "beta", sessionID: "ses_344_beta", agent: "worker" });
+    updateMember(handle.runDir, "beta", { state: "working" });
+    captured.host.getOutcome.set("ses_344_beta", "error");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("timeout");
+    expect(getMember(handle.runDir, "beta").state).toBe("error");
+
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("alerted");
+    expect(second.report?.stalled).toBe(true);
+    expect(second.report?.waitingOn).toContain("beta");
+
+    // Derived status: registry working + host idle reads stopped, not working.
+    captured.host.getOutcome.delete("ses_344_beta");
+    updateMember(handle.runDir, "beta", { state: "working" });
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx3ea),
+    );
+    const betaLine = status.split("\n").find((line) => line.startsWith("beta ")) ?? "";
+    expect(betaLine).toContain("state=stopped");
+  });
 
   test("monitor_wait schema + authority: monitor/coordinator only, timeoutMs integer in [0, 55000]", async () => {
     const captured = monitorSetup();
@@ -5231,9 +5713,14 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const board = readBoard(handle.runDir, 0);
     expect(board).toHaveLength(1);
     expect(board[0]).toMatchObject({ from: "monitor", text: "@carol [error] session outcome=error" });
-
-    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
-    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+    // #344: the scan also wrote carol's error state, so the next tick sees
+    // an all-stalled watcher set and alerts — still exactly ONE [error] post.
+    expect(getMember(handle.runDir, "carol").state).toBe("error");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    const after = readBoard(handle.runDir, 0);
+    expect(after.filter((m) => m.text.includes("[error]"))).toHaveLength(1);
+    expect(after).toHaveLength(2);
+    expect(after[1]?.text).toContain("[stall]");
   });
 
   test("board_post kind done reaches core structured done end-to-end (#213); kind validation", async () => {
@@ -5293,13 +5780,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(listMembers(handle.runDir).some((member) => member.name === "effmiss")).toBe(false);
     expect(listMembers(handle.runDir).some((member) => member.name === "effconf")).toBe(false);
 
-    // No explicit model: ctx.model.default() is the resolution base.
-    const viaDefault = parseJsonText(
+    // No explicit model: the caller/coordinator session's model is the
+    // resolution base (#330 — coordinator here runs the same muse model).
+    captured.host.sessions.set("ses_3ea_coord", { id: "ses_3ea_coord", model: { ...muse } });
+    const viaCaller = parseJsonText(
       await add({ runId: handle.runId, name: "effdef", brief: "b", effort: "high" }, coordCtx3ea),
     ) as { members: Array<Record<string, unknown>> };
-    expect(viaDefault.members[0]?.["name"]).toBe("effdef");
+    expect(viaCaller.members[0]?.["name"]).toBe("effdef");
     expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
     expect(getMember(handle.runDir, "effdef").model).toEqual({ ...muse, variant: "high" });
+
+    // No caller session at all: ctx.model.default() is the fallback base.
+    const viaDefault = parseJsonText(
+      await add({ runId: handle.runId, name: "effdef2", brief: "b", effort: "high" }, { agent: "coordinator" }),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(viaDefault.members[0]?.["name"]).toBe("effdef2");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
+    expect(getMember(handle.runDir, "effdef2").model).toEqual({ ...muse, variant: "high" });
 
     // No model list at all: explicit model + effort cannot be verified.
     const noList = monitorSetup();
@@ -5312,7 +5809,10 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       ),
     );
     expect(unverifiable).toContain("cannot verify effort variant without model list");
-    // ...and with no model either, there is nothing to resolve against.
+    // ...and with no model either (and no caller session model resolvable
+    // via session.get/context), there is nothing to resolve against.
+    const noListSession = noList.ctx.session as Record<string, unknown> | undefined;
+    if (noListSession !== undefined) delete noListSession["get"];
     const unresolvable = expectError(
       await toolByName(noList.tools, "swarm_add").execute(
         { runId: noListHandle.runId, name: "effy", brief: "b", effort: "low" },

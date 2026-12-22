@@ -7,11 +7,19 @@
  *   board <runId> [--since N] [--member name] [--channel name]
  *                                   print board messages as `#seq from: text`
  *   monitor <runId> [--project <dir>] one-shot stall check (exit 0 = no stall, 3 = stalled)
- *   kill <runId> <member> [--force] cooperative-flag kill (host interrupt needs a live plugin session)
+ *   kill <runId> <member> [--force] cooperative-flag kill (host interrupt needs a live plugin session; exit 4 = flag set, NOT confirmed dead, #350)
+ *   post <runId> <from> <text...>   append a board message (the CLI doorbell: wakes a member parked in board_wait)
+ *   wake <runId> <member> [--text <text>]  post the @member doorbell as coordinator (parked members only)
+ *   add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <ref>]
+ *                                   register an UNBOUND member (no host session without a live plugin; exit 4, #350)
  *   tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>]
  *                                   list/set/clear operator-declared workflow model tiers
  * Unknown/malformed usage prints USAGE to stderr and exits 2. Runtime errors exit 1.
  * `monitor` additionally exits 3 when a stall is reported (documented contract).
+ * `kill` (first-time) and `add` exit 4 (#350): the store-side effect landed
+ * (cooperative flag / unbound registration) but the host-side effect is
+ * unconfirmed without a live plugin session — exit 0 is reserved for
+ * effects that actually happened (already-killed, posted, woken).
  *
  * `doctor` always exits 0 (operator diagnostics, not a gate): missing opencode binary,
  * unreadable config, or a missing plugin entry surface as `WARN:` lines instead.
@@ -63,7 +71,7 @@ export const PACKAGE_VERSION = VERSION;
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|post <runId> <from> <text...>|wake <runId> <member> [--text <text>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -74,7 +82,10 @@ export const HELP_LINES: readonly string[] = [
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
   "  board <runId> [--since N] [--member name] [--channel <name|*>] [--project <dir>]   print board messages as #seq from: text (home-channel filtered with --channel)",
   "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
-  "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); land guard refuses unlanded work unless --force",
+  "  post <runId> <from> <text...> [--project <dir>]   append a board message as <from> and print it (#350: the CLI doorbell — reaching a parked board_wait; a stopped/busy session still needs in-session teamwork_swarm_prompt)",
+  "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
+  "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
+  "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
   "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
@@ -504,10 +515,23 @@ export interface CoreSeam {
   detectStall?: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) => unknown;
   /** Tier 3E-A contract: setWorkflowTier(runDir, tier, ref|null, options?) -> ref|null. */
   setWorkflowTier?: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) => unknown;
+  /** #350: append a board message by runDir (post/wake). */
   appendBoardMessage?: (
-    runId: string,
+    runDir: string,
     message: { from: string; text: string },
-    input: { projectDir: string; env: EnvMap },
+    input: RunDirInput,
+  ) => unknown;
+  /** #350: register a member by runDir (add; unbound — no host session). */
+  addMember?: (
+    runDir: string,
+    member: {
+      name: string;
+      role?: string;
+      parentMember?: string | null;
+      workspace?: { mode: string };
+      model?: TierModelRef;
+    },
+    input: RunDirInput,
   ) => unknown;
   writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
   writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
@@ -539,6 +563,8 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("loadRun"),
       ...passThrough("detectStall"),
       ...passThrough("setWorkflowTier"),
+      ...passThrough("appendBoardMessage"),
+      ...passThrough("addMember"),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
     };
   }
@@ -610,7 +636,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     typeof mod["detectStall"] === "function"
       ? (mod["detectStall"] as (
           input: { members: unknown[]; board: unknown[]; doneSeq: number | null },
-          options?: StoreOptions,
+          options?: StoreOptions & { now?: string },
         ) => unknown)
       : undefined;
   const setWorkflowTierT =
@@ -621,6 +647,19 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
           ref: TierModelRef | null,
           options?: StoreOptions,
         ) => unknown)
+      : undefined;
+  // #350 post/wake/add ops (runDir-based core signatures).
+  const appendBoardMessageT =
+    typeof mod["appendBoardMessage"] === "function"
+      ? (mod["appendBoardMessage"] as (
+          runDir: string,
+          message: { from: string; text: string },
+          options?: StoreOptions,
+        ) => unknown)
+      : undefined;
+  const addMemberT =
+    typeof mod["addMember"] === "function"
+      ? (mod["addMember"] as (runDir: string, member: Record<string, unknown>, options?: StoreOptions) => unknown)
       : undefined;
   const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
     if (!Array.isArray(rawRuns)) return rawRuns;
@@ -697,14 +736,39 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       : {}),
     ...(detectStallT !== undefined
       ? {
+          // #344: pass now so aged-working (hung) members stall here too.
           detectStall: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) =>
-            detectStallT(input, {}),
+            detectStallT(input, { now: new Date().toISOString() }),
         }
       : {}),
     ...(setWorkflowTierT !== undefined
       ? {
           setWorkflowTier: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) =>
             setWorkflowTierT(runDir, tier, ref, storeOpts(input.env)),
+        }
+      : {}),
+    ...(appendBoardMessageT !== undefined
+      ? {
+          appendBoardMessage: (
+            runDir: string,
+            message: { from: string; text: string },
+            input: RunDirInput,
+          ) => appendBoardMessageT(runDir, message, storeOpts(input.env)),
+        }
+      : {}),
+    ...(addMemberT !== undefined
+      ? {
+          addMember: (
+            runDir: string,
+            member: {
+              name: string;
+              role?: string;
+              parentMember?: string | null;
+              workspace?: { mode: string };
+              model?: TierModelRef;
+            },
+            input: RunDirInput,
+          ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOpts(input.env)),
         }
       : {}),
   };
@@ -990,6 +1054,8 @@ function pickString(rec: Record<string, unknown>, keys: string[]): string | unde
 export interface RunSummary {
   runId: string;
   createdAt: string;
+  /** Persisted run title (#334) when the listing carries one. */
+  title?: string;
   messageCount: number | "unknown";
   /** Run dir when the core listing carries one (board-presence + lock checks). */
   runDir?: string;
@@ -1073,7 +1139,14 @@ export function normalizeRunSummaries(raw: unknown): RunSummary[] {
     else if (Array.isArray(rec["messages"])) messageCount = (rec["messages"] as unknown[]).length;
     else if (typeof rec["messages"] === "number") messageCount = rec["messages"];
     const runDir = pickString(rec, ["runDir", "path", "dir"]);
-    out.push(runDir !== undefined ? { runId, createdAt, messageCount, runDir } : { runId, createdAt, messageCount });
+    const title = pickString(rec, ["title"]);
+    out.push({
+      runId,
+      createdAt,
+      messageCount,
+      ...(title !== undefined ? { title } : {}),
+      ...(runDir !== undefined ? { runDir } : {}),
+    });
   }
   return out;
 }
@@ -1589,6 +1662,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
     // Per-run isolation: one bad run (missing/unreadable board, broken lock
     // check, symlink debris) must not abort status for the remaining runs.
     let incompleteText = "unknown";
+    let headText = "-";
     let messageText: string = String(s.messageCount);
     if (s.runDir !== undefined && boardPresence(s.runDir) === "missing") {
       // createRun initializes board.jsonl before run.json, so a missing board
@@ -1603,6 +1677,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
         );
         const incomplete = incompleteMembers(board);
         incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+        headText = String(board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0);
         if (s.messageCount === "unknown") messageText = String(board.length);
       } catch (error) {
         unhealthy = true;
@@ -1611,7 +1686,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
       }
     }
     io.stdout(
-      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText}`,
+      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText} title=${s.title ?? "-"} head=${headText} open_board=${s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-"}`,
     );
     // Tier 3E-B (#214/#191): member sublines under each run line, in file
     // order, only when members exist. A seam without listMembers (legacy
@@ -1941,6 +2016,167 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   return 3;
 }
 
+/** Append one board message through the seam and print it board-style (#350 post/wake). */
+async function appendAndPrint(
+  core: CoreSeam,
+  runDir: string,
+  from: string,
+  text: string,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<void> {
+  const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
+  const raw = await appendFn(runDir, { from, text }, { projectDir, env });
+  const messages = normalizeBoardMessages([raw]);
+  const message = messages[0];
+  if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
+  io.stdout(`#${message.seq} ${message.from}: ${message.text}`);
+}
+
+async function runPost(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  if (runId === undefined || !isValidRunId(runId)) return usageExit(io);
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  const from = rest[0];
+  const text = rest.slice(1).join(" ");
+  if (from === undefined || from.trim() === "" || from.startsWith("-") || text.trim() === "") {
+    return usageExit(io);
+  }
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  await appendAndPrint(core, runDir, from, text, projectDir, io.env, io);
+  return 0;
+}
+
+async function runWake(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  const member = args[1];
+  if (
+    runId === undefined ||
+    !isValidRunId(runId) ||
+    member === undefined ||
+    member.trim() === "" ||
+    member.startsWith("-")
+  ) {
+    return usageExit(io);
+  }
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  let text: string | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    if (token === "--text" || token.startsWith("--text=")) {
+      if (text !== undefined) return flagErrorExit(io, "--text given more than once");
+      const value = token === "--text" ? rest[i + 1] : token.slice("--text=".length);
+      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--text requires a value");
+      text = value;
+      if (token === "--text") i += 1;
+    } else if (token.startsWith("-")) {
+      return flagErrorExit(io, `unknown wake flag: ${boundedEcho(token)}`);
+    } else {
+      return flagErrorExit(io, `unexpected wake argument: ${boundedEcho(token)}`);
+    }
+  }
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // Unknown member throws here -> main ERROR exit 1 (no doorbell posted).
+  const getMemberFn = seamRequired(core.getMember, "getMember");
+  await getMemberFn(runDir, member, { projectDir, env: io.env });
+  await appendAndPrint(core, runDir, "coordinator", text ?? `@${member} wake`, projectDir, io.env, io);
+  return 0;
+}
+
+async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  const name = args[1];
+  if (
+    runId === undefined ||
+    !isValidRunId(runId) ||
+    name === undefined ||
+    name.trim() === "" ||
+    name.startsWith("-")
+  ) {
+    return usageExit(io);
+  }
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  let brief: string | undefined;
+  let role: string | undefined;
+  let workspaceMode: string | undefined;
+  let model: TierModelRef | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    const inlineValue = (flag: string): string | undefined =>
+      token.startsWith(`${flag}=`) ? token.slice(flag.length + 1) : undefined;
+    const takeValue = (flag: string): string | undefined => {
+      const inline = inlineValue(flag);
+      if (inline !== undefined) return inline;
+      const value = rest[i + 1];
+      if (value !== undefined) i += 1;
+      return value;
+    };
+    if (token === "--brief" || inlineValue("--brief") !== undefined) {
+      if (brief !== undefined) return flagErrorExit(io, "--brief given more than once");
+      const value = takeValue("--brief");
+      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--brief requires a value");
+      brief = value;
+    } else if (token === "--role" || inlineValue("--role") !== undefined) {
+      if (role !== undefined) return flagErrorExit(io, "--role given more than once");
+      const value = takeValue("--role");
+      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--role requires a value");
+      role = value;
+    } else if (token === "--workspace" || inlineValue("--workspace") !== undefined) {
+      if (workspaceMode !== undefined) return flagErrorExit(io, "--workspace given more than once");
+      const value = takeValue("--workspace");
+      if (value !== "inherit" && value !== "share" && value !== "branch") {
+        return flagErrorExit(io, "--workspace requires inherit|share|branch");
+      }
+      workspaceMode = value;
+    } else if (token === "--model" || inlineValue("--model") !== undefined) {
+      if (model !== undefined) return flagErrorExit(io, "--model given more than once");
+      const value = takeValue("--model");
+      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--model requires a value");
+      const parsed = parseTierModelSpec(value);
+      if (!parsed.ok) return flagErrorExit(io, parsed.error);
+      model = parsed.ref;
+    } else if (token.startsWith("-")) {
+      return flagErrorExit(io, `unknown add flag: ${boundedEcho(token)}`);
+    } else {
+      return flagErrorExit(io, `unexpected add argument: ${boundedEcho(token)}`);
+    }
+  }
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const addFn = seamRequired(core.addMember, "addMember");
+  await addFn(
+    runDir,
+    {
+      name,
+      role: role ?? "worker",
+      parentMember: "coordinator",
+      workspace: { mode: workspaceMode ?? "inherit" },
+      ...(model !== undefined ? { model } : {}),
+    },
+    { projectDir, env: io.env },
+  );
+  if (brief !== undefined) {
+    const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
+    await appendFn(runDir, { from: "coordinator", text: `@${name} ${brief}` }, { projectDir, env: io.env });
+  }
+  io.stdout(
+    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
+  );
+  return 4;
+}
+
 async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
@@ -1996,10 +2232,13 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     }
   }
   await markFn(runDir, member, { projectDir, env: io.env });
+  // #350: exit 0 would claim the member is dead; CLI can only set the
+  // cooperative flag. Exit 4 = flag set, NOT confirmed dead (already-killed
+  // above exits 0; a parked board_wait will observe the flag and stop).
   io.stdout(
-    `killed ${member} (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)`,
+    `flagged ${member} killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)`,
   );
-  return 0;
+  return 4;
 }
 
 interface ParsedTiersArgs {
@@ -2137,6 +2376,9 @@ export async function main(
     ((command === "doctor" ||
       command === "status" ||
       command === "board" ||
+      command === "post" ||
+      command === "wake" ||
+      command === "add" ||
       command === "run" ||
       command === "monitor" ||
       command === "kill" ||
@@ -2155,6 +2397,9 @@ export async function main(
     if (command === "status") return await runStatus(rest, io);
     if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
     if (command === "board") return await runBoard(rest, io);
+    if (command === "post") return await runPost(rest, io);
+    if (command === "wake") return await runWake(rest, io);
+    if (command === "add") return await runAdd(rest, io);
     if (command === "monitor") return await runMonitor(rest, io);
     if (command === "kill") return await runKill(rest, io);
     if (command === "tiers") return await runTiers(rest, io);
