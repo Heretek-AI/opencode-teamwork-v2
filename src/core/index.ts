@@ -1085,7 +1085,7 @@ export interface RunRecord {
   headSha?: string;
   /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
   branch?: string;
-  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
+  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty; `false` for bare repos, which have no work tree, #338). */
   dirty?: boolean;
   /**
    * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
@@ -1385,6 +1385,18 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 /**
+ * True when `dir` is a bare repository (#338): `git status` cannot run
+ * there ("must be run in a work tree"), but HEAD/branch survey and
+ * worktree/clone sources are valid from a bare root. Probe failures
+ * fail closed with the caller's action context.
+ */
+function isBareRepository(dir: string, action: string): boolean {
+  const result = runGit(["-C", dir, "rev-parse", "--is-bare-repository"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return gitFirstLine(result) === "true";
+}
+
+/**
  * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
  * `null` only for a genuine non-repo / missing dir: the caller treats
  * that as "pin nothing". A broken git probe throws `io` from
@@ -1392,7 +1404,8 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
  * unborn HEAD (`rev-parse HEAD` failing) and a detached HEAD (empty
  * `branch --show-current`) simply leave those fields absent; a failing
  * `status --porcelain` is an io error (fail-closed), as is any spawn
- * error/timeout/signal on any survey leg.
+ * error/timeout/signal on any survey leg. Bare repos (#338) skip the
+ * status leg (no work tree exists to survey) and pin `dirty: false`.
  */
 /** Survey under the shared overall git deadline (#432). */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
@@ -1418,6 +1431,10 @@ function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   if (branchResult.status === 0) {
     const branch = gitFirstLine(branchResult);
     if (branch !== "") pin.branch = branch;
+  }
+  if (isBareRepository(target, `git rev-parse --is-bare-repository failed in ${boundedEcho(target)}`)) {
+    pin.dirty = false;
+    return pin;
   }
   const statusResult = runGit(["-C", target, "status", "--porcelain"]);
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
@@ -4406,6 +4423,9 @@ function storedWorkspacePath(member: MemberRecord, runId: string): string {
 }
 
 function porcelainDirty(cwd: string, action: string): boolean {
+  // Bare project (#338): no work tree exists to be dirty, and worktree
+  // add / clone --shared from a bare root remain valid sources.
+  if (isBareRepository(cwd, action)) return false;
   const result = runGit(["-C", cwd, "status", "--porcelain"]);
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";

@@ -282,6 +282,14 @@ function runChild(scriptPath: string, args: string[], env: Record<string, string
   });
 }
 
+/** Bare clone of a temp repo (#338): common dir IS the bare root. */
+function makeBareRepo(): { root: string; xdg: string; bare: string; head: string } {
+  const { root, xdg, project, head } = makeGitRepo();
+  const bare = join(root, "bare.git");
+  git(root, ["clone", "-q", "--bare", project, bare]);
+  return { root, xdg, bare, head: git(bare, ["rev-parse", "HEAD"]) };
+}
+
 /** Temp git repo with one committed file on branch `main` (Tier 3B). */
 function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
   const { root, xdg, project } = makeTemp();
@@ -2918,6 +2926,35 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
       expect(run.runDir).toContain(join("opencode", "teamwork", rootKey, "run-ceiling"));
       expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId)).toContain("run-ceiling");
     });
+  });
+
+  test("bare repo: createRun pins HEAD/branch with dirty=false instead of io on the status leg (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    // Key logic is already bare-aware (common dir is the repo root): v1 == v2.
+    expect(gitCommonDirFor(bare)).toBe(realpathSync(bare));
+    expect(projectKeyForProjectDir(bare)).toBe(legacyProjectKey(bare));
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare" });
+    expect(run.headSha).toBe(head);
+    expect(run.branch).toBe("main");
+    expect(run.dirty).toBe(false);
+    expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({ headSha: head, branch: "main", dirty: false });
+    expect(listRunsDetailed(bare, { dataDir: xdg }).runs.map((r) => r.runId)).toEqual(["run-bare"]);
+  });
+
+  test("bare repo: share and branch workspaces survey clean instead of io (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare-ws" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const share = createMemberWorkspace(run.runDir, bare, "alice", "share", { dataDir: xdg });
+    expect(share.mode).toBe("share");
+    expect(share.baseHead).toBe(head);
+    expect(share.dirtyAtAdd).toBe(false);
+    const branch = createMemberWorkspace(run.runDir, bare, "bob", "branch", { dataDir: xdg });
+    expect(branch.mode).toBe("branch");
+    expect(branch.baseHead).toBe(head);
+    expect(branch.dirtyAtAdd).toBe(false);
+    expect(existsSync(join(branch.path as string, "file.txt"))).toBe(true);
   });
 
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
