@@ -90,7 +90,9 @@ your dispatch — you do not create the run.
   `from="coordinator"` post with `kind:"done"` at the board head — stands).
   If anyone is `working`, it is not a stall. Monitor-role members are
   excluded from the watched set only; everyone else counts, coordinator
-  included.
+  included — when the run carries a coordinator record. Legacy runs have
+  none and are judged on their real members only: no coordinator state is
+  synthesized from board evidence (#370).
 - Alert discipline is the tool's: it re-alerts only when the picture
   changes or after 3 more ticks, capped at three alerts per stall
   episode. Never post a manual alert duplicating the tool's — normal
@@ -107,7 +109,8 @@ your dispatch — you do not create the run.
   done — `from="coordinator"` with `kind:"done"` at the board head (job
   finished; a worker/verifier structured done, or a text-only `[done]`
   post, does not count), no live non-monitor members remain (nothing left
-  to watch), or 5 quiet ticks with the board head unmoved. Dormant is not
+  to watch), or 5 quiet ticks with the board head and member receipts
+  unmoved (receipt churn resets the quiet count, #371). Dormant is not
   failure. For `done`/`no-live-members`, report the reason once if asked
   and stop (terminal). For `quiet-ticks`, do not go blind: park in
   `teamwork_board_wait` with your exact member name as `member`,

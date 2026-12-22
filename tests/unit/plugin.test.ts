@@ -451,6 +451,25 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ).toBe(true);
   });
 
+  test("#389: run_list surfaces corrupt runs ({runs, corrupt}) instead of silently hiding them", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const good = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "good run" }),
+    ) as { runId: string; path: string };
+    const bad = createRun(projectDir, { goal: "bad run", runId: "run-bad01" });
+    writeFileSync(join(bad.runDir, "run.json"), "{ corrupt");
+    const listed = parseJsonText(await toolByName(tools, "run_list").execute({}, { agent: "coordinator" })) as {
+      runs: Array<Record<string, unknown>>;
+      corrupt: Array<Record<string, unknown>>;
+    };
+    expect(listed.runs.some((run) => run["runId"] === good.runId)).toBe(true);
+    expect(listed.runs.some((run) => run["runId"] === "run-bad01")).toBe(false);
+    expect(listed.corrupt).toHaveLength(1);
+    expect(listed.corrupt[0]).toMatchObject({ runId: "run-bad01", code: "invalid_json" });
+    expect(typeof listed.corrupt[0]?.["error"]).toBe("string");
+  });
+
   test("board_wait wake filtering: @own and @all wake, others and own posts do not", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
@@ -2525,6 +2544,165 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
     expectError(
       await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: "no" }, aliceCtx),
     );
+  });
+
+  test("#381: board_wait as reserved pseudo-members all/coordinator is denied for arbitrary sessions (no wake, no receipt mutation)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue381" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "@coordinator [done] alice finished" }); // 1
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all broadcast news" }); // 2
+    const wait = toolByName(tools, "board_wait").execute;
+    const read = toolByName(tools, "board_read").execute;
+    const before = getMember(handle.runDir, "coordinator");
+    const receipts = (m: { lastReadSeq: number; parkedSinceSeq: number | null; state: string }) =>
+      [m.lastReadSeq, m.parkedSinceSeq, m.state] as const;
+
+    // Evil worker session waiting AS coordinator: ERROR, and the
+    // coordinator registry record is bit-for-bit untouched.
+    const deniedCoord = expectError(
+      await wait(
+        { runId: handle.runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    expect(deniedCoord).toContain("board_wait denied");
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // ... and AS "@coordinator" / "COORDINATOR" spellings, plus member "all".
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "@coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    const deniedAll = expectError(
+      await wait(
+        { runId: handle.runId, member: "all", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    expect(deniedAll).toContain("board_wait denied");
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "all", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_real_coord" },
+      ),
+    );
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // board_read visibility stays open, but a non-coordinator read must
+    // not advance the coordinator receipt either (#381 receipt side).
+    await read({ runId: handle.runId, member: "coordinator", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_evil" });
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // The legitimate coordinator caller still waits and receives the wake;
+    // only then do its receipts advance.
+    const ok = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_real_coord" },
+      ),
+    ) as { outcome: string; headSeq: number };
+    expect(ok.outcome).toBe("wake");
+    expect(ok.headSeq).toBe(1);
+    expect(getMember(handle.runDir, "coordinator").lastReadSeq).toBe(1);
+  });
+
+  test("#380: board_wait narrator gate sees object/sharded/slashed identities and wait-as-narrator member", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue380" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@narrator hello narrator" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const shapes: Array<Record<string, unknown>> = [
+      { agent: "narrator", sessionID: "ses_380_a" },
+      { agent: { name: "narrator" }, sessionID: "ses_380_b" },
+      { agent: { name: "team/narrator" }, sessionID: "ses_380_c" },
+      { agent: "team/narrator", sessionID: "ses_380_d" },
+      { agent: "narrator-1", sessionID: "ses_380_e" },
+      { agent: "team/narrator-2", sessionID: "ses_380_f" },
+    ];
+    for (const shape of shapes) {
+      const denied = expectError(
+        await wait({ runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0 }, shape),
+      );
+      expect(denied).toContain("board_wait denied");
+      expect(denied).toContain("narrator");
+    }
+    // Waiting AS a narrator member is denied even for a non-narrator agent.
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_380_g" },
+      ),
+    );
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator-1", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_380_h" },
+      ),
+    );
+    // Control: a plain worker waiting as itself is unaffected.
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief" });
+    const ok = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_380_i" },
+      ),
+    ) as { outcome: string };
+    expect(ok.outcome).toBe("wake");
+  });
+
+  test("#372: @all ack ping-pong breaker — consecutive @all-only wakes budgeted + identical episodes deduped; direct mention resets", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue372" });
+    addMember(handle.runDir, { name: "alice" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const aliceCtx = { agent: "worker", sessionID: "ses_372_alice" };
+    let since = 0;
+    const callAlice = async () =>
+      parseJsonText(
+        await wait({ runId: handle.runId, member: "alice", sinceSeq: since, timeoutMs: 0 }, aliceCtx),
+      ) as { outcome: string; headSeq: number; breaker?: string };
+
+    // Legitimate kickoff @all wakes (episode 1).
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all heads up" }); // 1
+    const first = await callAlice();
+    expect(first.outcome).toBe("wake");
+    since = first.headSeq;
+
+    // Identical @all repeat (coordinator re-posts same ack): deduped.
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all heads up" }); // 2
+    const deduped = await callAlice();
+    expect(deduped.outcome).toBe("timeout");
+    expect(deduped.breaker).toBe("all-ack-loop");
+    since = deduped.headSeq;
+
+    // Varied @all acks: budget allows episodes up to 3 consecutive
+    // @all-only wakes total (1 delivered so far), then suppresses.
+    let delivered = 1;
+    let suppressed = 0;
+    for (let i = 0; i < 6; i += 1) {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: `@all ack variant ${i}` });
+      const r = await callAlice();
+      if (r.outcome === "wake") delivered += 1;
+      else suppressed += 1;
+      since = r.headSeq;
+    }
+    expect(delivered).toBe(3);
+    expect(suppressed).toBeGreaterThanOrEqual(1);
+
+    // A direct @alice mention resets the breaker and wakes immediately.
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice real brief" });
+    const direct = await callAlice();
+    expect(direct.outcome).toBe("wake");
+    since = direct.headSeq;
+
+    // Post-reset, a fresh @all kickoff wakes again (legitimate @all intact).
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all fresh kickoff" });
+    const fresh = await callAlice();
+    expect(fresh.outcome).toBe("wake");
   });
 });
 
@@ -5639,6 +5817,60 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const fifth = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
     expect(fifth.outcome).toBe("dormant");
     expect(fifth.reason).toBe("quiet-ticks");
+  });
+
+  test("#371: receipt churn resets the quiet count — dormant only after 5 signature-stable slices", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue371" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    // Churn: a receipt-only updatedAt bump between every slice. Pre-fix,
+    // head-only pinning counted each churned slice as a quiet tick and
+    // dormanted at slice 5 on a still-active run.
+    for (let i = 0; i < 6; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.report?.stalled).toBe(false);
+      updateMember(handle.runDir, "alice", { state: "working", lastReadSeq: i + 1 });
+      // Ensure the receipt bump lands on a new millisecond timestamp.
+      await new Promise((resolve) => setTimeout(resolve, 3));
+    }
+    // Stable now: 4 more quiet slices are timeouts, the 5th stable slice
+    // (counting the first post-churn slice as tick 1) goes dormant.
+    for (let i = 0; i < 4; i += 1) {
+      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    }
+    const dormant = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(dormant.outcome).toBe("dormant");
+    expect(dormant.reason).toBe("quiet-ticks");
+  });
+
+  test("#370: legacy run without a coordinator record gets no synthesized watcher (head post does not mask; no epoch receipts)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue370-legacy" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    // Simulate a legacy run: strip the trusted coordinator registry record.
+    const membersPath = join(handle.runDir, "members.json");
+    const registry = JSON.parse(readFileSync(membersPath, "utf8")) as { members: Array<Record<string, unknown>> };
+    writeFileSync(
+      membersPath,
+      JSON.stringify({ ...registry, members: registry.members.filter((m) => m["name"] !== "coordinator") }),
+    );
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    // Pre-fix: synthesized coordinator read working-at-epoch (board head)
+    // and the verdict was a false hung/masked result naming "coordinator".
+    // Now: alice waiting with an unanswered mention stalls on her own
+    // registry evidence; the coordinator is never a waitingOn entry.
+    expect(outcome.outcome).toBe("alerted");
+    expect(outcome.report?.cause).toBe("unanswered-mention");
+    expect(outcome.report?.waitingOn).toEqual(["alice"]);
+    expect(outcome.report?.summary).not.toContain("hung");
+    // And the registry on disk still has no fabricated coordinator (#370).
+    const after = JSON.parse(readFileSync(membersPath, "utf8")) as { members: Array<Record<string, unknown>> };
+    expect(after.members.some((m) => m["name"] === "coordinator")).toBe(false);
   });
 
   test("timeoutMs budget: a working swarm parks to the deadline and returns timeout with a report", async () => {
