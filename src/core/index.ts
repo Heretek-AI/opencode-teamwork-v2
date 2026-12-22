@@ -35,10 +35,12 @@ import {
   constants as fsConstants,
   fstatSync,
   ftruncateSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -48,7 +50,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const VERSION = "0.1.0";
 
@@ -390,6 +392,35 @@ function assertFileSafe(filePath: string): void {
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
 
+/**
+ * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
+ * write (#231). Sweeps every sibling matching the target's tmp prefix
+ * except `liveTmpPath` (the temp this call is about to rename). Symlinks
+ * are unlinked, never followed; directories are left alone.
+ */
+function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
+  const dir = dirname(filePath);
+  const prefix = `${basename(filePath)}.tmp-`;
+  const liveName = basename(liveTmpPath);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    fail("io", `cannot sweep stale temp files in ${dir}: ${errorMessage(error)}`);
+  }
+  for (const entry of entries) {
+    if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const stalePath = join(dir, entry.name);
+    try {
+      rmSync(stalePath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove stale temp file ${stalePath}: ${errorMessage(error)}`);
+    }
+  }
+}
+
 function writeTextAtomic(filePath: string, content: string): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -404,6 +435,22 @@ function writeTextAtomic(filePath: string, content: string): void {
         `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
       );
     }
+    fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
+  }
+  // Sweep tmp orphans stranded by killed writers (#231) before publishing;
+  // the live temp above is excluded by name.
+  try {
+    sweepStaleAtomicTemps(filePath, tmpPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    if (error instanceof RunError) throw error;
     fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
   }
   try {
@@ -593,8 +640,30 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   ensureDirectoryWithin(base, projectStore);
 
   const record = makeRunRecord(runId, canonicalProject, createdAt, options);
-  mkdirRunDir(runDir);
-  initializeRunDir(runDir, base, record);
+  // #229: if creation fails after *we* created the run dir, remove that dir
+  // and rethrow the original error, so a caught failure never strands an
+  // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
+  // touched: it was not created by us. (A SIGKILL cannot run cleanup at
+  // all; such orphans surface as corrupt entries via listRunsDetailed.)
+  let createdByUs = false;
+  try {
+    mkdirRunDir(runDir);
+    createdByUs = true;
+    initializeRunDir(runDir, base, record);
+  } catch (error) {
+    if (createdByUs) {
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        fail(
+          "io",
+          `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
+        );
+      }
+    }
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
+  }
 
   return { ...record, runDir };
 }
@@ -607,11 +676,34 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
 }
 
 /**
- * All runs for a project, sorted by `createdAt` then `runId`. Symlinked
- * entries and non-run entries are skipped without following links; a missing
- * project store yields `[]`. A symlinked project store dir is refused.
+ * A store entry that looks like a run (valid runId name) but whose
+ * `run.json` cannot be loaded (#154): `code` is the `RunError` code and
+ * `error` its message. Symlinked entries are reported with code `symlink`
+ * and are never followed.
  */
-export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[] {
+export interface CorruptRun {
+  runDir: string;
+  runId: string;
+  code: string;
+  error: string;
+}
+
+export interface RunListing {
+  runs: RunHandle[];
+  corrupt: CorruptRun[];
+}
+
+/**
+ * All runs for a project plus the corrupt entries among them (#154),
+ * runs sorted by `createdAt` then `runId` (same as {@link listRuns}),
+ * corrupt entries sorted by `runId`. A run whose `run.json` is missing or
+ * invalid (`not_found`/`invalid_json`/invalid-record) becomes a
+ * {@link CorruptRun} entry instead of being silently dropped; a symlinked
+ * entry with a valid runId name becomes `{ code: "symlink" }` and is never
+ * followed. A missing project store yields empty lists; other io errors
+ * still fail closed. A symlinked project store dir is refused.
+ */
+export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(canonicalProject);
@@ -621,18 +713,29 @@ export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[
   try {
     entries = readdirSync(projectStore, { withFileTypes: true });
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return [];
+    if (errorCode(error) === "ENOENT") return { runs: [], corrupt: [] };
     fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
   }
   const runs: RunHandle[] = [];
+  const corrupt: CorruptRun[] = [];
   for (const entry of entries) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
     if (!isValidRunId(entry.name)) continue;
     const candidate = join(projectStore, entry.name);
+    if (entry.isSymbolicLink()) {
+      corrupt.push({
+        runDir: candidate,
+        runId: entry.name,
+        code: "symlink",
+        error: `refusing symlinked run entry: ${candidate}`,
+      });
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
     try {
       runs.push(loadRun(candidate, options));
     } catch (error) {
       if (error instanceof RunError && (error.code === "invalid_json" || error.code === "not_found")) {
+        corrupt.push({ runDir: candidate, runId: entry.name, code: error.code, error: error.message });
         continue;
       }
       throw error;
@@ -643,7 +746,19 @@ export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[
     if (a.runId !== b.runId) return a.runId < b.runId ? -1 : 1;
     return 0;
   });
-  return runs;
+  corrupt.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+  return { runs, corrupt };
+}
+
+/**
+ * All runs for a project, sorted by `createdAt` then `runId`. Symlinked
+ * entries and non-run entries are skipped without following links; a missing
+ * project store yields `[]`. A symlinked project store dir is refused.
+ * Runs with a missing/invalid `run.json` are silently dropped here; callers
+ * needing corrupt-run visibility must use {@link listRunsDetailed}.
+ */
+export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[] {
+  return listRunsDetailed(projectDir, options).runs;
 }
 
 // ---------------------------------------------------------------------------
@@ -720,7 +835,12 @@ function parseBoardMessage(
   if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= previousSeq) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing seq`);
   }
-  const from = record["from"];
+  // Genuine agy 1.6.1 boards (#249) name the author `agent`, not `from`,
+  // and carry `kind: "brief"` briefs plus `time`/`request_id` fields this
+  // port does not model (extra fields are ignored). Accept `agent` as an
+  // alias for `from`, map `brief` to `message`, and derive mentions from
+  // the text when the line carries none.
+  const from = record["from"] ?? record["agent"];
   if (typeof from !== "string" || from.trim() === "") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no author`);
   }
@@ -728,11 +848,12 @@ function parseBoardMessage(
   if (typeof text !== "string") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
   }
-  const mentions = record["mentions"] ?? [];
+  const mentions = record["mentions"] ?? mentionsFromText(text);
   if (!Array.isArray(mentions) || mentions.some((mention) => typeof mention !== "string")) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
   }
-  const kind = record["kind"] ?? "message";
+  const rawKind = record["kind"] ?? "message";
+  const kind = rawKind === "brief" ? "message" : rawKind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid kind`);
   }
@@ -749,13 +870,29 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   const messages: BoardMessage[] = [];
   let previousSeq = 0;
   const lines = content.split("\n");
+  // #226/#228: an unlocked reader can observe a partially written append.
+  // Ignore ONLY an invalid unterminated final line (the torn tail); any
+  // newline-terminated invalid line still fails closed exactly as before.
+  const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
     if (line.trim() === "") continue;
-    const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
-    const message = parseBoardMessage(record, index, boardPath, previousSeq);
-    previousSeq = message.seq;
-    messages.push(message);
+    const isUnterminatedFinalLine = !terminated && index === lines.length - 1;
+    try {
+      const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
+      const message = parseBoardMessage(record, index, boardPath, previousSeq);
+      previousSeq = message.seq;
+      messages.push(message);
+    } catch (error) {
+      if (
+        isUnterminatedFinalLine &&
+        error instanceof RunError &&
+        error.code === "invalid_board_message"
+      ) {
+        continue;
+      }
+      throw error;
+    }
   }
   return messages;
 }
@@ -814,22 +951,188 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   return { from, text: input.text, kind, mentions: collectMentions(input) };
 }
 
-// Cross-process board lock (CodeRabbit #111 Majors; audit F7). O_APPEND
-// alone does not protect seq allocation: two processes could mint the same
-// seq and brick the board for later reads. The lock is an exclusive-create
-// file carrying a random ownership token; contenders wait (yielding the
-// CPU via Atomics.wait where available) up to the deadline and then fail
-// closed. There is deliberately NO age-based stale reclamation: lock age
-// cannot prove the owner exited (a paused owner resuming later would
-// double-allocate), and rename-based reclaim is not replacement-safe
-// (a second contender can rename a fresh lock). A crashed owner's lock
-// therefore blocks appends until an operator removes it — fail-closed
-// beats corrupt.
+// Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
+// #248/#189). O_APPEND alone does not protect seq allocation: two
+// processes could mint the same seq and brick the board for later reads.
+// The lock is an exclusive-create file carrying a `<pid>:<hex>` ownership
+// token; contenders wait (yielding the CPU via Atomics.wait where
+// available) up to the deadline and then fail closed.
+//
+// Stale reclaim (#224): a contender that finds the lock held first tries
+// to prove the owner dead — the token must parse completely, be another
+// process's pid, and `kill(pid, 0)` must throw ESRCH (pid-reuse-alive and
+// EPERM therefore stay "live", never reclaimed). Only a proven-dead lock
+// is reclaimed, via rename to a unique sibling trash name followed by a
+// token+inode match check on the moved file: a mismatch means we grabbed
+// a fresh lock, which is linked back to the lock path (or unlinked as our
+// copy if the path is already reoccupied). Ownership is also re-verified
+// by token AND inode immediately before the append write (#225).
+// Residual race, honestly: pathname locks cannot bind an fd to its path,
+// so a lock removed and recreated in the window between the final
+// ownership check and the write syscall can still race a successor; the
+// re-check shrinks that window to the check-to-write gap but cannot
+// eliminate it. A paused-but-alive owner is never reclaimed (pid proof,
+// not lock age).
 // Ownership token written into our lock file; release verifies it before
 // unlinking so we never delete another process's fresh lock.
 interface BoardLock {
   fd: number;
   token: string;
+}
+
+export interface BoardLockStatus {
+  state: "none" | "live" | "stale" | "unknown";
+  lockPath: string;
+  ownerPid: number | null;
+}
+
+const LOCK_TOKEN_PATTERN = /^([0-9]+):([0-9a-fA-F]+)$/;
+
+function parseLockTokenPid(content: string): number | null {
+  const match = LOCK_TOKEN_PATTERN.exec(content.trim());
+  if (match === null || match[1] === undefined) return null;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  return pid;
+}
+
+/** True only when `kill(pid, 0)` proves no such process (ESRCH). */
+function isPidProvenDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+}
+
+interface LockSnapshot {
+  token: string;
+  pid: number;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Token+inode snapshot of a lock file, or null when missing, symlinked,
+ * non-regular, unreadable, or carrying no complete `pid:hex` token. A
+ * non-null snapshot is necessary (never sufficient) for stale proof.
+ */
+function readLockSnapshot(lockPath: string): LockSnapshot | null {
+  try {
+    const stats = lstatSync(lockPath);
+    if (stats.isSymbolicLink() || !stats.isFile()) return null;
+    const token = readFileSync(lockPath, "utf8").trim();
+    const pid = parseLockTokenPid(token);
+    if (pid === null) return null;
+    return { token, pid, dev: stats.dev, ino: stats.ino };
+  } catch {
+    // Missing/unreadable/malformed lock: unknown, never proven stale.
+    return null;
+  }
+}
+
+function lockStatusByPath(lockPath: string): BoardLockStatus {
+  let stats;
+  try {
+    stats = lstatSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { state: "none", lockPath, ownerPid: null };
+    return { state: "unknown", lockPath, ownerPid: null };
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return { state: "unknown", lockPath, ownerPid: null };
+  }
+  const snapshot = readLockSnapshot(lockPath);
+  if (snapshot === null) return { state: "unknown", lockPath, ownerPid: null };
+  const { pid } = snapshot;
+  if (pid === process.pid) return { state: "live", lockPath, ownerPid: pid };
+  let alive: boolean | null;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (error) {
+    const code = errorCode(error);
+    alive = code === "EPERM" ? true : code === "ESRCH" ? false : null;
+  }
+  if (alive === null) return { state: "unknown", lockPath, ownerPid: pid };
+  return { state: alive ? "live" : "stale", lockPath, ownerPid: pid };
+}
+
+/**
+ * Report the board lock state for a contained run dir (#189/#248):
+ * `stale` only when a complete `pid:hex` token parses, the pid is not
+ * ours, and `kill(pid, 0)` throws ESRCH. Alive (including pid-reuse and
+ * EPERM) is `live`; missing is `none`; anything unprovable is `unknown`.
+ */
+export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLockStatus {
+  const dir = assertContainedRunDir(runDir, options);
+  return lockStatusByPath(join(dir, "board.jsonl.lock"));
+}
+
+/**
+ * Race-safe stale-lock reclaim by path (#224): rename the lock to a unique
+ * sibling trash name, verify the moved file's token+inode match the dead
+ * token captured, and only then unlink the trash. On mismatch (a fresh
+ * lock was grabbed) link the file back to the lock path, or unlink our
+ * copy when the path is already reoccupied. Returns true iff a proven
+ * stale lock was removed; never touches a live/fresh lock.
+ */
+function reclaimStaleLockByPath(lockPath: string): boolean {
+  const captured = readLockSnapshot(lockPath);
+  if (captured === null) return false;
+  if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readLockSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    moved.token === captured.token &&
+    moved.dev === captured.dev &&
+    moved.ino === captured.ino;
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return false;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+  return false;
+}
+
+/**
+ * Reclaim a proven-stale board lock for a contained run dir (#224/#248).
+ * Returns true iff a stale lock (dead-owner proof, see
+ * {@link reclaimStaleLockByPath}) was removed.
+ */
+export function recoverStaleBoardLock(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return reclaimStaleLockByPath(join(dir, "board.jsonl.lock"));
 }
 
 function boardLockToken(): string {
@@ -882,14 +1185,40 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       if (errorCode(error) !== "EEXIST") {
         fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
       }
+      // Dead-owner locks are reclaimed immediately (#224) so a crashed
+      // holder cannot burn the whole wait deadline; live owners still
+      // fail closed at the deadline below.
+      if (reclaimStaleLockByPath(lockPath)) continue;
       handleBoardLockContention(lockPath, lockDeadline);
     }
   }
 }
 
 function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
-  // Ownership check before append (CodeRabbit #111): if our lock file was
-  // removed/replaced underneath us, appending would race another writer.
+  // Ownership check before append (CodeRabbit #111; #225): token text AND
+  // inode identity — the pathname must still name our fd's file. If our
+  // lock file was removed/replaced underneath us, appending would race
+  // another writer minting the same seq.
+  let pathStats;
+  try {
+    pathStats = lstatSync(lockPath);
+  } catch (error) {
+    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+  }
+  let fdStats;
+  try {
+    fdStats = fstatSync(lock.fd);
+  } catch (error) {
+    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+  }
+  if (
+    pathStats.isSymbolicLink() ||
+    !pathStats.isFile() ||
+    pathStats.dev !== fdStats.dev ||
+    pathStats.ino !== fdStats.ino
+  ) {
+    fail("io", `board lock ownership lost before append: ${lockPath}`);
+  }
   let current: string;
   try {
     current = readFileSync(lockPath, "utf8");
@@ -902,13 +1231,42 @@ function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
 }
 
 function releaseBoardLock(lock: BoardLock, lockPath: string): void {
-  closeSync(lock.fd);
-  // Unlink only if the file still carries our token; never delete a
-  // successor's fresh lock.
+  let fdDev: number | undefined;
+  let fdIno: number | undefined;
   try {
-    if (readFileSync(lockPath, "utf8") === lock.token) rmSync(lockPath, { force: true });
-  } catch {
-    // Lock already gone (operator cleanup); nothing to release.
+    const fdStats = fstatSync(lock.fd);
+    fdDev = fdStats.dev;
+    fdIno = fdStats.ino;
+  } catch (error) {
+    // Unreadable fd identity: released below by token check only is not
+    // safe, so skip unlinking rather than risk a successor's lock.
+    const ignored = error;
+    void ignored;
+    fdDev = undefined;
+    fdIno = undefined;
+  }
+  closeSync(lock.fd);
+  // Unlink only if the pathname still names our inode carrying our token;
+  // never delete a successor's fresh lock.
+  try {
+    const pathStats = lstatSync(lockPath);
+    if (
+      fdDev !== undefined &&
+      fdIno !== undefined &&
+      !pathStats.isSymbolicLink() &&
+      pathStats.isFile() &&
+      pathStats.dev === fdDev &&
+      pathStats.ino === fdIno &&
+      readFileSync(lockPath, "utf8") === lock.token
+    ) {
+      rmSync(lockPath, { force: true });
+    }
+  } catch (error) {
+    // Lock already gone (operator cleanup, incl. stale reclaim) or
+    // unreadable: nothing safe left to release, and a release failure
+    // must never mask the append outcome. Recorded, not thrown.
+    const ignored = error;
+    void ignored;
   }
 }
 
@@ -927,22 +1285,204 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   if (fd === undefined || originalSize === undefined) return;
   try {
     ftruncateSync(fd, originalSize);
-  } catch {
-    // Best-effort rollback; the io error reported by the caller still fails closed.
+  } catch (error) {
+    // Best-effort rollback; the io error reported by the caller still
+    // fails closed. Recorded, not thrown, so it cannot mask that error.
+    const ignored = error;
+    void ignored;
   }
 }
 
-function appendMessageToBoard(boardPath: string, flags: number, message: BoardMessage): void {
-  let fd: number | undefined;
-  let originalSize: number | undefined;
+interface BoardTail {
+  seq: number;
+  needsSeparator: boolean;
+  truncateTo?: number;
+}
+
+interface BoardTailSegment {
+  text: string;
+  byteStart: number;
+  terminated: boolean;
+  index: number;
+}
+
+/** Count '\n' bytes in `[0, byteOffset)`; only used to correct line numbers on the fail-closed error path. */
+function countNewlinesBefore(fd: number, byteOffset: number): number {
+  let count = 0;
+  let pos = 0;
+  const buf = Buffer.alloc(64 * 1024);
+  while (pos < byteOffset) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, byteOffset - pos), pos);
+    if (n <= 0) break;
+    for (let i = 0; i < n; i += 1) {
+      if (buf[i] === 10) count += 1;
+    }
+    pos += n;
+  }
+  return count;
+}
+
+function parseTailSegment(
+  fd: number,
+  boardPath: string,
+  segment: BoardTailSegment,
+  previousSeq: number,
+): BoardMessage {
   try {
-    fd = openSync(boardPath, flags);
-    originalSize = fstatSync(fd).size;
-    writeAllSync(fd, Buffer.from(`${JSON.stringify(message)}\n`, "utf8"));
+    const record = boardLineRecord(
+      parseBoardLine(segment.text, segment.index, boardPath),
+      segment.index,
+      boardPath,
+    );
+    return parseBoardMessage(record, segment.index, boardPath, previousSeq);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "invalid_board_message") {
+      const accurate = countNewlinesBefore(fd, segment.byteStart);
+      if (accurate !== segment.index) {
+        fail(
+          "invalid_board_message",
+          error.message.replace(`board line ${segment.index + 1} of`, `board line ${accurate + 1} of`),
+        );
+      }
+    }
+    throw error;
+  }
+}
+
+/**
+ * Tail-only seq allocation state (#227): reads a window starting 64KiB
+ * before EOF, expanding until the final two non-empty lines are complete
+ * in-window, and parses only those lines. A valid unterminated final line
+ * needs a `\n` separator before the next append (#226); an unterminated
+ * final line that is invalid JSON is a torn partial append to truncate
+ * under lock, with seq from the previous line. A newline-terminated
+ * invalid final line fails closed. Whole-board validation remains
+ * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
+ */
+function readBoardTail(boardPath: string, noFollow: number): BoardTail {
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return { seq: 0, needsSeparator: false };
+    let windowBytes = 64 * 1024;
+    let segments: BoardTailSegment[] = [];
+    for (;;) {
+      const start = Math.max(0, size - windowBytes);
+      const length = size - start;
+      const buf = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const n = readSync(fd, buf, read, length - read, start + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      const windowBuf = buf.subarray(0, read);
+      const all: BoardTailSegment[] = [];
+      let segStart = 0;
+      let ordinal = 0;
+      for (let i = 0; i < windowBuf.length; i += 1) {
+        if (windowBuf[i] === 10) {
+          all.push({
+            text: windowBuf.subarray(segStart, i).toString("utf8"),
+            byteStart: start + segStart,
+            terminated: true,
+            index: ordinal,
+          });
+          ordinal += 1;
+          segStart = i + 1;
+        }
+      }
+      if (segStart < windowBuf.length) {
+        all.push({
+          text: windowBuf.subarray(segStart).toString("utf8"),
+          byteStart: start + segStart,
+          terminated: false,
+          index: ordinal,
+        });
+      }
+      // The first in-window segment is partial when the window starts
+      // mid-file; complete segments are the ones after the first '\n'.
+      const complete = start > 0 ? all.slice(1) : all;
+      segments = complete.filter((segment) => segment.text.trim() !== "");
+      if (start === 0 || segments.length >= 2) break;
+      windowBytes *= 2;
+    }
+    if (segments.length === 0) return { seq: 0, needsSeparator: false };
+    const last = segments.at(-1);
+    const prev = segments.at(-2);
+    if (last === undefined) return { seq: 0, needsSeparator: false };
+    if (last.terminated) {
+      const message = parseTailSegment(fd, boardPath, last, 0);
+      return { seq: message.seq, needsSeparator: false };
+    }
+    // Unterminated final line.
+    let rawLast: unknown;
+    try {
+      rawLast = JSON.parse(last.text) as unknown;
+    } catch {
+      // Torn partial append: heal by truncating this line under lock and
+      // allocating from the previous line's seq.
+      let prevSeq = 0;
+      if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
+      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart };
+    }
+    let prevSeq = 0;
+    if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
+    let message: BoardMessage;
+    try {
+      const record = boardLineRecord(rawLast, last.index, boardPath);
+      message = parseBoardMessage(record, last.index, boardPath, prevSeq);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "invalid_board_message") {
+        const accurate = countNewlinesBefore(fd, last.byteStart);
+        if (accurate !== last.index) {
+          fail(
+            "invalid_board_message",
+            error.message.replace(`board line ${last.index + 1} of`, `board line ${accurate + 1} of`),
+          );
+        }
+      }
+      throw error;
+    }
+    return { seq: message.seq, needsSeparator: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function appendMessageToBoard(
+  boardPath: string,
+  message: BoardMessage,
+  tail: BoardTail,
+  noFollow: number,
+): void {
+  let fd: number | undefined;
+  let rollbackSize: number | undefined;
+  try {
+    // No O_CREAT (#230): createRun initializes board.jsonl, so a missing
+    // board at append time is corruption to fail closed on, never a
+    // silent restart of seq at 1.
+    fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+    rollbackSize = fstatSync(fd).size;
+    if (tail.truncateTo !== undefined) {
+      ftruncateSync(fd, tail.truncateTo);
+      rollbackSize = tail.truncateTo;
+    }
+    const prefix = tail.needsSeparator ? "\n" : "";
+    writeAllSync(fd, Buffer.from(`${prefix}${JSON.stringify(message)}\n`, "utf8"));
   } catch (error) {
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).
-    rollbackPartialAppend(fd, originalSize);
+    rollbackPartialAppend(fd, rollbackSize);
+    if (fd === undefined && errorCode(error) === "ENOENT") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
     fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -950,35 +1490,41 @@ function appendMessageToBoard(boardPath: string, flags: number, message: BoardMe
 }
 
 function appendUnderLock(
-  dir: string,
   boardPath: string,
-  flags: number,
   validated: ValidatedBoardInput,
-  options: StoreOptions | undefined,
   lock: BoardLock,
   lockPath: string,
+  noFollow: number,
 ): BoardMessage {
   // Re-verify ownership immediately before allocating the seq and writing:
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
-  const existing = readBoard(dir, 0, options);
-  const last = existing.at(-1);
+  const tail = readBoardTail(boardPath, noFollow);
   const message: BoardMessage = {
-    seq: last === undefined ? 1 : last.seq + 1,
+    seq: tail.seq + 1,
     from: validated.from,
     text: validated.text,
     mentions: validated.mentions,
     kind: validated.kind,
   };
-  appendMessageToBoard(boardPath, flags, message);
+  // Ownership re-verification (token + inode) immediately before the
+  // write, after the tail read: fixes #225's duplicate-seq window as far
+  // as pathname locks allow (see the lock protocol comment for the
+  // residual check-to-write race).
+  assertBoardLockOwned(lock, lockPath);
+  appendMessageToBoard(boardPath, message, tail, noFollow);
   return message;
 }
 
 /**
  * Append a message with the next `seq`. Mentions are the union of the
  * explicit `mentions` and any `@tokens` in `text`. Refuses symlinked board
- * files (opened with `O_NOFOLLOW|O_APPEND|O_CREAT` after an `lstat` check).
+ * files (opened with `O_NOFOLLOW|O_APPEND` after an `lstat` check;
+ * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
+ * so a missing board fails closed instead of silently restarting seq at
+ * 1) and validates `run.json` via {@link loadRun} first (#230): board
+ * appends only ever land in a real, published run.
  */
 export function appendBoardMessage(
   runDir: string,
@@ -987,15 +1533,23 @@ export function appendBoardMessage(
 ): BoardMessage {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateBoardInput(input);
+  // #230: a run whose run.json is missing/corrupt refuses board posts
+  // fail-closed; the board APIs never split-brain from loadRun/listRuns.
+  loadRun(dir, options);
 
   const boardPath = join(dir, "board.jsonl");
   assertFileSafe(boardPath);
+  try {
+    lstatSync(boardPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot inspect board ${boardPath}: ${errorMessage(error)}`);
+  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
   const lockPath = `${boardPath}.lock`;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return appendUnderLock(dir, boardPath, flags, validated, options, lock, lockPath);
+    return appendUnderLock(boardPath, validated, lock, lockPath, noFollow);
   } finally {
     releaseBoardLock(lock, lockPath);
   }

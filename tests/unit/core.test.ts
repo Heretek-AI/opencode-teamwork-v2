@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -7,15 +16,18 @@ import {
   VERSION,
   appendBoardMessage,
   assertModelAvailable,
+  boardLockStatus,
   createRun,
   doneMessage,
   isValidRunId,
   listRuns,
+  listRunsDetailed,
   loadRun,
   messagesFor,
   projectKeyForProjectDir,
   readBoard,
   readBoardForMember,
+  recoverStaleBoardLock,
   resolveRunDir,
   validatePlan,
   validateView,
@@ -40,6 +52,23 @@ function makeTemp(): { root: string; xdg: string; project: string } {
   const project = join(root, "my project_x");
   mkdirSync(project, { recursive: true });
   return { root, xdg, project };
+}
+
+/** A pid no process holds (ESRCH), for planting dead-owner lock tokens. */
+function findDeadPid(): number {
+  for (let candidate = 999_999; candidate > 1; candidate -= 1) {
+    if (candidate === process.pid) continue;
+    try {
+      process.kill(candidate, 0);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === "ESRCH") return candidate;
+    }
+  }
+  throw new Error("no dead pid available for lock test");
+}
+
+function deadLockToken(): string {
+  return `${findDeadPid()}:deadbeefdeadbeefdeadbeefdeadbeef`;
 }
 
 function expectCode(fn: () => unknown, code: RunErrorCode): void {
@@ -498,5 +527,289 @@ describe("quota gate (§5, runtime-governed)", () => {
       "quota_exhausted",
     );
     expectCode(() => assertModelAvailable({ quotaRemaining: Number.NaN }), "invalid_input");
+  });
+});
+
+// Regression suites for the Tier 1A audit issues (#224-#231, #248, #189,
+// #249, #154). Each test below fails on the pre-fix core.
+
+describe("board lock stale reclaim (#224/#248/#189)", () => {
+  test("dead-pid lock reports stale, recovers once, then appends with monotonic seq", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "before crash" }, { dataDir: xdg });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, deadLockToken());
+
+    const status = boardLockStatus(run.runDir, { dataDir: xdg });
+    expect(status.state).toBe("stale");
+    expect(status.lockPath).toBe(lockPath);
+    expect(status.ownerPid).toBe(findDeadPid());
+
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    // Second recovery: nothing stale left to remove.
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("none");
+
+    const after = appendBoardMessage(run.runDir, { from: "w1", text: "after recovery" }, { dataDir: xdg });
+    expect(after.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  test("append reclaims a dead-owner lock immediately instead of timing out", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl.lock"), deadLockToken());
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("live lock (own pid token) is reported live and never reclaimed", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    const token = `${process.pid}:deadbeefdeadbeefdeadbeefdeadbeef`;
+    writeFileSync(lockPath, token);
+    const status = boardLockStatus(run.runDir, { dataDir: xdg });
+    expect(status).toEqual({ state: "live", lockPath, ownerPid: process.pid });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(readFileSync(lockPath, "utf8")).toBe(token);
+  });
+
+  test("empty/unparseable lock is unknown and never reclaimed", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, "");
+    expect(boardLockStatus(run.runDir, { dataDir: xdg })).toEqual({
+      state: "unknown",
+      lockPath,
+      ownerPid: null,
+    });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+});
+
+describe("torn board tail (#226/#227/#228)", () => {
+  test("unterminated torn final line is ignored on read and healed on append", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":3,"from":"w1","text":"torn-no-newline');
+
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+    const healed = appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg });
+    expect(healed.seq).toBe(3);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual([
+      "1:m1",
+      "2:m2",
+      "3:after",
+    ]);
+  });
+
+  test("newline-terminated corrupt line still fails closed on read and append", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":2,"from":"w1",broken\n');
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+  });
+
+  test("valid final line without trailing newline is repaired on append, not corrupted", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const first = { seq: 1, from: "w1", text: "no-nl", mentions: [] as string[], kind: "message" as const };
+    writeFileSync(join(run.runDir, "board.jsonl"), JSON.stringify(first));
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    const second = appendBoardMessage(run.runDir, { from: "w1", text: "third" }, { dataDir: xdg });
+    expect(second.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual([
+      "1:no-nl",
+      "2:third",
+    ]);
+  });
+
+  test("tail seq allocation stays correct (and heals) beyond the 64KiB window", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lines: string[] = [];
+    for (let i = 1; i <= 5000; i += 1) {
+      lines.push(JSON.stringify({ seq: i, from: "w1", text: `m${i}`, mentions: [], kind: "message" }));
+    }
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "tail" }, { dataDir: xdg });
+    expect(posted.seq).toBe(5001);
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":5002,"from":"w1","text":"torn');
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).length).toBe(5001);
+    const healed = appendBoardMessage(run.runDir, { from: "w1", text: "healed" }, { dataDir: xdg });
+    expect(healed.seq).toBe(5002);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(all.length).toBe(5002);
+    expect(all.at(-1)?.seq).toBe(5002);
+  });
+});
+
+describe("run.json/board lineage on append (#230)", () => {
+  test("append with corrupt run.json throws instead of posting split-brain", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "still appends" }, { dataDir: xdg }),
+      "invalid_json",
+    );
+    // Board untouched by the refused append: restore run.json validity is
+    // not needed to observe the on-disk board still holds only m1.
+    const raw = readFileSync(join(run.runDir, "board.jsonl"), "utf8").trim().split("\n");
+    expect(raw.length).toBe(1);
+  });
+
+  test("append after board deletion fails closed as board missing, never seq 1", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const text of ["a", "b", "c"]) {
+      appendBoardMessage(run.runDir, { from: "w1", text }, { dataDir: xdg });
+    }
+    rmSync(join(run.runDir, "board.jsonl"));
+    let caught: unknown;
+    try {
+      appendBoardMessage(run.runDir, { from: "w9", text: "new history" }, { dataDir: xdg });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RunError);
+    expect((caught as RunError).code).toBe("not_found");
+    expect((caught as RunError).message).toContain("board missing");
+    expect(existsSync(join(run.runDir, "board.jsonl"))).toBe(false);
+  });
+});
+
+describe("listRunsDetailed corrupt visibility (#154/#229)", () => {
+  test("corrupt, missing-run.json and symlinked entries are reported, never silently dropped", () => {
+    const { xdg, project } = makeTemp();
+    const good = createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
+    const bad = createRun(project, { dataDir: xdg, runId: "run-badjson", now: "2026-01-02T00:00:00.000Z" });
+    writeFileSync(join(bad.runDir, "run.json"), "{bad json");
+    const orphanDir = join(dirname(good.runDir), "run-orphan");
+    mkdirSync(orphanDir, { recursive: true });
+    symlinkSync(good.runDir, join(dirname(good.runDir), "run-link"), "dir");
+
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(listing.corrupt.map((c) => `${c.runId}:${c.code}`)).toEqual([
+      "run-badjson:invalid_json",
+      "run-link:symlink",
+      "run-orphan:not_found",
+    ]);
+    for (const entry of listing.corrupt) {
+      expect(entry.runDir).toBe(join(dirname(good.runDir), entry.runId));
+      expect(entry.error.length).toBeGreaterThan(0);
+    }
+    // Compat wrapper still returns only the loadable runs.
+    expect(listRuns(project, { dataDir: xdg }).map((r) => r.runId)).toEqual(["run-good"]);
+  });
+
+  test("missing project store yields empty listing", () => {
+    const { root, xdg } = makeTemp();
+    expect(listRunsDetailed(join(root, "never-run"), { dataDir: xdg })).toEqual({
+      runs: [],
+      corrupt: [],
+    });
+  });
+
+  test("failed createRun over a pre-existing dir preserves it (not created by us, #229)", () => {
+    const { xdg, project } = makeTemp();
+    const runDir = resolveRunDir(project, "run-taken", { dataDir: xdg });
+    mkdirSync(runDir, { recursive: true });
+    const sentinel = join(runDir, "sentinel.txt");
+    writeFileSync(sentinel, "not ours");
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-taken" }), "already_exists");
+    expect(readFileSync(sentinel, "utf8")).toBe("not ours");
+  });
+});
+
+describe("atomic tmp sweep (#231)", () => {
+  test("writePlan removes stale plan.json.tmp orphans stranded by a killed writer", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    const orphan = join(run.runDir, "plan.json.tmp-999999-deadbeefdeadbeef");
+    writeFileSync(orphan, "stranded payload");
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(false);
+    const onDisk = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(onDisk["goal"]).toEqual(rec(validPlan()["goal"]));
+  });
+
+  test("writeView removes stale view.json.tmp orphans", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const orphan = join(run.runDir, "view.json.tmp-999999-deadbeefdeadbeef");
+    writeFileSync(orphan, "stranded payload");
+    writeView(run.runDir, validView(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(true);
+  });
+});
+
+describe("agy board parity (#249)", () => {
+  test("genuine agy-shaped lines parse: agent alias, kind brief, derived mentions", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Synthetic lines in the exact agy 1.6.1 board shape (agent/kind/time/
+    // request_id; done posts carry no kind). No bundle files committed.
+    const lines = [
+      JSON.stringify({
+        seq: 1,
+        agent: "coordinator",
+        text: "@alpha You own seed.txt only and must not touch other files.",
+        time: "2026-12-21 23:11:42",
+        kind: "brief",
+        request_id: "11111111-2222-3333-4444-555555555555",
+      }),
+      JSON.stringify({
+        seq: 2,
+        agent: "alpha",
+        text: "@coordinator [done] Wrote the seed file.",
+        time: "2026-12-21 23:11:49",
+        request_id: "66666666-7777-8888-9999-000000000000",
+      }),
+    ];
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messages).toEqual([
+      {
+        seq: 1,
+        from: "coordinator",
+        text: "@alpha You own seed.txt only and must not touch other files.",
+        mentions: ["alpha"],
+        kind: "message",
+      },
+      {
+        seq: 2,
+        from: "alpha",
+        text: "@coordinator [done] Wrote the seed file.",
+        mentions: ["coordinator"],
+        kind: "message",
+      },
+    ]);
+    // Appending after an agy board allocates from its tail seq.
+    const posted = appendBoardMessage(run.runDir, { from: "beta", text: "@all ack" }, { dataDir: xdg });
+    expect(posted.seq).toBe(3);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
   });
 });
