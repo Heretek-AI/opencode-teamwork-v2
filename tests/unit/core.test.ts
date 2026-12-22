@@ -209,6 +209,20 @@ function git(cwd: string, args: readonly string[]): string {
 
 const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
 
+/** Set env vars for `fn`, restoring prior values afterwards (#351 poison legs). */
+function withPoisonedEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+  for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 /** Absolute real `git` (first executable PATH entry), for fake-git wrappers. */
 function findRealGit(): string {
   for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
@@ -223,8 +237,8 @@ function findRealGit(): string {
   throw new Error("no real git found on PATH for fake-git wrapper tests");
 }
 
-/** Env for child processes in fake-git tests: PATH override + git-location scrub. */
-function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+/** Child env with ambient git-location vars scrubbed (no PATH change). */
+function scrubbedChildEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const name of [
     "GIT_DIR",
@@ -237,6 +251,12 @@ function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
   ]) {
     delete env[name];
   }
+  return env;
+}
+
+/** Env for child processes in trojan tests: PATH shadow + git-location scrub. */
+function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+  const env = scrubbedChildEnv();
   env["PATH"] = `${fakeBin}${delimiter}${process.env["PATH"] ?? ""}`;
   return env;
 }
@@ -266,6 +286,14 @@ function runChild(scriptPath: string, args: string[], env: Record<string, string
     child.once("error", (error) => resolveRun({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
     child.once("exit", (code) => resolveRun({ code, stdout, stderr }));
   });
+}
+
+/** Bare clone of a temp repo (#338): common dir IS the bare root. */
+function makeBareRepo(): { root: string; xdg: string; bare: string; head: string } {
+  const { root, xdg, project, head } = makeGitRepo();
+  const bare = join(root, "bare.git");
+  git(root, ["clone", "-q", "--bare", project, bare]);
+  return { root, xdg, bare, head: git(bare, ["rev-parse", "HEAD"]) };
 }
 
 /** Temp git repo with one committed file on branch `main` (Tier 3B). */
@@ -2747,30 +2775,228 @@ describe("member registry (Tier 3A, §3.1)", () => {
 // ---------------------------------------------------------------------------
 
 describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  // #351: the dropped-var matrix is hardcoded HERE (never imported from
+  // core), so shrinking core's scrub surface cannot shrink the test with
+  // it. Every var below must stay OUT of the #317 allowlist; several legs
+  // additionally poison the var with a value that observably redirects or
+  // executes when leaked (raw-git effects verified per var).
+  const GIT_DROPPED_ENV_VARS = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_TRACE",
+    "GIT_TRACE_SETUP",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ];
+
+  test("allowlist is exactly [PATH] and drops every poisoned git var (#351)", () => {
+    expect(GIT_ENV_ALLOWLIST).toEqual(["PATH"]);
+    for (const name of GIT_DROPPED_ENV_VARS) {
+      expect(GIT_ENV_ALLOWLIST, name).not.toContain(name);
+    }
+  });
+
   test("ambient GIT_DIR/GIT_WORK_TREE from a git hook do not redirect core git ops", () => {
     // Regression: under `git push`, the hook env exports GIT_DIR pointing
     // at the OUTER repo; unscrubbed, gitCommonDirFor(tempNonRepo) returned
     // the outer repo's .git and pinRunHead stamped the outer branch/dirty.
     const { project } = makeGitRepo();
     const { project: plain } = makeTemp();
-    const poison = join(project, ".git");
-    // Poison vars are NOT on core's allowlist (#317) — save/restore them
-    // explicitly so this test cannot leak them into later tests.
-    expect(GIT_ENV_ALLOWLIST).not.toContain("GIT_DIR");
-    const saved: Array<[string, string | undefined]> = ["GIT_DIR", "GIT_WORK_TREE"].map(
-      (name): [string, string | undefined] => [name, process.env[name]],
-    );
-    try {
-      process.env["GIT_DIR"] = poison;
-      process.env["GIT_WORK_TREE"] = project;
+    withPoisonedEnv({ GIT_DIR: join(project, ".git"), GIT_WORK_TREE: project }, () => {
       expect(gitCommonDirFor(plain)).toBeNull();
       expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+    });
+  });
+
+  test("each ambient location var poisoned alone does not redirect common-dir, key, or pin (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison351" });
+    const common = join(realpathSync(project), ".git");
+    const key = projectKeyForProjectDir(project);
+    // Per-var poison values with a raw-git-observable leak effect (verified
+    // against ambient git): GIT_DIR/GIT_COMMON_DIR redirect the common
+    // dir, GIT_WORK_TREE/GIT_INDEX_FILE flip the status survey dirty,
+    // GIT_OBJECT_DIRECTORY breaks the status object lookup. ALTERNATE and
+    // NAMESPACE have no solo effect on these ops (absence is pinned by
+    // the allowlist test above + the combined leg below).
+    const poisons: Array<[string, string]> = [
+      ["GIT_DIR", join(other, ".git")],
+      ["GIT_WORK_TREE", other],
+      ["GIT_INDEX_FILE", join(root, "poison-index-absent")],
+      ["GIT_OBJECT_DIRECTORY", root],
+      ["GIT_ALTERNATE_OBJECT_DIRECTORIES", root],
+      ["GIT_COMMON_DIR", join(other, ".git")],
+      ["GIT_NAMESPACE", "poison-namespace"],
+    ];
+    for (const [name, value] of poisons) {
+      withPoisonedEnv({ [name]: value }, () => {
+        expect(gitCommonDirFor(plain), name).toBeNull();
+        expect(gitCommonDirFor(project), name).toBe(common);
+        expect(projectKeyForProjectDir(project), name).toBe(key);
+        expect(pinRunHead(run.runDir, { dataDir: xdg }), name).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      });
     }
+  });
+
+  test("all dropped vars poisoned together still pin the real repo and execute no marker (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-all" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    const tracePath = join(root, "git-trace.log");
+    withPoisonedEnv(
+      {
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: join(root, "poison-index-absent"),
+        GIT_OBJECT_DIRECTORY: root,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: root,
+        GIT_COMMON_DIR: join(other, ".git"),
+        GIT_NAMESPACE: "poison-namespace",
+        GIT_CEILING_DIRECTORIES: root,
+        GIT_CONFIG_GLOBAL: cfg,
+        GIT_CONFIG_SYSTEM: cfg,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'`,
+        GIT_TRACE: tracePath,
+      },
+      () => {
+        expect(gitCommonDirFor(plain)).toBeNull();
+        expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
+        expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(tracePath)).toBe(false);
+  });
+
+  test("each config-exec var poisoned alone does not execute its fsmonitor marker (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-cfg" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    // Raw-git verified: each of these makes `git status` execute the
+    // fsmonitor script when leaked. GIT_CONFIG alone does not (absence
+    // only, pinned above).
+    const legs: Array<Record<string, string>> = [
+      { GIT_CONFIG_GLOBAL: cfg },
+      { GIT_CONFIG_SYSTEM: cfg },
+      { GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'` },
+      { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: script },
+    ];
+    for (const vars of legs) {
+      rmSync(marker, { force: true });
+      withPoisonedEnv(vars, () => {
+        expect(pinRunHead(run.runDir, { dataDir: xdg }).dirty).toBe(false);
+      });
+      expect(existsSync(marker), Object.keys(vars).join(",")).toBe(false);
+    }
+  });
+
+  test("GIT_TEMPLATE_DIR post-checkout hook is not executed by a branch clone (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl351" });
+    addMember(run.runDir, { name: "carol" }, { dataDir: xdg });
+    const marker = join(root, "template-postcheckout.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeFileSync(
+      join(templateDir, "hooks", "post-checkout"),
+      `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`,
+    );
+    chmodSync(join(templateDir, "hooks", "post-checkout"), 0o755);
+    const ws = withPoisonedEnv({ GIT_TEMPLATE_DIR: templateDir }, () =>
+      createMemberWorkspace(run.runDir, project, "carol", "branch", { dataDir: xdg }),
+    );
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_CEILING_DIRECTORIES does not split projectKey/store bucket subdir-vs-root (#320)", () => {
+    const { xdg, project } = makeGitRepo();
+    const deep = join(project, "sub", "deep");
+    mkdirSync(deep, { recursive: true });
+    const common = join(realpathSync(project), ".git");
+    const rootKey = projectKeyForProjectDir(project);
+    expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+    withPoisonedEnv({ GIT_CEILING_DIRECTORIES: project }, () => {
+      expect(gitCommonDirFor(deep)).toBe(common);
+      expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+      expect(projectKeyForProjectDir(project)).toBe(rootKey);
+      const run = createRun(deep, { dataDir: xdg, runId: "run-ceiling" });
+      expect(run.runDir).toContain(join("opencode", "teamwork", rootKey, "run-ceiling"));
+      expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId)).toContain("run-ceiling");
+    });
+  });
+
+  test("bare repo: createRun pins HEAD/branch with dirty=false instead of io on the status leg (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    // Key logic is already bare-aware (common dir is the repo root): v1 == v2.
+    expect(gitCommonDirFor(bare)).toBe(realpathSync(bare));
+    expect(projectKeyForProjectDir(bare)).toBe(legacyProjectKey(bare));
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare" });
+    expect(run.headSha).toBe(head);
+    expect(run.branch).toBe("main");
+    expect(run.dirty).toBe(false);
+    expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({ headSha: head, branch: "main", dirty: false });
+    expect(listRunsDetailed(bare, { dataDir: xdg }).runs.map((r) => r.runId)).toEqual(["run-bare"]);
+  });
+
+  test("bare repo: share and branch workspaces survey clean instead of io (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare-ws" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const share = createMemberWorkspace(run.runDir, bare, "alice", "share", { dataDir: xdg });
+    expect(share.mode).toBe("share");
+    expect(share.baseHead).toBe(head);
+    expect(share.dirtyAtAdd).toBe(false);
+    const branch = createMemberWorkspace(run.runDir, bare, "bob", "branch", { dataDir: xdg });
+    expect(branch.mode).toBe("branch");
+    expect(branch.baseHead).toBe(head);
+    expect(branch.dirtyAtAdd).toBe(false);
+    expect(existsSync(join(branch.path as string, "file.txt"))).toBe(true);
   });
 
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
@@ -2907,14 +3133,82 @@ describe("#392 broken git must fail closed (probe/pin paths)", () => {
   });
 });
 
+describe("#342 trusted git resolution (no PATH-shadow execution)", () => {
+  // Child-process legs: core caches the resolved git path once per
+  // process, so PATH injection must happen before the child's first
+  // spawn. The trojan fake writes a marker and exits 42; a hardened
+  // resolver must skip it (tmpdir shadow / symlink-to-tmp shadow) and
+  // either fall through to the real trusted git or fail closed (io)
+  // when no trusted git remains — never execute the fake.
+  function trojanChildScript(root: string): string {
+    const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+    const scriptPath = join(root, "trojan342-child.ts");
+    writeFileSync(
+      scriptPath,
+      [
+        `import { gitCommonDirFor } from ${JSON.stringify(corePath)};`,
+        "const projectDir = process.argv[2];",
+        "try {",
+        "  console.log('CHILD_OK ' + JSON.stringify(gitCommonDirFor(projectDir)));",
+        "} catch (error) {",
+        "  const e = error as { code?: unknown; message?: unknown };",
+        "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+        "  process.exit(1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    return scriptPath;
+  }
+
+  test(
+    "trojan git first in PATH shadow dir is not executed; real git answers",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan.marker");
+      const bin = writeFakeGit(root, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      const scriptPath = trojanChildScript(root);
+      const result = await runChild(scriptPath, [project], fakeGitChildEnv(bin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).toContain(join(realpathSync(project), ".git"));
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+
+  test(
+    "trojan git symlink first in PATH is not executed; PATH with only the trojan fails closed io",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan-symlink.marker");
+      const trojanScript = join(root, "trojan-real.sh");
+      writeFileSync(trojanScript, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      chmodSync(trojanScript, 0o755);
+      const linkBin = join(root, "linkbin");
+      mkdirSync(linkBin, { recursive: true });
+      symlinkSync(trojanScript, join(linkBin, "git"));
+      const scriptPath = trojanChildScript(root);
+      const withReal = await runChild(scriptPath, [project], fakeGitChildEnv(linkBin));
+      expect(withReal.stdout).toContain("CHILD_OK");
+      expect(existsSync(marker)).toBe(false);
+      const onlyTrojan = fakeGitChildEnv(linkBin);
+      onlyTrojan["PATH"] = linkBin;
+      const alone = await runChild(scriptPath, [project], onlyTrojan);
+      expect(alone.stdout).toContain("CHILD_THROW io");
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+});
+
 describe("#431 core git spawns carry an explicit maxBuffer", () => {
   test(
     "createRun pins dirty on >1MiB git status output instead of ENOBUFS rollback",
     async () => {
       // Fake git (child process: core caches the resolved git path per
-      // process, so PATH injection must happen before the child's first
-      // spawn): `status --porcelain` emits ~3.6MB and exits 0, everything
-      // else delegates to the real git. Pre-fix the 1MiB spawnSync default
+      // process, so the #342 test seam must be set before the child's
+      // first spawn): `status --porcelain` emits ~3.6MB and exits 0,
+      // everything else delegates to the real git. Pre-fix the 1MiB spawnSync default
       // raised ENOBUFS, surveyRunHead collapsed it to a causeless
       // "exit unknown" io error and createRun rolled back a healthy repo.
       const { root, xdg, project } = makeGitRepo();
@@ -2937,8 +3231,9 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { createRun } from ${JSON.stringify(corePath)};`,
-          "const [projectDir, dataDir] = process.argv.slice(2);",
+          `import { createRun, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  const run = createRun(projectDir, { dataDir, runId: 'run-bigstatus' });",
           "  console.log('CHILD_OK ' + JSON.stringify({ dirty: run.dirty, headSha: run.headSha ?? null }));",
@@ -2950,7 +3245,7 @@ describe("#431 core git spawns carry an explicit maxBuffer", () => {
           "",
         ].join("\n"),
       );
-      const result = await runChild(scriptPath, [project, xdg], fakeGitChildEnv(fakeBin));
+      const result = await runChild(scriptPath, [project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
       expect(result.stdout).toContain("CHILD_OK");
       expect(result.stdout).not.toContain("CHILD_THROW");
       expect(result.code).toBe(0);
@@ -3084,8 +3379,9 @@ describe("#432 compound ops carry an overall git deadline", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
-          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
           "  console.log('CHILD_OK');",
@@ -3098,7 +3394,7 @@ describe("#432 compound ops carry an overall git deadline", () => {
         ].join("\n"),
       );
       const started = Date.now();
-      const result = await runChild(scriptPath, [run.runDir, project, xdg], fakeGitChildEnv(fakeBin));
+      const result = await runChild(scriptPath, [run.runDir, project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
       const elapsed = Date.now() - started;
       expect(result.stdout).toContain("CHILD_THROW io");
       expect(result.stdout).toContain("cannot create share workspace");
@@ -3444,8 +3740,9 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
       writeFileSync(
         scriptPath,
         [
-          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
-          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
           "try {",
           "  const ws = createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
           "  console.log('CHILD_OK ' + JSON.stringify(ws));",
@@ -3457,10 +3754,11 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
           "",
         ].join("\n"),
       );
-      const env = fakeGitChildEnv(fakeBin);
+      const env = scrubbedChildEnv();
+      const fakeGitPath = join(fakeBin, "git");
       const [first, second] = await Promise.all([
-        runChild(scriptPath, [run.runDir, project, xdg], env),
-        runChild(scriptPath, [run.runDir, project, xdg], env),
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
       ]);
       const results = [first, second];
       for (const result of results) {

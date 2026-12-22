@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   collectDoctorInfo,
   defaultPluginPath,
@@ -652,6 +653,50 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
     const started = Date.now();
     expect(defaultVersionProbe(ignBin, ["--version"], 300)).toEqual({ status: "timeout" });
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test("bare-name probe never executes a PATH-shadow trojan opencode (#347)", async () => {
+    // Trojan fake first in PATH (temp shadow dir): the probe must resolve
+    // through core's trusted-dir discipline (#342) — the shadow is skipped
+    // (real trusted opencode later in PATH, or not_found when the shadow
+    // is the only entry) and the marker is never written. Doctor (default
+    // probe, no injection) must likewise never run it or echo its version.
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-trojan-"));
+    const marker = join(dir, "trojan.marker");
+    const shadow = join(dir, "fakebin");
+    mkdirSync(shadow, { recursive: true });
+    writeProbeScript(shadow, "opencode", `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho 'opencode 9.9.9'\n`);
+    const savedPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = `${shadow}${delimiter}${savedPath ?? ""}`;
+      const probed = defaultVersionProbe("opencode", ["--version"]);
+      expect(existsSync(marker)).toBe(false);
+      if (probed.status === "ok") expect(probed.version).not.toContain("9.9.9");
+      const { io, out } = captureIO({ configPath: missingConfigPath(), pluginPath: PLUGIN_PATH });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(out.join("\n")).not.toContain("9.9.9");
+      process.env["PATH"] = shadow;
+      expect(defaultVersionProbe("opencode", ["--version"])).toEqual({ status: "not_found" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  test("slash-relative probe command is never spawned from cwd (#347)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-rel-"));
+    const marker = join(dir, "rel.marker");
+    writeProbeScript(dir, "oc-rel", `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho 'opencode v2.6.6'\n`);
+    const savedCwd = process.cwd();
+    try {
+      process.chdir(dir);
+      expect(defaultVersionProbe("./oc-rel", ["--version"])).toEqual({ status: "not_found" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      process.chdir(savedCwd);
+    }
   });
 
   test("doctor lines distinguish all probe states and still exit 0", async () => {
@@ -1602,7 +1647,12 @@ describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
     );
     expect(Math.max(...failedLines.map((l) => l.length))).toBeLessThan(700);
 
-    const fakeBin = mkdtempSync(join(tmpdir(), "tw-p3-fakebin-"));
+    // Seam (#387 x #342): the fake must live in a trusted-class dir
+    // ($HOME/<seg>/bin, euid-owned, non-world-writable) — a tmpdir
+    // shadow is correctly refused by core's trusted resolution now.
+    const fakeRoot = mkdtempSync(join(homedir(), ".tw-p3-fakebin-"));
+    const fakeBin = join(fakeRoot, "bin");
+    mkdirSync(fakeBin, { recursive: true });
     const marker = join(fakeBin, "argv0.txt");
     writeFileSync(
       join(fakeBin, "opencode"),
@@ -2580,9 +2630,9 @@ const CLI_ENTRY = join(import.meta.dir, "../../src/cli/index.ts");
 
 function runCliSubprocess(
   args: string[],
-  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string },
+  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string; entry?: string },
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(opts.executable ?? "bun", [CLI_ENTRY, ...args], {
+  const result = spawnSync(opts.executable ?? "bun", [opts.entry ?? CLI_ENTRY, ...args], {
     cwd: opts.cwd,
     encoding: "utf8",
     timeout: 60_000,
@@ -2664,12 +2714,15 @@ describe("CLI subprocess exit codes (#401 process.exit glue)", () => {
 });
 
 // ---- #392: any git failure must surface loudly, never silently ----
-// Wave-2 repro (fake-git exit-128 PATH): a run created in a linked worktree
+// Wave-2 repro (fake-git exit-128): a run created in a linked worktree
 // with real git became invisible to `status` (healthy-empty "no runs",
 // exit 0) and `run create` succeeded with no headSha/branch/dirty pin and
-// zero stderr. These subprocess tests replay that shape at the OS level:
-// the CLI is launched by absolute bun path so the child's PATH can shadow
-// (or remove) git entirely.
+// zero stderr. These subprocess tests replay that shape at the OS level.
+// PATH shadows are no longer executed (#342 trusted-dir resolution — see
+// the trojan legs in core.test.ts), so the fake git is injected through
+// core's explicit test seam via a wrapper entry that calls the same
+// shipped main() and propagates its exit code; the missing-git leg keeps
+// the real entry with an empty PATH.
 
 describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", () => {
   function gitOk(cwd: string, args: readonly string[]): void {
@@ -2695,12 +2748,27 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
     return { root, xdg, project, linked };
   }
 
-  function fakeGitPath(root: string, script: string): string {
+  /** Wrapper entry: inject `script` as core's git via the #342 test seam, then run shipped main(). */
+  function brokenGitWrapper(root: string, script: string): string {
     const bin = join(root, "fakebin");
     mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "git"), script);
-    chmodSync(join(bin, "git"), 0o755);
-    return `${bin}:/usr/bin:/bin`;
+    const fakeGit = join(bin, "git");
+    writeFileSync(fakeGit, script);
+    chmodSync(fakeGit, 0o755);
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const cliPath = join(import.meta.dir, "../../src/cli/index.ts");
+    const wrapper = join(root, "broken-git-cli.ts");
+    writeFileSync(
+      wrapper,
+      [
+        `import { setGitPathForTest } from ${JSON.stringify(corePath)};`,
+        `import { main } from ${JSON.stringify(cliPath)};`,
+        `setGitPathForTest(${JSON.stringify(fakeGit)});`,
+        "process.exit(await main(process.argv.slice(2)));",
+        "",
+      ].join("\n"),
+    );
+    return wrapper;
   }
 
   const EXIT128 = "#!/bin/sh\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n";
@@ -2725,7 +2793,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: linked,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, EXIT128) },
+        entry: brokenGitWrapper(root, EXIT128),
       });
       expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
       expect(broken.stdout).not.toContain("no runs");
@@ -2743,7 +2811,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: project,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, EXIT128) },
+        entry: brokenGitWrapper(root, EXIT128),
       });
       expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
       expect(broken.stdout).not.toContain("runId:");
@@ -2765,7 +2833,7 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
         cwd: project,
         xdg,
         executable: process.execPath,
-        env: { PATH: fakeGitPath(root, "#!/bin/sh\nkill -9 $$\n") },
+        entry: brokenGitWrapper(root, "#!/bin/sh\nkill -9 $$\n"),
       });
       expect(signalDeath.status, `stdout=${signalDeath.stdout} stderr=${signalDeath.stderr}`).toBe(1);
       expect(signalDeath.stderr).toContain("ERROR:");

@@ -74,7 +74,7 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const VERSION = "0.1.0";
@@ -370,44 +370,221 @@ interface GitRunResult {
 
 let cachedGitPath: string | null | undefined;
 
-/**
- * Resolve `git` to an absolute, verified-executable path ONCE (S4036):
- * never spawn by PATH name, where a writable PATH entry could substitute
- * a trojan binary. Searches `PATH` entries in order but only accepts a
- * regular non-symlink file with an execute bit; the search itself is by
- * explicit path joins. `null` (unavailable) is cached too — a git binary
- * appearing mid-process is not picked up (documented).
- */
-function resolveGitPath(): string | null {
-  if (cachedGitPath !== undefined) return cachedGitPath;
-  cachedGitPath = findGitOnPath();
-  return cachedGitPath;
+function currentUid(): number {
+  return typeof process.geteuid === "function" ? process.geteuid() : -1;
 }
 
-function findGitOnPath(): string | null {
-  const pathEnv = process.env["PATH"];
-  if (pathEnv === undefined || pathEnv === "") return null;
-  for (const dir of pathEnv.split(delimiter)) {
-    // Absolute entries only: a relative entry (or ".") would resolve
-    // against the caller's cwd — attacker-controllable here.
-    if (dir === "" || !isAbsolute(dir)) continue;
-    const candidate = join(dir, "git");
+function currentGid(): number {
+  return typeof process.getgid === "function" ? process.getgid() : -1;
+}
+
+function isWorldWritable(mode: number): boolean {
+  return (mode & 0o002) !== 0;
+}
+
+function canonicalTmpRoot(): string | null {
+  try {
+    return realpathSync.native(tmpdir());
+  } catch {
+    const t = tmpdir();
+    return t === "" ? null : t;
+  }
+}
+
+function isAtOrUnderDir(dir: string, root: string): boolean {
+  return dir === root || dir.startsWith(root + sep);
+}
+
+/**
+ * Every component from `/` down to `dir` (already canonical) is owned by
+ * root or the current euid and none is world-writable. A shadow dir in a
+ * world-writable ancestor (e.g. under the sticky system temp dir) fails
+ * here even when the shadow dir itself is owner-only.
+ */
+function pathComponentsClean(dir: string): boolean {
+  const uid = currentUid();
+  const clean = (p: string): boolean => {
     try {
-      // Canonicalize through symlinks (a PATH git reached via symlink —
-      // e.g. /usr/local/bin/git -> ../Cellar/... — is a working install,
-      // not a trojan signal), then verify the RESOLVED target is a
-      // regular executable file. The returned path is absolute+canonical,
-      // still never a bare PATH name at spawn time.
-      const resolved = realpathSync.native(candidate);
-      const stats = lstatSync(resolved);
-      if (!stats.isFile() || stats.isSymbolicLink()) continue;
-      if ((stats.mode & 0o111) === 0) continue;
-      return resolved;
+      const s = statSync(p);
+      if (uid >= 0 && s.uid !== 0 && s.uid !== uid) return false;
+      return !isWorldWritable(s.mode);
+    } catch {
+      return false;
+    }
+  };
+  if (!clean(sep)) return false;
+  let cur: string = sep;
+  for (const part of dir.split(sep)) {
+    if (part === "") continue;
+    cur = join(cur, part);
+    if (!clean(cur)) return false;
+  }
+  return true;
+}
+
+/** Well-known system bin dirs that need no ownership-shape inference. */
+const SYSTEM_BIN_DIRS: ReadonlySet<string> = new Set([
+  "/bin",
+  "/sbin",
+  "/usr/bin",
+  "/usr/sbin",
+  "/usr/local/bin",
+  "/usr/local/sbin",
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+  "/opt/local/bin",
+  "/opt/.linuxbrew/bin",
+]);
+
+const LINUXBREW_BIN_RE = /^\/(?:home|Users)\/[^/]+\/\.linuxbrew\/(?:bin|sbin)$/;
+
+/**
+ * A PATH directory earns trust (per-#342) only when ALL hold: canonical
+ * dir owned by root/current user, not world-writable (group-writable
+ * only by the user's own group), no world-writable/foreign-owned
+ * ancestor, never inside the system temp dir — AND it matches a trust
+ * class: root-owned system dirs, the well-known system/Homebrew bins,
+ * Linuxbrew homes (`/home/<user>/.linuxbrew/bin`), or user bin dirs
+ * directly under `$HOME` (`<seg>/bin|sbin|shims`, `.local/share/<seg>/shims`).
+ * A trojan shadow dir (temp dir, project checkout, world/foreign-writable
+ * dir) matches no class and is skipped. Residual, documented: a
+ * bin-shaped dir directly under `$HOME` is trusted by design — writing
+ * there already means home-directory write access.
+ */
+function trustedBinDir(canonicalDir: string): boolean {
+  let stats;
+  try {
+    stats = statSync(canonicalDir);
+  } catch {
+    return false;
+  }
+  if (!stats.isDirectory()) return false;
+  const uid = currentUid();
+  if (uid >= 0 && stats.uid !== 0 && stats.uid !== uid) return false;
+  if (isWorldWritable(stats.mode)) return false;
+  const gid = currentGid();
+  if ((stats.mode & 0o020) !== 0 && gid >= 0 && stats.gid !== gid) return false;
+  const tmpRoot = canonicalTmpRoot();
+  if (tmpRoot !== null && isAtOrUnderDir(canonicalDir, tmpRoot)) return false;
+  if (!pathComponentsClean(canonicalDir)) return false;
+  if (stats.uid === 0 && (stats.mode & 0o022) === 0) return true;
+  if (SYSTEM_BIN_DIRS.has(canonicalDir)) return true;
+  if (LINUXBREW_BIN_RE.test(canonicalDir)) return true;
+  let homeCanon: string;
+  try {
+    homeCanon = realpathSync.native(homedir());
+  } catch {
+    homeCanon = homedir();
+  }
+  const rel = relative(homeCanon, canonicalDir);
+  if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+    if (/^[^/]+\/(?:bin|sbin|shims)$/.test(rel)) return true;
+    if (/^\.local\/share\/[^/]+\/shims$/.test(rel)) return true;
+  }
+  return false;
+}
+
+/**
+ * A `bin/<name>` symlink may legitimately resolve inside the same install
+ * prefix (Homebrew `../Cellar/<pkg>/<ver>/bin`, npm-global `lib/.../bin`):
+ * allow the resolved dir when it sits under that prefix with clean
+ * components and outside the temp root. A symlink into an unrelated
+ * location (e.g. a temp-dir trojan) is rejected.
+ */
+function underInstallPrefix(resolvedDir: string, binDir: string): boolean {
+  const base = basename(binDir);
+  const prefix = base === "bin" || base === "sbin" ? dirname(binDir) : binDir;
+  if (!(resolvedDir === prefix || resolvedDir.startsWith(prefix + sep))) return false;
+  const tmpRoot = canonicalTmpRoot();
+  if (tmpRoot !== null && isAtOrUnderDir(resolvedDir, tmpRoot)) return false;
+  return pathComponentsClean(resolvedDir);
+}
+
+/**
+ * Resolve a bare executable name to an absolute, canonical path in a
+ * TRUSTED PATH directory (#342; shared by core git and the CLI version
+ * probe, #347). Absolute PATH entries only (a relative entry resolves
+ * against the caller's cwd — attacker-controllable); the candidate dir
+ * must pass {@link trustedBinDir}; the resolved file must be a regular
+ * executable owned by root/current user and not writable by group/world
+ * (beyond the user's own group). Symlinked candidates are accepted only
+ * when the resolved dir is itself trusted or stays inside the same
+ * install prefix — the old "non-symlink accepted" claim was dead code
+ * post-realpath and is replaced by this enforced rule. Entries failing
+ * any leg are skipped in PATH order; `null` when none qualify (callers
+ * fail closed — never spawn by bare name, never fall back to PATH trust).
+ * Residual: installs in custom prefixes outside the trust classes are
+ * not found (fail-closed ENOENT, not silent misrouting).
+ */
+export function resolveTrustedExecutable(
+  name: string,
+  pathEnv: string | undefined = process.env["PATH"],
+): string | null {
+  if (
+    typeof name !== "string" ||
+    name === "" ||
+    name === "." ||
+    name === ".." ||
+    name.includes(sep) ||
+    basename(name) !== name
+  ) {
+    return null;
+  }
+  if (pathEnv === undefined || pathEnv === "") return null;
+  const uid = currentUid();
+  const gid = currentGid();
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    let resolved: string;
+    let canonicalDir: string;
+    try {
+      resolved = realpathSync.native(join(dir, name));
+      canonicalDir = realpathSync.native(dir);
     } catch {
       continue;
     }
+    let stats;
+    try {
+      stats = lstatSync(resolved);
+    } catch {
+      continue;
+    }
+    if (!stats.isFile() || stats.isSymbolicLink()) continue;
+    if ((stats.mode & 0o111) === 0) continue;
+    if (uid >= 0 && stats.uid !== 0 && stats.uid !== uid) continue;
+    if (isWorldWritable(stats.mode)) continue;
+    if ((stats.mode & 0o020) !== 0 && gid >= 0 && stats.gid !== gid) continue;
+    if (!trustedBinDir(canonicalDir)) continue;
+    const resolvedDir = dirname(resolved);
+    if (resolvedDir !== canonicalDir && !trustedBinDir(resolvedDir) && !underInstallPrefix(resolvedDir, canonicalDir)) {
+      continue;
+    }
+    return resolved;
   }
   return null;
+}
+
+/**
+ * Resolve `git` to an absolute, verified-executable path ONCE (S4036 as
+ * hardened by #342): never spawn by PATH name. `null` (unavailable) is
+ * cached too — a git binary appearing mid-process is not picked up
+ * (documented).
+ */
+function resolveGitPath(): string | null {
+  if (cachedGitPath !== undefined) return cachedGitPath;
+  cachedGitPath = resolveTrustedExecutable("git");
+  return cachedGitPath;
+}
+
+/**
+ * Test seam (#342): override the cached git executable with an explicit
+ * absolute path (fake-git wrappers in child-process tests, which PATH
+ * shadows can no longer reach). Reachable only from in-process code —
+ * never from ambient env or project files. Pass `null` to force
+ * "git unavailable"; pass a path before the first core git spawn.
+ */
+export function setGitPathForTest(path: string | null): void {
+  cachedGitPath = path;
 }
 
 /**
@@ -1085,7 +1262,7 @@ export interface RunRecord {
   headSha?: string;
   /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
   branch?: string;
-  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
+  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty; `false` for bare repos, which have no work tree, #338). */
   dirty?: boolean;
   /**
    * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
@@ -1385,6 +1562,18 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 /**
+ * True when `dir` is a bare repository (#338): `git status` cannot run
+ * there ("must be run in a work tree"), but HEAD/branch survey and
+ * worktree/clone sources are valid from a bare root. Probe failures
+ * fail closed with the caller's action context.
+ */
+function isBareRepository(dir: string, action: string): boolean {
+  const result = runGit(["-C", dir, "rev-parse", "--is-bare-repository"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return gitFirstLine(result) === "true";
+}
+
+/**
  * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
  * `null` only for a genuine non-repo / missing dir: the caller treats
  * that as "pin nothing". A broken git probe throws `io` from
@@ -1392,7 +1581,8 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
  * unborn HEAD (`rev-parse HEAD` failing) and a detached HEAD (empty
  * `branch --show-current`) simply leave those fields absent; a failing
  * `status --porcelain` is an io error (fail-closed), as is any spawn
- * error/timeout/signal on any survey leg.
+ * error/timeout/signal on any survey leg. Bare repos (#338) skip the
+ * status leg (no work tree exists to survey) and pin `dirty: false`.
  */
 /** Survey under the shared overall git deadline (#432). */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
@@ -1418,6 +1608,10 @@ function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   if (branchResult.status === 0) {
     const branch = gitFirstLine(branchResult);
     if (branch !== "") pin.branch = branch;
+  }
+  if (isBareRepository(target, `git rev-parse --is-bare-repository failed in ${boundedEcho(target)}`)) {
+    pin.dirty = false;
+    return pin;
   }
   const statusResult = runGit(["-C", target, "status", "--porcelain"]);
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
@@ -4428,6 +4622,9 @@ function storedWorkspacePath(member: MemberRecord, runId: string): string {
 }
 
 function porcelainDirty(cwd: string, action: string): boolean {
+  // Bare project (#338): no work tree exists to be dirty, and worktree
+  // add / clone --shared from a bare root remain valid sources.
+  if (isBareRepository(cwd, action)) return false;
   const result = runGit(["-C", cwd, "status", "--porcelain"]);
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";

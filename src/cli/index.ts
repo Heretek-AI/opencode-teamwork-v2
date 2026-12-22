@@ -66,6 +66,7 @@ import {
   isValidRunId,
   mentionsFromText,
   messagesFor,
+  resolveTrustedExecutable,
   wakesMember,
   storeRootPath,
   VERSION,
@@ -499,8 +500,21 @@ export function defaultVersionProbe(
   args: readonly string[],
   timeoutMs = 5000,
 ): VersionProbeResult {
+  // #347: never spawn by bare PATH name. An absolute path is explicit
+  // (caller-chosen, trusted by construction); a bare name resolves only
+  // through core's trusted-dir discipline (#342) — a PATH-shadow trojan
+  // is skipped, never executed, and cannot forge a healthy verdict.
+  // Slash-relative names (e.g. `./tool`) resolve to null -> not_found.
+  let target: string;
+  if (isAbsolute(command)) {
+    target = command;
+  } else {
+    const resolved = resolveTrustedExecutable(command);
+    if (resolved === null) return { status: "not_found" };
+    target = resolved;
+  }
   try {
-    const result = spawnSync(command, [...args], {
+    const result = spawnSync(target, [...args], {
       timeout: timeoutMs,
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
@@ -1074,33 +1088,16 @@ function checkPluginCandidate(path: string): PluginCheck {
 }
 
 /**
- * Resolve a bare probe binary (`opencode`/`git`) to an absolute,
- * canonicalized, exec-bit-verified path (#387 doctor-side leg, mirroring
- * core's git discipline): searches only absolute PATH entries from the
- * doctor env and spawns the resolved path, never the bare name. NOTE the
- * seam: core has no exported resolver yet and misc-core owns the
- * spawn-resolution rewrite (#445/#347/#452) — this call-site resolution
- * is the doctor-side fix and should be superseded when core exports one.
- * `defaultVersionProbe` itself is unchanged (its spawn mechanics are
- * #452's seam).
+ * Resolve a bare probe binary (`opencode`/`git`) for doctor's default
+ * (real-spawn) probes. Seam resolution (#387 x #342/#347): the doctor
+ * squad's absolute-only walk is superseded by core's trusted-dir
+ * discipline (`resolveTrustedExecutable`, #342) — a PATH shadow in a
+ * tmpdir or world-writable dir is never spawned, even when doctor's
+ * env PATH is injected. The doctor env's PATH is passed through so the
+ * `io.env` test seam keeps working without mutating `process.env`.
  */
 function resolveExecutableOnPath(name: string, env: EnvMap): string | null {
-  const pathEnv = env["PATH"];
-  if (pathEnv === undefined || pathEnv === "") return null;
-  for (const dir of pathEnv.split(delimiter)) {
-    if (dir === "" || !isAbsolute(dir)) continue;
-    const candidate = join(dir, name);
-    try {
-      const resolved = realpathSync.native(candidate);
-      const stats = lstatSync(resolved);
-      if (!stats.isFile() || stats.isSymbolicLink()) continue;
-      if ((stats.mode & 0o111) === 0) continue;
-      return resolved;
-    } catch {
-      continue;
-    }
-  }
-  return null;
+  return resolveTrustedExecutable(name, env["PATH"]);
 }
 
 interface StoreProbe {
