@@ -10,6 +10,7 @@ import type {
   ToolResult,
 } from "../../src/plugin/index.ts";
 import {
+  GIT_LOCATION_ENV_VARS,
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
@@ -31,6 +32,18 @@ const projectDir = mkdtempSync(join(tmpdir(), "teamwork-plugin-proj-"));
 process.env["XDG_DATA_HOME"] = xdgDir;
 
 const plugin = (await import("../../src/plugin/index.ts")).default;
+
+/**
+ * Env for test-side git spawns: strip ambient git-location vars exported
+ * by a `git push` hook (GIT_DIR/GIT_WORK_TREE/...), which otherwise redirect
+ * every temp-repo invocation at the outer repo regardless of `cwd`.
+ * Mirrors core's GIT_LOCATION_ENV_VARS scrub in src/core/index.ts.
+ */
+function scrubbedTestGitEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  return env;
+}
 
 beforeAll(() => {
   process.env["XDG_DATA_HOME"] = xdgDir;
@@ -2144,7 +2157,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
   function makeGitProject(): string {
     const dir = mkdtempSync(join(tmpdir(), "teamwork-3d1-git-"));
     const git = (args: string[]): void => {
-      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      const result = spawnSync("git", args, { cwd: dir, env: scrubbedTestGitEnv(), encoding: "utf8" });
       if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
     };
     git(["init", "-q"]);
@@ -2433,7 +2446,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       expect(existsSync(wsPath)).toBe(true);
       writeFileSync(join(wsPath, "work.txt"), "work\n", "utf8");
       const git = (args: string[]): void => {
-        const result = spawnSync("git", args, { cwd: wsPath, encoding: "utf8" });
+        const result = spawnSync("git", args, { cwd: wsPath, env: scrubbedTestGitEnv(), encoding: "utf8" });
         if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
       };
       git(["add", "work.txt"]);
@@ -2830,7 +2843,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
   function makeGitProject(): string {
     const dir = mkdtempSync(join(tmpdir(), "teamwork-3d2-git-"));
     const git = (args: string[]): void => {
-      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      const result = spawnSync("git", args, { cwd: dir, env: scrubbedTestGitEnv(), encoding: "utf8" });
       if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
     };
     git(["init", "-q"]);

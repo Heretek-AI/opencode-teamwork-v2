@@ -31,6 +31,7 @@ import {
   bindMemberSession,
   boundedEcho,
   assertModelAvailable,
+  GIT_LOCATION_ENV_VARS as GIT_LOCATION_VARS_FOR_TEST,
   boardLockStatus,
   channelsFromText,
   createChannel,
@@ -174,9 +175,28 @@ function items(value: unknown): Array<Record<string, unknown>> {
   return value as Array<Record<string, unknown>>;
 }
 
-/** Run a git argv array in `cwd`, failing the test on any non-zero exit. */
+/**
+ * Run a git argv array in `cwd`, failing the test on any non-zero exit.
+ * Ambient git-location vars (GIT_DIR etc., exported by `git push` hook
+ * env) are scrubbed: inherited, they redirect every invocation at the
+ * OUTER repo regardless of cwd — the failure this guards was reproduced
+ * by running the suite from a git hook (26 tests saw the parent repo).
+ * Mirrors core's GIT_LOCATION_ENV_VARS scrub.
+ */
 function git(cwd: string, args: readonly string[]): string {
-  const result = spawnSync("git", [...args], { cwd, encoding: "utf8" });
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) {
+    delete env[name];
+  }
+  const result = spawnSync("git", [...args], { cwd, env, encoding: "utf8" });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(" ")} failed in ${cwd} (exit ${String(result.status)}): ${String(result.stderr)}`);
   }
@@ -1960,6 +1980,29 @@ describe("member registry (Tier 3A, §3.1)", () => {
 // ---------------------------------------------------------------------------
 
 describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  test("ambient GIT_DIR/GIT_WORK_TREE from a git hook do not redirect core git ops", () => {
+    // Regression: under `git push`, the hook env exports GIT_DIR pointing
+    // at the OUTER repo; unscrubbed, gitCommonDirFor(tempNonRepo) returned
+    // the outer repo's .git and pinRunHead stamped the outer branch/dirty.
+    const { project } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const poison = join(project, ".git");
+    const saved: Array<[string, string | undefined]> = GIT_LOCATION_VARS_FOR_TEST.map(
+      (name): [string, string | undefined] => [name, process.env[name]],
+    );
+    try {
+      process.env["GIT_DIR"] = poison;
+      process.env["GIT_WORK_TREE"] = project;
+      expect(gitCommonDirFor(plain)).toBeNull();
+      expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
     const { root, project } = makeGitRepo();
     const linked = join(root, "linked");
