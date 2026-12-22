@@ -72,6 +72,8 @@ README: MCP or terminal analysis; setup via `npx rea-agents setup` (already sati
 ~/.gemini/config/{plugins, projects, skills, GEMINI.md, config.json, hooks.json, mcp_config.json, import_manifest.json}
 ```
 
+Layout correction (2026-12-22, #464 — supersedes the M0 listing above; the listing is retained as the dated 2026-12-21 record): `~/.gemini/config/GEMINI.md` does **not** exist (the actual instruction file is the top-level `~/.gemini/GEMINI.md`); `~/.gemini/config/` holds 14 entries at recount, including a `.migrated` marker and `*.bak*`/`rea.backup*` siblings of `hooks.json`/`mcp_config.json`, and no `GEMINI.md`. The top level holds 18 entries, additionally including `extension_integrity.json`, `installation_id`, `state.json` (keys `['tipsShown']`), and `trustedFolders.json` (2 keys; values never recorded here), plus `settings.json` backup siblings — none of which the M0 listing inventories. Cause of the `config/GEMINI.md` discrepancy (migration vs never-present) is unproven; `.migrated` presence is noted, not explained.
+
 Files named `antigravity-oauth-token`, `settings.json*`, `mcp_config.json*` exist and were NOT opened/copied/logged. `du`: antigravity-cli 8.2G (mostly brain/caches), config 796K, extensions 6.9M. Details via REA in M1 using paths only.
 
 ### Quarantine
