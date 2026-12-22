@@ -2182,6 +2182,36 @@ describe("atomic tmp sweep (#231)", () => {
     expect(onDisk["goal"]).toEqual(rec(validPlan()["goal"]));
   });
 
+  test("aged sweep spares a temp whose embedded pid is still alive (#309)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    const aged = new Date(Date.now() - 120_000);
+    // Live pid: this test process's parent is alive and is not us.
+    const livePid = process.ppid;
+    expect(livePid).toBeGreaterThan(0);
+    expect(livePid).not.toBe(process.pid);
+    const liveOrphan = join(run.runDir, `plan.json.tmp-${livePid}-deadbeefdeadbeef`);
+    writeFileSync(liveOrphan, "paused writer payload");
+    utimesSync(liveOrphan, aged, aged);
+    // Dead pid: a child that has exited and been reaped by spawnSync.
+    const deadPid = spawnSync("true", []).pid;
+    expect(typeof deadPid).toBe("number");
+    const deadOrphan = join(run.runDir, `plan.json.tmp-${deadPid}-deadbeefdeadbeef`);
+    writeFileSync(deadOrphan, "killed writer payload");
+    utimesSync(deadOrphan, aged, aged);
+    // Own pid: a same-process aged temp is our own orphan (sync writes
+    // cannot be mid-flight inside this call), so it still sweeps.
+    const ownOrphan = join(run.runDir, `plan.json.tmp-${process.pid}-deadbeefdeadbeef`);
+    writeFileSync(ownOrphan, "own stranded payload");
+    utimesSync(ownOrphan, aged, aged);
+
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(liveOrphan)).toBe(true);
+    expect(existsSync(deadOrphan)).toBe(false);
+    expect(existsSync(ownOrphan)).toBe(false);
+  });
+
   test("writeView removes stale view.json.tmp orphans", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });

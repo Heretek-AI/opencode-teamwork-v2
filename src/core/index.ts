@@ -944,7 +944,12 @@ function readTextNoFollow(filePath: string): string {
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
 
-/** Age after which an atomic-write tmp sibling is provably orphaned (no live writer holds it that long). */
+/**
+ * Age after which an atomic-write tmp sibling becomes sweepable when its
+ * writer cannot be proven alive (#309): since #309 the embedded writer
+ * pid is checked first, so age alone never deletes a paused live
+ * writer's temp.
+ */
 const ATOMIC_TMP_STALE_MS = 60_000;
 
 /**
@@ -954,10 +959,14 @@ const ATOMIC_TMP_STALE_MS = 60_000;
  * fresh sibling may belong to ANOTHER process mid-write (atomic writes
  * that do not take the board lock — e.g. run initialization — still
  * race each other here), and deleting it would fail that writer's
- * chmod/rename. Age is the proven-inactive proxy — a writer
- * killed after the sweep window still has its orphan reclaimed by a later
- * sweep once it ages out. Symlinks are unlinked, never followed;
- * directories are left alone.
+ * chmod/rename. #309: a sibling whose name embeds another process's pid
+ * is spared at ANY age unless that pid is proven dead (`kill(pid, 0)`
+ * ESRCH, the same proof as stale-lock reclaim) — a writer SIGSTOPed or
+ * GC-paused past the age gate is still live and its temp is not orphaned.
+ * Same-pid siblings are this process's own stranded temps (writes are
+ * synchronous, so none can be mid-flight during this call) and sweep by
+ * age as before; unparsable-pid siblings also sweep by age only.
+ * Symlinks are unlinked, never followed; directories are left alone.
  */
 function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const dir = dirname(filePath);
@@ -973,6 +982,20 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const staleBefore = Date.now() - ATOMIC_TMP_STALE_MS;
   for (const entry of entries) {
     if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
+    // #309: spare a temp whose embedded writer pid is another process
+    // that cannot be proven dead — age alone does not orphan it.
+    const pidMatch = /^([0-9]+)-/.exec(entry.name.slice(prefix.length));
+    if (pidMatch !== null && pidMatch[1] !== undefined) {
+      const writerPid = Number(pidMatch[1]);
+      if (
+        Number.isSafeInteger(writerPid) &&
+        writerPid > 0 &&
+        writerPid !== process.pid &&
+        !isPidProvenDead(writerPid)
+      ) {
+        continue;
+      }
+    }
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     const stalePath = join(dir, entry.name);
     let mtimeMs: number;
