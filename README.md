@@ -68,7 +68,9 @@ Run artifacts live outside the target repo at
 
 ## Setup
 
-Requires bun ≥1.4 and OpenCode v2.6.6. In your project `opencode.json`:
+Requires bun ≥1.4.4 (declared as `engines.bun` in `package.json`; the CLI
+bin runs under its `#!/usr/bin/env bun` shebang, so a node-only install
+cannot execute it) and OpenCode v2.6.6. In your project `opencode.json`:
 
 ```json
 { "experimental": { "todo": true, "subagent_depth": 2 } }
@@ -108,5 +110,5 @@ are reported distinctly from drift.
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
 
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,
-`v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114 (PRs
-#120/#121), #115 (PR #116) — all closed.
+`v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114
+(PRs #120/#121), #115 (PR #116) — all closed.

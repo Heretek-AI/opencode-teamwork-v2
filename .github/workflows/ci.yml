@@ -26,21 +26,27 @@ jobs:
       - name: Typecheck, lint, unit tests
         run: bun run check
 
-      - name: Packaging guard (tests/ and NOTES must not ship; deps stay empty)
+      - name: Packaging guard (exact tarball set; deps stay empty)
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
           node -e '
           const fs = require("fs");
           const p = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/pack.json", "utf8"));
-          const paths = p[0].files.map((f) => f.path);
-          const bad = paths.filter((x) => x === "tests" || x.startsWith("tests/") || x === ".scratch" || x.startsWith(".scratch/") || x === "docs/NOTES.md");
-          const need = ["package.json", "README.md", "LICENSE", "src/core/index.ts", "src/plugin/index.ts", "src/cli/index.ts", "docs/GROUND_TRUTH.md", "agents/coordinator.md", "agents/worker.md", "agents/narrator.md", "agents/monitor.md", "agents/verifier.md"];
-          const miss = need.filter((n) => !paths.includes(n));
+          const files = Array.isArray(p) ? p[0].files : Object.values(p)[0].files;
+          const paths = files.map((f) => f.path).sort();
+          // Exact expected set: the files whitelist plus package.json, the
+          // built dist/ entries (emitted by the prepack build), and nothing
+          // else. In particular agents/README.md must NOT ship (it would
+          // register a bogus README agent); tests/, .scratch/ and
+          // docs/NOTES.md must not ship either.
+          const expected = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.js", "dist/core/index.js", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].sort();
+          const missing = expected.filter((n) => !paths.includes(n));
+          const extra = paths.filter((n) => !expected.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const deps = Object.keys(pkg.dependencies ?? {});
           console.log("packed files: " + paths.length);
-          if (bad.length) console.error("forbidden paths:\n" + bad.join("\n"));
-          if (miss.length) console.error("missing required paths:\n" + miss.join("\n"));
+          if (missing.length) console.error("missing required paths:\n" + missing.join("\n"));
+          if (extra.length) console.error("unexpected paths:\n" + extra.join("\n"));
           if (deps.length) console.error("root dependencies must stay empty:\n" + deps.join("\n"));
-          process.exit(bad.length + miss.length + deps.length ? 1 : 0);
+          process.exit(missing.length + extra.length + deps.length ? 1 : 0);
           '
