@@ -1,28 +1,81 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  MAX_BOARD_TEXT_BYTES,
+  MAX_GOAL_BYTES,
+  MAX_PLAN_BYTES,
   RunError,
   VERSION,
+  addMember,
   appendBoardMessage,
+  archiveChannel,
+  bindMemberSession,
+  boundedEcho,
   assertModelAvailable,
+  boardLockStatus,
+  channelsFromText,
+  createChannel,
+  createMemberWorkspace,
   createRun,
+  detectStall,
   doneMessage,
+  getMember,
+  gitCommonDirFor,
   isValidRunId,
+  landMemberWorkspace,
+  listMembers,
   listRuns,
+  listRunsDetailed,
+  loadMembers,
   loadRun,
+  markMemberKilled,
+  markWorkspaceLanded,
+  memberBySession,
+  mentionsFromText,
   messagesFor,
+  nextMonitorAlert,
+  pinRunHead,
   projectKeyForProjectDir,
   readBoard,
   readBoardForMember,
+  recoverStaleBoardLock,
+  refreshMemberWorkspace,
+  removeMemberWorkspace,
   resolveRunDir,
+  setWorkflowTier,
+  subscribeMember,
+  undeliveredFor,
+  unsubscribeMember,
+  updateMember,
   validatePlan,
   validateView,
   wakesMember,
   writePlan,
   writeView,
+  type BoardMessage,
+  type MemberModelRef,
+  type MemberRecord,
   type RunErrorCode,
+  type StallReport,
 } from "../../src/core/index.ts";
 
 const tempRoots: string[] = [];
@@ -42,6 +95,23 @@ function makeTemp(): { root: string; xdg: string; project: string } {
   return { root, xdg, project };
 }
 
+/** A pid no process holds (ESRCH), for planting dead-owner lock tokens. */
+function findDeadPid(): number {
+  for (let candidate = 999_999; candidate > 1; candidate -= 1) {
+    if (candidate === process.pid) continue;
+    try {
+      process.kill(candidate, 0);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === "ESRCH") return candidate;
+    }
+  }
+  throw new Error("no dead pid available for lock test");
+}
+
+function deadLockToken(): string {
+  return `${findDeadPid()}:deadbeefdeadbeefdeadbeefdeadbeef`;
+}
+
 function expectCode(fn: () => unknown, code: RunErrorCode): void {
   try {
     fn();
@@ -51,6 +121,16 @@ function expectCode(fn: () => unknown, code: RunErrorCode): void {
     return;
   }
   throw new Error(`expected RunError with code ${code}`);
+}
+
+function catchRunError(fn: () => unknown): RunError {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof RunError) return error;
+    throw error;
+  }
+  throw new Error("expected a RunError");
 }
 
 function validView(): Record<string, unknown> {
@@ -92,6 +172,49 @@ function rec(value: unknown): Record<string, unknown> {
 
 function items(value: unknown): Array<Record<string, unknown>> {
   return value as Array<Record<string, unknown>>;
+}
+
+/** Run a git argv array in `cwd`, failing the test on any non-zero exit. */
+function git(cwd: string, args: readonly string[]): string {
+  const result = spawnSync("git", [...args], { cwd, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd} (exit ${String(result.status)}): ${String(result.stderr)}`);
+  }
+  return typeof result.stdout === "string" ? result.stdout.trim() : "";
+}
+
+const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
+
+/** Temp git repo with one committed file on branch `main` (Tier 3B). */
+function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
+  const { root, xdg, project } = makeTemp();
+  git(project, ["init", "-q", "-b", "main", "."]);
+  writeFileSync(join(project, "file.txt"), "line1\n");
+  git(project, ["add", "file.txt"]);
+  git(project, [...GIT_ID, "commit", "-qm", "init"]);
+  return { root, xdg, project, head: git(project, ["rev-parse", "HEAD"]) };
+}
+
+function commitFile(dir: string, file: string, content: string, message: string): string {
+  writeFileSync(join(dir, file), content);
+  git(dir, ["add", file]);
+  git(dir, [...GIT_ID, "commit", "-qm", message]);
+  return git(dir, ["rev-parse", "HEAD"]);
+}
+
+/**
+ * Pre-3B (v1) project-key derivation, replicated from the pre-change code:
+ * slugify the canonical checkout path, truncate, append 8 hex of sha256.
+ */
+function legacyProjectKey(projectDir: string): string {
+  const canonical = realpathSync(projectDir);
+  const slugRaw = trimHyphens(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+  const slug = trimHyphens((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
+  return `${slug}-${createHash("sha256").update(canonical).digest("hex").slice(0, 8)}`;
+}
+
+function trimHyphens(value: string): string {
+  return value.replace(/^-+/, "").replace(/-+$/, "");
 }
 
 describe("core scaffold", () => {
@@ -152,7 +275,7 @@ describe("run lifecycle", () => {
       goal: "Ship it",
     });
     expect(readFileSync(join(run.runDir, "board.jsonl"), "utf8")).toBe("");
-    const loaded = loadRun(run.runDir);
+    const loaded = loadRun(run.runDir, { dataDir: xdg });
     expect(loaded).toEqual(run);
   });
 
@@ -210,16 +333,19 @@ describe("containment and symlinks", () => {
     const { root, xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const escape = join(xdg, "opencode", "teamwork", "..", "evil");
-    expectCode(() => loadRun(escape), "containment");
+    expectCode(() => loadRun(escape, { dataDir: xdg }), "containment");
     const outside = join(root, "evil");
     mkdirSync(outside, { recursive: true });
-    expectCode(() => loadRun(outside), "containment");
+    expectCode(() => loadRun(outside, { dataDir: xdg }), "containment");
     expectCode(
-      () => appendBoardMessage(outside, { from: "coordinator", text: "hi" }),
+      () => appendBoardMessage(outside, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
       "containment",
     );
     expectCode(() => loadRun(run.runDir, { dataDir: join(root, "other-xdg") }), "containment");
-    expectCode(() => loadRun(join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-404")), "not_found");
+    expectCode(
+      () => loadRun(join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-404"), { dataDir: xdg }),
+      "not_found",
+    );
   });
 
   test("symlinked run entries are refused and skipped, never followed", () => {
@@ -227,9 +353,9 @@ describe("containment and symlinks", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const linkPath = join(dirname(run.runDir), "link-run");
     symlinkSync(run.runDir, linkPath, "dir");
-    expectCode(() => loadRun(linkPath), "symlink");
+    expectCode(() => loadRun(linkPath, { dataDir: xdg }), "symlink");
     expectCode(
-      () => appendBoardMessage(linkPath, { from: "coordinator", text: "@all hi" }),
+      () => appendBoardMessage(linkPath, { from: "coordinator", text: "@all hi" }, { dataDir: xdg }),
       "symlink",
     );
     expect(listRuns(project, { dataDir: xdg }).map((entry) => entry.runId)).toEqual(["run-1"]);
@@ -243,9 +369,9 @@ describe("containment and symlinks", () => {
     const outside = join(root, "outside.jsonl");
     writeFileSync(outside, "");
     symlinkSync(outside, boardPath);
-    expectCode(() => readBoard(run.runDir), "symlink");
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "symlink");
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi" }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
       "symlink",
     );
     expect(readFileSync(outside, "utf8")).toBe("");
@@ -256,73 +382,117 @@ describe("board append/read and wake rule", () => {
   test("append assigns sequence numbers and readBoard filters by sinceSeq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    const first = appendBoardMessage(run.runDir, {
-      from: "coordinator",
-      text: "@alpha-1 brief, see #3",
-    });
+    const first = appendBoardMessage(
+      run.runDir,
+      {
+        from: "coordinator",
+        text: "@alpha-1 brief, see #3",
+      },
+      { dataDir: xdg },
+    );
     expect(first).toEqual({
       seq: 1,
       from: "coordinator",
       text: "@alpha-1 brief, see #3",
       mentions: ["alpha-1"],
+      channel: "main",
+      channels: [],
       kind: "message",
     });
-    const second = appendBoardMessage(run.runDir, {
-      from: "alpha-1",
-      text: "ack, no mention",
-      mentions: ["coordinator"],
-    });
-    const third = appendBoardMessage(run.runDir, { from: "beta-1", text: "@all status?" });
+    const second = appendBoardMessage(
+      run.runDir,
+      {
+        from: "alpha-1",
+        text: "ack, no mention",
+        mentions: ["coordinator"],
+      },
+      { dataDir: xdg },
+    );
+    const third = appendBoardMessage(run.runDir, { from: "beta-1", text: "@all status?" }, { dataDir: xdg });
     expect([second.seq, third.seq]).toEqual([2, 3]);
     expect(third.mentions).toEqual(["all"]);
-    expect(readBoard(run.runDir).map((message) => message.seq)).toEqual([1, 2, 3]);
-    expect(readBoard(run.runDir, 1).map((message) => message.seq)).toEqual([2, 3]);
-    expect(readBoard(run.runDir, 3)).toEqual([]);
-    expectCode(() => readBoard(run.runDir, -1), "invalid_input");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((message) => message.seq)).toEqual([1, 2, 3]);
+    expect(readBoard(run.runDir, 1, { dataDir: xdg }).map((message) => message.seq)).toEqual([2, 3]);
+    expect(readBoard(run.runDir, 3, { dataDir: xdg })).toEqual([]);
+    expectCode(() => readBoard(run.runDir, -1, { dataDir: xdg }), "invalid_input");
   });
 
   test("append validates author, text, mentions, and kind", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "bad name", text: "hi" }),
+      () => appendBoardMessage(run.runDir, { from: "bad name", text: "hi" }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "   " }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "   " }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["bad name"] }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["bad name"] }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
       () =>
-        appendBoardMessage(run.runDir, {
-          from: "coordinator",
-          text: "hi",
-          kind: "bogus" as never,
-        }),
+        appendBoardMessage(
+          run.runDir,
+          {
+            from: "coordinator",
+            text: "hi",
+            kind: "bogus" as never,
+          },
+          { dataDir: xdg },
+        ),
       "invalid_board_message",
     );
-    expect(readBoard(run.runDir)).toEqual([]);
+    // #251: NEW member names must be short lowercase agy names; uppercase,
+    // underscore-leading and digit-leading authors/mentions are rejected.
+    for (const badFrom of ["Alice", "_alice", "1alice", "alice_1", "ALICE"]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, { from: badFrom, text: "hi" }, { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["Alice"] }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["@#Bad_Channel"] }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Channel names on write: ^[a-z][a-z0-9-]*$ via invalid_board_message.
+    for (const badChannel of ["Parser", "1parser", "parser_chan", "bad name", ""]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", channel: badChannel }, { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
   });
 
   test("wake rule: own name, @prefix sharded name, @all; others do not wake", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }); // 1
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }); // 2 prefix
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }); // 3 own
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta-1 not you" }); // 4 other
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post, refs #2" }); // 5 none
-    appendBoardMessage(run.runDir, { from: "alpha-1", text: "@all my own post" }); // 6 self
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }, { dataDir: xdg }); // 1
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }, { dataDir: xdg }); // 2 prefix
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }, { dataDir: xdg }); // 3 own
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta-1 not you" }, { dataDir: xdg }); // 4 other
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post, refs #2" }, { dataDir: xdg }); // 5 none
+    appendBoardMessage(run.runDir, { from: "alpha-1", text: "@all my own post" }, { dataDir: xdg }); // 6 self
 
-    expect(readBoardForMember(run.runDir, "alpha-1").map((m) => m.seq)).toEqual([1, 2, 3]);
+    // #251 split: readBoardForMember is VISIBILITY (all posts after sinceSeq,
+    // including peer briefs addressed to someone else); messagesFor is the
+    // wake-filtered doorbell view.
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(readBoardForMember(run.runDir, "beta-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(readBoardForMember(run.runDir, "alpha-1", 2, { dataDir: xdg }).map((m) => m.seq)).toEqual([3, 4, 5, 6]);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messagesFor("alpha-1", all, 0).map((m) => m.seq)).toEqual([1, 2, 3]);
     // Seq 6 is alpha-1's own @all post: it wakes everyone except its author.
-    expect(readBoardForMember(run.runDir, "alpha-2").map((m) => m.seq)).toEqual([1, 2, 6]);
-    expect(readBoardForMember(run.runDir, "beta-1").map((m) => m.seq)).toEqual([1, 4, 6]);
-    expect(readBoardForMember(run.runDir, "alpha-1", 2).map((m) => m.seq)).toEqual([3]);
+    expect(messagesFor("alpha-2", all, 0).map((m) => m.seq)).toEqual([1, 2, 6]);
+    expect(messagesFor("beta-1", all, 0).map((m) => m.seq)).toEqual([1, 4, 6]);
+    expect(messagesFor("alpha-1", all, 2).map((m) => m.seq)).toEqual([3]);
     // #seq refs never wake anyone by themselves.
     expect(wakesMember({ text: "see #2", mentions: [] }, "alpha-1")).toBe(false);
     expect(wakesMember({ text: "hi", mentions: ["alpha"] }, "alpha-12")).toBe(true);
@@ -332,14 +502,171 @@ describe("board append/read and wake rule", () => {
   test("messagesFor supports (member, messages, sinceSeq) and (member, sinceSeq, runDir)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all one" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 two" });
-    const all = readBoard(run.runDir);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all one" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 two" }, { dataDir: xdg });
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
     expect(messagesFor("alpha-1", all).map((m) => m.seq)).toEqual([1, 2]);
     expect(messagesFor("alpha-1", all, 1).map((m) => m.seq)).toEqual([2]);
-    expect(messagesFor("alpha-1", 1, run.runDir).map((m) => m.seq)).toEqual([2]);
-    expect(messagesFor("alpha-1", run.runDir).map((m) => m.seq)).toEqual([1, 2]);
+    expect(messagesFor("alpha-1", 1, run.runDir, { dataDir: xdg }).map((m) => m.seq)).toEqual([2]);
+    expect(messagesFor("alpha-1", run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
     expectCode(() => messagesFor("alpha-1", 0), "invalid_input");
+  });
+
+  test("visibility split (#251): beta reads alpha's brief by seq without waking on it", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha alpha brief" }, { dataDir: xdg }); // 1
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta beta brief" }, { dataDir: xdg }); // 2
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain context" }, { dataDir: xdg }); // 3
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(readBoardForMember(run.runDir, "beta", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(readBoardForMember(run.runDir, "beta", 1, { dataDir: xdg }).map((m) => m.seq)).toEqual([2, 3]);
+    expect(messagesFor("beta", all, 0).map((m) => m.seq)).toEqual([2]);
+    expectCode(() => readBoardForMember(run.runDir, "", 0, { dataDir: xdg }), "invalid_input");
+  });
+
+  test("mentionsFromText/channelsFromText (#251): member-only vs @#channel, lowercase, deduped", () => {
+    const text = "@Alice @alice @ALL @#Parser @#parser hi @bob-1 @#main";
+    expect(mentionsFromText(text)).toEqual(["alice", "all", "bob-1"]);
+    expect(channelsFromText(text)).toEqual(["parser", "main"]);
+    expect(mentionsFromText("@#parser only")).toEqual([]);
+    expect(channelsFromText("@bob only")).toEqual([]);
+    expect(mentionsFromText("no tokens")).toEqual([]);
+    expect(channelsFromText("no tokens")).toEqual([]);
+  });
+
+  test("@#channel wake rules (#251): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const addressedMain = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "@#main channel news" },
+      { dataDir: xdg },
+    ); // 1
+    const parserPost = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "@#parser parse this", channel: "parser" },
+      { dataDir: xdg },
+    ); // 2
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain parser post", channel: "parser" }, { dataDir: xdg }); // 3
+    const routed = appendBoardMessage(
+      run.runDir,
+      { from: "coordinator", text: "look here", mentions: ["@#parser"] },
+      { dataDir: xdg },
+    ); // 4 (home main, addressed to parser)
+    expect(addressedMain).toMatchObject({ channel: "main", channels: ["main"], mentions: [] });
+    expect(parserPost).toMatchObject({ channel: "parser", channels: ["parser"], mentions: [] });
+    // Explicit "@#parser" in mentions routes to channels, not member mentions.
+    expect(routed).toMatchObject({ channel: "main", channels: ["parser"], mentions: [] });
+
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    // Default options (mentionsOnly=true, subscribed=["main"]): only the
+    // @#main-addressed post wakes alice; parser posts do not.
+    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([1]);
+    // mentionsOnly:false + default subscribed ["main"]: any main-home post
+    // wakes (seq 1 and seq 4); parser-home posts still do not.
+    expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([1, 4]);
+    // Subscribed to parser: addressed parser posts wake (seq 2 home+addressed,
+    // seq 4 addressed but home main — channel rule needs channels∋channel, so
+    // seq 4 does NOT wake via parser subscription); plain parser post wakes
+    // only with mentionsOnly:false.
+    expect(
+      messagesFor("alice", all, 0, undefined, { subscribedChannels: ["parser"] }).map((m) => m.seq),
+    ).toEqual([2]);
+    expect(
+      messagesFor("alice", all, 0, undefined, { mentionsOnly: false, subscribedChannels: ["parser"] }).map((m) => m.seq),
+    ).toEqual([2, 3]);
+    // Direct predicate parity on partial messages (no stored fields).
+    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice")).toBe(false);
+    expect(
+      wakesMember({ from: "coordinator", text: "plain", mentions: [], channel: "main", channels: [] }, "alice", {
+        mentionsOnly: false,
+        subscribedChannels: [],
+      }),
+    ).toBe(false);
+  });
+
+  test("own-post variants never wake (#241): case/@/space author forms are all own", () => {
+    const variants = ["alice", "ALICE", "Alice", "@alice", "@@alice", " alice ", "alice "];
+    const messages = variants.map((from, i) => ({
+      seq: i + 1,
+      from,
+      text: "@all hi",
+      mentions: ["all"],
+      channel: "main",
+      channels: [] as string[],
+      kind: "message" as const,
+    }));
+    expect(messagesFor("alice", messages, 0)).toEqual([]);
+    expect(messagesFor("ALICE", messages, 0)).toEqual([]);
+    for (const message of messages) {
+      expect(wakesMember(message, "alice")).toBe(false);
+    }
+    // Everyone else still wakes on the same @all posts.
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  test("empty/blank member fails invalid_input (#155 class): messagesFor and wakesMember never wake-on-everything", () => {
+    const messages = [
+      { seq: 1, from: "coordinator", text: "@all hi", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+    ];
+    for (const blank of ["", "   ", "@", "\u00a0"]) {
+      expectCode(() => messagesFor(blank, messages, 0), "invalid_input");
+      expectCode(() => wakesMember(messages[0] as never, blank), "invalid_input");
+    }
+    expectCode(() => messagesFor("", [], 0), "invalid_input");
+  });
+
+  test("legacy uppercase stored board parses and wakes case-insensitively (#251 read tolerance)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lines = [
+      JSON.stringify({ seq: 1, from: "Alice", text: "@BOB brief", mentions: ["BOB", "@#Parser"], kind: "message" }),
+      JSON.stringify({ seq: 2, from: "@alice", text: "@all hi", kind: "message" }),
+    ];
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+    // Stored author preserved verbatim; mentions normalized lowercase at
+    // parse, "@#Parser" routed to channels; missing channel defaults main,
+    // missing mentions derive from text.
+    expect(messages[0]).toEqual({
+      seq: 1,
+      from: "Alice",
+      text: "@BOB brief",
+      mentions: ["bob"],
+      channel: "main",
+      channels: ["parser"],
+      kind: "message",
+    });
+    expect(messages[1]).toMatchObject({ from: "@alice", mentions: ["all"], channel: "main", channels: [] });
+    // bob wakes on both (mention + @all); alice wakes on neither (both own
+    // under normalized compare, #241); lookup member case does not matter.
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2]);
+    expect(messagesFor("alice", messages, 0)).toEqual([]);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "ALICE")).toBe(true);
+    // New writes still reject uppercase authors (write path stays strict).
+    expectCode(() => appendBoardMessage(run.runDir, { from: "Alice", text: "hi" }, { dataDir: xdg }), "invalid_board_message");
+    expectCode(() => doneMessage("landed", "Alice"), "invalid_board_message");
+  });
+
+  test("@all self-ack sequence (#242 core part): own @all never wakes its author, legit cross-acks do", () => {
+    // coordinator "@all ack" wakes the completed member; the member's
+    // "@coordinator done-shape ack @all" wakes the coordinator; NO agent
+    // wakes on its OWN @all, across case/@ author variants. The residual
+    // agent-to-agent @all loop is a prompt/Tier-3 dedupe problem (see the
+    // wakesMember doc) — the predicate must not invent loop counters.
+    const messages = [
+      { seq: 1, from: "coordinator", text: "@all ack", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+      { seq: 2, from: "alice", text: "@coordinator done-shape ack @all", mentions: ["coordinator", "all"], channel: "main", channels: [], kind: "message" as const },
+      { seq: 3, from: "@Alice", text: "@all self ack variant", mentions: ["all"], channel: "main", channels: [], kind: "message" as const },
+    ];
+    expect(messagesFor("alice", messages, 0).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("coordinator", messages, 0).map((m) => m.seq)).toEqual([2, 3]);
+    expect(messagesFor("bob", messages, 0).map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(wakesMember(messages[0] as never, "coordinator")).toBe(false);
+    expect(wakesMember(messages[2] as never, "alice")).toBe(false);
+    expect(wakesMember(messages[2] as never, "coordinator")).toBe(true);
   });
 
   test("doneMessage builds a structured done post for the coordinator", () => {
@@ -352,11 +679,14 @@ describe("board append/read and wake rule", () => {
       kind: "done",
     });
     const done = doneMessage("store implemented", "alpha-1");
-    const posted = appendBoardMessage(run.runDir, done);
+    const posted = appendBoardMessage(run.runDir, done, { dataDir: xdg });
     expect(posted.kind).toBe("done");
     expect(posted.text).toBe("[done] store implemented");
-    expect(readBoardForMember(run.runDir, "coordinator").map((m) => m.seq)).toEqual([1]);
-    expect(readBoardForMember(run.runDir, "alpha-1")).toEqual([]);
+    expect(readBoardForMember(run.runDir, "coordinator", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    // #251 split: the done post is VISIBLE to alpha-1 by seq, but does not WAKE alpha-1.
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("alpha-1", run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    expect(messagesFor("coordinator", run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
     expectCode(() => doneMessage("  "), "invalid_board_message");
   });
 });
@@ -367,7 +697,7 @@ describe("view validation (§8)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const view = validView();
     expect(validateView(view) as unknown).toEqual(view);
-    const written = writeView(run.runDir, view);
+    const written = writeView(run.runDir, view, { dataDir: xdg });
     expect(written.as_of_seq).toBe(3);
     const file = join(run.runDir, "view.json");
     expect(existsSync(file)).toBe(true);
@@ -406,7 +736,7 @@ describe("view validation (§8)", () => {
       const view = validView();
       mutate(view);
       expectCode(() => validateView(view), "invalid_view");
-      expectCode(() => writeView(run.runDir, view), "invalid_view");
+      expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
       expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
     });
   }
@@ -414,11 +744,11 @@ describe("view validation (§8)", () => {
   test("a refused view write leaves the previous view.json untouched", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    writeView(run.runDir, validView());
+    writeView(run.runDir, validView(), { dataDir: xdg });
     const before = readFileSync(join(run.runDir, "view.json"), "utf8");
     const bad = validView();
     items(bad["workstreams"])[0]!["state"] = "nope";
-    expectCode(() => writeView(run.runDir, bad), "invalid_view");
+    expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
     expect(readFileSync(join(run.runDir, "view.json"), "utf8")).toBe(before);
   });
 });
@@ -429,7 +759,7 @@ describe("plan validation (§8)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const plan = validPlan();
     expect(validatePlan(plan) as unknown).toEqual(plan);
-    writePlan(run.runDir, plan);
+    writePlan(run.runDir, plan, { dataDir: xdg });
     const file = join(run.runDir, "plan.json");
     expect(existsSync(file)).toBe(true);
     expect(rec(JSON.parse(readFileSync(file, "utf8")) as unknown)["goal"]).toEqual(
@@ -468,7 +798,7 @@ describe("plan validation (§8)", () => {
       const plan = validPlan();
       mutate(plan);
       expectCode(() => validatePlan(plan), "invalid_plan");
-      expectCode(() => writePlan(run.runDir, plan), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
       expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
     });
   }
@@ -498,5 +828,1850 @@ describe("quota gate (§5, runtime-governed)", () => {
       "quota_exhausted",
     );
     expectCode(() => assertModelAvailable({ quotaRemaining: Number.NaN }), "invalid_input");
+  });
+});
+
+// Tier 2B schema/bounds suites (#153 #159 #161 #162 #164 #188). Each test
+// below fails on the pre-fix core (caps, vacuous plans, duplicate ids, raw
+// TypeErrors, and unbounded error echoes).
+describe("Tier 2B payload bounds, artifact strictness, error reflection", () => {
+  test("board text cap (#153): exactly-at-cap accepted, cap+1 rejected, multibyte counted in bytes", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const atCap = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES) },
+      { dataDir: xdg },
+    );
+    expect(atCap.text.length).toBe(MAX_BOARD_TEXT_BYTES);
+    expectCode(
+      () =>
+        appendBoardMessage(
+          run.runDir,
+          { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES + 1) },
+          { dataDir: xdg },
+        ),
+      "invalid_board_message",
+    );
+    // "é" is 2 UTF-8 bytes: 32769 chars < cap chars, but 65538 bytes > cap.
+    const multibyteOver = "é".repeat(MAX_BOARD_TEXT_BYTES / 2 + 1);
+    expect(multibyteOver.length).toBeLessThan(MAX_BOARD_TEXT_BYTES);
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "alice", text: multibyteOver }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const multibyteAtCap = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "é".repeat(MAX_BOARD_TEXT_BYTES / 2) },
+      { dataDir: xdg },
+    );
+    expect(multibyteAtCap.text.length).toBe(MAX_BOARD_TEXT_BYTES / 2);
+  });
+
+  test("doneMessage respects the board text cap (#153)", () => {
+    expect(doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES - "[done] ".length)).text.length).toBe(
+      MAX_BOARD_TEXT_BYTES,
+    );
+    expectCode(() => doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES)), "invalid_board_message");
+  });
+
+  test("run goal cap (#153): exactly-at-cap accepted, cap+1 and multibyte-over rejected", () => {
+    const { xdg, project } = makeTemp();
+    const atCap = createRun(project, {
+      dataDir: xdg,
+      runId: "run-at-cap",
+      goal: "g".repeat(MAX_GOAL_BYTES),
+    });
+    expect(atCap.goal?.length).toBe(MAX_GOAL_BYTES);
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-over",
+          goal: "g".repeat(MAX_GOAL_BYTES + 1),
+        }),
+      "invalid_input",
+    );
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-multi",
+          goal: "é".repeat(MAX_GOAL_BYTES / 2 + 1),
+        }),
+      "invalid_input",
+    );
+  });
+
+  test("plan serialized cap (#153): exactly-at-cap accepted by validator, cap+1 rejected, bytes not chars", () => {
+    const base = validPlan();
+    const baseBytes = Buffer.byteLength(JSON.stringify(base), "utf8");
+    const emptyFillerOverhead =
+      Buffer.byteLength(JSON.stringify({ ...base, filler: "" }), "utf8") - baseBytes;
+    const fillerLen = MAX_PLAN_BYTES - baseBytes - emptyFillerOverhead;
+    const atCap = { ...base, filler: "x".repeat(fillerLen) };
+    expect(Buffer.byteLength(JSON.stringify(atCap), "utf8")).toBe(MAX_PLAN_BYTES);
+    expect(validatePlan(atCap) as unknown).toEqual(atCap);
+
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const overCap = { ...base, filler: "x".repeat(fillerLen + 1) };
+    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBe(MAX_PLAN_BYTES + 1);
+    expectCode(() => validatePlan(overCap), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, overCap, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+
+    const multibyteOver = {
+      ...base,
+      filler: "é".repeat(MAX_PLAN_BYTES / 2 + 1),
+    };
+    expect(JSON.stringify(multibyteOver).length).toBeLessThan(MAX_PLAN_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(multibyteOver), "utf8")).toBeGreaterThan(MAX_PLAN_BYTES);
+    expectCode(() => validatePlan(multibyteOver), "invalid_plan");
+  });
+
+  test("error reflection bounded (#159): huge echoes truncated with marker, newlines escaped", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const memberError = catchRunError(() =>
+      appendBoardMessage(
+        run.runDir,
+        { from: "A".repeat(10_000), text: "hi" },
+        { dataDir: xdg },
+      ),
+    );
+    expect(memberError.code).toBe("invalid_board_message");
+    expect(memberError.message.length).toBeLessThan(400);
+    expect(memberError.message).toContain("…");
+    expect(memberError.message.startsWith("message author is not a valid member name: ")).toBe(true);
+
+    const newlineError = catchRunError(() =>
+      appendBoardMessage(run.runDir, { from: "alice\nFAKE-LOG", text: "hi" }, { dataDir: xdg }),
+    );
+    expect(newlineError.message).not.toContain("\n");
+    expect(newlineError.message).toContain("\\nFAKE-LOG");
+
+    const runIdError = catchRunError(() =>
+      createRun(project, { dataDir: xdg, runId: "a".repeat(10_000) }),
+    );
+    expect(runIdError.code).toBe("invalid_run_id");
+    expect(runIdError.message.length).toBeLessThan(400);
+    expect(runIdError.message).toContain("…");
+
+    expect(boundedEcho("short")).toBe("short");
+    expect(boundedEcho("x".repeat(300))).toHaveLength(201);
+    expect(boundedEcho("x".repeat(300))).toContain("…");
+    expect(boundedEcho(Object.create(null))).toBe("<unprintable>");
+  });
+
+  const vacuousPlans: Array<[string, (plan: Record<string, unknown>) => void]> = [
+    ["top-level tasks empty record", (p) => (p["tasks"] = {})],
+    ["top-level task empty string", (p) => (rec(p["tasks"])["alpha-1"] = "")],
+    ["top-level task whitespace", (p) => (rec(p["tasks"])["alpha-1"] = "   ")],
+    ["thread tasks empty-string entry", (p) => (items(p["threads"])[0]!["tasks"] = [""])],
+    ["thread tasks whitespace entry", (p) => (items(p["threads"])[0]!["tasks"] = ["   "])],
+    ["thread tasks record empty value", (p) => (items(p["threads"])[0]!["tasks"] = { "alpha-1": "" })],
+    [
+      "thread tasks record whitespace value",
+      (p) => (items(p["threads"])[0]!["tasks"] = { "alpha-1": "  " }),
+    ],
+    ["thread tasks whitespace string", (p) => (items(p["threads"])[0]!["tasks"] = "   ")],
+    ["goal line empty", (p) => (rec(p["goal"])["line"] = "")],
+    ["goal line whitespace", (p) => (rec(p["goal"])["line"] = "   ")],
+  ];
+
+  for (const [name, mutate] of vacuousPlans) {
+    test(`vacuous plan refused (#161): ${name}`, () => {
+      const { xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+      const plan = validPlan();
+      mutate(plan);
+      expectCode(() => validatePlan(plan), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+      expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    });
+  }
+
+  test("plan goal word boundaries accepted (#188): title 8 words, line 12 words", () => {
+    const plan = validPlan();
+    rec(plan["goal"])["title"] = "one two three four five six seven eight";
+    rec(plan["goal"])["line"] = Array.from({ length: 12 }, (_, i) => `w${i}`).join(" ");
+    expect(validatePlan(plan) as unknown).toEqual(plan);
+  });
+
+  test("duplicate thread ids refused in view and plan (#164)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const view = validView();
+    view["threads"] = [{ id: "t-1" }, { id: "t-1" }];
+    expectCode(() => validateView(view), "invalid_view");
+    expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+
+    const plan = validPlan();
+    items(plan["threads"]).push({ id: "thread-1", title: "again", goal: "dup", tasks: ["y"] });
+    expectCode(() => validatePlan(plan), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+  });
+
+  test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const bad of [null, [], "x", 42, { goal: 42 }]) {
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+    const planBadGoal = validPlan();
+    planBadGoal["goal"] = 42;
+    expectCode(() => writePlan(run.runDir, planBadGoal, { dataDir: xdg }), "invalid_plan");
+    const viewBadGoal = validView();
+    viewBadGoal["goal"] = 42;
+    expectCode(() => writeView(run.runDir, viewBadGoal, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("non-serializable artifact extras rejected with coded RunError (#162)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const circularPlan: Record<string, unknown> = { ...validPlan() };
+    circularPlan["self"] = circularPlan;
+    const circularView: Record<string, unknown> = { ...validView() };
+    circularView["self"] = circularView;
+    const badPlans: unknown[] = [
+      { ...validPlan(), extra: 10n },
+      circularPlan,
+      { ...validPlan(), extraFn: () => 1 },
+      { ...validPlan(), extra: undefined },
+      { ...validPlan(), extra: Number.NaN },
+    ];
+    for (const bad of badPlans) {
+      expectCode(() => validatePlan(bad), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+    }
+    const badViews: unknown[] = [
+      { ...validView(), extra: 10n },
+      circularView,
+      { ...validView(), extraFn: () => 1 },
+      { ...validView(), extra: undefined },
+    ];
+    for (const bad of badViews) {
+      expectCode(() => validateView(bad), "invalid_view");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+
+    const getterPlan = validPlan();
+    Object.defineProperty(getterPlan, "goal", {
+      enumerable: true,
+      get: () => {
+        throw new Error("getter boom");
+      },
+    });
+    expectCode(() => validatePlan(getterPlan), "invalid_plan");
+    const getterView = validView();
+    Object.defineProperty(getterView, "headline", {
+      enumerable: true,
+      get: () => {
+        throw new Error("getter boom");
+      },
+    });
+    expectCode(() => validateView(getterView), "invalid_view");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("view audit (#188): object goal rejected; any nested id must match the §8 pattern", () => {
+    const objectGoal = validView();
+    objectGoal["goal"] = { title: "Ship the core store", line: "Build it" };
+    expectCode(() => validateView(objectGoal), "invalid_view");
+
+    const badPhaseId = validView();
+    rec(badPhaseId["phase"])["id"] = "BAD_ID";
+    expectCode(() => validateView(badPhaseId), "invalid_view");
+
+    const badFrameId = validView();
+    rec(badFrameId["reel"])["frames"] = [{ id: "NOPE" }, {}];
+    expectCode(() => validateView(badFrameId), "invalid_view");
+
+    const badNestedId = validView();
+    items(badNestedId["workstreams"])[0]!["child"] = { id: "BAD_ID" };
+    expectCode(() => validateView(badNestedId), "invalid_view");
+  });
+});
+
+// Regression suites for the Tier 1A audit issues (#224-#231, #248, #189,
+// #249, #154). Each test below fails on the pre-fix core.
+
+describe("board lock stale reclaim (#224/#248/#189)", () => {
+  test("dead-pid lock reports stale, recovers once, then appends with monotonic seq", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "before crash" }, { dataDir: xdg });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, deadLockToken());
+
+    const status = boardLockStatus(run.runDir, { dataDir: xdg });
+    expect(status.state).toBe("stale");
+    expect(status.lockPath).toBe(lockPath);
+    expect(status.ownerPid).toBe(findDeadPid());
+
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    // Second recovery: nothing stale left to remove.
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("none");
+
+    const after = appendBoardMessage(run.runDir, { from: "w1", text: "after recovery" }, { dataDir: xdg });
+    expect(after.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  test("append reclaims a dead-owner lock immediately instead of timing out", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl.lock"), deadLockToken());
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("live lock (own pid token) is reported live and never reclaimed", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    const token = `${process.pid}:deadbeefdeadbeefdeadbeefdeadbeef`;
+    writeFileSync(lockPath, token);
+    const status = boardLockStatus(run.runDir, { dataDir: xdg });
+    expect(status).toEqual({ state: "live", lockPath, ownerPid: process.pid });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(readFileSync(lockPath, "utf8")).toBe(token);
+  });
+
+  test("empty/unparseable lock is unknown and never reclaimed", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, "");
+    expect(boardLockStatus(run.runDir, { dataDir: xdg })).toEqual({
+      state: "unknown",
+      lockPath,
+      ownerPid: null,
+    });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+});
+
+describe("torn board tail (#226/#227/#228)", () => {
+  test("unterminated torn final line is ignored on read and healed on append", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":3,"from":"w1","text":"torn-no-newline');
+
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+    const healed = appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg });
+    expect(healed.seq).toBe(3);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual([
+      "1:m1",
+      "2:m2",
+      "3:after",
+    ]);
+  });
+
+  test("newline-terminated corrupt line still fails closed on read and append", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":2,"from":"w1",broken\n');
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+  });
+
+  test("valid final line without trailing newline is repaired on append, not corrupted", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const first = { seq: 1, from: "w1", text: "no-nl", mentions: [] as string[], kind: "message" as const };
+    writeFileSync(join(run.runDir, "board.jsonl"), JSON.stringify(first));
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    const second = appendBoardMessage(run.runDir, { from: "w1", text: "third" }, { dataDir: xdg });
+    expect(second.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual([
+      "1:no-nl",
+      "2:third",
+    ]);
+  });
+
+  test("tail seq allocation stays correct (and heals) beyond the 64KiB window", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lines: string[] = [];
+    for (let i = 1; i <= 5000; i += 1) {
+      lines.push(JSON.stringify({ seq: i, from: "w1", text: `m${i}`, mentions: [], kind: "message" }));
+    }
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "tail" }, { dataDir: xdg });
+    expect(posted.seq).toBe(5001);
+    appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":5002,"from":"w1","text":"torn');
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).length).toBe(5001);
+    const healed = appendBoardMessage(run.runDir, { from: "w1", text: "healed" }, { dataDir: xdg });
+    expect(healed.seq).toBe(5002);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(all.length).toBe(5002);
+    expect(all.at(-1)?.seq).toBe(5002);
+  });
+});
+
+describe("run.json/board lineage on append (#230)", () => {
+  test("append with corrupt run.json throws instead of posting split-brain", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "still appends" }, { dataDir: xdg }),
+      "invalid_json",
+    );
+    // Board untouched by the refused append: restore run.json validity is
+    // not needed to observe the on-disk board still holds only m1.
+    const raw = readFileSync(join(run.runDir, "board.jsonl"), "utf8").trim().split("\n");
+    expect(raw.length).toBe(1);
+  });
+
+  test("append after board deletion fails closed as board missing, never seq 1", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const text of ["a", "b", "c"]) {
+      appendBoardMessage(run.runDir, { from: "w1", text }, { dataDir: xdg });
+    }
+    rmSync(join(run.runDir, "board.jsonl"));
+    let caught: unknown;
+    try {
+      appendBoardMessage(run.runDir, { from: "w9", text: "new history" }, { dataDir: xdg });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RunError);
+    expect((caught as RunError).code).toBe("not_found");
+    expect((caught as RunError).message).toContain("board missing");
+    expect(existsSync(join(run.runDir, "board.jsonl"))).toBe(false);
+  });
+});
+
+describe("listRunsDetailed corrupt visibility (#154/#229)", () => {
+  test("corrupt, missing-run.json and symlinked entries are reported, never silently dropped", () => {
+    const { xdg, project } = makeTemp();
+    const good = createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
+    const bad = createRun(project, { dataDir: xdg, runId: "run-badjson", now: "2026-01-02T00:00:00.000Z" });
+    writeFileSync(join(bad.runDir, "run.json"), "{bad json");
+    const orphanDir = join(dirname(good.runDir), "run-orphan");
+    mkdirSync(orphanDir, { recursive: true });
+    symlinkSync(good.runDir, join(dirname(good.runDir), "run-link"), "dir");
+
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(listing.corrupt.map((c) => `${c.runId}:${c.code}`)).toEqual([
+      "run-badjson:invalid_json",
+      "run-link:symlink",
+      "run-orphan:not_found",
+    ]);
+    for (const entry of listing.corrupt) {
+      expect(entry.runDir).toBe(join(dirname(good.runDir), entry.runId));
+      expect(entry.error.length).toBeGreaterThan(0);
+    }
+    // Compat wrapper still returns only the loadable runs.
+    expect(listRuns(project, { dataDir: xdg }).map((r) => r.runId)).toEqual(["run-good"]);
+  });
+
+  test("symlinked run.json file is a corrupt entry and does not hide valid runs (#172)", () => {
+    const { xdg, project } = makeTemp();
+    createRun(project, { dataDir: xdg, runId: "run-good", now: "2026-01-01T00:00:00.000Z" });
+    const linked = createRun(project, { dataDir: xdg, runId: "run-linked", now: "2026-01-02T00:00:00.000Z" });
+    rmSync(join(linked.runDir, "run.json"));
+    symlinkSync(join(xdg, "no-such-target"), join(linked.runDir, "run.json"));
+
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(listing.corrupt.map((c) => `${c.runId}:${c.code}`)).toEqual(["run-linked:symlink"]);
+    expect(listing.corrupt[0]?.error).toContain("symlink");
+  });
+
+  test("missing project store yields empty listing", () => {
+    const { root, xdg } = makeTemp();
+    expect(listRunsDetailed(join(root, "never-run"), { dataDir: xdg })).toEqual({
+      runs: [],
+      corrupt: [],
+    });
+  });
+
+  test("failed createRun over a pre-existing dir preserves it (not created by us, #229)", () => {
+    const { xdg, project } = makeTemp();
+    const runDir = resolveRunDir(project, "run-taken", { dataDir: xdg });
+    mkdirSync(runDir, { recursive: true });
+    const sentinel = join(runDir, "sentinel.txt");
+    writeFileSync(sentinel, "not ours");
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-taken" }), "already_exists");
+    expect(readFileSync(sentinel, "utf8")).toBe("not ours");
+  });
+});
+
+describe("atomic tmp sweep (#231)", () => {
+  test("writePlan removes stale plan.json.tmp orphans stranded by a killed writer", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    const orphan = join(run.runDir, "plan.json.tmp-999999-deadbeefdeadbeef");
+    writeFileSync(orphan, "stranded payload");
+    // A fresh sibling may be another live writer's temp: only aged-out
+    // orphans are swept (age-gated sweep).
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(true);
+    const aged = new Date(Date.now() - 120_000);
+    utimesSync(orphan, aged, aged);
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(false);
+    const onDisk = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(onDisk["goal"]).toEqual(rec(validPlan()["goal"]));
+  });
+
+  test("writeView removes stale view.json.tmp orphans", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const orphan = join(run.runDir, "view.json.tmp-999999-deadbeefdeadbeef");
+    writeFileSync(orphan, "stranded payload");
+    const aged = new Date(Date.now() - 120_000);
+    utimesSync(orphan, aged, aged);
+    writeView(run.runDir, validView(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(true);
+  });
+});
+
+describe("agy board parity (#249)", () => {
+  test("genuine agy-shaped lines parse: agent alias, kind brief, derived mentions", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Synthetic lines in the exact agy 1.6.1 board shape (agent/kind/time/
+    // request_id; done posts carry no kind). No bundle files committed.
+    const lines = [
+      JSON.stringify({
+        seq: 1,
+        agent: "coordinator",
+        text: "@alpha You own seed.txt only and must not touch other files.",
+        time: "2026-12-21 23:11:42",
+        kind: "brief",
+        request_id: "11111111-2222-3333-4444-555555555555",
+      }),
+      JSON.stringify({
+        seq: 2,
+        agent: "alpha",
+        text: "@coordinator [done] Wrote the seed file.",
+        time: "2026-12-21 23:11:49",
+        request_id: "66666666-7777-8888-9999-000000000000",
+      }),
+    ];
+    writeFileSync(join(run.runDir, "board.jsonl"), `${lines.join("\n")}\n`);
+    const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messages).toEqual([
+      {
+        seq: 1,
+        from: "coordinator",
+        text: "@alpha You own seed.txt only and must not touch other files.",
+        mentions: ["alpha"],
+        channel: "main",
+        channels: [],
+        kind: "message",
+      },
+      {
+        seq: 2,
+        from: "alpha",
+        text: "@coordinator [done] Wrote the seed file.",
+        mentions: ["coordinator"],
+        channel: "main",
+        channels: [],
+        kind: "message",
+      },
+    ]);
+    // Appending after an agy board allocates from its tail seq.
+    const posted = appendBoardMessage(run.runDir, { from: "beta", text: "@all ack" }, { dataDir: xdg });
+    expect(posted.seq).toBe(3);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
+  });
+});
+
+// Tier 1C regression suites (#165/#166/#167/#174). Each test below fails on
+// the pre-fix core (verified by stash-and-run against the base sources),
+// except the race test's leak count, which is probabilistic pre-fix and
+// deterministically zero post-fix (O_NOFOLLOW + dev/ino pinning).
+describe("exact-base containment (#166)", () => {
+  test("a tail-shaped look-alike dir outside the default base is refused without options", () => {
+    const { root } = makeTemp();
+    const previousXdg = process.env["XDG_DATA_HOME"];
+    process.env["XDG_DATA_HOME"] = join(root, "default-xdg");
+    try {
+      const evilRun = join(root, "evil", "opencode", "teamwork", "evilkey1", "run-evil1");
+      mkdirSync(evilRun, { recursive: true });
+      writeFileSync(
+        join(evilRun, "run.json"),
+        JSON.stringify({ runId: "run-evil1", projectDir: root, createdAt: "2026-01-01T00:00:00.000Z" }),
+      );
+      writeFileSync(join(evilRun, "board.jsonl"), "");
+      expectCode(() => loadRun(evilRun), "containment");
+      expectCode(() => appendBoardMessage(evilRun, { from: "mallory", text: "outside-store write" }), "containment");
+      expectCode(() => readBoard(evilRun), "containment");
+      expectCode(() => writeView(evilRun, validView()), "containment");
+      expectCode(() => writePlan(evilRun, validPlan()), "containment");
+      // Nothing landed in the look-alike dir.
+      expect(readFileSync(join(evilRun, "board.jsonl"), "utf8")).toBe("");
+      expect(existsSync(join(evilRun, "view.json"))).toBe(false);
+      expect(existsSync(join(evilRun, "plan.json"))).toBe(false);
+    } finally {
+      if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previousXdg;
+    }
+  });
+
+  test("the same run dir is accepted when the default base names its store (env path)", () => {
+    const { xdg, project } = makeTemp();
+    const previousXdg = process.env["XDG_DATA_HOME"];
+    process.env["XDG_DATA_HOME"] = xdg;
+    try {
+      const run = createRun(project, { runId: "run-env1" });
+      expect(loadRun(run.runDir).runId).toBe("run-env1");
+      expect(appendBoardMessage(run.runDir, { from: "w1", text: "via env base" }).seq).toBe(1);
+    } finally {
+      if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previousXdg;
+    }
+  });
+});
+
+describe("symlinked-ancestor canonicalization (#167)", () => {
+  test("createRun under a symlinked ancestor of a missing base lands/reports the canonical path", () => {
+    const { root, project } = makeTemp();
+    const realTarget = join(root, "real-target");
+    mkdirSync(realTarget, { recursive: true });
+    const linkPath = join(root, "xdg-link");
+    symlinkSync(realTarget, linkPath, "dir");
+    const run = createRun(project, { xdgDataHome: join(linkPath, "sub"), runId: "run-link1" });
+    // Reported runDir is canonical (under the real target), never the
+    // lexical lie through the link.
+    expect(run.runDir.startsWith(join(realTarget, "sub", "opencode", "teamwork"))).toBe(true);
+    expect(run.runDir.startsWith(linkPath)).toBe(false);
+    // And it loads through either spelling of the base.
+    expect(loadRun(run.runDir, { xdgDataHome: join(linkPath, "sub") }).runId).toBe("run-link1");
+    expect(loadRun(run.runDir, { xdgDataHome: join(realTarget, "sub") }).runId).toBe("run-link1");
+  });
+
+  test("projectKeyForProjectDir canonicalizes a missing project through its ancestor", () => {
+    const { root } = makeTemp();
+    const realTarget = join(root, "real-anchor");
+    mkdirSync(realTarget, { recursive: true });
+    const linkPath = join(root, "anchor-link");
+    symlinkSync(realTarget, linkPath, "dir");
+    expect(projectKeyForProjectDir(join(linkPath, "not-yet-created"))).toBe(
+      projectKeyForProjectDir(join(realTarget, "not-yet-created")),
+    );
+  });
+});
+
+describe("owner-only file modes (#174)", () => {
+  test("created dirs are 0700 and created files are 0600", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-mode1" });
+    writeView(run.runDir, validView(), { dataDir: xdg });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "mode check" }, { dataDir: xdg });
+    const modeOf = (path: string): number => statSync(path).mode & 0o777;
+    expect(modeOf(join(xdg, "opencode"))).toBe(0o700);
+    expect(modeOf(join(xdg, "opencode", "teamwork"))).toBe(0o700);
+    expect(modeOf(dirname(run.runDir))).toBe(0o700);
+    expect(modeOf(run.runDir)).toBe(0o700);
+    expect(modeOf(join(run.runDir, "run.json"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "board.jsonl"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "view.json"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "plan.json"))).toBe(0o600);
+  });
+
+  test(
+    "the board lock file is created 0600",
+    async () => {
+      const { root, xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-lockmode" });
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "lock-mode-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { appendBoardMessage } from ${JSON.stringify(corePath)};`,
+          "const [runDir, dataDir] = process.argv.slice(2);",
+          "for (let i = 0; i < 600; i++) {",
+          "  appendBoardMessage(runDir, { from: 'w1', text: 'm' + i }, { dataDir });",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const child = spawn(process.execPath, [scriptPath, run.runDir, xdg], { stdio: "ignore" });
+      let exited = false;
+      const done = new Promise<void>((resolveDone) => {
+        child.once("exit", () => {
+          exited = true;
+          resolveDone();
+        });
+        child.once("error", () => {
+          exited = true;
+          resolveDone();
+        });
+      });
+      const lockPath = join(run.runDir, "board.jsonl.lock");
+      let observed: number | undefined;
+      const deadline = Date.now() + 25_000;
+      while (!exited && observed === undefined && Date.now() < deadline) {
+        try {
+          observed = statSync(lockPath).mode & 0o777;
+        } catch {
+          await new Promise((resolveSleep) => setTimeout(resolveSleep, 1));
+        }
+      }
+      await done;
+      expect(observed).toBe(0o600);
+    },
+    30_000,
+  );
+
+  test("parse errors never echo file contents (#174)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-canary" });
+    const canary = "CANARY-SECRET-98765";
+    writeFileSync(join(run.runDir, "board.jsonl"), `{"seq":1,"from":"x","text":"${canary}" broken\n`);
+    let boardMessage = "";
+    try {
+      readBoard(run.runDir, 0, { dataDir: xdg });
+    } catch (error) {
+      boardMessage = (error as RunError).message;
+      expect(boardMessage).toContain("invalid JSON on board line 1");
+    }
+    expect(boardMessage).not.toContain(canary);
+    writeFileSync(join(run.runDir, "run.json"), `{"runId":"run-canary","projectDir":"${canary}`);
+    let runMessage = "";
+    try {
+      loadRun(run.runDir, { dataDir: xdg });
+    } catch (error) {
+      runMessage = (error as RunError).message;
+    }
+    expect(runMessage).toContain("invalid JSON");
+    expect(runMessage).not.toContain(canary);
+  });
+});
+
+describe("read-side TOCTOU race (#165)", () => {
+  test(
+    "board reads never return a victim file swapped in after the lstat check",
+    async () => {
+      const { root, xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-race1" });
+      appendBoardMessage(run.runDir, { from: "w1", text: "legit" }, { dataDir: xdg });
+      const boardPath = join(run.runDir, "board.jsonl");
+      const victim = join(root, "victim.jsonl");
+      writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
+      const bak = join(root, "board.bak");
+      const readyPath = join(root, "swapper.ready");
+      const swappedPath = join(root, "swapper.swapped");
+      const swapperPath = join(root, "swapper.ts");
+      writeFileSync(
+        swapperPath,
+        [
+          "import { renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
+          "const [board, victimPath, bakPath, readyPath, swappedPath] = process.argv.slice(2);",
+          "writeFileSync(readyPath, 'ready\\n');",
+          "let marked = false;",
+          "for (let i = 0; i < 4000; i++) {",
+          "  try { renameSync(board, bakPath); } catch { continue; }",
+          "  try { symlinkSync(victimPath, board); if (!marked) { marked = true; try { writeFileSync(swappedPath, 'swapped\\n'); } catch { /* raced */ } } } catch { /* raced */ }",
+          "  const until = Date.now() + 1;",
+          "  while (Date.now() < until) { /* hold the symlink window */ }",
+          "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
+          "  try { renameSync(bakPath, board); } catch { /* raced */ }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, readyPath, swappedPath], {
+        stdio: "ignore",
+      });
+      let childError: Error | null = null;
+      child.once("error", (error) => {
+        childError = error;
+      });
+      const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+        child.once("exit", (code, signal) => resolveExit({ code, signal }));
+      });
+      let leaked = 0;
+      let completed = 0;
+      let exitInfo: { code: number | null; signal: string | null } | null = null;
+      try {
+        // Readiness: the swapper must actually be running before the read
+        // loop means anything (a child that never started must fail here,
+        // not pass vacuously below).
+        const readyDeadline = Date.now() + 5_000;
+        while (!existsSync(readyPath) && childError === null && Date.now() < readyDeadline) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+        }
+        expect(childError).toBeNull();
+        expect(existsSync(readyPath)).toBe(true);
+        const total = 3000;
+        for (let i = 0; i < total; i++) {
+          try {
+            const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+            if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
+          } catch {
+            // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+          }
+          completed += 1;
+        }
+        expect(completed).toBe(total);
+      } finally {
+        child.kill();
+        exitInfo = await exitPromise;
+      }
+      expect(childError).toBeNull();
+      // The child was stopped by our SIGTERM (or finished its full loop):
+      // it did not die silently mid-run.
+      expect(exitInfo?.signal === "SIGTERM" || exitInfo?.code === 0).toBe(true);
+      // Evidence a symlink swap actually happened during the read loop.
+      expect(existsSync(swappedPath)).toBe(true);
+      expect(leaked).toBe(0);
+    },
+    60_000,
+  );
+});
+
+describe("member registry (Tier 3A, §3.1)", () => {
+  function setupRun(runId = "run-reg") {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId, now: "2026-12-22T00:00:00.000Z" });
+    return { xdg, run, opts: { dataDir: xdg } };
+  }
+
+  test("createRun writes members.json (0600) with the trusted coordinator record and main channel", () => {
+    const { run, opts } = setupRun();
+    const membersPath = join(run.runDir, "members.json");
+    expect(statSync(membersPath).mode & 0o777).toBe(0o600);
+    expect(loadMembers(run.runDir, opts)).toEqual({
+      version: 1,
+      members: [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          parentMember: null,
+          state: "waiting",
+          sessionID: null,
+          agent: null,
+          model: null,
+          workspace: { mode: "inherit" },
+          channels: [],
+          mentionsOnly: true,
+          createdSeq: 0,
+          lastReadSeq: 0,
+          lastPostSeq: null,
+          parkedSinceSeq: null,
+          createdAt: "2026-12-22T00:00:00.000Z",
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+    });
+    // Public registration still refuses the reserved coordinator name.
+    expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
+  });
+
+  test("addMember defaults: waiting worker, explicit channels only, ISO timestamps from options.now", () => {
+    const { run, opts } = setupRun();
+    const member = addMember(run.runDir, { name: "alice" }, { ...opts, now: "2026-12-22T01:00:00.000Z" });
+    expect(member).toMatchObject({
+      name: "alice",
+      role: "worker",
+      parentMember: null,
+      state: "waiting",
+      sessionID: null,
+      agent: null,
+      model: null,
+      workspace: { mode: "inherit" },
+      channels: [],
+      mentionsOnly: true,
+      createdSeq: 0,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: "2026-12-22T01:00:00.000Z",
+      updatedAt: "2026-12-22T01:00:00.000Z",
+    });
+    expect(member.killedAt).toBeUndefined();
+    expect(member.quotaRemaining).toBeUndefined();
+    // The stored file matches and stays owner-only.
+    expect(statSync(join(run.runDir, "members.json")).mode & 0o777).toBe(0o600);
+    expect(getMember(run.runDir, "alice", opts)).toEqual(member);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alice"]);
+    expect(memberBySession(run.runDir, "ses-none", opts)).toBeNull();
+  });
+
+  test("addMember refuses reserved, malformed, and duplicate names", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "all" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "Alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "alice_1" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "1alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "bob", role: "Bad Role" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "bob", parentMember: "Bad Parent" }, opts), "invalid_member");
+    expectCode(() => getMember(run.runDir, "nobody", opts), "invalid_member");
+  });
+
+  test("bindMemberSession binds once: idempotent same-session, refuses rebind and session reuse", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    addMember(run.runDir, { name: "bob" }, opts);
+    const bound = bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts);
+    expect(bound.sessionID).toBe("ses-a");
+    expect(bound.agent).toBe("worker");
+    expect(bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts)).toEqual(bound);
+    expectCode(() => bindMemberSession(run.runDir, "alice", "ses-other", "worker", opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "bob", "ses-a", "worker", opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "nobody", "ses-x", "worker", opts), "invalid_member");
+    expect(memberBySession(run.runDir, "ses-a", opts)?.name).toBe("alice");
+    expect(memberBySession(run.runDir, "ses-unbound", opts)).toBeNull();
+    // The refused rebind left the original binding intact.
+    expect(getMember(run.runDir, "alice", opts).sessionID).toBe("ses-a");
+  });
+
+  test("markMemberKilled is idempotent and killed names stay tombstoned forever", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    bindMemberSession(run.runDir, "alice", "ses-a", "worker", opts);
+    const killed = markMemberKilled(run.runDir, "alice", { ...opts, now: "2026-12-22T02:00:00.000Z" });
+    expect(killed.state).toBe("killed");
+    expect(killed.killedAt).toBe("2026-12-22T02:00:00.000Z");
+    const again = markMemberKilled(run.runDir, "alice", { ...opts, now: "2026-12-22T03:00:00.000Z" });
+    expect(again).toEqual(killed);
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_member");
+    expectCode(() => bindMemberSession(run.runDir, "alice", "ses-b", "worker", opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { state: "working" }, opts), "invalid_member");
+    // An empty patch is a no-op read on a killed member.
+    expect(updateMember(run.runDir, "alice", {}, opts)).toEqual(killed);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alice"]);
+  });
+
+  test("updateMember validates the whitelist and values, then applies valid patches", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => updateMember(run.runDir, "alice", { state: "bogus" } as never, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { role: "boss" } as never, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { sessionID: "ses-x" } as never, opts), "invalid_member");
+    expectCode(
+      () => updateMember(run.runDir, "alice", { model: { id: "m1" } } as never, opts),
+      "invalid_member",
+    );
+    expectCode(
+      () => updateMember(run.runDir, "alice", { model: { id: "", providerID: "p1" } }, opts),
+      "invalid_member",
+    );
+    expectCode(() => updateMember(run.runDir, "alice", { quotaRemaining: -1 }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { quotaRemaining: Number.NaN }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { lastReadSeq: -1 }, opts), "invalid_member");
+    expectCode(() => updateMember(run.runDir, "alice", { channels: ["Bad_chan"] }, opts), "invalid_member");
+    expectCode(
+      () => updateMember(run.runDir, "alice", { workspace: { mode: "bogus" } } as never, opts),
+      "invalid_member",
+    );
+    expectCode(
+      () => updateMember(run.runDir, "alice", { workspace: { path: 42 } } as never, opts),
+      "invalid_member",
+    );
+    const updated = updateMember(
+      run.runDir,
+      "alice",
+      {
+        state: "working",
+        model: { id: "m1", providerID: "p1", variant: "high" },
+        mentionsOnly: false,
+        lastReadSeq: 2,
+        quotaRemaining: 5,
+        workspace: { mode: "share" },
+      },
+      { ...opts, now: "2026-12-22T04:00:00.000Z" },
+    );
+    expect(updated.state).toBe("working");
+    expect(updated.model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+    expect(updated.mentionsOnly).toBe(false);
+    expect(updated.lastReadSeq).toBe(2);
+    expect(updated.quotaRemaining).toBe(5);
+    expect(updated.workspace).toEqual({ mode: "share" });
+    expect(updated.updatedAt).toBe("2026-12-22T04:00:00.000Z");
+    // Runtime also accepts a partial workspace patch and merges present fields.
+    const merged = updateMember(run.runDir, "alice", { workspace: { path: "/ws/alice" } } as never, opts);
+    expect(merged.workspace).toEqual({ mode: "share", path: "/ws/alice" });
+    const cleared = updateMember(run.runDir, "alice", { quotaRemaining: undefined } as never, opts);
+    expect(cleared.quotaRemaining).toBeUndefined();
+    expect(getMember(run.runDir, "alice", opts).model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+  });
+
+  test("channels: create/duplicate, subscribe/unsubscribe rules, archive refusals", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
+    const dev = createChannel(run.runDir, { name: "dev", topic: "Dev work", creator: "alice" }, opts);
+    expect(dev).toEqual({ name: "dev", topic: "Dev work", creator: "alice", archived: false });
+    expectCode(() => createChannel(run.runDir, { name: "main", creator: "alice" }, opts), "invalid_member");
+    expectCode(() => createChannel(run.runDir, { name: "dev", creator: "alice" }, opts), "invalid_member");
+    expectCode(() => createChannel(run.runDir, { name: "Bad_Chan", creator: "alice" }, opts), "invalid_member");
+
+    expect(subscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["dev"]);
+    expect(subscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["dev"]);
+    // Subscribing main records an explicit stored subscription.
+    expect(subscribeMember(run.runDir, "alice", "main", opts).channels).toEqual(["dev", "main"]);
+    expectCode(() => unsubscribeMember(run.runDir, "alice", "main", opts), "invalid_member");
+    expectCode(() => subscribeMember(run.runDir, "alice", "nope", opts), "invalid_member");
+    expectCode(() => subscribeMember(run.runDir, "nobody", "dev", opts), "invalid_member");
+    expectCode(() => unsubscribeMember(run.runDir, "alice", "nope", opts), "invalid_member");
+
+    expect(unsubscribeMember(run.runDir, "alice", "dev", opts).channels).toEqual(["main"]);
+
+    expectCode(() => archiveChannel(run.runDir, "main", opts), "invalid_member");
+    expectCode(() => archiveChannel(run.runDir, "nope", opts), "invalid_member");
+    archiveChannel(run.runDir, "dev", opts);
+    archiveChannel(run.runDir, "dev", opts);
+    const loaded = loadMembers(run.runDir, opts);
+    expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
+    expectCode(() => subscribeMember(run.runDir, "alice", "dev", opts), "invalid_member");
+  });
+
+  test("messagesFor(runDir) derives wake options from the registry; undeliveredFor honours lastReadSeq", () => {
+    const { run, opts } = setupRun();
+    createChannel(run.runDir, { name: "dev", topic: "", creator: "coordinator" }, opts);
+    addMember(run.runDir, { name: "alice" }, opts);
+    addMember(run.runDir, { name: "bob", mentionsOnly: false }, opts);
+    subscribeMember(run.runDir, "alice", "dev", opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain main status" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@#dev parser update", channel: "dev" }, opts);
+    appendBoardMessage(run.runDir, { from: "bob", text: "@all bob speaking" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice direct task" }, opts);
+
+    // alice: mentionsOnly=true + dev subscription (messagesFor registry form).
+    // Seq 3 is bob's "@all" post, which wakes alice (never bob himself).
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([2, 3, 4]);
+    // bob: mentionsOnly=false wakes on any main post, but never his own post.
+    expect(messagesFor("bob", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1, 4]);
+
+    // Receipts: undeliveredFor filters seq > lastReadSeq.
+    expect(undeliveredFor(run.runDir, "bob", opts).map((m) => m.seq)).toEqual([1, 4]);
+    updateMember(run.runDir, "bob", { lastReadSeq: 1 }, opts);
+    expect(undeliveredFor(run.runDir, "bob", opts).map((m) => m.seq)).toEqual([4]);
+    updateMember(run.runDir, "bob", { lastReadSeq: 4 }, opts);
+    expect(undeliveredFor(run.runDir, "bob", opts)).toEqual([]);
+    // Restart durability: receipts survive a reload.
+    expect(getMember(run.runDir, "bob", opts).lastReadSeq).toBe(4);
+    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([2, 3, 4]);
+  });
+
+  test("explicit wake options still win over the registry in the runDir forms", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice", mentionsOnly: false }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
+    expect(messagesFor("alice", run.runDir, 0, opts, { mentionsOnly: true })).toEqual([]);
+    expect(messagesFor("alice", 0, run.runDir, opts, { mentionsOnly: true })).toEqual([]);
+  });
+
+  test("legacy run without members.json loads empty and wakes with legacy defaults", () => {
+    const { run, opts } = setupRun();
+    rmSync(join(run.runDir, "members.json"));
+    expect(loadMembers(run.runDir, opts)).toEqual({
+      version: 1,
+      members: [],
+      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+    });
+    expect(listMembers(run.runDir, opts)).toEqual([]);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
+    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
+    const { run, opts } = setupRun();
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
+    const membersPath = join(run.runDir, "members.json");
+    writeFileSync(membersPath, "{not json\n");
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_json");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "invalid_json");
+    expectCode(() => undeliveredFor(run.runDir, "alice", opts), "invalid_json");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "invalid_json");
+    writeFileSync(membersPath, `${JSON.stringify({ version: 2, members: [], channels: [] })}\n`);
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_member");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "invalid_member");
+    writeFileSync(membersPath, `${JSON.stringify({ version: 1, members: "nope", channels: [] })}\n`);
+    expectCode(() => loadMembers(run.runDir, opts), "invalid_member");
+  });
+
+  test("alternating mutating ops lose no updates (locked read-modify-write)", () => {
+    const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alpha" }, opts);
+    addMember(run.runDir, { name: "beta" }, opts);
+    bindMemberSession(run.runDir, "alpha", "ses-alpha", "worker", opts);
+    createChannel(run.runDir, { name: "dev", topic: "", creator: "coordinator" }, opts);
+    subscribeMember(run.runDir, "alpha", "dev", opts);
+    updateMember(run.runDir, "beta", { mentionsOnly: false }, opts);
+    bindMemberSession(run.runDir, "beta", "ses-beta", "worker", opts);
+    updateMember(run.runDir, "alpha", { lastReadSeq: 3 }, opts);
+    updateMember(run.runDir, "beta", { quotaRemaining: 9 }, opts);
+    archiveChannel(run.runDir, "dev", opts);
+
+    const alpha = getMember(run.runDir, "alpha", opts);
+    expect(alpha.sessionID).toBe("ses-alpha");
+    expect(alpha.channels).toEqual(["dev"]);
+    expect(alpha.lastReadSeq).toBe(3);
+    const beta = getMember(run.runDir, "beta", opts);
+    expect(beta.sessionID).toBe("ses-beta");
+    expect(beta.mentionsOnly).toBe(false);
+    expect(beta.quotaRemaining).toBe(9);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alpha", "beta"]);
+    const loaded = loadMembers(run.runDir, opts);
+    expect(loaded.channels.map((channel) => channel.name)).toEqual(["main", "dev"]);
+    expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
+    expect(memberBySession(run.runDir, "ses-beta", opts)?.name).toBe("beta");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3B: gitCommonDirFor + projectKey v2 dual-read (#183), run HEAD pin
+// (#186), member workspaces share/branch/inherit (#177/#191)
+// ---------------------------------------------------------------------------
+
+describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  test("main checkout, linked worktree and subdir share one common dir and one key", () => {
+    const { root, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const subdir = join(project, "sub");
+    mkdirSync(subdir, { recursive: true });
+    const common = join(realpathSync(project), ".git");
+    expect(gitCommonDirFor(project)).toBe(common);
+    expect(gitCommonDirFor(linked)).toBe(common);
+    expect(gitCommonDirFor(subdir)).toBe(common);
+    expect(projectKeyForProjectDir(linked)).toBe(projectKeyForProjectDir(project));
+    expect(projectKeyForProjectDir(subdir)).toBe(projectKeyForProjectDir(project));
+    // Main checkout keeps its v1 key (common-dir parent IS the main path).
+    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    expect(gitCommonDirFor(join(root, "nope"))).toBeNull();
+    expect(gitCommonDirFor(join(project, "file.txt"))).toBeNull();
+  });
+
+  test("non-repo project key is unchanged (v1 == v2) and carries no pin fields", () => {
+    const { xdg, project } = makeTemp();
+    expect(gitCommonDirFor(project)).toBeNull();
+    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    const run = createRun(project, { dataDir: xdg, runId: "run-plain" });
+    expect(run.runDir).toBe(
+      join(xdg, "opencode", "teamwork", legacyProjectKey(project), "run-plain"),
+    );
+    expect(run.headSha).toBeUndefined();
+    expect(run.branch).toBeUndefined();
+    expect(run.dirty).toBeUndefined();
+    const onDisk = rec(JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as unknown);
+    expect(Object.keys(onDisk).sort()).toEqual(["createdAt", "projectDir", "runId"]);
+  });
+
+  test("runs created in main are found from a linked worktree and vice versa", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const fromMain = createRun(project, { dataDir: xdg, runId: "run-main" });
+    expect(listRunsDetailed(linked, { dataDir: xdg }).runs.map((r) => r.runId)).toEqual(["run-main"]);
+    expect(resolveRunDir(linked, "run-main", { dataDir: xdg })).toBe(fromMain.runDir);
+    const fromLinked = createRun(linked, { dataDir: xdg, runId: "run-linked" });
+    expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId).sort()).toEqual([
+      "run-linked",
+      "run-main",
+    ]);
+    expect(resolveRunDir(project, "run-linked", { dataDir: xdg })).toBe(fromLinked.runDir);
+  });
+
+  test("legacy v1 store is dual-read on listing and resolveRunDir", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(linked, { dataDir: xdg, runId: "run-legacy" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    const moved = join(v1Store, "run-legacy");
+    renameSync(run.runDir, moved);
+    expect(listRunsDetailed(linked, { dataDir: xdg }).runs.map((r) => r.runDir)).toEqual([moved]);
+    expect(resolveRunDir(linked, "run-legacy", { dataDir: xdg })).toBe(moved);
+    expect(loadRun(moved, { dataDir: xdg }).runId).toBe("run-legacy");
+  });
+
+  test("createRun refuses a runId that exists only under the legacy v1 key (no v2 shadow)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(linked, { dataDir: xdg, runId: "run-v1only" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    renameSync(run.runDir, join(v1Store, "run-v1only"));
+    expectCode(() => createRun(linked, { dataDir: xdg, runId: "run-v1only" }), "already_exists");
+    expect(existsSync(run.runDir)).toBe(false);
+  });
+
+  test("same runId in v1 and v2 stores: v2 wins, v1 surfaces as duplicate_store corrupt", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(project, { dataDir: xdg, runId: "run-dup" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    cpSync(run.runDir, join(v1Store, "run-dup"), { recursive: true });
+    const listing = listRunsDetailed(linked, { dataDir: xdg });
+    expect(listing.runs.map((r) => r.runId)).toEqual(["run-dup"]);
+    expect(listing.runs[0]?.runDir).toBe(run.runDir);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-dup", code: "duplicate_store" });
+  });
+});
+
+describe("Tier 3B run HEAD pin (#186)", () => {
+  test("createRun pins head/branch/clean; re-pin sees dirty then detached", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-pin" });
+    expect(run.headSha).toBe(head);
+    expect(run.branch).toBe("main");
+    expect(run.dirty).toBe(false);
+    expect(loadRun(run.runDir, { dataDir: xdg })).toMatchObject({
+      headSha: head,
+      branch: "main",
+      dirty: false,
+    });
+    writeFileSync(join(project, "file.txt"), "dirty\n");
+    expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({
+      headSha: head,
+      branch: "main",
+      dirty: true,
+    });
+    expect(loadRun(run.runDir, { dataDir: xdg }).dirty).toBe(true);
+    const head2 = commitFile(project, "file.txt", "committed\n", "second");
+    git(project, ["checkout", "-q", "--detach", "HEAD"]);
+    const detached = pinRunHead(run.runDir, { dataDir: xdg });
+    expect(detached.headSha).toBe(head2);
+    expect(detached.branch).toBeUndefined();
+    expect(detached.dirty).toBe(false);
+    expect(loadRun(run.runDir, { dataDir: xdg }).branch).toBeUndefined();
+  });
+
+  test("unborn HEAD pins branch/dirty without headSha; non-repo pins nothing", () => {
+    const { root, xdg, project } = makeTemp();
+    git(project, ["init", "-q", "-b", "main", "."]);
+    const unborn = createRun(project, { dataDir: xdg, runId: "run-unborn" });
+    expect(unborn.headSha).toBeUndefined();
+    expect(unborn.branch).toBe("main");
+    expect(unborn.dirty).toBe(false);
+    expect(pinRunHead(unborn.runDir, { dataDir: xdg })).toEqual({ branch: "main", dirty: false });
+    mkdirSync(join(root, "plain"), { recursive: true });
+    const plain = createRun(join(root, "plain"), { dataDir: xdg, runId: "run-plain2" });
+    expect(pinRunHead(plain.runDir, { dataDir: xdg })).toEqual({});
+    expect(loadRun(plain.runDir, { dataDir: xdg }).headSha).toBeUndefined();
+  });
+
+  test("present-but-wrong-type pin fields are invalid_json", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-badpin" });
+    const path = join(run.runDir, "run.json");
+    const parsed = rec(JSON.parse(readFileSync(path, "utf8")) as unknown);
+    parsed["dirty"] = "yes";
+    writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("workflowTiers round-trips through loadRun; malformed tiers are invalid_json (Tier 3D2)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers" });
+    const path = join(run.runDir, "run.json");
+    const base = rec(JSON.parse(readFileSync(path, "utf8")) as unknown);
+    const write = (tiers: unknown): void => {
+      const parsed = { ...base };
+      if (tiers === undefined) delete parsed["workflowTiers"];
+      else parsed["workflowTiers"] = tiers;
+      writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    };
+    // Absent is fine and stays absent.
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toBeUndefined();
+    write({
+      flash_lite: { id: "m-lite", providerID: "p1" },
+      pro: { id: "m-pro", providerID: "p2", variant: "high" },
+    });
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toEqual({
+      flash_lite: { id: "m-lite", providerID: "p1" },
+      pro: { id: "m-pro", providerID: "p2", variant: "high" },
+    });
+    for (const bad of [
+      42,
+      "flash",
+      [{ id: "m", providerID: "p" }],
+      { flash: "m1" },
+      { flash: { providerID: "p" } },
+      { flash: { id: "m" } },
+      { flash: { id: 7, providerID: "p" } },
+      { flash: { id: "m", providerID: "p", variant: 3 } },
+    ]) {
+      write(bad);
+      expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+    }
+    // Restoring absence recovers loadability (no setter exists in 3D2).
+    write(undefined);
+    expect(loadRun(run.runDir, { dataDir: xdg }).workflowTiers).toBeUndefined();
+  });
+});
+
+describe("Tier 3B member workspaces (#177/#191)", () => {
+  test("share: own worktree branch, commitsAhead lifecycle, landed marking, exclude entry", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-share" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-share", "alice");
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(ws).toMatchObject({
+      mode: "share",
+      path: wsPath,
+      branch: "teamwork/run-share/alice",
+      baseHead: head,
+      dirtyAtAdd: false,
+      commitsAhead: 0,
+      landed: false,
+    });
+    expect(existsSync(join(wsPath as string, "file.txt"))).toBe(true);
+    expect(git(wsPath as string, ["branch", "--show-current"])).toBe("teamwork/run-share/alice");
+    expect(gitCommonDirFor(wsPath as string)).toBe(gitCommonDirFor(project));
+    expect(readFileSync(join(project, ".git", "info", "exclude"), "utf8")).toContain(
+      ".teamwork-workspaces/",
+    );
+    // Verifier-visible binding (#191): the member record carries the path.
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBe(wsPath);
+    // Idempotence: same mode+path returns the existing record; a different
+    // mode refuses.
+    expect(createMemberWorkspace(run.runDir, project, "alice", "share", opts)).toEqual(ws);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "alice", "inherit", opts), "invalid_member");
+
+    commitFile(wsPath as string, "file.txt", "line2\n", "alice work");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+    expect(getMember(run.runDir, "alice", opts).workspace.landed).toBe(false);
+    expect(markWorkspaceLanded(run.runDir, "alice", opts)).toMatchObject({
+      landed: true,
+      commitsAhead: 1,
+    });
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: true, commitsAhead: 1 });
+  });
+
+  test("branch: isolated clone, dirtyAtAdd surveyed on the source, commits stay out of main", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-branch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "bob" }, opts);
+    writeFileSync(join(project, "file.txt"), "dirty main\n");
+    const ws = createMemberWorkspace(run.runDir, project, "bob", "branch", opts);
+    expect(ws).toMatchObject({
+      mode: "branch",
+      branch: "teamwork/run-branch/bob",
+      baseHead: head,
+      dirtyAtAdd: true,
+      commitsAhead: 0,
+      landed: false,
+    });
+    const wsPath = ws.path as string;
+    expect(statSync(join(wsPath, ".git")).isDirectory()).toBe(true);
+    expect(gitCommonDirFor(wsPath)).not.toBe(gitCommonDirFor(project));
+    expect(git(wsPath, ["branch", "--show-current"])).toBe("teamwork/run-branch/bob");
+    expect(readFileSync(join(wsPath, "file.txt"), "utf8")).toBe("line1\n");
+    git(project, ["checkout", "-q", "--", "file.txt"]);
+    commitFile(wsPath, "file.txt", "branch work\n", "bob work");
+    expect(readFileSync(join(project, "file.txt"), "utf8")).toBe("line1\n");
+    expect(refreshMemberWorkspace(run.runDir, "bob", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "bob", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+
+  test("inherit: no git, refresh/land trivial, remove is a record-preserving no-op", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-inherit" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "carol" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "carol", "inherit", opts);
+    expect(ws).toEqual({ mode: "inherit", path: realpathSync(project), rootDir: realpathSync(project) });
+    expect(refreshMemberWorkspace(run.runDir, "carol", opts)).toEqual(ws);
+    expect(landMemberWorkspace(run.runDir, "carol", opts)).toEqual({ landed: true, commitsAhead: 0 });
+    const before = getMember(run.runDir, "carol", opts).workspace;
+    removeMemberWorkspace(run.runDir, "carol", opts);
+    expect(getMember(run.runDir, "carol", opts).workspace).toEqual(before);
+    expect(existsSync(project)).toBe(true);
+  });
+
+  test("remove share: worktree gone from git worktree list and record cleared to {mode}", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmshare" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "dave" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "dave", "share", opts);
+    const wsPath = ws.path as string;
+    removeMemberWorkspace(run.runDir, "dave", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(git(project, ["worktree", "list", "--porcelain"])).not.toContain(wsPath);
+    expect(getMember(run.runDir, "dave", opts).workspace).toEqual({ mode: "share" });
+  });
+
+  test("remove branch: clone dir deleted and record cleared to {mode}", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "erin" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "erin", "branch", opts);
+    const wsPath = ws.path as string;
+    removeMemberWorkspace(run.runDir, "erin", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "erin", opts).workspace).toEqual({ mode: "branch" });
+  });
+
+  test("tampered stored workspace path is refused before any git op or deletion", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tamper" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "frank" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "frank", "share", opts);
+    const wsPath = ws.path as string;
+    const membersPath = join(run.runDir, "members.json");
+    const parsed = rec(JSON.parse(readFileSync(membersPath, "utf8")) as unknown);
+    const member = items(parsed["members"]).find((entry) => rec(entry)["name"] === "frank") as Record<
+      string,
+      unknown
+    >;
+    const workspace = rec(member["workspace"]);
+    workspace["path"] = join(root, "evil", "frank");
+    writeFileSync(membersPath, `${JSON.stringify(parsed, null, 2)}\n`);
+    expectCode(() => refreshMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
+    expectCode(() => removeMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
+    expect(existsSync(wsPath)).toBe(true);
+  });
+
+  test("failed share creation deletes the branch it created; same-name retry succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-branchclean" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "frank" }, opts);
+    const wsDir = join(realpathSync(project), ".teamwork-workspaces", "run-branchclean", "frank");
+    const branchRef = "refs/heads/teamwork/run-branchclean/frank";
+    // Force the post-creation registry update to fail (read-only run dir):
+    // cleanup must remove the worktree AND the branch this attempt made.
+    chmodSync(run.runDir, 0o500);
+    try {
+      expectCode(() => createMemberWorkspace(run.runDir, project, "frank", "share", opts), "io");
+    } finally {
+      chmodSync(run.runDir, 0o700);
+    }
+    expect(existsSync(wsDir)).toBe(false);
+    expect(() => git(project, ["rev-parse", "--verify", branchRef])).toThrow();
+    // Retry with the same branch name now succeeds end to end.
+    const ws = createMemberWorkspace(run.runDir, project, "frank", "share", opts);
+    expect(ws.path).toBe(wsDir);
+    expect(git(project, ["rev-parse", "--verify", branchRef])).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("workspace created under a linked checkout is removable (persisted rootDir owner)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(project, { dataDir: xdg, runId: "run-linkedws" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, linked, "alice", "share", opts);
+    expect(ws.rootDir).toBe(realpathSync(linked));
+    expect(ws.path).toBe(join(realpathSync(linked), ".teamwork-workspaces", "run-linkedws", "alice"));
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(ws.path as string)).toBe(false);
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
+  });
+
+  test("failed workspace removal retains the stored path; retry after fixing permissions succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmfail" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "gina" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "gina", "branch", opts);
+    const wsPath = ws.path as string;
+    const parent = dirname(wsPath);
+    chmodSync(parent, 0o500);
+    try {
+      expectCode(() => removeMemberWorkspace(run.runDir, "gina", opts), "io");
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+    // Path retained for a retry; nothing was cleared.
+    expect(getMember(run.runDir, "gina", opts).workspace.path).toBe(wsPath);
+    removeMemberWorkspace(run.runDir, "gina", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "gina", opts).workspace).toEqual({ mode: "branch" });
+  });
+
+  test("share in a non-repo fails io with no record update; unknown member fails invalid_member", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-norepo" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "alice", "share", opts), "io");
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "inherit" });
+    expect(existsSync(join(project, ".teamwork-workspaces"))).toBe(false);
+    expectCode(() => createMemberWorkspace(run.runDir, project, "ghost", "share", opts), "invalid_member");
+    expectCode(() => refreshMemberWorkspace(run.runDir, "ghost", opts), "invalid_member");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3E-A (§3.5/Q7): pure stall detection + monitor alert gate (#187 #212 #245)
+// Fixtures are literal MemberRecord/BoardMessage objects: detectStall is pure
+// (no store), so names like the reserved "coordinator" are exercised as the
+// role/name the registry would never store as a member name.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3E-A detectStall (#187 #212 #245)", () => {
+  const TS = "2026-01-01T00:00:00.000Z";
+
+  function stallMember(patch: Partial<MemberRecord> & { name: string }): MemberRecord {
+    return {
+      role: "worker",
+      parentMember: null,
+      state: "waiting",
+      sessionID: null,
+      agent: null,
+      model: null,
+      workspace: { mode: "inherit" },
+      channels: [],
+      mentionsOnly: true,
+      createdSeq: 0,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: TS,
+      updatedAt: TS,
+      ...patch,
+    };
+  }
+
+  function stallPost(
+    seq: number,
+    from: string,
+    text: string,
+    mentions: string[] = [],
+    kind: BoardMessage["kind"] = "message",
+  ): BoardMessage {
+    return { seq, from, text, mentions, channel: "main", channels: [], kind };
+  }
+
+  function coordinator(patch: Partial<MemberRecord> = {}): MemberRecord {
+    return stallMember({ name: "coordinator", role: "coordinator", ...patch });
+  }
+
+  test("#187: coordinator waiting + workers waiting/stopped is STALLED (coordinator included), cause idle on an empty board", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice" }), stallMember({ name: "bob", state: "stopped" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("idle");
+    expect(report.waitingOn).toEqual(["coordinator", "alice", "bob"]);
+    expect(report.citeSeqs).toEqual([0]);
+    expect(report.sinceSeq).toBe(0);
+    expect(report.summary).toContain("idle");
+    expect(report.summary).toContain("coordinator");
+  });
+
+  test("any watcher working is not stalled; cause/waitingOn are absent and cites are empty", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice", state: "working" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(false);
+    expect(report.cause).toBeUndefined();
+    expect(report.waitingOn).toBeUndefined();
+    expect(report.citeSeqs).toEqual([]);
+    expect(report.sinceSeq).toBeNull();
+    expect(report.summary).toContain("alice is working");
+  });
+
+  test("killed members are excluded from watchers; monitor-role members are excluded even when working/only-live", () => {
+    const killedExcluded = detectStall({
+      members: [
+        coordinator(),
+        stallMember({ name: "alice", state: "killed" }),
+        stallMember({ name: "bob" }),
+        stallMember({ name: "mon", role: "monitor", state: "working" }),
+      ],
+      board: [],
+      doneSeq: null,
+    });
+    expect(killedExcluded.stalled).toBe(true);
+    expect(killedExcluded.waitingOn).toEqual(["coordinator", "bob"]);
+
+    const monitorWorkingIgnored = detectStall({
+      members: [stallMember({ name: "alice" }), stallMember({ name: "mon", role: "monitor", state: "working" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(monitorWorkingIgnored.stalled).toBe(true);
+    expect(monitorWorkingIgnored.waitingOn).toEqual(["alice"]);
+
+    const onlyMonitorLive = detectStall({
+      members: [
+        stallMember({ name: "alice", state: "killed" }),
+        stallMember({ name: "mon", role: "monitor", state: "working" }),
+      ],
+      board: [],
+      doneSeq: null,
+    });
+    expect(onlyMonitorLive.stalled).toBe(false);
+    expect(onlyMonitorLive.summary).toContain("no live non-monitor members");
+  });
+
+  test("error-state watchers still count toward a stall", () => {
+    const report = detectStall({
+      members: [coordinator(), stallMember({ name: "alice", state: "error" })],
+      board: [],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("idle");
+    expect(report.waitingOn).toEqual(["coordinator", "alice"]);
+  });
+
+  test("finished (doneSeq at head) is not stalled; a post-done head re-evaluates as new work", () => {
+    const members = [coordinator({ lastReadSeq: 2 }), stallMember({ name: "alice", lastReadSeq: 2 })];
+    const board = [
+      stallPost(1, "coordinator", "@alice task", ["alice"]),
+      stallPost(2, "alice", "@coordinator ack", ["coordinator"]),
+      stallPost(3, "coordinator", "[done] shipped", ["coordinator"], "done"),
+    ];
+    const finished = detectStall({ members, board, doneSeq: 3 });
+    expect(finished.stalled).toBe(false);
+    expect(finished.summary).toContain("finished at #3");
+
+    const reopened = detectStall({
+      members,
+      board: [...board, stallPost(4, "coordinator", "@alice follow-up task", ["alice"])],
+      doneSeq: 3,
+    });
+    expect(reopened.stalled).toBe(true);
+    expect(reopened.cause).toBe("unanswered-mention");
+    expect(reopened.waitingOn).toEqual(["alice"]);
+    expect(reopened.citeSeqs).toEqual([4]);
+    expect(reopened.sinceSeq).toBe(4);
+  });
+
+  test("unanswered-mention: @mention to a waiting watcher with no later post from them", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice do the task", ["alice"])],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("unanswered-mention");
+    expect(report.waitingOn).toEqual(["alice"]);
+    expect(report.citeSeqs).toEqual([1]);
+    expect(report.sinceSeq).toBe(1);
+    expect(report.summary).toContain("@alice");
+  });
+
+  test("unaddressed-result: newest post reaches no watcher while the coordinator's receipts lag", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice", lastReadSeq: 1 })],
+      board: [
+        stallPost(1, "coordinator", "@alice do the task", ["alice"]),
+        stallPost(2, "alice", "result ready, files changed, no mentions here"),
+      ],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("unaddressed-result");
+    expect(report.waitingOn).toEqual(["coordinator"]);
+    expect(report.citeSeqs).toEqual([2]);
+    expect(report.sinceSeq).toBe(2);
+    expect(report.summary).toContain("coordinator");
+  });
+
+  test("chain: two watchers whose latest posts each address the other, neither posted since", () => {
+    const report = detectStall({
+      members: [coordinator({ lastReadSeq: 3 }), stallMember({ name: "alice" }), stallMember({ name: "bob" })],
+      board: [
+        stallPost(1, "coordinator", "@alice start", ["alice"]),
+        stallPost(2, "alice", "@bob need your part first", ["bob"]),
+        stallPost(3, "bob", "@alice waiting on your output", ["alice"]),
+      ],
+      doneSeq: null,
+    });
+    expect(report.stalled).toBe(true);
+    expect(report.cause).toBe("chain");
+    expect(report.waitingOn).toEqual(["alice", "bob"]);
+    expect(report.citeSeqs).toEqual([2, 3]);
+    expect(report.sinceSeq).toBe(2);
+  });
+
+  test("monitor-authored alert posts are never stall evidence (summaries stay stable across ticks)", () => {
+    const base = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice do the task", ["alice"])],
+      doneSeq: null,
+    });
+    const withAlert = detectStall({
+      members: [coordinator({ lastReadSeq: 1 }), stallMember({ name: "alice" })],
+      board: [
+        stallPost(1, "coordinator", "@alice do the task", ["alice"]),
+        stallPost(2, "monitor", "@alice [stall] stalled (unanswered-mention): @alice mentioned with no reply post #1", [
+          "alice",
+        ]),
+      ],
+      doneSeq: null,
+    });
+    expect(withAlert).toEqual(base);
+  });
+
+  test("options.now is accepted and ignored (identical report)", () => {
+    const input = {
+      members: [coordinator(), stallMember({ name: "alice" })],
+      board: [stallPost(1, "coordinator", "@alice task", ["alice"])],
+      doneSeq: null,
+    };
+    expect(detectStall(input, { now: "2030-01-01T00:00:00.000Z" })).toEqual(detectStall(input));
+  });
+});
+
+describe("Tier 3E-A nextMonitorAlert (#212)", () => {
+  const stalled: StallReport = { stalled: true, cause: "idle", waitingOn: ["alice"], citeSeqs: [1], sinceSeq: 1, summary: "s" };
+  const notStalled: StallReport = { stalled: false, citeSeqs: [], sinceSeq: null, summary: "ok" };
+
+  test("not stalls never alerts, whatever the counters", () => {
+    expect(nextMonitorAlert({ report: notStalled, ticksSinceAlert: 99, alertsForStall: 0, changed: true })).toEqual({
+      alert: false,
+      reason: "not-stalled",
+    });
+  });
+
+  test("changed alerts immediately and beats three-ticks; ticks>=3 re-alerts otherwise", () => {
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 0, alertsForStall: 1, changed: true })).toEqual({
+      alert: true,
+      reason: "changed",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 5, alertsForStall: 1, changed: true })).toEqual({
+      alert: true,
+      reason: "changed",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 3, alertsForStall: 2, changed: false })).toEqual({
+      alert: true,
+      reason: "three-ticks",
+    });
+  });
+
+  test("below the tick threshold it waits; the 3-alert cap wins over changed and ticks", () => {
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 2, alertsForStall: 0, changed: false })).toEqual({
+      alert: false,
+      reason: "waiting-ticks",
+    });
+    expect(nextMonitorAlert({ report: stalled, ticksSinceAlert: 99, alertsForStall: 3, changed: true })).toEqual({
+      alert: false,
+      reason: "alert-cap",
+    });
+  });
+});
+
+describe("Tier 3E-A setWorkflowTier (#236 tier surface, R6)", () => {
+  test("set, overwrite, clear-one, clear-last deletes the key; loadRun round-trips", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-set" });
+    const opts = { dataDir: xdg };
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+
+    const lite: MemberModelRef = { id: "m-lite", providerID: "p1" };
+    expect(setWorkflowTier(run.runDir, "flash_lite", lite, opts)).toEqual(lite);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite });
+
+    const pro: MemberModelRef = { id: "m-pro", providerID: "p2", variant: "high" };
+    expect(setWorkflowTier(run.runDir, "pro", pro, opts)).toEqual(pro);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite, pro });
+
+    // Overwrite one tier in place.
+    const lite2: MemberModelRef = { id: "m-lite-2", providerID: "p1", variant: "low" };
+    expect(setWorkflowTier(run.runDir, "flash_lite", lite2, opts)).toEqual(lite2);
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite2, pro });
+
+    // Clear one: the other survives, return is null.
+    expect(setWorkflowTier(run.runDir, "pro", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toEqual({ flash_lite: lite2 });
+
+    // Clear the last: the workflowTiers key is deleted from run.json entirely.
+    expect(setWorkflowTier(run.runDir, "flash_lite", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+    const raw = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+    expect("workflowTiers" in raw).toBe(false);
+
+    // Clearing an absent tier is a null no-op (key stays absent).
+    expect(setWorkflowTier(run.runDir, "flash_lite", null, opts)).toBeNull();
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+  });
+
+  test("tier shape and ref shape failures are invalid_member; nothing is written", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-bad" });
+    const opts = { dataDir: xdg };
+    const good: MemberModelRef = { id: "m", providerID: "p" };
+    for (const badTier of ["", "Flash", "1flash", "-flash", "_flash", "flash lite", "flash!"]) {
+      expectCode(() => setWorkflowTier(run.runDir, badTier, good, opts), "invalid_member");
+    }
+    const badRefs: unknown[] = [
+      { id: "", providerID: "p" },
+      { id: "m" },
+      { providerID: "p" },
+      { id: 7, providerID: "p" },
+      { id: "m", providerID: "p", variant: "" },
+      { id: "m", providerID: "p", variant: 3 },
+      "m@p",
+      42,
+      ["m"],
+    ];
+    for (const badRef of badRefs) {
+      expectCode(() => setWorkflowTier(run.runDir, "flash", badRef as MemberModelRef, opts), "invalid_member");
+    }
+    expect(loadRun(run.runDir, opts).workflowTiers).toBeUndefined();
+  });
+
+  test("unknown and corrupt runs propagate loadRun errors (not_found / invalid_json)", () => {
+    const { xdg, project } = makeTemp();
+    const opts = { dataDir: xdg };
+    const good: MemberModelRef = { id: "m", providerID: "p" };
+    expectCode(() => setWorkflowTier(resolveRunDir(project, "run-nope", opts), "flash", good, opts), "not_found");
+
+    const run = createRun(project, { dataDir: xdg, runId: "run-tiers-corrupt" });
+    const path = join(run.runDir, "run.json");
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    parsed["workflowTiers"] = 42;
+    writeFileSync(path, `${JSON.stringify(parsed)}\n`);
+    expectCode(() => setWorkflowTier(run.runDir, "flash", good, opts), "invalid_json");
+    expectCode(() => setWorkflowTier(run.runDir, "flash", null, opts), "invalid_json");
   });
 });

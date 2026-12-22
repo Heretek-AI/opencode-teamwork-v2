@@ -7,6 +7,7 @@
  *     board.jsonl  one JSON BoardMessage per line, seq starting at 1
  *     view.json    narrator view (§8), written atomically via tmp+rename
  *     plan.json    coordinator plan (§8), written atomically via tmp+rename
+ *     members.json member registry (§3.1 Tier 3A), written atomically
  *
  * projectKey rule: canonicalize the project dir with `realpathSync.native`
  * when it exists (lexical `resolve` otherwise); lowercase it; collapse every
@@ -14,31 +15,57 @@
  * `-` (falling back to `project`); truncate to 31 chars; append `-` plus the
  * first 8 hex chars of the SHA-256 of the canonical path. The suffix keeps
  * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
- * always matches `^[a-z0-9-]{1,40}$`.
+ * always matches `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git
+ * checkout the same slug+hash rule is applied to the canonical git common
+ * dir's parent (the main checkout path), so main checkouts and linked
+ * worktrees share one store key; non-repos keep the canonical-dir (v1)
+ * rule above. Listing/resolve dual-read the legacy v1 store (see
+ * {@link listRunsDetailed}). Runs also pin HEAD/branch/dirty into
+ * `run.json` at creation and on {@link pinRunHead} (#186).
  *
- * Containment: store components from the XDG base downwards are `lstat`-checked
- * (symlinks refused), and any existing run dir must realpath-resolve inside the
- * canonical store root. Escapes (`..`, wrong root, symlinked components or
- * files) fail closed with {@link RunError} before any read/write.
+ * Containment: a run dir must be exactly
+ * `<canonical XDG base>/opencode/teamwork/<projectKey>/<runId>` (options or
+ * the `$XDG_DATA_HOME` default, #166); missing paths canonicalize through
+ * their longest existing ancestor (#167). Store components from the XDG base
+ * downwards are `lstat`-checked (symlinks refused), and file reads go
+ * through `O_NOFOLLOW` fds pinned by dev+ino `fstat` (#165). Escapes (`..`,
+ * wrong root, symlinked components or files) fail closed with
+ * {@link RunError} before any read/write. Everything the store creates is
+ * owner-only: directories `0700`, files `0600` (#174).
  *
  * Wake rule (§4.1): a waiting member wakes only on messages mentioning its own
- * name, a `@prefix` of its (possibly sharded, e.g. `name-1`) name, or `@all`.
- * Mentions are a doorbell, not a CC list. Authors never wake themselves.
+ * name, a `@prefix` of its (possibly sharded, e.g. `name-1`) name, `@all`, or
+ * a `@#channel` addressed to a subscribed channel. Mentions are a doorbell,
+ * not a CC list. Authors never wake themselves. VISIBILITY IS NOT WAKE:
+ * {@link readBoardForMember} returns every post after a seq (peer briefs are
+ * visible by `#seq` reference), while {@link messagesFor} is the wake-filtered
+ * doorbell view. Interim channel contract: `channel` is the post's home
+ * channel (default `"main"`) and `channels` are `@#channel` targets addressed
+ * in the text/explicit routing. Tier 3A owns subscriptions in
+ * `members.json`: stored member `channels` are explicit subscriptions only
+ * and `"main"` is always an implicit additional read-view at wake time
+ * (see the member-registry section below); the explicit wake-options form
+ * stays for compat and wins over the registry when passed.
  *
  * Models (§5): the model roster is runtime-governed. This module encodes no
  * model ids, tiers, or aliases; {@link assertModelAvailable} only checks a
  * runtime-supplied allowance number.
  */
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fstatSync,
   ftruncateSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -48,12 +75,25 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const VERSION = "0.1.0";
 
 /** Run/thread ids per GROUND_TRUTH §8: `^[a-z0-9-]{1,40}$`. */
 export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
+
+/**
+ * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
+ * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
+ * <64KB, exactly as before); the other three are INCLUSIVE maxima on UTF-8
+ * byte length (board `text`, `run_create` goal) or compact serialized bytes
+ * (plan), so exactly-at-cap is accepted and cap+1 is refused. Core
+ * enforcement is the invariant; plugin/CLI schemas only mirror them.
+ */
+export const VIEW_MAX_BYTES = 64 * 1024;
+export const MAX_PLAN_BYTES = 64 * 1024;
+export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
+export const MAX_GOAL_BYTES = 64 * 1024;
 
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && ID_PATTERN.test(id);
@@ -67,6 +107,7 @@ export type RunErrorCode =
   | "invalid_view"
   | "invalid_plan"
   | "invalid_board_message"
+  | "invalid_member"
   | "containment"
   | "symlink"
   | "not_found"
@@ -74,12 +115,48 @@ export type RunErrorCode =
   | "quota_exhausted"
   | "io";
 
+/** Hard ceiling for any {@link RunError} message (#159): see the constructor. */
+const RUN_ERROR_MESSAGE_LIMIT = 512;
+
+/** Echo limit for user-controlled fragments embedded in error messages (#159). */
+const ERROR_ECHO_LIMIT = 200;
+
+/**
+ * Bound a user-controlled value echoed into an error message (#159): at most
+ * `ERROR_ECHO_LIMIT` chars plus a `…` marker when truncated, with embedded
+ * CR/LF escaped so a rejected value cannot forge log/error lines. Short
+ * values pass through unchanged. Never throws, even for values whose
+ * `String(...)` conversion throws (null-prototype objects). Callers in
+ * plugin/CLI reuse this helper for the same fragments.
+ */
+export function boundedEcho(value: unknown): string {
+  let text: string;
+  try {
+    text = typeof value === "string" ? value : String(value);
+  } catch {
+    return "<unprintable>";
+  }
+  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > ERROR_ECHO_LIMIT ? `${escaped.slice(0, ERROR_ECHO_LIMIT)}…` : escaped;
+}
+
+function capRunErrorMessage(message: string): string {
+  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > RUN_ERROR_MESSAGE_LIMIT
+    ? `${escaped.slice(0, RUN_ERROR_MESSAGE_LIMIT - 1)}…`
+    : escaped;
+}
+
 /** Typed fail-closed error for every validation/containment refusal. */
 export class RunError extends Error {
   readonly code: RunErrorCode;
 
   constructor(code: RunErrorCode, message: string) {
-    super(message);
+    // Belt-and-braces bound (#159): fragment sites use {@link boundedEcho},
+    // and this cap guarantees no RunError message — including interpolated
+    // paths — can flood a caller with unbounded user input. Messages at or
+    // under the limit (every normal diagnostic) are unchanged.
+    super(capRunErrorMessage(message));
     this.name = "RunError";
     this.code = code;
   }
@@ -127,13 +204,39 @@ function xdgDataHome(options?: StoreOptions): string {
   return resolve(raw);
 }
 
-/** Canonicalize a path that exists; return it lexically resolved if absent. */
+/**
+ * Canonicalize a path that may not exist yet (#167): resolve the longest
+ * existing ancestor with `realpathSync.native`, append the missing tail, and
+ * re-check that the tail cannot escape the canonical ancestor. A purely
+ * lexical fallback would silently follow a symlinked ancestor above a
+ * missing base and report a run dir under a path that is not where files
+ * actually land.
+ */
 function canonicalIfExists(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return resolve(path);
-    return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+  let current = resolve(path);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const canonical = realpathSync.native(current);
+      const result = missing.length === 0 ? canonical : join(canonical, ...missing);
+      const rel = relative(canonical, result);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        fail("containment", `path escapes its canonical ancestor: ${path}`);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+      }
+      missing.unshift(basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -156,14 +259,10 @@ function trimHyphensEnd(value: string): string {
 }
 
 /**
- * Sanitized slug of the canonical project dir (rule in the module header):
- * slugified canonical path, truncated, plus an 8-hex-char SHA-256 suffix.
+ * Sanitized slug of a canonical path (rule in the module header): slugified
+ * canonical path, truncated, plus an 8-hex-char SHA-256 suffix of that path.
  */
-export function projectKeyForProjectDir(projectDir: string): string {
-  if (typeof projectDir !== "string" || projectDir.trim() === "") {
-    fail("invalid_project_dir", "projectDir must be a non-empty string");
-  }
-  const canonical = canonicalIfExists(projectDir);
+function projectKeyFromCanonical(canonical: string): string {
   const slugRaw = trimHyphensEnd(
     trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
   );
@@ -172,9 +271,201 @@ export function projectKeyForProjectDir(projectDir: string): string {
   return `${slug}-${suffix}`;
 }
 
+/**
+ * Legacy (v1) project key: the slug rule applied to the canonicalized
+ * project/checkout dir itself. Retained for dual-read of stores written
+ * before Tier 3B (#183); new writes use the v2 key below.
+ */
+function legacyProjectKeyForProjectDir(projectDir: string): string {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") {
+    fail("invalid_project_dir", "projectDir must be a non-empty string");
+  }
+  return projectKeyFromCanonical(canonicalIfExists(projectDir));
+}
+
+// ---------------------------------------------------------------------------
+// Git argv seam (Tier 3B, §3.2): argv arrays only, never a shell (AGENTS §5)
+// ---------------------------------------------------------------------------
+
+/** Hard budget for every git invocation spawned by core (CLI-probe discipline). */
+const GIT_TIMEOUT_MS = 30_000;
+
+interface GitRunResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  /** `ENOENT` when no git binary is reachable, `ETIMEDOUT` on budget expiry. */
+  spawnErrorCode?: string;
+  signal: string | null;
+}
+
+let cachedGitPath: string | null | undefined;
+
+/**
+ * Resolve `git` to an absolute, verified-executable path ONCE (S4036):
+ * never spawn by PATH name, where a writable PATH entry could substitute
+ * a trojan binary. Searches `PATH` entries in order but only accepts a
+ * regular non-symlink file with an execute bit; the search itself is by
+ * explicit path joins. `null` (unavailable) is cached too — a git binary
+ * appearing mid-process is not picked up (documented).
+ */
+function resolveGitPath(): string | null {
+  if (cachedGitPath !== undefined) return cachedGitPath;
+  cachedGitPath = findGitOnPath();
+  return cachedGitPath;
+}
+
+function findGitOnPath(): string | null {
+  const pathEnv = process.env["PATH"];
+  if (pathEnv === undefined || pathEnv === "") return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    // Absolute entries only: a relative entry (or ".") would resolve
+    // against the caller's cwd — attacker-controllable here.
+    if (dir === "" || !isAbsolute(dir)) continue;
+    const candidate = join(dir, "git");
+    try {
+      // Canonicalize through symlinks (a PATH git reached via symlink —
+      // e.g. /usr/local/bin/git -> ../Cellar/... — is a working install,
+      // not a trojan signal), then verify the RESOLVED target is a
+      // regular executable file. The returned path is absolute+canonical,
+      // still never a bare PATH name at spawn time.
+      const resolved = realpathSync.native(candidate);
+      const stats = lstatSync(resolved);
+      if (!stats.isFile() || stats.isSymbolicLink()) continue;
+      if ((stats.mode & 0o111) === 0) continue;
+      return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function runGit(args: readonly string[], cwd?: string): GitRunResult {
+  const gitPath = resolveGitPath();
+  if (gitPath === null) {
+    return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
+  }
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync(gitPath, [...args], {
+      cwd,
+      timeout: GIT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+      shell: false,
+    });
+  } catch (error) {
+    // spawnSync throws synchronously only for invalid arguments (incl. a
+    // non-string argv entry); every ordinary spawn failure is reported on
+    // the result object below. Surface it as an io-shaped result instead.
+    return {
+      status: null,
+      stdout: "",
+      stderr: "",
+      signal: null,
+      spawnErrorCode: errorCode(error) ?? "EINVAL",
+    };
+  }
+  const spawnErr = result.error as NodeJS.ErrnoException | undefined;
+  const out: GitRunResult = {
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : "",
+    stderr: typeof result.stderr === "string" ? result.stderr : "",
+    signal: result.signal ?? null,
+  };
+  if (spawnErr?.code !== undefined) out.spawnErrorCode = spawnErr.code;
+  return out;
+}
+
+/** Trimmed first line of git stdout, or "" when the run produced none. */
+function gitFirstLine(result: GitRunResult): string {
+  return result.stdout.split("\n")[0]?.trim() ?? "";
+}
+
+/**
+ * Canonical git common dir for `projectDir` (Tier 3B, §Q4d/#183): runs
+ * `git -C <dir> rev-parse --git-common-dir` as an argv array, resolves a
+ * relative answer against `dir`, and canonicalizes with
+ * `realpathSync.native`. Main checkouts answer `.git`, linked worktrees the
+ * main checkout's absolute `.git`, and subdirectories a path like `../.git`
+ * — all canonicalize to the one common dir. Returns `null` when the dir is
+ * missing/not a directory, git is absent (`ENOENT`), git exits non-zero
+ * (not a repo), times out, or answers empty: callers that *need* git fail
+ * later at their own operation, never here.
+ */
+export function gitCommonDirFor(projectDir: string): string | null {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") return null;
+  const resolved = resolve(projectDir);
+  let stats;
+  try {
+    stats = statSync(resolved);
+  } catch {
+    // Missing, not-a-directory and unreadable dirs all have no common dir.
+    return null;
+  }
+  if (!stats.isDirectory()) return null;
+  const result = runGit(["-C", resolved, "rev-parse", "--git-common-dir"]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null || result.status !== 0) {
+    return null;
+  }
+  const answer = result.stdout.trim();
+  if (answer === "") return null;
+  const target = isAbsolute(answer) ? answer : resolve(resolved, answer);
+  try {
+    return realpathSync.native(target);
+  } catch {
+    // A rev-parse answer that does not resolve to a real path is not a
+    // usable common dir (corrupt `.git` pointer); treat as not-a-repo.
+    return null;
+  }
+}
+
+/**
+ * Project key v2 (#183, design §Q4d): when `projectDir` is inside a git
+ * checkout, the slug rule is applied to the canonical git common dir's
+ * parent — the main checkout path for a standard `.git` dir (the common
+ * dir itself for a bare repo, whose common dir *is* the repo root). Main
+ * checkouts therefore keep their v1 key, and every linked worktree of the
+ * same repo collides to that one key. Non-repo dirs (and a missing git
+ * binary) fall back to the v1 canonical-checkout-dir rule. The result
+ * always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ */
+export function projectKeyForProjectDir(projectDir: string): string {
+  if (typeof projectDir !== "string" || projectDir.trim() === "") {
+    fail("invalid_project_dir", "projectDir must be a non-empty string");
+  }
+  const canonical = canonicalIfExists(projectDir);
+  const commonDir = gitCommonDirFor(canonical);
+  if (commonDir !== null) {
+    const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+    return projectKeyFromCanonical(keyInput);
+  }
+  return projectKeyFromCanonical(canonical);
+}
+
+/** Both store keys for a project, v2 first; a single entry when v1 === v2. */
+function projectStoreKeys(projectDir: string): string[] {
+  const v2 = projectKeyForProjectDir(projectDir);
+  const v1 = legacyProjectKeyForProjectDir(projectDir);
+  return v1 === v2 ? [v2] : [v2, v1];
+}
+
+/** Existence probe for store paths: ENOENT/ENOTDIR are "absent", not errors. */
+function pathExistsLstat(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    return fail("io", `cannot inspect path ${path}: ${errorMessage(error)}`);
+  }
+}
+
 function assertInside(parent: string, target: string, what: string): void {
   const rel = relative(parent, target);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     fail("containment", `${what} escapes its root: ${target}`);
   }
 }
@@ -185,9 +476,9 @@ function assertInside(parent: string, target: string, what: string): void {
  * `base` must already be canonical when it exists.
  */
 function assertNoSymlinkComponents(base: string, target: string): void {
-  assertInside(base, target, "path");
   const rel = relative(base, target);
   if (rel === "") return;
+  assertInside(base, target, "path");
   let current = base;
   for (const part of rel.split(sep)) {
     if (part === "" || part === ".") continue;
@@ -205,14 +496,38 @@ function assertNoSymlinkComponents(base: string, target: string): void {
   }
 }
 
+/** Owner-only permissions for everything the store creates (#174). */
+const DIR_MODE = 0o700;
+const FILE_MODE = 0o600;
+
+function chmodDirOwnerOnly(dir: string): void {
+  try {
+    chmodSync(dir, DIR_MODE);
+  } catch (error) {
+    fail("io", `cannot set directory permissions on ${dir}: ${errorMessage(error)}`);
+  }
+}
+
 function ensureDirectoryWithin(base: string, dir: string): void {
   assertNoSymlinkComponents(base, dir);
   try {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   } catch (error) {
     fail("io", `cannot create directory ${dir}: ${errorMessage(error)}`);
   }
   assertNoSymlinkComponents(base, dir);
+  // mkdir modes are umask-masked (#174): chmod every store-owned component
+  // below the base explicitly. Components are symlink-checked above, and
+  // nothing at/above the base (or outside the store) is touched.
+  const rel = relative(base, dir);
+  if (rel !== "") {
+    let current = base;
+    for (const part of rel.split(sep)) {
+      if (part === "" || part === ".") continue;
+      current = join(current, part);
+      chmodDirOwnerOnly(current);
+    }
+  }
   const realDir = canonicalIfExists(dir);
   const realBase = canonicalIfExists(base);
   assertInside(realBase, realDir, "directory");
@@ -228,22 +543,22 @@ function canonicalProjectDir(projectDir: string): string {
     stats = lstatSync(resolved);
   } catch (error) {
     if (errorCode(error) === "ENOENT") {
-      fail("not_found", `project dir does not exist: ${resolved}`);
+      fail("not_found", `project dir does not exist: ${boundedEcho(resolved)}`);
     }
-    fail("io", `cannot inspect project dir ${resolved}: ${errorMessage(error)}`);
+    fail("io", `cannot inspect project dir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
   if (!stats.isSymbolicLink() && !stats.isDirectory()) {
-    fail("invalid_project_dir", `project dir is not a directory: ${resolved}`);
+    fail("invalid_project_dir", `project dir is not a directory: ${boundedEcho(resolved)}`);
   }
   const canonical = canonicalIfExists(resolved);
   let realStats;
   try {
     realStats = statSync(canonical);
   } catch (error) {
-    fail("io", `cannot inspect project dir ${resolved}: ${errorMessage(error)}`);
+    fail("io", `cannot inspect project dir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
   if (!realStats.isDirectory()) {
-    fail("invalid_project_dir", `project dir is not a directory: ${resolved}`);
+    fail("invalid_project_dir", `project dir is not a directory: ${boundedEcho(resolved)}`);
   }
   return canonical;
 }
@@ -258,6 +573,11 @@ export function generateRunId(): string {
 /**
  * Resolve `<store>/<projectKey>/<runId>` for a project/run without creating
  * anything. Invalid run ids (including `../` escapes) are refused.
+ *
+ * Tier 3B dual-read (#183): the v2 store path wins when it exists, else the
+ * legacy v1 store path when it exists, else the v2 path is returned
+ * (preserving the historical not-yet-created contract: callers such as
+ * `createRun` create exactly there).
  */
 export function resolveRunDir(
   projectDir: string,
@@ -265,19 +585,27 @@ export function resolveRunDir(
   options?: StoreOptions,
 ): string {
   if (!isValidRunId(runId)) {
-    fail("invalid_run_id", `invalid run id: ${String(runId)}`);
+    fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   }
   const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(projectDir);
-  const runDir = join(base, "opencode", "teamwork", key, runId);
-  assertNoSymlinkComponents(base, runDir);
-  return runDir;
+  const keys = projectStoreKeys(projectDir);
+  let v2RunDir = "";
+  for (const key of keys) {
+    const candidate = join(base, "opencode", "teamwork", key, runId);
+    if (v2RunDir === "") v2RunDir = candidate;
+    if (pathExistsLstat(candidate)) {
+      assertNoSymlinkComponents(base, candidate);
+      return candidate;
+    }
+  }
+  assertNoSymlinkComponents(base, v2RunDir);
+  return v2RunDir;
 }
 
 function parseRunDirSegments(resolved: string): string[] {
   const segments = resolved.split(sep).filter((part) => part.length > 0);
   if (segments.length < 4) {
-    fail("containment", `runDir is not a store run dir: ${resolved}`);
+    fail("containment", `runDir is not a store run dir: ${boundedEcho(resolved)}`);
   }
   const runIdSegment = segments.at(-1);
   const keySegment = segments.at(-2);
@@ -286,40 +614,16 @@ function parseRunDirSegments(resolved: string): string[] {
   if (opencodeSegment !== "opencode" || teamworkSegment !== "teamwork") {
     fail(
       "containment",
-      `runDir must end with opencode/teamwork/<projectKey>/<runId>: ${resolved}`,
+      `runDir must end with opencode/teamwork/<projectKey>/<runId>: ${boundedEcho(resolved)}`,
     );
   }
   if (runIdSegment === undefined || !isValidRunId(runIdSegment)) {
-    fail("invalid_run_id", `invalid run id segment in runDir: ${resolved}`);
+    fail("invalid_run_id", `invalid run id segment in runDir: ${boundedEcho(resolved)}`);
   }
   if (keySegment === undefined || !ID_PATTERN.test(keySegment)) {
-    fail("containment", `invalid projectKey segment in runDir: ${resolved}`);
+    fail("containment", `invalid projectKey segment in runDir: ${boundedEcho(resolved)}`);
   }
   return segments;
-}
-
-function hasExplicitStoreOptions(options?: StoreOptions): boolean {
-  return options?.dataDir !== undefined || options?.xdgDataHome !== undefined;
-}
-
-function runDirExists(resolved: string): boolean {
-  try {
-    lstatSync(resolved);
-    return true;
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    return fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
-  }
-}
-
-function assertStoreRootRunDir(resolved: string, options?: StoreOptions): void {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const expectedRoot = join(base, "opencode", "teamwork");
-  assertInside(expectedRoot, resolved, "runDir");
-  assertNoSymlinkComponents(base, resolved);
-  if (runDirExists(resolved)) {
-    assertInside(canonicalIfExists(expectedRoot), canonicalIfExists(resolved), "runDir");
-  }
 }
 
 function assertTailComponentsUnsymlinked(segments: string[]): void {
@@ -345,18 +649,22 @@ function assertRunDirIsRealDirectory(resolved: string): void {
   try {
     stats = lstatSync(resolved);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") fail("not_found", `run dir does not exist: ${resolved}`);
-    fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `run dir does not exist: ${boundedEcho(resolved)}`);
+    fail("io", `cannot inspect runDir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
-  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${resolved}`);
-  if (!stats.isDirectory()) fail("containment", `runDir is not a directory: ${resolved}`);
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${boundedEcho(resolved)}`);
+  if (!stats.isDirectory()) fail("containment", `runDir is not a directory: ${boundedEcho(resolved)}`);
 }
 
 /**
- * Validate an existing run dir: structural tail
- * `.../opencode/teamwork/<projectKey>/<runId>`, no symlinked store components,
- * real directory. With store options the dir must also sit under that store
- * root and realpath-resolve inside it. Returns the resolved absolute path.
+ * Validate an existing run dir (#166): it must be exactly
+ * `<base>/opencode/teamwork/<projectKey>/<runId>`, where `<base>` is the
+ * canonical XDG data home resolved from `options` (dataDir/xdgDataHome) or,
+ * with no options, the default `$XDG_DATA_HOME`/`~/.local/share` base — a
+ * tail-shaped look-alike dir anywhere else on disk is refused. Symlink
+ * components in the base..runDir chain (and in the caller's lexical tail)
+ * are refused, and the final component must be a real directory. Returns
+ * the resolved absolute path.
  */
 export function assertContainedRunDir(runDir: string, options?: StoreOptions): string {
   if (typeof runDir !== "string" || runDir.trim() === "") {
@@ -364,11 +672,20 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
   }
   const resolved = resolve(runDir);
   const segments = parseRunDirSegments(resolved);
-  if (hasExplicitStoreOptions(options)) {
-    assertStoreRootRunDir(resolved, options);
-  } else {
-    assertTailComponentsUnsymlinked(segments);
+  const base = canonicalIfExists(xdgDataHome(options));
+  const canonicalResolved = canonicalIfExists(resolved);
+  const canonicalSegments = parseRunDirSegments(canonicalResolved);
+  const keySegment = canonicalSegments.at(-2);
+  const runIdSegment = canonicalSegments.at(-1);
+  if (keySegment === undefined || runIdSegment === undefined) {
+    fail("containment", `runDir escapes its root: ${boundedEcho(resolved)}`);
   }
+  const expected = join(base, "opencode", "teamwork", keySegment, runIdSegment);
+  if (canonicalResolved !== expected) {
+    fail("containment", `runDir escapes its root: ${boundedEcho(resolved)}`);
+  }
+  assertNoSymlinkComponents(base, canonicalResolved);
+  assertTailComponentsUnsymlinked(segments);
   assertRunDirIsRealDirectory(resolved);
   return resolved;
 }
@@ -386,15 +703,114 @@ function assertFileSafe(filePath: string): void {
   if (!stats.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
 }
 
+/**
+ * Open a regular file for reading without following symlinks (#165
+ * read-side TOCTOU): a SINGLE `openSync` with `O_NOFOLLOW` (a symlink at
+ * the path is refused at open time, ELOOP → `symlink`) followed by
+ * `fstatSync` on the opened fd confirming a regular file — never a
+ * stat-by-path followed by a read-by-path, so there is no check/use
+ * window for a swapped-in link or file to exploit. The caller owns the
+ * fd and reads from it (never re-opens by pathname); a missing file
+ * fails `not_found`, matching the historical read-path codes/messages.
+ */
+function openRegularFileNoFollow(filePath: string): number {
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${filePath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
+  }
+  try {
+    const actual = fstatSync(fd);
+    if (!actual.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
+  } catch (error) {
+    let closeFailed = false;
+    let closeError: unknown;
+    try {
+      closeSync(fd);
+    } catch (cleanupError) {
+      closeFailed = true;
+      closeError = cleanupError;
+    }
+    if (closeFailed) {
+      fail("io", `cannot read ${filePath}: ${errorMessage(error)}; close failed: ${errorMessage(closeError)}`);
+    }
+    throw error;
+  }
+  return fd;
+}
+
+/** Read a whole utf8 file through an `O_NOFOLLOW` fd (#165); never re-opens by path. */
+function readTextNoFollow(filePath: string): string {
+  const fd = openRegularFileNoFollow(filePath);
+  try {
+    return readFileSync(fd, "utf8");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
+
+/** Age after which an atomic-write tmp sibling is provably orphaned (no live writer holds it that long). */
+const ATOMIC_TMP_STALE_MS = 60_000;
+
+/**
+ * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
+ * write (#231), except `liveTmpPath` (the temp this call is about to
+ * rename) and any sibling younger than {@link ATOMIC_TMP_STALE_MS}: a
+ * fresh sibling may belong to ANOTHER process mid-write (writeView/
+ * writePlan hold no cross-process lock), and deleting it would fail that
+ * writer's chmod/rename. Age is the proven-inactive proxy — a writer
+ * killed after the sweep window still has its orphan reclaimed by a later
+ * sweep once it ages out. Symlinks are unlinked, never followed;
+ * directories are left alone.
+ */
+function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
+  const dir = dirname(filePath);
+  const prefix = `${basename(filePath)}.tmp-`;
+  const liveName = basename(liveTmpPath);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    fail("io", `cannot sweep stale temp files in ${dir}: ${errorMessage(error)}`);
+  }
+  const staleBefore = Date.now() - ATOMIC_TMP_STALE_MS;
+  for (const entry of entries) {
+    if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const stalePath = join(dir, entry.name);
+    let mtimeMs: number;
+    try {
+      mtimeMs = lstatSync(stalePath).mtimeMs;
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+      fail("io", `cannot inspect stale temp file ${stalePath}: ${errorMessage(error)}`);
+    }
+    if (mtimeMs >= staleBefore) continue;
+    try {
+      rmSync(stalePath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove stale temp file ${stalePath}: ${errorMessage(error)}`);
+    }
+  }
+}
 
 function writeTextAtomic(filePath: string, content: string): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: FILE_MODE });
+    chmodSync(tmpPath, FILE_MODE);
   } catch (error) {
     try {
       rmSync(tmpPath, { force: true });
@@ -404,6 +820,22 @@ function writeTextAtomic(filePath: string, content: string): void {
         `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
       );
     }
+    fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
+  }
+  // Sweep tmp orphans stranded by killed writers (#231) before publishing;
+  // the live temp above is excluded by name.
+  try {
+    sweepStaleAtomicTemps(filePath, tmpPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    if (error instanceof RunError) throw error;
     fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
   }
   try {
@@ -439,6 +871,26 @@ export interface RunRecord {
   projectDir: string;
   createdAt: string;
   goal?: string;
+  /** Pinned `HEAD` sha at pin time (#186, Tier 3B); absent outside a repo or on an unborn HEAD. */
+  headSha?: string;
+  /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
+  branch?: string;
+  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
+  dirty?: boolean;
+  /**
+   * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
+   * (e.g. `flash_lite`) → model ref. Consumed by `workflow_run` tier
+   * resolution; written only via {@link setWorkflowTier} (Tier 3E CLI/plugin
+   * surface owns calling it). Absent = no tiers declared.
+   */
+  workflowTiers?: Record<string, MemberModelRef>;
+}
+
+/** The pinned-head fields {@link pinRunHead} surveys and persists (#186). */
+export interface RunHeadPin {
+  headSha?: string;
+  branch?: string;
+  dirty?: boolean;
 }
 
 /** A loaded/created run: the record plus its on-disk dir. */
@@ -477,34 +929,85 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
   }
+  // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
+  // invalid_json, consistent with every other run.json field.
+  const headSha = record["headSha"];
+  if (headSha !== undefined) {
+    if (typeof headSha !== "string") fail("invalid_json", `run.json headSha is invalid in ${runDir}`);
+    out.headSha = headSha;
+  }
+  const branch = record["branch"];
+  if (branch !== undefined) {
+    if (typeof branch !== "string") fail("invalid_json", `run.json branch is invalid in ${runDir}`);
+    out.branch = branch;
+  }
+  const dirty = record["dirty"];
+  if (dirty !== undefined) {
+    if (typeof dirty !== "boolean") fail("invalid_json", `run.json dirty is invalid in ${runDir}`);
+    out.dirty = dirty;
+  }
+  // Tier 3D2 workflow tiers (§3.4): absent is fine; present must be a
+  // record of model refs (string id/providerID, string variant when
+  // present) — anything else is invalid_json like every other field.
+  const workflowTiers = record["workflowTiers"];
+  if (workflowTiers !== undefined) {
+    if (typeof workflowTiers !== "object" || workflowTiers === null || Array.isArray(workflowTiers)) {
+      fail("invalid_json", `run.json workflowTiers is invalid in ${runDir}`);
+    }
+    const tiers: Record<string, MemberModelRef> = {};
+    for (const [tier, ref] of Object.entries(workflowTiers as Record<string, unknown>)) {
+      if (typeof ref !== "object" || ref === null || Array.isArray(ref)) {
+        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
+      }
+      const refRecord = ref as Record<string, unknown>;
+      const id = refRecord["id"];
+      const providerID = refRecord["providerID"];
+      if (typeof id !== "string" || id.trim() === "" || typeof providerID !== "string" || providerID.trim() === "") {
+        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
+      }
+      const parsedRef: MemberModelRef = { id, providerID };
+      const variant = refRecord["variant"];
+      if (variant !== undefined) {
+        if (typeof variant !== "string") {
+          fail("invalid_json", `run.json workflowTiers.${tier}.variant is invalid in ${runDir}`);
+        }
+        parsedRef.variant = variant;
+      }
+      tiers[tier] = parsedRef;
+    }
+    out.workflowTiers = tiers;
+  }
   return out;
 }
 
 function readJsonFile(filePath: string): unknown {
-  assertFileSafe(filePath);
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf8");
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
-    fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
-  }
+  const content = readTextNoFollow(filePath);
   try {
     return JSON.parse(content) as unknown;
-  } catch (error) {
-    fail("invalid_json", `invalid JSON in ${filePath}: ${errorMessage(error)}`);
+  } catch {
+    // No parser detail in the message (#174): V8 JSON errors quote a
+    // snippet of the input, which must never echo file contents.
+    fail("invalid_json", `invalid JSON in ${filePath}`);
   }
 }
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
   const runId = options?.runId ?? generateRunId();
-  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${String(runId)}`);
+  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   return runId;
 }
 
 function validateGoalOption(options?: CreateRunOptions): void {
   if (options?.goal !== undefined && typeof options.goal !== "string") {
     fail("invalid_input", "goal must be a string when provided");
+  }
+  if (options?.goal !== undefined) {
+    // #153: the goal is persisted in run.json and echoed by run_list, so it
+    // is capped like every other persistent payload (UTF-8 bytes, inclusive).
+    const goalBytes = byteLength(options.goal);
+    if (goalBytes > MAX_GOAL_BYTES) {
+      fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (UTF-8, got ${goalBytes})`);
+    }
   }
 }
 
@@ -541,8 +1044,10 @@ function refuseExistingRunDir(runDir: string): never {
 
 function mkdirRunDir(runDir: string): void {
   try {
-    mkdirSync(runDir);
+    mkdirSync(runDir, { mode: DIR_MODE });
+    chmodDirOwnerOnly(runDir);
   } catch (error) {
+    if (error instanceof RunError) throw error;
     if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
@@ -568,6 +1073,11 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
     // run.json exists the run is discoverable/loadable, and a concurrent
     // post must never be erased by creator board initialization.
     writeTextAtomic(join(runDir, "board.jsonl"), "");
+    // Tier 3A: the fresh dir gets its member registry (main channel plus
+    // the trusted coordinator record, so stall detection can see the
+    // actual coordinator) before run.json publishes it; no board lock is
+    // needed on a fresh dir.
+    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(record.createdAt));
     writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     rollbackFailedCreate(runDir, error);
@@ -576,8 +1086,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
 
 /**
  * Create a run under the store: writes `run.json`
- * (`{runId, projectDir, createdAt, goal?}`) and an empty `board.jsonl`.
- * Refuses an existing run id and any symlinked store component.
+ * (`{runId, projectDir, createdAt, goal?, headSha?, branch?, dirty?}` — the
+ * pin fields come from the best-effort Tier 3B pin after initialization)
+ * and an empty `board.jsonl`. Refuses an existing run id and any symlinked
+ * store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
@@ -591,10 +1103,54 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   const runDir = join(projectStore, runId);
   assertInside(base, runDir, "runDir");
   ensureDirectoryWithin(base, projectStore);
+  // Dual-key existence (#183 stores): a runId already present under the
+  // legacy v1 key (linked checkout created it before the v2 key existed)
+  // must refuse as already_exists instead of shadowing it with a fresh v2
+  // run. The v2 dir itself keeps the mkdir EEXIST path below.
+  for (const storeKey of projectStoreKeys(canonicalProject)) {
+    const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
+    if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
+      refuseExistingRunDir(dualKeyDir);
+    }
+  }
 
   const record = makeRunRecord(runId, canonicalProject, createdAt, options);
-  mkdirRunDir(runDir);
-  initializeRunDir(runDir, base, record);
+  // #229: if creation fails after *we* created the run dir, remove that dir
+  // and rethrow the original error, so a caught failure never strands an
+  // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
+  // touched: it was not created by us. (A SIGKILL cannot run cleanup at
+  // all; such orphans surface as corrupt entries via listRunsDetailed.)
+  let createdByUs = false;
+  try {
+    mkdirRunDir(runDir);
+    createdByUs = true;
+    initializeRunDir(runDir, base, record);
+    // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
+    // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
+    // nothing), so creation in a plain temp dir never fails on git; a
+    // store io failure while persisting the pin (or a git status io
+    // failure inside a real repo) still fails creation and rolls back.
+    const pinned = pinRunHead(runDir, options);
+    delete record.headSha;
+    delete record.branch;
+    delete record.dirty;
+    if (pinned.headSha !== undefined) record.headSha = pinned.headSha;
+    if (pinned.branch !== undefined) record.branch = pinned.branch;
+    if (pinned.dirty !== undefined) record.dirty = pinned.dirty;
+  } catch (error) {
+    if (createdByUs) {
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        fail(
+          "io",
+          `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
+        );
+      }
+    }
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
+  }
 
   return { ...record, runDir };
 }
@@ -606,36 +1162,187 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
   return { ...record, runDir: dir };
 }
 
+const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
 /**
- * All runs for a project, sorted by `createdAt` then `runId`. Symlinked
- * entries and non-run entries are skipped without following links; a missing
- * project store yields `[]`. A symlinked project store dir is refused.
+ * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
+ * `null` for a non-repo (incl. missing git binary / missing dir): the
+ * caller treats that as "pin nothing". Inside a repo, an unborn HEAD
+ * (`rev-parse HEAD` failing) and a detached HEAD (empty
+ * `branch --show-current`) simply leave those fields absent; a failing
+ * `status --porcelain` is an io error (fail-closed), as is a spawn
+ * timeout/signal on any survey leg.
  */
-export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[] {
+function surveyRunHead(projectDir: string): RunHeadPin | null {
+  const target = resolve(projectDir);
+  if (gitCommonDirFor(target) === null) return null;
+  const pin: RunHeadPin = {};
+  const head = runGit(["-C", target, "rev-parse", "HEAD"]);
+  if (head.spawnErrorCode === "ENOENT") return null;
+  if (head.spawnErrorCode !== undefined || head.signal !== null) {
+    fail("io", `git rev-parse HEAD failed in ${boundedEcho(target)}: ${boundedEcho(head.stderr.trim())}`);
+  }
+  if (head.status === 0) {
+    const sha = gitFirstLine(head).toLowerCase();
+    if (GIT_SHA_PATTERN.test(sha)) pin.headSha = sha;
+  }
+  const branchResult = runGit(["-C", target, "branch", "--show-current"]);
+  if (branchResult.spawnErrorCode === "ENOENT") return null;
+  if (branchResult.spawnErrorCode !== undefined || branchResult.signal !== null) {
+    fail("io", `git branch --show-current failed in ${boundedEcho(target)}: ${boundedEcho(branchResult.stderr.trim())}`);
+  }
+  if (branchResult.status === 0) {
+    const branch = gitFirstLine(branchResult);
+    if (branch !== "") pin.branch = branch;
+  }
+  const statusResult = runGit(["-C", target, "status", "--porcelain"]);
+  if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
+    fail(
+      "io",
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}): ${boundedEcho(statusResult.stderr.trim())}`,
+    );
+  }
+  pin.dirty = statusResult.stdout.trim() !== "";
+  return pin;
+}
+
+/**
+ * Locked `run.json` read-modify-write under the board lock (Tier 3A
+ * pattern): the mutator sees the parsed record and returns its
+ * replacement; the write is atomic and ownership re-verified first.
+ */
+function mutateRunRecord(dir: string, mutator: (record: RunRecord) => RunRecord): RunRecord {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    const current = parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
+    const updated = mutator(current);
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(join(dir, "run.json"), updated);
+    return updated;
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+/**
+ * Pin the run's HEAD/branch/dirty into `run.json` (#186, Tier 3B): surveys
+ * the run record's `projectDir` with git argv and persists the result
+ * atomically under the board lock. A non-repo project returns `{}` and
+ * writes nothing (fields stay absent); an unborn HEAD leaves `headSha`
+ * absent while branch/dirty still pin. Read the pin back via
+ * {@link loadRun}.
+ */
+export function pinRunHead(runDir: string, options?: StoreOptions): RunHeadPin {
+  const dir = assertContainedRunDir(runDir, options);
+  const handle = loadRun(dir, options);
+  const survey = surveyRunHead(handle.projectDir);
+  if (survey === null) return {};
+  mutateRunRecord(dir, (record) => {
+    const updated: RunRecord = { ...record };
+    if (survey.headSha !== undefined) updated.headSha = survey.headSha;
+    else delete updated.headSha;
+    if (survey.branch !== undefined) updated.branch = survey.branch;
+    else delete updated.branch;
+    if (survey.dirty !== undefined) updated.dirty = survey.dirty;
+    else delete updated.dirty;
+    return updated;
+  });
+  return survey;
+}
+
+/**
+ * A store entry that looks like a run (valid runId name) but whose
+ * `run.json` cannot be loaded (#154): `code` is the `RunError` code and
+ * `error` its message. Symlinked entries are reported with code `symlink`
+ * and are never followed.
+ */
+export interface CorruptRun {
+  runDir: string;
+  runId: string;
+  code: string;
+  error: string;
+}
+
+export interface RunListing {
+  runs: RunHandle[];
+  corrupt: CorruptRun[];
+}
+
+/**
+ * All runs for a project plus the corrupt entries among them (#154),
+ * runs sorted by `createdAt` then `runId` (same as {@link listRuns}),
+ * corrupt entries sorted by `runId`. A run whose `run.json` is missing or
+ * invalid (`not_found`/`invalid_json`/invalid-record) becomes a
+ * {@link CorruptRun} entry instead of being silently dropped; a symlinked
+ * entry with a valid runId name becomes `{ code: "symlink" }` and is never
+ * followed. Per-entry `loadRun` failures of any `RunError` code (including
+ * a symlinked `run.json` file, refused as `symlink`) are likewise isolated
+ * as corrupt entries — one bad entry must never hide the valid runs
+ * (#172). A missing project store yields empty lists; a symlinked project
+ * store dir is refused.
+ */
+export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(canonicalProject);
-  const projectStore = join(base, "opencode", "teamwork", key);
-  assertNoSymlinkComponents(base, projectStore);
-  let entries;
-  try {
-    entries = readdirSync(projectStore, { withFileTypes: true });
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return [];
-    fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
-  }
+  // Tier 3B dual-read (#183): enumerate the v2 store first, then the legacy
+  // v1 store when its key differs (identical keys are enumerated once).
+  // Collision rule (deterministic): when the same runId exists in both
+  // stores, the v2 entry wins and the v1 copy surfaces as a corrupt entry
+  // with code "duplicate_store" — never silently dropped, never double-
+  // listed as a run.
+  const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
-  for (const entry of entries) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    if (!isValidRunId(entry.name)) continue;
-    const candidate = join(projectStore, entry.name);
+  const corrupt: CorruptRun[] = [];
+  const seenRunIds = new Set<string>();
+  for (let storeIndex = 0; storeIndex < keys.length; storeIndex += 1) {
+    const key = keys[storeIndex] as string;
+    const projectStore = join(base, "opencode", "teamwork", key);
+    assertNoSymlinkComponents(base, projectStore);
+    let entries;
     try {
-      runs.push(loadRun(candidate, options));
+      entries = readdirSync(projectStore, { withFileTypes: true });
     } catch (error) {
-      if (error instanceof RunError && (error.code === "invalid_json" || error.code === "not_found")) {
+      if (errorCode(error) === "ENOENT") continue;
+      fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
+    }
+    for (const entry of entries) {
+      if (!isValidRunId(entry.name)) continue;
+      const candidate = join(projectStore, entry.name);
+      if (storeIndex > 0 && seenRunIds.has(entry.name)) {
+        corrupt.push({
+          runDir: candidate,
+          runId: entry.name,
+          code: "duplicate_store",
+          error: `duplicate runId in legacy v1 store (${boundedEcho(candidate)}); v2 entry wins`,
+        });
         continue;
       }
-      throw error;
+      seenRunIds.add(entry.name);
+      if (entry.isSymbolicLink()) {
+        corrupt.push({
+          runDir: candidate,
+          runId: entry.name,
+          code: "symlink",
+          error: `refusing symlinked run entry: ${candidate}`,
+        });
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      try {
+        runs.push(loadRun(candidate, options));
+      } catch (error) {
+        // Per-entry isolation (#172): any RunError loading this one run
+        // (invalid_json, not_found, symlink run.json, containment, io)
+        // becomes a corrupt entry; only unexpected non-RunError throws escape.
+        if (error instanceof RunError) {
+          corrupt.push({ runDir: candidate, runId: entry.name, code: error.code, error: error.message });
+          continue;
+        }
+        throw error;
+      }
     }
   }
   runs.sort((a, b) => {
@@ -643,7 +1350,19 @@ export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[
     if (a.runId !== b.runId) return a.runId < b.runId ? -1 : 1;
     return 0;
   });
-  return runs;
+  corrupt.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+  return { runs, corrupt };
+}
+
+/**
+ * All runs for a project, sorted by `createdAt` then `runId`. Symlinked
+ * entries and non-run entries are skipped without following links; a missing
+ * project store yields `[]`. A symlinked project store dir is refused.
+ * Runs with a missing/invalid `run.json` are silently dropped here; callers
+ * needing corrupt-run visibility must use {@link listRunsDetailed}.
+ */
+export function listRuns(projectDir: string, options?: StoreOptions): RunHandle[] {
+  return listRunsDetailed(projectDir, options).runs;
 }
 
 // ---------------------------------------------------------------------------
@@ -657,6 +1376,10 @@ export interface BoardMessage {
   from: string;
   text: string;
   mentions: string[];
+  /** Home channel this post belongs to (default `"main"`; legacy lines parse as `"main"`). */
+  channel: string;
+  /** `@#channel` targets addressed in the text / explicit routing (member mentions excluded). */
+  channels: string[];
   kind: BoardMessageKind;
 }
 
@@ -664,30 +1387,107 @@ export interface BoardMessageInput {
   from: string;
   text: string;
   mentions?: readonly string[];
+  /** Home channel for this post (default `"main"`); validated as a channel name on write. */
+  channel?: string;
   kind?: BoardMessageKind;
 }
 
-const MEMBER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/**
+ * Interim wake options (Tier 3A's member registry will own subscriptions):
+ * `mentionsOnly` defaults to `true` (only @mentions/@all/@#channel wake);
+ * `subscribedChannels` defaults to `["main"]`.
+ */
+export interface WakesMemberOptions {
+  mentionsOnly?: boolean;
+  subscribedChannels?: readonly string[];
+}
+
+// New member names are short lowercase agy names (#251): a leading lowercase
+// letter, then lowercase letters/digits/hyphens, at most 32 chars total.
+// Enforced on NEW validated inputs (write path) via requireMemberName; the
+// read/parse path is legacy-tolerant (see parseBoardMessage) and wake
+// comparisons normalize case/@ instead of re-validating stored names.
+export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 function normalizeMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "");
+}
+
+/**
+ * Lenient identity normalization for wake comparisons (member lookup and
+ * author compare): trim, strip ALL leading `@`, lowercase. This is a
+ * comparison key, not a new-name registration, so legacy uppercase stored
+ * authors (`Alice`, `@alice`, ` alice `) compare equal to member `alice`
+ * (#241) instead of bypassing own-post exclusion or bricking the read path.
+ */
+function normalizeWakeIdentity(raw: string): string {
+  return raw.trim().replace(/^@+/, "").toLowerCase();
+}
+
+/**
+ * Wake-target validation: an empty/blank member fails `invalid_input`
+ * (never a silent wake-on-everything, #155 class); any other string is a
+ * normalized comparison key (see normalizeWakeIdentity).
+ */
+function requireWakeMember(raw: unknown): string {
+  if (typeof raw !== "string") fail("invalid_input", "member must be a non-empty string");
+  const target = normalizeWakeIdentity(raw);
+  if (target === "") fail("invalid_input", "member must be a non-empty string");
+  return target;
 }
 
 function requireMemberName(raw: unknown, what: string): string {
   if (typeof raw !== "string") fail("invalid_board_message", `${what} must be a string`);
   const name = normalizeMemberName(raw);
   if (!MEMBER_PATTERN.test(name)) {
-    fail("invalid_board_message", `${what} is not a valid member name: ${String(raw)}`);
+    fail("invalid_board_message", `${what} is not a valid member name: ${boundedEcho(raw)}`);
   }
   return name;
 }
 
-/** `@mentions` found in free text, in first-seen order, de-duplicated. */
+/** Channel-name validation for NEW writes (invalid names fail `invalid_board_message`). */
+function requireChannelName(raw: unknown, what: string): string {
+  if (typeof raw !== "string") fail("invalid_board_message", `${what} must be a string`);
+  const name = raw.trim().replace(/^@#/, "");
+  if (!CHANNEL_PATTERN.test(name)) {
+    fail("invalid_board_message", `${what} is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
+}
+
+/** Comparison form for a channel name (stored/subscribed values): trim, strip `@#`/`@`/`#`, lowercase. */
+function normalizeChannelForCompare(raw: string): string {
+  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+}
+
+/**
+ * Member `@mentions` found in free text, normalized lowercase, de-duplicated
+ * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
+ * are NOT member mentions (see {@link channelsFromText}).
+ */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
     const name = match[1];
-    if (name !== undefined && !out.includes(name)) out.push(name);
+    if (name === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * `@#channel` targets found in free text, normalized lowercase,
+ * de-duplicated in first-seen order. Member `@mentions` are excluded.
+ */
+export function channelsFromText(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/@#([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+    const name = match[1];
+    if (name === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
 }
@@ -695,11 +1495,9 @@ export function mentionsFromText(text: string): string[] {
 function parseBoardLine(line: string, index: number, boardPath: string): unknown {
   try {
     return JSON.parse(line) as unknown;
-  } catch (error) {
-    return fail(
-      "invalid_board_message",
-      `invalid JSON on board line ${index + 1} of ${boardPath}: ${errorMessage(error)}`,
-    );
+  } catch {
+    // No parser detail (#174): V8 JSON errors quote input snippets.
+    return fail("invalid_board_message", `invalid JSON on board line ${index + 1} of ${boardPath}`);
   }
 }
 
@@ -720,7 +1518,12 @@ function parseBoardMessage(
   if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= previousSeq) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing seq`);
   }
-  const from = record["from"];
+  // Genuine agy 1.6.1 boards (#249) name the author `agent`, not `from`,
+  // and carry `kind: "brief"` briefs plus `time`/`request_id` fields this
+  // port does not model (extra fields are ignored). Accept `agent` as an
+  // alias for `from`, map `brief` to `message`, and derive mentions from
+  // the text when the line carries none.
+  const from = record["from"] ?? record["agent"];
   if (typeof from !== "string" || from.trim() === "") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no author`);
   }
@@ -728,11 +1531,59 @@ function parseBoardMessage(
   if (typeof text !== "string") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
   }
-  const mentions = record["mentions"] ?? [];
-  if (!Array.isArray(mentions) || mentions.some((mention) => typeof mention !== "string")) {
+  // Legacy tolerance on the read path (#251/#241): stored `from` is preserved
+  // verbatim (uppercase/`@`-prefixed authors still parse; wake comparisons
+  // normalize), and stored channel values are accepted as-is without the
+  // write-path CHANNEL_PATTERN check — only their type is structural.
+  // Missing fields derive from the text: mentions via mentionsFromText and
+  // channels via channelsFromText (agy-shaped lines carry neither). Stored
+  // mentions are kept but normalized to lowercase/de-duplicated at parse so
+  // legacy uppercase mentions compare case-insensitively, and stored
+  // `@#channel` mention entries route into `channels`, not member mentions.
+  const rawMentions = record["mentions"] ?? mentionsFromText(text);
+  if (!Array.isArray(rawMentions) || rawMentions.some((mention) => typeof mention !== "string")) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
   }
-  const kind = record["kind"] ?? "message";
+  const mentions: string[] = [];
+  const routedChannels: string[] = [];
+  for (const mention of rawMentions as string[]) {
+    const trimmed = mention.trim();
+    if (trimmed.startsWith("@#")) {
+      const channel = normalizeChannelForCompare(trimmed);
+      if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
+      continue;
+    }
+    const normalized = normalizeMemberName(mention).toLowerCase();
+    if (!mentions.includes(normalized)) mentions.push(normalized);
+  }
+  const rawChannels = record["channels"];
+  let channels: string[];
+  if (rawChannels === undefined || rawChannels === null) {
+    channels = channelsFromText(text);
+  } else {
+    if (!Array.isArray(rawChannels) || rawChannels.some((channel) => typeof channel !== "string")) {
+      fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid channels`);
+    }
+    channels = [];
+    for (const channel of rawChannels as string[]) {
+      const normalized = normalizeChannelForCompare(channel);
+      if (!channels.includes(normalized)) channels.push(normalized);
+    }
+  }
+  for (const channel of routedChannels) {
+    if (!channels.includes(channel)) channels.push(channel);
+  }
+  const rawChannel = record["channel"];
+  let channel: string;
+  if (rawChannel === undefined || rawChannel === null) {
+    channel = "main";
+  } else if (typeof rawChannel === "string" && rawChannel.trim() !== "") {
+    channel = rawChannel;
+  } else {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid channel`);
+  }
+  const rawKind = record["kind"] ?? "message";
+  const kind = rawKind === "brief" ? "message" : rawKind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid kind`);
   }
@@ -740,7 +1591,9 @@ function parseBoardMessage(
     seq,
     from,
     text,
-    mentions: mentions.filter((mention): mention is string => typeof mention === "string"),
+    mentions,
+    channel,
+    channels,
     kind,
   };
 }
@@ -749,20 +1602,36 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   const messages: BoardMessage[] = [];
   let previousSeq = 0;
   const lines = content.split("\n");
+  // #226/#228: an unlocked reader can observe a partially written append.
+  // Ignore ONLY an invalid unterminated final line (the torn tail); any
+  // newline-terminated invalid line still fails closed exactly as before.
+  const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
     if (line.trim() === "") continue;
-    const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
-    const message = parseBoardMessage(record, index, boardPath, previousSeq);
-    previousSeq = message.seq;
-    messages.push(message);
+    const isUnterminatedFinalLine = !terminated && index === lines.length - 1;
+    try {
+      const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
+      const message = parseBoardMessage(record, index, boardPath, previousSeq);
+      previousSeq = message.seq;
+      messages.push(message);
+    } catch (error) {
+      if (
+        isUnterminatedFinalLine &&
+        error instanceof RunError &&
+        error.code === "invalid_board_message"
+      ) {
+        continue;
+      }
+      throw error;
+    }
   }
   return messages;
 }
 
 function validateSinceSeq(sinceSeq: number): number {
   if (typeof sinceSeq !== "number" || !Number.isInteger(sinceSeq) || sinceSeq < 0) {
-    fail("invalid_input", `sinceSeq must be a non-negative integer: ${String(sinceSeq)}`);
+    fail("invalid_input", `sinceSeq must be a non-negative integer: ${boundedEcho(sinceSeq)}`);
   }
   return sinceSeq;
 }
@@ -778,6 +1647,14 @@ export function doneMessage(text: string, from = "coordinator"): BoardMessageInp
   }
   const author = requireMemberName(from, "done message author");
   const body = text.startsWith("[done]") ? text : `[done] ${text}`;
+  // #153: same persistent-payload ceiling as any board post (UTF-8 bytes).
+  const bodyBytes = byteLength(body);
+  if (bodyBytes > MAX_BOARD_TEXT_BYTES) {
+    fail(
+      "invalid_board_message",
+      `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${bodyBytes})`,
+    );
+  }
   return { from: author, text: body, mentions: ["coordinator"], kind: "done" };
 }
 
@@ -786,17 +1663,42 @@ interface ValidatedBoardInput {
   text: string;
   kind: BoardMessageKind;
   mentions: string[];
+  channel: string;
+  channels: string[];
 }
 
-function collectMentions(input: BoardMessageInput): string[] {
+/**
+ * Union of explicit `mentions` and `@tokens` in the text. Explicit entries
+ * are structured caller data and fail closed via requireMemberName /
+ * requireChannelName (uppercase or otherwise non-conforming NEW names are
+ * rejected, #251); `@#channel` explicit entries route into `channels`, not
+ * member mentions. Free-text tokens are already normalized lowercase by
+ * mentionsFromText/channelsFromText and are included only when they match
+ * the new-name patterns — a stray non-conforming token in prose (e.g. a
+ * legacy `alice_1` or a digit-leading handle) is skipped, never a reason to
+ * reject an otherwise valid post.
+ */
+function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {
   const mentions: string[] = [];
-  const addMention = (raw: string): void => {
+  const channels: string[] = [];
+  const addChannel = (channel: string): void => {
+    if (!channels.includes(channel)) channels.push(channel);
+  };
+  for (const raw of input.mentions ?? []) {
+    if (typeof raw === "string" && raw.trim().startsWith("@#")) {
+      addChannel(requireChannelName(raw, "mention channel"));
+      continue;
+    }
     const name = requireMemberName(raw, "mention");
     if (!mentions.includes(name)) mentions.push(name);
-  };
-  for (const mention of input.mentions ?? []) addMention(mention);
-  for (const mention of mentionsFromText(input.text)) addMention(mention);
-  return mentions;
+  }
+  for (const mention of mentionsFromText(input.text)) {
+    if (MEMBER_PATTERN.test(mention) && !mentions.includes(mention)) mentions.push(mention);
+  }
+  for (const channel of channelsFromText(input.text)) {
+    if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
+  }
+  return { mentions, channels };
 }
 
 function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
@@ -807,29 +1709,214 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input.text !== "string" || input.text.trim() === "") {
     fail("invalid_board_message", "message text must be a non-empty string");
   }
+  // #153: bound the persisted payload by UTF-8 bytes (not chars), inclusive.
+  const textBytes = byteLength(input.text);
+  if (textBytes > MAX_BOARD_TEXT_BYTES) {
+    fail(
+      "invalid_board_message",
+      `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
+    );
+  }
   const kind = input.kind ?? "message";
   if (kind !== "message" && kind !== "done") {
-    fail("invalid_board_message", `invalid message kind: ${String(input.kind)}`);
+    fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }
-  return { from, text: input.text, kind, mentions: collectMentions(input) };
+  const channel =
+    input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
+  const { mentions, channels } = collectMentionsAndChannels(input);
+  return { from, text: input.text, kind, mentions, channel, channels };
 }
 
-// Cross-process board lock (CodeRabbit #111 Majors; audit F7). O_APPEND
-// alone does not protect seq allocation: two processes could mint the same
-// seq and brick the board for later reads. The lock is an exclusive-create
-// file carrying a random ownership token; contenders wait (yielding the
-// CPU via Atomics.wait where available) up to the deadline and then fail
-// closed. There is deliberately NO age-based stale reclamation: lock age
-// cannot prove the owner exited (a paused owner resuming later would
-// double-allocate), and rename-based reclaim is not replacement-safe
-// (a second contender can rename a fresh lock). A crashed owner's lock
-// therefore blocks appends until an operator removes it — fail-closed
-// beats corrupt.
+// Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
+// #248/#189). O_APPEND alone does not protect seq allocation: two
+// processes could mint the same seq and brick the board for later reads.
+// The lock is an exclusive-create file carrying a `<pid>:<hex>` ownership
+// token; contenders wait (yielding the CPU via Atomics.wait where
+// available) up to the deadline and then fail closed.
+//
+// Stale reclaim (#224): a contender that finds the lock held first tries
+// to prove the owner dead — the token must parse completely, be another
+// process's pid, and `kill(pid, 0)` must throw ESRCH (pid-reuse-alive and
+// EPERM therefore stay "live", never reclaimed). Only a proven-dead lock
+// is reclaimed, via rename to a unique sibling trash name followed by a
+// token+inode match check on the moved file: a mismatch means we grabbed
+// a fresh lock, which is linked back to the lock path (or unlinked as our
+// copy if the path is already reoccupied). Ownership is also re-verified
+// by token AND inode immediately before the append write (#225).
+// Residual race, honestly: pathname locks cannot bind an fd to its path,
+// so a lock removed and recreated in the window between the final
+// ownership check and the write syscall can still race a successor; the
+// re-check shrinks that window to the check-to-write gap but cannot
+// eliminate it. A paused-but-alive owner is never reclaimed (pid proof,
+// not lock age).
 // Ownership token written into our lock file; release verifies it before
 // unlinking so we never delete another process's fresh lock.
 interface BoardLock {
   fd: number;
   token: string;
+}
+
+export interface BoardLockStatus {
+  state: "none" | "live" | "stale" | "unknown";
+  lockPath: string;
+  ownerPid: number | null;
+}
+
+const LOCK_TOKEN_PATTERN = /^([0-9]+):([0-9a-fA-F]+)$/;
+
+function parseLockTokenPid(content: string): number | null {
+  const match = LOCK_TOKEN_PATTERN.exec(content.trim());
+  if (match === null || match[1] === undefined) return null;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  return pid;
+}
+
+/** True only when `kill(pid, 0)` proves no such process (ESRCH). */
+function isPidProvenDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+}
+
+interface LockSnapshot {
+  token: string;
+  pid: number;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Token+inode snapshot of a lock file, or null when missing, symlinked,
+ * non-regular, unreadable, or carrying no complete `pid:hex` token. A
+ * non-null snapshot is necessary (never sufficient) for stale proof.
+ */
+function readLockSnapshot(lockPath: string): LockSnapshot | null {
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/malformed/symlinked lock: unknown, never proven stale.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    const token = readFileSync(fd, "utf8").trim();
+    const pid = parseLockTokenPid(token);
+    if (pid === null) return null;
+    return { token, pid, dev: stats.dev, ino: stats.ino };
+  } catch {
+    // Unreadable lock contents: unknown, never proven stale.
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function lockStatusByPath(lockPath: string): BoardLockStatus {
+  let stats;
+  try {
+    stats = lstatSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { state: "none", lockPath, ownerPid: null };
+    return { state: "unknown", lockPath, ownerPid: null };
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return { state: "unknown", lockPath, ownerPid: null };
+  }
+  const snapshot = readLockSnapshot(lockPath);
+  if (snapshot === null) return { state: "unknown", lockPath, ownerPid: null };
+  const { pid } = snapshot;
+  if (pid === process.pid) return { state: "live", lockPath, ownerPid: pid };
+  let alive: boolean | null;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (error) {
+    const code = errorCode(error);
+    alive = code === "EPERM" ? true : code === "ESRCH" ? false : null;
+  }
+  if (alive === null) return { state: "unknown", lockPath, ownerPid: pid };
+  return { state: alive ? "live" : "stale", lockPath, ownerPid: pid };
+}
+
+/**
+ * Report the board lock state for a contained run dir (#189/#248):
+ * `stale` only when a complete `pid:hex` token parses, the pid is not
+ * ours, and `kill(pid, 0)` throws ESRCH. Alive (including pid-reuse and
+ * EPERM) is `live`; missing is `none`; anything unprovable is `unknown`.
+ */
+export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLockStatus {
+  const dir = assertContainedRunDir(runDir, options);
+  return lockStatusByPath(join(dir, "board.jsonl.lock"));
+}
+
+/**
+ * Race-safe stale-lock reclaim by path (#224): rename the lock to a unique
+ * sibling trash name, verify the moved file's token+inode match the dead
+ * token captured, and only then unlink the trash. On mismatch (a fresh
+ * lock was grabbed) link the file back to the lock path, or unlink our
+ * copy when the path is already reoccupied. Returns true iff a proven
+ * stale lock was removed; never touches a live/fresh lock.
+ */
+function reclaimStaleLockByPath(lockPath: string): boolean {
+  const captured = readLockSnapshot(lockPath);
+  if (captured === null) return false;
+  if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readLockSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    moved.token === captured.token &&
+    moved.dev === captured.dev &&
+    moved.ino === captured.ino;
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return false;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+  return false;
+}
+
+/**
+ * Reclaim a proven-stale board lock for a contained run dir (#224/#248).
+ * Returns true iff a stale lock (dead-owner proof, see
+ * {@link reclaimStaleLockByPath}) was removed.
+ */
+export function recoverStaleBoardLock(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return reclaimStaleLockByPath(join(dir, "board.jsonl.lock"));
 }
 
 function boardLockToken(): string {
@@ -868,8 +1955,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       const fd = openSync(
         lockPath,
         fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        FILE_MODE,
       );
       try {
+        fchmodSync(fd, FILE_MODE);
         writeFileSync(fd, token);
       } catch (writeError) {
         closeSync(fd);
@@ -882,33 +1971,86 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       if (errorCode(error) !== "EEXIST") {
         fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
       }
+      // Dead-owner locks are reclaimed immediately (#224) so a crashed
+      // holder cannot burn the whole wait deadline; live owners still
+      // fail closed at the deadline below.
+      if (reclaimStaleLockByPath(lockPath)) continue;
       handleBoardLockContention(lockPath, lockDeadline);
     }
   }
 }
 
 function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
-  // Ownership check before append (CodeRabbit #111): if our lock file was
-  // removed/replaced underneath us, appending would race another writer.
-  let current: string;
+  // Ownership check before append (CodeRabbit #111; #225): token text AND
+  // inode identity — the pathname must still name our fd's file. If our
+  // lock file was removed/replaced underneath us, appending would race
+  // another writer minting the same seq. The pathname is read through an
+  // O_NOFOLLOW fd (#165), never re-opened following a swapped symlink.
+  let fdStats;
   try {
-    current = readFileSync(lockPath, "utf8");
+    fdStats = fstatSync(lock.fd);
   } catch (error) {
-    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+    return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
   }
-  if (current !== lock.token) {
-    fail("io", `board lock ownership lost before append: ${lockPath}`);
+  let opened: number;
+  try {
+    opened = openRegularFileNoFollow(lockPath);
+  } catch (error) {
+    return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+  }
+  try {
+    const openedStats = fstatSync(opened);
+    if (!openedStats.isFile() || openedStats.dev !== fdStats.dev || openedStats.ino !== fdStats.ino) {
+      fail("io", `board lock ownership lost before append: ${lockPath}`);
+    }
+    let current: string;
+    try {
+      current = readFileSync(opened, "utf8");
+    } catch (error) {
+      return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+    }
+    if (current !== lock.token) {
+      fail("io", `board lock ownership lost before append: ${lockPath}`);
+    }
+  } finally {
+    closeSync(opened);
   }
 }
 
 function releaseBoardLock(lock: BoardLock, lockPath: string): void {
-  closeSync(lock.fd);
-  // Unlink only if the file still carries our token; never delete a
-  // successor's fresh lock.
+  let fdDev: number | undefined;
+  let fdIno: number | undefined;
   try {
-    if (readFileSync(lockPath, "utf8") === lock.token) rmSync(lockPath, { force: true });
+    const fdStats = fstatSync(lock.fd);
+    fdDev = fdStats.dev;
+    fdIno = fdStats.ino;
   } catch {
-    // Lock already gone (operator cleanup); nothing to release.
+    // Unreadable fd identity: skip unlinking below rather than risk
+    // deleting a successor's lock. fdDev/fdIno stay undefined, which the
+    // release check below treats as "not ours to remove".
+    fdDev = undefined;
+    fdIno = undefined;
+  }
+  closeSync(lock.fd);
+  // Unlink only if the pathname still names our inode carrying our token;
+  // never delete a successor's fresh lock.
+  try {
+    const pathStats = lstatSync(lockPath);
+    const stillOurs =
+      fdDev !== undefined &&
+      fdIno !== undefined &&
+      !pathStats.isSymbolicLink() &&
+      pathStats.isFile() &&
+      pathStats.dev === fdDev &&
+      pathStats.ino === fdIno;
+    if (stillOurs && readTextNoFollow(lockPath) === lock.token) {
+      rmSync(lockPath, { force: true });
+    }
+  } catch {
+    // Lock already gone (operator cleanup, incl. stale reclaim) or
+    // unreadable: nothing safe left to release, and a release failure
+    // must never mask the append outcome.
+    return;
   }
 }
 
@@ -923,26 +2065,219 @@ function writeAllSync(fd: number, encoded: Buffer): void {
   }
 }
 
-function rollbackPartialAppend(fd: number | undefined, originalSize: number | undefined): void {
-  if (fd === undefined || originalSize === undefined) return;
+function rollbackPartialAppend(fd: number | undefined, originalSize: number | undefined): boolean {
+  if (fd === undefined || originalSize === undefined) return false;
   try {
     ftruncateSync(fd, originalSize);
+    return true;
   } catch {
-    // Best-effort rollback; the io error reported by the caller still fails closed.
+    // Best-effort rollback failed; the io error reported by the caller
+    // still fails closed. Reported via the return value, not thrown, so
+    // it cannot mask that error.
+    return false;
   }
 }
 
-function appendMessageToBoard(boardPath: string, flags: number, message: BoardMessage): void {
-  let fd: number | undefined;
-  let originalSize: number | undefined;
+interface BoardTail {
+  seq: number;
+  needsSeparator: boolean;
+  truncateTo?: number;
+}
+
+interface BoardTailSegment {
+  text: string;
+  byteStart: number;
+  terminated: boolean;
+  index: number;
+}
+
+/** Count '\n' bytes in `[0, byteOffset)`; only used to correct line numbers on the fail-closed error path. */
+function countNewlinesBefore(fd: number, byteOffset: number): number {
+  let count = 0;
+  let pos = 0;
+  const buf = Buffer.alloc(64 * 1024);
+  while (pos < byteOffset) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, byteOffset - pos), pos);
+    if (n <= 0) break;
+    for (let i = 0; i < n; i += 1) {
+      if (buf[i] === 10) count += 1;
+    }
+    pos += n;
+  }
+  return count;
+}
+
+function parseTailSegment(
+  fd: number,
+  boardPath: string,
+  segment: BoardTailSegment,
+  previousSeq: number,
+): BoardMessage {
   try {
-    fd = openSync(boardPath, flags);
-    originalSize = fstatSync(fd).size;
-    writeAllSync(fd, Buffer.from(`${JSON.stringify(message)}\n`, "utf8"));
+    const record = boardLineRecord(
+      parseBoardLine(segment.text, segment.index, boardPath),
+      segment.index,
+      boardPath,
+    );
+    return parseBoardMessage(record, segment.index, boardPath, previousSeq);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "invalid_board_message") {
+      const accurate = countNewlinesBefore(fd, segment.byteStart);
+      if (accurate !== segment.index) {
+        fail(
+          "invalid_board_message",
+          error.message.replace(`board line ${segment.index + 1} of`, `board line ${accurate + 1} of`),
+        );
+      }
+    }
+    throw error;
+  }
+}
+
+/**
+ * Tail-only seq allocation state (#227): reads a window starting 64KiB
+ * before EOF, expanding until the final two non-empty lines are complete
+ * in-window, and parses only those lines. A valid unterminated final line
+ * needs a `\n` separator before the next append (#226); an unterminated
+ * final line that is invalid JSON is a torn partial append to truncate
+ * under lock, with seq from the previous line. A newline-terminated
+ * invalid final line fails closed. Whole-board validation remains
+ * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
+ */
+function readBoardTail(boardPath: string, noFollow: number): BoardTail {
+  // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
+  // refuses a symlink at the path at open time (ELOOP -> symlink) and the
+  // fd fstat must confirm a regular file; reads then use only the fd, so
+  // there is no stat-by-path -> read-by-path window to swap into.
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    const size = fdStats.size;
+    if (size === 0) return { seq: 0, needsSeparator: false };
+    let windowBytes = 64 * 1024;
+    let segments: BoardTailSegment[] = [];
+    for (;;) {
+      const start = Math.max(0, size - windowBytes);
+      const length = size - start;
+      const buf = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const n = readSync(fd, buf, read, length - read, start + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      const windowBuf = buf.subarray(0, read);
+      const all: BoardTailSegment[] = [];
+      let segStart = 0;
+      let ordinal = 0;
+      for (let i = 0; i < windowBuf.length; i += 1) {
+        if (windowBuf[i] === 10) {
+          all.push({
+            text: windowBuf.subarray(segStart, i).toString("utf8"),
+            byteStart: start + segStart,
+            terminated: true,
+            index: ordinal,
+          });
+          ordinal += 1;
+          segStart = i + 1;
+        }
+      }
+      if (segStart < windowBuf.length) {
+        all.push({
+          text: windowBuf.subarray(segStart).toString("utf8"),
+          byteStart: start + segStart,
+          terminated: false,
+          index: ordinal,
+        });
+      }
+      // The first in-window segment is partial when the window starts
+      // mid-file; complete segments are the ones after the first '\n'.
+      const complete = start > 0 ? all.slice(1) : all;
+      segments = complete.filter((segment) => segment.text.trim() !== "");
+      if (start === 0 || segments.length >= 2) break;
+      windowBytes *= 2;
+    }
+    if (segments.length === 0) return { seq: 0, needsSeparator: false };
+    const last = segments.at(-1);
+    const prev = segments.at(-2);
+    if (last === undefined) return { seq: 0, needsSeparator: false };
+    if (last.terminated) {
+      const message = parseTailSegment(fd, boardPath, last, 0);
+      return { seq: message.seq, needsSeparator: false };
+    }
+    // Unterminated final line.
+    let rawLast: unknown;
+    try {
+      rawLast = JSON.parse(last.text) as unknown;
+    } catch {
+      // Torn partial append: heal by truncating this line under lock and
+      // allocating from the previous line's seq.
+      let prevSeq = 0;
+      if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
+      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart };
+    }
+    let prevSeq = 0;
+    if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
+    let message: BoardMessage;
+    try {
+      const record = boardLineRecord(rawLast, last.index, boardPath);
+      message = parseBoardMessage(record, last.index, boardPath, prevSeq);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "invalid_board_message") {
+        const accurate = countNewlinesBefore(fd, last.byteStart);
+        if (accurate !== last.index) {
+          fail(
+            "invalid_board_message",
+            error.message.replace(`board line ${last.index + 1} of`, `board line ${accurate + 1} of`),
+          );
+        }
+      }
+      throw error;
+    }
+    return { seq: message.seq, needsSeparator: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function appendMessageToBoard(
+  boardPath: string,
+  message: BoardMessage,
+  tail: BoardTail,
+  noFollow: number,
+): void {
+  let fd: number | undefined;
+  let rollbackSize: number | undefined;
+  try {
+    // No O_CREAT (#230): createRun initializes board.jsonl, so a missing
+    // board at append time is corruption to fail closed on, never a
+    // silent restart of seq at 1.
+    fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    rollbackSize = fdStats.size;
+    if (tail.truncateTo !== undefined) {
+      ftruncateSync(fd, tail.truncateTo);
+      rollbackSize = tail.truncateTo;
+    }
+    const prefix = tail.needsSeparator ? "\n" : "";
+    writeAllSync(fd, Buffer.from(`${prefix}${JSON.stringify(message)}\n`, "utf8"));
   } catch (error) {
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).
-    rollbackPartialAppend(fd, originalSize);
+    rollbackPartialAppend(fd, rollbackSize);
+    if (error instanceof RunError) throw error;
+    if (fd === undefined && errorCode(error) === "ENOENT") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
     fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -950,35 +2285,45 @@ function appendMessageToBoard(boardPath: string, flags: number, message: BoardMe
 }
 
 function appendUnderLock(
-  dir: string,
   boardPath: string,
-  flags: number,
   validated: ValidatedBoardInput,
-  options: StoreOptions | undefined,
   lock: BoardLock,
   lockPath: string,
+  noFollow: number,
 ): BoardMessage {
   // Re-verify ownership immediately before allocating the seq and writing:
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
-  const existing = readBoard(dir, 0, options);
-  const last = existing.at(-1);
+  const tail = readBoardTail(boardPath, noFollow);
   const message: BoardMessage = {
-    seq: last === undefined ? 1 : last.seq + 1,
+    seq: tail.seq + 1,
     from: validated.from,
     text: validated.text,
     mentions: validated.mentions,
+    channel: validated.channel,
+    channels: validated.channels,
     kind: validated.kind,
   };
-  appendMessageToBoard(boardPath, flags, message);
+  // Ownership re-verification (token + inode) immediately before the
+  // write, after the tail read: fixes #225's duplicate-seq window as far
+  // as pathname locks allow (see the lock protocol comment for the
+  // residual check-to-write race).
+  assertBoardLockOwned(lock, lockPath);
+  appendMessageToBoard(boardPath, message, tail, noFollow);
   return message;
 }
 
 /**
  * Append a message with the next `seq`. Mentions are the union of the
- * explicit `mentions` and any `@tokens` in `text`. Refuses symlinked board
- * files (opened with `O_NOFOLLOW|O_APPEND|O_CREAT` after an `lstat` check).
+ * explicit `mentions` and any member `@tokens` in `text`; `@#channel`
+ * tokens (text or explicit `mentions` entries) route into `channels`, and
+ * the post's home `channel` defaults to `"main"`. Refuses symlinked board
+ * files (opened with `O_NOFOLLOW|O_APPEND` after an `lstat` check;
+ * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
+ * so a missing board fails closed instead of silently restarting seq at
+ * 1) and validates `run.json` via {@link loadRun} first (#230): board
+ * appends only ever land in a real, published run.
  */
 export function appendBoardMessage(
   runDir: string,
@@ -987,15 +2332,23 @@ export function appendBoardMessage(
 ): BoardMessage {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateBoardInput(input);
+  // #230: a run whose run.json is missing/corrupt refuses board posts
+  // fail-closed; the board APIs never split-brain from loadRun/listRuns.
+  loadRun(dir, options);
 
   const boardPath = join(dir, "board.jsonl");
   assertFileSafe(boardPath);
+  try {
+    lstatSync(boardPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot inspect board ${boardPath}: ${errorMessage(error)}`);
+  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
   const lockPath = `${boardPath}.lock`;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return appendUnderLock(dir, boardPath, flags, validated, options, lock, lockPath);
+    return appendUnderLock(boardPath, validated, lock, lockPath, noFollow);
   } finally {
     releaseBoardLock(lock, lockPath);
   }
@@ -1006,58 +2359,123 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
   const since = validateSinceSeq(sinceSeq);
   const dir = assertContainedRunDir(runDir, options);
   const boardPath = join(dir, "board.jsonl");
-  assertFileSafe(boardPath);
   let content: string;
   try {
-    content = readFileSync(boardPath, "utf8");
+    content = readTextNoFollow(boardPath);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return [];
-    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    // A missing board reads as empty (historical contract); a symlinked or
+    // swapped board fails closed through the O_NOFOLLOW fd read (#165).
+    if (error instanceof RunError && error.code === "not_found") return [];
+    throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
 }
 
 /**
- * Doorbell test (§4.1): does `message` wake `member`? True for `@all`, an
- * exact `@member` mention, or a `@prefix` mention where the member is a
- * sharded `<prefix>-<suffix>` name (e.g. `@name` wakes `name-1`). Mentions
- * come from both the stored list and `@tokens` in the text. Comparison is
- * case-insensitive; any other mention does not wake the member.
+ * Doorbell test (§4.1): does `message` wake `member`?
+ *
+ * Signature note: the historical `(message, member)` order is kept for
+ * existing 2-arg callers; wake options are the optional third argument.
+ *
+ * Rules, in order:
+ * - Own posts NEVER wake: member and `message.from` are normalized the
+ *   same way (trim, strip leading `@`, lowercase), so author variants
+ *   `Alice` / `@alice` / ` alice ` / `@@alice` all count as own (#241).
+ * - Wake on a member mention: normalized mentions include `"all"` or the
+ *   normalized member (exact, or a `@prefix` of a sharded `<prefix>-<n>`
+ *   member name). Mentions come from the stored list and `@tokens` in text.
+ * - Wake on a channel address: `message.channels` includes
+ *   `message.channel` AND `subscribedChannels` includes `message.channel`.
+ * - Wake on any post in a subscribed channel when
+ *   `mentionsOnly === false` and `subscribedChannels` includes
+ *   `message.channel`.
+ * Defaults: `mentionsOnly=true`, `subscribedChannels=["main"]`. An
+ * empty/blank member fails `invalid_input` (never wake-on-everything).
+ *
+ * Residual ping-pong (#242, core part only): own-exclusion stops an agent
+ * waking on its OWN `@all`, but "coordinator posts `@all ack`" legitimately
+ * wakes the completed member and that member's `@all` reply legitimately
+ * wakes the coordinator — an agent-to-agent `@all` ack loop is a
+ * prompt/discipline + Tier-3 wake-dedupe problem. The predicate cannot
+ * distinguish a kickoff `@all` from an ack `@all` without inventing
+ * loop-counter hacks, so none are added here.
  */
 export function wakesMember(
-  message: Pick<BoardMessage, "text"> & { mentions?: readonly string[] },
+  message: Pick<BoardMessage, "text"> & {
+    mentions?: readonly string[];
+    from?: string;
+    channel?: string;
+    channels?: readonly string[];
+  },
   member: string,
+  options?: WakesMemberOptions,
 ): boolean {
-  const target = requireMemberName(member, "member").toLowerCase();
+  const target = requireWakeMember(member);
+  // Own-post exclusion (#241): normalized author compare, all `@` variants.
+  if (message.from !== undefined && normalizeWakeIdentity(message.from) === target) {
+    return false;
+  }
   const candidates = new Set<string>();
+  const addressedChannels = new Set<string>();
   for (const mention of message.mentions ?? []) {
+    const trimmed = mention.trim();
+    if (trimmed.startsWith("@#")) {
+      const channel = normalizeChannelForCompare(trimmed);
+      if (channel !== "") addressedChannels.add(channel);
+      continue;
+    }
     candidates.add(normalizeMemberName(mention).toLowerCase());
   }
   for (const mention of mentionsFromText(message.text)) {
-    candidates.add(mention.toLowerCase());
+    candidates.add(mention);
   }
-  if (candidates.has("all")) return true;
+  for (const channel of message.channels ?? []) {
+    const normalized = normalizeChannelForCompare(channel);
+    if (normalized !== "") addressedChannels.add(normalized);
+  }
+  for (const channel of channelsFromText(message.text)) {
+    addressedChannels.add(channel);
+  }
+  if (candidates.has("all") || candidates.has(target)) return true;
   for (const candidate of candidates) {
-    if (candidate === target) return true;
     if (candidate !== "" && target.startsWith(`${candidate}-`)) return true;
   }
+  const messageChannel = normalizeChannelForCompare(message.channel ?? "main") || "main";
+  const subscribed = new Set<string>();
+  for (const channel of options?.subscribedChannels ?? ["main"]) {
+    const normalized = normalizeChannelForCompare(channel);
+    if (normalized !== "") subscribed.add(normalized);
+  }
+  if (addressedChannels.has(messageChannel) && subscribed.has(messageChannel)) return true;
+  const mentionsOnly = options?.mentionsOnly ?? true;
+  if (mentionsOnly === false && subscribed.has(messageChannel)) return true;
   return false;
 }
 
 /**
- * Messages that wake `member` after `sinceSeq`, excluding the member's own
- * posts. Call forms: `messagesFor(member, messages, sinceSeq?)`,
+ * The WAKE-filtered view: messages that wake `member` after `sinceSeq`,
+ * excluding the member's own posts. This is what `board_wait` parks on.
+ * (Visibility is {@link readBoardForMember} — do not confuse the two, #251.)
+ * Call forms: `messagesFor(member, messages, sinceSeq?)`,
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
- * sinceSeq?)`.
+ * sinceSeq?)`; the optional fifth argument carries wake options. In the
+ * runDir forms with no explicit wake options, wake options are derived
+ * from the Tier 3A member registry (legacy defaults when members.json is
+ * missing or the member is absent; corrupt members.json fails closed).
  */
 export function messagesFor(
   member: string,
   messagesOrSinceOrRunDir: readonly BoardMessage[] | number | string,
   sinceSeqOrRunDir: number | string = 0,
+  options?: StoreOptions,
+  wakeOptions?: WakesMemberOptions,
 ): BoardMessage[] {
-  const target = requireMemberName(member, "member").toLowerCase();
+  // Fail fast on a blank member even when there is nothing to filter
+  // (filtering an empty list would never call wakesMember).
+  requireWakeMember(member);
   let messages: readonly BoardMessage[];
   let sinceSeq: number;
+  let runDirForRegistry: string | undefined;
   if (Array.isArray(messagesOrSinceOrRunDir)) {
     messages = messagesOrSinceOrRunDir;
     if (typeof sinceSeqOrRunDir !== "number") {
@@ -1069,33 +2487,1562 @@ export function messagesFor(
       fail("invalid_input", "messagesFor(member, sinceSeq, runDir) requires a runDir string");
     }
     sinceSeq = messagesOrSinceOrRunDir;
-    messages = readBoard(sinceSeqOrRunDir, validateSinceSeq(sinceSeq));
+    runDirForRegistry = sinceSeqOrRunDir;
+    messages = readBoard(sinceSeqOrRunDir, validateSinceSeq(sinceSeq), options);
   } else if (typeof messagesOrSinceOrRunDir === "string") {
     if (typeof sinceSeqOrRunDir !== "number") {
       fail("invalid_input", "messagesFor(member, runDir, sinceSeq) requires a numeric sinceSeq");
     }
     sinceSeq = sinceSeqOrRunDir;
-    messages = readBoard(messagesOrSinceOrRunDir, validateSinceSeq(sinceSeq));
+    runDirForRegistry = messagesOrSinceOrRunDir;
+    messages = readBoard(messagesOrSinceOrRunDir, validateSinceSeq(sinceSeq), options);
   } else {
     fail("invalid_input", "messagesFor requires (member, messages, sinceSeq?), (member, sinceSeq, runDir), or (member, runDir, sinceSeq?)");
   }
   validateSinceSeq(sinceSeq);
+  // Tier 3A registry derivation (runDir forms only): with no explicit wake
+  // options, derive them from members.json when it exists (missing file or
+  // absent member = legacy defaults mentionsOnly=true/["main"]); a corrupt
+  // members.json fails closed here via loadMembers. An explicit wakeOptions
+  // argument wins and the registry is not consulted. The array form never
+  // touches the registry.
+  let effectiveWakeOptions = wakeOptions;
+  if (effectiveWakeOptions === undefined && runDirForRegistry !== undefined) {
+    const registry = loadMembers(runDirForRegistry, options);
+    const derived = registryWakeFor(registry, member);
+    effectiveWakeOptions = {
+      mentionsOnly: derived.mentionsOnly,
+      subscribedChannels: derived.subscribedChannels,
+    };
+  }
+  // wakesMember performs the normalized own-post exclusion (#241), so this
+  // filter needs no separate raw-author compare.
   return messages.filter(
-    (message) =>
-      message.seq > sinceSeq &&
-      message.from.toLowerCase() !== target &&
-      wakesMember(message, member),
+    (message) => message.seq > sinceSeq && wakesMember(message, member, effectiveWakeOptions),
   );
 }
 
-/** Wake-filtered board read for a run dir. */
+/**
+ * VISIBILITY read for a run dir (#251 split): returns ALL messages with
+ * `seq > sinceSeq`, NOT wake-filtered. A member reading a peer's brief that
+ * was addressed to someone else is the canonical case — `#seq` references
+ * must resolve for every member. The wake-filtered doorbell view is
+ * {@link messagesFor}. The `member` argument is kept for signature
+ * compatibility (and validated non-blank) but does not filter the result.
+ */
 export function readBoardForMember(
   runDir: string,
   member: string,
   sinceSeq = 0,
   options?: StoreOptions,
 ): BoardMessage[] {
-  return messagesFor(member, readBoard(runDir, validateSinceSeq(sinceSeq), options), sinceSeq);
+  requireWakeMember(member);
+  return readBoard(runDir, validateSinceSeq(sinceSeq), options);
+}
+
+// ---------------------------------------------------------------------------
+// Member registry: members.json + channels + delivery receipts (Tier 3A, §3.1)
+// ---------------------------------------------------------------------------
+//
+// Error codes for this section: corrupt JSON in members.json fails
+// `invalid_json` (same as run.json reads); every other members.json shape
+// or member-input validation failure — wrong shape, `version !== 1`,
+// unknown/duplicate/killed member, reserved or malformed name, invalid
+// patch field/value, unknown or archived channel, refusal to rebind or
+// to reuse a killed name — fails `invalid_member`. Containment/symlink/
+// io failures keep their existing codes. A MISSING members.json is the
+// one non-error absence: it loads as the empty registry (legacy compat).
+// A present-but-corrupt file is never silently treated as empty.
+//
+// Serialization: every mutating op load-modify-writes under the SAME board
+// lock core already uses for appends (`<boardPath>.lock`, derived from the
+// runDir), writing via the atomic tmp+rename helper. Internal helpers are
+// unlocked and must never call another mutating members op while the lock
+// is held (that would deadlock against our own lock file). createRun
+// writes the initial file directly: the dir is fresh, so no lock exists.
+//
+// Kill authority (who may kill whom) is NOT enforced here: core records
+// `parentMember` for the plugin (Tier 3D1) to enforce; markMemberKilled
+// itself only records the kill.
+
+export type MemberState = "waiting" | "working" | "stopped" | "killed" | "error";
+export type WorkspaceMode = "inherit" | "share" | "branch";
+
+export interface MemberModelRef {
+  id: string;
+  providerID: string;
+  variant?: string;
+}
+
+export interface MemberWorkspace {
+  mode: WorkspaceMode;
+  path?: string;
+  branch?: string;
+  baseHead?: string;
+  dirtyAtAdd?: boolean;
+  commitsAhead?: number;
+  landed?: boolean;
+  /**
+   * Owning checkout root the workspace was created under (canonical
+   * project dir at creation). Runs resolve across linked worktrees, so
+   * creation may happen under a caller checkout different from
+   * run.json's projectDir; removal validates against this persisted
+   * owner (absent on legacy records = run.json root).
+   */
+  rootDir?: string;
+}
+
+export interface MemberRecord {
+  name: string;
+  role: string;
+  parentMember: string | null;
+  state: MemberState;
+  sessionID: string | null;
+  agent: string | null;
+  model: MemberModelRef | null;
+  workspace: MemberWorkspace;
+  /** Explicit subscriptions only; "main" is implicit at wake/read time. */
+  channels: string[];
+  mentionsOnly: boolean;
+  createdSeq: number;
+  lastReadSeq: number;
+  lastPostSeq: number | null;
+  parkedSinceSeq: number | null;
+  /**
+   * Operator/coordinator-DECLARED total token allowance for this member's
+   * session (Tier 3E, §Q6/Q6c — despite the name it is a declared TOTAL
+   * budget, not a remaining balance, and not a host-reported quota: the
+   * host exposes no per-model remaining-allowance surface). The monitor
+   * warns when the member's cumulative session tokens (session.get
+   * extraction, cache-excluded per GT §8) reach it. Absent = unknown, no
+   * warning. Distinct from {@link assertModelAvailable}'s caller-supplied
+   * *remaining* number (see its doc).
+   */
+  quotaRemaining?: number;
+  createdAt: string;
+  updatedAt: string;
+  killedAt?: string;
+}
+
+export interface ChannelRecord {
+  name: string;
+  topic: string;
+  creator: string;
+  archived: boolean;
+}
+
+export interface MembersFile {
+  version: 1;
+  members: MemberRecord[];
+  channels: ChannelRecord[];
+}
+
+/** Store options plus the §createRun clock pattern (`now`, Date or ISO string). */
+export interface MembersOptions extends StoreOptions {
+  now?: Date | string;
+}
+
+export interface AddMemberInput {
+  name: string;
+  role?: string;
+  parentMember?: string | null;
+  model?: MemberModelRef | null;
+  /** Partial/mode-only accepted in 3A; Tier 3B fills the workspace fields. */
+  workspace?: Partial<MemberWorkspace>;
+  channels?: readonly string[];
+  mentionsOnly?: boolean;
+  createdSeq?: number;
+  sessionID?: string | null;
+  agent?: string | null;
+  quotaRemaining?: number;
+}
+
+export type UpdateMemberPatch = Partial<
+  Pick<
+    MemberRecord,
+    | "state"
+    | "model"
+    | "channels"
+    | "mentionsOnly"
+    | "lastReadSeq"
+    | "lastPostSeq"
+    | "parkedSinceSeq"
+    | "workspace"
+    | "quotaRemaining"
+  >
+>;
+
+export interface CreateChannelInput {
+  name: string;
+  topic?: string;
+  creator?: string;
+}
+
+const ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
+const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
+const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
+const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
+const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
+  "state",
+  "model",
+  "channels",
+  "mentionsOnly",
+  "lastReadSeq",
+  "lastPostSeq",
+  "parkedSinceSeq",
+  "workspace",
+  "quotaRemaining",
+]);
+
+function failInvalidMember(message: string): never {
+  return fail("invalid_member", message);
+}
+
+function mainChannelRecord(): ChannelRecord {
+  return { name: "main", topic: "", creator: "coordinator", archived: false };
+}
+
+function emptyMembersFile(): MembersFile {
+  return { version: 1, members: [], channels: [mainChannelRecord()] };
+}
+
+/**
+ * The trusted coordinator registry record, written by createRun at
+ * initialization (internal helper — the public addMember path refuses the
+ * reserved name forever). Stall detection (detectStall/monitor_wait)
+ * consumes this record's state/receipts so the actual coordinator is a
+ * watcher like any other member: `waiting` until it posts (board_post
+ * receipt flips it to `working`) or parks in board_wait. It never binds a
+ * host session (sessionID stays null; the plugin skips first-touch
+ * binding for it), and `swarm_kill` refuses it.
+ */
+function coordinatorMemberRecord(createdAt: string): MemberRecord {
+  return {
+    name: "coordinator",
+    role: "coordinator",
+    parentMember: null,
+    state: "waiting",
+    sessionID: null,
+    agent: null,
+    model: null,
+    workspace: { mode: "inherit" },
+    channels: [],
+    mentionsOnly: true,
+    createdSeq: 0,
+    lastReadSeq: 0,
+    lastPostSeq: null,
+    parkedSinceSeq: null,
+    createdAt,
+    updatedAt: createdAt,
+  };
+}
+
+function initialMembersFile(createdAt: string): MembersFile {
+  return { version: 1, members: [coordinatorMemberRecord(createdAt)], channels: [mainChannelRecord()] };
+}
+
+function membersFilePath(dir: string): string {
+  return join(dir, "members.json");
+}
+
+function requireRegistryMemberName(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || !MEMBER_PATTERN.test(raw)) {
+    return failInvalidMember(`${what} is not a valid member name: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireRegistryChannelName(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || !CHANNEL_PATTERN.test(raw)) {
+    return failInvalidMember(`${what} is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireNonNegativeInt(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    return failInvalidMember(`${what} must be a non-negative integer: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireNullableSeq(raw: unknown, what: string): number | null {
+  if (raw === null) return null;
+  return requireNonNegativeInt(raw, what);
+}
+
+function requireRegistryString(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return failInvalidMember(`${what} must be a non-empty string`);
+  }
+  return raw;
+}
+
+function parseModelRef(raw: unknown, what: string): MemberModelRef | null {
+  if (raw === null) return null;
+  if (!isRecord(raw)) return failInvalidMember(`${what} must be an object or null`);
+  const id = requireRegistryString(raw["id"], `${what}.id`);
+  const providerID = requireRegistryString(raw["providerID"], `${what}.providerID`);
+  const out: MemberModelRef = { id, providerID };
+  const variant = raw["variant"];
+  if (variant !== undefined) {
+    out.variant = requireRegistryString(variant, `${what}.variant`);
+  }
+  return out;
+}
+
+function parseWorkspacePresentFields(
+  raw: Record<string, unknown>,
+  what: string,
+): Partial<MemberWorkspace> {
+  const out: Partial<MemberWorkspace> = {};
+  if (raw["mode"] !== undefined) {
+    out.mode = requireEnum<WorkspaceMode>("invalid_member", raw["mode"], WORKSPACE_MODES, `${what}.mode`);
+  }
+  if (raw["path"] !== undefined) out.path = requireRegistryString(raw["path"], `${what}.path`);
+  if (raw["branch"] !== undefined) out.branch = requireRegistryString(raw["branch"], `${what}.branch`);
+  if (raw["baseHead"] !== undefined) out.baseHead = requireRegistryString(raw["baseHead"], `${what}.baseHead`);
+  if (raw["dirtyAtAdd"] !== undefined) {
+    if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
+    out.dirtyAtAdd = raw["dirtyAtAdd"];
+  }
+  if (raw["commitsAhead"] !== undefined) {
+    out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
+  }
+  if (raw["landed"] !== undefined) {
+    if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
+    out.landed = raw["landed"];
+  }
+  if (raw["rootDir"] !== undefined) out.rootDir = requireRegistryString(raw["rootDir"], `${what}.rootDir`);
+  return out;
+}
+
+function parseWorkspaceInput(raw: unknown): MemberWorkspace {
+  if (raw === undefined) return { mode: "inherit" };
+  if (!isRecord(raw)) return failInvalidMember("workspace must be an object");
+  return { mode: "inherit", ...parseWorkspacePresentFields(raw, "workspace") };
+}
+
+function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
+  if (!isRecord(raw)) return failInvalidMember(`${what} must be an object`);
+  const fields = parseWorkspacePresentFields(raw, what);
+  if (fields.mode === undefined) return failInvalidMember(`${what}.mode is required`);
+  return fields as MemberWorkspace;
+}
+
+function parseChannelList(raw: unknown, what: string): string[] {
+  if (!Array.isArray(raw)) return failInvalidMember(`${what} must be an array of channel names`);
+  const out: string[] = [];
+  for (const entry of raw) {
+    const name = requireRegistryChannelName(entry, what);
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+function parseQuotaRemaining(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return failInvalidMember(`${what} must be a finite number >= 0: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function cloneMember(member: MemberRecord): MemberRecord {
+  return {
+    ...member,
+    model: member.model === null ? null : { ...member.model },
+    workspace: { ...member.workspace },
+    channels: [...member.channels],
+  };
+}
+
+function parseStoredMember(raw: unknown, index: number, path: string): MemberRecord {
+  const what = `members[${index}] in ${path}`;
+  if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
+  const name = requireRegistryMemberName(raw["name"], `${what}.name`);
+  const roleRaw = raw["role"];
+  // Trusted coordinator record (createRun registers it internally; see
+  // coordinatorMemberRecord): the reserved name parses ONLY as the exact
+  // coordinator/role-coordinator pair. Public addMember still refuses the
+  // reserved names forever (validateAddMemberInput).
+  const trustedCoordinator = name === "coordinator" && roleRaw === "coordinator";
+  if (RESERVED_MEMBER_NAMES.has(name) && !trustedCoordinator) {
+    return failInvalidMember(`${what}.name "${name}" is reserved`);
+  }
+  if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
+    return failInvalidMember(`${what}.role is not a valid role: ${boundedEcho(roleRaw)}`);
+  }
+  const parentRaw = raw["parentMember"];
+  const parentMember =
+    parentRaw === null ? null : requireRegistryMemberName(parentRaw, `${what}.parentMember`);
+  const state = requireEnum<MemberState>("invalid_member", raw["state"], MEMBER_STATES, `${what}.state`);
+  const sessionRaw = raw["sessionID"];
+  const sessionID = sessionRaw === null ? null : requireRegistryString(sessionRaw, `${what}.sessionID`);
+  const agentRaw = raw["agent"];
+  const agent = agentRaw === null ? null : requireRegistryString(agentRaw, `${what}.agent`);
+  const model = parseModelRef(raw["model"], `${what}.model`);
+  const workspace = parseStoredWorkspace(raw["workspace"], `${what}.workspace`);
+  const channels = parseChannelList(raw["channels"], `${what}.channels`);
+  if (typeof raw["mentionsOnly"] !== "boolean") {
+    return failInvalidMember(`${what}.mentionsOnly must be a boolean`);
+  }
+  const member: MemberRecord = {
+    name,
+    role: roleRaw,
+    parentMember,
+    state,
+    sessionID,
+    agent,
+    model,
+    workspace,
+    channels,
+    mentionsOnly: raw["mentionsOnly"],
+    createdSeq: requireNonNegativeInt(raw["createdSeq"], `${what}.createdSeq`),
+    lastReadSeq: requireNonNegativeInt(raw["lastReadSeq"], `${what}.lastReadSeq`),
+    lastPostSeq: requireNullableSeq(raw["lastPostSeq"], `${what}.lastPostSeq`),
+    parkedSinceSeq: requireNullableSeq(raw["parkedSinceSeq"], `${what}.parkedSinceSeq`),
+    createdAt: requireRegistryString(raw["createdAt"], `${what}.createdAt`),
+    updatedAt: requireRegistryString(raw["updatedAt"], `${what}.updatedAt`),
+  };
+  if (raw["quotaRemaining"] !== undefined) {
+    member.quotaRemaining = parseQuotaRemaining(raw["quotaRemaining"], `${what}.quotaRemaining`);
+  }
+  if (raw["killedAt"] !== undefined) {
+    member.killedAt = requireRegistryString(raw["killedAt"], `${what}.killedAt`);
+  }
+  return member;
+}
+
+function parseStoredChannel(raw: unknown, index: number, path: string): ChannelRecord {
+  const what = `channels[${index}] in ${path}`;
+  if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
+  const name = requireRegistryChannelName(raw["name"], `${what}.name`);
+  if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
+  if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
+  return { name, topic: raw["topic"], creator, archived: raw["archived"] };
+}
+
+function parseMembersFile(raw: unknown, path: string): MembersFile {
+  if (!isRecord(raw)) return failInvalidMember(`members.json in ${path} is not an object`);
+  if (raw["version"] !== 1) {
+    return failInvalidMember(`members.json version must be 1 in ${path}: ${boundedEcho(raw["version"])}`);
+  }
+  if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
+  if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
+  const seenMembers = new Set<string>();
+  for (const member of members) {
+    if (seenMembers.has(member.name)) {
+      return failInvalidMember(`members.json contains duplicate member "${member.name}" in ${path}`);
+    }
+    seenMembers.add(member.name);
+  }
+  const channels = raw["channels"].map((entry, index) => parseStoredChannel(entry, index, path));
+  const seenChannels = new Set<string>();
+  for (const channel of channels) {
+    if (seenChannels.has(channel.name)) {
+      return failInvalidMember(`members.json contains duplicate channel "${channel.name}" in ${path}`);
+    }
+    seenChannels.add(channel.name);
+  }
+  return { version: 1, members, channels };
+}
+
+/** Unlocked load: missing file = empty registry; corrupt file fails closed. Caller holds containment (and the lock, for writers). */
+function loadMembersUnlocked(dir: string): MembersFile {
+  const path = membersFilePath(dir);
+  let content: string;
+  try {
+    content = readTextNoFollow(path);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return emptyMembersFile();
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    // No parser detail (#174): V8 JSON errors quote a snippet of the input.
+    fail("invalid_json", `invalid JSON in ${path}`);
+  }
+  return parseMembersFile(raw, path);
+}
+
+/**
+ * Locked load-modify-write: acquire the board lock, run the unlocked
+ * mutator, write atomically iff it reports a change, always release.
+ * Mutators must not call exported mutating members ops (deadlock).
+ */
+function mutateMembers<T>(
+  dir: string,
+  mutator: (registry: MembersFile) => { value: T; changed: boolean },
+): T {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    const registry = loadMembersUnlocked(dir);
+    const outcome = mutator(registry);
+    if (outcome.changed) {
+      assertBoardLockOwned(lock, lockPath);
+      writeJsonAtomic(membersFilePath(dir), registry);
+    }
+    return outcome.value;
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+function findMemberIndex(registry: MembersFile, rawName: unknown): number {
+  if (typeof rawName !== "string") return failInvalidMember("member must be a non-empty string");
+  const key = normalizeWakeIdentity(rawName);
+  if (key === "") return failInvalidMember("member must be a non-empty string");
+  return registry.members.findIndex((member) => member.name === key);
+}
+
+function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
+  const index = findMemberIndex(registry, rawName);
+  if (index < 0) return failInvalidMember(`unknown member: ${boundedEcho(rawName)}`);
+  return index;
+}
+
+/**
+ * Registry wake derivation: a found member contributes its `mentionsOnly`
+ * and `unique(["main", ...channels])` (stored channels are explicit only;
+ * "main" is implicit, never required in the stored list). A missing file
+ * or absent member yields the legacy defaults with `lastReadSeq` 0 — loud
+ * compat for pre-registry members; Tier 3C binding registers before use.
+ */
+function registryWakeFor(
+  registry: MembersFile,
+  memberRaw: string,
+): { mentionsOnly: boolean; subscribedChannels: string[]; lastReadSeq: number } {
+  const key = normalizeWakeIdentity(memberRaw);
+  const member = registry.members.find((entry) => entry.name === key);
+  if (member === undefined) {
+    return { mentionsOnly: true, subscribedChannels: ["main"], lastReadSeq: 0 };
+  }
+  const subscribedChannels = ["main", ...member.channels.filter((channel) => channel !== "main")];
+  return {
+    mentionsOnly: member.mentionsOnly,
+    subscribedChannels,
+    lastReadSeq: member.lastReadSeq,
+  };
+}
+
+/**
+ * Load and validate `members.json` from a contained run dir. A missing
+ * file loads as the empty registry `{version:1, members:[], channels:[main]}`
+ * (legacy compat); corrupt JSON fails `invalid_json`, wrong shape/version
+ * or invalid records fail `invalid_member` — never a silent empty.
+ */
+export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
+  const dir = assertContainedRunDir(runDir, options);
+  return loadMembersUnlocked(dir);
+}
+
+/** Members in file (insertion) order. */
+export function listMembers(runDir: string, options?: MembersOptions): MemberRecord[] {
+  return loadMembers(runDir, options).members.map(cloneMember);
+}
+
+/** One member by name (normalized lookup); absent fails `invalid_member`. */
+export function getMember(runDir: string, name: string, options?: MembersOptions): MemberRecord {
+  const registry = loadMembers(runDir, options);
+  return cloneMember(registry.members[requireMemberIndex(registry, name)] as MemberRecord);
+}
+
+/** The member bound to `sessionID` (live binding preferred), else null. */
+export function memberBySession(
+  runDir: string,
+  sessionID: string,
+  options?: MembersOptions,
+): MemberRecord | null {
+  if (typeof sessionID !== "string" || sessionID.trim() === "") return null;
+  const registry = loadMembers(runDir, options);
+  const live = registry.members.find((member) => member.sessionID === sessionID && member.state !== "killed");
+  const found = live ?? registry.members.find((member) => member.sessionID === sessionID);
+  return found === undefined ? null : cloneMember(found);
+}
+
+interface ValidatedAddMemberInput {
+  name: string;
+  role: string;
+  parentMember: string | null;
+  model: MemberModelRef | null;
+  workspace: MemberWorkspace;
+  channels: string[];
+  mentionsOnly: boolean;
+  createdSeq: number;
+  sessionID: string | null;
+  agent: string | null;
+  quotaRemaining?: number;
+}
+
+function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return failInvalidMember("member input must be an object");
+  }
+  const name = requireRegistryMemberName(input.name, "member name");
+  if (RESERVED_MEMBER_NAMES.has(name)) {
+    return failInvalidMember(`member name "${name}" is reserved`);
+  }
+  let role = "worker";
+  if (input.role !== undefined) {
+    if (typeof input.role !== "string" || !ROLE_PATTERN.test(input.role)) {
+      return failInvalidMember(`member role is not valid: ${boundedEcho(input.role)}`);
+    }
+    role = input.role;
+  }
+  const parentMember =
+    input.parentMember === undefined || input.parentMember === null
+      ? null
+      : requireRegistryMemberName(input.parentMember, "parentMember");
+  const sessionID =
+    input.sessionID === undefined || input.sessionID === null
+      ? null
+      : requireRegistryString(input.sessionID, "sessionID");
+  const agent =
+    input.agent === undefined || input.agent === null ? null : requireRegistryString(input.agent, "agent");
+  const validated: ValidatedAddMemberInput = {
+    name,
+    role,
+    parentMember,
+    model: input.model === undefined ? null : parseModelRef(input.model, "model"),
+    workspace: parseWorkspaceInput(input.workspace),
+    channels: input.channels === undefined ? [] : parseChannelList(input.channels, "channels"),
+    mentionsOnly: (() => {
+      if (input.mentionsOnly === undefined) return true;
+      if (typeof input.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
+      return input.mentionsOnly;
+    })(),
+    createdSeq: input.createdSeq === undefined ? 0 : requireNonNegativeInt(input.createdSeq, "createdSeq"),
+    sessionID,
+    agent,
+  };
+  if (input.quotaRemaining !== undefined) {
+    validated.quotaRemaining = parseQuotaRemaining(input.quotaRemaining, "quotaRemaining");
+  }
+  return validated;
+}
+
+/**
+ * Add a member. Initial state is `"waiting"` (design §3.1 leaves it open;
+ * agy members start waiting for their brief). Duplicate live names and
+ * previously-killed names (tombstones are retained) are refused. Reserved
+ * names `"all"`/`"coordinator"` are refused forever. Stored `channels`
+ * are explicit subscriptions only — `"main"` is implicit at wake time.
+ */
+export function addMember(
+  runDir: string,
+  input: AddMemberInput,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateAddMemberInput(input);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const existing = registry.members.find((member) => member.name === validated.name);
+    if (existing !== undefined) {
+      if (existing.state === "killed") {
+        return failInvalidMember(`previously-killed member name cannot be reused: ${validated.name}`);
+      }
+      return failInvalidMember(`member already exists: ${validated.name}`);
+    }
+    if (
+      validated.sessionID !== null &&
+      registry.members.some((member) => member.sessionID === validated.sessionID && member.state !== "killed")
+    ) {
+      return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
+    }
+    const record: MemberRecord = {
+      name: validated.name,
+      role: validated.role,
+      parentMember: validated.parentMember,
+      state: "waiting",
+      sessionID: validated.sessionID,
+      agent: validated.agent,
+      model: validated.model,
+      workspace: validated.workspace,
+      channels: validated.channels,
+      mentionsOnly: validated.mentionsOnly,
+      createdSeq: validated.createdSeq,
+      lastReadSeq: 0,
+      lastPostSeq: null,
+      parkedSinceSeq: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (validated.quotaRemaining !== undefined) record.quotaRemaining = validated.quotaRemaining;
+    registry.members.push(record);
+    return { value: cloneMember(record), changed: true };
+  });
+}
+
+/**
+ * Bind a member to a host session (first-touch or coordinator-declared).
+ * Idempotent for the same sessionID; a live member bound to a different
+ * sessionID refuses rebind, as does a killed member.
+ */
+export function bindMemberSession(
+  runDir: string,
+  name: string,
+  sessionID: string,
+  agent?: string | null,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const boundSessionID = requireRegistryString(sessionID, "sessionID");
+  let boundAgent: string | null | undefined;
+  if (agent !== undefined) {
+    boundAgent = agent === null ? null : requireRegistryString(agent, "agent");
+  }
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") {
+      return failInvalidMember(`cannot bind a killed member: ${member.name}`);
+    }
+    if (member.sessionID !== null && member.sessionID !== boundSessionID) {
+      return failInvalidMember(`member ${member.name} is already bound to a different session`);
+    }
+    if (
+      member.sessionID === null &&
+      registry.members.some(
+        (other) =>
+          other.name !== member.name && other.sessionID === boundSessionID && other.state !== "killed",
+      )
+    ) {
+      return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
+    }
+    if (member.sessionID === boundSessionID && (boundAgent === undefined || boundAgent === member.agent)) {
+      return { value: cloneMember(member), changed: false };
+    }
+    member.sessionID = boundSessionID;
+    if (boundAgent !== undefined) member.agent = boundAgent;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+interface ValidatedMemberPatch {
+  state?: MemberState;
+  model?: MemberModelRef | null;
+  channels?: string[];
+  mentionsOnly?: boolean;
+  lastReadSeq?: number;
+  lastPostSeq?: number | null;
+  parkedSinceSeq?: number | null;
+  workspace?: Partial<MemberWorkspace>;
+  quotaRemaining?: number;
+  clearQuota?: boolean;
+}
+
+function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
+  if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
+    return failInvalidMember("member patch must be an object");
+  }
+  for (const key of Object.keys(patch)) {
+    if (!UPDATE_MEMBER_FIELDS.has(key)) {
+      return failInvalidMember(`unknown member patch field: ${boundedEcho(key)}`);
+    }
+  }
+  const out: ValidatedMemberPatch = {};
+  if (patch.state !== undefined) {
+    out.state = requireEnum<MemberState>("invalid_member", patch.state, MEMBER_STATES, "state");
+  }
+  if (patch.model !== undefined) out.model = parseModelRef(patch.model, "model");
+  if (patch.channels !== undefined) out.channels = parseChannelList(patch.channels, "channels");
+  if (patch.mentionsOnly !== undefined) {
+    if (typeof patch.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
+    out.mentionsOnly = patch.mentionsOnly;
+  }
+  if (patch.lastReadSeq !== undefined) {
+    out.lastReadSeq = requireNonNegativeInt(patch.lastReadSeq, "lastReadSeq");
+  }
+  if (patch.lastPostSeq !== undefined) out.lastPostSeq = requireNullableSeq(patch.lastPostSeq, "lastPostSeq");
+  if (patch.parkedSinceSeq !== undefined) {
+    out.parkedSinceSeq = requireNullableSeq(patch.parkedSinceSeq, "parkedSinceSeq");
+  }
+  if (patch.workspace !== undefined) {
+    if (!isRecord(patch.workspace)) return failInvalidMember("workspace must be an object");
+    out.workspace = parseWorkspacePresentFields(patch.workspace, "workspace");
+  }
+  if (hasKey(patch, "quotaRemaining")) {
+    if (patch.quotaRemaining === undefined) out.clearQuota = true;
+    else out.quotaRemaining = parseQuotaRemaining(patch.quotaRemaining, "quotaRemaining");
+  }
+  return out;
+}
+
+/**
+ * Whitelisted member patch (state/model/channels/mentionsOnly/receipt
+ * seqs/workspace/quotaRemaining; workspace merges present fields). Every
+ * value is validated fail-closed; unknown fields are refused. Killed
+ * members refuse patches (an empty patch is a no-op read, returned as-is).
+ */
+export function updateMember(
+  runDir: string,
+  name: string,
+  patch: UpdateMemberPatch,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateMemberPatch(patch);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    const hasChanges =
+      validated.state !== undefined ||
+      validated.model !== undefined ||
+      validated.channels !== undefined ||
+      validated.mentionsOnly !== undefined ||
+      validated.lastReadSeq !== undefined ||
+      validated.lastPostSeq !== undefined ||
+      validated.parkedSinceSeq !== undefined ||
+      (validated.workspace !== undefined && Object.keys(validated.workspace).length > 0) ||
+      validated.quotaRemaining !== undefined ||
+      validated.clearQuota === true;
+    if (!hasChanges) return { value: cloneMember(member), changed: false };
+    if (member.state === "killed") {
+      return failInvalidMember(`cannot update a killed member: ${member.name}`);
+    }
+    if (validated.state !== undefined) member.state = validated.state;
+    if (validated.model !== undefined) member.model = validated.model;
+    if (validated.channels !== undefined) member.channels = validated.channels;
+    if (validated.mentionsOnly !== undefined) member.mentionsOnly = validated.mentionsOnly;
+    if (validated.lastReadSeq !== undefined) member.lastReadSeq = validated.lastReadSeq;
+    if (validated.lastPostSeq !== undefined) member.lastPostSeq = validated.lastPostSeq;
+    if (validated.parkedSinceSeq !== undefined) member.parkedSinceSeq = validated.parkedSinceSeq;
+    if (validated.workspace !== undefined) {
+      member.workspace = { ...member.workspace, ...validated.workspace };
+    }
+    if (validated.clearQuota === true) delete member.quotaRemaining;
+    if (validated.quotaRemaining !== undefined) member.quotaRemaining = validated.quotaRemaining;
+    if (member.state === "killed" && member.killedAt === undefined) member.killedAt = now;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Record a kill: `state="killed"` + `killedAt`. Idempotent — a repeat kill
+ * returns the record with its original `killedAt`. Who may kill whom is
+ * plugin/Tier-3D1 authority; core records `parentMember` and does not
+ * enforce it here.
+ */
+export function markMemberKilled(
+  runDir: string,
+  name: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return { value: cloneMember(member), changed: false };
+    member.state = "killed";
+    member.killedAt = now;
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/** Create a channel; `"main"` (always pre-created) and duplicates refuse. */
+export function createChannel(
+  runDir: string,
+  input: CreateChannelInput,
+  options?: MembersOptions,
+): ChannelRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return failInvalidMember("channel input must be an object");
+  }
+  const name = requireRegistryChannelName(input.name, "channel name");
+  const topic = input.topic === undefined ? "" : (() => {
+    if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    return input.topic;
+  })();
+  const creator =
+    input.creator === undefined ? "coordinator" : requireRegistryChannelName(input.creator, "channel creator");
+  return mutateMembers(dir, (registry) => {
+    if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
+      return failInvalidMember(`channel already exists: ${name}`);
+    }
+    const record: ChannelRecord = { name, topic, creator, archived: false };
+    registry.channels.push(record);
+    return { value: { ...record }, changed: true };
+  });
+}
+
+/** Archive a channel; `"main"` refuses, unknown channels refuse. Repeat archive is a no-op. */
+export function archiveChannel(runDir: string, name: string, options?: MembersOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(name, "channel name");
+  mutateMembers(dir, (registry) => {
+    if (channelName === "main") return failInvalidMember("cannot archive the main channel");
+    const channel = registry.channels.find((entry) => entry.name === channelName);
+    if (channel === undefined) return failInvalidMember(`unknown channel: ${channelName}`);
+    if (channel.archived) return { value: undefined, changed: false };
+    channel.archived = true;
+    return { value: undefined, changed: true };
+  });
+}
+
+/**
+ * Subscribe a member to a channel (explicit stored list). The channel must
+ * exist in the registry — `"main"` is always acceptable and records an
+ * explicit `"main"` subscription. Archived channels refuse; repeat
+ * subscribe is a no-op.
+ */
+export function subscribeMember(
+  runDir: string,
+  name: string,
+  channel: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(channel, "channel name");
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return failInvalidMember(`cannot subscribe a killed member: ${member.name}`);
+    if (channelName !== "main") {
+      const record = registry.channels.find((entry) => entry.name === channelName);
+      if (record === undefined) return failInvalidMember(`unknown channel: ${channelName}`);
+      if (record.archived) return failInvalidMember(`channel is archived: ${channelName}`);
+    }
+    if (member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    member.channels.push(channelName);
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Unsubscribe a member from a channel. `"main"` refuses (it is implicit
+ * and always present at wake time); unknown members/channels refuse.
+ * Unsubscribing a channel the member is not subscribed to is a no-op.
+ */
+export function unsubscribeMember(
+  runDir: string,
+  name: string,
+  channel: string,
+  options?: MembersOptions,
+): MemberRecord {
+  const dir = assertContainedRunDir(runDir, options);
+  const channelName = requireRegistryChannelName(channel, "channel name");
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.state === "killed") return failInvalidMember(`cannot unsubscribe a killed member: ${member.name}`);
+    if (channelName === "main") {
+      return failInvalidMember("cannot unsubscribe from the main channel: main is always implicit");
+    }
+    const known = registry.channels.some((entry) => entry.name === channelName);
+    if (!known && !member.channels.includes(channelName)) {
+      return failInvalidMember(`unknown channel: ${channelName}`);
+    }
+    if (!member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    member.channels = member.channels.filter((entry) => entry !== channelName);
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Undelivered wake set for a member (#184 receipts): messages waking the
+ * member (registry-derived wake options) with `seq > member.lastReadSeq`.
+ * Missing members.json or an absent member uses legacy defaults
+ * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); corrupt
+ * members.json fails closed.
+ */
+export function undeliveredFor(
+  runDir: string,
+  name: string,
+  options?: MembersOptions,
+): BoardMessage[] {
+  requireWakeMember(name);
+  const dir = assertContainedRunDir(runDir, options);
+  const registry = loadMembersUnlocked(dir);
+  const derived = registryWakeFor(registry, name);
+  const all = readBoard(dir, 0, options);
+  return messagesFor(name, all, derived.lastReadSeq, undefined, {
+    mentionsOnly: derived.mentionsOnly,
+    subscribedChannels: derived.subscribedChannels,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Member workspaces (Tier 3B, §3.2): inherit/share/branch + landed tracking
+// ---------------------------------------------------------------------------
+//
+// Mechanism is argv git only (design §Q4b/R3: `ctx.worktree.remove` shape is
+// unproven, so the proven `git worktree remove` argv path is binding; the
+// plugin's `ctx.session.create({location})` distinct-dir binding (R2) and
+// projectID stability (R9) belong to Tier 3C/3D1, not to this core layer).
+// Workspace root inside the project: `<project>/.teamwork-workspaces/
+// <runId>/<member>/` (R8 integrator decision). The root is git-excluded via
+// `<gitCommonDir>/info/exclude` — never a tracked `.gitignore` edit — and
+// that exclusion is HYGIENE ONLY (untracked-noise suppression): a failed
+// exclude write must NOT fail workspace creation (integrator decision), so
+// {@link ensureWorkspaceExclude} reports success boolean and callers ignore
+// it. Isolation correctness never depends on the exclude entry.
+//
+// Git failures fail closed as RunError("io", bounded message) with NO
+// member-record update. When a git op partially created the workspace dir,
+// a best-effort contained cleanup (worktree remove/prune, then a contained
+// rm verified against the exact expected parent+basename) runs before the
+// error propagates; a pre-existing wsDir is never cleanup-deleted.
+
+/** Options for the workspace operations (store options plus the `now` clock). */
+export type WorkspaceOptions = MembersOptions;
+
+const WORKSPACE_EXCLUDE_LINE = ".teamwork-workspaces/";
+
+function failGitIo(action: string, result: GitRunResult): never {
+  const detail =
+    result.spawnErrorCode === "ENOENT"
+      ? "git binary not found (ENOENT)"
+      : result.spawnErrorCode === "ETIMEDOUT"
+        ? "git timed out"
+        : result.spawnErrorCode !== undefined
+          ? `git spawn failed (${result.spawnErrorCode})`
+          : result.signal !== null
+            ? `git terminated by signal ${result.signal}`
+            : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+  return fail("io", `${action}: ${detail}`);
+}
+
+function gitOk(result: GitRunResult): boolean {
+  return result.spawnErrorCode === undefined && result.signal === null && result.status === 0;
+}
+
+/**
+ * Best-effort `.teamwork-workspaces/` entry in `<gitCommonDir>/info/exclude`
+ * (integrator decision: exclude via info/exclude, NOT tracked .gitignore
+ * edits). Idempotent; symlinked info dir/exclude file are refused rather
+ * than followed; the append itself is `O_NOFOLLOW`. Returns whether the
+ * entry is in place — callers must not fail workspace creation on `false`
+ * (see the section header: hygiene, not correctness).
+ */
+function ensureWorkspaceExclude(canonicalProject: string): boolean {
+  try {
+    const common = gitCommonDirFor(canonicalProject);
+    if (common === null) return false;
+    const infoDir = join(common, "info");
+    let infoStats;
+    try {
+      infoStats = lstatSync(infoDir);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") return false;
+      mkdirSync(infoDir, { recursive: true });
+      infoStats = lstatSync(infoDir);
+    }
+    if (infoStats.isSymbolicLink() || !infoStats.isDirectory()) return false;
+    const excludePath = join(infoDir, "exclude");
+    let content = "";
+    try {
+      content = readTextNoFollow(excludePath);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        content = "";
+      } else {
+        return false;
+      }
+    }
+    if (content.split("\n").some((line) => line.trim() === WORKSPACE_EXCLUDE_LINE)) return true;
+    const prefix = content === "" || content.endsWith("\n") ? "" : "\n";
+    const fd = openSync(
+      excludePath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    try {
+      writeAllSync(fd, Buffer.from(`${prefix}${WORKSPACE_EXCLUDE_LINE}\n`, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch {
+    // Hygiene-only failure (see section header): never fail creation on it.
+    return false;
+  }
+}
+
+function chmodDirBestEffort(dir: string): boolean {
+  try {
+    chmodSync(dir, DIR_MODE);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Contained removal of a workspace dir: the lexical parent must be exactly
+ * `expectedParent` and the basename exactly `memberName` before anything is
+ * deleted; a symlink top component is unlinked, never followed into its
+ * target. Returns false (deleting nothing) on any mismatch/failure.
+ */
+function removeWorkspaceDirIfContained(
+  wsDir: string,
+  expectedParent: string,
+  memberName: string,
+): boolean {
+  try {
+    const resolved = resolve(wsDir);
+    if (dirname(resolved) !== expectedParent || basename(resolved) !== memberName) return false;
+    let stats;
+    try {
+      stats = lstatSync(resolved);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return true;
+      return false;
+    }
+    if (stats.isSymbolicLink()) {
+      rmSync(resolved, { force: true });
+      return true;
+    }
+    const canonical = canonicalIfExists(resolved);
+    if (dirname(canonical) !== expectedParent || basename(canonical) !== memberName) return false;
+    rmSync(resolved, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Best-effort cleanup of a wsDir a failed git op partially created (only
+ * when the dir did not exist before the op). The original git failure is
+ * what propagates; cleanup success/failure never masks it.
+ */
+function cleanupPartialWorkspace(
+  canonicalProject: string,
+  wsDir: string,
+  expectedParent: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  existedBefore: boolean,
+  createdBranch: string | null,
+): boolean {
+  if (existedBefore) return false;
+  try {
+    if (mode === "share") {
+      runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
+      removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+      runGit(["-C", canonicalProject, "worktree", "prune"]);
+      // A branch THIS attempt created (`worktree add -b`) survives the
+      // worktree removal; delete it so a same-name retry can succeed.
+      // A pre-existing branch is never touched (createdBranch stays null).
+      if (createdBranch !== null) {
+        runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+      }
+      return true;
+    }
+    return removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `refs/heads/<branch>` already resolves in the project repo (pre-attempt probe for D9 ownership). */
+function gitBranchExists(canonicalProject: string, branch: string): boolean {
+  return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
+}
+
+function runIdFromRunDir(dir: string): string {
+  const runId = parseRunDirSegments(dir).at(-1);
+  if (runId === undefined) {
+    return fail("containment", `runDir has no runId segment: ${boundedEcho(dir)}`);
+  }
+  return runId;
+}
+
+/**
+ * Verify a stored workspace path against the exact
+ * `<project>/.teamwork-workspaces/<runId>/<member>` shape (segment-exact
+ * after canonicalization). Refreshed/removed workspaces must satisfy this
+ * before any git op or deletion runs against the path — a tampered
+ * `members.json` path outside the root fails `invalid_member`.
+ */
+function storedWorkspacePath(member: MemberRecord, runId: string): string {
+  const stored = member.workspace.path;
+  if (stored === undefined) {
+    return failInvalidMember(`member ${member.name} has no workspace path`);
+  }
+  if (!isAbsolute(stored)) {
+    return failInvalidMember(
+      `member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`,
+    );
+  }
+  const canonical = canonicalIfExists(stored);
+  const parts = canonical.split(sep).filter((part) => part !== "");
+  if (parts.at(-1) !== member.name || parts.at(-2) !== runId || parts.at(-3) !== ".teamwork-workspaces") {
+    return failInvalidMember(
+      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  return canonical;
+}
+
+function porcelainDirty(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "status", "--porcelain"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.trim() !== "";
+}
+
+function gitHeadSha(cwd: string, action: string): string {
+  const result = runGit(["-C", cwd, "rev-parse", "HEAD"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  const sha = gitFirstLine(result).toLowerCase();
+  if (!GIT_SHA_PATTERN.test(sha)) {
+    return fail("io", `${action}: unexpected HEAD output: ${boundedEcho(gitFirstLine(result))}`);
+  }
+  return sha;
+}
+
+/**
+ * Replace a member's whole workspace record under the board lock. Used by
+ * removal to CLEAR fields (`{mode}` only): `updateMember`'s workspace
+ * patch merges present fields and cannot clear path/branch/etc., so
+ * removal needs this wholesale replacement. Unlike `updateMember` it also
+ * applies to killed members — post-kill workspace cleanup (Tier 3D1's
+ * kill protocol) must be able to clear the record of a tombstoned member.
+ */
+function replaceMemberWorkspace(
+  dir: string,
+  memberName: string,
+  workspace: MemberWorkspace,
+  options?: WorkspaceOptions,
+): MemberRecord {
+  const now = resolveCreatedAt(options);
+  return mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, memberName)] as MemberRecord;
+    member.workspace = { ...workspace };
+    member.updatedAt = now;
+    return { value: cloneMember(member), changed: true };
+  });
+}
+
+/**
+ * Create (or idempotently return) a member's workspace (§3.2):
+ * - `inherit`: no git; records `{mode, path: <canonical project>}`.
+ * - `share`: `git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD`
+ *   in the project; `baseHead` is the new worktree's HEAD and `dirtyAtAdd`
+ *   the project's porcelain state surveyed BEFORE the add.
+ * - `branch`: `git clone --shared <project> <wsDir>`, then
+ *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
+ *
+ * The member must exist and be live; `projectDir` is canonicalized with
+ * {@link canonicalProjectDir} semantics (missing dir fails `not_found`).
+ * Idempotence: a member already holding a workspace path returns it
+ * unchanged when mode+path match this request, and fails `invalid_member`
+ * otherwise. Git failures fail closed (`io`) with no record update and a
+ * best-effort cleanup of any partially created wsDir.
+ */
+export function createMemberWorkspace(
+  runDir: string,
+  projectDir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const runId = runIdFromRunDir(dir);
+  const member = getMember(dir, memberName, options);
+  if (typeof mode !== "string" || !(WORKSPACE_MODES as readonly string[]).includes(mode)) {
+    return failInvalidMember(`invalid workspace mode: ${boundedEcho(mode)}`);
+  }
+  if (member.state === "killed") {
+    return failInvalidMember(`cannot create a workspace for killed member: ${member.name}`);
+  }
+  const canonicalProject = canonicalProjectDir(projectDir);
+  const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  const expectedPath =
+    mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
+  const existingPath = member.workspace.path;
+  if (existingPath !== undefined) {
+    // Idempotent return also matches a workspace persisted under its
+    // owning checkout (rootDir) when this caller resolved a different
+    // linked checkout of the same repo.
+    const existingRoot =
+      member.workspace.rootDir !== undefined ? canonicalIfExists(member.workspace.rootDir) : canonicalProject;
+    const existingExpected =
+      mode === "inherit" ? existingRoot : join(existingRoot, ".teamwork-workspaces", runId, member.name);
+    if (member.workspace.mode === mode && (existingPath === expectedPath || existingPath === existingExpected)) {
+      return { ...member.workspace };
+    }
+    return failInvalidMember(
+      `member ${member.name} already has a workspace (mode ${member.workspace.mode}); refusing different mode/path`,
+    );
+  }
+  if (mode === "inherit") {
+    const updated = updateMember(
+      dir,
+      member.name,
+      { workspace: { mode, path: canonicalProject, rootDir: canonicalProject } },
+      options,
+    );
+    return { ...updated.workspace };
+  }
+
+  const wsDir = expectedPath;
+  // Containment re-verified before ANY git op: no symlinked component below
+  // the project, and the canonical wsDir is exactly the expected path.
+  assertNoSymlinkComponents(canonicalProject, wsDir);
+  if (canonicalIfExists(wsDir) !== wsDir) {
+    return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
+  }
+  // Hygiene exclude before the dirty survey so the workspace root itself
+  // never counts as project dirt. Non-fatal by integrator decision.
+  ensureWorkspaceExclude(canonicalProject);
+  const dirtyAtAdd = porcelainDirty(
+    canonicalProject,
+    `cannot survey project status before creating workspace for member ${member.name}`,
+  );
+  const existedBefore = pathExistsLstat(wsDir);
+  try {
+    assertNoSymlinkComponents(canonicalProject, wsRootParent);
+    mkdirSync(wsRootParent, { recursive: true, mode: DIR_MODE });
+    assertNoSymlinkComponents(canonicalProject, wsRootParent);
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot create workspace parent ${wsRootParent}: ${errorMessage(error)}`);
+  }
+  if (canonicalIfExists(wsDir) !== wsDir) {
+    return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
+  }
+
+  const branch = `teamwork/${runId}/${member.name}`;
+  // Branch ownership for failed-creation cleanup: only a branch this
+  // attempt created may be deleted. For share, probe existence before the
+  // `worktree add -b` so a failed add that nevertheless created the branch
+  // cleans up, while a pre-existing branch is always preserved.
+  let createdBranch: string | null = null;
+  if (mode === "share") {
+    const branchExistedBefore = gitBranchExists(canonicalProject, branch);
+    const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+    if (!gitOk(result)) {
+      cleanupPartialWorkspace(
+        canonicalProject,
+        wsDir,
+        wsRootParent,
+        member.name,
+        mode,
+        existedBefore,
+        branchExistedBefore ? null : branch,
+      );
+      return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+    }
+    createdBranch = branch;
+  } else {
+    const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
+    if (!gitOk(cloneResult)) {
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
+      return failGitIo(`cannot clone branch workspace for member ${member.name}`, cloneResult);
+    }
+    const checkoutResult = runGit(["-C", wsDir, "checkout", "-b", branch]);
+    if (!gitOk(checkoutResult)) {
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
+      return failGitIo(`cannot create branch workspace for member ${member.name}`, checkoutResult);
+    }
+    // Branch-mode cleanup needs no branch deletion: the branch lives only
+    // inside the clone, which the contained rm removes with the dir.
+  }
+
+  let baseHead: string;
+  try {
+    baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+  } catch (error) {
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+    throw error;
+  }
+  chmodDirBestEffort(wsDir);
+  // Hygiene exclude again after success (idempotent; still non-fatal).
+  ensureWorkspaceExclude(canonicalProject);
+  try {
+    const updated = updateMember(
+      dir,
+      member.name,
+      {
+        workspace: {
+          mode,
+          path: wsDir,
+          branch,
+          baseHead,
+          dirtyAtAdd,
+          commitsAhead: 0,
+          landed: false,
+          rootDir: canonicalProject,
+        },
+      },
+      options,
+    );
+    return { ...updated.workspace };
+  } catch (error) {
+    // The workspace exists on disk but must not half-register: clean it up
+    // best-effort and propagate the persistence failure unchanged.
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+    throw error;
+  }
+}
+
+/**
+ * Refresh a share/branch workspace's `commitsAhead` (§3.2):
+ * `git rev-list --count <baseHead>..HEAD` inside the workspace (an absent
+ * `baseHead` refreshes to 0; a recorded-but-unreachable baseHead fails
+ * `io`). Persists via `updateMember` and returns the workspace record.
+ * `inherit` returns the record unchanged. The stored path is shape-checked
+ * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
+ */
+export function refreshMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  if (member.workspace.mode === "inherit") return { ...member.workspace };
+  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir));
+  let commitsAhead = 0;
+  const baseHead = member.workspace.baseHead;
+  if (baseHead !== undefined) {
+    if (!GIT_SHA_PATTERN.test(baseHead)) {
+      return failInvalidMember(
+        `member ${member.name} workspace baseHead is not a git sha: ${boundedEcho(baseHead)}`,
+      );
+    }
+    const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+    if (!gitOk(result)) {
+      return failGitIo(`cannot refresh workspace for member ${member.name}`, result);
+    }
+    const text = gitFirstLine(result);
+    if (!/^[0-9]+$/.test(text)) {
+      return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
+    }
+    commitsAhead = Number(text);
+  }
+  const updated = updateMember(
+    dir,
+    member.name,
+    { workspace: { ...member.workspace, commitsAhead } },
+    options,
+  );
+  return { ...updated.workspace };
+}
+
+/**
+ * Land check (§3.2): refreshes `commitsAhead`, then
+ * `landed := (workspace.landed === true) || commitsAhead === 0`. Persists
+ * only the refreshed `commitsAhead` (never the landed flag — explicit
+ * landing is {@link markWorkspaceLanded}, asserted by the coordinator
+ * after cherry-pick/merge back).
+ */
+export function landMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): { landed: boolean; commitsAhead: number } {
+  const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  const commitsAhead = refreshed.commitsAhead ?? 0;
+  return { landed: refreshed.landed === true || commitsAhead === 0, commitsAhead };
+}
+
+/**
+ * Mark a workspace landed (coordinator asserts this after cherry-pick /
+ * merge back) and refresh `commitsAhead`. Returns the workspace record.
+ */
+export function markWorkspaceLanded(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  const updated = updateMember(
+    runDir,
+    memberName,
+    { workspace: { ...refreshed, landed: true } },
+    options,
+  );
+  return { ...updated.workspace };
+}
+
+/**
+ * Remove a member workspace (§3.2): `inherit` is a no-op success with NO
+ * record change. `share` runs `git worktree remove --force` (argv) plus a
+ * contained leftover rm and `worktree prune`; `branch` removes the clone
+ * dir with a contained recursive rm. The stored path is tamper-checked
+ * first: its canonical parent must equal the expected
+ * `<owner>/.teamwork-workspaces/<runId>` exactly (owner = the persisted
+ * `workspace.rootDir` when present, else `loadRun(runDir).projectDir`,
+ * canonicalized) and its basename must be the member name, else
+ * `invalid_member` and nothing is deleted. The record is cleared to
+ * `{mode}` only (wholesale replacement — see
+ * {@link replaceMemberWorkspace}) AFTER removal is verified (directory
+ * absent via lstat); on failure the path is retained and a coded `io`
+ * error propagates so cleanup can be retried.
+ */
+export function removeMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  if (member.workspace.mode === "inherit") return;
+  const stored = member.workspace.path;
+  if (stored === undefined) {
+    failInvalidMember(`member ${member.name} has no workspace path to remove`);
+  }
+  if (!isAbsolute(stored)) {
+    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
+  }
+  const runId = runIdFromRunDir(dir);
+  const handle = loadRun(dir, options);
+  // Owning checkout: the persisted rootDir when present (creation may have
+  // run under a linked checkout of the same repo), else the run.json root.
+  const canonicalProject =
+    member.workspace.rootDir !== undefined
+      ? canonicalProjectDir(member.workspace.rootDir)
+      : canonicalProjectDir(handle.projectDir);
+  const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  const canonicalStored = canonicalIfExists(stored);
+  if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
+    failInvalidMember(
+      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  assertNoSymlinkComponents(canonicalProject, canonicalStored);
+  // Verified removal: the stored path is cleared ONLY after the directory
+  // is confirmed absent and the removal legs succeeded. On failure the
+  // record keeps its path and a coded io error propagates, so the caller
+  // can retry cleanup instead of stranding the directory.
+  const existedBefore = pathExistsLstat(canonicalStored);
+  if (member.workspace.mode === "share") {
+    const removeResult = runGit(["-C", canonicalProject, "worktree", "remove", "--force", canonicalStored]);
+    const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    const pruneResult = runGit(["-C", canonicalProject, "worktree", "prune"]);
+    const absentAfter = !pathExistsLstat(canonicalStored);
+    if (!absentAfter || !containedRemoved) {
+      fail(
+        "io",
+        `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`,
+      );
+    }
+    if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
+      failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
+    }
+  } else {
+    const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    if (!containedRemoved || pathExistsLstat(canonicalStored)) {
+      fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
+    }
+  }
+  replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,8 +4112,6 @@ export interface Plan {
   [key: string]: unknown;
 }
 
-const VIEW_MAX_BYTES = 64 * 1024;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -1205,16 +4150,109 @@ function requireEnum<T extends string>(
   return value as T;
 }
 
-function serializeViewWithinLimit(view: unknown): void {
+/**
+ * Strict loss-free JSON-value check for artifact inputs (#162): rejects
+ * BigInt/circular/non-plain values and every value `JSON.stringify` would
+ * silently drop or rewrite (`undefined`, functions, symbols, non-finite
+ * numbers, sparse-array holes, symbol-keyed or non-index properties).
+ * Iterative (explicit stack + ancestor set), so deeply nested input cannot
+ * overflow the call stack, and shared non-circular references are accepted.
+ * Any raw throw (throwing getter/proxy) is converted to a coded RunError.
+ */
+function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void {
+  const notSerializable = (detail: string): never =>
+    fail(code, `${what} is not JSON-serializable: ${detail}`);
+  try {
+    const ancestors = new Set<object>();
+    const stack: Array<{ value: unknown; exit: boolean }> = [{ value, exit: false }];
+    while (stack.length > 0) {
+      const frame = stack.pop() as { value: unknown; exit: boolean };
+      if (frame.exit) {
+        ancestors.delete(frame.value as object);
+        continue;
+      }
+      const current = frame.value;
+      if (current === null || typeof current === "string" || typeof current === "boolean") continue;
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable("non-finite number");
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(`unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable("cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable("symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable("array with non-index properties");
+          }
+        }
+        ancestors.add(current);
+        stack.push({ value: current, exit: true });
+        for (let index = current.length - 1; index >= 0; index -= 1) {
+          stack.push({ value: current[index], exit: false });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        ancestors.add(obj);
+        stack.push({ value: current, exit: true });
+        for (const entryValue of Object.values(obj)) stack.push({ value: entryValue, exit: false });
+      }
+    }
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+}
+
+/**
+ * Serialize an artifact input under its byte cap (#153/#162). Runs the strict
+ * JSON-value check BEFORE any property reads in the shape validators, so
+ * non-object, BigInt, circular, and getter-throwing inputs fail closed with
+ * the artifact's RunError code instead of a raw TypeError. `exclusiveMax`
+ * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
+ * inclusive {@link MAX_PLAN_BYTES} maximum.
+ */
+function serializeJsonWithinLimit(
+  value: unknown,
+  code: RunErrorCode,
+  what: string,
+  maxBytes: number,
+  exclusiveMax: boolean,
+): void {
+  assertJsonValue(value, code, what);
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(view);
+    serialized = JSON.stringify(value);
   } catch (error) {
-    fail("invalid_view", `view is not JSON-serializable: ${errorMessage(error)}`);
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
-  if (serialized === undefined) fail("invalid_view", "view is not JSON-serializable");
-  if (byteLength(serialized) >= VIEW_MAX_BYTES) {
-    fail("invalid_view", `view must be <64KB (serialized ${byteLength(serialized)} bytes)`);
+  if (serialized === undefined) fail(code, `${what} is not JSON-serializable`);
+  const bytes = byteLength(serialized);
+  if (exclusiveMax ? bytes >= maxBytes : bytes > maxBytes) {
+    fail(
+      code,
+      exclusiveMax
+        ? `${what} must be <64KB (serialized ${bytes} bytes)`
+        : `${what} must be at most ${maxBytes} bytes (serialized ${bytes} bytes)`,
+    );
+  }
+}
+
+function serializeViewWithinLimit(view: unknown): void {
+  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true);
+}
+
+/** Pretty-write serialization for a validated artifact; never leaks a raw throw (#162). */
+function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: string): string {
+  try {
+    return `${JSON.stringify(value, null, 2)}\n`;
+  } catch (error) {
+    return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
 }
 
@@ -1285,10 +4323,34 @@ function validateViewThreads(view: Record<string, unknown>): void {
   if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
     fail("invalid_view", "view.threads must contain 1-6 entries");
   }
+  const seenIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_view", "view.threads items must be objects");
-    requireId("invalid_view", thread["id"], "view thread id");
+    const id = requireId("invalid_view", thread["id"], "view thread id");
+    // #164: thread ids key downstream state, so they must be unique.
+    if (seenIds.has(id)) fail("invalid_view", `view.threads contains duplicate thread id "${id}"`);
+    seenIds.add(id);
     validateViewOptionalFields(thread, "view thread");
+  }
+}
+
+/**
+ * §8 id rule over the whole document (#188 audit): any `id` present anywhere
+ * in the view (phase, reel frames, nested extras — not only list/thread
+ * items) must match `^[a-z0-9-]{1,40}$`. Runs after the strict JSON gate, so
+ * the document is acyclic; the walk is iterative regardless.
+ */
+function validateViewAllIds(view: Record<string, unknown>): void {
+  const stack: unknown[] = [view];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    if (!isRecord(current)) continue;
+    if (hasKey(current, "id")) requireId("invalid_view", current["id"], "view id");
+    for (const entryValue of Object.values(current)) stack.push(entryValue);
   }
 }
 
@@ -1336,6 +4398,7 @@ export function validateView(view: unknown): ViewArtifact {
   validateViewLists(view);
   validateViewThreads(view);
   validateViewReel(view);
+  validateViewAllIds(view);
   return view as ViewArtifact;
 }
 
@@ -1343,9 +4406,10 @@ export function validateView(view: unknown): ViewArtifact {
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateView(view);
-  const content = `${JSON.stringify(validated, null, 2)}\n`;
-  if (byteLength(content) >= VIEW_MAX_BYTES) {
-    fail("invalid_view", `view must be <64KB (written ${byteLength(content)} bytes)`);
+  const content = stringifyArtifactForWrite(validated, "invalid_view", "view");
+  const writtenBytes = byteLength(content);
+  if (writtenBytes >= VIEW_MAX_BYTES) {
+    fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
   writeTextAtomic(join(dir, "view.json"), content);
   return validated;
@@ -1362,15 +4426,26 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
     return;
   }
   if (Array.isArray(value)) {
-    if (value.length === 0 || value.some((task) => typeof task !== "string")) {
-      fail("invalid_plan", `${what} must be a non-empty array of strings`);
+    if (
+      value.length === 0 ||
+      value.some((task) => typeof task !== "string" || task.trim() === "")
+    ) {
+      fail("invalid_plan", `${what} must be a non-empty array of non-empty strings`);
     }
     return;
   }
   if (isRecord(value)) {
     const entries = Object.entries(value);
-    if (entries.length === 0 || entries.some(([, task]) => typeof task !== "string")) {
-      fail("invalid_plan", `${what} must be a non-empty member->task object`);
+    if (
+      entries.length === 0 ||
+      entries.some(
+        ([member, task]) => member.trim() === "" || typeof task !== "string" || task.trim() === "",
+      )
+    ) {
+      fail(
+        "invalid_plan",
+        `${what} must be a non-empty member->task object with non-empty string values`,
+      );
     }
     return;
   }
@@ -1380,11 +4455,19 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
 /**
  * Validate a §8 coordinator plan: `goal.title` a non-empty string of 4-8 words
  * (§8 verbatim title range; audit F11), `goal.line`
- * at most 12 words, `tasks` a member->string record, and `threads[1-6]` each
- * with a §8-valid `id`, non-empty `title`/`goal`, and `tasks`. Throws
+ * a non-empty string of at most 12 words, `tasks` a non-empty
+ * member->non-empty-string record, and `threads[1-6]` each
+ * with a unique §8-valid `id`, non-empty `title`/`goal`, and non-vacuous
+ * `tasks`; the whole document must be loss-free JSON within
+ * {@link MAX_PLAN_BYTES}. Throws
  * {@link RunError} `invalid_plan` fail-closed; returns the typed plan.
  */
 export function validatePlan(plan: unknown): Plan {
+  // #153/#162: strict JSON + size gate BEFORE any property reads, mirroring
+  // validateView — non-objects still fail as "plan must be an object" below,
+  // while BigInt/circular/getter-throwing and oversize inputs fail here with
+  // invalid_plan instead of a raw TypeError from the write path.
+  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
   requireKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
@@ -1396,23 +4479,40 @@ export function validatePlan(plan: unknown): Plan {
   if (titleWords < 4 || titleWords > 8) {
     fail("invalid_plan", "plan.goal.title must be 4-8 words");
   }
-  const line = requireString("invalid_plan", goal["line"], "plan.goal.line");
+  // #161: an empty goal line is vacuous (0 words passes a bare ≤12 check);
+  // require a non-empty string, then the §8 ≤12-word ceiling.
+  const line = requireString("invalid_plan", goal["line"], "plan.goal.line", true);
   if (wordCount(line) > 12) fail("invalid_plan", "plan.goal.line must be at most 12 words");
 
   const tasks = plan["tasks"];
   if (!isRecord(tasks)) fail("invalid_plan", "plan.tasks must be a member->task object");
-  for (const [member, task] of Object.entries(tasks)) {
-    if (typeof task !== "string") fail("invalid_plan", `plan.tasks["${member}"] must be a string`);
+  const taskEntries = Object.entries(tasks);
+  if (taskEntries.length === 0) {
+    fail("invalid_plan", "plan.tasks must be a non-empty member->task object");
+  }
+  for (const [member, task] of taskEntries) {
+    if (member.trim() === "" || typeof task !== "string" || task.trim() === "") {
+      fail(
+        "invalid_plan",
+        `plan.tasks["${boundedEcho(member)}"] must be a non-empty string`,
+      );
+    }
   }
 
   const threads = plan["threads"];
   if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
     fail("invalid_plan", "plan.threads must contain 1-6 entries");
   }
+  const seenThreadIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_plan", "plan.threads items must be objects");
     requireKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
-    requireId("invalid_plan", thread["id"], "plan thread id");
+    const threadId = requireId("invalid_plan", thread["id"], "plan thread id");
+    // #164: thread ids key downstream state, so they must be unique.
+    if (seenThreadIds.has(threadId)) {
+      fail("invalid_plan", `plan.threads contains duplicate thread id "${threadId}"`);
+    }
+    seenThreadIds.add(threadId);
     requireString("invalid_plan", thread["title"], "plan thread title", true);
     requireString("invalid_plan", thread["goal"], "plan thread goal", true);
     validatePlanThreadTasks(thread["tasks"], "plan thread tasks");
@@ -1425,7 +4525,12 @@ export function validatePlan(plan: unknown): Plan {
 export function writePlan(runDir: string, plan: unknown, options?: StoreOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validatePlan(plan);
-  writeJsonAtomic(join(dir, "plan.json"), validated);
+  const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
+  const writtenBytes = byteLength(content);
+  if (writtenBytes > MAX_PLAN_BYTES) {
+    fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
+  }
+  writeTextAtomic(join(dir, "plan.json"), content);
   return validated;
 }
 
@@ -1446,6 +4551,15 @@ export interface ModelAvailabilityInput {
  * Refuse when the runtime-supplied allowance is exhausted (`<= 0`), unless a
  * credits flag permits proceeding. Encodes no roster (§5): the caller owns
  * model selection; this only gates on the number it reports.
+ *
+ * Naming note (Tier 3E, §Q6): `quotaRemaining` here is a caller-reported
+ * REMAINING allowance (tokens/credits left), whereas
+ * `MemberRecord.quotaRemaining` is an operator-DECLARED TOTAL token budget
+ * for one member session that the monitor compares against cumulative
+ * spend. The two are deliberately kept distinct: this gate stays a pure
+ * remaining-number check (no host quota surface exists to feed it from —
+ * §Q6c BLOCKED), and the 3E monitor warning path consumes the declared
+ * total directly instead of routing through this function.
  */
 export function assertModelAvailable(input: ModelAvailabilityInput): void {
   if (typeof input !== "object" || input === null) {
@@ -1453,9 +4567,302 @@ export function assertModelAvailable(input: ModelAvailabilityInput): void {
   }
   const remaining = input.quotaRemaining;
   if (typeof remaining !== "number" || Number.isNaN(remaining) || !Number.isFinite(remaining)) {
-    fail("invalid_input", `quotaRemaining must be a finite number: ${String(remaining)}`);
+    fail("invalid_input", `quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
   }
   if (remaining <= 0 && input.useCredits !== true && input.creditsAvailable !== true) {
     fail("quota_exhausted", `model quota exhausted (quotaRemaining=${remaining})`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor stall detection + workflow tiers (Tier 3E-A, §3.5/Q7/R6)
+// ---------------------------------------------------------------------------
+
+/** Pure stall-detection input (§3.5): the registry members, the whole board, and the last coordinator `[done]` seq. */
+export interface StallContext {
+  members: MemberRecord[];
+  board: BoardMessage[];
+  /** Last seq with `from === "coordinator"` and `kind === "done"`, or null when none was posted. */
+  doneSeq: number | null;
+}
+
+export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle";
+
+export interface StallReport {
+  stalled: boolean;
+  cause?: StallCause;
+  /** Member names that can act to break the stall; present iff `stalled`. */
+  waitingOn?: string[];
+  /** Board seqs evidencing the stall; NEVER empty when `stalled` (idle falls back to `[headSeq]`, 0 on an empty board). */
+  citeSeqs: number[];
+  /** Head seq the stall has persisted since: defined as `min(citeSeqs)` when stalled, else null. */
+  sinceSeq: number | null;
+  /** One-line human summary (cause + names, no seqs — stable across re-alert ticks so `changed` detection works). */
+  summary: string;
+}
+
+/** Re-alert reasons returned by {@link nextMonitorAlert} (§3.5, agy swarm_monitor). */
+export type MonitorAlertReason = "changed" | "three-ticks" | "not-stalled" | "alert-cap" | "waiting-ticks";
+
+const STALLED_WATCHER_STATES: ReadonlySet<MemberState> = new Set(["waiting", "stopped", "error"]);
+
+/** Wake options for one watcher, derived from its registry record (same derivation as `messagesFor`). */
+function stallWakeOptions(member: MemberRecord): WakesMemberOptions {
+  const subscribedChannels = ["main"];
+  for (const channel of member.channels) {
+    if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
+  }
+  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+}
+
+/** Total `wakesMember` probe for the pure scan: a blank/unusual member name simply never wakes. */
+function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
+  try {
+    return wakesMember(message, member.name, stallWakeOptions(member));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure stall detection (§3.5/Q7, fixes #187/#212/#245): deterministic, no
+ * I/O, no clock. `options.now` is accepted for signature symmetry with the
+ * other core calls and is intentionally IGNORED — the report carries no
+ * timestamp, so results are identical for any (or no) `now`.
+ *
+ * Stall ⇔ watchers non-empty ∧ every watcher is `waiting|stopped|error` ∧
+ * the job is not finished, where live = `state !== "killed"`, watchers =
+ * live members excluding `role === "monitor"` — the coordinator (role or
+ * name) is a watcher like any other (#187: its being asleep with unread
+ * posts is the canonical stall) — and finished ⇔ `doneSeq !== null` at the
+ * board head (`headSeq === doneSeq`; a post-`[done]` head means new work,
+ * so the stall is re-evaluated against posts after `doneSeq`).
+ *
+ * Cause classification scans the evidence window (posts with
+ * `seq > (doneSeq ?? 0)`, excluding posts authored by `monitor` — the
+ * monitor's own `[stall]`/`[quota]`/`[error]` alerts are never evidence,
+ * which also keeps summaries stable across alert ticks), in this priority:
+ * 1. `chain` — conservative wait-graph heuristic: two watchers whose EACH
+ *    latest window post wakes the other (A's last post addresses B and B's
+ *    last post addresses A, neither having posted since that post).
+ *    Cites both seqs; `waitingOn` = the pair.
+ * 2. `unanswered-mention` — a post waking a `waiting|stopped` watcher
+ *    with no later post FROM that watcher. Cites each such watcher's
+ *    latest unanswered seq; `waitingOn` = those watchers.
+ * 3. `unaddressed-result` — the newest window posts (the contiguous tail
+ *    from the head back to the first post that wakes any watcher) reach
+ *    NO watcher per {@link wakesMember}, while at least one watcher's
+ *    `lastReadSeq` lags the head. Cites the whole tail;
+ *    `waitingOn` = the lagging coordinator when there is one, else all
+ *    watchers.
+ * 4. `idle` — none of the above. Cites `[headSeq]`; `waitingOn` = all
+ *    watchers.
+ *
+ * Honest limits: mentionsOnly=false watchers wake on any subscribed-
+ * channel post, so plain results rarely strand them; `chain` only sees
+ * mutual latest-post addressing (deeper wait cycles read as
+ * `unanswered-mention`); a watcher that READ a mention without posting
+ * still counts as unanswered (board scan cannot see reads, only posts —
+ * `lastReadSeq` is used only by the unaddressed lag check).
+ */
+export function detectStall(input: StallContext, options?: { now?: string }): StallReport {
+  void options;
+  const members = input.members ?? [];
+  const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
+  const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+  const doneSeq = input.doneSeq ?? null;
+  const finished = doneSeq !== null && headSeq === doneSeq;
+
+  const live = members.filter((member) => member.state !== "killed");
+  const watchers = live.filter((member) => member.role.trim().toLowerCase() !== "monitor");
+
+  if (watchers.length === 0) {
+    return { stalled: false, citeSeqs: [], sinceSeq: null, summary: "not stalled: no live non-monitor members" };
+  }
+  if (finished) {
+    return {
+      stalled: false,
+      citeSeqs: [],
+      sinceSeq: null,
+      summary: `not stalled: job finished at #${doneSeq}`,
+    };
+  }
+  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state));
+  if (working !== undefined) {
+    return {
+      stalled: false,
+      citeSeqs: [],
+      sinceSeq: null,
+      summary: `not stalled: ${working.name} is ${working.state}`,
+    };
+  }
+
+  const memberByNormName = new Map<string, MemberRecord>();
+  for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
+  const isMonitorPost = (message: BoardMessage): boolean => {
+    const author = normalizeWakeIdentity(message.from);
+    if (author === "monitor") return true;
+    return memberByNormName.get(author)?.role.trim().toLowerCase() === "monitor";
+  };
+  const windowPosts = board.filter((message) => message.seq > (doneSeq ?? 0) && !isMonitorPost(message));
+
+  const latestPostByAuthor = new Map<string, BoardMessage>();
+  const lastPostSeqByAuthor = new Map<string, number>();
+  for (const message of windowPosts) {
+    const author = normalizeWakeIdentity(message.from);
+    latestPostByAuthor.set(author, message);
+    lastPostSeqByAuthor.set(author, message.seq);
+  }
+
+  const finish = (cause: StallCause, waitingOn: string[], citeSeqs: number[], summary: string): StallReport => ({
+    stalled: true,
+    cause,
+    waitingOn,
+    citeSeqs,
+    sinceSeq: Math.min(...citeSeqs),
+    summary,
+  });
+
+  // 1. chain: mutual latest-post addressing between two watchers.
+  for (let i = 0; i < watchers.length; i += 1) {
+    for (let j = i + 1; j < watchers.length; j += 1) {
+      const a = watchers[i];
+      const b = watchers[j];
+      if (a === undefined || b === undefined) continue;
+      const lastA = latestPostByAuthor.get(normalizeWakeIdentity(a.name));
+      const lastB = latestPostByAuthor.get(normalizeWakeIdentity(b.name));
+      if (lastA === undefined || lastB === undefined) continue;
+      if (stallWakes(lastA, b) && stallWakes(lastB, a)) {
+        const citeSeqs = [lastA.seq, lastB.seq].sort((x, y) => x - y);
+        return finish(
+          "chain",
+          [a.name, b.name],
+          citeSeqs,
+          `stalled (chain): ${a.name} and ${b.name} each addressed the other last and neither has posted since`,
+        );
+      }
+    }
+  }
+
+  // 2. unanswered-mention: woken waiting/stopped watcher with no later post from them.
+  const unanswered: Array<{ member: MemberRecord; seq: number }> = [];
+  for (const watcher of watchers) {
+    if (watcher.state !== "waiting" && watcher.state !== "stopped") continue;
+    const lastOwnSeq = lastPostSeqByAuthor.get(normalizeWakeIdentity(watcher.name)) ?? -1;
+    let latest: number | null = null;
+    for (const message of windowPosts) {
+      if (message.seq > lastOwnSeq && stallWakes(message, watcher)) latest = message.seq;
+    }
+    if (latest !== null) unanswered.push({ member: watcher, seq: latest });
+  }
+  if (unanswered.length > 0) {
+    const waitingOn = unanswered.map((entry) => entry.member.name);
+    const citeSeqs = unanswered.map((entry) => entry.seq).sort((x, y) => x - y);
+    const mentions = waitingOn.map((name) => `@${name}`).join(", ");
+    return finish(
+      "unanswered-mention",
+      waitingOn,
+      citeSeqs,
+      `stalled (unanswered-mention): ${mentions} mentioned with no reply post`,
+    );
+  }
+
+  // 3. unaddressed-result: newest posts reach nobody and a watcher's receipts lag the head.
+  const tail: BoardMessage[] = [];
+  for (let index = windowPosts.length - 1; index >= 0; index -= 1) {
+    const message = windowPosts[index];
+    if (message === undefined) continue;
+    if (watchers.some((watcher) => stallWakes(message, watcher))) break;
+    tail.unshift(message);
+  }
+  const lagging = watchers.filter((watcher) => watcher.lastReadSeq < headSeq);
+  if (tail.length > 0 && lagging.length > 0) {
+    const coordinator = watchers.find(
+      (watcher) =>
+        watcher.role.trim().toLowerCase() === "coordinator" ||
+        normalizeWakeIdentity(watcher.name) === "coordinator",
+    );
+    const waitingOn =
+      coordinator !== undefined && coordinator.lastReadSeq < headSeq
+        ? [coordinator.name]
+        : watchers.map((watcher) => watcher.name);
+    return finish(
+      "unaddressed-result",
+      waitingOn,
+      tail.map((message) => message.seq),
+      `stalled (unaddressed-result): newest posts reached no watcher; waiting on ${waitingOn.join(", ")}`,
+    );
+  }
+
+  // 4. idle: everyone waiting/stopped/error, no board evidence of a specific cause.
+  const waitingOn = watchers.map((watcher) => watcher.name);
+  return finish("idle", waitingOn, [headSeq], `stalled (idle): every live non-monitor member is waiting, stopped, or in error (${waitingOn.join(", ")})`);
+}
+
+/**
+ * Monitor re-alert gate (§3.5, agy swarm_monitor): alert iff the report is
+ * stalled AND (`changed` OR at least 3 ticks since the last alert) AND
+ * fewer than 3 alerts were already sent for this stall. Reason precedence
+ * (documented): `not-stalled` > `alert-cap` > `changed` > `three-ticks` >
+ * `waiting-ticks` (the no-alert wait state).
+ */
+export function nextMonitorAlert(input: {
+  report: StallReport;
+  ticksSinceAlert: number;
+  alertsForStall: number;
+  changed: boolean;
+}): { alert: boolean; reason: MonitorAlertReason } {
+  if (!input.report.stalled) return { alert: false, reason: "not-stalled" };
+  if (input.alertsForStall >= 3) return { alert: false, reason: "alert-cap" };
+  if (input.changed) return { alert: true, reason: "changed" };
+  if (input.ticksSinceAlert >= 3) return { alert: true, reason: "three-ticks" };
+  return { alert: false, reason: "waiting-ticks" };
+}
+
+/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, e.g. `flash_lite`. */
+export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]*$/;
+
+/**
+ * Set or clear one operator-declared workflow tier in `run.json`
+ * (`workflowTiers`, §3.4/R6 — the write surface 3D2's tier resolution
+ * consumes and the 3E CLI codes against). `ref === null` clears the tier;
+ * the `workflowTiers` key itself is deleted when the map becomes empty.
+ * Returns a copy of the stored ref, or null on clear.
+ *
+ * Validation (all `invalid_member`, the member-registry validation code —
+ * tier/ref shape failures are member-model-ref failures, not run-shape
+ * failures): `tier` must match {@link WORKFLOW_TIER_PATTERN}; `ref` must be
+ * a `{id, providerID[, variant]}` object of non-empty strings (extra keys
+ * are stripped, mirroring `run.json` parsing). Unknown/corrupt runs
+ * propagate {@link loadRun} errors (`not_found`/`invalid_json`/…) before
+ * any write. The read-modify-write runs under the board lock via the
+ * `pinRunHead` pattern ({@link mutateRunRecord}).
+ */
+export function setWorkflowTier(
+  runDir: string,
+  tier: string,
+  ref: MemberModelRef | null,
+  options?: StoreOptions,
+): MemberModelRef | null {
+  if (typeof tier !== "string" || !WORKFLOW_TIER_PATTERN.test(tier)) {
+    fail("invalid_member", `workflow tier is not a valid tier name: ${boundedEcho(tier)}`);
+  }
+  let stored: MemberModelRef | null = null;
+  if (ref !== null) {
+    const parsed = parseModelRef(ref, "workflow tier model ref");
+    if (parsed === null) fail("invalid_member", "workflow tier model ref must be an object or null");
+    stored = parsed;
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  mutateRunRecord(dir, (record) => {
+    const tiers: Record<string, MemberModelRef> = { ...(record.workflowTiers ?? {}) };
+    const next: RunRecord = { ...record };
+    if (stored === null) delete tiers[tier];
+    else tiers[tier] = { ...stored };
+    if (Object.keys(tiers).length === 0) delete next.workflowTiers;
+    else next.workflowTiers = tiers;
+    return next;
+  });
+  return stored === null ? null : { ...stored };
 }

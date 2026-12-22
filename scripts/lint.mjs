@@ -2,11 +2,46 @@
 /**
  * Zero-dependency lint for the greenfield tree (M2):
  *  1. no imports/refs into legacy_quarantine/ from src/ or tests/
- *  2. no focused/skipped tests (.skip( .only( xit( xdescribe() in src/ or tests/
- *  3. no fail-open empty catch blocks (`catch {}`) in src/
- * Exits 1 listing every violation; otherwise prints a one-line summary.
+ *  2. no focused/skipped tests (.skip/.only/xit/xdescribe, incl. spaced,
+ *     bracketed and newline-separated call forms) in src/ or tests/
+ *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
+ *     promise `.catch(...)` handler, that after stripping comments holds
+ *     no effectful statement (empty, `;`-only, comment-only, or made only
+ *     of noop statements such as `void 0;` / a bare literal or identifier).
+ *
+ * Scanner heuristic (best-effort, zero-dependency, linear-time):
+ *  - `maskNonCode` blanks comments, string/template contents and regex
+ *    literals (same length, newlines and quote delimiters preserved), so
+ *    `catch{}` inside a string, a comment, or a template is not seen, and
+ *    braces/parens inside them do not affect matching. Template
+ *    interpolations `${...}` keep their code. Regex literals are found
+ *    with a previous-token heuristic (a `/` after an operand is division;
+ *    after an operator/`return`/etc. it may start a regex) — ambiguous
+ *    cases such as `} / x` can be misread, which only risks a missed
+ *    violation in that construct, never a false positive by itself.
+ *  - Catch bodies are then judged on the masked text: split into
+ *    top-level `;` statements; a body is a swallow iff every statement is
+ *    empty or a simple noop operand (`void <operand>`, bare literal or
+ *    identifier/property path, parenthesized operand, or nested empty
+ *    block). Anything else (return/throw/assign/call/control flow/...)
+ *    is effectful and never flagged. Promise handlers are flagged only
+ *    for the documented swallow shapes: an arrow/function body that is
+ *    a noop body, `() => void <operand>`, or `() => undefined`. A named
+ *    or identifier handler (`.catch(handler)`) is not judged.
+ *  - .skip/.only are recognised after `.` or `[...]` (bracket contents
+ *    are read back from the original text at the masked offsets), each
+ *    followed — after optional whitespace/comments and optional further
+ *    `.member`/`[...]` chain segments — by a call `(`. `xit`/`xdescribe`
+ *    likewise allow whitespace before `(`.
+ *  - No unbounded-input regexes: all scans are indexOf/char loops over
+ *    the masked text (see the S8786 note below), and bracket-string
+ *    extraction is capped so per-candidate work stays bounded.
+ *
+ * CLI behaviour is unchanged: run as a script it scans src/+tests/ under
+ * the package root and exits 1 listing violations. Importing the module
+ * (main-guard below) runs nothing and exposes the helpers for tests.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,100 +49,788 @@ import { fileURLToPath } from "node:url";
 // scans on spaced checkout paths (CodeRabbit #111).
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SOURCE_DIRS = ["src", "tests"];
-const SKIP_TEST = /\.skip\(|\.only\(|\bxit\(|\bxdescribe\(/;
+const SOURCE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 const LEGACY_REF = /legacy_quarantine/;
 // Single-char JS whitespace test (\s semantics incl. U+00A0/U+2028/U+FEFF):
 // linear Set lookup, no regex — importing the old \s* regex here would
 // reintroduce the S8786 super-linear pattern this scanner replaced.
-const CATCH_WHITESPACE = new Set([
+const WHITESPACE = new Set([
   " ", "\t", "\n", "\v", "\f", "\r", "\u00a0", "\u1680", "\u2000", "\u2001",
   "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008",
   "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff",
 ]);
+const REGEX_ALLOWED_WORDS = new Set([
+  "return", "throw", "typeof", "case", "delete", "void", "in", "of",
+  "instanceof", "yield", "await", "else", "do", "new",
+]);
+/** Cap for bracket-string extraction: skip/only/catch are <=5 chars. */
+const MAX_BRACKET_STRING = 64;
+/** Cap for remembered previous-word tracking in the masker. */
+const MAX_PREV_WORD = 32;
 
-function isCatchWhitespace(ch) {
-  return CATCH_WHITESPACE.has(ch);
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isWhitespace(ch) {
+  return ch !== undefined && WHITESPACE.has(ch);
 }
 
-function skipCatchWhitespace(text, i) {
+/**
+ * @param {string} text
+ * @param {number} i
+ * @returns {number}
+ */
+function skipWhitespace(text, i) {
   let at = i;
-  while (at < text.length && isCatchWhitespace(text[at])) at += 1;
+  while (at < text.length && isWhitespace(text[at])) at += 1;
   return at;
 }
 
-// Index just past the matching ")" for the "(" at `start`, or -1 if unclosed.
-function catchParenEnd(text, start) {
+/**
+ * @param {string} s
+ * @returns {string}
+ */
+function trimWhitespace(s) {
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi && isWhitespace(s[lo])) lo += 1;
+  while (hi > lo && isWhitespace(s[hi - 1])) hi -= 1;
+  return s.slice(lo, hi);
+}
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isIdStart(ch) {
+  return (
+    ch !== undefined &&
+    ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "$" || ch === "_")
+  );
+}
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isIdChar(ch) {
+  return isIdStart(ch) || (ch !== undefined && ch >= "0" && ch <= "9");
+}
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isDigit(ch) {
+  return ch !== undefined && ch >= "0" && ch <= "9";
+}
+
+/**
+ * True when `word` occurs at `i` and is not continued by an identifier char.
+ * @param {string} text
+ * @param {number} i
+ * @param {string} word
+ * @returns {boolean}
+ */
+function startsWithWord(text, i, word) {
+  return text.startsWith(word, i) && !isIdChar(text[i + word.length]);
+}
+
+/**
+ * Index just past the matching close delimiter for the open delimiter at
+ * `start`, or -1 if unclosed. Input is masked text, so delimiters inside
+ * strings/comments/regexes have already been blanked.
+ * @param {string} text
+ * @param {number} start
+ * @param {string} open
+ * @param {string} close
+ * @returns {number}
+ */
+function findMatching(text, start, open, close) {
   let depth = 0;
   for (let i = start; i < text.length; i += 1) {
-    if (text[i] === "(") depth += 1;
-    else if (text[i] === ")") {
+    const ch = text[i];
+    if (ch === open) depth += 1;
+    else if (ch === close) {
       depth -= 1;
-      if (depth === 0) return i + 1;
+      if (depth === 0) return i;
     }
   }
   return -1;
 }
 
-// Index of the "{" opening a catch body at/after `start` (after an optional
-// parenthesized binding), or -1 when the shape does not match.
-function catchBodyStart(text, start) {
-  let i = skipCatchWhitespace(text, start);
-  if (text[i] === "(") {
-    const end = catchParenEnd(text, i);
-    if (end === -1) return -1;
-    i = skipCatchWhitespace(text, end);
+/**
+ * End index (exclusive, past flags) of the regex literal starting at
+ * `start`, or -1 when no closing `/` appears before end-of-line.
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
+function findRegexEnd(text, start) {
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\") {
+      if (i + 1 >= text.length) return -1;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) {
+      let j = i + 1;
+      while (j < text.length && isIdStart(text[j])) j += 1;
+      return j;
+    }
   }
-  return text[i] === "{" ? i : -1;
+  return -1;
 }
 
-function isEmptyCatchBody(text, braceAt) {
-  const i = skipCatchWhitespace(text, braceAt + 1);
-  return text[i] === "}";
+/**
+ * Blank comments, string/template contents and regex literals in `text`,
+ * preserving length, newlines and quote/backtick delimiters. Code inside
+ * template interpolations `${...}` is kept.
+ * @param {string} text
+ * @returns {string}
+ */
+export function maskNonCode(text) {
+  const out = text.split("");
+  /** @type {{kind: string, depth: number}[]} */
+  const stack = [];
+  let prevChar = "";
+  let postfixPair = false;
+  let signSawOperand = false;
+  let prevWord = "";
+  let wordOpen = false;
+
+  /**
+   * @param {number} i
+   */
+  const blank = (i) => {
+    if (i < text.length && out[i] !== "\n" && out[i] !== "\r") out[i] = " ";
+  };
+  /**
+   * @param {number} from
+   * @param {number} toExclusive
+   */
+  const blankRange = (from, toExclusive) => {
+    for (let i = from; i < toExclusive && i < text.length; i += 1) blank(i);
+  };
+  const noteOperandEnd = () => {
+    prevChar = ")";
+    postfixPair = false;
+    signSawOperand = false;
+    prevWord = "";
+    wordOpen = false;
+  };
+  const resetPrev = () => {
+    prevChar = "";
+    postfixPair = false;
+    signSawOperand = false;
+    prevWord = "";
+    wordOpen = false;
+  };
+  /**
+   * @param {string} ch
+   */
+  const noteCodeChar = (ch) => {
+    if (isWhitespace(ch)) {
+      // Whitespace breaks a potential adjacent `++`/`--` pair, but never
+      // clears an already-completed postfix pair (`n++ / 2`).
+      signSawOperand = false;
+      wordOpen = false;
+      return;
+    }
+    const isSign = ch === "+" || ch === "-";
+    if (isSign && prevChar === ch && signSawOperand) {
+      postfixPair = true;
+      signSawOperand = false;
+    } else {
+      postfixPair = false;
+      signSawOperand = isSign && (isIdChar(prevChar) || prevChar === ")" || prevChar === "]");
+    }
+    if (isIdChar(ch)) {
+      prevWord = wordOpen ? prevWord + ch : ch;
+      if (prevWord.length > MAX_PREV_WORD) prevWord = prevWord.slice(-MAX_PREV_WORD);
+      wordOpen = true;
+    } else {
+      prevWord = "";
+      wordOpen = false;
+    }
+    prevChar = ch;
+  };
+  const regexAllowed = () => {
+    if (prevChar === "") return true;
+    // Postfix `++`/`--` end an operand (`n++ / 2` is division, not a regex
+    // start); a single binary/unary `+`/`-` leaves a regex allowed.
+    if (postfixPair) return false;
+    if (prevChar === ")" || prevChar === "]" || prevChar === ".") return false;
+    if (isIdChar(prevChar)) return REGEX_ALLOWED_WORDS.has(prevWord);
+    return true;
+  };
+
+  let i = 0;
+  // Shebang line (`#!/usr/bin/env bun`): blank it like a comment.
+  if (text.startsWith("#!")) {
+    while (i < text.length && text[i] !== "\n") {
+      blank(i);
+      i += 1;
+    }
+  }
+  while (i < text.length) {
+    const top = stack[stack.length - 1];
+    const ch = text[i] ?? "";
+
+    if (top !== undefined && top.kind === "template") {
+      if (ch === "\\") {
+        blank(i);
+        blank(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        stack.pop();
+        noteOperandEnd();
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && text[i + 1] === "{") {
+        blank(i);
+        blank(i + 1);
+        stack.push({ kind: "interp", depth: 1 });
+        resetPrev();
+        i += 2;
+        continue;
+      }
+      blank(i);
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n" && text[i] !== "\r") {
+        blank(i);
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      blank(i);
+      blank(i + 1);
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        blank(i);
+        i += 1;
+      }
+      if (i < text.length) {
+        blank(i);
+        blank(i + 1);
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1; // opening delimiter preserved
+      while (i < text.length) {
+        const sc = text[i] ?? "";
+        if (sc === "\\") {
+          blank(i);
+          blank(i + 1);
+          i += 2;
+          continue;
+        }
+        if (sc === quote) {
+          i += 1; // closing delimiter preserved
+          break;
+        }
+        if (sc === "\n" || sc === "\r") break; // unterminated: stop here
+        blank(i);
+        i += 1;
+      }
+      noteOperandEnd();
+      continue;
+    }
+    if (ch === "`") {
+      stack.push({ kind: "template", depth: 0 });
+      resetPrev();
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && regexAllowed()) {
+      const end = findRegexEnd(text, i);
+      if (end !== -1) {
+        blankRange(i, end);
+        noteOperandEnd();
+        i = end;
+        continue;
+      }
+    }
+    if (top !== undefined && top.kind === "interp") {
+      if (ch === "{") {
+        top.depth += 1;
+      } else if (ch === "}") {
+        top.depth -= 1;
+        if (top.depth === 0) {
+          blank(i);
+          stack.pop();
+          i += 1;
+          continue;
+        }
+      }
+    }
+    noteCodeChar(ch);
+    i += 1;
+  }
+  return out.join("");
 }
 
-// Linear scanner for empty catch blocks: find "catch", skip whitespace,
-// optionally skip a parenthesized binding (to its matching close paren),
-// skip whitespace, then expect "{" + whitespace + "}".
-function hasEmptyCatch(text) {
+/**
+ * If a bracketed string (`["..."]` / `['...']` / `` [`...`] ``) starts at
+ * `at` in the masked text, return its original contents and the index just
+ * past `]`. Bounded to MAX_BRACKET_STRING so per-candidate work is capped.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} at
+ * @returns {{content: string, end: number} | undefined}
+ */
+function bracketString(original, masked, at) {
+  const i = skipWhitespace(masked, at + 1);
+  const quote = masked[i];
+  if (quote !== "'" && quote !== '"' && quote !== "`") return undefined;
+  let j = i + 1;
+  while (j < masked.length && j - i <= MAX_BRACKET_STRING && masked[j] !== quote) j += 1;
+  if (j >= masked.length || masked[j] !== quote) return undefined;
+  const k = skipWhitespace(masked, j + 1);
+  if (masked[k] !== "]") return undefined;
+  return { content: original.slice(i + 1, j), end: k + 1 };
+}
+
+/**
+ * @param {string} s
+ * @returns {boolean}
+ */
+function isSimpleIdentifierWord(s) {
+  if (s.length === 0 || !isIdStart(s[0])) return false;
+  for (let i = 1; i < s.length; i += 1) {
+    if (!isIdChar(s[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Simple operand with no possible side effect of its own: literal,
+ * identifier/property path, or a parenthesized simple operand. Strings
+ * arrive masked (contents blanked), so a string literal reads as a quote
+ * pair around whitespace only.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function isSimpleOperand(raw) {
+  let s = trimWhitespace(raw);
+  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+    if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
+    s = trimWhitespace(s.slice(1, s.length - 1));
+    if (s === "") return false;
+  }
+  if (s === "") return false;
+  const first = s[0] ?? "";
+  if (first === "'" || first === '"' || first === "`") {
+    if (s.length < 2 || s[s.length - 1] !== first) return false;
+    for (let i = 1; i < s.length - 1; i += 1) {
+      if (!isWhitespace(s[i])) return false;
+    }
+    return true;
+  }
+  if (isDigit(first) || (first === "." && isDigit(s[1]))) {
+    let sawDigit = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const c = s[i] ?? "";
+      if (isDigit(c)) {
+        sawDigit = true;
+        continue;
+      }
+      if (isIdStart(c) || c === "." || c === "_") continue;
+      if ((c === "+" || c === "-") && i > 0 && (s[i - 1] === "e" || s[i - 1] === "E")) continue;
+      return false;
+    }
+    return sawDigit;
+  }
+  // Identifier / property path: name (.name | ?.name)*
+  let i = 0;
+  if (!isIdStart(s[i])) return false;
+  while (isIdChar(s[i])) i += 1;
+  for (;;) {
+    let j = skipWhitespace(s, i);
+    if (s[j] === "?" && s[j + 1] === ".") j += 1;
+    if (s[j] !== ".") return j >= s.length;
+    j = skipWhitespace(s, j + 1);
+    if (!isIdStart(s[j])) return false;
+    while (isIdChar(s[j])) j += 1;
+    i = j;
+  }
+}
+
+/**
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function isNoopStatement(raw) {
+  const s = trimWhitespace(raw);
+  if (s === "") return true;
+  if (s[0] === "{") {
+    const close = findMatching(s, 0, "{", "}");
+    if (close !== s.length - 1) return false;
+    return isNoopBody(s.slice(1, close));
+  }
+  if (startsWithWord(s, 0, "void")) {
+    const rest = trimWhitespace(s.slice(4));
+    return rest !== "" && isSimpleOperand(rest);
+  }
+  // Control-flow keywords are identifier-shaped but effectful as statements
+  // (`return;`, `break;`, ...); never read them as bare noop operands.
+  for (const word of ["return", "break", "continue", "throw", "yield", "await"]) {
+    if (startsWithWord(s, 0, word)) return false;
+  }
+  return isSimpleOperand(s);
+}
+
+/**
+ * A (masked) catch body is a swallow iff every top-level statement in it
+ * is empty or a noop statement.
+ * @param {string} body
+ * @returns {boolean}
+ */
+function isNoopBody(body) {
+  /** @type {string[]} */
+  const statements = [];
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === ";" && paren === 0 && bracket === 0 && brace === 0) {
+      statements.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  statements.push(body.slice(start));
+  for (const stmt of statements) {
+    if (!isNoopStatement(stmt)) return false;
+  }
+  return true;
+}
+
+/**
+ * @param {string} s
+ * @returns {number}
+ */
+function findTopLevelArrow(s) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i + 1 < s.length; i += 1) {
+    const ch = s[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "=" && s[i + 1] === ">" && paren === 0 && bracket === 0 && brace === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Handler shapes that swallow a promise rejection with no effect:
+ * arrow/function with a noop `{...}` body, `=> void <operand>`, or
+ * `=> undefined`. Everything else is left alone.
+ * @param {string} rawArg masked handler argument (first call argument)
+ * @returns {boolean}
+ */
+function isNoopPromiseHandler(rawArg) {
+  let s = trimWhitespace(rawArg);
+  if (s === "") return false;
+  if (startsWithWord(s, 0, "async")) {
+    const rest = trimWhitespace(s.slice(5));
+    if (rest !== "") s = rest;
+  }
+  if (startsWithWord(s, 0, "function")) {
+    const openParen = s.indexOf("(");
+    if (openParen === -1) return false;
+    const closeParen = findMatching(s, openParen, "(", ")");
+    if (closeParen === -1) return false;
+    const braceAt = skipWhitespace(s, closeParen + 1);
+    if (s[braceAt] !== "{") return false;
+    const closeBrace = findMatching(s, braceAt, "{", "}");
+    if (closeBrace === -1) return false;
+    return isNoopBody(s.slice(braceAt + 1, closeBrace));
+  }
+  const arrow = findTopLevelArrow(s);
+  if (arrow === -1) return false;
+  const rhs = trimWhitespace(s.slice(arrow + 2));
+  if (rhs === "") return false;
+  if (rhs[0] === "{") {
+    const close = findMatching(rhs, 0, "{", "}");
+    if (close === -1 || trimWhitespace(rhs.slice(close + 1)) !== "") return false;
+    return isNoopBody(rhs.slice(1, close));
+  }
+  if (startsWithWord(rhs, 0, "void")) {
+    const rest = trimWhitespace(rhs.slice(4));
+    return rest !== "" && isSimpleOperand(rest);
+  }
+  return rhs === "undefined";
+}
+
+/**
+ * True when the call at `parenAt` in masked text has a noop first handler.
+ * @param {string} masked
+ * @param {number} parenAt
+ * @returns {boolean}
+ */
+function callHasNoopHandler(masked, parenAt) {
+  const close = findMatching(masked, parenAt, "(", ")");
+  if (close === -1) return false;
+  // First top-level argument only.
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let argEnd = close;
+  for (let i = parenAt + 1; i < close; i += 1) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "," && paren === 0 && bracket === 0 && brace === 0) {
+      argEnd = i;
+      break;
+    }
+  }
+  return isNoopPromiseHandler(masked.slice(parenAt + 1, argEnd));
+}
+
+/**
+ * @param {string} original
+ * @param {string} masked
+ * @returns {number[]}
+ */
+function findEmptyCatchOffsetsInMasked(original, masked) {
+  /** @type {number[]} */
+  const offsets = [];
   let from = 0;
   for (;;) {
-    const at = text.indexOf("catch", from);
-    if (at === -1) return false;
-    const braceAt = catchBodyStart(text, at + "catch".length);
-    if (braceAt !== -1 && isEmptyCatchBody(text, braceAt)) return true;
+    const at = masked.indexOf("catch", from);
+    if (at === -1) break;
     from = at + "catch".length;
+    const prev = masked[at - 1];
+    if (isIdChar(prev)) continue;
+    if (prev === ".") {
+      // Promise handler: `.catch(...)` / `?.catch(...)`.
+      const parenAt = skipWhitespace(masked, at + "catch".length);
+      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt)) offsets.push(at);
+      continue;
+    }
+    if (isIdChar(masked[at + "catch".length])) continue; // e.g. `catcher`
+    let i = skipWhitespace(masked, at + "catch".length);
+    if (masked[i] === "(") {
+      const end = findMatching(masked, i, "(", ")");
+      if (end === -1) continue;
+      i = skipWhitespace(masked, end + 1);
+    }
+    if (masked[i] !== "{") continue;
+    const close = findMatching(masked, i, "{", "}");
+    if (close === -1) continue;
+    if (isNoopBody(masked.slice(i + 1, close))) offsets.push(at);
   }
+  // Bracketed promise form: `p["catch"](() => {})`.
+  let bFrom = 0;
+  for (;;) {
+    const at = masked.indexOf("[", bFrom);
+    if (at === -1) break;
+    bFrom = at + 1;
+    const br = bracketString(original, masked, at);
+    if (br === undefined || br.content !== "catch") continue;
+    const parenAt = skipWhitespace(masked, br.end);
+    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt)) offsets.push(at);
+  }
+  return offsets;
 }
 
+/**
+ * Offsets of every fail-open empty catch (try/catch or promise) in `text`.
+ * @param {string} text
+ * @returns {number[]}
+ */
+export function findEmptyCatchOffsets(text) {
+  return findEmptyCatchOffsetsInMasked(text, maskNonCode(text));
+}
+
+/**
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasEmptyCatch(text) {
+  return findEmptyCatchOffsets(text).length > 0;
+}
+
+/**
+ * After a `.skip`/`.only` modifier (or its bracket form), is there a call?
+ * Allows whitespace/comments (masked), further `.member`/`[...]` chain
+ * segments (`test.only.concurrent(...)`, `test["skip"].if(...)`), then `(`.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} pos index just past the modifier
+ * @returns {boolean}
+ */
+function isModifierCall(original, masked, pos) {
+  let i = skipWhitespace(masked, pos);
+  for (let guard = 0; guard < 32; guard += 1) {
+    const ch = masked[i];
+    if (ch === "(") return true;
+    if (ch === ".") {
+      let j = skipWhitespace(masked, i + 1);
+      if (!isIdStart(masked[j])) return false;
+      while (isIdChar(masked[j])) j += 1;
+      i = skipWhitespace(masked, j);
+      continue;
+    }
+    if (ch === "[") {
+      const br = bracketString(original, masked, i);
+      if (br === undefined || !isSimpleIdentifierWord(br.content)) return false;
+      i = skipWhitespace(masked, br.end);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * @param {string} original
+ * @param {string} masked
+ * @returns {boolean}
+ */
+function hasFocusedOrSkippedInMasked(original, masked) {
+  // Dotted forms: `.skip(...)`, `.only (`, `.skip\n(`, `.only.concurrent(`.
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf(".", from);
+    if (at === -1) break;
+    from = at + 1;
+    for (const word of ["skip", "only"]) {
+      if (
+        startsWithWord(masked, at + 1, word) &&
+        isModifierCall(original, masked, at + 1 + word.length)
+      ) {
+        return true;
+      }
+    }
+  }
+  // Bracketed forms: `test["only"](...)`, `test [ 'skip' ] (...)`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("[", from);
+    if (at === -1) break;
+    from = at + 1;
+    const br = bracketString(original, masked, at);
+    if (br === undefined) continue;
+    if (
+      (br.content === "skip" || br.content === "only") &&
+      isModifierCall(original, masked, br.end)
+    ) {
+      return true;
+    }
+  }
+  // Bare forms: `xit (`, `xdescribe\n(`.
+  for (const word of ["xdescribe", "xit"]) {
+    from = 0;
+    for (;;) {
+      const at = masked.indexOf(word, from);
+      if (at === -1) break;
+      from = at + word.length;
+      if (isIdChar(masked[at - 1])) continue;
+      if (!startsWithWord(masked, at, word)) continue;
+      if (masked[skipWhitespace(masked, at + word.length)] === "(") return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when `text` focuses/skips a test in any recognised spelling.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasFocusedOrSkippedTest(text) {
+  return hasFocusedOrSkippedInMasked(text, maskNonCode(text));
+}
+
+/** @type {string[]} */
 const violations = [];
 
+/**
+ * @param {string} path
+ */
+function check(path) {
+  const rel = relative(ROOT, path);
+  const text = readFileSync(path, "utf8");
+  if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
+  const masked = maskNonCode(text);
+  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.only/xit/xdescribe)`);
+  if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
+}
+
+/**
+ * @param {string} dir
+ */
 function walk(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules") continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) walk(path);
-    else if (/\.(ts|js|mjs)$/.test(entry.name)) check(path);
+    else if (SOURCE_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) check(path);
   }
 }
 
-function check(path) {
-  const rel = relative(ROOT, path);
-  const text = readFileSync(path, "utf8");
-  if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
-  if (SKIP_TEST.test(text)) violations.push(`${rel}: focused/skipped test (.skip/.only/xit/xdescribe)`);
-  if (rel.startsWith("src/") && hasEmptyCatch(text)) violations.push(`${rel}: empty catch block (fail-open)`);
+function runMain() {
+  for (const dir of SOURCE_DIRS) {
+    const target = join(ROOT, dir);
+    // Only an absent top-level dir is tolerated; traversal errors inside an
+    // existing tree propagate and fail lint (CodeRabbit #111).
+    if (!existsSync(target)) continue;
+    walk(target);
+  }
+
+  if (violations.length > 0) {
+    for (const v of violations) console.error(v);
+    process.exit(1);
+  }
+  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/)");
 }
 
-for (const dir of SOURCE_DIRS) {
-  const target = join(ROOT, dir);
-  // Only an absent top-level dir is tolerated; traversal errors inside an
-  // existing tree propagate and fail lint (CodeRabbit #111).
-  if (!existsSync(target)) continue;
-  walk(target);
+function isMainModule() {
+  const entry = process.argv[1];
+  if (entry === undefined || entry === "") return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return false;
+  }
 }
 
-if (violations.length > 0) {
-  for (const v of violations) console.error(v);
-  process.exit(1);
-}
-console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/)");
+if (isMainModule()) runMain();

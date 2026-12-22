@@ -13,16 +13,19 @@ references), and workers report back with
 `view.json` only), **monitor** (stall detection), **verifier**
 (tests/regressions only, never edits product files).
 
-> **Wake semantics (honest limit, probed #112):** `board_post` only
-> appends a message and `board_wait` returns immediately — neither wakes
-> a worker that has stopped waiting. `@name` is a *matching rule* (the
-> `member` field of `teamwork_board_read`, or
-> `opencode-teamwork board <runId> --member <name>`), not a delivery
-> mechanism. Re-waking a leaf means spawning a **fresh** worker session
-> that polls `teamwork_board_wait` for its brief; a post alone never
-> resumes an ended session. Coordinators must verify completion on the
-> board + on-disk artifacts, never from session return text — a leaf can
-> return cleanly having posted nothing at all.
+> **Wake semantics (honest limit, probed #112, Tier 3C):**
+> `teamwork_board_wait` **blocks** (≤55s per call; the agent re-calls on
+> `timeout`) and a `@name` post wakes a member parked inside it — wake is
+> delivery for parked members. But `board_post` alone never resumes a
+> **stopped/ended** session: re-waking a leaf means spawning a **fresh**
+> worker session under a fresh name (`teamwork_swarm_add` rejects bound
+> members — its resume path covers only never-bound members) whose
+> first `teamwork_board_wait` returns the brief. `@name`
+> remains a *matching rule* (`@own-name|@prefix|@all|@#channel`, own posts
+> excluded) on both the park and the `member`-filtered read paths.
+> Coordinators must verify completion on the board + on-disk artifacts,
+> never from session return text — a leaf can return cleanly having
+> posted nothing at all.
 
 Verified against **OpenCode v2.6.6** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
@@ -31,28 +34,41 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 
 | Path | What |
 |---|---|
-| `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
-| `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; 8 tools under namespace `teamwork` |
-| `src/cli/index.ts` | `doctor` / `status` (incl. advisory `incomplete=`) / `run create` / `board` |
+| `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
+| `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; teamwork tools under namespace `teamwork` (see Tools) |
+| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `monitor` / `kill` / `tiers` |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
-| `tests/unit/` | 92 tests (core/plugin/cli, bun:test) |
-| `tests/e2e/` | Real-runtime E2E: bundled plugin in a throwaway project, driven by the installed `opencode` binary (no mocked loader) |
+| `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
+| `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
 | `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs latest CLI; infra vs drift reporting) |
 
 ## Tools (`teamwork_*`)
 
 `ping`, `run_create`, `run_list`, `board_post`, `board_read`, `board_wait`,
-`view_write`, `plan_write`. All schemas are strict
-(`additionalProperties: false`) and re-validated in `execute`; failures
-return `ERROR: …` content instead of throwing into the host.
+`monitor_wait` (Tier 3E-A), `view_write`, `plan_write`, `swarm_add`,
+`swarm_status`, `swarm_kill`, `swarm_model`, `swarm_models`,
+`swarm_title`, `swarm_channel`, `workflow_run`, `workflow_status` —
+18 tools at full Tier-3 integration (17 before `monitor_wait`):
+swarm lifecycle over the host session API (bound spawn + board brief,
+land-guarded interrupt kill, conversation-kept model switch), a blocking
+board park, a monitor park that runs deterministic stall detection, and
+an in-plugin dynamic-workflow runtime (schema finish gate, token/agent/
+second budgets). All schemas are strict (`additionalProperties: false`)
+and re-validated in `execute`; failures return `ERROR: …` content
+instead of throwing into the host.
 
 Identity gates (fail-closed, #113): `view_write` exact
 `narrator`/`coordinator`, `plan_write` exact `coordinator`; standing-role
 sessions (`coordinator`/`narrator`/`monitor`/`verifier`) must post to the
 board as themselves — worker sessions post under their instance member
-name. A `permission.evaluate` hook denies `shell` for narrator/monitor
-(best-effort — host deny-mutation is documented unverified in
-`docs/NOTES.md`).
+name; the narrator's `board_post` is denied in the tool body.
+`swarm_kill` is coordinator/parent-only behind the land guard,
+`swarm_model` refuses busy members, `swarm_title` is coordinator-only.
+A `permission.evaluate` hook denies `shell` for narrator/monitor
+(best-effort — the host deny-mutation is still unverified on the live
+host: the 2026-12-22 Tier-3E-B probe was inconclusive because the shipped
+narrator frontmatter means shell/board_post are never offered to the
+narrator model, so no attempt was observed; see `GROUND_TRUTH.md` §9).
 
 **Completion protocol (#112):** briefs use exact member names (never a
 name that is a dash-prefix of a sibling's); workers bind reports with
@@ -64,11 +80,36 @@ the coordinator's board + artifact check is authoritative.
 
 Run artifacts live outside the target repo at
 `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/`
-(`run.json`, `board.jsonl`, `view.json`, `plan.json`).
+(`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`).
+Member workspaces (`inherit` = project dir, `share` = git worktree,
+`branch` = isolated clone) live inside the project at
+`.teamwork-workspaces/<runId>/<member>/` and are deleted on kill after
+landing.
+
+## Honest limits (degraded / blocked)
+
+- **Host quota numbers: blocked.** No OpenCode surface exposes
+  `quota_remaining`/`quota_resets`; `swarm_models` renders them
+  `unknown` and declared allowances/`[quota]` posts are operator
+  numbers, not measured host quota.
+- **CLI `kill` is cooperative-only:** it sets the killed flag a parked
+  `board_wait` polls; the host interrupt requires a live plugin session
+  (`swarm_kill` in-session does the real interrupt).
+- **Workflow from the bare CLI: blocked** (needs a live plugin session;
+  drive it via a coordinator session, e.g. `opencode run --session`).
+  Workflow background records are process-local.
+- **`mode`/`sandbox` config: no host equivalent** in the proven API
+  (agent frontmatter permissions + `--auto` govern; no fake flags).
+  `effort` maps to a runtime-listed model `variant`; named workflow
+  tiers are operator-declared (`tiers` CLI), never hardcoded.
+- **Fork is a fallback:** `swarm_add` fork injects the source session's
+  recent context into a fresh session — there is no true in-plugin fork.
 
 ## Setup
 
-Requires bun ≥1.4 and OpenCode v2.6.6. In your project `opencode.json`:
+Requires bun ≥1.4.4 (declared as `engines.bun` in `package.json`; the CLI
+bin runs under its `#!/usr/bin/env bun` shebang, so a node-only install
+cannot execute it) and OpenCode v2.6.6. In your project `opencode.json`:
 
 ```json
 { "experimental": { "todo": true, "subagent_depth": 2 } }
@@ -108,5 +149,5 @@ are reported distinctly from drift.
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
 
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,
-`v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114 (PRs
-#120/#121), #115 (PR #116) — all closed.
+`v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114
+(PRs #120/#121), #115 (PR #116) — all closed.

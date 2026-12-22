@@ -1,0 +1,99 @@
+import { describe, expect, test } from "bun:test";
+import {
+  findEmptyCatchOffsets,
+  hasEmptyCatch,
+  hasFocusedOrSkippedTest,
+  maskNonCode,
+} from "../../scripts/lint.mjs";
+
+// NOTE: the violating snippets below live inside string literals in this
+// file. scripts/lint.mjs masks string contents when scanning tests/, so
+// these specimens must not (and do not) trip the lint gate itself.
+
+describe("lint hasEmptyCatch (#158/#170/#194)", () => {
+  test("flags comment-only, semicolon-only and void bodies", () => {
+    expect(hasEmptyCatch("try { f(); } catch { /* swallow */ }")).toBe(true);
+    expect(hasEmptyCatch("try { f(); } catch {;}")).toBe(true);
+    expect(hasEmptyCatch("try { f(); } catch { // swallow\n}")).toBe(true);
+    expect(hasEmptyCatch("try { f(); } catch (e) { void e; }")).toBe(true);
+    expect(hasEmptyCatch("try { f(); } catch { void 0; }")).toBe(true);
+    expect(hasEmptyCatch("try { f(); } catch {}")).toBe(true);
+  });
+
+  test("flags empty promise handlers", () => {
+    expect(hasEmptyCatch("p.catch(() => {});")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => { /* swallow */ });")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => {;});")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => void 0);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(function () {});")).toBe(true);
+    expect(hasEmptyCatch('p["catch"](() => {});')).toBe(true);
+  });
+
+  test("does not flag effectful catches", () => {
+    expect(hasEmptyCatch("try { f(); } catch { return 1; }")).toBe(false);
+    expect(hasEmptyCatch("try { f(); } catch (e) { throw e; }")).toBe(false);
+    expect(hasEmptyCatch('try { f(); } catch (e) { fail("io"); }')).toBe(false);
+    expect(hasEmptyCatch("try { f(); } catch { count = undefined; }")).toBe(false);
+    expect(hasEmptyCatch("try { f(); } catch (e) { notes.push(String(e)); }")).toBe(false);
+    expect(hasEmptyCatch("p.catch(handler);")).toBe(false);
+    expect(hasEmptyCatch("p.catch(() => recover());")).toBe(false);
+  });
+
+  test("ignores catch spellings inside strings, comments and templates", () => {
+    expect(hasEmptyCatch('const s = "catch{}";')).toBe(false);
+    expect(hasEmptyCatch("const s = `catch{}`;")).toBe(false);
+    expect(hasEmptyCatch("// catch{}\ntry { f(); } catch { return; }")).toBe(false);
+    expect(hasEmptyCatch("const catcher = 1;")).toBe(false);
+  });
+
+  test("reports one offset per swallow site", () => {
+    const text =
+      "try { a(); } catch { /* x */ } try { b(); } catch (e) { throw e; } p.catch(() => {});";
+    expect(findEmptyCatchOffsets(text)).toHaveLength(2);
+  });
+});
+
+describe("lint hasFocusedOrSkippedTest (#195)", () => {
+  test("flags spaced, bracketed and newline-separated forms", () => {
+    expect(hasFocusedOrSkippedTest('test.only ("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test["only"]("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest("test['skip']('x', () => {});")).toBe(true);
+    expect(hasFocusedOrSkippedTest('test.skip\n("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('xit ("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test.only.concurrent("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test.only("x", () => {});')).toBe(true);
+  });
+
+  test("postfix ++/-- before a division slash does not mask later code as a regex", () => {
+    expect(hasFocusedOrSkippedTest('let n = 4; const rate = n++ / 2; test.only("x", () => {}); // tail')).toBe(true);
+    expect(hasFocusedOrSkippedTest('let n = 4; const rate = n-- / 2; test.only("x", () => {}); // tail')).toBe(true);
+    expect(hasEmptyCatch("let n = 4; const rate = n++ / 2; try { g(); } catch {} // tail")).toBe(true);
+    // Genuine regex literals stay masked.
+    expect(hasFocusedOrSkippedTest('const re = /test\\.only\\(/; const x = 1 / 2;')).toBe(false);
+  });
+
+  test("does not flag ordinary calls or lookalikes", () => {
+    expect(hasFocusedOrSkippedTest('test("x", () => {});')).toBe(false);
+    expect(hasFocusedOrSkippedTest('exit("x");')).toBe(false);
+    expect(hasFocusedOrSkippedTest("const only = cfg.only;")).toBe(false);
+    expect(hasFocusedOrSkippedTest('// test.only("x")\ntest("x", () => {});')).toBe(false);
+    expect(hasFocusedOrSkippedTest('const s = "test.only(";\ntest("x", () => {});')).toBe(false);
+  });
+});
+
+describe("lint maskNonCode", () => {
+  test("blanks string contents but preserves length and delimiters", () => {
+    const text = 'const s = "a.b"; // tail\nx();';
+    const masked = maskNonCode(text);
+    expect(masked.length).toBe(text.length);
+    expect(masked).toContain('"');
+    expect(masked).not.toContain("a.b");
+    expect(masked).not.toContain("tail");
+    expect(masked).toContain("x()");
+  });
+
+  test("handles regex literals and template interpolations", () => {
+    const text = "const r = /a+b/g; const t = `v=${f()}`; try { g(); } catch { /* x */ }";
+    expect(hasEmptyCatch(text)).toBe(true);
+  });
+});

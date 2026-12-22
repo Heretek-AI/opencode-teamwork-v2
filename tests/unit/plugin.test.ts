@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -8,6 +9,19 @@ import type {
   ToolDefinition,
   ToolResult,
 } from "../../src/plugin/index.ts";
+import {
+  MAX_BOARD_TEXT_BYTES,
+  MAX_GOAL_BYTES,
+  MAX_PLAN_BYTES,
+  addMember,
+  appendBoardMessage,
+  createRun,
+  getMember,
+  listMembers,
+  markMemberKilled,
+  readBoard,
+  updateMember,
+} from "../../src/core/index.ts";
 
 // Isolate the XDG store in a temp dir BEFORE importing the plugin (core
 // reads XDG_DATA_HOME at call time, but set it early regardless).
@@ -35,15 +49,191 @@ interface Captured {
   namespaces: Array<{ name: string; description: string }>;
   permissionHandlers: Map<string, HookHandler>;
   beforeHandlers: HookHandler[];
+  host: HostControl;
 }
 
-function fakeContext(options?: { throwOnPermissionHook?: boolean }): Captured {
+/** Tier 3D1 fake host seam: recording `ctx.session`/`ctx.model` stand-ins. */
+interface HostControl {
+  calls: Array<{ api: "session" | "model"; method: string; arg: unknown }>;
+  sessions: Map<string, Record<string, unknown>>;
+  contexts: Map<string, unknown>;
+  removedSessions: Set<string>;
+  getBusy: Set<string>;
+  getThrow: Set<string>;
+  /** Tier 3E-A: per-session `outcome` override returned by get(). */
+  getOutcome: Map<string, string>;
+  createThrowAgents: Set<string>;
+  promptThrowSessions: Set<string>;
+  interruptThrowSessions: Set<string>;
+  waitThrowSessions: Set<string>;
+  listResult: unknown;
+  defaultResult: unknown;
+  /** Tier 3D2: last prompt text per session (prompt responder + wait delay keying). */
+  promptTexts: Map<string, string>;
+  /** Tier 3D2: when set, prompt() seeds context() with an assistant reply. */
+  assistantForPrompt: ((sessionID: string, promptText: string) => string | undefined) | undefined;
+  /** Tier 3D2: raw `tokens` value returned by get() instead of the default breakdown. */
+  tokensOverride: unknown;
+  /** Tier 3D2: default wait() delay in ms (interrupt shortens it). */
+  waitDelayMs: number;
+  /** Tier 3D2: per-prompt wait() delay override (ms). */
+  waitDelayForPrompt: ((promptText: string) => number) | undefined;
+}
+
+function newHostControl(): HostControl {
+  return {
+    calls: [],
+    sessions: new Map(),
+    contexts: new Map(),
+    removedSessions: new Set(),
+    getBusy: new Set(),
+    getThrow: new Set(),
+    getOutcome: new Map(),
+    createThrowAgents: new Set(),
+    promptThrowSessions: new Set(),
+    interruptThrowSessions: new Set(),
+    waitThrowSessions: new Set(),
+    listResult: {
+      data: [
+        { id: "group/muse-x", providerID: "magpie", variants: [{ id: "low" }, { id: "high" }] },
+        { id: "plain-1", providerID: "acme", variants: [] },
+      ],
+    },
+    defaultResult: { data: { id: "group/muse-x", providerID: "magpie" } },
+    promptTexts: new Map(),
+    assistantForPrompt: undefined,
+    tokensOverride: undefined,
+    waitDelayMs: 0,
+    waitDelayForPrompt: undefined,
+  };
+}
+
+let fakeSessionCounter = 0;
+
+function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
+  // Tier 3D2: interrupt() shortens a delayed wait() (host-proven semantics).
+  const pendingWaits = new Map<string, () => void>();
+  const argRecord = (arg: unknown): Record<string, unknown> =>
+    arg !== null && typeof arg === "object" && !Array.isArray(arg) ? (arg as Record<string, unknown>) : {};
+  const record = (method: string, arg: unknown): Record<string, unknown> => {
+    host.calls.push({ api: "session", method, arg });
+    return argRecord(arg);
+  };
+  return {
+    create: async (arg?: unknown) => {
+      const input = record("create", arg);
+      const agent = typeof input["agent"] === "string" ? input["agent"] : "";
+      if (host.createThrowAgents.has(agent)) throw new Error(`boom-create-${agent}`);
+      fakeSessionCounter += 1;
+      const id = `ses_3d1fake_${fakeSessionCounter}`;
+      host.sessions.set(id, { id, agent: input["agent"], model: input["model"], location: input["location"] });
+      return { id, agent: input["agent"], location: input["location"] };
+    },
+    prompt: async (arg?: unknown) => {
+      const input = record("prompt", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.promptThrowSessions.has(sessionID)) throw new Error("boom-prompt");
+      const promptText = typeof input["text"] === "string" ? input["text"] : "";
+      host.promptTexts.set(sessionID, promptText);
+      const reply = host.assistantForPrompt?.(sessionID, promptText);
+      if (reply !== undefined) {
+        host.contexts.set(sessionID, [{ role: "assistant", type: "assistant", content: reply }]);
+      }
+      return { id: `msg_${sessionID}`, sessionID };
+    },
+    get: async (arg?: unknown) => {
+      const input = record("get", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.getThrow.has(sessionID)) throw new Error("boom-get");
+      const existing = host.sessions.get(sessionID);
+      const busy = host.getBusy.has(sessionID);
+      return {
+        id: sessionID,
+        agent: existing?.["agent"] ?? "worker",
+        model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
+        tokens: host.tokensOverride ?? { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
+        outcome: host.getOutcome.get(sessionID) ?? (busy ? undefined : "succeeded"),
+        time: busy ? { busy: 12345 } : { idle: 12345 },
+      };
+    },
+    context: async (arg?: unknown) => {
+      const input = record("context", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.contexts.has(sessionID)) return host.contexts.get(sessionID);
+      return [{ role: "user", content: `context-${sessionID}` }];
+    },
+    interrupt: async (arg?: unknown) => {
+      const input = record("interrupt", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.interruptThrowSessions.has(sessionID)) throw new Error("boom-interrupt");
+      const release = pendingWaits.get(sessionID);
+      if (release !== undefined) {
+        pendingWaits.delete(sessionID);
+        release();
+      }
+      return { interrupted: true };
+    },
+    wait: async (arg?: unknown) => {
+      const input = record("wait", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.waitThrowSessions.has(sessionID)) throw new Error("boom-wait");
+      const promptText = host.promptTexts.get(sessionID) ?? "";
+      const delay = host.waitDelayForPrompt?.(promptText) ?? host.waitDelayMs;
+      if (delay > 0) {
+        await new Promise<void>((resolveWait) => {
+          pendingWaits.set(sessionID, resolveWait);
+          setTimeout(() => {
+            pendingWaits.delete(sessionID);
+            resolveWait();
+          }, delay);
+        });
+      }
+      return {};
+    },
+    remove: async (arg?: unknown) => {
+      const input = record("remove", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      host.removedSessions.add(sessionID);
+      host.sessions.delete(sessionID);
+      return {};
+    },
+    switchModel: async (arg?: unknown) => {
+      const input = record("switchModel", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      const existing = host.sessions.get(sessionID);
+      if (existing !== undefined) existing["model"] = input["model"];
+      else host.sessions.set(sessionID, { id: sessionID, model: input["model"] });
+      return {};
+    },
+  };
+}
+
+function fakeModelApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
+  return {
+    list: async (arg?: unknown) => {
+      host.calls.push({ api: "model", method: "list", arg });
+      return host.listResult;
+    },
+    default: async (arg?: unknown) => {
+      host.calls.push({ api: "model", method: "default", arg });
+      return host.defaultResult;
+    },
+  };
+}
+
+function fakeContext(options?: {
+  throwOnPermissionHook?: boolean;
+  projectDir?: string;
+  withHostApi?: boolean;
+  hostControl?: HostControl;
+}): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
   const permissionHandlers = new Map<string, HookHandler>();
   const beforeHandlers: HookHandler[] = [];
+  const host = options?.hostControl ?? newHostControl();
   const ctx: PluginContext = {
-    location: { directory: projectDir },
+    location: { directory: options?.projectDir ?? projectDir },
     tool: {
       transform: (fn) =>
         fn({
@@ -60,8 +250,11 @@ function fakeContext(options?: { throwOnPermissionHook?: boolean }): Captured {
         permissionHandlers.set(name, handler);
       },
     },
+    ...(options?.withHostApi === true
+      ? { session: fakeSessionApi(host), model: fakeModelApi(host) }
+      : {}),
   };
-  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers };
+  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers, host };
 }
 
 function toolByName(tools: ToolDefinition[], name: string): ToolDefinition {
@@ -84,6 +277,21 @@ function parseJsonText(result: ToolResult): unknown {
   return JSON.parse(resultText(result)) as unknown;
 }
 
+/** Capture `console.warn` lines emitted by `fn` (the loud-signal fallback channel). */
+function captureWarnLines(fn: () => void): string[] {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    lines.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    fn();
+  } finally {
+    console.warn = original;
+  }
+  return lines;
+}
+
 function extractMessages(parsed: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>;
   if (parsed !== null && typeof parsed === "object" && Array.isArray((parsed as { messages?: unknown }).messages)) {
@@ -101,6 +309,16 @@ const EXPECTED_TOOLS = [
   "board_wait",
   "view_write",
   "plan_write",
+  "swarm_add",
+  "swarm_status",
+  "swarm_kill",
+  "swarm_model",
+  "swarm_models",
+  "swarm_title",
+  "swarm_channel",
+  "monitor_wait",
+  "workflow_run",
+  "workflow_status",
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
@@ -110,7 +328,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(typeof plugin.setup).toBe("function");
   });
 
-  test("setup registers the teamwork namespace and all 8 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 18 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -127,6 +345,21 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(toolByName(tools, "plan_write").input.required).toEqual(["runId", "plan"]);
     expect(toolByName(tools, "run_create").input.required ?? []).toEqual([]);
     expect(toolByName(tools, "board_read").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "swarm_add").input.required).toEqual(["runId", "name", "brief"]);
+    expect(toolByName(tools, "swarm_status").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "swarm_kill").input.required).toEqual(["runId", "name"]);
+    // Tier 3E-A: swarm_model's model is required only when effort is absent
+    // (enforced in execute); monitor_wait is the 18th tool.
+    expect(toolByName(tools, "swarm_model").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "monitor_wait").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "swarm_models").input.required ?? []).toEqual([]);
+    expect(toolByName(tools, "swarm_title").input.required).toEqual(["runId", "title"]);
+    expect(toolByName(tools, "swarm_channel").input.required).toEqual(["runId", "op"]);
+    expect(toolByName(tools, "workflow_run").input.required).toEqual(["description"]);
+    expect(toolByName(tools, "workflow_status").input.required).toEqual(["workflowId"]);
+    const addProps = toolByName(tools, "swarm_add").input.properties;
+    expect(addProps["name"]?.pattern).toBeDefined();
+    expect(addProps["model"]?.required).toEqual(["id", "providerID"]);
   });
 
   test("ping execute replies pong, echoing an optional message", async () => {
@@ -163,11 +396,14 @@ describe("run + board roundtrip (temp XDG store)", () => {
     const runId = created.runId as string;
 
     const posted = parseJsonText(
-      await toolByName(tools, "board_post").execute({
-        runId,
-        from: "coordinator",
-        text: "@alice first brief",
-      }),
+      await toolByName(tools, "board_post").execute(
+        {
+          runId,
+          from: "coordinator",
+          text: "@alice first brief",
+        },
+        { agent: "coordinator" },
+      ),
     ) as { seq?: unknown; text?: unknown };
     expect(posted.text).toBe("@alice first brief");
     expect(typeof posted.seq).toBe("number");
@@ -197,14 +433,14 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ) as { runId: string };
     const runId = created.runId;
     const post = toolByName(tools, "board_post").execute;
-    await post({ runId, from: "coordinator", text: "@alice hello alice" });
-    await post({ runId, from: "coordinator", text: "@bob for bob only" });
-    await post({ runId, from: "coordinator", text: "@all news for everyone" });
-    await post({ runId, from: "alice", text: "@alice talking to myself" });
+    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
+    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
 
     const woken = extractMessages(
       parseJsonText(
-        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 0 }),
+        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }),
       ),
     );
     const texts = woken.map((message) => String(message["text"]));
@@ -215,10 +451,55 @@ describe("run + board roundtrip (temp XDG store)", () => {
 
     const none = extractMessages(
       parseJsonText(
-        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 999 }),
+        await toolByName(tools, "board_wait").execute({ runId, member: "alice", sinceSeq: 999, timeoutMs: 0 }),
       ),
     );
     expect(none).toEqual([]);
+  });
+
+  test("board_read is visibility with wakes annotation (#251/#155); empty member = absent", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({}),
+    ) as { runId: string };
+    const runId = created.runId;
+    const post = toolByName(tools, "board_post").execute;
+    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
+    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
+
+    const read = toolByName(tools, "board_read").execute;
+    // Visibility: alice sees bob's brief too; `wakes` says whether it wakes HER.
+    const forAlice = extractMessages(parseJsonText(await read({ runId, member: "alice", sinceSeq: 0 })));
+    expect(forAlice.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(forAlice.map((m) => m["wakes"])).toEqual([true, false, true, false]);
+    const forBob = extractMessages(parseJsonText(await read({ runId, member: "bob", sinceSeq: 0 })));
+    expect(forBob.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(forBob.map((m) => m["wakes"])).toEqual([false, true, true, false]);
+    // Empty/whitespace-only member is treated as absent (documented #155 split):
+    // full visibility, no `wakes` annotation — never a silent wake-filter drop.
+    for (const blank of ["", "   ", "\u00a0"]) {
+      const blankRead = extractMessages(parseJsonText(await read({ runId, member: blank })));
+      expect(blankRead.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+      expect(blankRead[0]?.["wakes"]).toBeUndefined();
+    }
+    const noMember = extractMessages(parseJsonText(await read({ runId })));
+    expect(noMember.map((m) => m["seq"])).toEqual([1, 2, 3, 4]);
+    expect(noMember[0]?.["wakes"]).toBeUndefined();
+    // A non-empty but invalid member is validated -> ERROR content.
+    expectError(await read({ runId, member: "@" }));
+    // board_wait keeps wake-filtered semantics; empty/invalid member yields ERROR content.
+    const wait = toolByName(tools, "board_wait").execute;
+    expect(
+      extractMessages(parseJsonText(await wait({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }))).map((m) => m["seq"]),
+    ).toEqual([1, 3]);
+    expectError(await wait({ runId, member: "", sinceSeq: 0 }));
+    expectError(await wait({ runId, member: "   ", sinceSeq: 0 }));
+    expectError(await wait({ runId, member: "@", sinceSeq: 0 }));
+    // New uppercase authors are rejected by core strict naming (#251).
+    expectError(await post({ runId, from: "Alice", text: "hi" }, { agent: "worker" }));
   });
 
   test("view_write and plan_write delegate §8 validation to core and succeed on valid shapes", async () => {
@@ -322,13 +603,17 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
     expect(narratorRead["effect"]).toBe("allow");
   });
 
-  test("permission handler does not throw on a frozen event", () => {
+  test("permission handler does not throw on a frozen event, and the unapplied deny is loud (#169)", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
     const handler = permissionHandlers.get("evaluate");
     if (!handler) throw new Error("permission evaluate handler not registered");
     const frozen = Object.freeze({ agent: "narrator", action: "shell", effect: "allow" });
-    expect(() => handler(frozen)).not.toThrow();
+    const lines = captureWarnLines(() => {
+      expect(() => handler(frozen)).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
+    expect(lines.join("\n")).toContain("never proven on the live host");
   });
 
   test("tool.execute.before denies view_write from non-narrator/coordinator agents only", () => {
@@ -410,12 +695,12 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
       await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
     ) as { seq?: unknown };
     expect(typeof workerPost.seq).toBe("number");
-    // Unknown/absent agent stays unconstrained (only exact standing roles
-    // bind), matching the default-agent E2E flow.
-    const unknownPost = parseJsonText(
-      await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }),
-    ) as { seq?: unknown };
-    expect(typeof unknownPost.seq).toBe("number");
+    // Unknown/absent agent now fails closed (#168): authorship must not
+    // default open. The dedicated #168 matrix test below pins every shape.
+    expectError(await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }));
+    expectError(
+      await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }, { agent: "" }),
+    );
   });
 
   test("plan_write fails closed for non-coordinator agents (#113)", async () => {
@@ -452,9 +737,11 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
   test("a throwing permission registrar does not break setup; cleanup returns notes", () => {
     const { ctx, tools } = fakeContext({ throwOnPermissionHook: true });
     let cleanup: ReturnType<typeof plugin.setup> | undefined;
-    expect(() => {
-      cleanup = plugin.setup(ctx);
-    }).not.toThrow();
+    captureWarnLines(() => {
+      expect(() => {
+        cleanup = plugin.setup(ctx);
+      }).not.toThrow();
+    });
     expect(tools.map((tool) => tool.name)).toContain("ping");
     if (!cleanup) throw new Error("setup returned no cleanup");
     const notes = cleanup();
@@ -463,5 +750,3333 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
     // Handlers are also exposed on the cleanup return for returning-hooks hosts.
     expect(typeof cleanup.hooks["permission.evaluate"]).toBe("function");
     expect(typeof cleanup.hooks["tool.execute.before"]).toBe("function");
+  });
+});
+
+describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201/#209)", () => {
+  function asCtx(value: unknown): PluginContext {
+    return value as PluginContext;
+  }
+
+  function captureWarn(fn: () => void): string[] {
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(" "));
+    };
+    try {
+      fn();
+    } finally {
+      console.warn = original;
+    }
+    return lines;
+  }
+
+  test("plugin.version matches package.json version (#209)", () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { version?: unknown };
+    expect(typeof pkg.version).toBe("string");
+    if (typeof pkg.version !== "string") throw new Error("package.json version missing");
+    expect(plugin.version).toBe(pkg.version);
+  });
+
+  test("setup({}) / setup(null) / setup(undefined) / tool undefined never throw and warn loudly (#199/#201)", () => {
+    for (const bad of [{}, null, undefined, { tool: undefined }]) {
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      const lines = captureWarn(() => {
+        expect(() => {
+          cleanup = plugin.setup(asCtx(bad));
+        }).not.toThrow();
+      });
+      expect(typeof cleanup).toBe("function");
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+    }
+  });
+
+  test("throwing transform / editor.add never escape setup; degradation is loud (#149)", () => {
+    const throwingTransform = {
+      location: { directory: projectDir },
+      tool: { transform: () => { throw new Error("boom-transform"); } },
+    };
+    let lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingTransform))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-transform");
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+
+    const throwingAdd = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: unknown) => void) =>
+          fn({ namespace: () => {}, add: () => { throw new Error("boom-add"); } }),
+      },
+    };
+    lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingAdd))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-add");
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  test("editor.namespace missing/throwing does not block tool adds (#199)", () => {
+    const makeEditor = (tools: ToolDefinition[], withNamespace: "missing" | "throwing") => ({
+      ...(withNamespace === "missing" ? {} : { namespace: () => { throw new Error("boom-namespace"); } }),
+      add: (tool: ToolDefinition) => tools.push(tool),
+    });
+    for (const mode of ["missing", "throwing"] as const) {
+      const tools: ToolDefinition[] = [];
+      const editor = makeEditor(tools, mode);
+      const ctx = { location: { directory: projectDir }, tool: { transform: (fn: (e: unknown) => void) => fn(editor) } };
+      captureWarn(() => {
+        expect(() => plugin.setup(asCtx(ctx))).not.toThrow();
+      });
+      expect(tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    }
+  });
+
+  test("throwing getters on ctx.tool / ctx.permission / ctx.hook / ctx.log never break setup (#150)", () => {
+    const withGetter = (key: string, value: unknown) => {
+      const ctx: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+      Object.defineProperty(ctx, key, {
+        get() { throw new Error(`${key} getter boom`); },
+        configurable: true,
+      });
+      return ctx;
+    };
+    const cases = [
+      withGetter("tool", {}),
+      withGetter("permission", { tool: { transform: () => {} } }),
+      withGetter("hook", { tool: { transform: () => {} } }),
+      withGetter("log", { tool: { transform: () => {} } }),
+    ];
+    for (const ctx of cases) {
+      captureWarn(() => {
+        expect(() => plugin.setup(asCtx(ctx))).not.toThrow();
+      });
+    }
+    // A throwing ctx.log.warn must fall back to console.warn, still never
+    // throwing. No tool registrar here, so setup signals degraded at once
+    // (a transform that never fires its callback signals nothing — covered
+    // by the host-drift positive-evidence grep, not a unit assertion).
+    const throwingLog = {
+      log: { warn: () => { throw new Error("log boom"); }, error: () => { throw new Error("log boom"); } },
+    };
+    const lines = captureWarn(() => {
+      expect(() => plugin.setup(asCtx(throwingLog))).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  test("tool hook registers under canonical short name execute.before, never tool.execute.before (#196)", () => {
+    const names: string[] = [];
+    const captured = new Map<string, HookHandler>();
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: () => void }) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+        hook: (name: string, handler: HookHandler) => {
+          names.push(name);
+          captured.set(name, handler);
+        },
+      },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => {
+      cleanup = plugin.setup(asCtx(ctx));
+    });
+    expect(names).toContain("execute.before");
+    expect(names).not.toContain("tool.execute.before");
+    expect(captured.get("execute.before")).toBeDefined();
+    // Returned hooks-record keys stay long-name/compat for returning-hooks hosts.
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    const registeredBefore = captured.get("execute.before");
+    if (!registeredBefore) throw new Error("execute.before handler not captured");
+    expect(cleanup.hooks["tool.execute.before"]).toBe(registeredBefore);
+    // #218: the handler captured via ONLY this registrar shape is callable
+    // with the right gate effect (not merely registered).
+    const gated: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
+    registeredBefore(gated);
+    expect(gated["effect"]).toBe("deny");
+  });
+
+  test("successful registration emits the positive [teamwork] registered line (#201)", () => {
+    const { ctx } = fakeContext();
+    const lines = captureWarn(() => {
+      plugin.setup(ctx);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] registered 18 tools");
+  });
+
+  test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
+    const { ctx } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const permission = cleanup.hooks["permission.evaluate"];
+    const before = cleanup.hooks["tool.execute.before"];
+    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+    const asEvent = (value: unknown) => value as Record<string, unknown>;
+    const throwingAgent = new Proxy(
+      { agent: "narrator", action: "shell", tool: "view_write" },
+      {
+        get(target, prop) {
+          if (prop === "agent") throw new Error("agent getter boom");
+          return Reflect.get(target, prop) as unknown;
+        },
+      },
+    );
+    const throwingExtensible = new Proxy(
+      { agent: "narrator", action: "shell" },
+      {
+        isExtensible() { throw new Error("isExtensible boom"); },
+      },
+    );
+    const revoked = Proxy.revocable({ agent: "narrator", action: "shell", tool: "view_write" }, {});
+    revoked.revoke();
+    const malformed: unknown[] = [null, undefined, "shell", 42, {}, throwingAgent, throwingExtensible, revoked.proxy];
+    captureWarnLines(() => {
+      for (const event of malformed) {
+        expect(() => permission(asEvent(event))).not.toThrow();
+        expect(() => before(asEvent(event))).not.toThrow();
+      }
+      expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
+    });
+  });
+});
+
+// Tier 1C regression suites (#168/#169/#243). Each test below fails on the
+// pre-fix plugin (verified by stash-and-run against the base sources).
+describe("board_post identity fail-closed (#168)", () => {
+  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string }> {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "identity matrix" }),
+    ) as { runId: string };
+    return { post: toolByName(tools, "board_post").execute, runId: created.runId };
+  }
+
+  test("unknown/empty/object-shaped/sharded agents are refused for every author", async () => {
+    const { post, runId } = await setupRun();
+    const refusedContexts: Array<[string, unknown]> = [
+      ["no call context", undefined],
+      ["empty context", {}],
+      ["empty agent", { agent: "" }],
+      ["blank agent", { agent: "   " }],
+      ["object agent narrator", { agent: { name: "narrator" } }],
+      ["object agent id coordinator", { agent: { id: "coordinator" } }],
+      ["array agent", { agent: ["coordinator"] }],
+      ["numeric agent", { agent: 42 }],
+      ["shard narrator-1", { agent: "narrator-1" }],
+      ["shard coordinator-1", { agent: "coordinator-1" }],
+      ["lookalike worker-coordinator", { agent: "worker-coordinator" }],
+      ["nested info object agent", { info: { agent: { name: "monitor" } } }],
+    ];
+    for (const [label, callCtx] of refusedContexts) {
+      for (const from of ["coordinator", "narrator", "alice"]) {
+        const text = expectError(
+          await post({ runId, from, text: `${label} spoof` }, callCtx as never),
+        );
+        expect(text).toContain("board_post denied");
+      }
+    }
+  });
+
+  test("legitimate coordinator and named-member identities still post", async () => {
+    const { post, runId } = await setupRun();
+    // #238 supersedes the old "exact narrator as itself" ok-case: the
+    // narrator is files-only and its board_post is now refused (Tier 2B
+    // suite below pins the denial with its reason).
+    const okCases: Array<[string, string, unknown]> = [
+      ["exact coordinator", "coordinator", { agent: "coordinator" }],
+      ["case-variant Coordinator", "coordinator", { agent: "Coordinator" }],
+      ["exact monitor as itself", "monitor", { agent: "MONITOR" }],
+      ["worker agent, instance member name", "alice", { agent: "worker" }],
+      ["named member shard alice-1", "alice-1", { agent: "alice-1" }],
+      ["nested info string agent coordinator", "coordinator", { info: { agent: "coordinator" } }],
+    ];
+    for (const [label, from, callCtx] of okCases) {
+      const posted = parseJsonText(
+        await post({ runId, from, text: `${label} post` }, callCtx as never),
+      ) as { seq?: unknown; from?: unknown };
+      expect(typeof posted.seq).toBe("number");
+      expect(posted.from).toBe(from);
+    }
+  });
+
+  test("exact standing roles stay bound to their own name", async () => {
+    const { post, runId } = await setupRun();
+    expectError(await post({ runId, from: "alice", text: "spoof" }, { agent: "verifier" }));
+    expectError(await post({ runId, from: "coordinator", text: "spoof" }, { agent: "monitor" }));
+  });
+});
+
+describe("permission hook shape variants + verified deny (#169)", () => {
+  test("shell denial covers bash/shell.execute/tool-field/object/info/shard variants", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const denyCases: Array<Record<string, unknown>> = [
+      { agent: "narrator", action: "bash", effect: "allow" },
+      { agent: "narrator", action: "shell.execute", effect: "allow" },
+      { agent: "narrator", action: "Shell", effect: "allow" },
+      { agent: "monitor", tool: "shell", effect: "allow" },
+      { agent: "monitor", tool: { name: "bash" }, effect: "allow" },
+      { agent: { name: "narrator" }, action: "shell", effect: "allow" },
+      { agent: { id: "monitor" }, action: "shell", effect: "allow" },
+      { info: { agent: "narrator" }, action: "shell", effect: "allow" },
+      { info: { agent: { name: "monitor" } }, action: "shell", effect: "allow" },
+      { agent: "narrator-1", action: "shell", effect: "allow" },
+      { agent: "team/monitor", action: "bash", effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+    const allowCases: Array<Record<string, unknown>> = [
+      { agent: "alice", action: "shell", effect: "allow" },
+      { agent: "narrator", action: "read", effect: "allow" },
+      { agent: "coordinator", action: "bash", effect: "allow" },
+      { agent: "worker", action: "shell.execute", effect: "allow" },
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("non-extensible event: deny is loud and the handler never throws", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const sealed = Object.preventExtensions({ agent: "narrator", action: "shell", effect: "allow" });
+    const lines = captureWarnLines(() => {
+      expect(() => handler(sealed)).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
+    expect(lines.join("\n")).toContain("narrator");
+  });
+
+  test("hook registration failure is loud at setup, not only in cleanup notes", () => {
+    const { ctx } = fakeContext({ throwOnPermissionHook: true });
+    const lines = captureWarnLines(() => {
+      plugin.setup(ctx);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: hook registration failed (permission hook (evaluate))");
+    expect(lines.join("\n")).toContain("boom-permission");
+  });
+
+  test("missing hook registrars are loud at setup (hookless plugin is visible)", () => {
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: unknown) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+      },
+    };
+    const lines = captureWarnLines(() => {
+      plugin.setup(ctx as PluginContext);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: hook registration degraded");
+  });
+
+  test("tool.execute.before shape variants: object tool names still gate view/plan writes", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+    const objectTool: Record<string, unknown> = { tool: { name: "teamwork_view_write" }, agent: "alice", effect: "allow" };
+    handler(objectTool);
+    expect(objectTool["effect"]).toBe("deny");
+    const infoTool: Record<string, unknown> = { info: { name: "plan_write", agent: "narrator" }, effect: "allow" };
+    handler(infoTool);
+    expect(infoTool["effect"]).toBe("deny");
+  });
+});
+
+describe("workers must not spawn subagents (#243)", () => {
+  // Corrected spec (integration E2E regression): denial is keyed to swarm
+  // SUBAGENT-ROLE agents, not "everyone except coordinator". A coordinator-
+  // only gate denied the default-agent root session's legitimate spawn in
+  // tests/e2e depth-2 (`Permission denied: subagent`). Primary/default/
+  // general/unknown sessions keep the host spawn contract (subagent_depth
+  // bounds nesting); Tier-3 member-session binding will close the
+  // worker-running-as-general residual.
+  test("tool.execute.before denies spawn tools for swarm subagent roles and allows coordinator/primary", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    captureWarnLines(() => plugin.setup(ctx));
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+    const denyCases: Array<Record<string, unknown>> = [
+      { tool: "task", agent: "worker", effect: "allow" },
+      { tool: "teamwork_task", agent: "narrator", effect: "allow" },
+      { tool: { name: "spawn" }, agent: "monitor", effect: "allow" },
+      { tool: "subagent", agent: "verifier", effect: "allow" },
+      { tool: "task", agent: { name: "worker" }, effect: "allow" },
+      { tool: "subagent_spawn", agent: "worker-alpha", effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+    }
+    const allowCases: Array<Record<string, unknown>> = [
+      { tool: "task", agent: "coordinator", effect: "allow" },
+      { tool: "teamwork_subagent", agent: "Coordinator", effect: "allow" },
+      { tool: "task", agent: { name: "coordinator" }, effect: "allow" },
+      { tool: "subagent_spawn", agent: "coordinator-1", effect: "allow" },
+      { tool: "subagent", agent: "alice", effect: "allow" },
+      { tool: "task", effect: "allow" },
+      { tool: "subagent", agent: "general", effect: "allow" },
+      { tool: "task", agent: "build", effect: "allow" },
+      { tool: "todowrite", agent: "worker", effect: "allow" },
+      { tool: "board_post", agent: "worker", effect: "allow" },
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("permission.evaluate denies spawn actions for swarm subagent roles only", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    captureWarnLines(() => plugin.setup(ctx));
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const deniedCases: Array<Record<string, unknown>> = [
+      { agent: "worker", action: "subagent", effect: "allow" },
+      { agent: "narrator", action: "spawn", effect: "allow" },
+      { agent: "monitor", action: "task", effect: "allow" },
+      { agent: "verifier", tool: "task", effect: "allow" },
+      { agent: { name: "worker" }, action: "subagent", effect: "allow" },
+    ];
+    for (const event of deniedCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+    }
+    const allowedCases: Array<Record<string, unknown>> = [
+      { agent: "coordinator", action: "subagent", effect: "allow" },
+      { agent: "alice", action: "task", effect: "allow" },
+      { action: "spawn", effect: "allow" },
+      { agent: "general", action: "subagent", effect: "allow" },
+    ];
+    for (const event of allowedCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+});
+
+describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159)", () => {
+  test("tool schemas mirror core constraints: runId/member patterns, sinceSeq minimum, text caps, §8 required lists", () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const props = (name: string) => toolByName(tools, name).input.properties;
+
+    for (const name of ["board_post", "board_read", "board_wait", "view_write", "plan_write"]) {
+      const runId = props(name)["runId"];
+      expect(runId?.type).toBe("string");
+      expect(runId?.pattern).toBe("^[a-z0-9-]{1,40}$");
+      expect(runId?.minLength).toBe(1);
+      expect(runId?.maxLength).toBe(40);
+    }
+    for (const name of ["board_read", "board_wait"]) {
+      const sinceSeq = props(name)["sinceSeq"];
+      expect(sinceSeq?.type).toBe("integer");
+      expect(sinceSeq?.minimum).toBe(0);
+      const member = props(name)["member"];
+      expect(member?.type).toBe("string");
+      expect(member?.pattern).toBe("^[a-z][a-z0-9-]{0,31}$");
+      expect(member?.minLength).toBe(1);
+    }
+    expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
+    expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
+
+    const view = props("view_write")["view"];
+    expect(view?.type).toBe("object");
+    expect(view?.required).toEqual([
+      "version",
+      "as_of_seq",
+      "updated_at",
+      "headline",
+      "phase",
+      "attention",
+      "workstreams",
+      "milestones",
+      "risks",
+      "goal",
+      "running_summary",
+      "threads",
+      "reel",
+    ]);
+    expect(view?.properties?.["threads"]?.minItems).toBe(1);
+    expect(view?.properties?.["threads"]?.maxItems).toBe(6);
+    expect(view?.properties?.["threads"]?.items?.required).toEqual(["id"]);
+    expect(view?.properties?.["reel"]?.properties?.["frames"]?.minItems).toBe(2);
+    expect(view?.properties?.["reel"]?.properties?.["frames"]?.maxItems).toBe(24);
+
+    const plan = props("plan_write")["plan"];
+    expect(plan?.type).toBe("object");
+    expect(plan?.required).toEqual(["goal", "tasks", "threads"]);
+    expect(plan?.description).toContain(String(MAX_PLAN_BYTES));
+    expect(plan?.properties?.["goal"]?.required).toEqual(["title", "line"]);
+    expect(plan?.properties?.["threads"]?.minItems).toBe(1);
+    expect(plan?.properties?.["threads"]?.maxItems).toBe(6);
+    expect(plan?.properties?.["threads"]?.items?.required).toEqual(["id", "title", "goal", "tasks"]);
+    expect(plan?.properties?.["tasks"]?.additionalProperties).toEqual({ type: "string", minLength: 1 });
+  });
+
+  test("oversize goal/text yield bounded ERROR content via core caps (#153)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const goalError = expectError(
+      await toolByName(tools, "run_create").execute({ goal: "g".repeat(MAX_GOAL_BYTES + 1) }),
+    );
+    expect(goalError).toContain("goal must be at most");
+
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "bounds" }),
+    ) as { runId: string };
+    const textError = expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "coordinator", text: "x".repeat(MAX_BOARD_TEXT_BYTES + 1) },
+        { agent: "coordinator" },
+      ),
+    );
+    expect(textError).toContain("message text must be at most");
+  });
+
+  test("huge echoed fragments truncated with marker (#159): runId, unknown key, newline member", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "echo bounds" }),
+    ) as { runId: string };
+    const runIdError = expectError(
+      await toolByName(tools, "board_read").execute({ runId: "a".repeat(10_000) }),
+    );
+    expect(runIdError.length).toBeLessThan(400);
+    expect(runIdError).toContain("…");
+    expect(runIdError.startsWith("ERROR: invalid runId: ")).toBe(true);
+
+    const keyError = expectError(
+      await toolByName(tools, "board_post").execute(
+        {
+          runId: created.runId,
+          from: "coordinator",
+          text: "hi",
+          ["k".repeat(10_000)]: 1,
+        },
+        { agent: "coordinator" },
+      ),
+    );
+    expect(keyError.length).toBeLessThan(400);
+    expect(keyError).toContain("…");
+    expect(keyError).toContain("unexpected input field:");
+
+    const newlineError = expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "alice\nFAKE-LOG", text: "hi" },
+        { agent: "worker" },
+      ),
+    );
+    expect(newlineError).not.toContain("\n");
+    expect(newlineError).toContain("\\nFAKE-LOG");
+  });
+});
+
+describe("narrator files-only role binding (#238)", () => {
+  const validViewFixture = {
+    version: 1,
+    as_of_seq: 1,
+    updated_at: "2026-12-21T00:00:00.000Z",
+    headline: "narrator gate",
+    phase: { label: "build", index: 1, total: 1 },
+    attention: [],
+    workstreams: [],
+    milestones: [],
+    risks: [],
+    goal: "ship it",
+    running_summary: "in progress",
+    threads: [{ id: "main", state: "active" }],
+    reel: { frames: ["first", "second"] },
+  };
+
+  test("tool.execute.before denies narrator board_post/board_wait with reason; allows view_write, coordinator and worker posts", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+
+    const postNarrator: Record<string, unknown> = { tool: "teamwork_board_post", agent: "narrator", effect: "allow" };
+    handler(postNarrator);
+    expect(postNarrator["effect"]).toBe("deny");
+    expect(postNarrator["denied"]).toBe(true);
+
+    const waitNarrator: Record<string, unknown> = { tool: "board_wait", agent: "Narrator", effect: "allow" };
+    handler(waitNarrator);
+    expect(waitNarrator["effect"]).toBe("deny");
+
+    const objectNarrator: Record<string, unknown> = {
+      tool: "board_post",
+      agent: { name: "narrator" },
+      effect: "allow",
+    };
+    handler(objectNarrator);
+    expect(objectNarrator["effect"]).toBe("deny");
+
+    const viewNarrator: Record<string, unknown> = { tool: "teamwork_view_write", agent: "narrator", effect: "allow" };
+    handler(viewNarrator);
+    expect(viewNarrator["effect"]).toBe("allow");
+
+    const postCoordinator: Record<string, unknown> = { tool: "board_post", agent: "coordinator", effect: "allow" };
+    handler(postCoordinator);
+    expect(postCoordinator["effect"]).toBe("allow");
+
+    const postWorker: Record<string, unknown> = { tool: "board_post", agent: "worker", effect: "allow" };
+    handler(postWorker);
+    expect(postWorker["effect"]).toBe("allow");
+
+    const notes = cleanup().join("\n");
+    expect(notes).toContain("board_post denied for narrator");
+    expect(notes).toContain("board_wait denied for narrator");
+  });
+
+  test("tool bodies refuse narrator posts/waits with reason; narrator view_write, coordinator and worker posts allowed", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "narrator gate" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+
+    const denied = expectError(
+      await post({ runId: created.runId, from: "narrator", text: "@all hi" }, { agent: "narrator" }),
+    );
+    expect(denied).toContain("board_post denied");
+    expect(denied).toContain("narrator");
+
+    const waitDenied = expectError(
+      await toolByName(tools, "board_wait").execute(
+        { runId: created.runId, member: "narrator", sinceSeq: 0 },
+        { agent: "narrator" },
+      ),
+    );
+    expect(waitDenied).toContain("board_wait denied");
+
+    const viewOk = parseJsonText(
+      await toolByName(tools, "view_write").execute(
+        { runId: created.runId, view: validViewFixture },
+        { agent: "narrator" },
+      ),
+    ) as { ok?: unknown };
+    expect(viewOk.ok).toBe(true);
+
+    const coordinatorPost = parseJsonText(
+      await post({ runId: created.runId, from: "coordinator", text: "@alice brief" }, { agent: "coordinator" }),
+    ) as { seq?: unknown };
+    expect(typeof coordinatorPost.seq).toBe("number");
+
+    const workerPost = parseJsonText(
+      await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
+    ) as { seq?: unknown };
+    expect(typeof workerPost.seq).toBe("number");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 2C test pressure (#216/#217/#218/#221). #216's visibility semantics
+// were pinned by Tier 2A's test above via plugin posts; the test below adds
+// the remaining real_remaining gap: seeding the store DIRECTLY through the
+// real core API (createRun/appendBoardMessage on disk) and exact sinceSeq
+// slicing through the plugin tool, so a wake-filter sabotage of board_read
+// (messagesFor in place of readBoardForMember) goes red here.
+// ---------------------------------------------------------------------------
+
+describe("Tier 2C #216: board_read over a directly core-seeded store", () => {
+  test("peer brief visible by seq, per-message wakes exact, sinceSeq slicing exact", async () => {
+    const handle = createRun(projectDir, { goal: "tier2c-seed" });
+    const seed: Array<[string, string]> = [
+      ["coordinator", "@alice first brief"],
+      ["coordinator", "@bob peer brief for bob"],
+      ["coordinator", "@all broadcast"],
+      ["alice", "@alice talking to myself"],
+      ["coordinator", "plain note no mention"],
+    ];
+    for (const [from, text] of seed) appendBoardMessage(handle.runDir, { from, text });
+    // Sanity: the seeding above really landed on disk through core.
+    expect(readBoard(handle.runDir).map((m) => m["text"])).toEqual(seed.map(([, t]) => t));
+
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const read = toolByName(tools, "board_read").execute;
+
+    // Visibility: alice sees bob's peer brief (#2) too; wakes says whether
+    // it wakes HER (own=false, @all=true, @other=false, plain=false).
+    const forAlice = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 0 })));
+    expect(forAlice.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    expect(forAlice.map((m) => m["text"])).toEqual(seed.map(([, t]) => t));
+    expect(forAlice.map((m) => m["wakes"])).toEqual([true, false, true, false, false]);
+
+    const forBob = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "bob", sinceSeq: 0 })));
+    expect(forBob.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    expect(forBob.map((m) => m["wakes"])).toEqual([false, true, true, false, false]);
+
+    // Exact sinceSeq slicing (2A's test only sliced at 0): seq > sinceSeq.
+    const sliced = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 2 })));
+    expect(sliced.map((m) => m["seq"])).toEqual([3, 4, 5]);
+    expect(sliced.map((m) => m["wakes"])).toEqual([true, false, false]);
+    const tail = extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 4 })));
+    expect(tail.map((m) => m["seq"])).toEqual([5]);
+    expect(tail.map((m) => m["wakes"])).toEqual([false]);
+    expect(extractMessages(parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 5 })))).toEqual([]);
+
+    // No member: whole visible board after sinceSeq, no wakes annotation.
+    const noMember = extractMessages(parseJsonText(await read({ runId: handle.runId, sinceSeq: 2 })));
+    expect(noMember.map((m) => m["seq"])).toEqual([3, 4, 5]);
+    expect(noMember[0]?.["wakes"]).toBeUndefined();
+  });
+});
+
+describe("Tier 2C #217: hook extraction against GT §9 event shapes", () => {
+  // GT §9 live-observed keys — tool.execute.before: [tool, info, codemode,
+  // sessionID, agent, messageID, id, input]; permission.evaluate:
+  // [sessionID, agent, action, resources, metadata, source, effect];
+  // execute ctx: [sessionID, agent, messageID, id, progress, tool, signal].
+  // Tier 1C covered flat + some object/info variants; these fill the
+  // remaining full-key-set and fallback-field shapes (info.id, info.tool,
+  // tool.id-only objects, top-level name).
+  const gtKeys = {
+    codemode: false,
+    sessionID: "ses_tier2c",
+    messageID: "msg_tier2c",
+    id: "call_tier2c",
+    input: {},
+  } as const;
+
+  test("tool.execute.before: GT full-key, tool-object-id, info.id/info.tool/name shapes gate view/plan", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+
+    const denyCases: Array<Record<string, unknown>> = [
+      // Full §9 key set, flat tool/agent.
+      { ...gtKeys, tool: "teamwork_view_write", info: { name: "teamwork_view_write" }, agent: "alice", effect: "allow" },
+      // Tool-object with ONLY id (no name); agent nested in info.
+      { ...gtKeys, tool: { id: "teamwork_view_write" }, info: { agent: "alice" }, effect: "allow" },
+      // Info-only: name + agent, no top-level tool/agent keys.
+      { ...gtKeys, info: { name: "plan_write", agent: "alice" }, effect: "allow" },
+      // Info-only via info.id fallback; object-shaped nested agent.
+      { ...gtKeys, info: { id: "teamwork_plan_write", agent: { name: "alice" } }, effect: "allow" },
+      // Top-level name key (toolNameOf's event.name fallback).
+      { ...gtKeys, name: "teamwork_view_write", agent: "alice", effect: "allow" },
+      // Narrator board_post via tool-object name + info.agent.
+      { ...gtKeys, tool: { name: "board_post" }, info: { agent: "narrator" }, effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+
+    const allowCases: Array<Record<string, unknown>> = [
+      // Info.id tool name + exact coordinator agent in info.
+      { ...gtKeys, info: { id: "plan_write", agent: "coordinator" }, effect: "allow" },
+      // info.tool string fallback + narrator for view_write.
+      { ...gtKeys, info: { tool: "view_write", agent: "narrator" }, effect: "allow" },
+      // Tool-object name + coordinator for view_write.
+      { ...gtKeys, tool: { name: "teamwork_view_write" }, info: { agent: "coordinator" }, effect: "allow" },
+      // Worker board_post in a full §9 shape is not narrator-gated.
+      { ...gtKeys, tool: "teamwork_board_post", info: { agent: "worker" }, effect: "allow" },
+      // Object-shaped coordinator agent for plan_write (agentOf sees the
+      // string candidate? No: object -> "" -> deny is correct fail-closed,
+      // so this case must NOT be here; see denyCases info.id object agent.)
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("permission.evaluate: GT key set with nested shell identity denies, coordinator allows", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+
+    const denyCases: Array<Record<string, unknown>> = [
+      // tool-object id "bash" + object-shaped monitor id.
+      {
+        sessionID: "ses_tier2c", agent: { id: "monitor" }, action: "shell",
+        resources: [], metadata: {}, source: "test", tool: { id: "bash" }, effect: "allow",
+      },
+      // Shell tool name carried only in info.name; agent only in info.agent.
+      { sessionID: "ses_tier2c", info: { name: "bash", agent: "narrator" }, effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+
+    const allow: Record<string, unknown> = {
+      sessionID: "ses_tier2c", info: { name: "bash", agent: "coordinator" }, effect: "allow",
+    };
+    handler(allow);
+    expect(allow["effect"]).toBe("allow");
+  });
+
+  test("view_write/plan_write tool bodies read the agent from GT execute-ctx shapes", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const handle = createRun(projectDir, { goal: "tier2c-gate-ctx" });
+    const plan = {
+      goal: { title: "ship the ground truth", line: "one line goal" },
+      tasks: { alice: "do the thing" },
+      threads: [{ id: "main", title: "main thread", goal: "main goal", tasks: ["t1"] }],
+    };
+    const view = {
+      version: 1, as_of_seq: 0, updated_at: "2026-12-21T00:00:00.000Z", headline: "gt ctx",
+      phase: { label: "build", index: 1, total: 1 }, attention: [], workstreams: [],
+      milestones: [], risks: [], goal: "ship it", running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }], reel: { frames: ["first", "second"] },
+    };
+    const planWrite = toolByName(tools, "plan_write").execute;
+    // §9 execute ctx keys [sessionID, agent, messageID, id, progress, tool, signal].
+    const gtCtx = {
+      sessionID: "ses_tier2c", agent: "coordinator", messageID: "msg1", id: "call1",
+      progress: {}, tool: "teamwork_plan_write", signal: undefined,
+    };
+    const okPlan = parseJsonText(await planWrite({ runId: handle.runId, plan }, gtCtx)) as { ok?: unknown };
+    expect(okPlan.ok).toBe(true);
+    // Same full ctx shape but a non-coordinator / info-nested agent denies.
+    expectError(await planWrite({ runId: handle.runId, plan }, { ...gtCtx, agent: "alice" }));
+    expectError(await planWrite({ runId: handle.runId, plan }, { info: { agent: "alice" } }));
+
+    const viewWrite = toolByName(tools, "view_write").execute;
+    const okView = parseJsonText(
+      await viewWrite({ runId: handle.runId, view }, { sessionID: "ses_tier2c", info: { agent: "narrator" } }),
+    ) as { ok?: unknown };
+    expect(okView.ok).toBe(true);
+    expectError(await viewWrite({ runId: handle.runId, view }, { sessionID: "ses_tier2c", info: { agent: "worker" } }));
+  });
+});
+
+describe("Tier 2C #218: each hook registrar shape in isolation", () => {
+  function baseCtx(extra: Record<string, unknown>): { ctx: PluginContext; tools: ToolDefinition[] } {
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: (t: ToolDefinition) => void }) => void) =>
+          fn({ namespace: () => {}, add: (t: ToolDefinition) => tools.push(t) }),
+      },
+      ...extra,
+    };
+    return { ctx: ctx as PluginContext, tools };
+  }
+
+  function setupCapturing(ctx: PluginContext): ReturnType<typeof plugin.setup> {
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarnLines(() => {
+      cleanup = plugin.setup(ctx);
+    });
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    return cleanup;
+  }
+
+  test("permission.hook('evaluate') ONLY: captured handler is cleanup.hooks and denies narrator shell", () => {
+    const captured = new Map<string, HookHandler>();
+    const { ctx, tools } = baseCtx({
+      permission: { hook: (name: string, handler: HookHandler) => captured.set(name, handler) },
+    });
+    const cleanup = setupCapturing(ctx);
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
+    expect([...captured.keys()]).toEqual(["evaluate"]);
+    const handler = captured.get("evaluate");
+    if (!handler) throw new Error("evaluate handler not captured");
+    expect(cleanup.hooks["permission.evaluate"]).toBe(handler);
+    const event: Record<string, unknown> = { agent: "narrator", action: "shell", effect: "allow" };
+    handler(event);
+    expect(event["effect"]).toBe("deny");
+    expect(cleanup().join("\n")).toContain("registered: permission hook (evaluate)");
+  });
+
+  test("ctx.tool.execute.before ONLY: captured handler is cleanup.hooks and denies alice view_write", () => {
+    const captured: HookHandler[] = [];
+    const { ctx } = baseCtx({
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: () => void }) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+        execute: { before: (handler: HookHandler) => captured.push(handler) },
+      },
+    });
+    const cleanup = setupCapturing(ctx);
+    expect(captured).toHaveLength(1);
+    expect(cleanup.hooks["tool.execute.before"]).toBe(captured[0]);
+    const event: Record<string, unknown> = { tool: "view_write", agent: "alice", effect: "allow" };
+    captured[0]?.(event);
+    expect(event["effect"]).toBe("deny");
+  });
+
+  test("generic ctx.hook ONLY: both canonical names captured, identical to cleanup.hooks, callable", () => {
+    const captured = new Map<string, HookHandler>();
+    const { ctx } = baseCtx({
+      hook: (name: string, handler: HookHandler) => captured.set(name, handler),
+    });
+    const cleanup = setupCapturing(ctx);
+    expect([...captured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    expect(cleanup.hooks["permission.evaluate"]).toBe(captured.get("evaluate"));
+    expect(cleanup.hooks["tool.execute.before"]).toBe(captured.get("execute.before"));
+    const permEvent: Record<string, unknown> = { agent: "monitor", action: "bash", effect: "allow" };
+    captured.get("evaluate")?.(permEvent);
+    expect(permEvent["effect"]).toBe("deny");
+    const beforeEvent: Record<string, unknown> = { tool: "plan_write", agent: "narrator", effect: "allow" };
+    captured.get("execute.before")?.(beforeEvent);
+    expect(beforeEvent["effect"]).toBe("deny");
+  });
+
+  test("throwing permission registrar leaves tool/generic shapes registered; setup never throws", () => {
+    const toolHookCaptured = new Map<string, HookHandler>();
+    const beforeCaptured: HookHandler[] = [];
+    const genericCaptured = new Map<string, HookHandler>();
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      permission: { hook: () => { throw new Error("boom-perm-218"); } },
+      hook: (name: string, handler: HookHandler) => genericCaptured.set(name, handler),
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: (t: ToolDefinition) => void }) => void) =>
+          fn({ namespace: () => {}, add: (t: ToolDefinition) => tools.push(t) }),
+        hook: (name: string, handler: HookHandler) => toolHookCaptured.set(name, handler),
+        execute: { before: (handler: HookHandler) => beforeCaptured.push(handler) },
+      },
+    } as unknown as PluginContext;
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    const lines = captureWarnLines(() => {
+      expect(() => {
+        cleanup = plugin.setup(ctx);
+      }).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("boom-perm-218");
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
+    // Other shapes still registered despite the throwing permission registrar.
+    expect([...toolHookCaptured.keys()]).toEqual(["execute.before"]);
+    expect(beforeCaptured).toHaveLength(1);
+    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup().join("\n")).toContain("boom-perm-218");
+    // And the surviving tool-hook handler still gates correctly.
+    const event: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
+    toolHookCaptured.get("execute.before")?.(event);
+    expect(event["effect"]).toBe("deny");
+  });
+});
+
+describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
+  interface PermissionTriple { action: string; resource: string; effect: string }
+
+  function parseAgentFrontmatter(file: string): {
+    name: string | undefined;
+    mode: string | undefined;
+    triples: PermissionTriple[];
+  } {
+    const raw = readFileSync(join(import.meta.dir, "../../agents", file), "utf8");
+    const lines = raw.split("\n");
+    if (lines[0]?.trim() !== "---") throw new Error(`${file}: missing opening frontmatter fence`);
+    const end = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
+    if (end < 0) throw new Error(`${file}: missing closing frontmatter fence`);
+    const stripQuotes = (v: string): string => v.trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
+    const top: Record<string, string> = {};
+    const triples: PermissionTriple[] = [];
+    let current: Partial<PermissionTriple> | undefined;
+    for (const line of lines.slice(1, end)) {
+      const trimmed = line.trim();
+      if (!line.startsWith(" ") && !line.startsWith("\t") && !trimmed.startsWith("-")) {
+        const m = /^([A-Za-z_-]+):\s*(.*)$/.exec(trimmed);
+        if (m?.[1] !== undefined) top[m[1].toLowerCase()] = stripQuotes(m[2] ?? "");
+        continue;
+      }
+      const actionMatch = /^-\s*action:\s*(.*)$/.exec(trimmed);
+      if (actionMatch) {
+        current = { action: stripQuotes(actionMatch[1] ?? ""), resource: "", effect: "" };
+        triples.push(current as PermissionTriple);
+        continue;
+      }
+      if (current !== undefined) {
+        const resourceMatch = /^resource:\s*(.*)$/.exec(trimmed);
+        const effectMatch = /^effect:\s*(.*)$/.exec(trimmed);
+        if (resourceMatch) current.resource = stripQuotes(resourceMatch[1] ?? "");
+        if (effectMatch) current.effect = stripQuotes(effectMatch[1] ?? "");
+      }
+    }
+    return { name: top["name"], mode: top["mode"], triples };
+  }
+
+  test("modes: coordinator primary, the other four subagent; name matches filename", () => {
+    const files = readdirSync(join(import.meta.dir, "../../agents"))
+      .filter((f) => f.endsWith(".md") && f !== "README.md")
+      .sort();
+    expect(files).toEqual(["coordinator.md", "monitor.md", "narrator.md", "verifier.md", "worker.md"]);
+    const expectedMode: Record<string, string> = {
+      "coordinator.md": "primary",
+      "monitor.md": "subagent",
+      "narrator.md": "subagent",
+      "verifier.md": "subagent",
+      "worker.md": "subagent",
+    };
+    for (const file of files) {
+      const parsed = parseAgentFrontmatter(file);
+      expect(parsed.name, `${file} name`).toBe(file.replace(/\.md$/, ""));
+      expect(parsed.mode, `${file} mode`).toBe(expectedMode[file]);
+    }
+  });
+
+  test("proven permission tails: worker subagent deny last, narrator board_post deny last, verifier edit deny in tail", () => {
+    const worker = parseAgentFrontmatter("worker.md");
+    const workerSubagent = worker.triples.findIndex((t) => t.action === "subagent" && t.effect === "deny");
+    expect(workerSubagent).toBeGreaterThanOrEqual(0);
+    expect(worker.triples[worker.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
+
+    const narrator = parseAgentFrontmatter("narrator.md");
+    expect(narrator.triples[narrator.triples.length - 1]).toMatchObject({
+      action: "teamwork_board_post",
+      resource: "*",
+      effect: "deny",
+    });
+
+    const verifier = parseAgentFrontmatter("verifier.md");
+    const editDenyIdx = verifier.triples.findIndex((t) => t.action === "edit" && t.effect === "deny");
+    const shellAllowIdx = verifier.triples.findIndex((t) => t.action === "shell" && t.effect === "allow");
+    expect(editDenyIdx).toBeGreaterThanOrEqual(0);
+    expect(shellAllowIdx).toBeGreaterThanOrEqual(0);
+    // The edit deny sits in the tail: after the shell allow, within the
+    // final two triples (edit deny, then subagent deny).
+    expect(editDenyIdx).toBeGreaterThan(shellAllowIdx);
+    expect(verifier.triples.length - editDenyIdx).toBeLessThanOrEqual(2);
+    expect(verifier.triples[verifier.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3C (§3.3): blocking board_wait park + first-touch session binding.
+// Real core temp store + real plugin executes with fake execute ctxs
+// carrying sessionID/agent/signal (the proven §Q3 fields). These tests
+// FAIL on the pre-3C plugin (board_wait was a non-blocking snapshot
+// returning a bare array; timeoutMs was an unknown field) — verified by
+// stash-and-run against the pre-3C plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #246 #182)", () => {
+  interface WaitOutcome {
+    outcome: string;
+    messages: Array<Record<string, unknown>>;
+    headSeq: number;
+  }
+
+  function parseWait(result: ToolResult): WaitOutcome {
+    return parseJsonText(result) as WaitOutcome;
+  }
+
+  function setupTools(): ToolDefinition[] {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    return tools;
+  }
+
+  test("schema: board_wait timeoutMs is an integer in [0, 55000], not required; invalid values ERROR", async () => {
+    const tools = setupTools();
+    const timeoutProp = toolByName(tools, "board_wait").input.properties["timeoutMs"];
+    expect(timeoutProp?.type).toBe("integer");
+    expect(timeoutProp?.minimum).toBe(0);
+    expect(timeoutProp?.maximum).toBe(55_000);
+    expect(toolByName(tools, "board_wait").input.required).toEqual(["runId", "member", "sinceSeq"]);
+    expect(toolByName(tools, "board_wait").description).toContain("Blocking wait");
+
+    const handle = createRun(projectDir, { goal: "tier3c-timeout-validation" });
+    const wait = toolByName(tools, "board_wait").execute;
+    for (const bad of [-1, 55_001, 1.5, "100", Number.NaN]) {
+      expectError(
+        await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: bad }),
+      );
+    }
+  });
+
+  test("timeoutMs=0 is a single snapshot (compat): pending brief wakes, empty board times out", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-snapshot" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief one" });
+    const wait = toolByName(tools, "board_wait").execute;
+
+    const woken = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }),
+    );
+    expect(woken.outcome).toBe("wake");
+    expect(woken.messages.map((m) => m["text"])).toEqual(["@alice brief one"]);
+    expect(woken.headSeq).toBe(1);
+
+    const none = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 999, timeoutMs: 0 }, { agent: "worker" }),
+    );
+    expect(none).toEqual({ outcome: "timeout", messages: [], headSeq: 999 });
+  });
+
+  test("brief-first (#182): first board_wait{sinceSeq: briefSeq-1} returns the brief as the wake", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-brief-first" });
+    const brief = appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the thing" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice later context" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const outcome = parseWait(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: brief.seq - 1, timeoutMs: 0 },
+        { agent: "worker" },
+      ),
+    );
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["seq"])).toContain(brief.seq);
+    expect(outcome.headSeq).toBe(2);
+  });
+
+  test("blocking wake: external post mid-park wakes with receipts persisted (bind + lastReadSeq + working)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-blocking-wake" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_3c", signal: { aborted: false } },
+    );
+    const timer = setTimeout(() => {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice wake up" });
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    const elapsed = Date.now() - t0;
+
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["text"])).toEqual(["@alice wake up"]);
+    expect(outcome.headSeq).toBe(1);
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(elapsed).toBeLessThan(3000);
+
+    const member = getMember(handle.runDir, "alice");
+    expect(member.sessionID).toBe("ses_alice_3c");
+    expect(member.agent).toBe("worker");
+    expect(member.lastReadSeq).toBe(1);
+    expect(member.parkedSinceSeq).toBe(0);
+    expect(member.state).toBe("working");
+  });
+
+  test("absent timeoutMs defaults to blocking (park returns on wake, not an instant snapshot)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-default-blocking" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker" });
+    const timer = setTimeout(() => {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice later" });
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(outcome.outcome).toBe("wake");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+  });
+
+  test("timeout outcome at the deadline; headSeq is the board head past non-waking posts", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-timeout" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@bob for bob only" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const outcome = parseWait(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 300 }, { agent: "worker" }),
+    );
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+    expect(outcome).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
+  });
+
+  test("killed outcome: registry kill mid-park wakes the parker with outcome killed", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-killed-mid-park" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_kill" },
+    );
+    const timer = setTimeout(() => {
+      markMemberKilled(handle.runDir, "alice");
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(outcome.outcome).toBe("killed");
+    expect(outcome.messages).toEqual([]);
+    expect(getMember(handle.runDir, "alice").state).toBe("killed");
+  });
+
+  test("already-killed member: board_wait answers killed outcome (not an error), board_post is refused", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-killed-entry" });
+    addMember(handle.runDir, { name: "frank" });
+    markMemberKilled(handle.runDir, "frank");
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const woken = parseWait(
+      await wait({ runId: handle.runId, member: "frank", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker", sessionID: "ses_frank" }),
+    );
+    expect(woken.outcome).toBe("killed");
+    expect(woken.messages).toEqual([]);
+
+    const post = toolByName(tools, "board_post").execute;
+    const denied = expectError(
+      await post(
+        { runId: handle.runId, from: "frank", text: "@coordinator [done] x" },
+        { agent: "worker", sessionID: "ses_frank" },
+      ),
+    );
+    expect(denied).toContain("member frank is killed");
+  });
+
+  test("aborted outcome: execute signal flips mid-park", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-aborted" });
+    addMember(handle.runDir, { name: "alice" });
+
+    const signal = { aborted: false };
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const pending = wait(
+      { runId: handle.runId, member: "alice", sinceSeq: 0, timeoutMs: 3000 },
+      { agent: "worker", sessionID: "ses_alice_abort", signal },
+    );
+    const timer = setTimeout(() => {
+      signal.aborted = true;
+    }, 120);
+    const outcome = parseWait(await pending);
+    clearTimeout(timer);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(outcome).toEqual({ outcome: "aborted", messages: [], headSeq: 0 });
+  });
+
+  test("first-touch binding on board_post: binds, records lastPostSeq/working; second session is hard-refused", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-bind-post" });
+    addMember(handle.runDir, { name: "carol" });
+
+    const post = toolByName(tools, "board_post").execute;
+    const posted = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "carol", text: "@coordinator [done] brief=#0 x" },
+        { agent: "worker", sessionID: "ses_carol_1" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof posted.seq).toBe("number");
+
+    const bound = getMember(handle.runDir, "carol");
+    expect(bound.sessionID).toBe("ses_carol_1");
+    expect(bound.agent).toBe("worker");
+    expect(bound.lastPostSeq).toBe(posted.seq as number);
+    expect(bound.state).toBe("working");
+
+    // Same session re-posts and waits fine.
+    const again = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "carol", text: "@coordinator still here" },
+        { agent: "worker", sessionID: "ses_carol_1" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof again.seq).toBe("number");
+
+    // A DIFFERENT session claiming carol is refused on both post and wait.
+    const spoofedPost = expectError(
+      await post(
+        { runId: handle.runId, from: "carol", text: "impostor post" },
+        { agent: "worker", sessionID: "ses_other" },
+      ),
+    );
+    expect(spoofedPost).toContain("member carol is bound to a different session");
+    expect(spoofedPost).toContain("Tier 3D1");
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const spoofedWait = expectError(
+      await wait(
+        { runId: handle.runId, member: "carol", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_other" },
+      ),
+    );
+    expect(spoofedWait).toContain("bound to a different session");
+  });
+
+  test("binding refreshes a null agent for the already-bound session", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-bind-agent-refresh" });
+    addMember(handle.runDir, { name: "erin", sessionID: "ses_erin", agent: null });
+
+    const post = toolByName(tools, "board_post").execute;
+    const posted = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "erin", text: "@coordinator [done] brief=#0 y" },
+        { agent: "worker", sessionID: "ses_erin" },
+      ),
+    ) as { seq?: unknown };
+    expect(typeof posted.seq).toBe("number");
+    expect(getMember(handle.runDir, "erin").agent).toBe("worker");
+  });
+
+  test("legacy unregistered member parks fine (no registry record, no binding, no error)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-legacy" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@ghost boo" });
+
+    const wait = toolByName(tools, "board_wait").execute;
+    const outcome = parseWait(
+      await wait(
+        { runId: handle.runId, member: "ghost", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_ghost" },
+      ),
+    );
+    expect(outcome.outcome).toBe("wake");
+    expect(outcome.messages.map((m) => m["text"])).toEqual(["@ghost boo"]);
+    // No member record was conjured by the legacy park.
+    expect(() => getMember(handle.runDir, "ghost")).toThrow();
+  });
+
+  test("board_read receipt: bound/unbound session advances lastReadSeq, foreign session does not; reads never bind", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-read-receipt" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_alice_read", agent: "worker" });
+    addMember(handle.runDir, { name: "gina" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice one" });
+
+    const read = toolByName(tools, "board_read").execute;
+    const asAlice = () => read({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_alice_read" });
+    await asAlice();
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(1);
+
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice two" });
+    // Foreign session: visibility intact, receipt NOT advanced.
+    const foreign = extractMessages(
+      parseJsonText(await read({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_someone_else" })),
+    );
+    expect(foreign.map((m) => m["seq"])).toEqual([1, 2]);
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(1);
+    // Bound session again: receipt advances to the new head.
+    await asAlice();
+    expect(getMember(handle.runDir, "alice").lastReadSeq).toBe(2);
+
+    // Unbound member: read advances the receipt but does NOT bind a session.
+    await read({ runId: handle.runId, member: "gina", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_gina" });
+    const gina = getMember(handle.runDir, "gina");
+    expect(gina.sessionID).toBeNull();
+    expect(gina.lastReadSeq).toBe(2);
+  });
+
+  test("narrator board_wait is still denied before the park loop (no 3s block)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "tier3c-narrator-denied" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const t0 = Date.now();
+    const denied = expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 3000 },
+        { agent: "narrator", sessionID: "ses_narrator" },
+      ),
+    );
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(denied).toContain("board_wait denied");
+    expect(denied).toContain("narrator");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3D1 (§3.4): swarm lifecycle tools over the guarded host seam.
+// Real core temp store + recording fake `ctx.session`/`ctx.model`.
+// These tests FAIL on the pre-3D1 plugin (no swarm_* tools registered) —
+// verified by stash-and-run against the pre-3D1 plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #244)", () => {
+  const coordCtx = { agent: "coordinator", sessionID: "ses_3d1_coord_root" };
+
+  function swarmSetup(options?: { projectDir?: string }): Captured {
+    const captured = fakeContext({
+      withHostApi: true,
+      ...(options?.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+    });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  function hostCalls(captured: Captured, method: string): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === method)
+      .map((call) => (call.arg ?? {}) as Record<string, unknown>);
+  }
+
+  function promptTextFor(captured: Captured, sessionID: string): string {
+    const found = hostCalls(captured, "prompt").find((arg) => arg["sessionID"] === sessionID);
+    return typeof found?.["text"] === "string" ? (found["text"] as string) : "";
+  }
+
+  async function addViaTool(
+    captured: Captured,
+    runId: string,
+    extra: Record<string, unknown>,
+    callCtx: Record<string, unknown> = coordCtx,
+  ): Promise<Array<Record<string, unknown>>> {
+    const parsed = parseJsonText(
+      await toolByName(captured.tools, "swarm_add").execute({ runId, ...extra }, callCtx),
+    ) as { members: Array<Record<string, unknown>> };
+    return parsed.members;
+  }
+
+  function makeGitProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), "teamwork-3d1-git-"));
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+    };
+    git(["init", "-q"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "Tier3D1"]);
+    writeFileSync(join(dir, "seed.txt"), "seed\n", "utf8");
+    git(["add", "seed.txt"]);
+    git(["commit", "-qm", "seed"]);
+    return dir;
+  }
+
+  test("host API absent: setup still registers all tools and swarm_add/swarm_models ERROR cleanly", async () => {
+    const captured = fakeContext();
+    plugin.setup(captured.ctx);
+    expect(captured.tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    const handle = createRun(projectDir, { goal: "tier3d1-host-absent" });
+    const addError = expectError(
+      await toolByName(captured.tools, "swarm_add").execute({
+        runId: handle.runId,
+        name: "alpha",
+        brief: "do alpha",
+      }),
+    );
+    expect(addError).toContain("host session API unavailable");
+    // Preflight fails before any member/board side effect (only the
+    // trusted coordinator record from createRun is present).
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+    const modelsError = expectError(await toolByName(captured.tools, "swarm_models").execute({}));
+    expect(modelsError).toContain("host model API unavailable");
+  });
+
+  test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-add" });
+    const members = await addViaTool(captured, handle.runId, {
+      name: "alpha",
+      brief: "do alpha work",
+      model: { id: "m1", providerID: "p1", variant: "high" },
+    });
+    expect(members).toHaveLength(1);
+    const member = members[0] as Record<string, unknown>;
+    const sessionID = String(member["sessionID"] ?? "");
+    expect(sessionID).toMatch(/^ses_3d1fake_/);
+    expect(member["createdSeq"]).toBe(1);
+
+    const record = getMember(handle.runDir, "alpha");
+    expect(record.sessionID).toBe(sessionID);
+    expect(record.agent).toBe("worker");
+    expect(record.parentMember).toBe("coordinator");
+    expect(record.model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+    expect(record.workspace.mode).toBe("inherit");
+    expect(member["workspace"]).toBe(record.workspace.path);
+    expect(member["workspaceMode"]).toBe("inherit");
+
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@alpha do alpha work" });
+    expect(board[0]?.mentions).toContain("alpha");
+
+    const creates = hostCalls(captured, "create");
+    expect(creates).toHaveLength(1);
+    expect(creates[0]).toMatchObject({
+      agent: "worker",
+      model: { id: "m1", providerID: "p1", variant: "high" },
+      location: { directory: record.workspace.path },
+    });
+    expect(promptTextFor(captured, sessionID)).toBe(
+      `[teamwork brief]\nrunId: ${handle.runId}\nmemberName: alpha\nbriefSeq: 1\n\ndo alpha work`,
+    );
+    const methods = captured.host.calls.filter((c) => c.api === "session").map((c) => c.method);
+    expect(methods.indexOf("create")).toBeLessThan(methods.indexOf("prompt"));
+  });
+
+  test("swarm_add fan-out: n=3 names name-1..3 with three bound sessions and briefs", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fanout" });
+    const members = await addViaTool(captured, handle.runId, { name: "parser", brief: "parse it", n: 3 });
+    expect(members.map((m) => m["name"])).toEqual(["parser-1", "parser-2", "parser-3"]);
+    expect(members.map((m) => m["createdSeq"])).toEqual([1, 2, 3]);
+    expect(new Set(members.map((m) => m["sessionID"])).size).toBe(3);
+    const board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => m.text)).toEqual(["@parser-1 parse it", "@parser-2 parse it", "@parser-3 parse it"]);
+    expect(hostCalls(captured, "create")).toHaveLength(3);
+    // tasks alias agrees with n; a mismatched pair is refused before creation.
+    const mismatch = expectError(
+      await toolByName(captured.tools, "swarm_add").execute({
+        runId: handle.runId,
+        name: "other",
+        brief: "x",
+        tasks: 2,
+        n: 3,
+      }, coordCtx),
+    );
+    expect(mismatch).toContain("must agree");
+    expect(() => getMember(handle.runDir, "other-1")).toThrow();
+  });
+
+  test("swarm_add resume: session.create failure leaves an unbound record; retry resumes without duplicating the brief", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-resume-create" });
+    captured.host.createThrowAgents.add("worker");
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "alpha", brief: "resume me" },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("session.create step failed");
+    expect(failed).toContain("unbound record remains");
+    expect(getMember(handle.runDir, "alpha").sessionID).toBeNull();
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    captured.host.createThrowAgents.delete("worker");
+    const members = await addViaTool(captured, handle.runId, { name: "alpha", brief: "resume me" });
+    expect(members[0]?.["createdSeq"]).toBe(1);
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(String(members[0]?.["sessionID"] ?? ""));
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("swarm_add resume: workspace failure leaves an unbound record; retry with inherit resumes", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-resume-ws" });
+    // projectDir is not a git repo, so a share workspace must fail closed.
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "beta", brief: "needs a repo", workspace: { mode: "share" } },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("workspace step failed");
+    expect(getMember(handle.runDir, "beta").sessionID).toBeNull();
+
+    await addViaTool(captured, handle.runId, { name: "beta", brief: "needs a repo" });
+    expect(getMember(handle.runDir, "beta").sessionID).not.toBeNull();
+    expect(getMember(handle.runDir, "beta").workspace.mode).toBe("inherit");
+  });
+
+  test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });
+    const sessionsBefore = captured.host.sessions.size;
+    // The fake create assigns the next id; pre-arm its prefix by throwing
+    // for every prompt via a wildcard session id is impractical, so arm by
+    // predicting the monotonic id the fake will issue next.
+    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
+    captured.host.promptThrowSessions.add(predicted);
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "gamma", brief: "prompt me" },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("prompt step failed");
+    expect(failed).toContain("session");
+    expect(failed).toContain(predicted);
+    expect(captured.host.sessions.size).toBe(sessionsBefore + 1);
+    expect(getMember(handle.runDir, "gamma").sessionID).toBe(predicted);
+    void sessionsBefore;
+  });
+
+  test("swarm_add fork: context tail (last 20) is injected before the brief; unresolvable fork creates nothing", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fork" });
+    const [source] = await addViaTool(captured, handle.runId, { name: "source", brief: "original work" });
+    const sourceSessionID = String(source?.["sessionID"] ?? "");
+    const messages: Array<Record<string, unknown>> = Array.from({ length: 25 }, (_, i) => ({
+      role: "user",
+      content: `fork-msg-${i}`,
+    }));
+    messages[24] = { role: "assistant", payload: { text: "fork-msg-24" } };
+    captured.host.contexts.set(sourceSessionID, messages);
+
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "child",
+      brief: "continue from fork",
+      fork: { fromMember: "source" },
+    });
+    const childPrompt = promptTextFor(captured, String(child?.["sessionID"] ?? ""));
+    expect(childPrompt).toContain("--- forked context");
+    expect(childPrompt).toContain("fork-msg-24");
+    expect(childPrompt).toContain("fork-msg-5");
+    expect(childPrompt).not.toContain("fork-msg-4\n");
+    expect(childPrompt).not.toContain("fork-msg-0");
+    expect(childPrompt.endsWith("continue from fork")).toBe(true);
+
+    const createsBefore = hostCalls(captured, "create").length;
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "orphan", brief: "never created", fork: { fromMember: "nosuch" } },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("fork source");
+    expect(() => getMember(handle.runDir, "orphan")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
+  test("swarm_add fork tail is capped at 32,768 UTF-8 bytes, whole characters only", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fork-bytes" });
+    const [source] = await addViaTool(captured, handle.runId, { name: "source", brief: "original work" });
+    const sourceSessionID = String(source?.["sessionID"] ?? "");
+    const messages = Array.from({ length: 20 }, () => ({ role: "user", content: "界".repeat(2000) }));
+    captured.host.contexts.set(sourceSessionID, messages);
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "child",
+      brief: "continue from fork",
+      fork: { fromMember: "source" },
+    });
+    const childPrompt = promptTextFor(captured, String(child?.["sessionID"] ?? ""));
+    const section = childPrompt.slice(
+      childPrompt.indexOf("--- forked context"),
+      childPrompt.indexOf("--- end forked context"),
+    );
+    expect(section).toContain("界");
+    // Header line + tail: the tail portion is at most 32,768 UTF-8 bytes
+    // (each 界 is 3 bytes; UTF-16 length counting would allow ~98KB).
+    expect(new TextEncoder().encode(section).length).toBeLessThanOrEqual(32_768 + 80);
+    expect(section.endsWith("界\n")).toBe(true);
+  });
+
+  test("swarm_status derives working/waiting/stopped/killed and degrades per-member on get failure", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-status" });
+    addMember(handle.runDir, {
+      name: "busyone",
+      sessionID: "ses_status_busy",
+      agent: "worker",
+      channels: ["main"],
+      model: { id: "declared-1", providerID: "p1" },
+    });
+    addMember(handle.runDir, { name: "idleone", sessionID: "ses_status_idle", agent: "worker" });
+    addMember(handle.runDir, { name: "stoppedone" });
+    updateMember(handle.runDir, "stoppedone", { state: "stopped", parkedSinceSeq: 7 });
+    addMember(handle.runDir, { name: "killedone", sessionID: "ses_status_killed", agent: "worker" });
+    markMemberKilled(handle.runDir, "killedone");
+    addMember(handle.runDir, { name: "brokenone", sessionID: "ses_status_broken", agent: "worker" });
+    captured.host.getBusy.add("ses_status_busy");
+    captured.host.getThrow.add("ses_status_broken");
+
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const lines = text.split("\n");
+    expect(lines[0]).toContain(`runId=${handle.runId}`);
+    expect(lines[0]).toContain("members=6");
+    expect(lines[0]).toContain("bound=4");
+    expect(lines[0]).toContain("killed=1");
+    const byName = new Map(lines.slice(1).map((line) => [line.split(" ")[0], line] as const));
+    expect(byName.get("busyone")).toContain("state=working");
+    expect(byName.get("busyone")).toContain("model=declared-1");
+    expect(byName.get("busyone")).toContain("channels=main");
+    expect(byName.get("busyone")).toContain("tokens=17");
+    expect(byName.get("idleone")).toContain("state=waiting");
+    expect(byName.get("idleone")).toContain("tokens=17");
+    expect(byName.get("stoppedone")).toContain("state=stopped");
+    expect(byName.get("stoppedone")).toContain("session=unbound");
+    expect(byName.get("stoppedone")).toContain("tokens=unknown");
+    expect(byName.get("stoppedone")).toContain("parkedSinceSeq=7");
+    expect(byName.get("killedone")).toContain("state=killed");
+    expect(byName.get("brokenone")).toContain("state=waiting");
+    expect(byName.get("brokenone")).toContain("tokens=unknown");
+
+    // Host API absent entirely: status still renders with registry states.
+    const noHost = fakeContext();
+    plugin.setup(noHost.ctx);
+    const degraded = resultText(
+      await toolByName(noHost.tools, "swarm_status").execute({ runId: handle.runId }),
+    );
+    expect(degraded.split("\n")[0]).toContain("members=6");
+    const degradedBusy = degraded.split("\n").find((line) => line.startsWith("busyone "));
+    expect(degradedBusy).toContain("state=waiting");
+    expect(degradedBusy).toContain("tokens=unknown");
+  });
+
+  test("swarm_kill land guard refuses unlanded commits, force overrides, and the protocol order settles", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "tier3d1-kill-land" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "make a change", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      writeFileSync(join(wsPath, "work.txt"), "work\n", "utf8");
+      const git = (args: string[]): void => {
+        const result = spawnSync("git", args, { cwd: wsPath, encoding: "utf8" });
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+      };
+      git(["add", "work.txt"]);
+      git(["commit", "-qm", "author work"]);
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toContain("unlanded commits");
+      expect(refused).toContain("force:true");
+      expect(getMember(handle.runDir, "author").state).not.toBe("killed");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const callMark = captured.host.calls.length;
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "author", force: true }, coordCtx)) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["interrupted"]).toBe(true);
+      expect(killed["workspaceRemoved"]).toBe(true);
+      expect(getMember(handle.runDir, "author").state).toBe("killed");
+      expect(existsSync(wsPath)).toBe(false);
+      const sessionMethods = captured.host.calls
+        .slice(callMark)
+        .filter((c) => c.api === "session")
+        .map((c) => c.method);
+      const interruptAt = sessionMethods.indexOf("interrupt");
+      const waitAt = sessionMethods.indexOf("wait");
+      const removeAt = sessionMethods.indexOf("remove");
+      expect(interruptAt).toBeGreaterThanOrEqual(0);
+      expect(waitAt).toBeGreaterThan(interruptAt);
+      expect(removeAt).toBeGreaterThan(waitAt);
+      const board = readBoard(handle.runDir, 0);
+      expect(board.some((m) => m.text.includes("[killed] author"))).toBe(true);
+
+      // Idempotent re-kill: already-killed success, no ERROR, and the
+      // [killed] notice is posted exactly once (no duplicate on repeat).
+      const again = parseJsonText(await kill({ runId: handle.runId, name: "author" }, coordCtx)) as Record<string, unknown>;
+      expect(again["outcome"]).toBe("killed");
+      expect(again["alreadyKilled"]).toBe(true);
+      const notices = readBoard(handle.runDir, 0).filter((m) => m.text === "@coordinator [killed] author");
+      expect(notices).toHaveLength(1);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm_kill already-killed resume: leftover workspace is removed on the repeat kill", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "tier3d1-kill-resume" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "brief", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // Simulate a crash after markMemberKilled but before workspace removal.
+      markMemberKilled(handle.runDir, "author");
+      const again = parseJsonText(
+        await toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "author" }, coordCtx),
+      ) as Record<string, unknown>;
+      expect(again["alreadyKilled"]).toBe(true);
+      expect(again["workspaceRemoved"]).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm_kill authority: coordinator any, parent member its own helpers, strangers refused", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-kill-auth" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const [helper1] = await addViaTool(
+      captured,
+      handle.runId,
+      { name: "helper1", brief: "helper one" },
+      { agent: "worker", sessionID: alphaSession },
+    );
+    expect(getMember(handle.runDir, "helper1").parentMember).toBe("alpha");
+    expect(String(helper1?.["sessionID"] ?? "")).not.toBe("");
+
+    const kill = toolByName(captured.tools, "swarm_kill").execute;
+    // Stranger member (beta did not add alpha) and unbound general are refused.
+    const stranger = expectError(
+      await kill({ runId: handle.runId, name: "alpha" }, { agent: "worker", sessionID: betaSession }),
+    );
+    expect(stranger).toContain("swarm_kill denied");
+    expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+    expectError(await kill({ runId: handle.runId, name: "alpha" }, { agent: "general", sessionID: "ses_unbound_3d1" }));
+    expectError(await kill({ runId: handle.runId, name: "nosuchmember" }, coordCtx));
+
+    // Parent (alpha) kills its own helper; coordinator kills alpha.
+    const helperKilled = parseJsonText(
+      await kill({ runId: handle.runId, name: "helper1" }, { agent: "worker", sessionID: alphaSession }),
+    ) as Record<string, unknown>;
+    expect(helperKilled["outcome"]).toBe("killed");
+    const alphaKilled = parseJsonText(await kill({ runId: handle.runId, name: "alpha" }, coordCtx)) as Record<string, unknown>;
+    expect(alphaKilled["outcome"]).toBe("killed");
+    expect(alphaKilled["interrupted"]).toBe(true);
+  });
+
+  test("swarm_model: busy refusal, switch keeps the session, unbound registry-only, coordinator self-switch", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-model" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+
+    captured.host.getBusy.add(alphaSession);
+    const busy = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" } },
+        coordCtx,
+      ),
+    );
+    expect(busy).toContain("is busy; wait for it to stop");
+    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+
+    captured.host.getBusy.delete(alphaSession);
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2", variant: "low" } }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("alpha");
+    expect(switched["sessionID"]).toBe(alphaSession);
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(alphaSession);
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
+    const switchCalls = hostCalls(captured, "switchModel");
+    expect(switchCalls.at(-1)).toMatchObject({ sessionID: alphaSession, model: { id: "m2", providerID: "p2", variant: "low" } });
+
+    // Member self-switch without a name targets the caller-bound member.
+    const selfViaMember = parseJsonText(
+      await modelTool(
+        { runId: handle.runId, model: { id: "m3", providerID: "p3" } },
+        { agent: "worker", sessionID: alphaSession },
+      ),
+    ) as Record<string, unknown>;
+    expect(selfViaMember["switched"]).toBe("alpha");
+
+    // Unbound member: registry-only, no switchModel call.
+    addMember(handle.runDir, { name: "gamma" });
+    const switchCountBefore = hostCalls(captured, "switchModel").length;
+    const unbound = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "gamma", model: { id: "m4", providerID: "p4" } }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(unbound["sessionID"]).toBeNull();
+    expect(getMember(handle.runDir, "gamma").model).toEqual({ id: "m4", providerID: "p4" });
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchCountBefore);
+
+    // Coordinator self-switch: no name, no registry side effect.
+    const self = parseJsonText(
+      await modelTool(
+        { runId: handle.runId, model: { id: "m5", providerID: "p5" } },
+        { agent: "coordinator", sessionID: "ses_3d1_coord_self" },
+      ),
+    ) as Record<string, unknown>;
+    expect(self).toMatchObject({ switched: "coordinator-self", model: { id: "m5", providerID: "p5" } });
+    expect(hostCalls(captured, "switchModel").at(-1)).toMatchObject({
+      sessionID: "ses_3d1_coord_self",
+      model: { id: "m5", providerID: "p5" },
+    });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m3", providerID: "p3" });
+
+    expectError(await modelTool({ runId: handle.runId, name: "alpha", model: { id: 7, providerID: "p" } }, coordCtx));
+    expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
+  });
+
+  test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
+    const captured = swarmSetup();
+    const models = toolByName(captured.tools, "swarm_models").execute;
+    const text = resultText(await models({}));
+    const lines = text.split("\n");
+    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown quota_resets=unknown");
+    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown quota_resets=unknown");
+    expect(lines.at(-1)).toBe("default: magpie/group/muse-x");
+
+    captured.host.listResult = [
+      { id: "bare-1", providerID: "bareprov", variants: ["v1"] },
+    ];
+    captured.host.defaultResult = { id: "bare-1", providerID: "bareprov" };
+    const bare = resultText(await models({})).split("\n");
+    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown quota_resets=unknown");
+    expect(bare.at(-1)).toBe("default: bareprov/bare-1");
+    expectError(await models({ bogus: 1 }));
+  });
+
+  test("swarm_title is coordinator-only and posts the [title] board message", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-title" });
+    const title = toolByName(captured.tools, "swarm_title").execute;
+    const denied = expectError(
+      await title({ runId: handle.runId, title: "Sneaky" }, { agent: "worker", sessionID: "ses_title_worker" }),
+    );
+    expect(denied).toContain("swarm_title denied");
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    const ok = parseJsonText(await title({ runId: handle.runId, title: "Hello Run" }, coordCtx)) as Record<string, unknown>;
+    expect(ok["seq"]).toBe(1);
+    const board = readBoard(handle.runDir, 0);
+    expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("swarm_channel: coordinator ops, member self-only subscribe, list with archived flags", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-channels" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    addMember(handle.runDir, { name: "beta" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    const alphaCtx = { agent: "worker", sessionID: alphaSession };
+
+    const created = parseJsonText(
+      await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops topic" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(created["channel"]).toBe("ops");
+
+    const subscribed = parseJsonText(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(subscribed["member"]).toBe("alpha");
+    expect(getMember(handle.runDir, "alpha").channels).toContain("ops");
+
+    // Member may create neither channels nor subscribe anyone else.
+    expectError(await channel({ runId: handle.runId, op: "create", name: "dev" }, alphaCtx));
+    expectError(await channel({ runId: handle.runId, op: "archive", name: "ops" }, alphaCtx));
+    const wrongMember = expectError(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "beta" }, alphaCtx),
+    );
+    expect(wrongMember).toContain("only itself");
+
+    // Member self-subscribe with member omitted resolves to the caller.
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "dev" }, coordCtx));
+    await channel({ runId: handle.runId, op: "subscribe", name: "dev" }, alphaCtx);
+    expect(getMember(handle.runDir, "alpha").channels).toContain("dev");
+
+    const unsubscribed = parseJsonText(
+      await channel({ runId: handle.runId, op: "unsubscribe", name: "ops", member: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(unsubscribed["op"]).toBe("unsubscribe");
+    expect(getMember(handle.runDir, "alpha").channels).not.toContain("ops");
+
+    await channel({ runId: handle.runId, op: "archive", name: "ops" }, coordCtx);
+    const listed = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<Record<string, unknown>>;
+    };
+    const ops = listed.channels.find((c) => c["name"] === "ops");
+    expect(ops).toMatchObject({ topic: "ops topic", creator: "coordinator", archived: true });
+    expect(listed.channels.some((c) => c["name"] === "main")).toBe(true);
+    // Archived channels refuse new subscriptions (core rule surfaces as ERROR).
+    expectError(await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "bogus", name: "ops" }, coordCtx));
+  });
+
+  test("bound member sessions are denied spawn in BOTH handlers regardless of agent name (#243-residual)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-bound-spawn" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const boundSession = String(alpha?.["sessionID"] ?? "");
+
+    const permissionHandler = captured.permissionHandlers.get("evaluate");
+    const beforeHandler = captured.beforeHandlers[0];
+    if (permissionHandler === undefined || beforeHandler === undefined) {
+      throw new Error("hook handlers not registered");
+    }
+    const permBound: Record<string, unknown> = { agent: "general", action: "subagent", sessionID: boundSession, effect: "allow" };
+    permissionHandler(permBound);
+    expect(permBound["effect"]).toBe("deny");
+    const permFree: Record<string, unknown> = { agent: "general", action: "subagent", sessionID: "ses_unbound_3d1_spawn", effect: "allow" };
+    permissionHandler(permFree);
+    expect(permFree["effect"]).toBe("allow");
+
+    const beforeBound: Record<string, unknown> = { tool: "task", agent: "general", sessionID: boundSession, effect: "allow" };
+    beforeHandler(beforeBound);
+    expect(beforeBound["effect"]).toBe("deny");
+    const beforeFree: Record<string, unknown> = { tool: "task", agent: "general", sessionID: "ses_unbound_3d1_spawn", effect: "allow" };
+    beforeHandler(beforeFree);
+    expect(beforeFree["effect"]).toBe("allow");
+    // Missing sessionID: role-token rule only (general stays allowed).
+    const noSession: Record<string, unknown> = { tool: "task", agent: "general", effect: "allow" };
+    beforeHandler(noSession);
+    expect(noSession["effect"]).toBe("allow");
+
+    // First-touch binding (3C) also registers: a general-agent session
+    // that binds via board_post is denied spawn afterwards.
+    addMember(handle.runDir, { name: "touchy" });
+    const posted = parseJsonText(
+      await toolByName(captured.tools, "board_post").execute(
+        { runId: handle.runId, from: "touchy", text: "@coordinator [done] touched" },
+        { agent: "general", sessionID: "ses_touchy_3d1" },
+      ),
+    ) as Record<string, unknown>;
+    expect(typeof posted["seq"]).toBe("number");
+    const touchSpawn: Record<string, unknown> = { tool: "subagent", agent: "general", sessionID: "ses_touchy_3d1", effect: "allow" };
+    beforeHandler(touchSpawn);
+    expect(touchSpawn["effect"]).toBe("deny");
+    const touchPerm: Record<string, unknown> = { agent: "build", action: "spawn", sessionID: "ses_touchy_3d1", effect: "allow" };
+    permissionHandler(touchPerm);
+    expect(touchPerm["effect"]).toBe("deny");
+  });
+
+  test("swarm validation: bad names, counts, models, and force values ERROR without side effects", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-validation" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    expectError(await add({ runId: handle.runId, name: "Bad_Name", brief: "x" }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "coordinator", brief: "x" }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", n: 17 }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", n: 0 }, coordCtx));
+    expectError(
+      await add({ runId: handle.runId, name: "alpha", brief: "x", model: { id: "m", providerID: "p", extra: 1 } }, coordCtx),
+    );
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", channels: ["Bad Channel"] }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", bogus: true }, coordCtx));
+    // Unsupported workspace shapes are input errors, never a silent inherit.
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: false }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: 42 }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: null }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", workspace: [] }, coordCtx));
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    void alpha;
+    expectError(
+      await toolByName(captured.tools, "swarm_kill").execute(
+        { runId: handle.runId, name: "alpha", force: "yes" },
+        coordCtx,
+      ),
+    );
+    expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+  });
+});
+
+describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
+  const wfCoordCtx = { sessionID: "ses_wfcaller", agent: "coordinator" };
+
+  function wfSetup(options?: { projectDir?: string }): Captured {
+    const captured = fakeContext({
+      withHostApi: true,
+      ...(options?.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+    });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  async function runWorkflow(
+    captured: Captured,
+    input: Record<string, unknown>,
+    callCtx: Record<string, unknown> = wfCoordCtx,
+  ): Promise<Record<string, unknown>> {
+    return parseJsonText(await toolByName(captured.tools, "workflow_run").execute(input, callCtx)) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  function errorOf(out: Record<string, unknown>): { name: string; message: string } {
+    return out["error"] as { name: string; message: string };
+  }
+
+  function hostCreateArgs(captured: Captured): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === "create")
+      .map((call) => call.arg as Record<string, unknown>);
+  }
+
+  function promptCallFor(captured: Captured, marker: string): Record<string, unknown> {
+    const call = captured.host.calls.find(
+      (entry) =>
+        entry.api === "session" &&
+        entry.method === "prompt" &&
+        typeof (entry.arg as Record<string, unknown>)["text"] === "string" &&
+        ((entry.arg as Record<string, unknown>)["text"] as string).includes(marker),
+    );
+    if (call === undefined) throw new Error(`no prompt call containing ${marker}`);
+    return call.arg as Record<string, unknown>;
+  }
+
+  function interruptedSessions(captured: Captured): string[] {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === "interrupt")
+      .map((call) => String((call.arg as Record<string, unknown>)["sessionID"] ?? ""));
+  }
+
+  function setRunTiers(runDir: string, tiers: unknown): void {
+    const path = join(runDir, "run.json");
+    const record = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    record["workflowTiers"] = tiers;
+    writeFileSync(path, `${JSON.stringify(record)}\n`);
+  }
+
+  function makeGitProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), "teamwork-3d2-git-"));
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+    };
+    git(["init", "-q"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "Tier3D2"]);
+    writeFileSync(join(dir, "seed.txt"), "seed\n", "utf8");
+    git(["add", "seed.txt"]);
+    git(["commit", "-qm", "seed"]);
+    return dir;
+  }
+
+  test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
+    const out = await runWorkflow(captured, {
+      description: "happy",
+      script: JSON.stringify({
+        steps: [
+          { phase: ["main"] },
+          { log: ["starting", 1] },
+          {
+            bindings: {
+              r: { $agent: { prompt: "turn-happy do it", schema: { type: "object", required: ["n"], properties: { n: { type: "integer" } } } } },
+              tu: { $tokens_used: true },
+            },
+          },
+          { return: { n: { $get: [{ $var: "r" }, "n"] }, total: { $get: [{ $var: "tu" }, "total_tokens"] } } },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    // Fake get tokens: input 10 + output 5 + reasoning 2 = 17; cache 999/7 excluded.
+    expect(out["result"]).toEqual({ n: 7, total: 17 });
+    expect(out["phases"]).toEqual(["main"]);
+    expect(out["logs"]).toEqual(expect.arrayContaining([expect.stringContaining("starting")]));
+    const creates = hostCreateArgs(captured);
+    expect(creates).toHaveLength(1);
+    // type_name absent => caller agent (self); model inherit via caller get().
+    expect(creates[0]).toMatchObject({
+      agent: "coordinator",
+      model: { id: "host-model", providerID: "hostprov" },
+      location: { directory: projectDir },
+    });
+    const promptText = String(promptCallFor(captured, "turn-happy")["text"] ?? "");
+    expect(promptText).toContain("Reply with ONLY a JSON value conforming to this JSON Schema:");
+    const sessionID = String(promptCallFor(captured, "turn-happy")["sessionID"] ?? "");
+    expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+  });
+
+  test("finish gate: empty context (no assistant text) fails the workflow as WorkflowError JSON", async () => {
+    const captured = wfSetup();
+    const out = await runWorkflow(captured, {
+      description: "empty-context",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "turn-empty", schema: { type: "object" } } }] }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("no assistant text");
+    // Failed workflows are status JSON (error object present), never ERROR: text.
+    expect(out["error"]).toBeDefined();
+  });
+
+  test("finish gate: non-JSON reply fails with WorkflowError (status JSON, not a throw)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) =>
+      text.includes("turn-badjson") ? "definitely not json" : undefined;
+    const out = await runWorkflow(captured, {
+      description: "bad-json",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "turn-badjson", schema: { type: "object" } } }] }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("not valid JSON");
+  });
+
+  test("finish gate: schema violation fails with WorkflowError", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-violate") ? '{"x":1}' : undefined);
+    const out = await runWorkflow(captured, {
+      description: "violation",
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "turn-violate", schema: { type: "object", required: ["n"] } } }],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("schema validation");
+  });
+
+  test("mini JSON-Schema validator: every documented keyword + nested, in-workflow", async () => {
+    const captured = wfSetup();
+    const objectSchema = { type: "object", properties: { a: { type: "integer" } }, additionalProperties: false };
+    const cases: Array<[string, string, Record<string, unknown>, boolean]> = [
+      ["type-int", "3", { type: "integer" }, true],
+      ["type-union", "null", { type: ["string", "null"] }, true],
+      ["enum-ok", '"green"', { enum: ["red", "green"] }, true],
+      ["enum-bad", '"blue"', { enum: ["red", "green"] }, false],
+      ["const-ok", "42", { const: 42 }, true],
+      ["const-bad", "43", { const: 42 }, false],
+      [
+        "nested-ok",
+        '{"a":{"b":"x"}}',
+        {
+          type: "object",
+          required: ["a"],
+          properties: { a: { type: "object", required: ["b"], properties: { b: { type: "string", minLength: 1 } } } },
+        },
+        true,
+      ],
+      ["items-ok", "[1,2,3]", { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 3 }, true],
+      ["items-bad", '["a"]', { type: "array", items: { type: "integer" } }, false],
+      ["addl-ok", '{"a":1}', objectSchema, true],
+      ["addl-bad", '{"a":1,"z":2}', objectSchema, false],
+      ["range-ok", "5", { minimum: 1, maximum: 10 }, true],
+      ["range-bad", "0", { minimum: 1 }, false],
+      ["str-ok", '"abc"', { type: "string", minLength: 2, maxLength: 5, pattern: "^[a-z]+$" }, true],
+      ["pattern-bad", '"ABC1"', { type: "string", pattern: "^[a-z]+$" }, false],
+      ["allof-ok", "5", { allOf: [{ minimum: 1 }, { maximum: 10 }] }, true],
+      ["anyof-ok", '"x"', { anyOf: [{ type: "integer" }, { type: "string" }] }, true],
+      ["anyof-bad", "true", { anyOf: [{ type: "integer" }, { type: "string" }] }, false],
+      ["oneof-ok", "5", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, true],
+      ["oneof-bad", "15", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, false],
+      ["unsupported-ok", "5", { type: "integer", format: "email", title: "ignored" }, true],
+    ];
+    const replies = new Map(cases.map(([label, reply]) => [label, reply]));
+    captured.host.assistantForPrompt = (_sid, text) => {
+      const match = /CASE:([a-z0-9-]+)/.exec(text);
+      return match === null ? undefined : replies.get(match[1] as string);
+    };
+    // One workflow per case: the finish gate fails the workflow (status
+    // failed / WorkflowError) exactly when the schema rejects the reply.
+    for (const [label, , schema, expectedOk] of cases) {
+      const out = await runWorkflow(captured, {
+        description: `validator-${label}`,
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: `CASE:${label}`, schema } }],
+        }),
+      });
+      if (expectedOk) {
+        expect(out["status"]).toBe("completed");
+      } else {
+        expect(out["status"]).toBe("failed");
+        expect(errorOf(out).name).toBe("WorkflowError");
+      }
+    }
+  });
+
+  test("tiers: workflowTiers map hit, missing tier is loud, tier without runId refused, ref passes through", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "plain-text-reply";
+    const handle = createRun(projectDir, { goal: "tier3d2-tiers" });
+    setRunTiers(handle.runDir, { flash: { id: "tier-m", providerID: "tier-p", variant: "low" } });
+
+    const hit = await runWorkflow(captured, {
+      description: "tier-hit",
+      runId: handle.runId,
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tierhit", opts: { model: "flash" } } }] }),
+    });
+    expect(hit["status"]).toBe("completed");
+    expect(hit["result"]).toBe("plain-text-reply");
+    const hitCreates = hostCreateArgs(captured);
+    expect(hitCreates[hitCreates.length - 1]).toMatchObject({ model: { id: "tier-m", providerID: "tier-p", variant: "low" } });
+
+    const missing = await runWorkflow(captured, {
+      description: "tier-missing",
+      runId: handle.runId,
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tiermissing", opts: { model: "pro" } } }] }),
+    });
+    expect(missing["status"]).toBe("failed");
+    expect(errorOf(missing).message).toContain("pro");
+    expect(errorOf(missing).message).toContain("remedy");
+
+    const noRun = await runWorkflow(captured, {
+      description: "tier-norun",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tiernorun", opts: { model: "flash" } } }] }),
+    });
+    expect(noRun["status"]).toBe("failed");
+    expect(errorOf(noRun).message).toContain("requires runId");
+
+    const refThrough = await runWorkflow(captured, {
+      description: "tier-ref",
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tierref", opts: { model: { id: "m1", providerID: "p1", variant: "high" } } } }],
+      }),
+    });
+    expect(refThrough["status"]).toBe("completed");
+    const refCreates = hostCreateArgs(captured);
+    expect(refCreates[refCreates.length - 1]).toMatchObject({ model: { id: "m1", providerID: "p1", variant: "high" } });
+  });
+
+  test("tiers: inherit without a caller sessionID fails loudly; two-arg agent(prompt, opts) works", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
+    const inheritFail = await runWorkflow(
+      captured,
+      { description: "inherit-fail", script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit" } }] }) },
+      {},
+    );
+    expect(inheritFail["status"]).toBe("failed");
+    expect(errorOf(inheritFail).message).toContain("inherit");
+
+    const twoArg = await runWorkflow(captured, {
+      description: "two-arg",
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "twoarg", opts: { model: { id: "m9", providerID: "p9" } } } }],
+      }),
+    });
+    expect(twoArg["status"]).toBe("completed");
+    expect(twoArg["result"]).toBe("twoarg-text");
+    const creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({ model: { id: "m9", providerID: "p9" } });
+  });
+
+  test("tiers: inherit accepts the live-host string caller model and the context-model fallback", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "inherit-text";
+    // Live shape (R1 probe): caller get().model is "provider/model/path".
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
+    const stringForm = await runWorkflow(captured, {
+      description: "inherit-string",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr" } }] }),
+    });
+    expect(stringForm["status"]).toBe("completed");
+    let creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({ model: { id: "group/muse-x", providerID: "magpie" } });
+
+    // Unusable get().model: fall back to the newest context assistant model.
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: 42 });
+    captured.host.contexts.set("ses_wfcaller", [
+      { role: "assistant", content: "earlier", model: { id: "older-m", providerID: "older-p" } },
+      { role: "assistant", content: "latest", model: { id: "ctx-m", providerID: "ctx-p", variant: "high" } },
+    ]);
+    const contextForm = await runWorkflow(captured, {
+      description: "inherit-context",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx" } }] }),
+    });
+    expect(contextForm["status"]).toBe("completed");
+    creates = hostCreateArgs(captured);
+    expect(creates[creates.length - 1]).toMatchObject({
+      model: { id: "ctx-m", providerID: "ctx-p", variant: "high" },
+    });
+  });
+
+  test("agent sessionID reuse: multi-turn on one session, no create, cleanup removes it", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.startsWith("TURN1")) return '{"v":1}';
+      if (text.startsWith("TURN2")) return '{"v":2}';
+      return undefined;
+    };
+    const out = await runWorkflow(captured, {
+      description: "reuse",
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+            },
+          },
+          { return: [{ $get: [{ $var: "a" }, "v"] }, { $get: [{ $var: "b" }, "v"] }] },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([1, 2]);
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+    const prompts = captured.host.calls.filter((call) => call.api === "session" && call.method === "prompt");
+    expect(prompts).toHaveLength(2);
+    expect(captured.host.removedSessions.has("ses_fixedturn")).toBe(true);
+  });
+
+  test("parallel: results in item order; first failure interrupts the in-flight sibling", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.includes("par-bad")) return "not json at all";
+      if (text.includes("par-slow")) return '{"n":1}';
+      if (text.includes("par-ok a")) return '{"n":"a"}';
+      if (text.includes("par-ok b")) return '{"n":"b"}';
+      // Spec-form parallel-fail: item texts ride as "par=N" via $template.
+      if (text.includes("par=1")) return "not json at all";
+      if (text.includes("par=2")) return '{"n":1}';
+      return undefined;
+    };
+    const okOut = await runWorkflow(captured, {
+      description: "parallel-ok",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["a", "b"],
+              prompt: { $template: "par-ok {{item}}" },
+              schema: { type: "object", required: ["n"] },
+            },
+          },
+        ],
+        result: { $result: true },
+      }),
+    });
+    expect(okOut["status"]).toBe("completed");
+    // Distinguishable per-item values: a reversed result array fails here.
+    expect(okOut["result"]).toEqual([
+      { n: "a" },
+      { n: "b" },
+    ]);
+
+    captured.host.waitDelayForPrompt = (text) => (text.includes("par=2") ? 500 : 0);
+    const failOut = await runWorkflow(captured, {
+      description: "parallel-fail",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: [1, 2],
+              prompt: { $template: "par={{item}}" },
+              schema: { type: "object", required: ["n"] },
+            },
+          },
+        ],
+      }),
+    });
+    expect(failOut["status"]).toBe("failed");
+    expect(errorOf(failOut).name).toBe("WorkflowError");
+    const slowSession = String(promptCallFor(captured, "par=2")["sessionID"] ?? "");
+    expect(interruptedSessions(captured)).toContain(slowSession);
+  });
+
+  test("pipeline (spec agentMany mode=pipeline): sequential items in order", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      const match = /pipe=([ab])/.exec(text);
+      return match === null ? undefined : JSON.stringify({ v: match[1] });
+    };
+    const out = await runWorkflow(captured, {
+      description: "pipeline",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["a", "b"],
+              prompt: { $template: "pipe={{item}}" },
+              schema: { type: "object", required: ["v"] },
+              mode: "pipeline",
+            },
+          },
+        ],
+      }),
+    });
+    // The step value is the agentMany result (last-step default): items
+    // ran sequentially in order (prompt order proves sequencing).
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([{ v: "a" }, { v: "b" }]);
+    const pipePrompts = captured.host.calls
+      .filter((c) => c.api === "session" && c.method === "prompt" && String((c.arg as Record<string, unknown>)["text"] ?? "").includes("pipe="))
+      .map((c) => String((c.arg as Record<string, unknown>)["text"] ?? ""));
+    expect(pipePrompts).toEqual([expect.stringContaining("pipe=a"), expect.stringContaining("pipe=b")]);
+  });
+
+  test("with_budget: max_tokens breach after agent completion throws BudgetExceeded", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-tokens",
+      script: JSON.stringify({
+        steps: [
+          {
+            log: ["before-budget"],
+          },
+          {
+            budget: {
+              limits: { max_tokens: 20 },
+              steps: [
+                { agent: { prompt: "tok1", schema: { type: "object" } } },
+                { agent: { prompt: "tok2", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    // Specs have no try/catch: a BudgetExceeded breach fails the workflow
+    // (status failed, error name preserved) — the JS-era "catch and
+    // return" shape is gone by design (see TIER3_DESIGN §7 note).
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    // Each fake session snapshot is 17 (input10+output5+reasoning2); both
+    // agents ran (34 > 20 breach checked at completion of the scope).
+    expect(hostCreateArgs(captured)).toHaveLength(2);
+  });
+
+  test("with_budget: max_agents breach is enforced before creating the excess agent", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-agents",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                { agent: { prompt: "agt1", schema: { type: "object" } } },
+                { agent: { prompt: "agt2", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("workflow schema const/enum compare JSON values structurally (objects/arrays by value)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      if (text.includes("constobj")) return '{"n":1}';
+      if (text.includes("enumarr")) return "[1,2]";
+      return undefined;
+    };
+    const out = await runWorkflow(captured, {
+      description: "schema-structural",
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              r: { $agent: { prompt: "constobj", schema: { const: { n: 1 } } } },
+              e: { $agent: { prompt: "enumarr", schema: { enum: [[1, 2], { k: "v" }] } } },
+            },
+          },
+          { return: [{ $var: "r" }, { $var: "e" }] },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([{ n: 1 }, [1, 2]]);
+  });
+
+  test("with_budget: reused sessionID turn is not charged against max_agents", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-reuse",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                { bindings: { a: { $agent: { prompt: "create-one", schema: { type: "object", required: ["n"] } } } } },
+                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_fixedturn" } } } } },
+              ],
+            },
+          },
+          { return: [{ $get: [{ $var: "a" }, "n"] }, { $get: [{ $var: "b" }, "n"] }] },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual([1, 1]);
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("with_budget: parallel calls reserve max_agents slots before awaiting (no double-create)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-parallel-reserve",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                {
+                  agentMany: {
+                    items: [1, 2],
+                    prompt: { $template: "par-one {{item}}" },
+                    schema: { type: "object", required: ["n"] },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+  });
+
+  test("with_budget: expired scope stays cancelled for the callback's later primitive calls", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const out = await runWorkflow(captured, {
+      description: "budget-scope-cancel",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_seconds: 0.02 },
+              steps: [
+                { sleep: 120 },
+                { agent: { prompt: "late-work", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    // Give the detached callback time to (incorrectly) create a session.
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 300));
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+    expect(captured.host.calls.filter((c) => c.api === "session" && c.method === "prompt")).toHaveLength(0);
+  });
+
+  test("with_budget: max_seconds breach interrupts the in-flight agent and throws BudgetExceeded", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("secslow") ? '{"n":1}' : undefined);
+    captured.host.waitDelayForPrompt = (text) => (text.includes("secslow") ? 600 : 0);
+    const out = await runWorkflow(captured, {
+      description: "budget-seconds",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_seconds: 0.05 },
+              steps: [{ agent: { prompt: "secslow", schema: { type: "object" } } }],
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    const slowSession = String(promptCallFor(captured, "secslow")["sessionID"] ?? "");
+    expect(interruptedSessions(captured)).toContain(slowSession);
+  });
+
+  test("tokens_used fallback extraction: total minus cache fields when no breakdown present", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.tokensOverride = { total: 1000, cache: { read: 400, write: 100 } };
+    const out = await runWorkflow(captured, {
+      description: "tokens-fallback",
+      script: JSON.stringify({
+        steps: [
+          { agent: { prompt: "tokfb", schema: { type: "object" } } },
+          { bindings: { tu: { $tokens_used: true } } },
+          { return: { total: { $get: [{ $var: "tu" }, "total_tokens"] }, cache: { $get: [{ $var: "tu" }, "cache_read_tokens"] } } },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ total: 500, cache: 0 });
+  });
+
+  test("trajectory: caller context sliced by last/types/tools (defensive filters)", async () => {
+    const captured = wfSetup();
+    captured.host.contexts.set("ses_wfcaller", [
+      { role: "user", type: "USER_INPUT", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { type: "GENERIC", tool: "run_command", content: "x" },
+      { role: "assistant", parts: [{ type: "text", text: "done" }, { tool: "teamwork_ping" }] },
+      { role: "user", content: "again" },
+    ]);
+    const out = await runWorkflow(captured, {
+      description: "trajectory",
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              all: { $trajectory: {} },
+              last2: { $trajectory: { last: 2 } },
+              users: { $trajectory: { types: ["user"] } },
+              cmds: { $trajectory: { tools: ["run_command"] } },
+              pings: { $trajectory: { tools: ["teamwork_ping"] } },
+            },
+          },
+          {
+            return: {
+              all: { $get: [{ $var: "all" }, "length"] },
+              last2: { $get: [{ $var: "last2" }, "length"] },
+              users: { $get: [{ $var: "users" }, "length"] },
+              cmds: { $get: [{ $var: "cmds" }, "length"] },
+              pings: { $get: [{ $var: "pings" }, "length"] },
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("completed");
+    expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
+  });
+
+  test("call_tool: registry dispatch, host tool.call surface, host-throw fallback, unknown tool", async () => {
+    const captured = wfSetup();
+    const viaRegistry = await runWorkflow(captured, {
+      description: "call-registry",
+      script: JSON.stringify({ steps: [{ call: ["ping", { message: "wf" }] }] }),
+    });
+    expect(viaRegistry["status"]).toBe("completed");
+    expect(viaRegistry["result"]).toBe("pong:wf");
+
+    const hostCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async (name: string, callArgs: Record<string, unknown>) => `host:${name}:${String(callArgs["x"])}`,
+      },
+    };
+    const viaHost = await runWorkflow(
+      captured,
+      { description: "call-host", script: JSON.stringify({ steps: [{ call: ["external_thing", { x: 1 }] }] }) },
+      hostCtx,
+    );
+    expect(viaHost["status"]).toBe("completed");
+    expect(viaHost["result"]).toBe("host:external_thing:1");
+
+    const throwingCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async () => {
+          throw new Error("host-call-boom");
+        },
+      },
+    };
+    const viaFallback = await runWorkflow(
+      captured,
+      { description: "call-fallback", script: JSON.stringify({ steps: [{ call: ["ping", { message: "fb" }] }] }) },
+      throwingCtx,
+    );
+    expect(viaFallback["status"]).toBe("completed");
+    expect(viaFallback["result"]).toBe("pong:fb");
+
+    const unknown = await runWorkflow(captured, {
+      description: "call-unknown",
+      script: JSON.stringify({ steps: [{ call: ["nope_xyz", {}] }] }),
+    });
+    expect(unknown["status"]).toBe("failed");
+    expect(errorOf(unknown).name).toBe("WorkflowError");
+    expect(errorOf(unknown).message).toContain("unknown tool");
+  });
+
+  test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {
+    const captured = wfSetup();
+    const scriptFile = join(projectDir, "wf-script-test.js");
+    writeFileSync(scriptFile, `${JSON.stringify({ steps: [{ return: { from: "file" } }] })}\n`, "utf8");
+    const fromFile = await runWorkflow(captured, { description: "from-file", scriptPath: "wf-script-test.js" });
+    expect(fromFile["status"]).toBe("completed");
+    expect(fromFile["result"]).toEqual({ from: "file" });
+
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    expectError(await execute({ description: "both", script: "return 1;", scriptPath: "wf-script-test.js" }, wfCoordCtx));
+    expectError(await execute({ description: "neither" }, wfCoordCtx));
+    expectError(await execute({ description: "missing", scriptPath: "wf-no-such-file.js" }, wfCoordCtx));
+
+    const bigFile = join(projectDir, "wf-script-big.js");
+    writeFileSync(bigFile, "x".repeat(300 * 1024), "utf8");
+    const bigError = expectError(await execute({ description: "big", scriptPath: "wf-script-big.js" }, wfCoordCtx));
+    expect(bigError).toContain("cap");
+  });
+
+  test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
+    const captured = wfSetup();
+    const out = await runWorkflow(captured, { description: "syntax", script: "const = 1;" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("not a declarative JSON spec");
+  });
+
+  test("spec interpreter regressions: parallel item isolation, budget return-stop + $result cursor, allowCode leaves no record", async () => {
+    const captured = wfSetup();
+    const seenPrompts: string[] = [];
+    captured.host.assistantForPrompt = (_sid, text) => {
+      seenPrompts.push(text);
+      const match = /task (worker|verifier)/.exec(text);
+      return match === null ? '{"n":1}' : JSON.stringify({ role_seen: match[1] });
+    };
+    // (a) Parallel items must not share itemContext: prompt AND opts role
+    // templates resolve per-item (worker/verifier), or this fails.
+    const iso = await runWorkflow(captured, {
+      description: "spec-item-isolation",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["worker", "verifier"],
+              prompt: { $template: "task {{item}}" },
+              schema: { required: ["role_seen"] },
+              opts: { role: { $template: "{{item}}" } },
+            },
+          },
+        ],
+      }),
+    });
+    expect(iso["status"]).toBe("completed");
+    expect(iso["result"]).toEqual([{ role_seen: "worker" }, { role_seen: "verifier" }]);
+    const createAgents = captured.host.calls
+      .filter((c) => c.api === "session" && c.method === "create")
+      .map((c) => String((c.arg as Record<string, unknown>)["agent"] ?? ""));
+    expect(createAgents).toContain("worker");
+    expect(createAgents).toContain("verifier");
+
+    // (b) Budget step list stops at return; later steps never run, and the
+    // workflow result is the return value (not a later step's value).
+    const stopOut = await runWorkflow(captured, {
+      description: "budget-return-stop",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: {},
+              steps: [
+                { return: { stopped: true } },
+                { call: ["ping", { message: "after" }] },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(stopOut["status"]).toBe("completed");
+    expect(stopOut["result"]).toEqual({ stopped: true });
+
+    // (c) $result inside a budget reads the previous step's value.
+    const cursorOut = await runWorkflow(captured, {
+      description: "budget-result-cursor",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: {},
+              steps: [
+                { call: ["ping", { message: "x" }] },
+                { return: { $result: true } },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(cursorOut["status"]).toBe("completed");
+    expect(cursorOut["result"]).toBe("pong:x");
+
+    // (d) allowCode:true is rejected BEFORE any workflow record is stored:
+    // registry size must be identical before/after (a fixed fake ID would
+    // pass even if a record leaked — compare sizes via the test seam).
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    const recordsBefore = (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount();
+    expectError(
+      await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
+    );
+    expect((plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount()).toBe(recordsBefore);
+  });
+
+  test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const unknown = await runWorkflow(captured, {
+      description: "spec-unknown",
+      script: JSON.stringify({ steps: [{ frobnicate: 1 }] }),
+    });
+    expect(unknown["status"]).toBe("failed");
+    expect(errorOf(unknown).message).toContain("unknown step kind");
+    const badBind = await runWorkflow(captured, {
+      description: "spec-badbind",
+      script: JSON.stringify({ steps: [{ bindings: { "not-valid!": 1 } }] }),
+    });
+    expect(badBind["status"]).toBe("failed");
+    expect(errorOf(badBind).message).toContain("invalid name");
+  });
+
+  test("background: waitMsBeforeAsync returns running, workflow continues to completion via workflow_status", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("bgturn") ? '{"n":3}' : undefined);
+    const first = await runWorkflow(captured, {
+      description: "background",
+      waitMsBeforeAsync: 10,
+      script: JSON.stringify({
+        steps: [
+          { bindings: { r: { $agent: { prompt: "bgturn", schema: { type: "object", required: ["n"] } } } } },
+          { sleep: 80 },
+          { return: { done: true, n: { $get: [{ $var: "r" }, "n"] } } },
+        ],
+      }),
+    });
+    expect(first["status"]).toBe("running");
+    const workflowId = String(first["workflowId"] ?? "");
+    expect(workflowId).toMatch(/^wf-[0-9a-f]{8}-\d+$/);
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    let status = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    for (let attempt = 0; attempt < 60 && status["status"] === "running"; attempt += 1) {
+      await new Promise((resolveSleep) => {
+        setTimeout(resolveSleep, 20);
+      });
+      status = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    }
+    expect(status["status"]).toBe("completed");
+    expect(status["result"]).toEqual({ done: true, n: 3 });
+    expect(Array.isArray(status["phases"])).toBe(true);
+    expect(Array.isArray(status["logs"])).toBe(true);
+    expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
+  });
+
+  test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
+    const captured = wfSetup();
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    expectError(await execute({ script: "return 1;" }, wfCoordCtx));
+    expectError(await execute({ description: "x", script: "return 1;", waitMsBeforeAsync: 10001 }, wfCoordCtx));
+    expectError(await execute({ description: "x", script: "return 1;", waitMsBeforeAsync: 1.5 }, wfCoordCtx));
+    const cwdError = expectError(
+      await execute({ description: "x", script: "return 1;", cwd: "/definitely/not/a/dir" }, wfCoordCtx),
+    );
+    expect(cwdError).toContain("cwd");
+    expectError(await execute({ description: "x", script: "return 1;", bogus: true }, wfCoordCtx));
+  });
+
+  test("share workspace: requires runId; with runId creates ephemeral member+workspace that remain after cleanup", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const deniedSetup = wfSetup({ projectDir: gitDir });
+      deniedSetup.host.assistantForPrompt = () => '{"ok":true}';
+      const denied = await runWorkflow(deniedSetup, {
+        description: "share-no-run",
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } }],
+        }),
+      });
+      expect(denied["status"]).toBe("failed");
+      expect(errorOf(denied).message).toContain("requires runId");
+
+      const captured = wfSetup({ projectDir: gitDir });
+      captured.host.assistantForPrompt = () => '{"ok":true}';
+      const handle = createRun(gitDir, { goal: "wf-share" });
+      const out = await runWorkflow(captured, {
+        description: "share",
+        runId: handle.runId,
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } }],
+        }),
+      });
+      expect(out["status"]).toBe("completed");
+      const members = listMembers(handle.runDir);
+      expect(members).toHaveLength(2);
+      const member = members.find((entry) => /^wf-[0-9a-f]{8}-1$/.test(entry.name)) as (typeof members)[number];
+      expect(member).toBeDefined();
+      expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
+      expect(member.parentMember).toBe("coordinator");
+      expect(member.workspace.mode).toBe("share");
+      const wsPath = member.workspace.path as string;
+      expect(existsSync(wsPath)).toBe(true);
+      expect(hostCreateArgs(captured)[0]).toMatchObject({ location: { directory: wsPath } });
+      expect(out["workspaces"]).toEqual([wsPath]);
+      // Cleanup removed the session; member + workspace deliberately remain.
+      expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
+      expect(existsSync(wsPath)).toBe(true);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3E-A (§3.5/Q6/Q7): monitor_wait park loop, declared-allowance quota
+// warnings, effort→variant resolution, board_post done-kind (#187 #212 #213
+// #235 #245 #252). Real core temp store + the recording fake host seam above.
+// These FAIL on the pre-3E-A plugin (no monitor_wait tool / effort / kind) —
+// verified by stash-and-run against the pre-3E-A plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #235 #245 #252)", () => {
+  const monitorCtx = { agent: "monitor", sessionID: "ses_3ea_monitor" };
+  const coordCtx3ea = { agent: "coordinator", sessionID: "ses_3ea_coord" };
+
+  interface MonitorOutcome {
+    outcome: string;
+    reason?: string;
+    seq?: number;
+    report?: {
+      stalled: boolean;
+      cause?: string;
+      waitingOn?: string[];
+      citeSeqs: number[];
+      sinceSeq: number | null;
+      summary: string;
+    };
+  }
+
+  function monitorSetup(): Captured {
+    const captured = fakeContext({ withHostApi: true });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  function parseMonitor(result: ToolResult): MonitorOutcome {
+    return parseJsonText(result) as MonitorOutcome;
+  }
+
+  function sessionCalls(captured: Captured, method: string): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === method)
+      .map((call) => (call.arg ?? {}) as Record<string, unknown>);
+  }
+
+  function stallPosts(runDir: string): ReturnType<typeof readBoard> {
+    return readBoard(runDir, 0).filter((message) => message.text.includes("[stall]"));
+  }
+
+  test("monitor_wait schema + authority: monitor/coordinator only, timeoutMs integer in [0, 55000]", async () => {
+    const captured = monitorSetup();
+    const tool = toolByName(captured.tools, "monitor_wait");
+    expect(tool.input.required).toEqual(["runId"]);
+    const timeoutProp = tool.input.properties["timeoutMs"];
+    expect(timeoutProp?.type).toBe("integer");
+    expect(timeoutProp?.minimum).toBe(0);
+    expect(timeoutProp?.maximum).toBe(55_000);
+
+    const handle = createRun(projectDir, { goal: "tier3ea-auth" });
+    addMember(handle.runDir, { name: "alice" });
+    const wait = tool.execute;
+    const workerDenied = expectError(await wait({ runId: handle.runId, timeoutMs: 0 }, { agent: "worker", sessionID: "ses_w" }));
+    expect(workerDenied).toContain("monitor_wait denied");
+    expectError(await wait({ runId: handle.runId, timeoutMs: 0 }));
+    expectError(await wait({ runId: handle.runId, timeoutMs: 0 }, { agent: "narrator" }));
+    for (const bad of [-1, 55_001, 1.5, "100"]) {
+      expectError(await wait({ runId: handle.runId, timeoutMs: bad }, monitorCtx));
+    }
+    expectError(await wait({ runId: handle.runId, bogus: 1 }, monitorCtx));
+
+    // Coordinator authority passes and the tick runs: alice is waiting on an
+    // empty board, so the first slice alerts (idle stall).
+    const ok = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, coordCtx3ea));
+    expect(ok.outcome).toBe("alerted");
+    expect(ok.report?.stalled).toBe(true);
+    expect(ok.report?.cause).toBe("idle");
+  });
+
+  test("stall alert posts once, stays quiet, re-alerts after 3 ticks, caps at 3 per episode", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-stall" });
+    addMember(handle.runDir, { name: "coord", role: "coordinator" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("alerted");
+    expect(first.seq).toBe(2);
+    expect(first.report?.cause).toBe("unanswered-mention");
+    expect(first.report?.waitingOn).toEqual(["alice"]);
+    expect(first.report?.citeSeqs).toEqual([1]);
+    const board = readBoard(handle.runDir, 0);
+    expect(board[1]).toMatchObject({ from: "monitor" });
+    expect(board[1]?.text.startsWith("@coordinator [stall] ")).toBe(true);
+    expect(board[1]?.text).toContain("(waitingOn: alice)");
+    expect(board[1]?.text).toContain("#1");
+
+    // Immediate repeats are quiet (state Map): waiting-ticks, no new posts.
+    for (let i = 0; i < 3; i += 1) {
+      const quiet = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(quiet.outcome).toBe("timeout");
+      expect(quiet.report?.stalled).toBe(true);
+    }
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
+
+    // Fourth subsequent slice: three-ticks re-alert (2nd alert).
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("alerted");
+    expect(second.seq).toBe(3);
+    expect(stallPosts(handle.runDir)).toHaveLength(2);
+
+    // Three more waiting slices, then the 3rd (final) alert.
+    for (let i = 0; i < 3; i += 1) {
+      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    }
+    const third = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(third.outcome).toBe("alerted");
+    expect(third.seq).toBe(4);
+    expect(stallPosts(handle.runDir)).toHaveLength(3);
+
+    // Cap reached: further slices stay quiet forever for this episode.
+    for (let i = 0; i < 4; i += 1) {
+      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    }
+    expect(stallPosts(handle.runDir)).toHaveLength(3);
+  });
+
+  test("dormant done: coordinator [done] at the board head stops the tick with no alert post", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-done" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "@coordinator hi" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "[done] all shipped", kind: "done", mentions: ["coordinator"] });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(outcome.outcome).toBe("dormant");
+    expect(outcome.reason).toBe("done");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(2);
+  });
+
+  test("dormant no-live-members: killed workers + a live monitor only", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-nolive" });
+    addMember(handle.runDir, { name: "alice" });
+    markMemberKilled(handle.runDir, "alice");
+    // The trusted coordinator record is a live watcher too; killing it is
+    // what leaves only the monitor live for this dormant path.
+    markMemberKilled(handle.runDir, "coordinator");
+    addMember(handle.runDir, { name: "mon", role: "monitor" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(outcome.outcome).toBe("dormant");
+    expect(outcome.reason).toBe("no-live-members");
+  });
+
+  test("dormant quiet-ticks: five non-stalled slices (working member) go dormant", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-quiet" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    for (let i = 0; i < 4; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.report?.stalled).toBe(false);
+    }
+    const fifth = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(fifth.outcome).toBe("dormant");
+    expect(fifth.reason).toBe("quiet-ticks");
+  });
+
+  test("timeoutMs budget: a working swarm parks to the deadline and returns timeout with a report", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-budget" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const t0 = Date.now();
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 300 }, monitorCtx));
+    const elapsed = Date.now() - t0;
+    expect(outcome.outcome).toBe("timeout");
+    expect(outcome.report?.stalled).toBe(false);
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeLessThan(3000);
+  });
+
+  test("slice poll-break: board+state change mid-slice re-evaluates and alerts within the same call", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-break" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const t0 = Date.now();
+    const pending = wait({ runId: handle.runId, timeoutMs: 3000 }, monitorCtx);
+    const timer = setTimeout(() => {
+      updateMember(handle.runDir, "alice", { state: "waiting" });
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice wake task" });
+    }, 120);
+    const outcome = parseMonitor(await pending);
+    clearTimeout(timer);
+    expect(outcome.outcome).toBe("alerted");
+    expect(outcome.seq).toBe(2);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
+  });
+
+  test("quota: cumulative cache-excluded tokens reaching the DECLARED allowance warns once per allowance", async () => {
+    const captured = monitorSetup();
+    captured.host.tokensOverride = { input: 100, output: 50, reasoning: 0, cache: { read: 9999, write: 9999 } };
+    const handle = createRun(projectDir, { goal: "tier3ea-quota" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_3ea_quota_alice", agent: "worker", quotaRemaining: 100 });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    addMember(handle.runDir, { name: "bob", sessionID: "ses_3ea_quota_bob", agent: "worker", quotaRemaining: 100000 });
+    updateMember(handle.runDir, "bob", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("timeout");
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({
+      from: "monitor",
+      text: "@alice [quota] declared allowance 100 tokens reached (operator-declared; host quota unknown) #0",
+    });
+
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("timeout");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("error outcome: a session ending in an error outcome posts one [error] notice", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-error" });
+    addMember(handle.runDir, { name: "carol", sessionID: "ses_3ea_err_carol", agent: "worker" });
+    updateMember(handle.runDir, "carol", { state: "working" });
+    captured.host.getOutcome.set("ses_3ea_err_carol", "error");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({ from: "monitor", text: "@carol [error] session outcome=error" });
+
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("board_post kind done reaches core structured done end-to-end (#213); kind validation", async () => {
+    const captured = fakeContext();
+    plugin.setup(captured.ctx);
+    expect(toolByName(captured.tools, "board_post").input.properties["kind"]?.enum).toEqual(["message", "done"]);
+    const handle = createRun(projectDir, { goal: "tier3ea-donekind" });
+    const post = toolByName(captured.tools, "board_post").execute;
+    const workerCtx = { agent: "worker" };
+
+    const done = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "brief complete", kind: "done" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(done).toMatchObject({ seq: 1, kind: "done", text: "[done] brief complete", mentions: ["coordinator"] });
+
+    const donePrefixed = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "[done] already prefixed", kind: "done" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(donePrefixed).toMatchObject({ seq: 2, kind: "done", text: "[done] already prefixed" });
+
+    const plain = parseJsonText(
+      await post({ runId: handle.runId, from: "alice", text: "plain note", kind: "message" }, workerCtx),
+    ) as Record<string, unknown>;
+    expect(plain).toMatchObject({ seq: 3, kind: "message", text: "plain note" });
+
+    expectError(await post({ runId: handle.runId, from: "alice", text: "x", kind: "brief" }, workerCtx));
+    expect(readBoard(handle.runDir, 0).map((message) => message.kind)).toEqual(["done", "done", "message"]);
+  });
+
+  test("effort on swarm_add: verified variant hits session.create + registry; miss/conflict/default/no-list/no-model errors (#235)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-effort-add" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const muse = { id: "group/muse-x", providerID: "magpie" };
+
+    const hit = parseJsonText(
+      await add({ runId: handle.runId, name: "effhit", brief: "b", model: muse, effort: "low" }, coordCtx3ea),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(hit.members[0]?.["name"]).toBe("effhit");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "low" });
+    expect(getMember(handle.runDir, "effhit").model).toEqual({ ...muse, variant: "low" });
+
+    const createsBefore = sessionCalls(captured, "create").length;
+    const miss = expectError(
+      await add({ runId: handle.runId, name: "effmiss", brief: "b", model: muse, effort: "max" }, coordCtx3ea),
+    );
+    expect(miss).toContain("max");
+    expect(miss).toContain("low,high");
+    const conflict = expectError(
+      await add(
+        { runId: handle.runId, name: "effconf", brief: "b", model: { ...muse, variant: "high" }, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(conflict).toContain("effort conflict");
+    expect(sessionCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(listMembers(handle.runDir).some((member) => member.name === "effmiss")).toBe(false);
+    expect(listMembers(handle.runDir).some((member) => member.name === "effconf")).toBe(false);
+
+    // No explicit model: ctx.model.default() is the resolution base.
+    const viaDefault = parseJsonText(
+      await add({ runId: handle.runId, name: "effdef", brief: "b", effort: "high" }, coordCtx3ea),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(viaDefault.members[0]?.["name"]).toBe("effdef");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
+    expect(getMember(handle.runDir, "effdef").model).toEqual({ ...muse, variant: "high" });
+
+    // No model list at all: explicit model + effort cannot be verified.
+    const noList = monitorSetup();
+    noList.ctx.model = undefined;
+    const noListHandle = createRun(projectDir, { goal: "tier3ea-effort-nolist" });
+    const unverifiable = expectError(
+      await toolByName(noList.tools, "swarm_add").execute(
+        { runId: noListHandle.runId, name: "effx", brief: "b", model: muse, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(unverifiable).toContain("cannot verify effort variant without model list");
+    // ...and with no model either, there is nothing to resolve against.
+    const unresolvable = expectError(
+      await toolByName(noList.tools, "swarm_add").execute(
+        { runId: noListHandle.runId, name: "effy", brief: "b", effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(unresolvable).toContain("without any resolvable model");
+    expect(listMembers(noListHandle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+  });
+
+  test("effort on swarm_model: declared-model and default resolution, miss naming, model-still-required (#235)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-effort-model" });
+    const muse = { id: "group/muse-x", providerID: "magpie" };
+    const added = parseJsonText(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "alpha", brief: "b", model: muse },
+        coordCtx3ea,
+      ),
+    ) as { members: Array<Record<string, unknown>> };
+    const alphaSession = String(added.members[0]?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+
+    // Effort-only against the target's declared model.
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "alpha", effort: "low" }, coordCtx3ea),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("alpha");
+    expect(switched["model"]).toEqual({ ...muse, variant: "low" });
+    expect(sessionCalls(captured, "switchModel").at(-1)).toMatchObject({
+      sessionID: alphaSession,
+      model: { ...muse, variant: "low" },
+    });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ ...muse, variant: "low" });
+
+    // Explicit model whose roster entry has no variants: effort miss names it.
+    addMember(handle.runDir, { name: "gamma" });
+    const miss = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "gamma", model: { id: "plain-1", providerID: "acme" }, effort: "low" },
+        coordCtx3ea,
+      ),
+    );
+    expect(miss).toContain("low");
+    expect(miss).toContain("available variants: none");
+    expect(getMember(handle.runDir, "gamma").model).toBeNull();
+
+    // Coordinator self-switch, effort-only: resolves via ctx.model.default().
+    const self = parseJsonText(
+      await modelTool({ runId: handle.runId, effort: "high" }, { agent: "coordinator", sessionID: "ses_3ea_self" }),
+    ) as Record<string, unknown>;
+    expect(self).toMatchObject({ switched: "coordinator-self", model: { ...muse, variant: "high" } });
+
+    // Neither model nor effort is still an ERROR (unchanged pre-3E-A rule).
+    const neither = expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx3ea));
+    expect(neither).toContain("model is required");
   });
 });

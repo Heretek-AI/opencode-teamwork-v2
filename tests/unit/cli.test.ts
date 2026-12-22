@@ -1,19 +1,49 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  collectDoctorInfo,
+  defaultPluginPath,
+  defaultVersionProbe,
   doctorLines,
   incompleteMembers,
   main,
   normalizeBoardMessages,
+  normalizeProbeResult,
+  opencodeConfigPath,
+  PACKAGE_VERSION,
   parseExperimentalConfig,
+  formatTierLine,
+  memberStatusLine,
+  normalizeStallReport,
+  parseTierModelSpec,
   wakesCliMember,
   type CliIO,
   type CoreSeam,
   type DoctorInfo,
+  type TierModelRef,
+  type VersionProbeResult,
 } from "../../src/cli/index.ts";
-import { messagesFor, type BoardMessage } from "../../src/core/index.ts";
+import {
+  MAX_GOAL_BYTES,
+  addMember,
+  appendBoardMessage,
+  createRun,
+  loadRun,
+  messagesFor,
+  type BoardMessage,
+  type MemberModelRef,
+} from "../../src/core/index.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
 
@@ -77,6 +107,15 @@ describe("cli scaffold", () => {
     const lines = doctorLines(info);
     expect(lines[0]).toBe("opencode: opencode v2.6.6");
     expect(lines).toContain("experimental.subagent_depth: 2");
+  });
+
+  test("huge --project value echoed in ERROR is truncated with marker (#159)", async () => {
+    const { io, err } = captureIO();
+    expect(await main(["status", "--project", "x".repeat(10_000)], io)).toBe(1);
+    expect(err).toHaveLength(1);
+    expect(err[0]?.length).toBeLessThan(400);
+    expect(err[0]).toContain("…");
+    expect(err[0]?.startsWith("ERROR: project dir does not exist: ")).toBe(true);
   });
 
   test("no/unknown command prints usage and exits 2", async () => {
@@ -216,6 +255,30 @@ describe("cli status/run/board against injected core seam", () => {
     expect(self.out).toEqual(["#3 parser: @coordinator status"]);
   });
 
+  test("board --member parity on mentions=[] stored records (#247)", async () => {
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [
+        { seq: 1, from: "coordinator", text: "@alice brief carried only in text", mentions: [] },
+        { seq: 2, from: "coordinator", text: "@bob for bob only", mentions: [] },
+        { seq: 3, from: "coordinator", text: "@#main channel news", mentions: [] },
+      ],
+    };
+    const alice = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual([
+      "#1 coordinator: @alice brief carried only in text",
+      "#3 coordinator: @#main channel news",
+    ]);
+    const bob = captureIO({ core });
+    expect(await main(["board", "run-fake", "--member", "bob"], bob.io)).toBe(0);
+    expect(bob.out).toEqual([
+      "#2 coordinator: @bob for bob only",
+      "#3 coordinator: @#main channel news",
+    ]);
+  });
+
   test("board with invalid run id exits 2; run create without goal exits 2", async () => {
     const fake = fakeCore();
     const b = captureIO({ core: fake.core });
@@ -245,6 +308,17 @@ describe("cli integration against the real core store (Team 1 seam)", () => {
     expect(await main(["status"], status.io)).toBe(0);
     expect(status.out.join("\n")).toContain(runId);
   });
+
+  test("oversize run goal refused by the real core cap (#153)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const created = captureIO({ env, projectDir: xdg });
+    expect(await main(["run", "create", "g".repeat(MAX_GOAL_BYTES + 1)], created.io)).toBe(1);
+    expect(created.out).toEqual([]);
+    expect(created.err).toHaveLength(1);
+    expect(created.err[0]).toContain("goal must be at most");
+    expect(created.err[0]?.length).toBeLessThan(400);
+  });
 });
 
 describe("cli wake mirror conformance with core (#113)", () => {
@@ -264,32 +338,58 @@ describe("cli wake mirror conformance with core (#113)", () => {
       { seq: 7, from: "coordinator", text: "hi there", mentions: [" alice "] },
       // "@-alice" is not a mention token (core regex needs alphanumeric start).
       { seq: 8, from: "coordinator", text: "ping @-alice weird", mentions: [] },
-      // Core preserves `from` verbatim ("@alice" is not own-post for alice),
-      // so an @all post from "@alice" still wakes alice (CodeRabbit #117).
+      // #241 (superseding CodeRabbit #117): core preserves `from` verbatim at
+      // parse but the wake compare normalizes it — "@alice" IS own-post for
+      // alice, so this @all does not wake her, on either path.
       { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
-      // Stored "@@alice" normalizes once to "@alice" — must NOT wake alice.
+      // Stored "@@alice" mention still normalizes once to "@alice" — no wake.
       { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
+      // "@@alice" as AUTHOR is own under the strip-all-@ author compare.
+      { seq: 11, from: "@@alice", text: "broadcast", mentions: ["all"] },
+      // Text-only @#channel address with stored mentions=[] wakes via the
+      // channel rule on both paths (#247 parity, subscribed default main).
+      { seq: 12, from: "coordinator", text: "@#main channel ping", mentions: [] },
     ];
     const coreMessages: BoardMessage[] = raw.map((entry) => {
       const rec = entry as { seq: number; from: string; text: string; mentions: string[] };
-      return { seq: rec.seq, from: rec.from, text: rec.text, mentions: rec.mentions, kind: "message" as const };
+      return {
+        seq: rec.seq,
+        from: rec.from,
+        text: rec.text,
+        mentions: rec.mentions,
+        channel: "main",
+        channels: rec.seq === 12 ? ["main"] : [],
+        kind: "message" as const,
+      };
     });
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7, 9]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 12]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
   test("prefix-shard wake agrees: @name wakes name-1 on both paths", () => {
     const coreMessages: BoardMessage[] = [
-      { seq: 1, from: "coordinator", text: "@name brief", mentions: ["name"], kind: "message" },
+      { seq: 1, from: "coordinator", text: "@name brief", mentions: ["name"], channel: "main", channels: [], kind: "message" },
     ];
     const cliMessages = normalizeBoardMessages(coreMessages);
     expect(messagesFor("name-1", coreMessages, 0).map((m) => m.seq)).toEqual([1]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "name-1")).map((m) => m.seq)).toEqual([1]);
     expect(messagesFor("namex", coreMessages, 0)).toEqual([]);
     expect(cliMessages.filter((m) => wakesCliMember(m, "namex"))).toEqual([]);
+  });
+
+  test("stored mentions=[] foreign line wakes identically on core and CLI paths (#247)", () => {
+    const cliMessages = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice brief from text only", mentions: [] },
+      { seq: 2, from: "coordinator", text: "@bob not alice", mentions: [] },
+      { seq: 3, from: "@alice", text: "@all own variant", mentions: [] },
+    ]);
+    // CLI normalized messages are core-shaped: messagesFor applies directly.
+    expect(messagesFor("alice", cliMessages, 0).map((m) => m.seq)).toEqual([1]);
+    expect(cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq)).toEqual([1]);
+    expect(wakesCliMember(cliMessages[0] as never, "alice")).toBe(true);
   });
 });
 
@@ -420,7 +520,8 @@ describe("status incomplete derivation (#112)", () => {
       },
     };
     const parsed = captureIO({ core });
-    expect(await main(["status"], parsed.io)).toBe(0);
+    // #156: an unreadable per-run board is unhealthy status -> exit 1 (was 0).
+    expect(await main(["status"], parsed.io)).toBe(1);
     expect(parsed.out[0]).toContain("run-bad");
     expect(parsed.out[0]).toContain("incomplete=unknown");
     expect(parsed.out[1]).toContain("incomplete=parser");
@@ -439,5 +540,1175 @@ describe("status incomplete derivation (#112)", () => {
     const parsed = captureIO({ core });
     expect(await main(["status"], parsed.io)).toBe(0);
     expect(parsed.out[0]).toContain("incomplete=parser");
+  });
+});
+
+// ---- Tier 1E: doctor probe/config/plugin, deleted cwd, flags, help/version ----
+
+function writeProbeScript(dir: string, name: string, body: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function missingConfigPath(): string {
+  return join(mkdtempSync(join(tmpdir(), "tw-doctor-")), "opencode.json");
+}
+
+describe("version probe discriminated states (#143/#151/#152)", () => {
+  test("normalizeProbeResult maps legacy strings and discriminated objects", () => {
+    expect(normalizeProbeResult("opencode v2.6.6")).toEqual({ status: "ok", version: "opencode v2.6.6" });
+    expect(normalizeProbeResult("not found")).toEqual({ status: "not_found" });
+    expect(normalizeProbeResult("totally not a version")).toEqual({
+      status: "unparsed",
+      output: "totally not a version",
+    });
+    expect(normalizeProbeResult({ status: "timeout" })).toEqual({ status: "timeout" });
+  });
+
+  test("real spawnSync probe: ENOENT, ok, failed-with-output, garbage, signal, SIGTERM-ignoring timeout", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    expect(defaultVersionProbe(join(dir, "no-such-binary"), ["--version"])).toEqual({ status: "not_found" });
+
+    const okBin = writeProbeScript(dir, "oc-ok", "#!/bin/sh\necho 'opencode v2.6.6'\n");
+    expect(defaultVersionProbe(okBin, ["--version"])).toEqual({ status: "ok", version: "opencode v2.6.6" });
+
+    // #143: non-zero exit must NOT parse as ok even when stdout printed a version.
+    const failBin = writeProbeScript(
+      dir,
+      "oc-fail",
+      "#!/bin/sh\necho 9.9.9\necho '429 rate limit exceeded' >&2\nexit 42\n",
+    );
+    const failed = defaultVersionProbe(failBin, ["--version"]);
+    expect(failed.status).toBe("failed");
+    if (failed.status === "failed") {
+      expect(failed.exitCode).toBe(42);
+      expect(failed.stderrFirstLine).toContain("429");
+    }
+
+    const garbageBin = writeProbeScript(dir, "oc-garbage", "#!/bin/sh\necho 'totally not a version'\n");
+    expect(defaultVersionProbe(garbageBin, ["--version"])).toEqual({
+      status: "unparsed",
+      output: "totally not a version",
+    });
+
+    const killBin = writeProbeScript(dir, "oc-kill", "#!/bin/sh\nkill -9 $$\n");
+    expect(defaultVersionProbe(killBin, ["--version"])).toEqual({ status: "signal", signal: "SIGKILL" });
+
+    // #152: SIGTERM-ignoring child must still stop at the timeout (SIGKILL).
+    const ignBin = writeProbeScript(dir, "oc-ignore-term", "#!/bin/sh\ntrap '' TERM\necho starting\nsleep 30\n");
+    const started = Date.now();
+    expect(defaultVersionProbe(ignBin, ["--version"], 300)).toEqual({ status: "timeout" });
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test("doctor lines distinguish all probe states and still exit 0", async () => {
+    const cases: Array<{ probe: VersionProbeResult; line: string; warn: string }> = [
+      { probe: { status: "ok", version: "2.6.6" }, line: "opencode: 2.6.6", warn: "" },
+      { probe: { status: "not_found" }, line: "opencode: not found", warn: "WARN: opencode not found" },
+      {
+        probe: { status: "failed", exitCode: 42, stderrFirstLine: "429 rate limit exceeded" },
+        line: "opencode: failed exit=42: 429 rate limit exceeded",
+        warn: "WARN: opencode --version failed (exit 42: 429 rate limit exceeded",
+      },
+      {
+        probe: { status: "timeout" },
+        line: "opencode: timeout (version probe exceeded its time budget)",
+        warn: "WARN: opencode --version timed out",
+      },
+      {
+        probe: { status: "signal", signal: "SIGKILL" },
+        line: "opencode: terminated by signal SIGKILL",
+        warn: "WARN: opencode --version terminated by signal SIGKILL",
+      },
+      {
+        probe: { status: "unparsed", output: "hello world" },
+        line: "opencode: unparsed version output: hello world",
+        warn: "WARN: opencode --version output is not a recognizable version: hello world",
+      },
+    ];
+    for (const c of cases) {
+      const { io, out } = captureIO({
+        probeVersion: () => c.probe,
+        configPath: missingConfigPath(),
+        pluginPath: PLUGIN_PATH,
+      });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(out[0]).toBe(c.line);
+      if (c.warn !== "") expect(out.some((l) => l.startsWith(c.warn))).toBe(true);
+      else
+        expect(
+          out.some((l) => l.startsWith("WARN: opencode not found") || l.startsWith("WARN: opencode --version")),
+        ).toBe(false);
+    }
+  });
+
+  test("injected probe throwing a non-ENOENT error surfaces as failed, not 'not found'", async () => {
+    const { io, out } = captureIO({
+      probeVersion: () => {
+        throw new Error("429 quota exceeded");
+      },
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out[0]).toContain("failed");
+    expect(out.some((l) => l.includes("429 quota exceeded"))).toBe(true);
+  });
+});
+
+describe("doctor config checks (#141)", () => {
+  test("corrupt global config WARNs loudly (parse error)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "{not json");
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("config error:"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("wrong-shaped (non-object) config WARNs as not-an-object", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "[1,2,3]");
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.includes("config root is not an object"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("wrong experimental values WARN with the expected README values", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: false, subagent_depth: 99 } }));
+    const { io, out } = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("WARN: experimental.todo is false"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: experimental.subagent_depth is 99"))).toBe(true);
+  });
+
+  test("project-level opencode.json is honored when the global config is absent", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("project config:") && l.includes("(found)"))).toBe(true);
+    expect(out).toContain("experimental.todo: true");
+    expect(out).toContain("experimental.subagent_depth: 2");
+    expect(out.some((l) => l.startsWith("WARN: opencode config not found"))).toBe(false);
+    expect(out.some((l) => l.startsWith("WARN: experimental"))).toBe(false);
+  });
+
+  test("partial project experimental config overlays global per-field ({} inherits, explicit false kept)", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-merge-"));
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-merge-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+    // {} project config: both global values survive (no "unknown" reset).
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({}));
+    const inherited = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH, projectDir });
+    expect(await main(["doctor"], inherited.io)).toBe(0);
+    expect(inherited.out).toContain("experimental.todo: true");
+    expect(inherited.out).toContain("experimental.subagent_depth: 2");
+    // Explicit project todo:false wins; omitted depth still inherits global 2.
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({ experimental: { todo: false } }));
+    const overlaid = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH, projectDir });
+    expect(await main(["doctor"], overlaid.io)).toBe(0);
+    expect(overlaid.out).toContain("experimental.todo: false");
+    expect(overlaid.out).toContain("experimental.subagent_depth: 2");
+  });
+
+  test("corrupt project config WARNs even when the global config parses", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    writeFileSync(join(projectDir, "opencode.json"), "{broken");
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("project config error:"))).toBe(true);
+    expect(out.some((l) => l.startsWith("WARN: project opencode config error at"))).toBe(true);
+  });
+});
+
+describe("doctor plugin check (#142)", () => {
+  test("empty plugin file and plugin directory are invalid, not '(found)'", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-plugin-"));
+    const emptyPath = join(dir, "teamwork.js");
+    writeFileSync(emptyPath, "");
+    const emptyRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: emptyPath,
+    });
+    expect(await main(["doctor"], emptyRun.io)).toBe(0);
+    expect(emptyRun.out.some((l) => l.startsWith("plugin:") && l.includes("(invalid: empty file)"))).toBe(true);
+    expect(emptyRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    const dirRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: dir,
+    });
+    expect(await main(["doctor"], dirRun.io)).toBe(0);
+    expect(dirRun.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
+  });
+
+  test("default search covers project .opencode/plugins and the global plugins dir, reporting both", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    const projectPlugin = join(projectDir, ".opencode", "plugins", "teamwork.js");
+    mkdirSync(join(projectDir, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(projectPlugin, "export default {};\n");
+    const globalConfig = missingConfigPath();
+    const globalPlugin = join(join(globalConfig, ".."), "plugins", "teamwork.js");
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: globalConfig,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("plugin:") && l.includes(projectPlugin) && l.includes("(found)"))).toBe(true);
+    const searched = out.find((l) => l.startsWith("plugin searched:"));
+    expect(searched).toContain(projectPlugin);
+    expect(searched).toContain(globalPlugin);
+  });
+
+  test("no plugin anywhere WARNs and lists the searched locations", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
+    const globalConfig = missingConfigPath();
+    const { io, out } = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: globalConfig,
+      projectDir,
+    });
+    expect(await main(["doctor"], io)).toBe(0);
+    expect(out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+    expect(out.some((l) => l.includes(".opencode") && l.includes("teamwork.js"))).toBe(true);
+  });
+});
+
+describe("doctor with a deleted cwd (#145)", () => {
+  test("main(['doctor']) exits 0 with a WARN and no throw when cwd is deleted", async () => {
+    const originalCwd = process.cwd();
+    const doomed = mkdtempSync(join(tmpdir(), "tw-gone-"));
+    const { io, out } = captureIO({
+      probeVersion: () => ({ status: "ok", version: "2.6.6" }) as VersionProbeResult,
+      configPath: missingConfigPath(),
+      pluginPath: PLUGIN_PATH,
+    });
+    try {
+      process.chdir(doomed);
+      rmSync(doomed, { recursive: true, force: true });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(out.some((l) => l.startsWith("WARN: cannot determine current working directory"))).toBe(true);
+      expect(out.some((l) => l.startsWith("experimental.todo:"))).toBe(true);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+});
+
+describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () => {
+  function detailedCore(options: {
+    runs: unknown[];
+    corrupt?: unknown[];
+    boards?: Record<string, unknown>;
+    lock?: unknown;
+  }): CoreSeam {
+    return {
+      createRun: () => ({}),
+      listRuns: () => options.runs,
+      listRunsDetailed: () => ({ runs: options.runs, corrupt: options.corrupt ?? [] }),
+      boardLockStatus: () => options.lock ?? { state: "none", lockPath: "", ownerPid: null },
+      readBoard: (runId) => {
+        const board = options.boards?.[runId];
+        if (board === "throw") throw new Error("invalid JSON on board line 1");
+        return board ?? [];
+      },
+    };
+  }
+
+  test("corrupt entries print code+error, valid runs still print, exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core = detailedCore({
+      runs: [{ runId: "run-good1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      corrupt: [
+        { runDir: "/x/run-corrupt1", runId: "run-corrupt1", code: "invalid_json", error: "invalid JSON in run.json" },
+      ],
+      boards: { "run-good1": [] },
+    });
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-corrupt1") && l.includes("corrupt") && l.includes("code=invalid_json") && l.includes("invalid JSON in run.json"))).toBe(true);
+    expect(out.some((l) => l.startsWith("run-good1"))).toBe(true);
+  });
+
+  test("missing board.jsonl reports messages=missing (not 0) with a WARN and exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-")); // no board.jsonl written
+    const core = detailedCore({
+      runs: [{ runId: "run-gone1", createdAt: "2026-12-21T00:00:00.000Z", messages: [], runDir }],
+      boards: { "run-gone1": [] }, // legacy core returns [] for ENOENT; CLI must still flag it
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-gone1") && l.includes("messages=missing"))).toBe(true);
+    expect(out.some((l) => l.includes("messages=0"))).toBe(false);
+    expect(err.some((l) => l.startsWith("WARN: board.jsonl missing for run-gone1"))).toBe(true);
+  });
+
+  test("unreadable board reports messages=unknown and exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "NOTJSON\n");
+    const core = detailedCore({
+      runs: [{ runId: "run-bad1", createdAt: "2026-12-21T00:00:00.000Z", messages: 1, runDir }],
+      boards: { "run-bad1": "throw" },
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.includes("run-bad1") && l.includes("messages=unknown") && l.includes("incomplete=unknown"))).toBe(true);
+    expect(err.some((l) => l.includes("cannot read board for run-bad1"))).toBe(true);
+  });
+
+  test("stale board lock prints a status line with recovery hint and exit 1; live lock is quiet exit 0", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const lockPath = join(runDir, "board.jsonl.lock");
+    const stale = detailedCore({
+      runs: [{ runId: "run-lock1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-lock1": [] },
+      lock: { state: "stale", lockPath, ownerPid: 424242 },
+    });
+    const s1 = captureIO({ core: stale });
+    expect(await main(["status"], s1.io)).toBe(1);
+    expect(s1.out.some((l) => l.includes("run-lock1") && l.includes("board lock stale") && l.includes(lockPath) && l.includes("ownerPid=424242") && l.includes("recovery:"))).toBe(true);
+
+    const live = detailedCore({
+      runs: [{ runId: "run-lock1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-lock1": [] },
+      lock: { state: "live", lockPath, ownerPid: 424242 },
+    });
+    const s2 = captureIO({ core: live });
+    expect(await main(["status"], s2.io)).toBe(0);
+    expect(s2.out.some((l) => l.includes("board lock stale"))).toBe(false);
+  });
+
+  test("symlink-broken corrupt entry does not break the remaining listing", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core = detailedCore({
+      runs: [{ runId: "run-good1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      corrupt: [
+        { runDir: "/x/run-symlink1", runId: "run-symlink1", code: "symlink", error: "refusing symlinked run.json" },
+      ],
+      boards: { "run-good1": [] },
+    });
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out.some((l) => l.startsWith("run-good1"))).toBe(true);
+    expect(out.some((l) => l.includes("run-symlink1") && l.includes("code=symlink"))).toBe(true);
+  });
+
+  test("empty detailed listing still prints 'no runs' exit 0; nonexistent --project is an error", async () => {
+    const empty = captureIO({ core: detailedCore({ runs: [] }) });
+    expect(await main(["status"], empty.io)).toBe(0);
+    expect(empty.out).toEqual(["no runs"]);
+
+    const missingDir = join(mkdtempSync(join(tmpdir(), "tw-proj-")), "nope-proj");
+    const bad = captureIO({ core: detailedCore({ runs: [] }) });
+    expect(await main(["status", "--project", missingDir], bad.io)).toBe(1);
+    expect(bad.err.some((l) => l.startsWith("ERROR: project dir does not exist:"))).toBe(true);
+    expect(bad.out).toEqual([]);
+  });
+});
+
+describe("status against the real core store (post-1A contract)", () => {
+  test("corrupt run.json, missing board and symlinked run.json surface without hiding valid runs", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const runIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const created = captureIO({ env, projectDir: xdg });
+      expect(await main(["run", "create", `goal ${i}`], created.io)).toBe(0);
+      runIds.push((created.out.find((l) => l.startsWith("runId: ")) as string).slice("runId: ".length).trim());
+    }
+    const storeRoot = join(xdg, "opencode", "teamwork");
+    const keyName = readdirSync(storeRoot)[0];
+    if (typeof keyName !== "string") throw new Error("expected one project store key dir");
+    const keyDir = join(storeRoot, keyName);
+    const dirOf = (runId: string): string => join(keyDir, runId);
+    writeFileSync(join(dirOf(runIds[0] as string), "run.json"), "{broken");
+    rmSync(join(dirOf(runIds[1] as string), "board.jsonl"));
+    rmSync(join(dirOf(runIds[2] as string), "run.json"));
+    symlinkSync(join(xdg, "no-such-target"), join(dirOf(runIds[2] as string), "run.json"));
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+    const joined = status.out.join("\n");
+    expect(joined).toContain(runIds[0] as string);
+    expect(joined).toContain("code=");
+    expect(joined).toContain(runIds[1] as string);
+    expect(joined).toContain("messages=missing");
+  });
+});
+
+describe("strict flag parsing (#146)", () => {
+  const badArgv: string[][] = [
+    ["board", "run-fake", "--since="],
+    ["board", "run-fake", "--since", ""],
+    ["board", "run-fake", "--since", "1e2"],
+    ["board", "run-fake", "--since", "0x1"],
+    ["board", "run-fake", "--since", "-1"],
+    ["board", "run-fake", "--since", "1.5"],
+    ["board", "run-fake", "--since", "01"],
+    ["board", "run-fake", "--since"],
+    ["board", "run-fake", "--member", " "],
+    ["board", "run-fake", "--member="],
+    ["board", "run-fake", "--member"],
+    ["board", "run-fake", "--since", "0", "--since", "1"],
+    ["board", "run-fake", "--member", "alice", "--member", "bob"],
+    ["board", "run-fake", "--project", "/tmp/x", "--project", "/tmp/y"],
+    ["board", "run-fake", "--bogus"],
+    ["status", "--project="],
+    ["status", "--project"],
+    ["status", "--project", "--since"],
+    ["run", "create", "--project", "--since", "goal"],
+    ["run", "create", "goal", "--project="],
+  ];
+
+  test("malformed/duplicate flags are ERROR + usage exit 2", async () => {
+    for (const argv of badArgv) {
+      const { io, out, err } = captureIO({ core: fakeCore().core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err[0]).toStartWith("ERROR:");
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("canonical decimal --since and non-blank --member still work", async () => {
+    const fake = fakeCore();
+    expect(await main(["run", "create", "goal"], captureIO({ core: fake.core }).io)).toBe(0);
+    const zero = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since", "0"], zero.io)).toBe(0);
+    expect(zero.out).toHaveLength(3);
+    const ten = captureIO({ core: fake.core });
+    expect(await main(["board", "run-fake", "--since=10"], ten.io)).toBe(0);
+    expect(ten.out).toEqual([]);
+  });
+});
+
+describe("--help / --version (#148 cli part)", () => {
+  test("--help/-h/help and per-command --help print usage to stdout exit 0", async () => {
+    const argvs: string[][] = [
+      ["--help"],
+      ["-h"],
+      ["help"],
+      ["doctor", "--help"],
+      ["status", "--help"],
+      ["board", "--help"],
+      ["run", "--help"],
+    ];
+    for (const argv of argvs) {
+      const { io, out, err } = captureIO({});
+      expect(await main(argv, io)).toBe(0);
+      expect(err).toEqual([]);
+      expect(out[0]).toStartWith("Usage:");
+      expect(out.some((l) => l === "Commands:")).toBe(true);
+      expect(out.some((l) => l.includes("--version"))).toBe(true);
+    }
+  });
+
+  test("--version prints the package.json version", async () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(PACKAGE_VERSION).toBe(pkg.version);
+    const { io, out, err } = captureIO({});
+    expect(await main(["--version"], io)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out).toEqual([pkg.version]);
+  });
+});
+
+// ---- Tier 2C: real-core board output (#219) + doctor real functions (#220) ----
+// Tier 1E already covers defaultVersionProbe against temp shell scripts and
+// corrupt-config/plugin-dir paths through main(); the gaps below are the
+// REAL `bun --version` binary, the exported path resolvers, collectDoctorInfo
+// against real config files, and the CLI board output over the real store.
+
+describe("Tier 2C #219: CLI board over the real core store asserts exact lines", () => {
+  test("create run + posts via real core; board and board --member print exact #seq lines", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "real board lines", xdgDataHome: xdg });
+    const seed: Array<[string, string]> = [
+      ["coordinator", "@alice brief one"],
+      ["coordinator", "@bob brief two"],
+      ["coordinator", "@all heads up"],
+      ["alice", "@coordinator [done] brief=#1 landed"],
+    ];
+    for (const [from, text] of seed) {
+      appendBoardMessage(handle.runDir, { from, text }, { xdgDataHome: xdg });
+    }
+
+    const all = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], all.io)).toBe(0);
+    expect(all.out).toEqual([
+      "#1 coordinator: @alice brief one",
+      "#2 coordinator: @bob brief two",
+      "#3 coordinator: @all heads up",
+      "#4 alice: @coordinator [done] brief=#1 landed",
+    ]);
+
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual(["#1 coordinator: @alice brief one", "#3 coordinator: @all heads up"]);
+
+    const bob = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "bob"], bob.io)).toBe(0);
+    expect(bob.out).toEqual(["#2 coordinator: @bob brief two", "#3 coordinator: @all heads up"]);
+
+    const sliced = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--since", "2", "--member", "alice"], sliced.io)).toBe(0);
+    expect(sliced.out).toEqual(["#3 coordinator: @all heads up"]);
+  });
+
+  test("board --member uses the member's registry wake options (subscriptions + mentionsOnly=false)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "registry board", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alice", channels: ["ops"], mentionsOnly: false }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@#ops deploy window" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops plain chatter", channel: "ops" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "own post never wakes" }, { xdgDataHome: xdg });
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual(["#1 coordinator: @#ops deploy window", "#2 coordinator: ops plain chatter"]);
+  });
+});
+
+describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions", () => {
+  test("defaultVersionProbe against the real `bun --version` binary parses ok", () => {
+    const probe = defaultVersionProbe("bun", ["--version"]);
+    expect(probe.status).toBe("ok");
+    if (probe.status !== "ok") throw new Error("expected ok probe for real bun binary");
+    expect(probe.version).toMatch(/^\d+\.\d+\.\d+/);
+    const runtimeBun = (globalThis as { Bun?: { version?: string } }).Bun?.version;
+    if (typeof runtimeBun === "string") expect(probe.version).toBe(runtimeBun);
+  });
+
+  test("opencodeConfigPath / defaultPluginPath resolve to real locations", () => {
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "/tmp/tw-cfg-base" })).toBe(
+      join("/tmp/tw-cfg-base", "opencode", "opencode.json"),
+    );
+    const pluginPath = defaultPluginPath();
+    expect(pluginPath).toBe(join(import.meta.dir, "../../src/plugin/index.ts"));
+    expect(readFileSync(pluginPath, "utf8")).toContain("opencode-teamwork");
+  });
+
+  test("collectDoctorInfo reads a real temp config file: valid parses clean, corrupt WARNs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-doctor-real-"));
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-doctor-proj-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+
+    // parseExperimentalConfig over the object parsed from the real file.
+    expect(parseExperimentalConfig(JSON.parse(readFileSync(configPath, "utf8")))).toEqual({
+      todo: true,
+      subagentDepth: 2,
+    });
+
+    const valid = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir,
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(valid.configFound).toBe(true);
+    expect(valid.configError).toBeNull();
+    expect(valid.experimental).toEqual({ todo: true, subagentDepth: 2 });
+    const validLines = doctorLines(valid);
+    expect(validLines.some((l) => l.startsWith("config error:"))).toBe(false);
+    expect(validLines.some((l) => l.startsWith("WARN: opencode config error"))).toBe(false);
+    expect(validLines.some((l) => l.startsWith("WARN: experimental"))).toBe(false);
+
+    writeFileSync(configPath, "{not json");
+    const corrupt = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir,
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(corrupt.configFound).toBe(true);
+    expect(typeof corrupt.configError).toBe("string");
+    expect((corrupt.configError as string).length).toBeGreaterThan(0);
+    expect(corrupt.experimental).toEqual({ todo: "unknown", subagentDepth: "unknown" });
+    const corruptLines = doctorLines(corrupt);
+    expect(corruptLines.some((l) => l.startsWith("config error:"))).toBe(true);
+    expect(corruptLines.some((l) => l.startsWith("WARN: opencode config error at"))).toBe(true);
+  });
+
+  test("doctor plugin check: real temp file found, directory invalid, missing not found", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-doctor-plugin-"));
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-doctor-proj-"));
+    const missingConfig = join(dir, "no-config", "opencode.json");
+    const probeVersion = () => "opencode v2.6.6" as const;
+
+    const realFile = join(dir, "teamwork.js");
+    writeFileSync(realFile, "export default {};\n");
+    const found = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: realFile });
+    expect(await main(["doctor"], found.io)).toBe(0);
+    expect(found.out.some((l) => l.startsWith("plugin:") && l.includes(realFile) && l.includes("(found)"))).toBe(true);
+    expect(found.out.some((l) => l.startsWith("WARN: plugin"))).toBe(false);
+
+    const asDir = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: dir });
+    expect(await main(["doctor"], asDir.io)).toBe(0);
+    expect(asDir.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
+    expect(asDir.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    const missing = join(dir, "no-such-teamwork.js");
+    const gone = captureIO({ probeVersion, configPath: missingConfig, projectDir, pluginPath: missing });
+    expect(await main(["doctor"], gone.io)).toBe(0);
+    expect(gone.out.some((l) => l.startsWith("plugin: none found"))).toBe(true);
+    expect(gone.out.some((l) => l.startsWith("plugin searched:") && l.includes(missing))).toBe(true);
+    expect(gone.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+  });
+});
+
+// ---- Tier 3E-B: status member table, monitor / kill / tiers CLI (#214/#237) ----
+
+interface FakeMember {
+  name: string;
+  role: string;
+  state: string;
+  workspace: { mode: string; path?: string };
+  lastReadSeq: number;
+}
+
+function tierFakeCore(options: {
+  members?: FakeMember[];
+  board?: unknown[];
+  tiers?: Record<string, MemberModelRef>;
+  land?: { landed: boolean; commitsAhead: number };
+  stallReport?: unknown;
+  membersThrow?: Error;
+}) {
+  const members: FakeMember[] = (options.members ?? []).map((m) => ({ ...m, workspace: { ...m.workspace } }));
+  const tiers: Record<string, MemberModelRef> = { ...(options.tiers ?? {}) };
+  const calls = {
+    killed: [] as string[],
+    landCalls: 0,
+    setTier: [] as Array<{ tier: string; ref: TierModelRef | null }>,
+    stallInput: undefined as
+      | { members: unknown[]; board: unknown[]; doneSeq: number | null }
+      | undefined,
+  };
+  const core: CoreSeam = {
+    createRun: () => ({}),
+    listRuns: () => [],
+    readBoard: () => options.board ?? [],
+    resolveRunDir: () => "/fake/run-1",
+    listMembers: () => {
+      if (options.membersThrow !== undefined) throw options.membersThrow;
+      return members;
+    },
+    getMember: (_runDir, name) => {
+      const found = members.find((m) => m.name === name);
+      if (found === undefined) throw new Error(`unknown member: ${name}`);
+      return found;
+    },
+    landMemberWorkspace: () => {
+      calls.landCalls += 1;
+      return options.land ?? { landed: true, commitsAhead: 0 };
+    },
+    markMemberKilled: (_runDir, name) => {
+      calls.killed.push(name);
+      const found = members.find((m) => m.name === name);
+      if (found !== undefined) found.state = "killed";
+      return found;
+    },
+    loadRun: () => ({ runId: "run-1", projectDir: "/fake", workflowTiers: { ...tiers } }),
+    detectStall: (input) => {
+      calls.stallInput = input;
+      return (
+        options.stallReport ?? { stalled: false, citeSeqs: [], sinceSeq: null, summary: "" }
+      );
+    },
+    setWorkflowTier: (_runDir, tier, ref) => {
+      calls.setTier.push({ tier, ref });
+      if (ref === null) delete tiers[tier];
+      else tiers[tier] = ref;
+      return ref;
+    },
+  };
+  return { core, calls, members, tiers };
+}
+
+const alphaMember: FakeMember = {
+  name: "alpha",
+  role: "worker",
+  state: "waiting",
+  workspace: { mode: "share", path: "/proj/.teamwork-workspaces/run-1/alpha" },
+  lastReadSeq: 3,
+};
+
+describe("Tier 3E-B #214: status member table", () => {
+  function statusCore(listMembersImpl?: CoreSeam["listMembers"]): CoreSeam {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-status-members-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    return {
+      createRun: () => ({}),
+      listRuns: () => [
+        { runId: "run-1", createdAt: "2026-12-22T00:00:00.000Z", messages: 1, runDir },
+      ],
+      readBoard: () => [],
+      ...(listMembersImpl !== undefined ? { listMembers: listMembersImpl } : {}),
+    };
+  }
+
+  test("member sublines render under the run line in file order (path-or-mode)", async () => {
+    const core = statusCore(() => [
+      alphaMember,
+      { name: "bob", role: "verifier", state: "working", workspace: { mode: "inherit" }, lastReadSeq: 0 },
+    ]);
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(0);
+    expect(out).toEqual([
+      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none",
+      "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
+      "  member bob state=working role=verifier workspace=inherit lastReadSeq=0",
+    ]);
+    // memberStatusLine unit shape (same rendering).
+    expect(memberStatusLine(alphaMember as unknown as Record<string, unknown>)).toBe(
+      "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
+    );
+  });
+
+  test("corrupt members.json WARNs and makes status unhealthy (exit 1)", async () => {
+    const core = statusCore(() => {
+      throw new Error("invalid JSON in members.json");
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out[0]).toContain("run-1");
+    expect(out.some((l) => l.includes("member alpha"))).toBe(false);
+    expect(err.some((l) => l.startsWith("WARN:") && l.includes("members.json") && l.includes("run-1"))).toBe(true);
+  });
+
+  test("no listMembers seam (legacy fake) prints no sublines and stays exit 0", async () => {
+    const { io, out } = captureIO({ core: statusCore() });
+    expect(await main(["status"], io)).toBe(0);
+    expect(out).toHaveLength(1);
+  });
+
+  test("real core: addMember members show in status; corrupt members.json exits 1 with WARN", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "member status real", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+
+    const ok = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], ok.io)).toBe(0);
+    expect(ok.out.some((l) => l === "  member alpha state=waiting role=worker workspace=inherit lastReadSeq=0")).toBe(true);
+
+    writeFileSync(join(handle.runDir, "members.json"), "{broken");
+    const bad = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], bad.io)).toBe(1);
+    expect(bad.out.some((l) => l.startsWith(handle.runId))).toBe(true);
+    expect(bad.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
+  });
+});
+
+describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)", () => {
+  test("no stall prints 'stall: none' exit 0; doneSeq is last coordinator done seq", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [
+        { seq: 1, from: "coordinator", text: "[done] everything", kind: "done" },
+        { seq: 2, from: "worker", text: "late note", kind: "message" },
+      ],
+    });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(0);
+    expect(out).toEqual(["stall: none"]);
+    expect(err).toEqual([]);
+    expect(fake.calls.stallInput?.doneSeq).toBe(1);
+    expect(fake.calls.stallInput?.members).toHaveLength(1);
+  });
+
+  test("doneSeq is null when no coordinator done post exists", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [{ seq: 1, from: "coordinator", text: "@alpha brief", kind: "message" }],
+    });
+    const { io } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(0);
+    expect(fake.calls.stallInput?.doneSeq).toBeNull();
+  });
+
+  test("stalled prints cause/waitingOn/cite/since + summary and exits 3", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [{ seq: 7, from: "worker", text: "@coordinator [done] brief=#1 landed", kind: "message" }],
+      stallReport: {
+        stalled: true,
+        cause: "idle",
+        waitingOn: ["coordinator", "alpha"],
+        citeSeqs: [4, 7],
+        sinceSeq: 7,
+        summary: "everyone waiting",
+      },
+    });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(3);
+    expect(out).toEqual([
+      "stall: idle waitingOn=coordinator,alpha cite=#4,#7 since=7",
+      "everyone waiting",
+    ]);
+    expect(normalizeStallReport(fake.calls.stallInput === undefined ? null : { stalled: true }).stalled).toBe(true);
+  });
+
+  test("flag errors exit 2 with usage (missing/invalid runId, unknown flag, duplicate --project)", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["monitor"],
+      ["monitor", "Bad_ID"],
+      ["monitor", "run-1", "--bogus"],
+      ["monitor", "run-1", "extra"],
+      ["monitor", "run-1", "--project", "/tmp/a", "--project", "/tmp/b"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("runtime failure (listMembers throws) exits 1", async () => {
+    const fake = tierFakeCore({ membersThrow: new Error("invalid JSON in members.json") });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err[0]).toStartWith("ERROR:");
+  });
+
+  test("REAL core monitor with only the coordinator record reports idle stall on coordinator", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "monitor real none", xdgDataHome: xdg });
+    const { io, out, err } = captureIO({ env, projectDir: xdg });
+    // The trusted coordinator record (waiting, empty board) is the sole
+    // watcher, so the real detectStall reports an idle stall on it.
+    expect(await main(["monitor", handle.runId], io)).toBe(3);
+    expect(out[0]).toBe("stall: idle waitingOn=coordinator cite=#0 since=0");
+    expect(err).toEqual([]);
+  });
+});
+
+describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
+  const killedLine =
+    "killed alpha (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)";
+
+  test("landed member: sets flag and prints the plugin-session boundary verbatim", async () => {
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: true, commitsAhead: 0 } });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+    expect(fake.calls.landCalls).toBe(1);
+  });
+
+  test("already killed: 'already killed <member>' exit 0, no land check, no re-flag", async () => {
+    const fake = tierFakeCore({ members: [{ ...alphaMember, state: "killed" }] });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(out).toEqual(["already killed alpha"]);
+    expect(fake.calls.killed).toEqual([]);
+    expect(fake.calls.landCalls).toBe(0);
+  });
+
+  test("unknown member is ERROR exit 1 and never flagged", async () => {
+    const fake = tierFakeCore({ members: [alphaMember] });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "ghost"], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err[0]).toContain("ERROR:");
+    expect(err[0]).toContain("ghost");
+    expect(fake.calls.killed).toEqual([]);
+  });
+
+  test("unlanded commits refuse without --force (commitsAhead named, not flagged); --force overrides", async () => {
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: false, commitsAhead: 2 } });
+    const refused = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], refused.io)).toBe(1);
+    expect(refused.out).toEqual([]);
+    expect(refused.err[0]).toContain("commitsAhead=2");
+    expect(fake.calls.killed).toEqual([]);
+
+    const forced = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(0);
+    expect(forced.out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("flag errors exit 2: missing member, duplicate/valued --force, unknown flag, extra arg", async () => {
+    const fake = tierFakeCore({ members: [alphaMember] });
+    for (const argv of [
+      ["kill"],
+      ["kill", "run-1"],
+      ["kill", "Bad_ID", "alpha"],
+      ["kill", "run-1", "alpha", "--force", "--force"],
+      ["kill", "run-1", "alpha", "--force=true"],
+      ["kill", "run-1", "alpha", "--bogus"],
+      ["kill", "run-1", "alpha", "extra"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.killed).toEqual([]);
+  });
+
+  test("real core: kill sets the flag; repeat kill is already-killed; unknown exits 1", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "kill real", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+
+    const first = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(0);
+    expect(first.out).toEqual([killedLine]);
+
+    const again = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha"], again.io)).toBe(0);
+    expect(again.out).toEqual(["already killed alpha"]);
+
+    const ghost = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
+    expect(ghost.err[0]).toContain("ERROR:");
+  });
+});
+
+describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
+  test("parseTierModelSpec: variant at LAST '#', provider at FIRST '/', slash required", () => {
+    expect(parseTierModelSpec("magpie/group/muse-ember#high")).toEqual({
+      ok: true,
+      ref: { id: "group/muse-ember", providerID: "magpie", variant: "high" },
+    });
+    expect(parseTierModelSpec("magpie/group/muse-ember")).toEqual({
+      ok: true,
+      ref: { id: "group/muse-ember", providerID: "magpie" },
+    });
+    expect(parseTierModelSpec("a/b/c#d#e")).toEqual({
+      ok: true,
+      ref: { id: "b/c#d", providerID: "a", variant: "e" },
+    });
+    expect(parseTierModelSpec("noslash").ok).toBe(false);
+    expect(parseTierModelSpec("/model").ok).toBe(false);
+    expect(parseTierModelSpec("prov/").ok).toBe(false);
+    expect(parseTierModelSpec("prov/model#").ok).toBe(false);
+    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe(
+      "pro=magpie/group/muse#managed",
+    );
+    expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "high" })).toBe("pro=p/m#high");
+  });
+
+  test("empty tiers list prints 'no workflow tiers set' (default and --list)", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [["tiers", "run-1"], ["tiers", "run-1", "--list"]]) {
+      const { io, out } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(0);
+      expect(out).toEqual(["no workflow tiers set"]);
+    }
+  });
+
+  test("list prints declared tiers in order with #managed/#variant suffixes", async () => {
+    const fake = tierFakeCore({
+      tiers: {
+        flash: { id: "group/muse", providerID: "magpie" },
+        pro: { id: "m2", providerID: "p", variant: "high" },
+      },
+    });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "--list"], io)).toBe(0);
+    expect(out).toEqual(["flash=magpie/group/muse#managed", "pro=p/m2#high"]);
+  });
+
+  test("set parses provider-at-first-slash and variant-at-last-hash; clear sends null", async () => {
+    const fake = tierFakeCore({});
+    const setRun = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "pro", "magpie/group/muse-ember#high"], setRun.io)).toBe(0);
+    expect(setRun.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+    expect(fake.calls.setTier).toEqual([
+      { tier: "pro", ref: { id: "group/muse-ember", providerID: "magpie", variant: "high" } },
+    ]);
+    expect(fake.tiers["pro"]).toEqual({ id: "group/muse-ember", providerID: "magpie", variant: "high" });
+
+    const plain = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "flash_lite", "magpie/group/muse-ember"], plain.io)).toBe(0);
+    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember#managed"]);
+
+    const cleared = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "--clear", "pro"], cleared.io)).toBe(0);
+    expect(cleared.out).toEqual(["cleared pro"]);
+    expect(fake.calls.setTier[fake.calls.setTier.length - 1]).toEqual({ tier: "pro", ref: null });
+    expect(fake.tiers["pro"]).toBeUndefined();
+  });
+
+  test("flag errors exit 2: missing slash, bad combos, duplicates, unknown flags", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["tiers"],
+      ["tiers", "Bad_ID"],
+      ["tiers", "run-1", "pro", "noslash"],
+      ["tiers", "run-1", "pro", "/model"],
+      ["tiers", "run-1", "pro", "prov/model#"],
+      ["tiers", "run-1", "pro"],
+      ["tiers", "run-1", "pro", "p/m", "extra"],
+      ["tiers", "run-1", "--list", "--list"],
+      ["tiers", "run-1", "--list", "pro", "p/m"],
+      ["tiers", "run-1", "--list", "--clear", "pro"],
+      ["tiers", "run-1", "--clear"],
+      ["tiers", "run-1", "--clear", "pro", "extra"],
+      ["tiers", "run-1", "--clear", "pro", "--clear", "flash"],
+      ["tiers", "run-1", "--bogus"],
+      ["tiers", "run-1", "--project", "/tmp/a", "--project", "/tmp/b"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.setTier).toEqual([]);
+  });
+
+  test("real core: tiers --list on a fresh run is empty (loadRun surface, works pre-3E-A)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "tiers real list", xdgDataHome: xdg });
+    const { io, out } = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId], io)).toBe(0);
+    expect(out).toEqual(["no workflow tiers set"]);
+  });
+
+  test("REAL core tiers set/list/clear roundtrip (BLOCKED on 3E-A setWorkflowTier pre-integration)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "tiers real set", xdgDataHome: xdg });
+
+    const setRun = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "pro", "magpie/group/muse-ember#high"], setRun.io)).toBe(0);
+    expect(setRun.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+    expect(loadRun(handle.runDir, { xdgDataHome: xdg }).workflowTiers?.["pro"]).toEqual({
+      id: "group/muse-ember",
+      providerID: "magpie",
+      variant: "high",
+    });
+
+    const list = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "--list"], list.io)).toBe(0);
+    expect(list.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+
+    const cleared = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "--clear", "pro"], cleared.io)).toBe(0);
+    expect(cleared.out).toEqual(["cleared pro"]);
+
+    const empty = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId], empty.io)).toBe(0);
+    expect(empty.out).toEqual(["no workflow tiers set"]);
+  });
+});
+
+describe("Tier 3E-B: help surface lists monitor/kill/tiers (#237)", () => {
+  test("--help and per-command --help list the new commands", async () => {
+    for (const argv of [["--help"], ["monitor", "--help"], ["kill", "--help"], ["tiers", "--help"]]) {
+      const { io, out, err } = captureIO({});
+      expect(await main(argv, io)).toBe(0);
+      expect(err).toEqual([]);
+      expect(out[0]).toStartWith("Usage:");
+      expect(out.some((l) => l.includes("monitor <runId>"))).toBe(true);
+      expect(out.some((l) => l.includes("kill <runId> <member>"))).toBe(true);
+      expect(out.some((l) => l.includes("tiers <runId>"))).toBe(true);
+    }
+  });
+
+  test("kill help line states the cooperative-flag boundary honestly", async () => {
+    const { io, out } = captureIO({});
+    expect(await main(["--help"], io)).toBe(0);
+    const killLine = out.find((l) => l.startsWith("  kill <runId> <member>")) ?? "";
+    expect(killLine).toContain("cooperative-flag kill only");
+    expect(killLine).toContain("host interrupt requires a live plugin session");
+  });
+});
+
+describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
+  const ALLOWLIST = new Set([
+    "teamwork_ping",
+    "teamwork_run_create",
+    "teamwork_run_list",
+    "teamwork_board_post",
+    "teamwork_board_read",
+    "teamwork_board_wait",
+    "teamwork_monitor_wait",
+    "teamwork_view_write",
+    "teamwork_plan_write",
+    "teamwork_swarm_add",
+    "teamwork_swarm_status",
+    "teamwork_swarm_kill",
+    "teamwork_swarm_model",
+    "teamwork_swarm_models",
+    "teamwork_swarm_title",
+    "teamwork_swarm_channel",
+    "teamwork_workflow_run",
+    "teamwork_workflow_status",
+  ]);
+
+  test("every teamwork_* token in agents/*.md is in the 18-tool allowlist (incl. monitor_wait via 3E-A)", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const files = readdirSync(agentsDir).filter((f) => f.endsWith(".md")).sort();
+    expect(files).toEqual([
+      "README.md",
+      "coordinator.md",
+      "monitor.md",
+      "narrator.md",
+      "verifier.md",
+      "worker.md",
+    ]);
+    const offenders: string[] = [];
+    for (const file of files) {
+      const text = readFileSync(join(agentsDir, file), "utf8");
+      // Letter-start class excludes the generic `teamwork_<name>` placeholder.
+      for (const token of text.matchAll(/teamwork_[a-z][a-z_]*/g)) {
+        if (!ALLOWLIST.has(token[0])) offenders.push(`${file}: ${token[0]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("coordinator.md names the swarm lifecycle, workflow and monitor_wait tools", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8");
+    for (const name of [
+      "swarm_add",
+      "swarm_status",
+      "swarm_kill",
+      "swarm_model",
+      "swarm_models",
+      "swarm_channel",
+      "workflow_run",
+      "monitor_wait",
+    ]) {
+      expect(coordinator.includes(name), `coordinator.md missing ${name}`).toBe(true);
+    }
   });
 });

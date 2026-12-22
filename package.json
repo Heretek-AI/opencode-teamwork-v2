@@ -7,11 +7,17 @@
     "type": "git",
     "url": "git+https://github.com/Heretek-AI/opencode-teamwork-v2.git"
   },
+  "engines": {
+    "bun": ">=1.4.4"
+  },
   "type": "module",
   "files": [
     "src/core/index.ts",
     "src/plugin/index.ts",
     "src/cli/index.ts",
+    "dist/core/index.js",
+    "dist/plugin/index.js",
+    "dist/cli/index.js",
     "agents/coordinator.md",
     "agents/worker.md",
     "agents/narrator.md",
@@ -25,21 +31,26 @@
     "AGENTS.md"
   ],
   "exports": {
-    ".": "./src/plugin/index.ts"
+    ".": {
+      "bun": "./src/plugin/index.ts",
+      "default": "./dist/plugin/index.js"
+    }
   },
   "bin": {
-    "opencode-teamwork": "./src/cli/index.ts"
+    "opencode-teamwork": "./dist/cli/index.js"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint.mjs",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "tsc -p tsconfig.build.json",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
     "check": "bun run typecheck && bun run lint && bun run test:unit"
   },
   "dependencies": {},
   "devDependencies": {
-    "@types/bun": "^1.5.0",
-    "typescript": "^7.1.2"
+    "@types/bun": "1.4.4",
+    "typescript": "7.1.2"
   }
 }
