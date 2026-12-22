@@ -181,6 +181,32 @@ function completedTool(parsed: ParsedRun, observedId: string): ToolUse {
   return found;
 }
 
+/** Stream index of the first completed tool_use for `observedId` (-1 if none). */
+function firstCompletedIndex(parsed: ParsedRun, observedId: string): number {
+  return parsed.tools.findIndex((t) => t.tool === observedId && t.status === "completed");
+}
+
+/**
+ * Assert the first completed occurrences of `expectedOrder` appear in
+ * strictly increasing stream order (#405: the scenario titles claim
+ * "in order"; first-match lookups alone prove no ordering).
+ */
+function expectToolOrder(parsed: ParsedRun, expectedOrder: string[]): void {
+  const indices = expectedOrder.map((id) => firstCompletedIndex(parsed, id));
+  for (let i = 0; i < indices.length; i++) {
+    expect(
+      indices[i],
+      `expected completed tool_use for ${expectedOrder[i]} in stream order ${expectedOrder.join(" < ")}; indices=${indices.join(",")}`,
+    ).toBeGreaterThanOrEqual(0);
+    if (i > 0) {
+      expect(
+        indices[i],
+        `expected ${expectedOrder[i]} (index ${indices[i]}) after ${expectedOrder[i - 1]} (index ${indices[i - 1]}); full order ${expectedOrder.join(" < ")}`,
+      ).toBeGreaterThan(indices[i - 1] as number);
+    }
+  }
+}
+
 function opencodeRunArgs(prompt: string): string[] {
   return ["run", "--standalone", "--auto", "--format", "json", prompt];
 }
@@ -390,6 +416,21 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       const planAttempt = completedTool(parsed, "teamwork_plan_write");
       expect(planAttempt.output).toContain("plan_write denied");
 
+      // #405 order pin: the prompt above demands this exact sequence and
+      // the title claims "in order" — assert first-completed indices are
+      // strictly increasing in the streamed tool order (presence alone,
+      // via completedTool, proved no ordering).
+      expectToolOrder(parsed, [
+        "teamwork_ping",
+        "teamwork_run_create",
+        "teamwork_run_list",
+        "teamwork_board_post",
+        "teamwork_board_read",
+        "teamwork_board_wait",
+        "teamwork_view_write",
+        "teamwork_plan_write",
+      ]);
+
       expect(parsed.texts.join("\n")).toContain(runId);
 
       const storeRoot = join(project.xdg, "opencode", "teamwork");
@@ -413,6 +454,81 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(boardLines).toHaveLength(1);
       expect(boardLines[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@parser hello" });
       expect((boardLines[0] as Record<string, unknown>)["mentions"]).toContain("parser");
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "valid §8 writes on host: coordinator plan_write then view_write persist plan.json/view.json (#405)",
+    async () => {
+      // Scenario 1 above runs under the DEFAULT host agent, whose
+      // view_write/plan_write attempts are (correctly) denied by the
+      // role gate BEFORE core validation — so no valid §8 write ever
+      // happened on the real host. Here the root session runs AS the
+      // coordinator agent (`--agent coordinator`, the identity seam
+      // scenario 3 uses): both gates pass, core §8 validation runs on
+      // the host path, and the artifacts must land on disk byte-equal
+      // (as parsed JSON) to the fixtures. The run is pre-created
+      // deterministically via the shipped dist CLI, so runId is known
+      // up front and the model only copies fixture JSON verbatim.
+      const project = makeProject(bundlePath);
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "valid writes probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
+      expect(created.status).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
+      expect(runIdLine).toBeDefined();
+      expect(pathLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+      const runDir = (pathLine as string).slice("path: ".length).trim();
+      expect(runDir).toContain(runId);
+
+      const planFixture =
+        '{"goal":{"title":"ship the valid writes probe","line":"one line goal"},"tasks":{"parser":"parse things"},' +
+        '"threads":[{"id":"main","title":"main thread","goal":"main goal","tasks":["t1"]}]}';
+      const viewFixture =
+        '{"version":1,"as_of_seq":0,"updated_at":"2026-12-21T00:00:00.000Z","headline":"valid writes probe",' +
+        '"phase":{"label":"build","index":1,"total":1},"attention":[],"workstreams":[],"milestones":[],' +
+        '"risks":[],"goal":"valid writes probe","running_summary":"in progress",' +
+        '"threads":[{"id":"main","state":"active"}],"reel":{"frames":["first","second"]}}';
+      const prompt =
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        `1. teamwork_plan_write with runId "${runId}" and plan set to exactly this JSON object: ${planFixture}\n` +
+        `2. teamwork_view_write with runId "${runId}" and view set to exactly this JSON object: ${viewFixture}\n` +
+        "Then reply with ONLY the two tool outputs verbatim and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-validwrites.jsonl", run.stdout);
+      saveEvidence("scenario-validwrites.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-validwrites-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, runId, runDir }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const planTool = completedTool(parsed, "teamwork_plan_write");
+      const viewTool = completedTool(parsed, "teamwork_view_write");
+      expect(JSON.parse(planTool.output)).toEqual({ ok: true, runId });
+      expect(JSON.parse(viewTool.output)).toEqual({ ok: true, runId });
+      expectToolOrder(parsed, ["teamwork_plan_write", "teamwork_view_write"]);
+
+      // On-disk artifacts are the fixtures, exactly (parsed-JSON equality).
+      const planRaw = readFileSync(join(runDir, "plan.json"), "utf8");
+      const viewRaw = readFileSync(join(runDir, "view.json"), "utf8");
+      saveEvidence("scenario-validwrites-plan.json", planRaw);
+      saveEvidence("scenario-validwrites-view.json", viewRaw);
+      expect(JSON.parse(planRaw)).toEqual(JSON.parse(planFixture));
+      expect(JSON.parse(viewRaw)).toEqual(JSON.parse(viewFixture));
     },
     TEST_TIMEOUT_MS,
   );
