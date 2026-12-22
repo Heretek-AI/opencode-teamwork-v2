@@ -17,9 +17,10 @@ references), and workers report back with
 > `teamwork_board_wait` **blocks** (≤55s per call; the agent re-calls on
 > `timeout`) and a `@name` post wakes a member parked inside it — wake is
 > delivery for parked members. But `board_post` alone never resumes a
-> **stopped/ended** session: re-waking a leaf means prompting its bound
-> session (`teamwork_swarm_add` resume) or spawning a **fresh** worker
-> session whose first `teamwork_board_wait` returns the brief. `@name`
+> **stopped/ended** session: re-waking a leaf means spawning a **fresh**
+> worker session under a fresh name (`teamwork_swarm_add` rejects bound
+> members — its resume path covers only never-bound members) whose
+> first `teamwork_board_wait` returns the brief. `@name`
 > remains a *matching rule* (`@own-name|@prefix|@all|@#channel`, own posts
 > excluded) on both the park and the `member`-filtered read paths.
 > Coordinators must verify completion on the board + on-disk artifacts,

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -13,6 +14,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1327,6 +1329,12 @@ describe("atomic tmp sweep (#231)", () => {
     writePlan(run.runDir, validPlan(), { dataDir: xdg });
     const orphan = join(run.runDir, "plan.json.tmp-999999-deadbeefdeadbeef");
     writeFileSync(orphan, "stranded payload");
+    // A fresh sibling may be another live writer's temp: only aged-out
+    // orphans are swept (age-gated sweep).
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(orphan)).toBe(true);
+    const aged = new Date(Date.now() - 120_000);
+    utimesSync(orphan, aged, aged);
     writePlan(run.runDir, validPlan(), { dataDir: xdg });
     expect(existsSync(orphan)).toBe(false);
     const onDisk = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as Record<
@@ -1341,6 +1349,8 @@ describe("atomic tmp sweep (#231)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const orphan = join(run.runDir, "view.json.tmp-999999-deadbeefdeadbeef");
     writeFileSync(orphan, "stranded payload");
+    const aged = new Date(Date.now() - 120_000);
+    utimesSync(orphan, aged, aged);
     writeView(run.runDir, validView(), { dataDir: xdg });
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(join(run.runDir, "view.json"))).toBe(true);
@@ -1575,15 +1585,19 @@ describe("read-side TOCTOU race (#165)", () => {
       const victim = join(root, "victim.jsonl");
       writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
       const bak = join(root, "board.bak");
+      const readyPath = join(root, "swapper.ready");
+      const swappedPath = join(root, "swapper.swapped");
       const swapperPath = join(root, "swapper.ts");
       writeFileSync(
         swapperPath,
         [
-          "import { renameSync, rmSync, symlinkSync } from 'node:fs';",
-          "const [board, victimPath, bakPath] = process.argv.slice(2);",
+          "import { renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
+          "const [board, victimPath, bakPath, readyPath, swappedPath] = process.argv.slice(2);",
+          "writeFileSync(readyPath, 'ready\\n');",
+          "let marked = false;",
           "for (let i = 0; i < 4000; i++) {",
           "  try { renameSync(board, bakPath); } catch { continue; }",
-          "  try { symlinkSync(victimPath, board); } catch { /* raced */ }",
+          "  try { symlinkSync(victimPath, board); if (!marked) { marked = true; try { writeFileSync(swappedPath, 'swapped\\n'); } catch { /* raced */ } } } catch { /* raced */ }",
           "  const until = Date.now() + 1;",
           "  while (Date.now() < until) { /* hold the symlink window */ }",
           "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
@@ -1592,25 +1606,50 @@ describe("read-side TOCTOU race (#165)", () => {
           "",
         ].join("\n"),
       );
-      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak], { stdio: "ignore" });
-      child.once("error", () => {
-        // A swapper that cannot start cannot leak either; reads below stand.
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, readyPath, swappedPath], {
+        stdio: "ignore",
       });
-      await new Promise((resolveWait) => setTimeout(resolveWait, 120));
+      let childError: Error | null = null;
+      child.once("error", (error) => {
+        childError = error;
+      });
+      const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+        child.once("exit", (code, signal) => resolveExit({ code, signal }));
+      });
       let leaked = 0;
       let completed = 0;
-      const total = 3000;
-      for (let i = 0; i < total; i++) {
-        try {
-          const messages = readBoard(run.runDir, 0, { dataDir: xdg });
-          if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
-        } catch {
-          // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+      let exitInfo: { code: number | null; signal: string | null } | null = null;
+      try {
+        // Readiness: the swapper must actually be running before the read
+        // loop means anything (a child that never started must fail here,
+        // not pass vacuously below).
+        const readyDeadline = Date.now() + 5_000;
+        while (!existsSync(readyPath) && childError === null && Date.now() < readyDeadline) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
-        completed += 1;
+        expect(childError).toBeNull();
+        expect(existsSync(readyPath)).toBe(true);
+        const total = 3000;
+        for (let i = 0; i < total; i++) {
+          try {
+            const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+            if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
+          } catch {
+            // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+          }
+          completed += 1;
+        }
+        expect(completed).toBe(total);
+      } finally {
+        child.kill();
+        exitInfo = await exitPromise;
       }
-      child.kill();
-      expect(completed).toBe(total);
+      expect(childError).toBeNull();
+      // The child was stopped by our SIGTERM (or finished its full loop):
+      // it did not die silently mid-run.
+      expect(exitInfo?.signal === "SIGTERM" || exitInfo?.code === 0).toBe(true);
+      // Evidence a symlink swap actually happened during the read loop.
+      expect(existsSync(swappedPath)).toBe(true);
       expect(leaked).toBe(0);
     },
     60_000,
@@ -1624,15 +1663,36 @@ describe("member registry (Tier 3A, §3.1)", () => {
     return { xdg, run, opts: { dataDir: xdg } };
   }
 
-  test("createRun writes members.json (0600) with the empty registry and main channel", () => {
+  test("createRun writes members.json (0600) with the trusted coordinator record and main channel", () => {
     const { run, opts } = setupRun();
     const membersPath = join(run.runDir, "members.json");
     expect(statSync(membersPath).mode & 0o777).toBe(0o600);
     expect(loadMembers(run.runDir, opts)).toEqual({
       version: 1,
-      members: [],
+      members: [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          parentMember: null,
+          state: "waiting",
+          sessionID: null,
+          agent: null,
+          model: null,
+          workspace: { mode: "inherit" },
+          channels: [],
+          mentionsOnly: true,
+          createdSeq: 0,
+          lastReadSeq: 0,
+          lastPostSeq: null,
+          parkedSinceSeq: null,
+          createdAt: "2026-12-22T00:00:00.000Z",
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
       channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
     });
+    // Public registration still refuses the reserved coordinator name.
+    expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
   });
 
   test("addMember defaults: waiting worker, explicit channels only, ISO timestamps from options.now", () => {
@@ -1661,7 +1721,7 @@ describe("member registry (Tier 3A, §3.1)", () => {
     // The stored file matches and stays owner-only.
     expect(statSync(join(run.runDir, "members.json")).mode & 0o777).toBe(0o600);
     expect(getMember(run.runDir, "alice", opts)).toEqual(member);
-    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alice"]);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alice"]);
     expect(memberBySession(run.runDir, "ses-none", opts)).toBeNull();
   });
 
@@ -1711,7 +1771,7 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expectCode(() => updateMember(run.runDir, "alice", { state: "working" }, opts), "invalid_member");
     // An empty patch is a no-op read on a killed member.
     expect(updateMember(run.runDir, "alice", {}, opts)).toEqual(killed);
-    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alice"]);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alice"]);
   });
 
   test("updateMember validates the whitelist and values, then applies valid patches", () => {
@@ -1886,7 +1946,7 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expect(beta.sessionID).toBe("ses-beta");
     expect(beta.mentionsOnly).toBe(false);
     expect(beta.quotaRemaining).toBe(9);
-    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["alpha", "beta"]);
+    expect(listMembers(run.runDir, opts).map((entry) => entry.name)).toEqual(["coordinator", "alpha", "beta"]);
     const loaded = loadMembers(run.runDir, opts);
     expect(loaded.channels.map((channel) => channel.name)).toEqual(["main", "dev"]);
     expect(loaded.channels.find((channel) => channel.name === "dev")?.archived).toBe(true);
@@ -1960,6 +2020,18 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     expect(listRunsDetailed(linked, { dataDir: xdg }).runs.map((r) => r.runDir)).toEqual([moved]);
     expect(resolveRunDir(linked, "run-legacy", { dataDir: xdg })).toBe(moved);
     expect(loadRun(moved, { dataDir: xdg }).runId).toBe("run-legacy");
+  });
+
+  test("createRun refuses a runId that exists only under the legacy v1 key (no v2 shadow)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(linked, { dataDir: xdg, runId: "run-v1only" });
+    const v1Store = join(xdg, "opencode", "teamwork", legacyProjectKey(linked));
+    mkdirSync(v1Store, { recursive: true });
+    renameSync(run.runDir, join(v1Store, "run-v1only"));
+    expectCode(() => createRun(linked, { dataDir: xdg, runId: "run-v1only" }), "already_exists");
+    expect(existsSync(run.runDir)).toBe(false);
   });
 
   test("same runId in v1 and v2 stores: v2 wins, v1 surfaces as duplicate_store corrupt", () => {
@@ -2144,7 +2216,7 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
     const opts = { dataDir: xdg };
     addMember(run.runDir, { name: "carol" }, opts);
     const ws = createMemberWorkspace(run.runDir, project, "carol", "inherit", opts);
-    expect(ws).toEqual({ mode: "inherit", path: realpathSync(project) });
+    expect(ws).toEqual({ mode: "inherit", path: realpathSync(project), rootDir: realpathSync(project) });
     expect(refreshMemberWorkspace(run.runDir, "carol", opts)).toEqual(ws);
     expect(landMemberWorkspace(run.runDir, "carol", opts)).toEqual({ landed: true, commitsAhead: 0 });
     const before = getMember(run.runDir, "carol", opts).workspace;
@@ -2187,13 +2259,75 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
     const wsPath = ws.path as string;
     const membersPath = join(run.runDir, "members.json");
     const parsed = rec(JSON.parse(readFileSync(membersPath, "utf8")) as unknown);
-    const member = items(parsed["members"])[0] as Record<string, unknown>;
+    const member = items(parsed["members"]).find((entry) => rec(entry)["name"] === "frank") as Record<
+      string,
+      unknown
+    >;
     const workspace = rec(member["workspace"]);
     workspace["path"] = join(root, "evil", "frank");
     writeFileSync(membersPath, `${JSON.stringify(parsed, null, 2)}\n`);
     expectCode(() => refreshMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
     expectCode(() => removeMemberWorkspace(run.runDir, "frank", opts), "invalid_member");
     expect(existsSync(wsPath)).toBe(true);
+  });
+
+  test("failed share creation deletes the branch it created; same-name retry succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-branchclean" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "frank" }, opts);
+    const wsDir = join(realpathSync(project), ".teamwork-workspaces", "run-branchclean", "frank");
+    const branchRef = "refs/heads/teamwork/run-branchclean/frank";
+    // Force the post-creation registry update to fail (read-only run dir):
+    // cleanup must remove the worktree AND the branch this attempt made.
+    chmodSync(run.runDir, 0o500);
+    try {
+      expectCode(() => createMemberWorkspace(run.runDir, project, "frank", "share", opts), "io");
+    } finally {
+      chmodSync(run.runDir, 0o700);
+    }
+    expect(existsSync(wsDir)).toBe(false);
+    expect(() => git(project, ["rev-parse", "--verify", branchRef])).toThrow();
+    // Retry with the same branch name now succeeds end to end.
+    const ws = createMemberWorkspace(run.runDir, project, "frank", "share", opts);
+    expect(ws.path).toBe(wsDir);
+    expect(git(project, ["rev-parse", "--verify", branchRef])).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("workspace created under a linked checkout is removable (persisted rootDir owner)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const linked = join(root, "linked");
+    git(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    const run = createRun(project, { dataDir: xdg, runId: "run-linkedws" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, linked, "alice", "share", opts);
+    expect(ws.rootDir).toBe(realpathSync(linked));
+    expect(ws.path).toBe(join(realpathSync(linked), ".teamwork-workspaces", "run-linkedws", "alice"));
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(ws.path as string)).toBe(false);
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
+  });
+
+  test("failed workspace removal retains the stored path; retry after fixing permissions succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmfail" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "gina" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "gina", "branch", opts);
+    const wsPath = ws.path as string;
+    const parent = dirname(wsPath);
+    chmodSync(parent, 0o500);
+    try {
+      expectCode(() => removeMemberWorkspace(run.runDir, "gina", opts), "io");
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+    // Path retained for a retry; nothing was cleared.
+    expect(getMember(run.runDir, "gina", opts).workspace.path).toBe(wsPath);
+    removeMemberWorkspace(run.runDir, "gina", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "gina", opts).workspace).toEqual({ mode: "branch" });
   });
 
   test("share in a non-repo fails io with no record update; unknown member fails invalid_member", () => {

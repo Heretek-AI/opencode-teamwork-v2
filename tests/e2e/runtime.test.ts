@@ -487,7 +487,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       const prompt =
         'Call teamwork_workflow_run exactly once with description "r1 probe" and waitMsBeforeAsync 1000, with its script argument set to exactly this JavaScript (copy it character for character):\n' +
         wfScript +
-        "\nTake the workflowId from its JSON output. Then call teamwork_workflow_status with that workflowId repeatedly (at least 3 times and up to 6 times) until its status field is completed or failed, waiting for each call to return before making the next call. Then reply with ONLY the final teamwork_workflow_status JSON output verbatim and nothing else.";
+        "\nTake the workflowId from its JSON output. Then poll teamwork_workflow_status with that workflowId against an elapsed-time window, not a call count: check once, then wait at least 2 seconds between checks, and keep polling until its status field is completed or failed or 90 seconds have elapsed since the workflow_run call. Do not stop early merely because several checks still returned running. Then reply with ONLY the final teamwork_workflow_status JSON output verbatim and nothing else.";
       const run = await runProcess("opencode", opencodeRunArgs(prompt), {
         cwd: project.dir,
         env: { ...process.env, XDG_DATA_HOME: project.xdg },

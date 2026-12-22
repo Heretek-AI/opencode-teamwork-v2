@@ -35,7 +35,7 @@
  * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,8 +76,14 @@ export interface ExperimentalConfig {
   subagentDepth: number | "unknown";
 }
 
-export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
-  const out: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
+/** Explicitly supplied experimental fields only (presence matters for the global→project overlay merge). */
+export interface ExperimentalPresent {
+  todo?: boolean;
+  subagentDepth?: number;
+}
+
+export function parseExperimentalPresent(raw: unknown): ExperimentalPresent {
+  const out: ExperimentalPresent = {};
   if (typeof raw !== "object" || raw === null) return out;
   const experimental = (raw as Record<string, unknown>)["experimental"];
   if (typeof experimental !== "object" || experimental === null) return out;
@@ -87,6 +93,14 @@ export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
   const depth = cfg["subagent_depth"];
   if (typeof depth === "number") out.subagentDepth = depth;
   return out;
+}
+
+export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
+  const present = parseExperimentalPresent(raw);
+  return {
+    todo: present.todo ?? "unknown",
+    subagentDepth: present.subagentDepth ?? "unknown",
+  };
 }
 
 export type EnvMap = Record<string, string | undefined>;
@@ -139,7 +153,16 @@ export type VersionProbeResult =
   | { status: "signal"; signal: string }
   | { status: "unparsed"; output: string };
 
-const SEMVERISH = /\d+\.\d+\.\d+/;
+// Anchored, digit-bounded version shape (CodeQL js/polynomial-redos): the
+// prefix class is disjoint from digits, digit groups are capped and
+// dot-separated, and the optional suffix starts with a fixed separator, so
+// matching is linear in the (already first-line, additionally 256-char
+// capped) probe output.
+const SEMVERISH = /^[^\d]{0,32}\d{1,6}\.\d{1,6}\.\d{1,6}(?:[-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+
+function isVersionLine(line: string): boolean {
+  return SEMVERISH.test(line.slice(0, 256));
+}
 
 function firstLine(text: string): string {
   return text.split("\n")[0]?.trim() ?? "";
@@ -172,7 +195,7 @@ export function normalizeProbeResult(raw: unknown): VersionProbeResult {
   if (typeof raw === "string") {
     const line = firstLine(raw);
     if (line === "" || line === "not found") return { status: "not_found" };
-    return SEMVERISH.test(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
   }
   return { status: "unparsed", output: "" };
 }
@@ -328,7 +351,7 @@ export function defaultVersionProbe(
       };
     }
     const line = firstLine(typeof result.stdout === "string" ? result.stdout : "");
-    return SEMVERISH.test(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return message.includes("ENOENT")
@@ -666,6 +689,8 @@ interface ConfigRead {
   found: boolean;
   error: string | null;
   experimental: ExperimentalConfig;
+  /** Explicitly supplied fields ({} on any error/not-found), for overlay merging. */
+  present: ExperimentalPresent;
 }
 
 /**
@@ -687,24 +712,50 @@ function errorMessageOf(error: unknown): string {
 
 function readConfigFile(path: string): ConfigRead {
   const unknown: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
-  let stat;
+  const absent: ConfigRead = { found: false, error: null, experimental: unknown, present: {} };
+  // Single open, fd-pinned read (CodeQL js/file-system-race): the directory
+  // check runs on fstat of the opened fd and the content is read from that
+  // same fd — never a stat-by-path followed by a read-by-path.
+  let fd: number;
   try {
-    stat = statSync(path);
+    fd = openSync(path, "r");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return { found: false, error: null, experimental: unknown };
-    return { found: true, error: errorMessageOf(error), experimental: unknown };
+    if (code === "ENOENT" || code === "ENOTDIR") return absent;
+    return { found: true, error: errorMessageOf(error), experimental: unknown, present: {} };
   }
-  if (stat.isDirectory()) return { found: true, error: "config path is a directory", experimental: unknown };
+  let result: ConfigRead;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { found: true, error: "config root is not an object", experimental: unknown };
+    if (fstatSync(fd).isDirectory()) {
+      result = { found: true, error: "config path is a directory", experimental: unknown, present: {} };
+    } else {
+      const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        result = { found: true, error: "config root is not an object", experimental: unknown, present: {} };
+      } else {
+        const present = parseExperimentalPresent(parsed);
+        result = {
+          found: true,
+          error: null,
+          experimental: {
+            todo: present.todo ?? "unknown",
+            subagentDepth: present.subagentDepth ?? "unknown",
+          },
+          present,
+        };
+      }
     }
-    return { found: true, error: null, experimental: parseExperimentalConfig(parsed) };
   } catch (error) {
-    return { found: true, error: errorMessageOf(error), experimental: unknown };
+    result = { found: true, error: errorMessageOf(error), experimental: unknown, present: {} };
   }
+  try {
+    closeSync(fd);
+  } catch (closeError) {
+    if (result.error === null) {
+      result = { found: true, error: errorMessageOf(closeError), experimental: unknown, present: {} };
+    }
+  }
+  return result;
 }
 
 type PluginCheck =
@@ -740,11 +791,27 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const projectConfig =
     projectConfigPath !== undefined
       ? readConfigFile(projectConfigPath)
-      : { found: false, error: null, experimental: { todo: "unknown", subagentDepth: "unknown" } as ExperimentalConfig };
-  // Project config wins when it parsed (OpenCode merges project over global);
-  // a corrupt project config still WARNs via projectConfigError below.
-  const experimental =
-    projectConfig.found && projectConfig.error === null ? projectConfig.experimental : globalConfig.experimental;
+      : {
+          found: false,
+          error: null,
+          experimental: { todo: "unknown", subagentDepth: "unknown" } as ExperimentalConfig,
+          present: {} as ExperimentalPresent,
+        };
+  // OpenCode merges project over global per-field: overlay only fields the
+  // project config explicitly supplies (explicit `false` preserved), so a
+  // partial or `{}` project config inherits the global values instead of
+  // resetting them to "unknown". A corrupt/absent project config leaves the
+  // global values in place (still WARNs via projectConfigError below).
+  const experimental: ExperimentalConfig = {
+    todo: globalConfig.present.todo ?? "unknown",
+    subagentDepth: globalConfig.present.subagentDepth ?? "unknown",
+  };
+  if (projectConfig.found && projectConfig.error === null) {
+    if (projectConfig.present.todo !== undefined) experimental.todo = projectConfig.present.todo;
+    if (projectConfig.present.subagentDepth !== undefined) {
+      experimental.subagentDepth = projectConfig.present.subagentDepth;
+    }
+  }
 
   const probeFn = io.probeVersion ?? defaultVersionProbe;
   let opencodeProbe: VersionProbeResult;
@@ -1640,9 +1707,45 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   // since/member. `--member` filters via core `messagesFor` over the
   // normalized readBoard results (#247) — the wake rule is core's alone;
   // wakesCliMember (delegating to wakesMember) remains for test compat.
+  // Registry parity: when the seam can resolve the run and list members,
+  // derive the member's wake options (mentionsOnly + subscriptions) from
+  // its record, exactly as the plugin's board_wait does; seams without
+  // resolveRunDir/listMembers (test fakes) or unregistered members keep
+  // the legacy defaults (mentionsOnly=true, ["main"]).
   let messages = normalizeBoardMessages(rawMessages);
   if (member !== undefined) {
-    messages = messagesFor(member, messages, since ?? 0);
+    let wakeOptions: { mentionsOnly: boolean; subscribedChannels: string[] } | undefined;
+    try {
+      const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+      if (typeof core.listMembers === "function") {
+        const records = normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env: io.env }));
+        const key = member.trim().replace(/^@+/, "").toLowerCase();
+        const found = records.find((rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key);
+        if (found !== undefined) {
+          const channelsRaw = found["channels"];
+          const subscribedChannels = ["main"];
+          if (Array.isArray(channelsRaw)) {
+            for (const channel of channelsRaw) {
+              if (typeof channel === "string" && channel !== "main" && !subscribedChannels.includes(channel)) {
+                subscribedChannels.push(channel);
+              }
+            }
+          }
+          wakeOptions = {
+            mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
+            subscribedChannels,
+          };
+        }
+      }
+    } catch {
+      // Registry derivation is best-effort here: any seam failure degrades
+      // to the legacy-default wake options (the read itself already landed).
+      wakeOptions = undefined;
+    }
+    messages =
+      wakeOptions !== undefined
+        ? messagesFor(member, messages, since ?? 0, undefined, wakeOptions)
+        : messagesFor(member, messages, since ?? 0);
   } else if (since !== undefined) {
     messages = messages.filter((m) => m.seq > since);
   }

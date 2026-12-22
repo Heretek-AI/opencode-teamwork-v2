@@ -706,6 +706,25 @@ describe("doctor config checks (#141)", () => {
     expect(out.some((l) => l.startsWith("WARN: experimental"))).toBe(false);
   });
 
+  test("partial project experimental config overlays global per-field ({} inherits, explicit false kept)", async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-merge-"));
+    const dir = mkdtempSync(join(tmpdir(), "tw-cfg-merge-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }));
+    // {} project config: both global values survive (no "unknown" reset).
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({}));
+    const inherited = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH, projectDir });
+    expect(await main(["doctor"], inherited.io)).toBe(0);
+    expect(inherited.out).toContain("experimental.todo: true");
+    expect(inherited.out).toContain("experimental.subagent_depth: 2");
+    // Explicit project todo:false wins; omitted depth still inherits global 2.
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({ experimental: { todo: false } }));
+    const overlaid = captureIO({ probeVersion: () => "opencode v2.6.6", configPath, pluginPath: PLUGIN_PATH, projectDir });
+    expect(await main(["doctor"], overlaid.io)).toBe(0);
+    expect(overlaid.out).toContain("experimental.todo: false");
+    expect(overlaid.out).toContain("experimental.subagent_depth: 2");
+  });
+
   test("corrupt project config WARNs even when the global config parses", async () => {
     const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
     writeFileSync(join(projectDir, "opencode.json"), "{broken");
@@ -1063,6 +1082,19 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     expect(await main(["board", handle.runId, "--since", "2", "--member", "alice"], sliced.io)).toBe(0);
     expect(sliced.out).toEqual(["#3 coordinator: @all heads up"]);
   });
+
+  test("board --member uses the member's registry wake options (subscriptions + mentionsOnly=false)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "registry board", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alice", channels: ["ops"], mentionsOnly: false }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@#ops deploy window" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops plain chatter", channel: "ops" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "own post never wakes" }, { xdgDataHome: xdg });
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
+    expect(alice.out).toEqual(["#1 coordinator: @#ops deploy window", "#2 coordinator: ops plain chatter"]);
+  });
 });
 
 describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions", () => {
@@ -1370,13 +1402,15 @@ describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)
     expect(err[0]).toStartWith("ERROR:");
   });
 
-  test("REAL core monitor with no members prints stall: none (BLOCKED on 3E-A detectStall pre-integration)", async () => {
+  test("REAL core monitor with only the coordinator record reports idle stall on coordinator", async () => {
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "monitor real none", xdgDataHome: xdg });
     const { io, out, err } = captureIO({ env, projectDir: xdg });
-    expect(await main(["monitor", handle.runId], io)).toBe(0);
-    expect(out).toEqual(["stall: none"]);
+    // The trusted coordinator record (waiting, empty board) is the sole
+    // watcher, so the real detectStall reports an idle stall on it.
+    expect(await main(["monitor", handle.runId], io)).toBe(3);
+    expect(out[0]).toBe("stall: idle waitingOn=coordinator cite=#0 since=0");
     expect(err).toEqual([]);
   });
 });

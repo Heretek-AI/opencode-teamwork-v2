@@ -397,9 +397,13 @@ New tools (all `teamwork_` namespace, `codemode:false`, ERROR-content posture):
 
 (3D2) `workflow_run` executes a **JavaScript** script string in the plugin
 process with injected primitives (the coordinator model authors the script;
-same trust level as any other tool argument — documented in the tool
-description; no Python, no host `run_workflow`): `log, phase, agent,
+no Python, no host `run_workflow`): `log, phase, agent,
 parallel, pipeline, tokens_used, with_budget, trajectory, call_tool`.
+**Trust boundary**: a workflow script is **executable code**, not an
+inert tool argument — the plugin evaluates it with `new Function` in its
+own process (src/plugin/index.ts), so callers must trust script contents
+exactly as they would trust shell commands. Never pass untrusted or
+model-invented-without-review scripts to `workflow_run`.
 
 - `agent(prompt, schema, opts{role,type_name,workspace,model})` →
   `session.create({agent: type_name==="self" ? callCtx.agent : type_name,
@@ -408,7 +412,12 @@ parallel, pipeline, tokens_used, with_budget, trajectory, call_tool`.
   → `wait` → `context()` last assistant text → `JSON.parse` + schema check.
   **Finish gate**: parse/validation failure, or empty context ⇒ agent throws
   (workflow fails, mirrors "no finish = workflow fails"); the parsed value is
-  the return. Callable-agent handles keep the `sessionID` across turns.
+  the return. **Multi-turn interface**: `agent()` returns a plain value
+  (last assistant text, or parsed JSON with a schema) — **not** a callable
+  handle; calling the returned value fails. To continue a conversation,
+  reuse the session explicitly via `opts.sessionID` on the next `agent()`
+  call (the caller must already know that session id, e.g. from
+  `swarm_add`); the reuse branch skips session creation.
 - Tier resolution `flash_lite|flash|pro|inherit`: `inherit` = coordinator
   session's model via `get(callCtx.sessionID)`. Capital tiers **must not**
   hardcode ids (GT §5): resolve from an operator-declared map stored in
