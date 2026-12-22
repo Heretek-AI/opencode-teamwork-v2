@@ -3105,7 +3105,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = (_sid, text) => {
       if (text.includes("par-bad")) return "not json at all";
       if (text.includes("par-slow")) return '{"n":1}';
-      if (text.includes("par-ok")) return '{"n":2}';
+      if (text.includes("par-ok a")) return '{"n":"a"}';
+      if (text.includes("par-ok b")) return '{"n":"b"}';
       // Spec-form parallel-fail: item texts ride as "par=N" via $template.
       if (text.includes("par=1")) return "not json at all";
       if (text.includes("par=2")) return '{"n":1}';
@@ -3127,9 +3128,10 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       }),
     });
     expect(okOut["status"]).toBe("completed");
+    // Distinguishable per-item values: a reversed result array fails here.
     expect(okOut["result"]).toEqual([
-      { n: 2 },
-      { n: 2 },
+      { n: "a" },
+      { n: "b" },
     ]);
 
     captured.host.waitDelayForPrompt = (text) => (text.includes("par=2") ? 500 : 0);
@@ -3500,6 +3502,89 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("WorkflowError");
     expect(errorOf(out).message).toContain("not a declarative JSON spec");
+  });
+
+  test("spec interpreter regressions: parallel item isolation, budget return-stop + $result cursor, allowCode leaves no record", async () => {
+    const captured = wfSetup();
+    const seenPrompts: string[] = [];
+    captured.host.assistantForPrompt = (_sid, text) => {
+      seenPrompts.push(text);
+      const match = /task (worker|verifier)/.exec(text);
+      return match === null ? '{"n":1}' : JSON.stringify({ role_seen: match[1] });
+    };
+    // (a) Parallel items must not share itemContext: prompt AND opts role
+    // templates resolve per-item (worker/verifier), or this fails.
+    const iso = await runWorkflow(captured, {
+      description: "spec-item-isolation",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["worker", "verifier"],
+              prompt: { $template: "task {{item}}" },
+              schema: { required: ["role_seen"] },
+              opts: { role: { $template: "{{item}}" } },
+            },
+          },
+        ],
+      }),
+    });
+    expect(iso["status"]).toBe("completed");
+    expect(iso["result"]).toEqual([{ role_seen: "worker" }, { role_seen: "verifier" }]);
+    const createAgents = captured.host.calls
+      .filter((c) => c.api === "session" && c.method === "create")
+      .map((c) => String((c.arg as Record<string, unknown>)["agent"] ?? ""));
+    expect(createAgents).toContain("worker");
+    expect(createAgents).toContain("verifier");
+
+    // (b) Budget step list stops at return; later steps never run, and the
+    // workflow result is the return value (not a later step's value).
+    const stopOut = await runWorkflow(captured, {
+      description: "budget-return-stop",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: {},
+              steps: [
+                { return: { stopped: true } },
+                { call: ["ping", { message: "after" }] },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(stopOut["status"]).toBe("completed");
+    expect(stopOut["result"]).toEqual({ stopped: true });
+
+    // (c) $result inside a budget reads the previous step's value.
+    const cursorOut = await runWorkflow(captured, {
+      description: "budget-result-cursor",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: {},
+              steps: [
+                { call: ["ping", { message: "x" }] },
+                { return: { $result: true } },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(cursorOut["status"]).toBe("completed");
+    expect(cursorOut["result"]).toBe("pong:x");
+
+    // (d) allowCode:true is rejected BEFORE any workflow record is stored.
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    expectError(
+      await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
+    );
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    expectError(await statusTool({ workflowId: "wf-00000000-1" }, wfCoordCtx));
   });
 
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {

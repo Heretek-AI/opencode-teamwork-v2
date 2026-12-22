@@ -2497,8 +2497,10 @@ async function runWorkflowSpec(
   let result: unknown = undefined;
   let hasResult = false;
   const trace: unknown[] = [];
-  // Per-item context for agentMany prompts ($template {{item}} / {{index}}).
-  let itemContext: { item: unknown; index: number } | undefined;
+  // Per-item context for agentMany templates ($template {{item}}/{{index}}),
+  // carried in AsyncLocalStorage so parallel items never share it (a plain
+  // module variable corrupts concurrent runOne invocations).
+  const itemContext = new AsyncLocalStorage<{ item: unknown; index: number }>();
   const evalExpr = async (expr: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
     if (Array.isArray(expr)) {
@@ -2542,9 +2544,10 @@ async function runWorkflowSpec(
           const pathText = rest.slice(open + 2, close).trim();
           const path = pathText.split(".").map((part) => part.trim());
           if (path.some((part) => part === "")) throw new WorkflowError(`$template: bad hole path ${boundedEcho(pathText)}`);
+          const activeItem = itemContext.getStore();
           let value: unknown =
-            path[0] === "item" && itemContext !== undefined ? itemContext.item :
-            path[0] === "index" && itemContext !== undefined ? itemContext.index :
+            path[0] === "item" && activeItem !== undefined ? activeItem.item :
+            path[0] === "index" && activeItem !== undefined ? activeItem.index :
             env[path[0] as string];
           for (let i = 1; i < path.length; i += 1) {
             value = isRecord(value) || Array.isArray(value) ? (value as Record<string, unknown>)[path[i] as string] : undefined;
@@ -2614,19 +2617,14 @@ async function runWorkflowSpec(
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         const mode = body["mode"] === undefined ? "parallel" : body["mode"];
         if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
-        const runOne = async (item: unknown, index: number): Promise<unknown> => {
-          const previous = itemContext;
-          itemContext = { item, index };
-          try {
+        const runOne = async (item: unknown, index: number): Promise<unknown> =>
+          itemContext.run({ item, index }, async () => {
             const promptValue = await evalExpr(body["prompt"]);
             if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
             const schema = "schema" in body ? await evalExpr(body["schema"]) : undefined;
             const opts = "opts" in body ? await evalExpr(body["opts"]) : undefined;
-            return await primitives.agent(promptValue, schema, opts);
-          } finally {
-            itemContext = previous;
-          }
-        };
+            return primitives.agent(promptValue, schema, opts);
+          });
         const value =
           mode === "parallel"
             ? await primitives.parallel(items, runOne)
@@ -2643,9 +2641,14 @@ async function runWorkflowSpec(
           for (const innerStep of inner) {
             const r = await runStep(innerStep);
             innerLast = r.value;
+            // Advance the shared cursor per step so {$result:true} inside
+            // the budget reads the previous step's value, and STOP the
+            // step list on a return step (later steps must not run).
+            last = r.value;
             if (r.returned) {
               result = r.value;
               hasResult = true;
+              break;
             }
           }
           return innerLast;
@@ -2725,14 +2728,18 @@ function workflowScriptByteLength(script: string): number {
 
 /**
  * `scriptPath` read with core's fd discipline (§4): a SINGLE open with
- * `O_NOFOLLOW` (symlinks refused at open) plus `fstat` on the opened fd
- * — never a stat-by-path followed by a read-by-path. The 256KiB cap is
- * enforced on the fstat size and the final content.
+ * `O_NOFOLLOW|O_NONBLOCK` (symlinks refused at open; a FIFO with no
+ * writer must not block the open) plus `fstat` on the opened fd rejecting
+ * non-regular files — never a stat-by-path followed by a read-by-path.
+ * The 256KiB cap is enforced on the fstat size and the final content.
  */
 function readWorkflowScriptFile(absolutePath: string): string {
   let fd: number | undefined;
   try {
-    fd = openSync(absolutePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      absolutePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
     const actual = fstatSync(fd);
     if (!actual.isFile()) {
       throw new InputError(`scriptPath must be a regular file (symlinks refused): ${boundedEcho(absolutePath)}`);
@@ -4565,6 +4572,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           budgets: [],
           callSeq: 0,
         };
+        // Reject deprecated allowCode BEFORE storing any record (a stored
+        // record would linger in "running" forever for a rejected call).
+        const allowCode = recordIn["allowCode"] === true;
+        if (allowCode) {
+          throw new InputError(
+            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
+          );
+        }
         workflowRecords.set(workflowId, record);
         const rt: WorkflowRuntime = {
           hostCtx: ctx,
@@ -4577,12 +4592,6 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runDir !== undefined ? { runDir } : {}),
         };
         const argsValue = recordIn["args"];
-        const allowCode = recordIn["allowCode"] === true;
-        if (allowCode) {
-          throw new InputError(
-            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
-          );
-        }
         const runPromise = (async () => {
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
