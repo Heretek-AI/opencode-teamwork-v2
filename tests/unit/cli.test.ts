@@ -1903,9 +1903,10 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     expect(parseTierModelSpec("/model").ok).toBe(false);
     expect(parseTierModelSpec("prov/").ok).toBe(false);
     expect(parseTierModelSpec("prov/model#").ok).toBe(false);
-    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe(
-      "pro=magpie/group/muse#managed",
-    );
+    // #345: no variant renders bare (round-trips to no-variant); a real
+    // variant literally named "managed" renders '#managed' — distinct.
+    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe("pro=magpie/group/muse");
+    expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "managed" })).toBe("pro=p/m#managed");
     expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "high" })).toBe("pro=p/m#high");
   });
 
@@ -1918,7 +1919,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     }
   });
 
-  test("list prints declared tiers in order with #managed/#variant suffixes", async () => {
+  test("list prints declared tiers in order: bare = no variant, #<variant> when present (#345)", async () => {
     const fake = tierFakeCore({
       tiers: {
         flash: { id: "group/muse", providerID: "magpie" },
@@ -1927,7 +1928,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     });
     const { io, out } = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--list"], io)).toBe(0);
-    expect(out).toEqual(["flash=magpie/group/muse#managed", "pro=p/m2#high"]);
+    expect(out).toEqual(["flash=magpie/group/muse", "pro=p/m2#high"]);
   });
 
   test("set parses provider-at-first-slash and variant-at-last-hash; clear sends null", async () => {
@@ -1942,7 +1943,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
 
     const plain = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "flash_lite", "magpie/group/muse-ember"], plain.io)).toBe(0);
-    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember#managed"]);
+    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember"]);
 
     const cleared = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--clear", "pro"], cleared.io)).toBe(0);

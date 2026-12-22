@@ -1455,12 +1455,14 @@ export function parseTierModelSpec(spec: string): TierSpecParse {
 }
 
 /**
- * One `tiers --list` line: `<tier>=<provider>/<model>[#<variant>|#managed]`.
- * `#managed` marks a declared tier with no variant (the declared-ref shape
- * has no variant to show); a present variant renders as `#<variant>`.
+ * One `tiers --list` line: `<tier>=<provider>/<model>[#<variant>]`.
+ * A present variant renders as `#<variant>`; no variant renders bare, so
+ * the output round-trips through `tiers set` without minting one (#345) —
+ * the old `#managed` sentinel collided with a real variant named
+ * `managed`, making the two stored shapes indistinguishable.
  */
 export function formatTierLine(tier: string, ref: TierModelRef): string {
-  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "#managed";
+  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "";
   return `${tier}=${ref.providerID}/${ref.id}${variant}`;
 }
 
