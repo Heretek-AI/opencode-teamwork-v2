@@ -341,6 +341,31 @@ function findGitOnPath(): string | null {
   return null;
 }
 
+/**
+ * Ambient git-location variables that, when inherited, silently redirect
+ * every git invocation at the CALLER's repository regardless of `cwd`
+ * (observed live: `git push` hook env exports GIT_DIR/GIT_WORK_TREE for
+ * the pushing repo, which once made this module's own test-suite temp
+ * repos resolve to the outer checkout). Stripped from every core git
+ * spawn; callers pass explicit `-C`/cwd instead. Not stripped:
+ * GIT_CONFIG_* / GIT_AUTHOR_* etc. (identity/config still inherit).
+ */
+export const GIT_LOCATION_ENV_VARS: readonly string[] = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+];
+
+function scrubbedGitEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  return env;
+}
+
 function runGit(args: readonly string[], cwd?: string): GitRunResult {
   const gitPath = resolveGitPath();
   if (gitPath === null) {
@@ -350,6 +375,7 @@ function runGit(args: readonly string[], cwd?: string): GitRunResult {
   try {
     result = spawnSync(gitPath, [...args], {
       cwd,
+      env: scrubbedGitEnv(),
       timeout: GIT_TIMEOUT_MS,
       killSignal: "SIGKILL",
       encoding: "utf8",
