@@ -88,7 +88,7 @@ afterAll(() => {
 });
 
 describe("shipped dist entries load standalone (#394)", () => {
-  test("dist/plugin/index.js copied alone imports and registers the exact 19 tools with teamwork namespace + codemode:false (#406/#407)", () => {
+  test("dist/plugin/index.js copied alone imports and registers the 19 tools (as a set) with teamwork namespace + codemode:false (#406/#407/#416)", () => {
     const script = [
       "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
       "const p = mod.default;",
@@ -133,8 +133,12 @@ describe("shipped dist entries load standalone (#394)", () => {
     // Exact inventory + registration options on the SHIPPED bundle
     // (#407 bundle leg; the src fake-editor twin lives in
     // tests/e2e/e2e.test.ts). A renamed/dropped tool or a codemode flip
-    // in src/plugin fails here after the beforeAll rebuild.
-    expect(summary.tools.map((tool) => tool.name)).toEqual([
+    // in src/plugin fails here after the beforeAll rebuild. #416: the
+    // inventory is compared as a SET (plus a no-duplicates size check) —
+    // registration order is not part of the host contract.
+    const bundledNames = summary.tools.map((tool) => tool.name);
+    expect(new Set(bundledNames).size).toBe(bundledNames.length);
+    expect(new Set(bundledNames)).toEqual(new Set([
       "ping",
       "run_create",
       "run_list",
@@ -154,7 +158,7 @@ describe("shipped dist entries load standalone (#394)", () => {
       "monitor_wait",
       "workflow_run",
       "workflow_status",
-    ]);
+    ]));
     for (const tool of summary.tools) {
       expect(tool.namespace).toBe("teamwork");
       expect(tool.codemode).toBe(false);
