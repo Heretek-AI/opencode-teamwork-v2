@@ -482,10 +482,24 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // only then can a later workflow_status observe {done:true}. If the
       // host killed the continuation, the status would stay "running"
       // forever and this scenario fails (descope trigger, documented).
-      const wfScript =
-        "const r = await agent('Reply with ONLY {\"n\":7} and nothing else. No code fences, no explanation.', {type:'object', required:['n'], properties:{n:{type:'integer'}}}); await sleep(5000); return {done:true, n:r.n};";
+      const wfScript = JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              r: {
+                $agent: {
+                  prompt: 'Reply with ONLY {"n":7} and nothing else. No code fences, no explanation.',
+                  schema: { type: "object", required: ["n"], properties: { n: { type: "integer" } } },
+                },
+              },
+            },
+          },
+          { sleep: 5000 },
+          { return: { done: true, n: { $get: [{ $var: "r" }, "n"] } } },
+        ],
+      });
       const prompt =
-        'Call teamwork_workflow_run exactly once with description "r1 probe" and waitMsBeforeAsync 1000, with its script argument set to exactly this JavaScript (copy it character for character):\n' +
+        'Call teamwork_workflow_run exactly once with description "r1 probe" and waitMsBeforeAsync 1000, with its script argument set to exactly this JSON workflow spec (copy it character for character):\n' +
         wfScript +
         "\nTake the workflowId from its JSON output. Then poll teamwork_workflow_status with that workflowId against an elapsed-time window, not a call count: check once, then wait at least 2 seconds between checks, and keep polling until its status field is completed or failed or 90 seconds have elapsed since the workflow_run call. Do not stop early merely because several checks still returned running. Then reply with ONLY the final teamwork_workflow_status JSON output verbatim and nothing else.";
       const run = await runProcess("opencode", opencodeRunArgs(prompt), {

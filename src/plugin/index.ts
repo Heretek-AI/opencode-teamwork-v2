@@ -2449,35 +2449,291 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   };
 }
 
-/** Run a workflow script body; top-level `return` is the workflow result. */
-async function runWorkflowScript(rt: WorkflowRuntime, record: WorkflowRecord, script: string, argsValue: unknown): Promise<unknown> {
+type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
+
+/**
+ * Execute a declarative workflow spec (DATA, never code — the default and
+ * only path unless `allowCode:true` is set explicitly by the coordinator
+ * AND the host env opt-in `TEAMWORK_WORKFLOW_CODE=1` is present).
+ *
+ * Spec grammar (JSON):
+ *   { "steps": [ step, ... ], "result"?: expr }
+ *   step :=
+ *     { "log": expr | [expr, ...] }
+ *   | { "phase": [expr] }
+ *   | { "sleep": expr }
+ *   | { "call": [nameExpr, argsExpr?] }
+ *   | { "agent": { "prompt": expr, "schema"?: expr, "opts"?: expr } }
+ *   | { "agentMany": { "items": expr, "prompt": expr, "schema"?: expr, "opts"?: expr, "mode"?: "parallel"|"pipeline" } }
+ *   | { "budget": { "limits": expr, "steps": [step, ...] } }
+ *   | { "tokens_used": true }
+ *   | { "trajectory": expr? }
+ *   | { "bindings": { "<name>": expr } }              // merge into env, records nothing
+ *   | { "return": expr }                              // records $result, stops the step list
+ *   expr :=
+ *     JSON literal
+ *   | { "$args": true } | { "$result": true }
+ *   | { "$var": "<name>" }
+ *   | { "$get": [expr, "key"] }
+ *   | { "$template": "<string with {{expr}} holes>" } // grammar: {{ident}} or {{ident.key...}}
+ *   | { "$agent": {prompt, schema?, opts?} } | { "$call": [name, args?] }
+ *   | { "$tokens_used": true } | { "$trajectory": expr? }
+ *   | { "$sleep": expr }
+ * Every step's evaluated value is appended (bounded) to an internal trace;
+ * $result defaults to the last step value. The interpreter contains NO
+ * dynamic code execution: specs are data walked by fixed TypeScript.
+ */
+async function runWorkflowSpec(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  primitives: WorkflowPrimitives,
+  spec: Record<string, unknown>,
+  argsValue: unknown,
+): Promise<unknown> {
+  assertBudgetScopeActive();
+  const steps = spec["steps"];
+  if (!Array.isArray(steps)) throw new WorkflowError("workflow spec.steps must be an array");
+  if (steps.length > 512) throw new WorkflowError("workflow spec.steps exceeds the 512-step cap");
+  const env: Record<string, unknown> = {};
+  let last: unknown = undefined;
+  let result: unknown = undefined;
+  let hasResult = false;
+  const trace: unknown[] = [];
+  // Per-item context for agentMany prompts ($template {{item}} / {{index}}).
+  let itemContext: { item: unknown; index: number } | undefined;
+  const evalExpr = async (expr: unknown): Promise<unknown> => {
+    assertBudgetScopeActive();
+    if (Array.isArray(expr)) {
+      const out: unknown[] = [];
+      for (const item of expr) out.push(await evalExpr(item));
+      return out;
+    }
+    if (!isRecord(expr)) return expr;
+    const keys = Object.keys(expr);
+    if (keys.length === 1) {
+      const key = keys[0] as string;
+      if (key === "$args") return argsValue;
+      if (key === "$result") return hasResult ? result : last;
+      if (key === "$var") {
+        const name = expr["$var"];
+        if (typeof name !== "string" || name === "") throw new WorkflowError("$var requires a non-empty string name");
+        return env[name];
+      }
+      if (key === "$get") {
+        const pair = expr["$get"];
+        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[1] !== "string") {
+          throw new WorkflowError('$get requires [expr, "key"]');
+        }
+        const base = await evalExpr(pair[0]);
+        return isRecord(base) || Array.isArray(base) ? (base as Record<string, unknown>)[pair[1] as string] : undefined;
+      }
+      if (key === "$template") {
+        const tpl = expr["$template"];
+        if (typeof tpl !== "string") throw new WorkflowError("$template requires a string");
+        let out = "";
+        let rest = tpl;
+        for (;;) {
+          const open = rest.indexOf("{{");
+          if (open < 0) {
+            out += rest;
+            break;
+          }
+          const close = rest.indexOf("}}", open + 2);
+          if (close < 0) throw new WorkflowError("$template: unterminated {{ hole");
+          out += rest.slice(0, open);
+          const pathText = rest.slice(open + 2, close).trim();
+          const path = pathText.split(".").map((part) => part.trim());
+          if (path.some((part) => part === "")) throw new WorkflowError(`$template: bad hole path ${boundedEcho(pathText)}`);
+          let value: unknown =
+            path[0] === "item" && itemContext !== undefined ? itemContext.item :
+            path[0] === "index" && itemContext !== undefined ? itemContext.index :
+            env[path[0] as string];
+          for (let i = 1; i < path.length; i += 1) {
+            value = isRecord(value) || Array.isArray(value) ? (value as Record<string, unknown>)[path[i] as string] : undefined;
+          }
+          out += value === undefined ? "" : typeof value === "string" ? value : boundedEcho(toolResultText(value));
+          rest = rest.slice(close + 2);
+        }
+        return out;
+      }
+      if (key === "$agent") {
+        const call = expr["$agent"];
+        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema?, opts?}");
+        const prompt = await evalExpr(call["prompt"]);
+        const schema = "schema" in call ? await evalExpr(call["schema"]) : undefined;
+        const opts = "opts" in call ? await evalExpr(call["opts"]) : undefined;
+        return primitives.agent(prompt, schema, opts);
+      }
+      if (key === "$call") {
+        const pair = expr["$call"];
+        if (!Array.isArray(pair) || pair.length < 1 || pair.length > 2) throw new WorkflowError("$call requires [name, args?]");
+        const name = await evalExpr(pair[0]);
+        const callArgs = pair.length === 2 ? await evalExpr(pair[1]) : undefined;
+        return primitives.call_tool(name, callArgs);
+      }
+      if (key === "$tokens_used") return primitives.tokens_used();
+      if (key === "$trajectory") return primitives.trajectory(await evalExpr(expr["$trajectory"]));
+      if (key === "$sleep") return primitives.sleep(await evalExpr(expr["$sleep"]));
+    }
+    // Plain object literal: evaluate each value.
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(expr)) out[k] = await evalExpr(v);
+    return out;
+  };
+  const runStep = async (step: unknown): Promise<{ value: unknown; returned: boolean }> => {
+    assertBudgetScopeActive();
+    if (!isRecord(step)) throw new WorkflowError("workflow spec step must be an object");
+    const keys = Object.keys(step);
+    if (keys.length !== 1) throw new WorkflowError(`workflow spec step must have exactly one key, got ${keys.length}`);
+    const key = keys[0] as string;
+    const body = step[key];
+    switch (key) {
+      case "log": {
+        const evaluated = Array.isArray(body) ? await evalExpr(body) : [await evalExpr(body)];
+        primitives.log(...(evaluated as unknown[]));
+        return { value: evaluated, returned: false };
+      }
+      case "phase": {
+        const name = await evalExpr(Array.isArray(body) ? body[0] : body);
+        primitives.phase(name);
+        return { value: name, returned: false };
+      }
+      case "sleep":
+        return { value: await primitives.sleep(await evalExpr(body)), returned: false };
+      case "call": {
+        if (!Array.isArray(body) || body.length < 1 || body.length > 2) throw new WorkflowError('call step requires ["<name>", args?]');
+        const name = await evalExpr(body[0]);
+        const callArgs = body.length === 2 ? await evalExpr(body[1]) : undefined;
+        return { value: await primitives.call_tool(name, callArgs), returned: false };
+      }
+      case "agent": {
+        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema?, opts?}");
+        return { value: await evalExpr({ $agent: body }), returned: false };
+      }
+      case "agentMany": {
+        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema?, opts?, mode?}");
+        const items = await evalExpr(body["items"]);
+        if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
+        const mode = body["mode"] === undefined ? "parallel" : body["mode"];
+        if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
+        const runOne = async (item: unknown, index: number): Promise<unknown> => {
+          const previous = itemContext;
+          itemContext = { item, index };
+          try {
+            const promptValue = await evalExpr(body["prompt"]);
+            if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
+            const schema = "schema" in body ? await evalExpr(body["schema"]) : undefined;
+            const opts = "opts" in body ? await evalExpr(body["opts"]) : undefined;
+            return await primitives.agent(promptValue, schema, opts);
+          } finally {
+            itemContext = previous;
+          }
+        };
+        const value =
+          mode === "parallel"
+            ? await primitives.parallel(items, runOne)
+            : await primitives.pipeline(items, runOne);
+        return { value, returned: false };
+      }
+      case "budget": {
+        if (!isRecord(body)) throw new WorkflowError("budget step requires {limits, steps}");
+        const limits = await evalExpr(body["limits"]);
+        const inner = body["steps"];
+        if (!Array.isArray(inner)) throw new WorkflowError("budget.steps must be an array");
+        const value = await primitives.with_budget(async () => {
+          let innerLast: unknown = undefined;
+          for (const innerStep of inner) {
+            const r = await runStep(innerStep);
+            innerLast = r.value;
+            if (r.returned) {
+              result = r.value;
+              hasResult = true;
+            }
+          }
+          return innerLast;
+        }, limits);
+        return { value, returned: hasResult };
+      }
+      case "tokens_used":
+        return { value: await primitives.tokens_used(), returned: false };
+      case "trajectory":
+        return { value: await primitives.trajectory(await evalExpr(body)), returned: false };
+      case "bindings": {
+        if (!isRecord(body)) throw new WorkflowError("bindings step requires an object of name -> expr");
+        for (const [name, valueExpr] of Object.entries(body)) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new WorkflowError(`bindings: invalid name ${boundedEcho(name)}`);
+          env[name] = await evalExpr(valueExpr);
+        }
+        return { value: undefined, returned: false };
+      }
+      case "return":
+        return { value: await evalExpr(body), returned: true };
+      default:
+        throw new WorkflowError(
+          `workflow spec: unknown step kind ${boundedEcho(key)} (allowed: log, phase, sleep, call, agent, agentMany, budget, tokens_used, trajectory, bindings, return)`,
+        );
+    }
+  };
+  for (const step of steps) {
+    const r = await runStep(step);
+    last = r.value;
+    trace.push(r.value === undefined ? null : (JSON.parse(JSON.stringify(r.value)) as unknown));
+    if (trace.length > 512) trace.shift();
+    record.logs.push(boundedEcho(`step: ${toolResultText(r.value)}`));
+    while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+    if (r.returned) {
+      result = r.value;
+      hasResult = true;
+      break;
+    }
+  }
+  if ("result" in spec) return evalExpr(spec["result"]);
+  return hasResult ? result : last === undefined ? null : last;
+}
+
+/** Run a workflow; `script` bodies are declarative specs (data) by default. */
+async function runWorkflowScript(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  script: string,
+  argsValue: unknown,
+  allowCode: boolean,
+): Promise<unknown> {
   const primitives = createWorkflowPrimitives(rt, record);
-  // node:vm (not the Function constructor): script-authored code runs with
-  // no host-global access (globalThis/global/process/require/Buffer are
-  // absent; the timeout bounds synchronous execution), reaching only the
-  // injected primitives below. Top-level `return` = workflow result.
-  const context = createContext({
-    log: primitives.log,
-    phase: primitives.phase,
-    agent: primitives.agent,
-    parallel: primitives.parallel,
-    pipeline: primitives.pipeline,
-    tokens_used: primitives.tokens_used,
-    with_budget: primitives.with_budget,
-    trajectory: primitives.trajectory,
-    call_tool: primitives.call_tool,
-    args: argsValue,
-    sleep: primitives.sleep,
-    WorkflowError,
-    BudgetExceeded,
-    console: {
+  const text = script.trim();
+  if (allowCode) {
+    // Explicit opt-in code path only: coordinator passed allowCode:true AND
+    // the host env carries TEAMWORK_WORKFLOW_CODE=1. node:vm sandbox (no
+    // host globals; sync timeout) — review before enabling.
+    const context = createContext({
       log: primitives.log,
-      error: primitives.log,
-      warn: primitives.log,
-    },
-  });
-  const vmScript = new Script(`(async () => {\n${script}\n})()`, { filename: "workflow-script.js" });
-  return (await vmScript.runInContext(context, { timeout: 10_000 })) as Promise<unknown>;
+      phase: primitives.phase,
+      agent: primitives.agent,
+      parallel: primitives.parallel,
+      pipeline: primitives.pipeline,
+      tokens_used: primitives.tokens_used,
+      with_budget: primitives.with_budget,
+      trajectory: primitives.trajectory,
+      call_tool: primitives.call_tool,
+      args: argsValue,
+      sleep: primitives.sleep,
+      WorkflowError,
+      BudgetExceeded,
+      console: { log: primitives.log, error: primitives.log, warn: primitives.log },
+    });
+    const vmScript = new Script(`(async () => {\n${script}\n})()`, { filename: "workflow-script.js" });
+    return (await vmScript.runInContext(context, { timeout: 10_000 })) as Promise<unknown>;
+  }
+  let spec: unknown;
+  try {
+    spec = JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new WorkflowError(
+      `workflow script is not a declarative JSON spec (code execution is disabled by default; pass allowCode:true with TEAMWORK_WORKFLOW_CODE=1 on the host to opt in): ${detailText(error)}`,
+    );
+  }
+  if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
+  return runWorkflowSpec(rt, record, primitives, spec, argsValue);
 }
 
 function workflowScriptByteLength(script: string): number {
@@ -4229,17 +4485,18 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2): executes coordinator-authored JavaScript in the plugin process — same trust as shell, the script is code. Provide exactly one of `script` (inline, ≤256KiB) or `scriptPath` (read via an O_NOFOLLOW fd read, ≤256KiB), plus `description`. Optional `args` (any JSON value, injected as `args`), `waitMsBeforeAsync` (integer 0–10000; 0/absent awaits completion, >0 returns {status:\"running\"} when exceeded and continues in background), `cwd` (existing directory overriding the inherit location), `runId` (required for share/branch workspaces and named model tiers). Injected primitives: `log(...a)`, `phase(name)`, `await agent(prompt, schema?, opts?)` (finish gate: with a schema the child must reply ONLY JSON — parsed + schema-validated or WorkflowError; without, the last assistant text is returned; opts {role?, type_name?, workspace?: inherit|share|branch|path, model?: tier|inherit|{id,providerID,variant?}, sessionID?} — role aliases type_name, absent type_name inherits the caller agent, sessionID reuses a session across turns), `await parallel(items, fn)` (first failure interrupts in-flight siblings), `await pipeline(items, ...stages)` (one item at a time, stages chained per item), `await with_budget(fn, {max_tokens?, max_agents?, max_seconds?|timeout?})` (BudgetExceeded on breach; tokens are input+output+reasoning, cache excluded), `await tokens_used()`, `await trajectory({last?,types?,tools?}?)`, `await call_tool(name, args?)`, `await sleep(ms)`, error classes `WorkflowError`/`BudgetExceeded`. Top-level `return` is the workflow result. Script failures return JSON {status:\"failed\", workflowId, error:{name,message}, phases, logs} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral share/branch workspaces remain (paths in `workspaces`).",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (default false; requires host env TEAMWORK_WORKFLOW_CODE=1 to evaluate JS instead of a spec — opt-in only). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
     input: {
       type: "object",
       properties: {
-        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Workflow JavaScript (≤256KiB); exactly one of script/scriptPath." },
+        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath. JS code only with allowCode:true + TEAMWORK_WORKFLOW_CODE=1." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: { type: "string", minLength: 1, description: "Short workflow description." },
         args: { description: "Optional JSON value injected into the script as `args`." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
+        allowCode: { type: "boolean", description: "Opt in to JS code evaluation instead of the declarative spec; also requires host env TEAMWORK_WORKFLOW_CODE=1. Default false." },
       },
       required: ["description"],
       additionalProperties: false,
@@ -4248,7 +4505,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const recordIn = requireInputObject(input);
-        assertAllowedKeys(recordIn, ["script", "scriptPath", "description", "args", "waitMsBeforeAsync", "cwd", "runId"]);
+        assertAllowedKeys(recordIn, [
+          "script",
+          "scriptPath",
+          "description",
+          "args",
+          "waitMsBeforeAsync",
+          "cwd",
+          "runId",
+          "allowCode",
+        ]);
         requireNonEmptyString(recordIn, "description");
         const hasScript = recordIn["script"] !== undefined;
         const hasScriptPath = recordIn["scriptPath"] !== undefined;
@@ -4328,9 +4594,16 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           ...(runDir !== undefined ? { runDir } : {}),
         };
         const argsValue = recordIn["args"];
+        const allowCodeRequested = recordIn["allowCode"] === true;
+        const allowCode = allowCodeRequested && process.env["TEAMWORK_WORKFLOW_CODE"] === "1";
+        if (allowCodeRequested && !allowCode) {
+          throw new InputError(
+            "workflow_run allowCode:true requires host env TEAMWORK_WORKFLOW_CODE=1 (code execution is opt-in; default is the declarative spec interpreter)",
+          );
+        }
         const runPromise = (async () => {
           try {
-            const result = await runWorkflowScript(rt, record, script, argsValue);
+            const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
             try {
               JSON.stringify(finalResult);

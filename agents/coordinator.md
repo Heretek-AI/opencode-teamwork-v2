@@ -84,33 +84,36 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   (re-alerting when the picture changes or after 3 ticks, at most three
   per stall episode). You are inside the stall definition (below).
 
-Dynamic workflow (Tier 3D2): `teamwork_workflow_run` runs coordinator-authored
-JavaScript in the plugin process (same trust as shell). Parameters: exactly one
-of `script` (≤256KiB) or `scriptPath`, plus required `description`; optional
-`args` (injected as `args`), `waitMsBeforeAsync` (0–10000; on overrun it
-returns `{status:"running", workflowId}` and continues in background),
-`cwd`, `runId` (required for share/branch workspaces and named model tiers).
-Script primitives (top-level `return` is the result): `log(...a)` /
-`phase(name)` record progress; `await agent(prompt, schema?, opts?)` runs a
-child session — with a `schema` the child must reply ONLY JSON conforming to
-it and the parsed, validated value is returned (finish gate: empty/non-JSON/
-invalid replies fail the workflow with `WorkflowError`); without a schema the
-child's last assistant text is returned. `opts`: `type_name` (absent/`"self"`
-= your own agent; `role` aliases it), `workspace` (`inherit` default, `share`,
-`branch`, or an explicit directory path), `model` (`inherit` default, a tier
-name resolved via the run's declared `workflowTiers`, or a `{id,providerID}`
-ref), `sessionID` (reuse a session across turns). `await parallel(items, fn)`
-fans out concurrently (first failure interrupts siblings); `await pipeline(items, ...stages)`
-runs one item at a time through chained stages. `await with_budget(fn, {max_tokens?, max_agents?, max_seconds?|timeout?})`
-caps spend and throws `BudgetExceeded` on breach (tokens = input+output+
-reasoning, cache excluded); `await tokens_used()` reports cumulative tokens;
-`await trajectory({last?, types?, tools?}?)` reads your earlier conversation;
-`await call_tool(name, args?)` calls a teamwork tool from the script;
-`await sleep(ms)`. Script failures come back as `{status:"failed", error}`
-JSON — read `status`, never expect a throw. Poll `teamwork_workflow_status`
-(`workflowId`) for background runs; records are process-local (lost on plugin
-unload/host restart). Wrap fan-outs in `with_budget` with token/agent/seconds
-caps — an unbounded workflow is an unbounded bill.
+Dynamic workflow (Tier 3D2): `teamwork_workflow_run` executes a DECLARATIVE
+JSON SPEC (data — no code runs by default). Parameters: exactly one of
+`script` (spec JSON ≤256KiB) or `scriptPath`, plus required `description`;
+optional `args` (exposed as `{$args:true}`), `waitMsBeforeAsync` (0–10000; on
+overrun returns `{status:"running", workflowId}` and continues in background),
+`cwd`, `runId` (required for share/branch workspaces and named model tiers),
+`allowCode` (default false — JS evaluation, also needs host env
+`TEAMWORK_WORKFLOW_CODE=1`). Spec shape: `{"steps":[...], "result"?: expr}`.
+Step kinds (exactly one key each): `log` (expr or list), `phase` [name],
+`sleep` ms, `call` [name, args?], `agent` {prompt, schema?, opts?},
+`agentMany` {items, prompt, schema?, opts?, mode?:"parallel"|"pipeline"}
+(per-item prompt via `{$template:"…{{item}}…"}`), `budget` {limits, steps},
+`tokens_used`, `trajectory`, `bindings` {name: expr}, `return` expr.
+Expressions: JSON literals, `{$args}`, `{$result}`, `{$var}`, `{$get:[e,key]}`,
+`{$template}`, `{$agent:{…}}`, `{$call:[…]}`, `{$tokens_used}`, `{$trajectory}`,
+`{$sleep}`. `agent` runs a child session — with a `schema` the child must
+reply ONLY conforming JSON and the parsed, validated value is returned
+(finish gate: empty/non-JSON/invalid fails with `WorkflowError`); without,
+last assistant text. `opts`: `type_name` (absent/`"self"` = your agent;
+`role` aliases it), `workspace` (`inherit` default, `share`, `branch`, or a
+directory), `model` (`inherit` default, a tier from the run's `workflowTiers`,
+or `{id,providerID}`), `sessionID` (reuse across turns). `parallel` mode fans
+out concurrently (first failure interrupts siblings); `pipeline` runs items
+one at a time in order. `budget` limits {max_tokens?, max_agents?,
+max_seconds?|timeout?} breach with `BudgetExceeded` (tokens =
+input+output+reasoning, cache excluded). There is NO try/catch in specs: a
+step failure fails the workflow. Failures come back as `{status:"failed",
+error}` JSON — read `status`. Poll `teamwork_workflow_status` (`workflowId`)
+for background runs; records are process-local. Wrap fan-outs in `budget`
+steps — an unbounded workflow is an unbounded bill.
 
 **Workflow vs swarm — which to reach for:** prefer `teamwork_workflow_run`
 for a scripted, bounded job inside one call: fan-out/pipeline over children

@@ -2844,13 +2844,19 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
     const out = await runWorkflow(captured, {
       description: "happy",
-      script: [
-        'phase("main");',
-        'log("starting", 1);',
-        'const r = await agent("turn-happy do it", {type:"object", required:["n"], properties:{n:{type:"integer"}}});',
-        "const tu = await tokens_used();",
-        "return {n: r.n, total: tu.total_tokens};",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          { phase: ["main"] },
+          { log: ["starting", 1] },
+          {
+            bindings: {
+              r: { $agent: { prompt: "turn-happy do it", schema: { type: "object", required: ["n"], properties: { n: { type: "integer" } } } } },
+              tu: { $tokens_used: true },
+            },
+          },
+          { return: { n: { $get: [{ $var: "r" }, "n"] }, total: { $get: [{ $var: "tu" }, "total_tokens"] } } },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     // Fake get tokens: input 10 + output 5 + reasoning 2 = 17; cache 999/7 excluded.
@@ -2875,7 +2881,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const captured = wfSetup();
     const out = await runWorkflow(captured, {
       description: "empty-context",
-      script: 'return await agent("turn-empty", {type:"object"});',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "turn-empty", schema: { type: "object" } } }] }),
     });
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("WorkflowError");
@@ -2890,7 +2896,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       text.includes("turn-badjson") ? "definitely not json" : undefined;
     const out = await runWorkflow(captured, {
       description: "bad-json",
-      script: 'return await agent("turn-badjson", {type:"object"});',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "turn-badjson", schema: { type: "object" } } }] }),
     });
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("WorkflowError");
@@ -2902,7 +2908,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-violate") ? '{"x":1}' : undefined);
     const out = await runWorkflow(captured, {
       description: "violation",
-      script: 'return await agent("turn-violate", {type:"object", required:["n"]});',
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "turn-violate", schema: { type: "object", required: ["n"] } } }],
+      }),
     });
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("WorkflowError");
@@ -2949,23 +2957,21 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       const match = /CASE:([a-z0-9-]+)/.exec(text);
       return match === null ? undefined : replies.get(match[1] as string);
     };
-    const scriptCases = cases.map(([label, , schema]) => [label, schema]);
-    const out = await runWorkflow(captured, {
-      description: "validator",
-      script: [
-        `const cases = ${JSON.stringify(scriptCases)};`,
-        "const results = {};",
-        "for (const [label, schema] of cases) {",
-        '  try { await agent("CASE:" + label, schema); results[label] = "ok"; }',
-        "  catch (e) { results[label] = e.name; }",
-        "}",
-        "return results;",
-      ].join("\n"),
-    });
-    expect(out["status"]).toBe("completed");
-    const results = out["result"] as Record<string, string>;
-    for (const [label, , , expectedOk] of cases) {
-      expect(results[label]).toBe(expectedOk ? "ok" : "WorkflowError");
+    // One workflow per case: the finish gate fails the workflow (status
+    // failed / WorkflowError) exactly when the schema rejects the reply.
+    for (const [label, , schema, expectedOk] of cases) {
+      const out = await runWorkflow(captured, {
+        description: `validator-${label}`,
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: `CASE:${label}`, schema } }],
+        }),
+      });
+      if (expectedOk) {
+        expect(out["status"]).toBe("completed");
+      } else {
+        expect(out["status"]).toBe("failed");
+        expect(errorOf(out).name).toBe("WorkflowError");
+      }
     }
   });
 
@@ -2978,7 +2984,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const hit = await runWorkflow(captured, {
       description: "tier-hit",
       runId: handle.runId,
-      script: 'return await agent("tierhit", undefined, {model: "flash"});',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tierhit", opts: { model: "flash" } } }] }),
     });
     expect(hit["status"]).toBe("completed");
     expect(hit["result"]).toBe("plain-text-reply");
@@ -2988,7 +2994,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const missing = await runWorkflow(captured, {
       description: "tier-missing",
       runId: handle.runId,
-      script: 'return await agent("tiermissing", undefined, {model: "pro"});',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tiermissing", opts: { model: "pro" } } }] }),
     });
     expect(missing["status"]).toBe("failed");
     expect(errorOf(missing).message).toContain("pro");
@@ -2996,14 +3002,16 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const noRun = await runWorkflow(captured, {
       description: "tier-norun",
-      script: 'return await agent("tiernorun", undefined, {model: "flash"});',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "tiernorun", opts: { model: "flash" } } }] }),
     });
     expect(noRun["status"]).toBe("failed");
     expect(errorOf(noRun).message).toContain("requires runId");
 
     const refThrough = await runWorkflow(captured, {
       description: "tier-ref",
-      script: 'return await agent("tierref", undefined, {model: {id: "m1", providerID: "p1", variant: "high"}});',
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tierref", opts: { model: { id: "m1", providerID: "p1", variant: "high" } } } }],
+      }),
     });
     expect(refThrough["status"]).toBe("completed");
     const refCreates = hostCreateArgs(captured);
@@ -3015,7 +3023,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
     const inheritFail = await runWorkflow(
       captured,
-      { description: "inherit-fail", script: 'return await agent("noinherit");' },
+      { description: "inherit-fail", script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit" } }] }) },
       {},
     );
     expect(inheritFail["status"]).toBe("failed");
@@ -3023,7 +3031,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const twoArg = await runWorkflow(captured, {
       description: "two-arg",
-      script: 'return await agent("twoarg", {model: {id: "m9", providerID: "p9"}});',
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "twoarg", opts: { model: { id: "m9", providerID: "p9" } } } }],
+      }),
     });
     expect(twoArg["status"]).toBe("completed");
     expect(twoArg["result"]).toBe("twoarg-text");
@@ -3038,7 +3048,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
     const stringForm = await runWorkflow(captured, {
       description: "inherit-string",
-      script: 'return await agent("inheritstr");',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr" } }] }),
     });
     expect(stringForm["status"]).toBe("completed");
     let creates = hostCreateArgs(captured);
@@ -3052,7 +3062,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     ]);
     const contextForm = await runWorkflow(captured, {
       description: "inherit-context",
-      script: 'return await agent("inheritctx");',
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx" } }] }),
     });
     expect(contextForm["status"]).toBe("completed");
     creates = hostCreateArgs(captured);
@@ -3070,11 +3080,17 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     };
     const out = await runWorkflow(captured, {
       description: "reuse",
-      script: [
-        'const a = await agent("TURN1 first", {type:"object", required:["v"]}, {sessionID: "ses_fixedturn"});',
-        'const b = await agent("TURN2 second", {type:"object", required:["v"]}, {sessionID: "ses_fixedturn"});',
-        "return [a.v, b.v];",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+            },
+          },
+          { return: [{ $get: [{ $var: "a" }, "v"] }, { $get: [{ $var: "b" }, "v"] }] },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     expect(out["result"]).toEqual([1, 2]);
@@ -3090,56 +3106,82 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       if (text.includes("par-bad")) return "not json at all";
       if (text.includes("par-slow")) return '{"n":1}';
       if (text.includes("par-ok")) return '{"n":2}';
+      // Spec-form parallel-fail: item texts ride as "par=N" via $template.
+      if (text.includes("par=1")) return "not json at all";
+      if (text.includes("par=2")) return '{"n":1}';
       return undefined;
     };
     const okOut = await runWorkflow(captured, {
       description: "parallel-ok",
-      script:
-        'return await parallel(["a", "b"], async (x) => { const r = await agent("par-ok " + x, {type:"object", required:["n"]}); return [x, r.n]; });',
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["a", "b"],
+              prompt: { $template: "par-ok {{item}}" },
+              schema: { type: "object", required: ["n"] },
+            },
+          },
+        ],
+        result: { $result: true },
+      }),
     });
     expect(okOut["status"]).toBe("completed");
     expect(okOut["result"]).toEqual([
-      ["a", 2],
-      ["b", 2],
+      { n: 2 },
+      { n: 2 },
     ]);
 
-    captured.host.waitDelayForPrompt = (text) => (text.includes("par-slow") ? 500 : 0);
+    captured.host.waitDelayForPrompt = (text) => (text.includes("par=2") ? 500 : 0);
     const failOut = await runWorkflow(captured, {
       description: "parallel-fail",
-      script: [
-        "try {",
-        "  await parallel([1, 2], async (i) => {",
-        '    return i === 1 ? await agent("par-bad", {type:"object"}) : await agent("par-slow", {type:"object", required:["n"]});',
-        "  });",
-        '  return "no-throw";',
-        "} catch (e) { return {caught: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: [1, 2],
+              prompt: { $template: "par={{item}}" },
+              schema: { type: "object", required: ["n"] },
+            },
+          },
+        ],
+      }),
     });
-    expect(failOut["status"]).toBe("completed");
-    expect(failOut["result"]).toEqual({ caught: "WorkflowError" });
-    const slowSession = String(promptCallFor(captured, "par-slow")["sessionID"] ?? "");
+    expect(failOut["status"]).toBe("failed");
+    expect(errorOf(failOut).name).toBe("WorkflowError");
+    const slowSession = String(promptCallFor(captured, "par=2")["sessionID"] ?? "");
     expect(interruptedSessions(captured)).toContain(slowSession);
   });
 
-  test("pipeline: sequential items x sequential stages (run-workflow SKILL quote), single-stage form too", async () => {
+  test("pipeline (spec agentMany mode=pipeline): sequential items in order", async () => {
     const captured = wfSetup();
+    captured.host.assistantForPrompt = (_sid, text) => {
+      const match = /pipe=([ab])/.exec(text);
+      return match === null ? undefined : JSON.stringify({ v: match[1] });
+    };
     const out = await runWorkflow(captured, {
       description: "pipeline",
-      script: [
-        "const order = [];",
-        "const res = await pipeline([\"a\", \"b\"],",
-        '  async (x) => { order.push("s1:" + x); return x + "1"; },',
-        '  async (x) => { order.push("s2:" + x); return x + "2"; });',
-        'const single = await pipeline([1, 2], async (x) => x * 10);',
-        "return {res, order, single};",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: ["a", "b"],
+              prompt: { $template: "pipe={{item}}" },
+              schema: { type: "object", required: ["v"] },
+              mode: "pipeline",
+            },
+          },
+        ],
+      }),
     });
+    // The step value is the agentMany result (last-step default): items
+    // ran sequentially in order (prompt order proves sequencing).
     expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({
-      res: ["a12", "b12"],
-      order: ["s1:a", "s2:a1", "s1:b", "s2:b1"],
-      single: [10, 20],
-    });
+    expect(out["result"]).toEqual([{ v: "a" }, { v: "b" }]);
+    const pipePrompts = captured.host.calls
+      .filter((c) => c.api === "session" && c.method === "prompt" && String((c.arg as Record<string, unknown>)["text"] ?? "").includes("pipe="))
+      .map((c) => String((c.arg as Record<string, unknown>)["text"] ?? ""));
+    expect(pipePrompts).toEqual([expect.stringContaining("pipe=a"), expect.stringContaining("pipe=b")]);
   });
 
   test("with_budget: max_tokens breach after agent completion throws BudgetExceeded", async () => {
@@ -3147,19 +3189,31 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = () => '{"n":1}';
     const out = await runWorkflow(captured, {
       description: "budget-tokens",
-      script: [
-        "try {",
-        "  await with_budget(async () => {",
-        '    await agent("tok1", {type:"object"});',
-        '    await agent("tok2", {type:"object"});',
-        "  }, {max_tokens: 20});",
-        '  return "no-breach";',
-        "} catch (e) { const tu = await tokens_used(); return {name: e.name, total: tu.total_tokens}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            log: ["before-budget"],
+          },
+          {
+            budget: {
+              limits: { max_tokens: 20 },
+              steps: [
+                { agent: { prompt: "tok1", schema: { type: "object" } } },
+                { agent: { prompt: "tok2", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
     });
-    expect(out["status"]).toBe("completed");
-    // Each fake session snapshot is 17 (input10+output5+reasoning2); 34 > 20.
-    expect(out["result"]).toEqual({ name: "BudgetExceeded", total: 34 });
+    // Specs have no try/catch: a BudgetExceeded breach fails the workflow
+    // (status failed, error name preserved) — the JS-era "catch and
+    // return" shape is gone by design (see TIER3_DESIGN §7 note).
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    // Each fake session snapshot is 17 (input10+output5+reasoning2); both
+    // agents ran (34 > 20 breach checked at completion of the scope).
+    expect(hostCreateArgs(captured)).toHaveLength(2);
   });
 
   test("with_budget: max_agents breach is enforced before creating the excess agent", async () => {
@@ -3167,18 +3221,22 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = () => '{"n":1}';
     const out = await runWorkflow(captured, {
       description: "budget-agents",
-      script: [
-        "try {",
-        "  await with_budget(async () => {",
-        '    await agent("agt1", {type:"object"});',
-        '    await agent("agt2", {type:"object"});',
-        "  }, {max_agents: 1});",
-        '  return "no-breach";',
-        "} catch (e) { return {name: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                { agent: { prompt: "agt1", schema: { type: "object" } } },
+                { agent: { prompt: "agt2", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
     });
-    expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
     expect(hostCreateArgs(captured)).toHaveLength(1);
   });
 
@@ -3191,11 +3249,17 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     };
     const out = await runWorkflow(captured, {
       description: "schema-structural",
-      script: [
-        'const r = await agent("constobj", {const: {n: 1}});',
-        'const e = await agent("enumarr", {enum: [[1, 2], {k: "v"}]});',
-        "return [r, e];",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              r: { $agent: { prompt: "constobj", schema: { const: { n: 1 } } } },
+              e: { $agent: { prompt: "enumarr", schema: { enum: [[1, 2], { k: "v" }] } } },
+            },
+          },
+          { return: [{ $var: "r" }, { $var: "e" }] },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     expect(out["result"]).toEqual([{ n: 1 }, [1, 2]]);
@@ -3206,15 +3270,20 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = () => '{"n":1}';
     const out = await runWorkflow(captured, {
       description: "budget-reuse",
-      script: [
-        "try {",
-        "  return await with_budget(async () => {",
-        '    const a = await agent("create-one", {type:"object", required:["n"]});',
-        '    const b = await agent("reuse-one", {type:"object", required:["n"]}, {sessionID: "ses_fixedturn"});',
-        "    return [a.n, b.n];",
-        "  }, {max_agents: 1});",
-        "} catch (e) { return {name: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                { bindings: { a: { $agent: { prompt: "create-one", schema: { type: "object", required: ["n"] } } } } },
+                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_fixedturn" } } } } },
+              ],
+            },
+          },
+          { return: [{ $get: [{ $var: "a" }, "n"] }, { $get: [{ $var: "b" }, "n"] }] },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     expect(out["result"]).toEqual([1, 1]);
@@ -3226,17 +3295,27 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = () => '{"n":1}';
     const out = await runWorkflow(captured, {
       description: "budget-parallel-reserve",
-      script: [
-        "try {",
-        "  await with_budget(async () => {",
-        '    return await parallel([1, 2], async (i) => await agent("par-one " + i, {type:"object", required:["n"]}));',
-        "  }, {max_agents: 1});",
-        '  return "no-breach";',
-        "} catch (e) { return {name: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_agents: 1 },
+              steps: [
+                {
+                  agentMany: {
+                    items: [1, 2],
+                    prompt: { $template: "par-one {{item}}" },
+                    schema: { type: "object", required: ["n"] },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
     });
-    expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
     expect(hostCreateArgs(captured)).toHaveLength(1);
   });
 
@@ -3245,18 +3324,22 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.assistantForPrompt = () => '{"n":1}';
     const out = await runWorkflow(captured, {
       description: "budget-scope-cancel",
-      script: [
-        "try {",
-        "  await with_budget(async () => {",
-        "    await sleep(120);",
-        '    return await agent("late-work", {type:"object"});',
-        "  }, {max_seconds: 0.02});",
-        '  return "no-breach";',
-        "} catch (e) { return {name: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_seconds: 0.02 },
+              steps: [
+                { sleep: 120 },
+                { agent: { prompt: "late-work", schema: { type: "object" } } },
+              ],
+            },
+          },
+        ],
+      }),
     });
-    expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
     // Give the detached callback time to (incorrectly) create a session.
     await new Promise((resolveSleep) => setTimeout(resolveSleep, 300));
     expect(hostCreateArgs(captured)).toHaveLength(0);
@@ -3269,15 +3352,19 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.waitDelayForPrompt = (text) => (text.includes("secslow") ? 600 : 0);
     const out = await runWorkflow(captured, {
       description: "budget-seconds",
-      script: [
-        "try {",
-        '  await with_budget(async () => await agent("secslow", {type:"object"}), {max_seconds: 0.05});',
-        '  return "no-breach";',
-        "} catch (e) { return {name: e.name}; }",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_seconds: 0.05 },
+              steps: [{ agent: { prompt: "secslow", schema: { type: "object" } } }],
+            },
+          },
+        ],
+      }),
     });
-    expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({ name: "BudgetExceeded" });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
     const slowSession = String(promptCallFor(captured, "secslow")["sessionID"] ?? "");
     expect(interruptedSessions(captured)).toContain(slowSession);
   });
@@ -3288,11 +3375,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     captured.host.tokensOverride = { total: 1000, cache: { read: 400, write: 100 } };
     const out = await runWorkflow(captured, {
       description: "tokens-fallback",
-      script: [
-        'await agent("tokfb", {type:"object"});',
-        "const tu = await tokens_used();",
-        "return {total: tu.total_tokens, cache: tu.cache_read_tokens};",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          { agent: { prompt: "tokfb", schema: { type: "object" } } },
+          { bindings: { tu: { $tokens_used: true } } },
+          { return: { total: { $get: [{ $var: "tu" }, "total_tokens"] }, cache: { $get: [{ $var: "tu" }, "cache_read_tokens"] } } },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     expect(out["result"]).toEqual({ total: 500, cache: 0 });
@@ -3309,14 +3398,28 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     ]);
     const out = await runWorkflow(captured, {
       description: "trajectory",
-      script: [
-        "const all = await trajectory();",
-        "const last2 = await trajectory({last: 2});",
-        'const users = await trajectory({types: ["user"]});',
-        'const cmds = await trajectory({tools: ["run_command"]});',
-        'const pings = await trajectory({tools: ["teamwork_ping"]});',
-        "return {all: all.length, last2: last2.length, users: users.length, cmds: cmds.length, pings: pings.length};",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          {
+            bindings: {
+              all: { $trajectory: {} },
+              last2: { $trajectory: { last: 2 } },
+              users: { $trajectory: { types: ["user"] } },
+              cmds: { $trajectory: { tools: ["run_command"] } },
+              pings: { $trajectory: { tools: ["teamwork_ping"] } },
+            },
+          },
+          {
+            return: {
+              all: { $get: [{ $var: "all" }, "length"] },
+              last2: { $get: [{ $var: "last2" }, "length"] },
+              users: { $get: [{ $var: "users" }, "length"] },
+              cmds: { $get: [{ $var: "cmds" }, "length"] },
+              pings: { $get: [{ $var: "pings" }, "length"] },
+            },
+          },
+        ],
+      }),
     });
     expect(out["status"]).toBe("completed");
     expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
@@ -3326,7 +3429,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const captured = wfSetup();
     const viaRegistry = await runWorkflow(captured, {
       description: "call-registry",
-      script: 'return await call_tool("ping", {message: "wf"});',
+      script: JSON.stringify({ steps: [{ call: ["ping", { message: "wf" }] }] }),
     });
     expect(viaRegistry["status"]).toBe("completed");
     expect(viaRegistry["result"]).toBe("pong:wf");
@@ -3340,7 +3443,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     };
     const viaHost = await runWorkflow(
       captured,
-      { description: "call-host", script: 'return await call_tool("external_thing", {x: 1});' },
+      { description: "call-host", script: JSON.stringify({ steps: [{ call: ["external_thing", { x: 1 }] }] }) },
       hostCtx,
     );
     expect(viaHost["status"]).toBe("completed");
@@ -3357,7 +3460,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     };
     const viaFallback = await runWorkflow(
       captured,
-      { description: "call-fallback", script: 'return await call_tool("ping", {message: "fb"});' },
+      { description: "call-fallback", script: JSON.stringify({ steps: [{ call: ["ping", { message: "fb" }] }] }) },
       throwingCtx,
     );
     expect(viaFallback["status"]).toBe("completed");
@@ -3365,7 +3468,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const unknown = await runWorkflow(captured, {
       description: "call-unknown",
-      script: 'return await call_tool("nope_xyz", {});',
+      script: JSON.stringify({ steps: [{ call: ["nope_xyz", {}] }] }),
     });
     expect(unknown["status"]).toBe("failed");
     expect(errorOf(unknown).name).toBe("WorkflowError");
@@ -3375,7 +3478,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
   test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {
     const captured = wfSetup();
     const scriptFile = join(projectDir, "wf-script-test.js");
-    writeFileSync(scriptFile, 'return {from: "file"};\n', "utf8");
+    writeFileSync(scriptFile, `${JSON.stringify({ steps: [{ return: { from: "file" } }] })}\n`, "utf8");
     const fromFile = await runWorkflow(captured, { description: "from-file", scriptPath: "wf-script-test.js" });
     expect(fromFile["status"]).toBe("completed");
     expect(fromFile["result"]).toEqual({ from: "file" });
@@ -3395,7 +3498,25 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const captured = wfSetup();
     const out = await runWorkflow(captured, { description: "syntax", script: "const = 1;" });
     expect(out["status"]).toBe("failed");
-    expect(errorOf(out).name).toBe("SyntaxError");
+    expect(errorOf(out).name).toBe("WorkflowError");
+    expect(errorOf(out).message).toContain("not a declarative JSON spec");
+  });
+
+  test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    const unknown = await runWorkflow(captured, {
+      description: "spec-unknown",
+      script: JSON.stringify({ steps: [{ frobnicate: 1 }] }),
+    });
+    expect(unknown["status"]).toBe("failed");
+    expect(errorOf(unknown).message).toContain("unknown step kind");
+    const badBind = await runWorkflow(captured, {
+      description: "spec-badbind",
+      script: JSON.stringify({ steps: [{ bindings: { "not-valid!": 1 } }] }),
+    });
+    expect(badBind["status"]).toBe("failed");
+    expect(errorOf(badBind).message).toContain("invalid name");
   });
 
   test("background: waitMsBeforeAsync returns running, workflow continues to completion via workflow_status", async () => {
@@ -3404,11 +3525,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const first = await runWorkflow(captured, {
       description: "background",
       waitMsBeforeAsync: 10,
-      script: [
-        'const r = await agent("bgturn", {type:"object", required:["n"]});',
-        "await sleep(80);",
-        "return {done: true, n: r.n};",
-      ].join("\n"),
+      script: JSON.stringify({
+        steps: [
+          { bindings: { r: { $agent: { prompt: "bgturn", schema: { type: "object", required: ["n"] } } } } },
+          { sleep: 80 },
+          { return: { done: true, n: { $get: [{ $var: "r" }, "n"] } } },
+        ],
+      }),
     });
     expect(first["status"]).toBe("running");
     const workflowId = String(first["workflowId"] ?? "");
@@ -3448,7 +3571,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       deniedSetup.host.assistantForPrompt = () => '{"ok":true}';
       const denied = await runWorkflow(deniedSetup, {
         description: "share-no-run",
-        script: 'return await agent("shareme", {type:"object"}, {workspace: "share"});',
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } }],
+        }),
       });
       expect(denied["status"]).toBe("failed");
       expect(errorOf(denied).message).toContain("requires runId");
@@ -3459,7 +3584,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       const out = await runWorkflow(captured, {
         description: "share",
         runId: handle.runId,
-        script: 'return await agent("shareme", {type:"object"}, {workspace: "share"});',
+        script: JSON.stringify({
+          steps: [{ agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } }],
+        }),
       });
       expect(out["status"]).toBe("completed");
       const members = listMembers(handle.runDir);

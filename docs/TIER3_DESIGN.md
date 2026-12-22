@@ -395,15 +395,16 @@ New tools (all `teamwork_` namespace, `codemode:false`, ERROR-content posture):
 | `workflow_run{script, description, args?, waitMsBeforeAsync?}` (3D2) | §3.4b below. |
 | `finish{value}` | **Not** a registered tool — the finish gate is schema validation of the child reply (§3.4b). |
 
-(3D2) `workflow_run` executes a **JavaScript** script string in the plugin
-process with injected primitives (the coordinator model authors the script;
-no Python, no host `run_workflow`): `log, phase, agent,
-parallel, pipeline, tokens_used, with_budget, trajectory, call_tool`.
-**Trust boundary**: a workflow script is **executable code**, not an
-inert tool argument — the plugin evaluates it with `new Function` in its
-own process (src/plugin/index.ts), so callers must trust script contents
-exactly as they would trust shell commands. Never pass untrusted or
-model-invented-without-review scripts to `workflow_run`.
+(3D2) `workflow_run` executes a **declarative JSON spec** (data, walked by a
+fixed interpreter in src/plugin/index.ts — no dynamic code execution by
+default; Sonar S1523): steps `log, phase, sleep, call, agent, agentMany,
+budget, tokens_used, trajectory, bindings, return` with expressions
+`$args/$result/$var/$get/$template/$agent/$call/$tokens_used/$trajectory/$sleep`.
+**Trust boundary**: by default a spec is inert data. JS code evaluation
+exists only behind an explicit opt-in (`allowCode:true` **and** host env
+`TEAMWORK_WORKFLOW_CODE=1`, `node:vm` sandbox); when enabled, script contents
+are executable code and must be trusted exactly like shell commands. Never
+enable code mode for untrusted or model-invented-without-review scripts.
 
 - `agent(prompt, schema, opts{role,type_name,workspace,model})` →
   `session.create({agent: type_name==="self" ? callCtx.agent : type_name,
@@ -636,3 +637,14 @@ pre-integration failures (see the 3E-B report).
 Risk disposition updates: **R1 resolved** (background continuation proven,
 scenario4); **R4** fork stays context-injection fallback; **R6** tiers are
 operator-declared via CLI `tiers`/`setWorkflowTier` (3E-B CLI landed here).
+
+**Post-merge divergence (Sonar S1523):** `workflow_run` scripts are now
+**declarative JSON specs** interpreted by fixed TypeScript (steps/exprs in
+§3.4 as amended) — no `Function`/`vm` evaluation by default. JS evaluation
+survives only behind `allowCode:true` + host env `TEAMWORK_WORKFLOW_CODE=1`.
+Consequences vs the original §3.4b design: no try/catch (a failed step fails
+the workflow; budget breaches surface as workflow failure, not catchable
+values), no arbitrary computation (bindings/exprs only), `agentMany` replaces
+`parallel/pipeline` callbacks (per-item text via `$template {{item}}`).
+
+## 208/#234 stay landed-delivered with this documented divergence
