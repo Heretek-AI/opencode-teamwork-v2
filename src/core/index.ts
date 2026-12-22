@@ -95,6 +95,20 @@ export const MAX_PLAN_BYTES = 64 * 1024;
 export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
 export const MAX_GOAL_BYTES = 64 * 1024;
 
+/**
+ * Member-registry ceilings (#410), same fail-closed style as the #153
+ * payload caps above: every other persisted payload is byte-capped, so
+ * `members.json` fields are too — they are re-parsed on hot paths
+ * (wake derivation, status) for the run's whole lifetime. String caps
+ * are INCLUSIVE maxima on UTF-8 byte length; name patterns carry their
+ * own length bounds (32 chars, the MEMBER_PATTERN precedent).
+ */
+export const MAX_REGISTRY_STRING_BYTES = 1024;
+export const MAX_CHANNEL_TOPIC_BYTES = 1024;
+export const MAX_MEMBER_CHANNELS = 64;
+export const MAX_REGISTRY_MEMBERS = 1024;
+export const MAX_REGISTRY_CHANNELS = 256;
+
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && ID_PATTERN.test(id);
 }
@@ -1542,7 +1556,7 @@ export interface WakesMemberOptions {
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
 export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 function normalizeMemberName(raw: string): string {
   return raw.trim().replace(/^@/, "");
@@ -3145,7 +3159,7 @@ export interface CreateChannelInput {
   creator?: string;
 }
 
-const ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
+const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
 const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
@@ -3242,6 +3256,14 @@ function requireRegistryString(raw: unknown, what: string): string {
   if (typeof raw !== "string" || raw.trim() === "") {
     return failInvalidMember(`${what} must be a non-empty string`);
   }
+  // #410: registry strings persist in members.json and are re-parsed on
+  // hot paths — cap them like every other persisted payload.
+  const bytes = byteLength(raw);
+  if (bytes > MAX_REGISTRY_STRING_BYTES) {
+    return failInvalidMember(
+      `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`,
+    );
+  }
   return raw;
 }
 
@@ -3299,6 +3321,9 @@ function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
 
 function parseChannelList(raw: unknown, what: string): string[] {
   if (!Array.isArray(raw)) return failInvalidMember(`${what} must be an array of channel names`);
+  if (raw.length > MAX_MEMBER_CHANNELS) {
+    return failInvalidMember(`${what} must contain at most ${MAX_MEMBER_CHANNELS} channels (got ${raw.length})`);
+  }
   const out: string[] = [];
   for (const entry of raw) {
     const name = requireRegistryChannelName(entry, what);
@@ -3385,6 +3410,12 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(raw["name"], `${what}.name`);
   if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  const topicBytes = byteLength(raw["topic"]);
+  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+    return failInvalidMember(
+      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+    );
+  }
   const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
   if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
   return { name, topic: raw["topic"], creator, archived: raw["archived"] };
@@ -3397,6 +3428,16 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   }
   if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
   if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  if (raw["members"].length > MAX_REGISTRY_MEMBERS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_MEMBERS} members in ${path} (got ${raw["members"].length})`,
+    );
+  }
+  if (raw["channels"].length > MAX_REGISTRY_CHANNELS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_CHANNELS} channels in ${path} (got ${raw["channels"].length})`,
+    );
+  }
   const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
   const seenMembers = new Set<string>();
   for (const member of members) {
@@ -3624,6 +3665,9 @@ export function addMember(
     ) {
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
+    if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_MEMBERS} members`);
+    }
     const record: MemberRecord = {
       name: validated.name,
       role: validated.role,
@@ -3830,6 +3874,12 @@ export function createChannel(
   const name = requireRegistryChannelName(input.name, "channel name");
   const topic = input.topic === undefined ? "" : (() => {
     if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    const topicBytes = byteLength(input.topic);
+    if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+      return failInvalidMember(
+        `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+      );
+    }
     return input.topic;
   })();
   const creator =
@@ -3837,6 +3887,9 @@ export function createChannel(
   return mutateMembers(dir, (registry) => {
     if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
       return failInvalidMember(`channel already exists: ${name}`);
+    }
+    if (registry.channels.length >= MAX_REGISTRY_CHANNELS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_CHANNELS} channels`);
     }
     const record: ChannelRecord = { name, topic, creator, archived: false };
     registry.channels.push(record);
@@ -3882,6 +3935,11 @@ export function subscribeMember(
       if (record.archived) return failInvalidMember(`channel is archived: ${channelName}`);
     }
     if (member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    if (member.channels.length >= MAX_MEMBER_CHANNELS) {
+      return failInvalidMember(
+        `member ${member.name} already subscribes to the maximum of ${MAX_MEMBER_CHANNELS} channels`,
+      );
+    }
     member.channels.push(channelName);
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };

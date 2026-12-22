@@ -1701,6 +1701,145 @@ describe("readBoard never split-brains from loadRun (#434/#323)", () => {
   });
 });
 
+describe("members.json registry string/count caps (#410)", () => {
+  test("addMember refuses unbounded role, channels list, model refs, and session strings; at-cap values pass", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", role: `r${"x".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () =>
+        addMember(
+          run.runDir,
+          { name: "w1", channels: Array.from({ length: 5_000 }, (_, i) => `c${i}`) },
+          { dataDir: xdg },
+        ),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m".repeat(70_000), providerID: "p" } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m", providerID: "p".repeat(70_000) } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", sessionID: "s".repeat(70_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    // Boundary: role at the 32-char pattern bound and a 1024-byte model id pass.
+    const ok = addMember(
+      run.runDir,
+      { name: "w1", role: `r${"x".repeat(31)}`, model: { id: "m".repeat(1024), providerID: "p" } },
+      { dataDir: xdg },
+    );
+    expect(ok.role).toHaveLength(32);
+    expect(ok.model?.id).toHaveLength(1024);
+  });
+
+  test("createChannel refuses overlong names and topics; at-cap topic passes", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(32)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: "ops", topic: "t".repeat(5_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    const ok = createChannel(run.runDir, { name: "ops", topic: "t".repeat(1024) }, { dataDir: xdg });
+    expect(ok.topic).toHaveLength(1024);
+    const longName = createChannel(run.runDir, { name: `c${"a".repeat(31)}` }, { dataDir: xdg });
+    expect(longName.name).toHaveLength(32);
+  });
+
+  test("stored members.json over caps fails closed on load (strings, channels list, member/channel counts)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const base = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const baseMembers = base["members"] as Array<Record<string, unknown>>;
+    const writeRegistry = (mutate: (doc: Record<string, unknown>) => void) => {
+      const doc = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+      mutate(doc);
+      writeFileSync(membersPath, JSON.stringify(doc));
+    };
+
+    // 70k role in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["role"] = "r".repeat(70_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 5000-entry channels list in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["channels"] = Array.from({ length: 5_000 }, (_, i) => `c${i}`);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Overlong channel topic in storage.
+    writeRegistry((doc) => {
+      (doc["channels"] as Array<Record<string, unknown>>)[0]!["topic"] = "t".repeat(5_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 1025 members in storage (over the count cap).
+    writeRegistry((doc) => {
+      const template = baseMembers[1] as Record<string, unknown>;
+      const many: Array<Record<string, unknown>> = [baseMembers[0] as Record<string, unknown>];
+      for (let i = 0; i < 1024; i += 1) many.push({ ...template, name: `m${i}` });
+      doc["members"] = many;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 257 registry channels in storage (over the count cap).
+    writeRegistry((doc) => {
+      const channels: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < 257; i += 1) {
+        channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+      }
+      doc["channels"] = channels;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Restored base registry loads clean again.
+    writeFileSync(membersPath, JSON.stringify(base));
+    expect(loadMembers(run.runDir, { dataDir: xdg }).members.map((m) => m.name)).toEqual(["coordinator", "w1"]);
+  });
+
+  test("write paths cannot grow a registry past the caps (createChannel/addMember/subscribeMember)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const doc = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const channels: Array<Record<string, unknown>> = [
+      { name: "main", topic: "", creator: "coordinator", archived: false },
+    ];
+    for (let i = 0; i < 255; i += 1) {
+      channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+    }
+    doc["channels"] = channels;
+    const members = doc["members"] as Array<Record<string, unknown>>;
+    members[1]!["channels"] = channels.slice(1, 65).map((c) => c["name"] as string);
+    writeFileSync(membersPath, JSON.stringify(doc));
+
+    // Registry already holds 256 channels: the next createChannel refuses.
+    expectCode(() => createChannel(run.runDir, { name: "overflow" }, { dataDir: xdg }), "invalid_member");
+    // Member already subscribed to 64 channels: the next subscribe refuses.
+    expectCode(() => subscribeMember(run.runDir, "w1", "c100", { dataDir: xdg }), "invalid_member");
+  });
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();
