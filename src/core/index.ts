@@ -89,10 +89,12 @@ export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 /**
  * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
  * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
- * <64KB, exactly as before); the other three are INCLUSIVE maxima on UTF-8
- * byte length (board `text`, `run_create` goal) or compact serialized bytes
- * (plan), so exactly-at-cap is accepted and cap+1 is refused. Core
- * enforcement is the invariant; plugin/CLI schemas only mirror them.
+ * <64KB) and measures the WRITTEN pretty serialization in both
+ * validateView and writeView (#423); the other three are INCLUSIVE maxima
+ * on UTF-8 byte length (board `text`, `run_create` goal) or compact
+ * serialized bytes (plan), so exactly-at-cap is accepted and cap+1 is
+ * refused. Core enforcement is the invariant; plugin/CLI schemas only
+ * mirror them.
  */
 export const VIEW_MAX_BYTES = 64 * 1024;
 export const MAX_PLAN_BYTES = 64 * 1024;
@@ -2499,6 +2501,12 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   const addChannel = (channel: string): void => {
     if (!channels.includes(channel)) channels.push(channel);
   };
+  // #415: a present non-array mentions (number/object/string/null from a
+  // JS caller) fails closed with a coded RunError — never a raw TypeError
+  // from iterating it, and a string must not persist per-character.
+  if (input.mentions !== undefined && !Array.isArray(input.mentions)) {
+    fail("invalid_board_message", `mentions must be an array of member names: ${boundedEcho(input.mentions)}`);
+  }
   for (const raw of input.mentions ?? []) {
     if (typeof raw === "string" && raw.trim().startsWith("@#")) {
       addChannel(requireChannelName(raw, "mention channel"));
@@ -2532,7 +2540,9 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
       `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
     );
   }
-  const kind = input.kind ?? "message";
+  // #415: only an ABSENT kind defaults; null/non-string kinds fail closed
+  // like channel:null already did, instead of silently posting "message".
+  const kind = input.kind === undefined ? "message" : input.kind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }
@@ -4059,9 +4069,24 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
   return requireNonNegativeInt(raw, what);
 }
 
+/** C0 controls + DEL: never valid inside a persisted registry string (#412). */
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 function requireRegistryString(raw: unknown, what: string): string {
   if (typeof raw !== "string" || raw.trim() === "") {
     return failInvalidMember(`${what} must be a non-empty string`);
+  }
+  // #412: CR/LF/control characters would forge lines in line-oriented
+  // renderings (swarm_status) and leak into host session calls — refused
+  // here so every registry string (model refs included) is single-line.
+  if (hasControlChars(raw)) {
+    return failInvalidMember(`${what} must not contain control characters: ${boundedEcho(raw)}`);
   }
   // #410: registry strings persist in members.json and are re-parsed on
   // hot paths — cap them like every other persisted payload.
@@ -5715,7 +5740,6 @@ export interface ViewPhase {
   label: string;
   index: number;
   total: number;
-  [key: string]: unknown;
 }
 
 export interface ViewThread {
@@ -5737,8 +5761,7 @@ export interface ViewArtifact {
   goal: string;
   running_summary: string;
   threads: ViewThread[];
-  reel: { frames: unknown[]; [key: string]: unknown };
-  [key: string]: unknown;
+  reel: { frames: Array<string | Record<string, unknown>> };
 }
 
 /** Alias matching the §8 artifact name. */
@@ -5747,7 +5770,6 @@ export type View = ViewArtifact;
 export interface PlanGoal {
   title: string;
   line: string;
-  [key: string]: unknown;
 }
 
 export type PlanThreadTasks = string | string[] | Record<string, string>;
@@ -5757,14 +5779,12 @@ export interface PlanThread {
   title: string;
   goal: string;
   tasks: PlanThreadTasks;
-  [key: string]: unknown;
 }
 
 export interface Plan {
   goal: PlanGoal;
   tasks: Record<string, string>;
   threads: PlanThread[];
-  [key: string]: unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -5778,6 +5798,25 @@ function hasKey(record: Record<string, unknown>, key: string): boolean {
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
   for (const key of keys) {
     if (!hasKey(record, key)) fail(code, `${what} is missing required key "${key}"`);
+  }
+}
+
+/**
+ * Closed-shape gate (#421): the §8-enumerated objects (view top/phase/reel,
+ * plan top/goal/thread) must carry EXACTLY their enumerated keys — unknown
+ * keys fail closed instead of persisting verbatim. Free-form descriptive
+ * interiors with no §8 enumeration (view list items, view threads, reel
+ * frame objects) stay open but type-checked by their validators.
+ */
+function requireExactKeys(
+  code: RunErrorCode,
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  what: string,
+): void {
+  requireKeys(code, record, keys, what);
+  for (const key of Object.keys(record).sort()) {
+    if (!keys.includes(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
   }
 }
 
@@ -5870,7 +5909,9 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
  * non-object, BigInt, circular, and getter-throwing inputs fail closed with
  * the artifact's RunError code instead of a raw TypeError. `exclusiveMax`
  * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
- * inclusive {@link MAX_PLAN_BYTES} maximum.
+ * inclusive {@link MAX_PLAN_BYTES} maximum. `pretty` measures the WRITTEN
+ * (2-space + trailing newline) serialization so validator acceptance
+ * predicts write acceptance (#423).
  */
 function serializeJsonWithinLimit(
   value: unknown,
@@ -5878,11 +5919,12 @@ function serializeJsonWithinLimit(
   what: string,
   maxBytes: number,
   exclusiveMax: boolean,
+  pretty = false,
 ): void {
   assertJsonValue(value, code, what);
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    serialized = pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
   } catch (error) {
     fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
@@ -5892,14 +5934,16 @@ function serializeJsonWithinLimit(
     fail(
       code,
       exclusiveMax
-        ? `${what} must be <64KB (serialized ${bytes} bytes)`
+        ? `${what} must be <64KB (written ${bytes} bytes)`
         : `${what} must be at most ${maxBytes} bytes (serialized ${bytes} bytes)`,
     );
   }
 }
 
 function serializeViewWithinLimit(view: unknown): void {
-  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true);
+  // #423: the view cap measures the written pretty form (same bytes
+  // writeView re-checks), so validateView acceptance is writable.
+  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true, true);
 }
 
 /** Pretty-write serialization for a validated artifact; never leaks a raw throw (#162). */
@@ -5936,7 +5980,7 @@ function validateViewScalars(view: Record<string, unknown>): void {
 function validateViewPhase(view: Record<string, unknown>): void {
   const phase = view["phase"];
   if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
-  requireKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
+  requireExactKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
   requireString("invalid_view", phase["label"], "view.phase.label");
   const phaseIndex = phase["index"];
   const phaseTotal = phase["total"];
@@ -5994,8 +6038,14 @@ function validateViewThreads(view: Record<string, unknown>): void {
  * in the view (phase, reel frames, nested extras — not only list/thread
  * items) must match `^[a-z0-9-]{1,40}$`. Runs after the strict JSON gate, so
  * the document is acyclic; the walk is iterative regardless.
+ *
+ * Uniqueness (#422, residual of #164): ids key downstream state in ONE
+ * namespace across attention/workstreams/milestones/risks/threads/reel
+ * frames, so any duplicate `id` anywhere in the view fails closed instead
+ * of shadowing another entry (threads were already checked above).
  */
 function validateViewAllIds(view: Record<string, unknown>): void {
+  const seenIds = new Set<string>();
   const stack: unknown[] = [view];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -6004,7 +6054,11 @@ function validateViewAllIds(view: Record<string, unknown>): void {
       continue;
     }
     if (!isRecord(current)) continue;
-    if (hasKey(current, "id")) requireId("invalid_view", current["id"], "view id");
+    if (hasKey(current, "id")) {
+      const id = requireId("invalid_view", current["id"], "view id");
+      if (seenIds.has(id)) fail("invalid_view", `view contains duplicate id "${id}"`);
+      seenIds.add(id);
+    }
     for (const entryValue of Object.values(current)) stack.push(entryValue);
   }
 }
@@ -6012,23 +6066,32 @@ function validateViewAllIds(view: Record<string, unknown>): void {
 function validateViewReel(view: Record<string, unknown>): void {
   const reel = view["reel"];
   if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
-  requireKeys("invalid_view", reel, ["frames"], "view.reel");
+  requireExactKeys("invalid_view", reel, ["frames"], "view.reel");
   const frames = reel["frames"];
   if (!Array.isArray(frames) || frames.length < 2 || frames.length > 24) {
     fail("invalid_view", "view.reel.frames must contain 2-24 entries");
   }
+  // #421: frames are descriptive entries — strings or objects (both are
+  // shipped fixture styles). Scalars/null/arrays are not frames.
+  for (const frame of frames) {
+    if (typeof frame !== "string" && !isRecord(frame)) {
+      fail("invalid_view", "view.reel.frames entries must be strings or objects");
+    }
+  }
 }
 
 /**
- * Validate a §8 narrator view: required keys, types, `threads[1-6]`,
- * `reel.frames[2-24]`, enums (`state`/`kind`/`severity`) wherever present on
- * nested items, the §8 id regex wherever an `id` appears, and <64KB serialized.
+ * Validate a §8 narrator view: exact enumerated keys (top/phase/reel are
+ * closed shapes, #421), types, `threads[1-6]`, `reel.frames[2-24]`
+ * (string/object entries), enums (`state`/`kind`/`severity`) wherever
+ * present on nested items, the §8 id regex + global uniqueness wherever
+ * an `id` appears (#422), and <64KB written serialized.
  * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
  */
 export function validateView(view: unknown): ViewArtifact {
   serializeViewWithinLimit(view);
   if (!isRecord(view)) fail("invalid_view", "view must be an object");
-  requireKeys(
+  requireExactKeys(
     "invalid_view",
     view,
     [
@@ -6054,7 +6117,7 @@ export function validateView(view: unknown): ViewArtifact {
   validateViewThreads(view);
   validateViewReel(view);
   validateViewAllIds(view);
-  return view as ViewArtifact;
+  return view as unknown as ViewArtifact;
 }
 
 /**
@@ -6148,6 +6211,18 @@ function wordCount(text: string): number {
   return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
 }
 
+/**
+ * Plan task keys are member names by contract (§8 `tasks{member:task}`):
+ * the same MEMBER_PATTERN rule enforced for every other new member name
+ * (#419) — traversal-like, control-char, oversized, or otherwise
+ * non-conforming keys fail closed instead of persisting verbatim.
+ */
+function requirePlanTaskMemberKey(member: string, what: string): void {
+  if (!MEMBER_PATTERN.test(member)) {
+    fail("invalid_plan", `${what} key is not a valid member name: ${boundedEcho(member)}`);
+  }
+}
+
 function validatePlanThreadTasks(value: unknown, what: string): void {
   if (typeof value === "string") {
     if (value.trim() === "") fail("invalid_plan", `${what} must be a non-empty string`);
@@ -6164,16 +6239,14 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
   }
   if (isRecord(value)) {
     const entries = Object.entries(value);
-    if (
-      entries.length === 0 ||
-      entries.some(
-        ([member, task]) => member.trim() === "" || typeof task !== "string" || task.trim() === "",
-      )
-    ) {
-      fail(
-        "invalid_plan",
-        `${what} must be a non-empty member->task object with non-empty string values`,
-      );
+    if (entries.length === 0) {
+      fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+    }
+    for (const [member, task] of entries) {
+      requirePlanTaskMemberKey(member, what);
+      if (typeof task !== "string" || task.trim() === "") {
+        fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+      }
     }
     return;
   }
@@ -6197,11 +6270,11 @@ export function validatePlan(plan: unknown): Plan {
   // invalid_plan instead of a raw TypeError from the write path.
   serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
-  requireKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
+  requireExactKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
   const goal = plan["goal"];
   if (!isRecord(goal)) fail("invalid_plan", "plan.goal must be an object");
-  requireKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
+  requireExactKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
   const title = requireString("invalid_plan", goal["title"], "plan.goal.title", true);
   const titleWords = wordCount(title);
   if (titleWords < 4 || titleWords > 8) {
@@ -6219,7 +6292,8 @@ export function validatePlan(plan: unknown): Plan {
     fail("invalid_plan", "plan.tasks must be a non-empty member->task object");
   }
   for (const [member, task] of taskEntries) {
-    if (member.trim() === "" || typeof task !== "string" || task.trim() === "") {
+    requirePlanTaskMemberKey(member, "plan.tasks");
+    if (typeof task !== "string" || task.trim() === "") {
       fail(
         "invalid_plan",
         `plan.tasks["${boundedEcho(member)}"] must be a non-empty string`,
@@ -6234,7 +6308,7 @@ export function validatePlan(plan: unknown): Plan {
   const seenThreadIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_plan", "plan.threads items must be objects");
-    requireKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
+    requireExactKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
     const threadId = requireId("invalid_plan", thread["id"], "plan thread id");
     // #164: thread ids key downstream state, so they must be unique.
     if (seenThreadIds.has(threadId)) {
@@ -6246,7 +6320,7 @@ export function validatePlan(plan: unknown): Plan {
     validatePlanThreadTasks(thread["tasks"], "plan thread tasks");
   }
 
-  return plan as Plan;
+  return plan as unknown as Plan;
 }
 
 /** Options for {@link writePlan}: store options plus an optional compare-and-swap expectation (#305). */

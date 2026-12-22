@@ -445,6 +445,17 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(echoed.content).toEqual([{ type: "text", text: "pong:hi" }]);
   });
 
+  test("#402 ping message is capped in schema and runtime; oversized echoes are refused, not amplified", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const ping = toolByName(tools, "ping");
+    expect(ping.input.properties["message"]?.maxLength).toBe(1024);
+    const atCap = await ping.execute({ message: "x".repeat(1024) });
+    expect(atCap.content[0]?.text).toHaveLength(1029);
+    expectError(await ping.execute({ message: "x".repeat(1025) }));
+    expectError(await ping.execute({ message: "x".repeat(200_000) }));
+  });
+
   test("ping rejects invalid message type and unknown fields with ERROR content", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
@@ -593,6 +604,37 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expectError(await wait({ runId, member: "@", sinceSeq: 0 }));
     // New uppercase authors are rejected by core strict naming (#251).
     expectError(await post({ runId, from: "Alice", text: "hi" }, { agent: "worker" }));
+  });
+
+  test("#417 board_read/board_wait enforce the member pattern at runtime, not only in the host schema", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({}),
+    ) as { runId: string };
+    const runId = created.runId;
+    await toolByName(tools, "board_post").execute(
+      { runId, from: "coordinator", text: "@all hello team" },
+      { agent: "coordinator" },
+    );
+    const wait = toolByName(tools, "board_wait").execute;
+    const read = toolByName(tools, "board_read").execute;
+    for (const bad of ["@all", "all", "../evil", "a b", "Alice", "@@ALICE!!!", "alice\u0000x", "a".repeat(33)]) {
+      expectError(await wait({ runId, member: bad, sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }));
+      expectError(await read({ runId, member: bad }));
+    }
+    // Pattern-valid identities still work, including the coordinator
+    // standing identity (a real member that legitimately waits/reads).
+    const aliceWait = parseJsonText(
+      await wait({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }),
+    ) as { outcome: string };
+    expect(aliceWait.outcome).toBe("wake");
+    const coordWait = parseJsonText(
+      await wait({ runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 }, { agent: "coordinator" }),
+    ) as { outcome: string };
+    expect(coordWait.outcome).toBe("timeout");
+    const coordRead = extractMessages(parseJsonText(await read({ runId, member: "coordinator" })));
+    expect(coordRead[0]?.["wakes"]).toBe(false);
   });
 
   test("view_write and plan_write delegate §8 validation to core and succeed on valid shapes", async () => {
@@ -3557,6 +3599,32 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
   });
 
+  test("#428 swarm_add fork: present-but-empty sessionID/fromMember ERROR instead of silently forking the caller; omitted fields still fall back", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue428-fork-empty" });
+    captured.host.contexts.set("ses_3d1_coord_root", [{ role: "user", content: "CALLERCTX" }]);
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    for (const fork of [
+      { sessionID: "" },
+      { sessionID: "   " },
+      { fromMember: "" },
+      { fromMember: "  " },
+      { sessionID: "", fromMember: "" },
+    ]) {
+      const err = expectError(
+        await add({ runId: handle.runId, name: "emptyfork", brief: "x", fork }, coordCtx),
+      );
+      expect(err).toContain("fork");
+      expect(err).toContain("empty");
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "emptyfork")).toThrow();
+    // Omitted-only fallback (documented) is preserved: fork:{} forks the caller.
+    const [child] = await addViaTool(captured, handle.runId, { name: "omitfork", brief: "x", fork: {} });
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("CALLERCTX");
+  });
+
   test("swarm_add fork tail is capped at 32,768 UTF-8 bytes, whole characters only", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-fork-bytes" });
@@ -4420,6 +4488,38 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(opsWait.messages.map((m) => m["channel"])).toEqual(["ops"]);
   });
 
+  test("#427 swarm_channel: mistyped fields present for any op ERROR up front (list/create/archive/subscribe)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue427-channel-fields" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    // list never reads name/topic/member — mistyped present fields still ERROR.
+    expectError(await channel({ runId: handle.runId, op: "list", name: 123, topic: {}, member: [] }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", name: "Bad Name" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", member: "Bad Member" }, coordCtx));
+    // create never reads member — a mistyped member is refused and creates nothing.
+    expectError(await channel({ runId: handle.runId, op: "create", name: "chan-a", member: 777 }, coordCtx));
+    const afterBadCreate = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string }>;
+    };
+    expect(afterBadCreate.channels.map((c) => c.name)).not.toContain("chan-a");
+    // Valid create, then archive with a mistyped topic is refused and archives nothing.
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "chan-a" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "archive", name: "chan-a", topic: 123 }, coordCtx));
+    const afterBadArchive = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string; archived: boolean }>;
+    };
+    expect(afterBadArchive.channels.find((c) => c.name === "chan-a")?.archived).toBe(false);
+    // subscribe never reads topic — mistyped topic is refused.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    void alpha;
+    expectError(
+      await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha", topic: {} }, coordCtx),
+    );
+    // Correctly-typed fields for the op still work.
+    parseJsonText(await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha" }, coordCtx));
+    parseJsonText(await channel({ runId: handle.runId, op: "archive", name: "chan-a" }, coordCtx));
+  });
+
   test("#322 bound members and swarm-role agents cannot spawn via swarm_add/workflow_run tool bodies", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue322-spawn-gate" });
@@ -4535,6 +4635,80 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+  });
+
+  test("#429 swarm_add workspace schema admits both the bare mode string and the {mode} object the runtime accepts", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue429-workspace-schema" });
+    const workspaceProp = toolByName(captured.tools, "swarm_add").input.properties["workspace"] as Record<
+      string,
+      unknown
+    >;
+    const anyOf = workspaceProp["anyOf"] as Array<Record<string, unknown>>;
+    expect(Array.isArray(anyOf)).toBe(true);
+    expect(anyOf).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "string", enum: ["inherit", "share", "branch"] }),
+        expect.objectContaining({ type: "object", additionalProperties: false }),
+      ]),
+    );
+    // Both documented forms actually work at runtime (#429 inverse divergence).
+    const [bare] = await addViaTool(captured, handle.runId, { name: "barews", brief: "bare", workspace: "inherit" });
+    expect(bare?.["workspaceMode"]).toBe("inherit");
+    const [obj] = await addViaTool(captured, handle.runId, { name: "objws", brief: "obj", workspace: { mode: "inherit" } });
+    expect(obj?.["workspaceMode"]).toBe("inherit");
+  });
+
+  test("#412 newline/control-bearing model refs are refused at swarm_add/swarm_model and never reach swarm_status", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue412-model-newline" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    for (const model of [
+      { id: "m\nFORGED members=999", providerID: "p" },
+      { id: "m", providerID: "p\rFORGED" },
+      { id: "m", providerID: "p", variant: "high\nFORGED members=999" },
+    ]) {
+      const err = expectError(await add({ runId: handle.runId, name: "forgemod", brief: "x", model }, coordCtx));
+      expect(err).toContain("model");
+    }
+    expect(() => getMember(handle.runDir, "forgemod")).toThrow();
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    // A clean model works, and switching it to a forged ref is refused
+    // without touching the host session.
+    const [alpha] = await addViaTool(captured, handle.runId, {
+      name: "alpha",
+      brief: "alpha brief",
+      model: { id: "m1", providerID: "p1" },
+    });
+    void alpha;
+    const switchesBefore = hostCalls(captured, "switchModel").length;
+    expectError(
+      await toolByName(captured.tools, "swarm_model").execute(
+        { runId: handle.runId, name: "alpha", model: { id: "bad\nFORGED members=999", providerID: "p" } },
+        coordCtx,
+      ),
+    );
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx),
+    );
+    expect(status).not.toContain("FORGED members=999");
+    expect(status.split("\n").filter((line) => line.startsWith("FORGED"))).toEqual([]);
+    // A host-derived inherited model with a newline id is unresolvable as a
+    // ref (never forged into the registry): the member falls back to the
+    // host default model instead.
+    captured.host.sessions.set("ses_3d1_coord_root", {
+      id: "ses_3d1_coord_root",
+      model: { id: "bad\nFORGED members=999", providerID: "p" },
+    });
+    const [heir] = await addViaTool(captured, handle.runId, { name: "heir", brief: "heir brief" });
+    expect(heir?.["sessionID"]).toBeTruthy();
+    // The forged host ref was unresolvable: nothing forged in the registry
+    // record, the tool output, or the host session.create call.
+    expect(getMember(handle.runDir, "heir").model).toBeNull();
+    expect(JSON.stringify(heir?.["model"] ?? null)).not.toContain("FORGED");
+    const heirCreate = hostCalls(captured, "create").at(-1);
+    expect(JSON.stringify(heirCreate?.["model"] ?? null)).not.toContain("FORGED");
   });
 
   test("#400 swarm_add oversized brief is rejected before any member/session/board side effect", async () => {
@@ -4901,6 +5075,31 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       ["oneof-ok", "5", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, true],
       ["oneof-bad", "15", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, false],
       ["unsupported-ok", "5", { type: "integer", format: "email", title: "ignored" }, true],
+      // #425: standard keywords that used to be silently ignored.
+      ["exclmin-bad", "5", { exclusiveMinimum: 5 }, false],
+      ["exclmin-ok", "6", { exclusiveMinimum: 5 }, true],
+      ["exclmax-bad", "5", { exclusiveMaximum: 5 }, false],
+      ["exclbool-bad", "5", { minimum: 5, exclusiveMinimum: true }, false],
+      ["minprops-bad", "{}", { minProperties: 2 }, false],
+      ["minprops-ok", '{"a":1,"b":2}', { minProperties: 2 }, true],
+      ["maxprops-bad", '{"a":1,"b":2}', { maxProperties: 1 }, false],
+      ["multof-bad", "4", { multipleOf: 3 }, false],
+      ["multof-ok", "6", { multipleOf: 3 }, true],
+      ["multof-float", "0.3", { multipleOf: 0.1 }, true],
+      ["not-bad", '"x"', { not: { type: "string" } }, false],
+      ["not-ok", "5", { not: { type: "string" } }, true],
+      ["patprops-bad", '{"x1":"s"}', { patternProperties: { "^x": { type: "integer" } } }, false],
+      ["patprops-ok", '{"x1":2,"y":"s"}', { patternProperties: { "^x": { type: "integer" } } }, true],
+      ["prefix-bad", '["a","s"]', { prefixItems: [{ type: "string" }, { type: "integer" }] }, false],
+      ["prefix-ok", '["a",2]', { prefixItems: [{ type: "string" }, { type: "integer" }] }, true],
+      ["tupleitems-bad", "[1]", { items: [{ type: "string" }] }, false],
+      ["propnames-bad", '{"ABC":1}', { propertyNames: { pattern: "^[a-z]+$" } }, false],
+      ["contains-bad", "[1,3]", { contains: { const: 2 } }, false],
+      ["contains-ok", "[1,2]", { contains: { const: 2 } }, true],
+      ["ifthen-bad", '{"a":1}', { if: { required: ["a"] }, then: { required: ["b"] } }, false],
+      ["ifthen-ok", '{"a":1,"b":2}', { if: { required: ["a"] }, then: { required: ["b"] } }, true],
+      ["ref-unsupported", "5", { $ref: "#/$defs/x" }, false],
+      ["depreq-unsupported", '{"a":1}', { dependentRequired: { a: ["b"] } }, false],
     ];
     const replies = new Map(cases.map(([label, reply]) => [label, reply]));
     captured.host.assistantForPrompt = (_sid, text) => {
@@ -5640,6 +5839,37 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(bigError).toContain("cap");
   });
 
+  test("#426 script parse errors never echo file/inline content into the workflow error", async () => {
+    const captured = wfSetup();
+    const canaryFile = join(projectDir, "wf-canary.txt");
+    writeFileSync(canaryFile, "CANARYSECRET123 not json at all", "utf8");
+    const fromFile = await runWorkflow(captured, { description: "canary-file", scriptPath: canaryFile });
+    expect(fromFile["status"]).toBe("failed");
+    expect(errorOf(fromFile).message).toContain("not a declarative JSON spec");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET123");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET");
+    const fromInline = await runWorkflow(captured, {
+      description: "canary-inline",
+      script: "CANARYSECRET123 not json at all",
+    });
+    expect(fromInline["status"]).toBe("failed");
+    expect(errorOf(fromInline).message).not.toContain("CANARYSECRET123");
+  });
+
+  test("#402 workflow_run description is capped in schema and runtime (args cap already enforced by #408)", async () => {
+    const captured = wfSetup();
+    const wf = toolByName(captured.tools, "workflow_run");
+    expect(wf.input.properties["description"]?.maxLength).toBe(1024);
+    const validScript = JSON.stringify({ steps: [{ return: 1 }] });
+    const atCap = await runWorkflow(captured, { description: "x".repeat(1024), script: validScript });
+    expect(atCap["status"]).toBe("completed");
+    const over = expectError(
+      await wf.execute({ description: "x".repeat(1025), script: validScript }, wfCoordCtx),
+    );
+    expect(over).toContain("description");
+    expectError(await wf.execute({ description: "x".repeat(10_000), script: validScript }, wfCoordCtx));
+  });
+
   test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
     const captured = wfSetup();
     const out = await runWorkflow(captured, { description: "syntax", script: "const = 1;" });
@@ -5731,6 +5961,33 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
     );
     expect(workflowRecordCountForTest()).toBe(recordsBefore);
+  });
+
+  test("#424 workflow_run allowCode: any present non-boolean is refused loudly, before any script read; false runs", async () => {
+    const captured = wfSetup();
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    const validScript = JSON.stringify({ steps: [{ return: 42 }] });
+    for (const bad of ["true", "yes", 1, 0, null, {}, []]) {
+      const err = expectError(
+        await execute({ description: "allowcode-type", script: validScript, allowCode: bad }, wfCoordCtx),
+      );
+      expect(err).toContain("allowCode");
+      expect(err).toContain("boolean");
+    }
+    // Validation precedes the scriptPath read: a missing file must not mask
+    // the allowCode refusal (and no file content is touched for stale callers).
+    const early = expectError(
+      await execute({ description: "allowcode-early", scriptPath: "wf-definitely-missing.js", allowCode: "true" }, wfCoordCtx),
+    );
+    expect(early).toContain("allowCode");
+    const earlyTrue = expectError(
+      await execute({ description: "allowcode-early-true", scriptPath: "wf-definitely-missing.js", allowCode: true }, wfCoordCtx),
+    );
+    expect(earlyTrue).toContain("allowCode:true is no longer supported");
+    // Boolean false (and omission) run normally.
+    const ran = await runWorkflow(captured, { description: "allowcode-false", script: validScript, allowCode: false });
+    expect(ran["status"]).toBe("completed");
+    expect(ran["result"]).toBe(42);
   });
 
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {

@@ -443,6 +443,32 @@ function requireNonEmptyString(input: Record<string, unknown>, field: string): s
   return value;
 }
 
+/** C0 controls + DEL: never valid inside a model ref / effort string (#412). */
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+/**
+ * Member-name gate for NEW caller-supplied identities (#417): the plugin
+ * runtime mirrors the declared memberSchema exactly (MEMBER_PATTERN,
+ * plus the reserved bare "all" which is not a registrable member), so
+ * direct execute / call_tool dispatch cannot bypass the host schema.
+ * Core's wake comparison stays lenient for LEGACY STORED names (#241) —
+ * this gate applies only to caller fields on board_read/board_wait,
+ * never to stored-author comparisons. The coordinator standing identity
+ * remains valid (it legitimately waits/reads as itself).
+ */
+function requireValidMemberName(value: string, field: string): string {
+  if (!MEMBER_PATTERN.test(value) || value === "all") {
+    throw new InputError(`${field} is not a valid member name: ${boundedEcho(value)}`);
+  }
+  return value;
+}
+
 function optionalString(input: Record<string, unknown>, field: string): string | undefined {
   const value = input[field];
   if (value === undefined) return undefined;
@@ -1142,7 +1168,13 @@ function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
 /** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
 function optionalEffort(input: Record<string, unknown>): string | undefined {
   if (input["effort"] === undefined) return undefined;
-  return requireNonEmptyString(input, "effort").trim();
+  const effort = requireNonEmptyString(input, "effort").trim();
+  // #412: effort becomes a model variant — control chars (incl. CR/LF)
+  // would forge swarm_status lines and leak into host session calls.
+  if (hasControlChars(effort)) {
+    throw new InputError(`effort must not contain control characters: ${boundedEcho(effort)}`);
+  }
+  return effort;
 }
 
 /** Host `ctx.model.list()` entries across the proven envelopes (bare array or `{data:[...]}`). */
@@ -1548,10 +1580,19 @@ function assertSpawnAllowed(
 function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
   assertAllowedKeys(value, ["id", "providerID", "variant"]);
-  const id = requireNonEmptyString(value, "id");
-  const providerID = requireNonEmptyString(value, "providerID");
+  // #412: id/providerID/variant render into single-line swarm_status
+  // output and flow to host session.create — CR/LF/control chars refused.
+  const cleanField = (name: string): string => {
+    const text = requireNonEmptyString(value, name);
+    if (hasControlChars(text)) {
+      throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
+    }
+    return text;
+  };
+  const id = cleanField("id");
+  const providerID = cleanField("providerID");
   const out: MemberModelRef = { id, providerID };
-  if (value["variant"] !== undefined) out.variant = requireNonEmptyString(value, "variant");
+  if (value["variant"] !== undefined) out.variant = cleanField("variant");
   return out;
 }
 
@@ -1828,6 +1869,15 @@ const MAX_WORKFLOW_ARGS_BYTES = 256 * 1024;
 const DEFAULT_WORKFLOW_MAX_AGENTS = 64;
 /** `waitMsBeforeAsync` cap (agy/GT §4.2). */
 const MAX_WORKFLOW_WAIT_MS = 10_000;
+/**
+ * Success-path echo caps (#402): short human/tool strings that flow back
+ * into model context verbatim (ping message echo, workflow description)
+ * are bounded in schema AND runtime, like every other echoed payload —
+ * error text was already capped, these were not. (Workflow `args` shares
+ * the script's 256KiB serialized ceiling above, #408.)
+ */
+const MAX_PING_MESSAGE_CHARS = 1024;
+const MAX_WORKFLOW_DESCRIPTION_CHARS = 1024;
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -1928,10 +1978,16 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
 
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
- * const, required, properties, items (schema form), additionalProperties
- * (boolean or schema), min/maxItems, minimum/maximum, min/maxLength,
- * pattern (guarded RegExp), allOf/anyOf/oneOf. Unsupported keywords are
- * ignored — validation fails only on supported-keyword violations.
+ * const, required, properties, patternProperties, propertyNames,
+ * min/maxProperties, items (schema form), prefixItems / tuple-form items,
+ * additionalItems, contains (+min/maxContains), additionalProperties
+ * (boolean or schema), min/maxItems, minimum/maximum,
+ * exclusiveMinimum/exclusiveMaximum (numeric and draft-07 boolean forms),
+ * multipleOf, min/maxLength, pattern (guarded RegExp), not, if/then/else,
+ * allOf/anyOf/oneOf (#425). Assertion keywords outside the subset
+ * ($ref, dependencies, dependentRequired, dependentSchemas,
+ * unevaluatedItems, unevaluatedProperties) fail loudly instead of being
+ * silently ignored; annotation keywords (title, format, ...) stay inert.
  * Returns violation messages (empty = valid).
  */
 function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
@@ -1945,6 +2001,18 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
     return typeof candidate;
   };
+  // #425: assertion keywords this subset does not implement fail the gate
+  // loudly — silently ignoring them let replies pass schemas they violate.
+  for (const keyword of [
+    "$ref",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+  ]) {
+    if (keyword in schema) failAt(`unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
+  }
   const expectedType = schema["type"];
   if (typeof expectedType === "string" || Array.isArray(expectedType)) {
     const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
@@ -1963,9 +2031,42 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   }
   if (typeof value === "number") {
     const minimum = schema["minimum"];
-    if (typeof minimum === "number" && value < minimum) failAt(`below minimum ${minimum}`);
     const maximum = schema["maximum"];
-    if (typeof maximum === "number" && value > maximum) failAt(`above maximum ${maximum}`);
+    const exclusiveMinimum = schema["exclusiveMinimum"];
+    const exclusiveMaximum = schema["exclusiveMaximum"];
+    // Draft-07 boolean form: exclusiveMinimum:true tightens minimum.
+    if (typeof minimum === "number") {
+      if (exclusiveMinimum === true ? value <= minimum : value < minimum) {
+        failAt(exclusiveMinimum === true ? `not above minimum ${minimum}` : `below minimum ${minimum}`);
+      }
+    }
+    if (typeof maximum === "number") {
+      if (exclusiveMaximum === true ? value >= maximum : value > maximum) {
+        failAt(exclusiveMaximum === true ? `not below maximum ${maximum}` : `above maximum ${maximum}`);
+      }
+    }
+    // Modern numeric form (#425).
+    if (typeof exclusiveMinimum === "number") {
+      if (value <= exclusiveMinimum) failAt(`not above exclusiveMinimum ${exclusiveMinimum}`);
+    } else if (exclusiveMinimum !== undefined && typeof exclusiveMinimum !== "boolean") {
+      failAt("exclusiveMinimum must be a number");
+    }
+    if (typeof exclusiveMaximum === "number") {
+      if (value >= exclusiveMaximum) failAt(`not below exclusiveMaximum ${exclusiveMaximum}`);
+    } else if (exclusiveMaximum !== undefined && typeof exclusiveMaximum !== "boolean") {
+      failAt("exclusiveMaximum must be a number");
+    }
+    const multipleOf = schema["multipleOf"];
+    if (multipleOf !== undefined) {
+      if (typeof multipleOf !== "number" || !(multipleOf > 0)) {
+        failAt("multipleOf must be a positive number");
+      } else {
+        const quotient = value / multipleOf;
+        if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+          failAt(`not a multiple of ${multipleOf}`);
+        }
+      }
+    }
   }
   if (typeof value === "string") {
     const minLength = schema["minLength"];
@@ -1991,11 +2092,51 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof minItems === "number" && value.length < minItems) failAt(`fewer than minItems ${minItems}`);
     const maxItems = schema["maxItems"];
     if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
-    const itemsSchema = schema["items"];
-    if (isRecord(itemsSchema)) {
+    // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
+    // leading positions; a record-form items then applies beyond the prefix.
+    const prefixSchemas = Array.isArray(schema["prefixItems"])
+      ? schema["prefixItems"]
+      : Array.isArray(schema["items"])
+        ? schema["items"]
+        : undefined;
+    const prefixLength = prefixSchemas?.length ?? 0;
+    if (prefixSchemas !== undefined) {
       value.forEach((entry, index) => {
-        errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
+        const subSchema = prefixSchemas[index];
+        if (subSchema === false) failAt(`item at index ${index} is not allowed`);
+        else if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}[${index}]`));
       });
+    }
+    const itemsSchema = schema["items"];
+    if (itemsSchema === false) {
+      if (value.length > prefixLength) failAt("additional items are not allowed");
+    } else if (isRecord(itemsSchema)) {
+      value.forEach((entry, index) => {
+        if (index >= prefixLength) errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
+      });
+    }
+    const additionalItems = schema["additionalItems"];
+    if (prefixSchemas !== undefined && additionalItems !== undefined) {
+      const beyond = value.slice(prefixLength);
+      if (additionalItems === false) {
+        if (beyond.length > 0) failAt("additional items are not allowed");
+      } else if (isRecord(additionalItems)) {
+        beyond.forEach((entry, offset) => {
+          errors.push(...validateJsonSchema(entry, additionalItems, `${path}[${prefixLength + offset}]`));
+        });
+      }
+    }
+    const containsSchema = schema["contains"];
+    if (isRecord(containsSchema)) {
+      const matches = value.filter(
+        (entry) => validateJsonSchema(entry, containsSchema, path).length === 0,
+      ).length;
+      const minContains = typeof schema["minContains"] === "number" ? schema["minContains"] : 1;
+      if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
+      const maxContains = schema["maxContains"];
+      if (typeof maxContains === "number" && matches > maxContains) {
+        failAt(`more than maxContains ${maxContains} items match "contains"`);
+      }
     }
   }
   if (isRecord(value)) {
@@ -2013,16 +2154,68 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
         }
       }
     }
+    // #425: property-count bounds.
+    const propertyCount = Object.keys(value).length;
+    const minProperties = schema["minProperties"];
+    if (minProperties !== undefined) {
+      if (typeof minProperties !== "number" || !Number.isInteger(minProperties) || minProperties < 0) {
+        failAt("minProperties must be a non-negative integer");
+      } else if (propertyCount < minProperties) {
+        failAt(`fewer than minProperties ${minProperties}`);
+      }
+    }
+    const maxProperties = schema["maxProperties"];
+    if (maxProperties !== undefined) {
+      if (typeof maxProperties !== "number" || !Number.isInteger(maxProperties) || maxProperties < 0) {
+        failAt("maxProperties must be a non-negative integer");
+      } else if (propertyCount > maxProperties) {
+        failAt(`more than maxProperties ${maxProperties}`);
+      }
+    }
+    const propertyNames = schema["propertyNames"];
+    if (isRecord(propertyNames)) {
+      for (const key of Object.keys(value)) {
+        if (validateJsonSchema(key, propertyNames, path).length > 0) {
+          failAt(`property name ${boundedEcho(key)} is invalid`);
+        }
+      }
+    }
+    // #425: patternProperties — entries whose key matches a pattern are
+    // validated by that subschema, and are not "additional" properties.
+    const patternProperties = isRecord(schema["patternProperties"]) ? schema["patternProperties"] : undefined;
+    const patternMatchers: Array<{ pattern: string; regex: RegExp | null }> = [];
+    if (patternProperties !== undefined) {
+      for (const pattern of Object.keys(patternProperties)) {
+        let regex: RegExp | null = null;
+        try {
+          regex = new RegExp(pattern);
+        } catch {
+          failAt(`invalid patternProperties pattern ${boundedEcho(pattern)}`);
+        }
+        patternMatchers.push({ pattern, regex });
+      }
+      for (const [key, entry] of Object.entries(value)) {
+        for (const { pattern, regex } of patternMatchers) {
+          if (regex !== null && regex.test(key)) {
+            const subSchema = patternProperties[pattern];
+            if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}.${key}`));
+          }
+        }
+      }
+    }
+    const isAdditionalKey = (key: string): boolean =>
+      (properties === undefined || !(key in properties)) &&
+      !patternMatchers.some(({ regex }) => regex !== null && regex.test(key));
     const additional = schema["additionalProperties"];
     if (additional === false) {
       for (const key of Object.keys(value)) {
-        if (properties === undefined || !(key in properties)) {
+        if (isAdditionalKey(key)) {
           failAt(`additional property ${boundedEcho(key)} is not allowed`);
         }
       }
     } else if (isRecord(additional)) {
       for (const [key, entry] of Object.entries(value)) {
-        if (properties === undefined || !(key in properties)) {
+        if (isAdditionalKey(key)) {
           errors.push(...validateJsonSchema(entry, additional, `${path}.${key}`));
         }
       }
@@ -2047,6 +2240,24 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
       (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
     ).length;
     if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
+  }
+  // #425: `not` — the value must NOT validate against the subschema.
+  const notSchema = schema["not"];
+  if (notSchema !== undefined) {
+    if (isRecord(notSchema)) {
+      if (validateJsonSchema(value, notSchema, path).length === 0) failAt('matches schema in "not"');
+    } else if (notSchema === true) {
+      failAt('matches schema in "not"');
+    } else if (notSchema !== false) {
+      failAt('invalid "not" schema');
+    }
+  }
+  // #425: if/then/else — then applies when `if` matches, else when it does not.
+  const ifSchema = schema["if"];
+  if (isRecord(ifSchema)) {
+    const branch = validateJsonSchema(value, ifSchema, path).length === 0 ? schema["then"] : schema["else"];
+    if (branch === false) failAt('rejected by "then"/"else" schema');
+    else if (isRecord(branch)) errors.push(...validateJsonSchema(value, branch, path));
   }
   return errors;
 }
@@ -2364,12 +2575,17 @@ function wfRunDir(rt: WorkflowRuntime): string {
  * — split at the first slash). Returns null when nothing usable is found.
  */
 function extractModelRef(raw: unknown): MemberModelRef | null {
+  // #412: host-derived refs are unresolvable (null) when any part carries
+  // control characters — they must never flow into the registry, a host
+  // session.create, or single-line status rendering.
   const fromString = (value: string): MemberModelRef | null => {
     const slash = value.indexOf("/");
     if (slash <= 0 || slash === value.length - 1) return null;
     const providerID = value.slice(0, slash);
     const id = value.slice(slash + 1);
-    return providerID.trim() !== "" && id.trim() !== "" ? { id, providerID } : null;
+    return providerID.trim() !== "" && id.trim() !== "" && !hasControlChars(providerID) && !hasControlChars(id)
+      ? { id, providerID }
+      : null;
   };
   if (typeof raw === "string" && raw.trim() !== "") return fromString(raw.trim());
   if (!isRecord(raw)) return null;
@@ -2378,9 +2594,12 @@ function extractModelRef(raw: unknown): MemberModelRef | null {
   const id = typeof idValue === "string" && idValue.trim() !== "" ? idValue : undefined;
   const providerID = typeof providerValue === "string" && providerValue.trim() !== "" ? providerValue : undefined;
   if (id !== undefined && providerID !== undefined) {
+    if (hasControlChars(id) || hasControlChars(providerID)) return null;
     const variant = safeGet(raw, "variant");
     const ref: MemberModelRef =
-      typeof variant === "string" && variant.trim() !== "" ? { id, providerID, variant } : { id, providerID };
+      typeof variant === "string" && variant.trim() !== "" && !hasControlChars(variant)
+        ? { id, providerID, variant }
+        : { id, providerID };
     return ref;
   }
   if (id !== undefined && providerID === undefined) return fromString(id);
@@ -3456,9 +3675,12 @@ async function runWorkflowScript(
   let spec: unknown;
   try {
     spec = JSON.parse(text) as unknown;
-  } catch (error) {
+  } catch {
+    // #426/#174: no parser detail — V8 JSON errors quote input snippets,
+    // so a targeted scriptPath file's opening bytes would echo into the
+    // returned workflow error. Fixed message only, like core readJsonFile.
     throw new WorkflowError(
-      `workflow script is not a declarative JSON spec (steps/expressions per the tool description): ${detailText(error)}`,
+      "workflow script is not a declarative JSON spec (steps/expressions per the tool description)",
     );
   }
   if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
@@ -3533,11 +3755,20 @@ function channelNameSchema(description: string): ToolInputSchema {
 }
 
 function workspaceModeSchema(): ToolInputSchema {
+  // #429: schema and runtime must agree in BOTH directions — parseWorkspaceMode
+  // accepts a bare mode string AND a {mode} object, so the declared schema
+  // admits both forms (anyOf) instead of object-only.
   return {
-    type: "object",
-    description: "Workspace selection {mode: inherit|share|branch} (a bare mode string is also accepted); default inherit.",
-    properties: { mode: { type: "string", enum: ["inherit", "share", "branch"] } },
-    additionalProperties: false,
+    description:
+      "Workspace selection: a bare mode string (inherit|share|branch) or a {mode} object with the same values; default inherit.",
+    anyOf: [
+      { type: "string", enum: ["inherit", "share", "branch"] },
+      {
+        type: "object",
+        properties: { mode: { type: "string", enum: ["inherit", "share", "branch"] } },
+        additionalProperties: false,
+      },
+    ],
   };
 }
 
@@ -3834,7 +4065,10 @@ function markDenied(
  * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
  * `MEMBER_PATTERN` (2A lowercase member names). Text maxLength values mirror
  * the core UTF-8 byte caps char-for-char as a generous advisory bound;
- * multibyte enforcement stays in core.
+ * multibyte enforcement stays in core. Member fields on
+ * board_read/board_wait are pattern-enforced in the tool bodies too
+ * (#417, requireValidMemberName) — core's lenient wake compare remains
+ * only for legacy stored-author normalization (#241).
  */
 function runIdSchema(): ToolInputSchema {
   return {
@@ -3868,7 +4102,7 @@ function viewEnumFields(): Record<string, ToolInputSchema> {
   };
 }
 
-/** §8 view top-level required list + scalar/nested shapes (advisory; core validates). */
+/** §8 view top-level required list + scalar/nested shapes (advisory; core validates — enumerated objects are closed, #421). */
 function viewSchema(): ToolInputSchema {
   const itemList = (): ToolInputSchema => ({
     type: "array",
@@ -3906,6 +4140,7 @@ function viewSchema(): ToolInputSchema {
       phase: {
         type: "object",
         required: ["label", "index", "total"],
+        additionalProperties: false,
         properties: {
           label: { type: "string" },
           index: { type: "integer", minimum: 0 },
@@ -3934,15 +4169,22 @@ function viewSchema(): ToolInputSchema {
       reel: {
         type: "object",
         required: ["frames"],
+        additionalProperties: false,
         properties: {
-          frames: { type: "array", minItems: 2, maxItems: 24 },
+          frames: {
+            type: "array",
+            minItems: 2,
+            maxItems: 24,
+            items: { anyOf: [{ type: "string" }, { type: "object" }] },
+          },
         },
       },
     },
+    additionalProperties: false,
   };
 }
 
-/** §8 plan top-level required list + scalar shapes (advisory; core validates). */
+/** §8 plan top-level required list + scalar shapes (advisory; core validates — enumerated objects are closed, #421). */
 function planSchema(): ToolInputSchema {
   return {
     type: "object",
@@ -3952,6 +4194,7 @@ function planSchema(): ToolInputSchema {
       goal: {
         type: "object",
         required: ["title", "line"],
+        additionalProperties: false,
         properties: {
           title: { type: "string", minLength: 1, description: "4-8 words." },
           line: { type: "string", minLength: 1, description: "At most 12 words." },
@@ -3960,7 +4203,8 @@ function planSchema(): ToolInputSchema {
       tasks: {
         type: "object",
         minProperties: 1,
-        description: "Non-empty member->non-empty-string record.",
+        description: "Non-empty member->non-empty-string record (keys are member names, #419).",
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
         additionalProperties: { type: "string", minLength: 1 },
       },
       threads: {
@@ -3970,6 +4214,7 @@ function planSchema(): ToolInputSchema {
         items: {
           type: "object",
           required: ["id", "title", "goal", "tasks"],
+          additionalProperties: false,
           properties: {
             id: { type: "string", pattern: ID_PATTERN.source, minLength: 1, maxLength: 40 },
             title: { type: "string", minLength: 1 },
@@ -3982,6 +4227,7 @@ function planSchema(): ToolInputSchema {
         },
       },
     },
+    additionalProperties: false,
   };
 }
 
@@ -4027,7 +4273,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
     input: {
       type: "object",
       properties: {
-        message: { type: "string", description: "Optional message to echo after pong." },
+        message: {
+          type: "string",
+          maxLength: MAX_PING_MESSAGE_CHARS,
+          description: `Optional message to echo after pong (at most ${MAX_PING_MESSAGE_CHARS} characters, #402).`,
+        },
       },
       additionalProperties: false,
     },
@@ -4037,6 +4287,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         const message = optionalString(record, "message");
+        if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
+          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
+        }
         return textResult(message ? `pong:${message}` : "pong");
       }),
   });
@@ -4196,11 +4449,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // wake-filters). A present-but-empty/whitespace member is treated
         // as absent (documented): there is no filter left to silently drop,
         // and no `wakes` annotation without a member. A non-empty member is
-        // validated by core (e.g. "@" fails invalid_input -> ERROR content)
-        // and annotates each message with its wake status for that member.
+        // pattern-validated here (#417, mirroring memberSchema exactly, so
+        // direct dispatch cannot bypass the host schema) and annotates
+        // each message with its wake status for that member.
         if (member === undefined || member.trim() === "") {
           return jsonResult(readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq));
         }
+        requireValidMemberName(member, "member");
         // Core validates the wake member even on an empty filtered result
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
@@ -4289,7 +4544,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
         const runId = requireRunId(record);
-        const member = requireNonEmptyString(record, "member");
+        const member = requireValidMemberName(requireNonEmptyString(record, "member"), "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
@@ -4551,7 +4806,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
           type: "object",
-          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session).",
+          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session). A present-but-empty field is an error, never a fallback (#428).",
           properties: {
             fromMember: memberSchema("Fork source member name."),
             sessionID: { type: "string", minLength: 1, description: "Fork source host session id." },
@@ -4650,6 +4905,20 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           assertAllowedKeys(fork, ["fromMember", "sessionID"]);
           const fromMember = optionalString(fork, "fromMember");
           const forkSessionID = optionalString(fork, "sessionID");
+          // #428: fallback to the caller is for OMITTED fields only. A
+          // present-but-empty/blank field is invalid input (schema
+          // minLength 1) and must fail loudly — never silently fork a
+          // different (the caller's) session than the caller named.
+          if (forkSessionID !== undefined && forkSessionID.trim() === "") {
+            throw new InputError(
+              "swarm_add fork sessionID is present but empty: omit sessionID to fall back, or pass a non-empty session id",
+            );
+          }
+          if (fromMember !== undefined && fromMember.trim() === "") {
+            throw new InputError(
+              "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
+            );
+          }
           let sourceSessionID: string | null = null;
           if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
             // #377: an explicit fork source session must be the caller's
@@ -4966,7 +5235,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // session is idle — the member stopped between turns.
             derivedState = "stopped";
           }
-          const modelText = member.model?.id ?? parsedGet?.modelID ?? "unknown";
+          // #412 defense in depth at the render sink: registry model ids
+          // are control-free by construction now, but a host-derived
+          // parsedGet modelID must never forge status lines either.
+          const modelText = boundedEcho(member.model?.id ?? parsedGet?.modelID ?? "unknown");
           const workspaceText = member.workspace.path ?? member.workspace.mode;
           const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
           const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
@@ -5633,7 +5905,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "swarm_channel",
     description:
-      "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags.",
+      "Channel operations (Tier 3D1): op create|subscribe|unsubscribe|list|archive over the member registry. Coordinator may run any op; a bound member may subscribe/unsubscribe only itself (member omitted = caller); list is a read for any caller (mirroring board_read visibility). `name` is the channel name; list returns JSON {channels} including archived flags. Mistyped name/topic/member values present for any op are refused even when that op does not read them (#427).",
     input: {
       type: "object",
       properties: {
@@ -5655,6 +5927,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const op = requireNonEmptyString(record, "op");
         if (op !== "create" && op !== "subscribe" && op !== "unsubscribe" && op !== "list" && op !== "archive") {
           throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
+        }
+        // #427: every declared field PRESENT is type/pattern-checked up
+        // front, regardless of op — a mistyped stale-op field must never
+        // silently succeed when the host schema is bypassed (direct
+        // execute / workflow call_tool dispatch). Required-ness per op
+        // stays in the branches below.
+        if (record["name"] !== undefined) {
+          const presentName = optionalString(record, "name") as string;
+          if (!CHANNEL_PATTERN.test(presentName)) {
+            throw new InputError(`name is not a valid channel name: ${boundedEcho(presentName)}`);
+          }
+        }
+        if (record["topic"] !== undefined) {
+          optionalString(record, "topic");
+        }
+        if (record["member"] !== undefined) {
+          const presentMember = optionalString(record, "member") as string;
+          if (!MEMBER_PATTERN.test(presentMember)) {
+            throw new InputError(`member is not a valid member name: ${boundedEcho(presentMember)}`);
+          }
         }
         const runDir = runDirFor(ctx, runId);
         const coordinator = isCoordinatorAgent(callCtx);
@@ -5876,18 +6168,23 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, not, if/then/else, and unsupported assertion keywords such as $ref fail loudly instead of being ignored, #425). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
         script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
-        description: { type: "string", minLength: 1, description: "Short workflow description." },
+        description: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_WORKFLOW_DESCRIPTION_CHARS,
+          description: `Short workflow description (at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters, #402).`,
+        },
         args: { description: "Optional JSON value injected into the script as `args` (serialized ≤256KiB, #408)." },
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
-        allowCode: { type: "boolean", description: "Deprecated: JS code evaluation was removed; true is always rejected. Kept in schema so stale callers fail loudly instead of silently." },
+        allowCode: { type: "boolean", description: "Deprecated: JS code evaluation was removed; true is always rejected and any present non-boolean is refused too. Kept in schema so stale callers fail loudly instead of silently." },
       },
       required: ["description"],
       additionalProperties: false,
@@ -5906,7 +6203,30 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           "runId",
           "allowCode",
         ]);
-        requireNonEmptyString(recordIn, "description");
+        // #402: description is capped like every other echoed/stored
+        // payload (args already share the 256KiB script ceiling, #408).
+        const workflowDescription = requireNonEmptyString(recordIn, "description");
+        if (workflowDescription.length > MAX_WORKFLOW_DESCRIPTION_CHARS) {
+          throw new InputError(
+            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescription.length})`,
+          );
+        }
+        // #424: deprecated allowCode is validated BEFORE any script read
+        // or record storage. Any present non-boolean ("true", 1, null, {})
+        // is refused loudly — checking only `=== true` silently executed
+        // stale callers that believed they had toggled code mode. Boolean
+        // true keeps the designed loud rejection; false/omitted proceed.
+        if (recordIn["allowCode"] !== undefined && typeof recordIn["allowCode"] !== "boolean") {
+          throw new InputError(
+            `workflow_run allowCode must be a boolean when present: ${boundedEcho(recordIn["allowCode"])} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
+          );
+        }
+        if (recordIn["allowCode"] === true) {
+          throw new InputError(
+            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
+          );
+        }
+        const allowCode = false;
         const hasScript = recordIn["script"] !== undefined;
         const hasScriptPath = recordIn["scriptPath"] !== undefined;
         if (hasScript && hasScriptPath) {
@@ -5986,14 +6306,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           budgets: [],
           callSeq: 0,
         };
-        // Reject deprecated allowCode BEFORE storing any record (a stored
+        // allowCode was rejected at the top of execute (#424), before the
+        // script read and before any record could be stored (a stored
         // record would linger in "running" forever for a rejected call).
-        const allowCode = recordIn["allowCode"] === true;
-        if (allowCode) {
-          throw new InputError(
-            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
-          );
-        }
         // #408 args byte cap — also BEFORE storing any record (same
         // lingering-running-record hazard as allowCode above). Serialized
         // size is the bound that matters for fan-out via {$args:true}.
