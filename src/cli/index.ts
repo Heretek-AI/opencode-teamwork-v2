@@ -54,7 +54,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -62,6 +62,7 @@ import {
   channelsFromText,
   isValidRunId,
   messagesFor,
+  resolveTrustedExecutable,
   wakesMember,
   VERSION,
 } from "../core/index.js";
@@ -377,8 +378,21 @@ export function defaultVersionProbe(
   args: readonly string[],
   timeoutMs = 5000,
 ): VersionProbeResult {
+  // #347: never spawn by bare PATH name. An absolute path is explicit
+  // (caller-chosen, trusted by construction); a bare name resolves only
+  // through core's trusted-dir discipline (#342) — a PATH-shadow trojan
+  // is skipped, never executed, and cannot forge a healthy verdict.
+  // Slash-relative names (e.g. `./tool`) resolve to null -> not_found.
+  let target: string;
+  if (isAbsolute(command)) {
+    target = command;
+  } else {
+    const resolved = resolveTrustedExecutable(command);
+    if (resolved === null) return { status: "not_found" };
+    target = resolved;
+  }
   try {
-    const result = spawnSync(command, [...args], {
+    const result = spawnSync(target, [...args], {
       timeout: timeoutMs,
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
