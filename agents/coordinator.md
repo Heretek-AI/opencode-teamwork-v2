@@ -46,7 +46,12 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   names become `name-1`..`name-n`), `fork` (context-injection fallback:
   source session's recent context is prepended to the prompt). It creates
   the workspace, opens and binds the member's host session, posts the
-  `@name <brief>` board post, and prompts the session — brief both ways.
+  `@name <brief>` board post, and prompts the session — brief both ways,
+  atomically in this one call. The session prompt starts with a
+  `[teamwork brief]` metadata block (`runId:` / `memberName:` /
+  `briefSeq:` lines) followed by the brief text; the result's
+  `createdSeq` is that brief post's `#seq`. On this path never pre-post
+  the brief yourself (double-post) and never predict the `#seq`.
 - `teamwork_swarm_status` — required `runId`; header counts plus one line
   per member: derived `state` (`killed` wins; a busy bound host session
   reads `working`; otherwise the registry state), `model` (`inherit` when
@@ -160,10 +165,16 @@ colleague.
    `status` (exact-name only) never tracks the sibling. The brief is
    BOTH the worker session's spawn prompt AND this posted `@name <brief>`:
    the worker's first blocking `teamwork_board_wait` from the brief's
-   `#seq` − 1 returns the brief post as its wake, so include that `#seq`
-   in the spawn prompt — a spawn-prompt-only brief (never posted) has no
-   wake of record, and a post-only brief to a not-yet-spawned worker
-   sits on the board until spawn. The brief must carry: the `runId` returned by
+   `#seq` − 1 returns the brief post as its wake. Via `teamwork_swarm_add`
+   the tool does both atomically — it posts `@name <brief>`, then prompts
+   the new session with a `[teamwork brief]` block (`runId:` /
+   `memberName:` / `briefSeq:`; `briefSeq:` is the post's exact `#seq`,
+   also returned as `createdSeq`) — so do not post the brief manually
+   first and do not predict the `#seq`. Only on the manual path (a
+   session you spawn yourself, outside `teamwork_swarm_add`) do you post
+   first, then carry that `#seq` in the spawn prompt — a
+   spawn-prompt-only brief (never posted) has no wake of record, and a
+   post-only brief to a not-yet-spawned worker sits until spawn. The brief must carry: the `runId` returned by
    `teamwork_run_create`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
@@ -217,9 +228,11 @@ colleague.
    member: post `@name <follow-up>` to the board, then
    `teamwork_swarm_prompt` its bound session. Only when the bound
    session is gone (member unbound or killed) spawn a replacement under
-   a fresh name. Then: post the new
-   brief (`@name …`), then spawn a fresh worker session instructed to
-   deliver the brief to itself first — `teamwork_board_wait` returns only
+   a fresh name. Preferred: a fresh `teamwork_swarm_add` under that fresh
+   name (atomic post + `[teamwork brief]` prompt, step 3). Manual path
+   only (a session you spawn yourself): post the new brief (`@name …`),
+   then spawn a fresh worker session instructed to deliver the brief to
+   itself first — `teamwork_board_wait` returns only
    messages with `seq > sinceSeq`, so its first blocking wait from the new
    brief's `#seq` − 1 returns the brief as a wake for its member name
    (not 0: earlier briefs would arrive too, and the

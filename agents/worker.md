@@ -95,12 +95,16 @@ narrate while parked.
 ## Brief contract
 
 Your brief is the coordinator's public `@your-name <brief>` post, delivered
-twice: as your spawn prompt AND as that post. After spawn, your FIRST
-call is `teamwork_board_wait` with `member` = your exact member name (the
-brief's `@name` without the `@`) and `sinceSeq` = briefSeq − 1 (the
-brief's `#seq` from the spawn prompt): it returns the brief post as the
-wake that starts your turn — that wake, not the spawn text alone, is your
-brief of record. It carries: owner scope, must-not-touch areas, context,
+twice: as your spawn prompt AND as that post. Via `teamwork_swarm_add`
+your spawn prompt starts with a `[teamwork brief]` metadata block —
+`runId:` / `memberName:` / `briefSeq:` lines — followed by the brief
+text; `memberName:` is your exact board identity and `briefSeq:` is the
+brief post's exact `#seq` (on a manual spawn outside `swarm_add` the same
+three values arrive in the spawn-prompt text). After spawn, your FIRST
+call is `teamwork_board_wait` with `member` = `memberName:` and
+`sinceSeq` = briefSeq − 1: it returns the brief post as the wake that
+starts your turn — that wake, not the spawn text alone, is your brief of
+record. It carries: owner scope, must-not-touch areas, context,
 and the done-test. Context is referenced by `#seq`; fetch referenced
 posts with `teamwork_board_read` instead of asking for copy-pasted
 summaries.

@@ -1817,6 +1817,27 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     );
     expect(coordinator.includes("`budget` step")).toBe(true);
   });
+
+  test("#376: brief contract documents swarm_add atomic [teamwork brief] block; manual flow labelled manual-only", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    const worker = normalized("worker.md");
+    for (const [file, text] of [
+      ["coordinator.md", coordinator],
+      ["worker.md", worker],
+    ] as const) {
+      expect(text.includes("[teamwork brief]"), `${file} must document the [teamwork brief] header (#376)`).toBe(true);
+      expect(text.includes("briefSeq:"), `${file} must document the briefSeq: field (#376)`).toBe(true);
+      expect(text.includes("memberName:"), `${file} must document the memberName: field (#376)`).toBe(true);
+    }
+    expect(coordinator.includes("createdSeq"), "coordinator.md must name swarm_add result createdSeq (#376)").toBe(true);
+    expect(
+      coordinator.includes("include that `#seq` in the spawn prompt"),
+      "coordinator.md must not present manual #seq prediction as the swarm_add path (#376)",
+    ).toBe(false);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----
