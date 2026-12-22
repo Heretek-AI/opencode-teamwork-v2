@@ -1081,18 +1081,18 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
   });
 
   test("plan serialized cap (#153): exactly-at-cap accepted by validator, cap+1 rejected, bytes not chars", () => {
+    // #421: plans are closed shapes, so the filler lives in the allowed
+    // tasks value (same boundary assertions, no extra top-level key).
     const base = validPlan();
-    const baseBytes = Buffer.byteLength(JSON.stringify(base), "utf8");
-    const emptyFillerOverhead =
-      Buffer.byteLength(JSON.stringify({ ...base, filler: "" }), "utf8") - baseBytes;
-    const fillerLen = MAX_PLAN_BYTES - baseBytes - emptyFillerOverhead;
-    const atCap = { ...base, filler: "x".repeat(fillerLen) };
+    const emptyBytes = Buffer.byteLength(JSON.stringify({ ...base, tasks: { "alpha-1": "" } }), "utf8");
+    const fillerLen = MAX_PLAN_BYTES - emptyBytes;
+    const atCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen) } };
     expect(Buffer.byteLength(JSON.stringify(atCap), "utf8")).toBe(MAX_PLAN_BYTES);
     expect(validatePlan(atCap) as unknown).toEqual(atCap);
 
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    const overCap = { ...base, filler: "x".repeat(fillerLen + 1) };
+    const overCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen + 1) } };
     expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBe(MAX_PLAN_BYTES + 1);
     expectCode(() => validatePlan(overCap), "invalid_plan");
     expectCode(() => writePlan(run.runDir, overCap, { dataDir: xdg }), "invalid_plan");
@@ -1100,7 +1100,7 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
 
     const multibyteOver = {
       ...base,
-      filler: "é".repeat(MAX_PLAN_BYTES / 2 + 1),
+      tasks: { "alpha-1": "é".repeat(MAX_PLAN_BYTES / 2 + 1) },
     };
     expect(JSON.stringify(multibyteOver).length).toBeLessThan(MAX_PLAN_BYTES);
     expect(Buffer.byteLength(JSON.stringify(multibyteOver), "utf8")).toBeGreaterThan(MAX_PLAN_BYTES);
@@ -1246,6 +1246,52 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expect(collideErr.code).toBe("invalid_view");
     expect(collideErr.message).toContain("duplicate");
     expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("view/plan enumerated shapes are closed: unknown keys refused everywhere, reel frames must be strings or objects (#421)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const badViews: Array<Record<string, unknown>> = [];
+    const extraTop = validView();
+    extraTop["EXTRA_TOP"] = true;
+    badViews.push(extraTop);
+    const evilPhase = validView();
+    rec(evilPhase["phase"])["EVIL"] = true;
+    badViews.push(evilPhase);
+    const extraReel = validView();
+    rec(extraReel["reel"])["bonus"] = 1;
+    badViews.push(extraReel);
+    const scalarFrames = validView();
+    scalarFrames["reel"] = { frames: [1, null] };
+    badViews.push(scalarFrames);
+    const boolFrames = validView();
+    boolFrames["reel"] = { frames: [true, []] };
+    badViews.push(boolFrames);
+    for (const bad of badViews) {
+      expectCode(() => validateView(bad), "invalid_view");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+
+    const badPlans: Array<Record<string, unknown>> = [];
+    const extraPlan = validPlan();
+    extraPlan["EXTRA_PLAN"] = true;
+    badPlans.push(extraPlan);
+    const extraGoal = validPlan();
+    rec(extraGoal["goal"])["EXTRA_GOAL"] = true;
+    badPlans.push(extraGoal);
+    const extraThread = validPlan();
+    items(extraThread["threads"])[0]!["EXTRA_THREAD"] = true;
+    badPlans.push(extraThread);
+    for (const bad of badPlans) {
+      expectCode(() => validatePlan(bad), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+    }
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // String and object frames (both shipped fixture styles) still pass.
+    const stringFrames = validView();
+    stringFrames["reel"] = { frames: ["first", "second"] };
+    expect(validateView(stringFrames) as unknown).toEqual(stringFrames);
   });
 
   test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {

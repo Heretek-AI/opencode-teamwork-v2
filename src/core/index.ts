@@ -4918,7 +4918,6 @@ export interface ViewPhase {
   label: string;
   index: number;
   total: number;
-  [key: string]: unknown;
 }
 
 export interface ViewThread {
@@ -4940,8 +4939,7 @@ export interface ViewArtifact {
   goal: string;
   running_summary: string;
   threads: ViewThread[];
-  reel: { frames: unknown[]; [key: string]: unknown };
-  [key: string]: unknown;
+  reel: { frames: Array<string | Record<string, unknown>> };
 }
 
 /** Alias matching the §8 artifact name. */
@@ -4950,7 +4948,6 @@ export type View = ViewArtifact;
 export interface PlanGoal {
   title: string;
   line: string;
-  [key: string]: unknown;
 }
 
 export type PlanThreadTasks = string | string[] | Record<string, string>;
@@ -4960,14 +4957,12 @@ export interface PlanThread {
   title: string;
   goal: string;
   tasks: PlanThreadTasks;
-  [key: string]: unknown;
 }
 
 export interface Plan {
   goal: PlanGoal;
   tasks: Record<string, string>;
   threads: PlanThread[];
-  [key: string]: unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -4981,6 +4976,25 @@ function hasKey(record: Record<string, unknown>, key: string): boolean {
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
   for (const key of keys) {
     if (!hasKey(record, key)) fail(code, `${what} is missing required key "${key}"`);
+  }
+}
+
+/**
+ * Closed-shape gate (#421): the §8-enumerated objects (view top/phase/reel,
+ * plan top/goal/thread) must carry EXACTLY their enumerated keys — unknown
+ * keys fail closed instead of persisting verbatim. Free-form descriptive
+ * interiors with no §8 enumeration (view list items, view threads, reel
+ * frame objects) stay open but type-checked by their validators.
+ */
+function requireExactKeys(
+  code: RunErrorCode,
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  what: string,
+): void {
+  requireKeys(code, record, keys, what);
+  for (const key of Object.keys(record).sort()) {
+    if (!keys.includes(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
   }
 }
 
@@ -5144,7 +5158,7 @@ function validateViewScalars(view: Record<string, unknown>): void {
 function validateViewPhase(view: Record<string, unknown>): void {
   const phase = view["phase"];
   if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
-  requireKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
+  requireExactKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
   requireString("invalid_view", phase["label"], "view.phase.label");
   const phaseIndex = phase["index"];
   const phaseTotal = phase["total"];
@@ -5230,23 +5244,32 @@ function validateViewAllIds(view: Record<string, unknown>): void {
 function validateViewReel(view: Record<string, unknown>): void {
   const reel = view["reel"];
   if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
-  requireKeys("invalid_view", reel, ["frames"], "view.reel");
+  requireExactKeys("invalid_view", reel, ["frames"], "view.reel");
   const frames = reel["frames"];
   if (!Array.isArray(frames) || frames.length < 2 || frames.length > 24) {
     fail("invalid_view", "view.reel.frames must contain 2-24 entries");
   }
+  // #421: frames are descriptive entries — strings or objects (both are
+  // shipped fixture styles). Scalars/null/arrays are not frames.
+  for (const frame of frames) {
+    if (typeof frame !== "string" && !isRecord(frame)) {
+      fail("invalid_view", "view.reel.frames entries must be strings or objects");
+    }
+  }
 }
 
 /**
- * Validate a §8 narrator view: required keys, types, `threads[1-6]`,
- * `reel.frames[2-24]`, enums (`state`/`kind`/`severity`) wherever present on
- * nested items, the §8 id regex wherever an `id` appears, and <64KB serialized.
+ * Validate a §8 narrator view: exact enumerated keys (top/phase/reel are
+ * closed shapes, #421), types, `threads[1-6]`, `reel.frames[2-24]`
+ * (string/object entries), enums (`state`/`kind`/`severity`) wherever
+ * present on nested items, the §8 id regex + global uniqueness wherever
+ * an `id` appears (#422), and <64KB written serialized.
  * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
  */
 export function validateView(view: unknown): ViewArtifact {
   serializeViewWithinLimit(view);
   if (!isRecord(view)) fail("invalid_view", "view must be an object");
-  requireKeys(
+  requireExactKeys(
     "invalid_view",
     view,
     [
@@ -5272,7 +5295,7 @@ export function validateView(view: unknown): ViewArtifact {
   validateViewThreads(view);
   validateViewReel(view);
   validateViewAllIds(view);
-  return view as ViewArtifact;
+  return view as unknown as ViewArtifact;
 }
 
 /**
@@ -5388,11 +5411,11 @@ export function validatePlan(plan: unknown): Plan {
   // invalid_plan instead of a raw TypeError from the write path.
   serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
-  requireKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
+  requireExactKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
   const goal = plan["goal"];
   if (!isRecord(goal)) fail("invalid_plan", "plan.goal must be an object");
-  requireKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
+  requireExactKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
   const title = requireString("invalid_plan", goal["title"], "plan.goal.title", true);
   const titleWords = wordCount(title);
   if (titleWords < 4 || titleWords > 8) {
@@ -5425,7 +5448,7 @@ export function validatePlan(plan: unknown): Plan {
   const seenThreadIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_plan", "plan.threads items must be objects");
-    requireKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
+    requireExactKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
     const threadId = requireId("invalid_plan", thread["id"], "plan thread id");
     // #164: thread ids key downstream state, so they must be unique.
     if (seenThreadIds.has(threadId)) {
@@ -5437,7 +5460,7 @@ export function validatePlan(plan: unknown): Plan {
     validatePlanThreadTasks(thread["tasks"], "plan thread tasks");
   }
 
-  return plan as Plan;
+  return plan as unknown as Plan;
 }
 
 /** Options for {@link writePlan}: store options plus an optional compare-and-swap expectation (#305). */

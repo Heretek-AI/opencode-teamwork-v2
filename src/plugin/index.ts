@@ -3928,7 +3928,7 @@ function viewEnumFields(): Record<string, ToolInputSchema> {
   };
 }
 
-/** §8 view top-level required list + scalar/nested shapes (advisory; core validates). */
+/** §8 view top-level required list + scalar/nested shapes (advisory; core validates — enumerated objects are closed, #421). */
 function viewSchema(): ToolInputSchema {
   const itemList = (): ToolInputSchema => ({
     type: "array",
@@ -3966,6 +3966,7 @@ function viewSchema(): ToolInputSchema {
       phase: {
         type: "object",
         required: ["label", "index", "total"],
+        additionalProperties: false,
         properties: {
           label: { type: "string" },
           index: { type: "integer", minimum: 0 },
@@ -3994,15 +3995,22 @@ function viewSchema(): ToolInputSchema {
       reel: {
         type: "object",
         required: ["frames"],
+        additionalProperties: false,
         properties: {
-          frames: { type: "array", minItems: 2, maxItems: 24 },
+          frames: {
+            type: "array",
+            minItems: 2,
+            maxItems: 24,
+            items: { anyOf: [{ type: "string" }, { type: "object" }] },
+          },
         },
       },
     },
+    additionalProperties: false,
   };
 }
 
-/** §8 plan top-level required list + scalar shapes (advisory; core validates). */
+/** §8 plan top-level required list + scalar shapes (advisory; core validates — enumerated objects are closed, #421). */
 function planSchema(): ToolInputSchema {
   return {
     type: "object",
@@ -4012,6 +4020,7 @@ function planSchema(): ToolInputSchema {
       goal: {
         type: "object",
         required: ["title", "line"],
+        additionalProperties: false,
         properties: {
           title: { type: "string", minLength: 1, description: "4-8 words." },
           line: { type: "string", minLength: 1, description: "At most 12 words." },
@@ -4030,6 +4039,7 @@ function planSchema(): ToolInputSchema {
         items: {
           type: "object",
           required: ["id", "title", "goal", "tasks"],
+          additionalProperties: false,
           properties: {
             id: { type: "string", pattern: ID_PATTERN.source, minLength: 1, maxLength: 40 },
             title: { type: "string", minLength: 1 },
@@ -4042,6 +4052,7 @@ function planSchema(): ToolInputSchema {
         },
       },
     },
+    additionalProperties: false,
   };
 }
 
