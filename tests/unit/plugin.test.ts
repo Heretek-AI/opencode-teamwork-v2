@@ -84,6 +84,21 @@ function parseJsonText(result: ToolResult): unknown {
   return JSON.parse(resultText(result)) as unknown;
 }
 
+/** Capture `console.warn` lines emitted by `fn` (the loud-signal fallback channel). */
+function captureWarnLines(fn: () => void): string[] {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    lines.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    fn();
+  } finally {
+    console.warn = original;
+  }
+  return lines;
+}
+
 function extractMessages(parsed: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>;
   if (parsed !== null && typeof parsed === "object" && Array.isArray((parsed as { messages?: unknown }).messages)) {
@@ -163,11 +178,14 @@ describe("run + board roundtrip (temp XDG store)", () => {
     const runId = created.runId as string;
 
     const posted = parseJsonText(
-      await toolByName(tools, "board_post").execute({
-        runId,
-        from: "coordinator",
-        text: "@alice first brief",
-      }),
+      await toolByName(tools, "board_post").execute(
+        {
+          runId,
+          from: "coordinator",
+          text: "@alice first brief",
+        },
+        { agent: "coordinator" },
+      ),
     ) as { seq?: unknown; text?: unknown };
     expect(posted.text).toBe("@alice first brief");
     expect(typeof posted.seq).toBe("number");
@@ -197,10 +215,10 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ) as { runId: string };
     const runId = created.runId;
     const post = toolByName(tools, "board_post").execute;
-    await post({ runId, from: "coordinator", text: "@alice hello alice" });
-    await post({ runId, from: "coordinator", text: "@bob for bob only" });
-    await post({ runId, from: "coordinator", text: "@all news for everyone" });
-    await post({ runId, from: "alice", text: "@alice talking to myself" });
+    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
+    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
+    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
 
     const woken = extractMessages(
       parseJsonText(
@@ -322,13 +340,17 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
     expect(narratorRead["effect"]).toBe("allow");
   });
 
-  test("permission handler does not throw on a frozen event", () => {
+  test("permission handler does not throw on a frozen event, and the unapplied deny is loud (#169)", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
     const handler = permissionHandlers.get("evaluate");
     if (!handler) throw new Error("permission evaluate handler not registered");
     const frozen = Object.freeze({ agent: "narrator", action: "shell", effect: "allow" });
-    expect(() => handler(frozen)).not.toThrow();
+    const lines = captureWarnLines(() => {
+      expect(() => handler(frozen)).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
+    expect(lines.join("\n")).toContain("never proven on the live host");
   });
 
   test("tool.execute.before denies view_write from non-narrator/coordinator agents only", () => {
@@ -410,12 +432,12 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
       await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
     ) as { seq?: unknown };
     expect(typeof workerPost.seq).toBe("number");
-    // Unknown/absent agent stays unconstrained (only exact standing roles
-    // bind), matching the default-agent E2E flow.
-    const unknownPost = parseJsonText(
-      await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }),
-    ) as { seq?: unknown };
-    expect(typeof unknownPost.seq).toBe("number");
+    // Unknown/absent agent now fails closed (#168): authorship must not
+    // default open. The dedicated #168 matrix test below pins every shape.
+    expectError(await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }));
+    expectError(
+      await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }, { agent: "" }),
+    );
   });
 
   test("plan_write fails closed for non-coordinator agents (#113)", async () => {
@@ -452,9 +474,11 @@ describe("hooks (best-effort, unverified deny-mutation — M4 proves)", () => {
   test("a throwing permission registrar does not break setup; cleanup returns notes", () => {
     const { ctx, tools } = fakeContext({ throwOnPermissionHook: true });
     let cleanup: ReturnType<typeof plugin.setup> | undefined;
-    expect(() => {
-      cleanup = plugin.setup(ctx);
-    }).not.toThrow();
+    captureWarnLines(() => {
+      expect(() => {
+        cleanup = plugin.setup(ctx);
+      }).not.toThrow();
+    });
     expect(tools.map((tool) => tool.name)).toContain("ping");
     if (!cleanup) throw new Error("setup returned no cleanup");
     const notes = cleanup();
@@ -642,10 +666,215 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const revoked = Proxy.revocable({ agent: "narrator", action: "shell", tool: "view_write" }, {});
     revoked.revoke();
     const malformed: unknown[] = [null, undefined, "shell", 42, {}, throwingAgent, throwingExtensible, revoked.proxy];
-    for (const event of malformed) {
-      expect(() => permission(asEvent(event))).not.toThrow();
-      expect(() => before(asEvent(event))).not.toThrow();
+    captureWarnLines(() => {
+      for (const event of malformed) {
+        expect(() => permission(asEvent(event))).not.toThrow();
+        expect(() => before(asEvent(event))).not.toThrow();
+      }
+      expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
+    });
+  });
+});
+
+// Tier 1C regression suites (#168/#169/#243). Each test below fails on the
+// pre-fix plugin (verified by stash-and-run against the base sources).
+describe("board_post identity fail-closed (#168)", () => {
+  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string }> {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "identity matrix" }),
+    ) as { runId: string };
+    return { post: toolByName(tools, "board_post").execute, runId: created.runId };
+  }
+
+  test("unknown/empty/object-shaped/sharded agents are refused for every author", async () => {
+    const { post, runId } = await setupRun();
+    const refusedContexts: Array<[string, unknown]> = [
+      ["no call context", undefined],
+      ["empty context", {}],
+      ["empty agent", { agent: "" }],
+      ["blank agent", { agent: "   " }],
+      ["object agent narrator", { agent: { name: "narrator" } }],
+      ["object agent id coordinator", { agent: { id: "coordinator" } }],
+      ["array agent", { agent: ["coordinator"] }],
+      ["numeric agent", { agent: 42 }],
+      ["shard narrator-1", { agent: "narrator-1" }],
+      ["shard coordinator-1", { agent: "coordinator-1" }],
+      ["lookalike worker-coordinator", { agent: "worker-coordinator" }],
+      ["nested info object agent", { info: { agent: { name: "monitor" } } }],
+    ];
+    for (const [label, callCtx] of refusedContexts) {
+      for (const from of ["coordinator", "narrator", "alice"]) {
+        const text = expectError(
+          await post({ runId, from, text: `${label} spoof` }, callCtx as never),
+        );
+        expect(text).toContain("board_post denied");
+      }
     }
-    expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
+  });
+
+  test("legitimate coordinator and named-member identities still post", async () => {
+    const { post, runId } = await setupRun();
+    const okCases: Array<[string, string, unknown]> = [
+      ["exact coordinator", "coordinator", { agent: "coordinator" }],
+      ["case-variant Coordinator", "coordinator", { agent: "Coordinator" }],
+      ["exact narrator as itself", "narrator", { agent: "narrator" }],
+      ["exact monitor as itself", "monitor", { agent: "MONITOR" }],
+      ["worker agent, instance member name", "alice", { agent: "worker" }],
+      ["named member shard alice-1", "alice-1", { agent: "alice-1" }],
+      ["nested info string agent coordinator", "coordinator", { info: { agent: "coordinator" } }],
+    ];
+    for (const [label, from, callCtx] of okCases) {
+      const posted = parseJsonText(
+        await post({ runId, from, text: `${label} post` }, callCtx as never),
+      ) as { seq?: unknown; from?: unknown };
+      expect(typeof posted.seq).toBe("number");
+      expect(posted.from).toBe(from);
+    }
+  });
+
+  test("exact standing roles stay bound to their own name", async () => {
+    const { post, runId } = await setupRun();
+    expectError(await post({ runId, from: "alice", text: "spoof" }, { agent: "verifier" }));
+    expectError(await post({ runId, from: "coordinator", text: "spoof" }, { agent: "monitor" }));
+  });
+});
+
+describe("permission hook shape variants + verified deny (#169)", () => {
+  test("shell denial covers bash/shell.execute/tool-field/object/info/shard variants", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const denyCases: Array<Record<string, unknown>> = [
+      { agent: "narrator", action: "bash", effect: "allow" },
+      { agent: "narrator", action: "shell.execute", effect: "allow" },
+      { agent: "narrator", action: "Shell", effect: "allow" },
+      { agent: "monitor", tool: "shell", effect: "allow" },
+      { agent: "monitor", tool: { name: "bash" }, effect: "allow" },
+      { agent: { name: "narrator" }, action: "shell", effect: "allow" },
+      { agent: { id: "monitor" }, action: "shell", effect: "allow" },
+      { info: { agent: "narrator" }, action: "shell", effect: "allow" },
+      { info: { agent: { name: "monitor" } }, action: "shell", effect: "allow" },
+      { agent: "narrator-1", action: "shell", effect: "allow" },
+      { agent: "team/monitor", action: "bash", effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+    }
+    const allowCases: Array<Record<string, unknown>> = [
+      { agent: "alice", action: "shell", effect: "allow" },
+      { agent: "narrator", action: "read", effect: "allow" },
+      { agent: "coordinator", action: "bash", effect: "allow" },
+      { agent: "worker", action: "shell.execute", effect: "allow" },
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("non-extensible event: deny is loud and the handler never throws", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const sealed = Object.preventExtensions({ agent: "narrator", action: "shell", effect: "allow" });
+    const lines = captureWarnLines(() => {
+      expect(() => handler(sealed)).not.toThrow();
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
+    expect(lines.join("\n")).toContain("narrator");
+  });
+
+  test("hook registration failure is loud at setup, not only in cleanup notes", () => {
+    const { ctx } = fakeContext({ throwOnPermissionHook: true });
+    const lines = captureWarnLines(() => {
+      plugin.setup(ctx);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: hook registration failed (permission hook (evaluate))");
+    expect(lines.join("\n")).toContain("boom-permission");
+  });
+
+  test("missing hook registrars are loud at setup (hookless plugin is visible)", () => {
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (editor: unknown) => void) =>
+          fn({ namespace: () => {}, add: () => {} }),
+      },
+    };
+    const lines = captureWarnLines(() => {
+      plugin.setup(ctx as PluginContext);
+    });
+    expect(lines.join("\n")).toContain("[teamwork] WARN: hook registration degraded");
+  });
+
+  test("tool.execute.before shape variants: object tool names still gate view/plan writes", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+    const objectTool: Record<string, unknown> = { tool: { name: "teamwork_view_write" }, agent: "alice", effect: "allow" };
+    handler(objectTool);
+    expect(objectTool["effect"]).toBe("deny");
+    const infoTool: Record<string, unknown> = { info: { name: "plan_write", agent: "narrator" }, effect: "allow" };
+    handler(infoTool);
+    expect(infoTool["effect"]).toBe("deny");
+  });
+});
+
+describe("workers must not spawn subagents (#243)", () => {
+  test("tool.execute.before denies spawn tools for non-coordinators and allows coordinator", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    captureWarnLines(() => plugin.setup(ctx));
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+    const denyCases: Array<Record<string, unknown>> = [
+      { tool: "task", agent: "worker", effect: "allow" },
+      { tool: "subagent", agent: "alice", effect: "allow" },
+      { tool: "teamwork_task", agent: "narrator", effect: "allow" },
+      { tool: { name: "spawn" }, agent: "monitor", effect: "allow" },
+      { tool: "task", effect: "allow" },
+      { tool: "task", agent: { name: "coordinator" }, effect: "allow" },
+      { tool: "subagent_spawn", agent: "coordinator-1", effect: "allow" },
+    ];
+    for (const event of denyCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+    }
+    const allowCases: Array<Record<string, unknown>> = [
+      { tool: "task", agent: "coordinator", effect: "allow" },
+      { tool: "teamwork_subagent", agent: "Coordinator", effect: "allow" },
+      { tool: "todowrite", agent: "worker", effect: "allow" },
+      { tool: "board_post", agent: "worker", effect: "allow" },
+    ];
+    for (const event of allowCases) {
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+    }
+  });
+
+  test("permission.evaluate denies spawn actions for non-coordinators only", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    captureWarnLines(() => plugin.setup(ctx));
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const deniedCases: Array<Record<string, unknown>> = [
+      { agent: "worker", action: "subagent", effect: "allow" },
+      { agent: "alice", action: "task", effect: "allow" },
+      { action: "spawn", effect: "allow" },
+      { agent: "verifier", tool: "task", effect: "allow" },
+    ];
+    for (const event of deniedCases) {
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+    }
+    const allowed: Record<string, unknown> = { agent: "coordinator", action: "subagent", effect: "allow" };
+    handler(allowed);
+    expect(allowed["effect"]).toBe("allow");
   });
 });
