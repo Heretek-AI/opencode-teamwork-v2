@@ -1517,6 +1517,8 @@ interface WorkflowRecord {
   logs: string[];
   phases: string[];
   workspaces: string[];
+  /** Ephemeral share/branch member names created by this workflow (#341), reaped on settle. */
+  ephemeralMembers: string[];
   sessions: Set<string>;
   createdSessions: Set<string>;
   /** Synchronous agent-creation reservations held between the cap check and session creation (parallel calls cannot both pass). */
@@ -1815,20 +1817,46 @@ async function interruptInFlight(rt: WorkflowRuntime, record: WorkflowRecord): P
 }
 
 /**
- * Workflow settle cleanup (§3.4b): interrupt anything still in flight,
- * then remove every tracked session best-effort (trajectories/results
- * were already extracted). Ephemeral share/branch members and their
- * workspaces deliberately remain (paths are in the result payload).
+ * Workflow settle cleanup (§3.4b, #341): interrupt anything still in
+ * flight, remove every tracked session best-effort (trajectories/results
+ * were already extracted), then reap ephemeral share/branch workspaces
+ * (agy deletes them when the agent exits): remove the workspace dir, mark
+ * the ephemeral member killed, and drop its process-local bound/depth
+ * registrations. Explicit-path and inherit workspaces are never touched;
+ * the created paths stay in the result payload as history.
  */
 async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   await interruptInFlight(rt, record);
   const removeFn = hostFn(rt.hostCtx, "session", "remove");
-  if (removeFn === undefined) return;
-  for (const sessionID of [...record.sessions]) {
+  if (removeFn !== undefined) {
+    for (const sessionID of [...record.sessions]) {
+      try {
+        await removeFn({ sessionID });
+      } catch (error) {
+        record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+      }
+    }
+  }
+  if (record.ephemeralMembers.length === 0) return;
+  let runDir: string;
+  try {
+    runDir = wfRunDir(rt);
+  } catch (error) {
+    record.logs.push(boundedEcho(`cleanup ephemeral reaping skipped: ${detailText(error)}`));
+    return;
+  }
+  for (const memberName of [...record.ephemeralMembers]) {
     try {
-      await removeFn({ sessionID });
+      const before = getMember(runDir, memberName);
+      if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
+      const marked = markMemberKilled(runDir, memberName);
+      const sid = marked.sessionID ?? before.sessionID;
+      if (sid !== null) {
+        boundMemberSessionIDs.delete(sid);
+        workflowSessionDepths.delete(sid);
+      }
     } catch (error) {
-      record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+      record.logs.push(boundedEcho(`cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`));
     }
   }
 }
@@ -2179,6 +2207,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           parentMember: "coordinator",
           workspace: { mode: workspace },
         });
+        // Track for settle reaping (#341) even if workspace creation fails
+        // below (the member record itself must not be stranded live).
+        record.ephemeralMembers.push(memberName);
       } catch (error) {
         throw new WorkflowError(`agent workspace "${workspace}" addMember step failed for ${memberName}: ${detailText(error)}`);
       }
@@ -5013,7 +5044,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed; ephemeral workspaces remain.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema?,opts?}, agentMany {items,prompt,schema?,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate: with schema the child must reply ONLY JSON (parsed+validated or WorkflowError); without, last assistant text. opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -5106,6 +5137,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           logs: [],
           phases: [],
           workspaces: [],
+          ephemeralMembers: [],
           sessions: new Set(),
           createdSessions: new Set(),
           reservedSessions: 0,

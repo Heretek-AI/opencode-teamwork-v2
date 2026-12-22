@@ -4279,7 +4279,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await execute({ description: "x", script: "return 1;", bogus: true }, wfCoordCtx));
   });
 
-  test("share workspace: requires runId; with runId creates ephemeral member+workspace that remain after cleanup", async () => {
+  test("share workspace: requires runId; with runId creates ephemeral member+workspace that are reaped after cleanup (#341)", async () => {
     const gitDir = makeGitProject();
     try {
       const deniedSetup = wfSetup({ projectDir: gitDir });
@@ -4311,13 +4311,52 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
       expect(member.parentMember).toBe("coordinator");
       expect(member.workspace.mode).toBe("share");
-      const wsPath = member.workspace.path as string;
-      expect(existsSync(wsPath)).toBe(true);
+      const wsPath = (hostCreateArgs(captured)[0]?.["location"] as Record<string, unknown>)?.["directory"] as string;
+      expect(wsPath).toBeDefined();
       expect(hostCreateArgs(captured)[0]).toMatchObject({ location: { directory: wsPath } });
       expect(out["workspaces"]).toEqual([wsPath]);
-      // Cleanup removed the session; member + workspace deliberately remain.
+      // #341: settle cleanup removed the session AND reaped the ephemeral
+      // workspace (dir gone, path cleared, member marked killed); the
+      // created path remains only as payload history.
       expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
-      expect(existsSync(wsPath)).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+      const reaped = listMembers(handle.runDir).find((entry) => entry.name === member.name);
+      expect(reaped?.state).toBe("killed");
+      expect(reaped?.workspace.path).toBeUndefined();
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#341 workflow settle reaps ephemeral share/branch workspaces and kills the ephemeral member", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = wfSetup({ projectDir: gitDir });
+      captured.host.assistantForPrompt = () => '{"ok":true}';
+      const handle = createRun(gitDir, { goal: "wf-reap" });
+      const out = await runWorkflow(captured, {
+        description: "share-reap",
+        runId: handle.runId,
+        script: JSON.stringify({
+          steps: [
+            { agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } },
+            { agent: { prompt: "branchme", schema: { type: "object" }, opts: { workspace: "branch" } } },
+          ],
+        }),
+      });
+      expect(out["status"]).toBe("completed");
+      const workspaces = (out["workspaces"] as string[]).slice().sort();
+      expect(workspaces).toHaveLength(2);
+      for (const wsPath of workspaces) {
+        expect(existsSync(wsPath)).toBe(false);
+      }
+      const ephemeral = listMembers(handle.runDir).filter((entry) => entry.name.startsWith("wf-"));
+      expect(ephemeral).toHaveLength(2);
+      for (const member of ephemeral) {
+        expect(member.state).toBe("killed");
+        expect(member.workspace.path).toBeUndefined();
+        expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
+      }
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
     }
