@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   findEmptyCatchOffsets,
   hasEmptyCatch,
+  hasExplicitAnyOrTsIgnore,
   hasFocusedOrSkippedTest,
   maskNonCode,
 } from "../../scripts/lint.mjs";
@@ -27,6 +28,22 @@ describe("lint hasEmptyCatch (#158/#170/#194)", () => {
     expect(hasEmptyCatch("p.catch(() => void 0);")).toBe(true);
     expect(hasEmptyCatch("p.catch(function () {});")).toBe(true);
     expect(hasEmptyCatch('p["catch"](() => {});')).toBe(true);
+  });
+
+  test("flags identifier handlers bound to a same-file noop (#280)", () => {
+    expect(hasEmptyCatch("const noop = () => {}; p.catch(noop);")).toBe(true);
+    expect(hasEmptyCatch("const swallow = () => { /* x */ }; p.catch(swallow);")).toBe(true);
+    expect(hasEmptyCatch("function swallow() {} p.catch(swallow);")).toBe(true);
+    expect(hasEmptyCatch("const a = () => {}; const b = a; p.catch(b);")).toBe(true);
+    expect(hasEmptyCatch("const h = async () => void 0; p.catch(h);")).toBe(true);
+  });
+
+  test("does not flag identifier handlers bound to effectful or unknown handlers (#280)", () => {
+    expect(hasEmptyCatch("const h = () => recover(); p.catch(h);")).toBe(false);
+    expect(hasEmptyCatch("function h() { recover(); } p.catch(h);")).toBe(false);
+    // Imported/unknown identifiers and member handlers cannot be judged locally.
+    expect(hasEmptyCatch("p.catch(importedHandler);")).toBe(false);
+    expect(hasEmptyCatch("p.catch(obj.noop);")).toBe(false);
   });
 
   test("does not flag effectful catches", () => {
@@ -78,6 +95,35 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest("const only = cfg.only;")).toBe(false);
     expect(hasFocusedOrSkippedTest('// test.only("x")\ntest("x", () => {});')).toBe(false);
     expect(hasFocusedOrSkippedTest('const s = "test.only(";\ntest("x", () => {});')).toBe(false);
+  });
+});
+
+describe("lint hasExplicitAnyOrTsIgnore (#281)", () => {
+  test("flags explicit any in type positions", () => {
+    expect(hasExplicitAnyOrTsIgnore("const x: any = 1;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("const v = f() as any;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type T = Array<any>;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type R = Record<string, any>;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("function g(): any { return 1; }")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type U = string | any;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type W<T extends any> = T;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("const y = <any>z;")).toBe(true);
+  });
+
+  test("flags @ts-ignore / @ts-nocheck comment directives", () => {
+    expect(hasExplicitAnyOrTsIgnore("// @ts-ignore\nfoo();")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("foo(); // @ts-ignore reason\nbar();")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("/* @ts-nocheck */")).toBe(true);
+  });
+
+  test("does not flag prose, strings, or identifiers containing any", () => {
+    expect(hasExplicitAnyOrTsIgnore("// any old thing\nconst x = 1;")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore('const s = "any";')).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore('const s = "@ts-ignore";')).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("const anything = manyThings();")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("obj.any();")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("const any = 1;")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("type Cfg = { any: string };")).toBe(false);
   });
 });
 

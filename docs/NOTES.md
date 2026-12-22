@@ -42,11 +42,11 @@ URL: https://github.com/google-antigravity/antigravity-cli/releases/download/1.6
 sha256(tar.gz): 773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
   .scratch/agy-fresh/agy_cli_linux_x64.tar.gz
 contains: antigravity (352.8M ELF x86-64, stripped)
-$ sha256sum .scratch/agy-fresh/antigravity /home/john/.local/bin/agy
+$ sha256sum .scratch/agy-fresh/antigravity ~/.local/bin/agy
 93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  .scratch/agy-fresh/antigravity
-93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  /home/john/.local/bin/agy
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  ~/.local/bin/agy
 $ .scratch/agy-fresh/antigravity --version  ->  1.6.1
-$ cmp .scratch/agy-fresh/antigravity /home/john/.local/bin/agy -> IDENTICAL
+$ cmp .scratch/agy-fresh/antigravity ~/.local/bin/agy -> IDENTICAL
 ```
 
 Installed binary `--help` lists subcommands: `acp, agent(s), agentview, changelog, conversations, install, login/logout, mcp, mic-serve, models, plugin(s), remote-control, server, update, usage` and print-mode flags (`--print/-p, --output-format text|json|stream-json, --input-format, --json-schema, --model, --effort none|low|medium|high|xhigh|max, --mode accept-edits|auto|plan, --sandbox, --dangerously-skip-permissions`).
@@ -181,12 +181,12 @@ Proofs (verbatim diagnostics):
 Fix-time re-hash (read-only; `agy` not executed — live execution stays behind `.audit-traces/bin/trace-agy.*`):
 
 ```text
-$ sha256sum /home/john/.local/bin/agy /home/john/.local/bin/agy.1797953600316158471.old
-d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab  /home/john/.local/bin/agy
-93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  /home/john/.local/bin/agy.1797953600316158471.old
-$ stat -c '%s %y %n' /home/john/.local/bin/agy /home/john/.local/bin/agy.1797953600316158471.old
-374969320 2026-12-22 10:33:23.138655057 -0500 /home/john/.local/bin/agy
-369959912 2026-12-19 15:46:45.103216522 -0500 /home/john/.local/bin/agy.1797953600316158471.old
+$ sha256sum ~/.local/bin/agy ~/.local/bin/agy.1797953600316158471.old
+d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab  ~/.local/bin/agy
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  ~/.local/bin/agy.1797953600316158471.old
+$ stat -c '%s %y %n' ~/.local/bin/agy ~/.local/bin/agy.1797953600316158471.old
+374969320 2026-12-22 10:33:23.138655057 -0500 ~/.local/bin/agy
+369959912 2026-12-19 15:46:45.103216522 -0500 ~/.local/bin/agy.1797953600316158471.old
 ```
 
 - Matches #457/#479 verbatim (current sha/size/mtime; the preserved `.old` hashes exactly to the M0 pin, so the original pin was real and the installed binary has since silently auto-updated, +5009408 B). BuildIDs (`readelf -n`): current `92d7ed5faebbd7b7125ba013555e3948`, `.old` `c9ca673d44b101b86d710ad15df4d5da`.

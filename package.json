@@ -18,6 +18,9 @@
     "dist/core/index.js",
     "dist/plugin/index.js",
     "dist/cli/index.js",
+    "dist/core/index.d.ts",
+    "dist/plugin/index.d.ts",
+    "dist/cli/index.d.ts",
     "agents/coordinator.md",
     "agents/worker.md",
     "agents/narrator.md",
@@ -30,8 +33,11 @@
     "SECURITY.md",
     "AGENTS.md"
   ],
+  "main": "./dist/plugin/index.js",
+  "types": "./dist/plugin/index.d.ts",
   "exports": {
     ".": {
+      "types": "./dist/plugin/index.d.ts",
       "bun": "./src/plugin/index.ts",
       "default": "./dist/plugin/index.js"
     }
