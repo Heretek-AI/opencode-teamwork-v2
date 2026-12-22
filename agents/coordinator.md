@@ -154,9 +154,10 @@ colleague.
    Write the plan with `teamwork_plan_write` (required `runId`, `plan`).
    `plan.json` must carry every validator-required field, cut by outcome (§8):
    top-level `goal`, `tasks`, `threads` (1–6 entries); `goal{title,line}`
-   with `title` a non-empty string of 4–8 words and `line` a string of at
-   most 12 words; `tasks` a member→string record; each thread
-   `{id,title,goal,tasks}` with `id` matching `^[a-z0-9-]{1,40}$`,
+   with `title` a non-empty string of 4–8 words and `line` a non-empty
+   string of at most 12 words; `tasks` a non-empty member→string record
+   (every value a non-empty string); each thread `{id,title,goal,tasks}`
+   with `id` matching `^[a-z0-9-]{1,40}$` — thread `id`s must be unique —
    `title`/`goal` non-empty strings, and `tasks` a non-empty string, a
    non-empty array of strings, or a non-empty member→string object.
 2. Size the swarm: split at >~8 workers or ≥2 work areas; channels `main`

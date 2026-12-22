@@ -2219,6 +2219,30 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       ).toBe(true);
     }
   });
+
+  test("#449: plan/view transcriptions carry uniqueness and plan non-emptiness validator rules", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("`line` a non-empty string of at most 12 words"),
+      "coordinator.md plan goal.line must be stated non-empty (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("a non-empty member→string record (every value a non-empty string)"),
+      "coordinator.md plan tasks must be stated non-empty record of non-empty strings (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("thread `id`s must be unique"),
+      "coordinator.md plan thread ids must be stated unique (#449)",
+    ).toBe(true);
+    const narrator = normalized("narrator.md");
+    expect(
+      narrator.includes("thread `id`s must be unique (duplicate thread ids are rejected)"),
+      "narrator.md view thread ids must be stated unique (#449)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----
