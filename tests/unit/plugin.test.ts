@@ -5232,6 +5232,33 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect((plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount()).toBe(recordsBefore);
   });
 
+  test("#424 workflow_run allowCode: any present non-boolean is refused loudly, before any script read; false runs", async () => {
+    const captured = wfSetup();
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    const validScript = JSON.stringify({ steps: [{ return: 42 }] });
+    for (const bad of ["true", "yes", 1, 0, null, {}, []]) {
+      const err = expectError(
+        await execute({ description: "allowcode-type", script: validScript, allowCode: bad }, wfCoordCtx),
+      );
+      expect(err).toContain("allowCode");
+      expect(err).toContain("boolean");
+    }
+    // Validation precedes the scriptPath read: a missing file must not mask
+    // the allowCode refusal (and no file content is touched for stale callers).
+    const early = expectError(
+      await execute({ description: "allowcode-early", scriptPath: "wf-definitely-missing.js", allowCode: "true" }, wfCoordCtx),
+    );
+    expect(early).toContain("allowCode");
+    const earlyTrue = expectError(
+      await execute({ description: "allowcode-early-true", scriptPath: "wf-definitely-missing.js", allowCode: true }, wfCoordCtx),
+    );
+    expect(earlyTrue).toContain("allowCode:true is no longer supported");
+    // Boolean false (and omission) run normally.
+    const ran = await runWorkflow(captured, { description: "allowcode-false", script: validScript, allowCode: false });
+    expect(ran["status"]).toBe("completed");
+    expect(ran["result"]).toBe(42);
+  });
+
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = () => '{"n":1}';

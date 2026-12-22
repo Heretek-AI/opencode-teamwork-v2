@@ -5867,7 +5867,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         waitMsBeforeAsync: { type: "integer", minimum: 0, maximum: MAX_WORKFLOW_WAIT_MS, description: "Milliseconds to await inline before returning {status:\"running\"} and continuing in background (default 0 = await completion)." },
         cwd: { type: "string", minLength: 1, description: "Existing directory used as the inherit workspace location (default: setup location)." },
         runId: runIdSchema(),
-        allowCode: { type: "boolean", description: "Deprecated: JS code evaluation was removed; true is always rejected. Kept in schema so stale callers fail loudly instead of silently." },
+        allowCode: { type: "boolean", description: "Deprecated: JS code evaluation was removed; true is always rejected and any present non-boolean is refused too. Kept in schema so stale callers fail loudly instead of silently." },
       },
       required: ["description"],
       additionalProperties: false,
@@ -5887,6 +5887,22 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           "allowCode",
         ]);
         requireNonEmptyString(recordIn, "description");
+        // #424: deprecated allowCode is validated BEFORE any script read
+        // or record storage. Any present non-boolean ("true", 1, null, {})
+        // is refused loudly — checking only `=== true` silently executed
+        // stale callers that believed they had toggled code mode. Boolean
+        // true keeps the designed loud rejection; false/omitted proceed.
+        if (recordIn["allowCode"] !== undefined && typeof recordIn["allowCode"] !== "boolean") {
+          throw new InputError(
+            `workflow_run allowCode must be a boolean when present: ${boundedEcho(recordIn["allowCode"])} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
+          );
+        }
+        if (recordIn["allowCode"] === true) {
+          throw new InputError(
+            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
+          );
+        }
+        const allowCode = false;
         const hasScript = recordIn["script"] !== undefined;
         const hasScriptPath = recordIn["scriptPath"] !== undefined;
         if (hasScript && hasScriptPath) {
@@ -5966,14 +5982,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           budgets: [],
           callSeq: 0,
         };
-        // Reject deprecated allowCode BEFORE storing any record (a stored
+        // allowCode was rejected at the top of execute (#424), before the
+        // script read and before any record could be stored (a stored
         // record would linger in "running" forever for a rejected call).
-        const allowCode = recordIn["allowCode"] === true;
-        if (allowCode) {
-          throw new InputError(
-            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
-          );
-        }
         // #408 args byte cap — also BEFORE storing any record (same
         // lingering-running-record hazard as allowCode above). Serialized
         // size is the bound that matters for fan-out via {$args:true}.
