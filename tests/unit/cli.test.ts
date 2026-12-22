@@ -23,18 +23,26 @@ import {
   opencodeConfigPath,
   PACKAGE_VERSION,
   parseExperimentalConfig,
+  formatTierLine,
+  memberStatusLine,
+  normalizeStallReport,
+  parseTierModelSpec,
   wakesCliMember,
   type CliIO,
   type CoreSeam,
   type DoctorInfo,
+  type TierModelRef,
   type VersionProbeResult,
 } from "../../src/cli/index.ts";
 import {
   MAX_GOAL_BYTES,
+  addMember,
   appendBoardMessage,
   createRun,
+  loadRun,
   messagesFor,
   type BoardMessage,
+  type MemberModelRef,
 } from "../../src/core/index.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
@@ -1142,5 +1150,531 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     expect(gone.out.some((l) => l.startsWith("plugin: none found"))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("plugin searched:") && l.includes(missing))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+  });
+});
+
+// ---- Tier 3E-B: status member table, monitor / kill / tiers CLI (#214/#237) ----
+
+interface FakeMember {
+  name: string;
+  role: string;
+  state: string;
+  workspace: { mode: string; path?: string };
+  lastReadSeq: number;
+}
+
+function tierFakeCore(options: {
+  members?: FakeMember[];
+  board?: unknown[];
+  tiers?: Record<string, MemberModelRef>;
+  land?: { landed: boolean; commitsAhead: number };
+  stallReport?: unknown;
+  membersThrow?: Error;
+}) {
+  const members: FakeMember[] = (options.members ?? []).map((m) => ({ ...m, workspace: { ...m.workspace } }));
+  const tiers: Record<string, MemberModelRef> = { ...(options.tiers ?? {}) };
+  const calls = {
+    killed: [] as string[],
+    landCalls: 0,
+    setTier: [] as Array<{ tier: string; ref: TierModelRef | null }>,
+    stallInput: undefined as
+      | { members: unknown[]; board: unknown[]; doneSeq: number | null }
+      | undefined,
+  };
+  const core: CoreSeam = {
+    createRun: () => ({}),
+    listRuns: () => [],
+    readBoard: () => options.board ?? [],
+    resolveRunDir: () => "/fake/run-1",
+    listMembers: () => {
+      if (options.membersThrow !== undefined) throw options.membersThrow;
+      return members;
+    },
+    getMember: (_runDir, name) => {
+      const found = members.find((m) => m.name === name);
+      if (found === undefined) throw new Error(`unknown member: ${name}`);
+      return found;
+    },
+    landMemberWorkspace: () => {
+      calls.landCalls += 1;
+      return options.land ?? { landed: true, commitsAhead: 0 };
+    },
+    markMemberKilled: (_runDir, name) => {
+      calls.killed.push(name);
+      const found = members.find((m) => m.name === name);
+      if (found !== undefined) found.state = "killed";
+      return found;
+    },
+    loadRun: () => ({ runId: "run-1", projectDir: "/fake", workflowTiers: { ...tiers } }),
+    detectStall: (input) => {
+      calls.stallInput = input;
+      return (
+        options.stallReport ?? { stalled: false, citeSeqs: [], sinceSeq: null, summary: "" }
+      );
+    },
+    setWorkflowTier: (_runDir, tier, ref) => {
+      calls.setTier.push({ tier, ref });
+      if (ref === null) delete tiers[tier];
+      else tiers[tier] = ref;
+      return ref;
+    },
+  };
+  return { core, calls, members, tiers };
+}
+
+const alphaMember: FakeMember = {
+  name: "alpha",
+  role: "worker",
+  state: "waiting",
+  workspace: { mode: "share", path: "/proj/.teamwork-workspaces/run-1/alpha" },
+  lastReadSeq: 3,
+};
+
+describe("Tier 3E-B #214: status member table", () => {
+  function statusCore(listMembersImpl?: CoreSeam["listMembers"]): CoreSeam {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-status-members-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    return {
+      createRun: () => ({}),
+      listRuns: () => [
+        { runId: "run-1", createdAt: "2026-12-22T00:00:00.000Z", messages: 1, runDir },
+      ],
+      readBoard: () => [],
+      ...(listMembersImpl !== undefined ? { listMembers: listMembersImpl } : {}),
+    };
+  }
+
+  test("member sublines render under the run line in file order (path-or-mode)", async () => {
+    const core = statusCore(() => [
+      alphaMember,
+      { name: "bob", role: "verifier", state: "working", workspace: { mode: "inherit" }, lastReadSeq: 0 },
+    ]);
+    const { io, out } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(0);
+    expect(out).toEqual([
+      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none",
+      "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
+      "  member bob state=working role=verifier workspace=inherit lastReadSeq=0",
+    ]);
+    // memberStatusLine unit shape (same rendering).
+    expect(memberStatusLine(alphaMember as unknown as Record<string, unknown>)).toBe(
+      "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
+    );
+  });
+
+  test("corrupt members.json WARNs and makes status unhealthy (exit 1)", async () => {
+    const core = statusCore(() => {
+      throw new Error("invalid JSON in members.json");
+    });
+    const { io, out, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(out[0]).toContain("run-1");
+    expect(out.some((l) => l.includes("member alpha"))).toBe(false);
+    expect(err.some((l) => l.startsWith("WARN:") && l.includes("members.json") && l.includes("run-1"))).toBe(true);
+  });
+
+  test("no listMembers seam (legacy fake) prints no sublines and stays exit 0", async () => {
+    const { io, out } = captureIO({ core: statusCore() });
+    expect(await main(["status"], io)).toBe(0);
+    expect(out).toHaveLength(1);
+  });
+
+  test("real core: addMember members show in status; corrupt members.json exits 1 with WARN", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "member status real", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+
+    const ok = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], ok.io)).toBe(0);
+    expect(ok.out.some((l) => l === "  member alpha state=waiting role=worker workspace=inherit lastReadSeq=0")).toBe(true);
+
+    writeFileSync(join(handle.runDir, "members.json"), "{broken");
+    const bad = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], bad.io)).toBe(1);
+    expect(bad.out.some((l) => l.startsWith(handle.runId))).toBe(true);
+    expect(bad.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
+  });
+});
+
+describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)", () => {
+  test("no stall prints 'stall: none' exit 0; doneSeq is last coordinator done seq", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [
+        { seq: 1, from: "coordinator", text: "[done] everything", kind: "done" },
+        { seq: 2, from: "worker", text: "late note", kind: "message" },
+      ],
+    });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(0);
+    expect(out).toEqual(["stall: none"]);
+    expect(err).toEqual([]);
+    expect(fake.calls.stallInput?.doneSeq).toBe(1);
+    expect(fake.calls.stallInput?.members).toHaveLength(1);
+  });
+
+  test("doneSeq is null when no coordinator done post exists", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [{ seq: 1, from: "coordinator", text: "@alpha brief", kind: "message" }],
+    });
+    const { io } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(0);
+    expect(fake.calls.stallInput?.doneSeq).toBeNull();
+  });
+
+  test("stalled prints cause/waitingOn/cite/since + summary and exits 3", async () => {
+    const fake = tierFakeCore({
+      members: [alphaMember],
+      board: [{ seq: 7, from: "worker", text: "@coordinator [done] brief=#1 landed", kind: "message" }],
+      stallReport: {
+        stalled: true,
+        cause: "idle",
+        waitingOn: ["coordinator", "alpha"],
+        citeSeqs: [4, 7],
+        sinceSeq: 7,
+        summary: "everyone waiting",
+      },
+    });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(3);
+    expect(out).toEqual([
+      "stall: idle waitingOn=coordinator,alpha cite=#4,#7 since=7",
+      "everyone waiting",
+    ]);
+    expect(normalizeStallReport(fake.calls.stallInput === undefined ? null : { stalled: true }).stalled).toBe(true);
+  });
+
+  test("flag errors exit 2 with usage (missing/invalid runId, unknown flag, duplicate --project)", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["monitor"],
+      ["monitor", "Bad_ID"],
+      ["monitor", "run-1", "--bogus"],
+      ["monitor", "run-1", "extra"],
+      ["monitor", "run-1", "--project", "/tmp/a", "--project", "/tmp/b"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("runtime failure (listMembers throws) exits 1", async () => {
+    const fake = tierFakeCore({ membersThrow: new Error("invalid JSON in members.json") });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["monitor", "run-1"], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err[0]).toStartWith("ERROR:");
+  });
+
+  test("REAL core monitor with no members prints stall: none (BLOCKED on 3E-A detectStall pre-integration)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "monitor real none", xdgDataHome: xdg });
+    const { io, out, err } = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], io)).toBe(0);
+    expect(out).toEqual(["stall: none"]);
+    expect(err).toEqual([]);
+  });
+});
+
+describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
+  const killedLine =
+    "killed alpha (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)";
+
+  test("landed member: sets flag and prints the plugin-session boundary verbatim", async () => {
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: true, commitsAhead: 0 } });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+    expect(fake.calls.landCalls).toBe(1);
+  });
+
+  test("already killed: 'already killed <member>' exit 0, no land check, no re-flag", async () => {
+    const fake = tierFakeCore({ members: [{ ...alphaMember, state: "killed" }] });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(out).toEqual(["already killed alpha"]);
+    expect(fake.calls.killed).toEqual([]);
+    expect(fake.calls.landCalls).toBe(0);
+  });
+
+  test("unknown member is ERROR exit 1 and never flagged", async () => {
+    const fake = tierFakeCore({ members: [alphaMember] });
+    const { io, out, err } = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "ghost"], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err[0]).toContain("ERROR:");
+    expect(err[0]).toContain("ghost");
+    expect(fake.calls.killed).toEqual([]);
+  });
+
+  test("unlanded commits refuse without --force (commitsAhead named, not flagged); --force overrides", async () => {
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: false, commitsAhead: 2 } });
+    const refused = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], refused.io)).toBe(1);
+    expect(refused.out).toEqual([]);
+    expect(refused.err[0]).toContain("commitsAhead=2");
+    expect(fake.calls.killed).toEqual([]);
+
+    const forced = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(0);
+    expect(forced.out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("flag errors exit 2: missing member, duplicate/valued --force, unknown flag, extra arg", async () => {
+    const fake = tierFakeCore({ members: [alphaMember] });
+    for (const argv of [
+      ["kill"],
+      ["kill", "run-1"],
+      ["kill", "Bad_ID", "alpha"],
+      ["kill", "run-1", "alpha", "--force", "--force"],
+      ["kill", "run-1", "alpha", "--force=true"],
+      ["kill", "run-1", "alpha", "--bogus"],
+      ["kill", "run-1", "alpha", "extra"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.killed).toEqual([]);
+  });
+
+  test("real core: kill sets the flag; repeat kill is already-killed; unknown exits 1", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "kill real", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+
+    const first = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(0);
+    expect(first.out).toEqual([killedLine]);
+
+    const again = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha"], again.io)).toBe(0);
+    expect(again.out).toEqual(["already killed alpha"]);
+
+    const ghost = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
+    expect(ghost.err[0]).toContain("ERROR:");
+  });
+});
+
+describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
+  test("parseTierModelSpec: variant at LAST '#', provider at FIRST '/', slash required", () => {
+    expect(parseTierModelSpec("magpie/group/muse-ember#high")).toEqual({
+      ok: true,
+      ref: { id: "group/muse-ember", providerID: "magpie", variant: "high" },
+    });
+    expect(parseTierModelSpec("magpie/group/muse-ember")).toEqual({
+      ok: true,
+      ref: { id: "group/muse-ember", providerID: "magpie" },
+    });
+    expect(parseTierModelSpec("a/b/c#d#e")).toEqual({
+      ok: true,
+      ref: { id: "b/c#d", providerID: "a", variant: "e" },
+    });
+    expect(parseTierModelSpec("noslash").ok).toBe(false);
+    expect(parseTierModelSpec("/model").ok).toBe(false);
+    expect(parseTierModelSpec("prov/").ok).toBe(false);
+    expect(parseTierModelSpec("prov/model#").ok).toBe(false);
+    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe(
+      "pro=magpie/group/muse#managed",
+    );
+    expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "high" })).toBe("pro=p/m#high");
+  });
+
+  test("empty tiers list prints 'no workflow tiers set' (default and --list)", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [["tiers", "run-1"], ["tiers", "run-1", "--list"]]) {
+      const { io, out } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(0);
+      expect(out).toEqual(["no workflow tiers set"]);
+    }
+  });
+
+  test("list prints declared tiers in order with #managed/#variant suffixes", async () => {
+    const fake = tierFakeCore({
+      tiers: {
+        flash: { id: "group/muse", providerID: "magpie" },
+        pro: { id: "m2", providerID: "p", variant: "high" },
+      },
+    });
+    const { io, out } = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "--list"], io)).toBe(0);
+    expect(out).toEqual(["flash=magpie/group/muse#managed", "pro=p/m2#high"]);
+  });
+
+  test("set parses provider-at-first-slash and variant-at-last-hash; clear sends null", async () => {
+    const fake = tierFakeCore({});
+    const setRun = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "pro", "magpie/group/muse-ember#high"], setRun.io)).toBe(0);
+    expect(setRun.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+    expect(fake.calls.setTier).toEqual([
+      { tier: "pro", ref: { id: "group/muse-ember", providerID: "magpie", variant: "high" } },
+    ]);
+    expect(fake.tiers["pro"]).toEqual({ id: "group/muse-ember", providerID: "magpie", variant: "high" });
+
+    const plain = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "flash_lite", "magpie/group/muse-ember"], plain.io)).toBe(0);
+    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember#managed"]);
+
+    const cleared = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "--clear", "pro"], cleared.io)).toBe(0);
+    expect(cleared.out).toEqual(["cleared pro"]);
+    expect(fake.calls.setTier[fake.calls.setTier.length - 1]).toEqual({ tier: "pro", ref: null });
+    expect(fake.tiers["pro"]).toBeUndefined();
+  });
+
+  test("flag errors exit 2: missing slash, bad combos, duplicates, unknown flags", async () => {
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["tiers"],
+      ["tiers", "Bad_ID"],
+      ["tiers", "run-1", "pro", "noslash"],
+      ["tiers", "run-1", "pro", "/model"],
+      ["tiers", "run-1", "pro", "prov/model#"],
+      ["tiers", "run-1", "pro"],
+      ["tiers", "run-1", "pro", "p/m", "extra"],
+      ["tiers", "run-1", "--list", "--list"],
+      ["tiers", "run-1", "--list", "pro", "p/m"],
+      ["tiers", "run-1", "--list", "--clear", "pro"],
+      ["tiers", "run-1", "--clear"],
+      ["tiers", "run-1", "--clear", "pro", "extra"],
+      ["tiers", "run-1", "--clear", "pro", "--clear", "flash"],
+      ["tiers", "run-1", "--bogus"],
+      ["tiers", "run-1", "--project", "/tmp/a", "--project", "/tmp/b"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.setTier).toEqual([]);
+  });
+
+  test("real core: tiers --list on a fresh run is empty (loadRun surface, works pre-3E-A)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "tiers real list", xdgDataHome: xdg });
+    const { io, out } = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId], io)).toBe(0);
+    expect(out).toEqual(["no workflow tiers set"]);
+  });
+
+  test("REAL core tiers set/list/clear roundtrip (BLOCKED on 3E-A setWorkflowTier pre-integration)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "tiers real set", xdgDataHome: xdg });
+
+    const setRun = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "pro", "magpie/group/muse-ember#high"], setRun.io)).toBe(0);
+    expect(setRun.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+    expect(loadRun(handle.runDir, { xdgDataHome: xdg }).workflowTiers?.["pro"]).toEqual({
+      id: "group/muse-ember",
+      providerID: "magpie",
+      variant: "high",
+    });
+
+    const list = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "--list"], list.io)).toBe(0);
+    expect(list.out).toEqual(["pro=magpie/group/muse-ember#high"]);
+
+    const cleared = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId, "--clear", "pro"], cleared.io)).toBe(0);
+    expect(cleared.out).toEqual(["cleared pro"]);
+
+    const empty = captureIO({ env, projectDir: xdg });
+    expect(await main(["tiers", handle.runId], empty.io)).toBe(0);
+    expect(empty.out).toEqual(["no workflow tiers set"]);
+  });
+});
+
+describe("Tier 3E-B: help surface lists monitor/kill/tiers (#237)", () => {
+  test("--help and per-command --help list the new commands", async () => {
+    for (const argv of [["--help"], ["monitor", "--help"], ["kill", "--help"], ["tiers", "--help"]]) {
+      const { io, out, err } = captureIO({});
+      expect(await main(argv, io)).toBe(0);
+      expect(err).toEqual([]);
+      expect(out[0]).toStartWith("Usage:");
+      expect(out.some((l) => l.includes("monitor <runId>"))).toBe(true);
+      expect(out.some((l) => l.includes("kill <runId> <member>"))).toBe(true);
+      expect(out.some((l) => l.includes("tiers <runId>"))).toBe(true);
+    }
+  });
+
+  test("kill help line states the cooperative-flag boundary honestly", async () => {
+    const { io, out } = captureIO({});
+    expect(await main(["--help"], io)).toBe(0);
+    const killLine = out.find((l) => l.startsWith("  kill <runId> <member>")) ?? "";
+    expect(killLine).toContain("cooperative-flag kill only");
+    expect(killLine).toContain("host interrupt requires a live plugin session");
+  });
+});
+
+describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
+  const ALLOWLIST = new Set([
+    "teamwork_ping",
+    "teamwork_run_create",
+    "teamwork_run_list",
+    "teamwork_board_post",
+    "teamwork_board_read",
+    "teamwork_board_wait",
+    "teamwork_monitor_wait",
+    "teamwork_view_write",
+    "teamwork_plan_write",
+    "teamwork_swarm_add",
+    "teamwork_swarm_status",
+    "teamwork_swarm_kill",
+    "teamwork_swarm_model",
+    "teamwork_swarm_models",
+    "teamwork_swarm_title",
+    "teamwork_swarm_channel",
+    "teamwork_workflow_run",
+    "teamwork_workflow_status",
+  ]);
+
+  test("every teamwork_* token in agents/*.md is in the 18-tool allowlist (incl. monitor_wait via 3E-A)", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const files = readdirSync(agentsDir).filter((f) => f.endsWith(".md")).sort();
+    expect(files).toEqual([
+      "README.md",
+      "coordinator.md",
+      "monitor.md",
+      "narrator.md",
+      "verifier.md",
+      "worker.md",
+    ]);
+    const offenders: string[] = [];
+    for (const file of files) {
+      const text = readFileSync(join(agentsDir, file), "utf8");
+      // Letter-start class excludes the generic `teamwork_<name>` placeholder.
+      for (const token of text.matchAll(/teamwork_[a-z][a-z_]*/g)) {
+        if (!ALLOWLIST.has(token[0])) offenders.push(`${file}: ${token[0]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("coordinator.md names the swarm lifecycle, workflow and monitor_wait tools", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8");
+    for (const name of [
+      "swarm_add",
+      "swarm_status",
+      "swarm_kill",
+      "swarm_model",
+      "swarm_models",
+      "swarm_channel",
+      "workflow_run",
+      "monitor_wait",
+    ]) {
+      expect(coordinator.includes(name), `coordinator.md missing ${name}`).toBe(true);
+    }
   });
 });

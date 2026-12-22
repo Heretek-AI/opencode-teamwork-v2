@@ -59,7 +59,9 @@ dispatch — you do not create the run and you never post, so you have no
 
 - **Never post to the board.** No `teamwork_board_post`, no `@`-posts, no
   briefs, no completion posts. If the board needs a message, that is the
-  coordinator's job.
+  coordinator's job. (This is enforced, not just instructed: a
+  `teamwork_board_post` attempt as narrator is denied by the tool itself
+  and lands nothing on the board.)
 - **Never edit product code** or any file other than the run's `view.json`.
 - Read state exclusively via `teamwork_board_read` (and `#seq` references in
   posts); do not reconstruct state from conversation summaries.

@@ -121,8 +121,12 @@ summaries.
    `board_wait` wake set it); post nothing while working except a genuine
    blocker. `waiting` (parked): you are asleep inside `teamwork_board_wait`
    on the board — a `timeout` re-call keeps you parked, a wake flips you
-   to `working`. The monitor reads silence as work, not as a stall, as
-   long as someone is working.
+   to `working`. The monitor's stall check reads the member registry: a
+   stall needs every live non-monitor member (coordinator included)
+   `waiting|stopped|error`, so a parked worker alone is normal, not a
+   stall verdict on you. Your model/effort was chosen by the coordinator
+   at spawn (`teamwork_swarm_add` model/variant) — it is not yours to
+   switch; if you believe it is wrong, say so in a `[blocked]` post.
 
 ## Hard rules
 

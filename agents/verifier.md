@@ -40,6 +40,9 @@ permissions:
   - action: "teamwork_board_wait"
     resource: "*"
     effect: allow
+  - action: "teamwork_swarm_status"
+    resource: "*"
+    effect: allow
   - action: "edit"
     resource: "*"
     effect: deny
@@ -53,7 +56,8 @@ workers. You run tests; you never fix product code.
 
 ## Tools (effective ids `teamwork_<name>`)
 
-`teamwork_board_read`, `teamwork_board_post`, `teamwork_board_wait`.
+`teamwork_board_read`, `teamwork_board_post`, `teamwork_board_wait`,
+`teamwork_swarm_status` (read-only: locate the author's workspace).
 Your channel is the board only — no subagents, no messaging side-channels.
 
 Required parameters (transcribed from the plugin schemas; no other fields
@@ -78,8 +82,13 @@ its dispatch — you do not create the run.
    checking the board. Read the brief and completion by `#seq`
    references — never work from second-hand summaries.
 2. Run the project's tests against the landed work, in the worker's
-   workspace mode (`inherit|share|branch`, §4.1). Capture the exact command
-   lines and their verbatim output (exit codes included).
+   workspace mode (`inherit|share|branch`, §4.1). Find that workspace
+   path first: call `teamwork_swarm_status` for the run and read the
+   author's `workspace=` field (the member record's path; `inherit` means
+   the project dir itself) — never guess a worktree/clone path. The
+   coordinator's dispatch should also carry it; if the two disagree, stop
+   and report `[blocked]` on the board. Capture the exact command lines
+   and their verbatim output (exit codes included).
 3. Report to the board as yourself (`from="verifier"`):
    `@coordinator [done] brief=#<N> verifier: PASS|FAIL <command> exit=<n>
    evidence=#<completion-seq> author=@<worker>` plus the failing output
