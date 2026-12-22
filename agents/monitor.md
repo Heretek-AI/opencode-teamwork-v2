@@ -53,7 +53,8 @@ only).
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_monitor_wait` — required `runId`, optional
-`timeoutMs`; `teamwork_board_post` — required `runId`, `from`, `text`,
+`timeoutMs` (integer 0–55000, default 25000; 0 = one slice);
+`teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below); `teamwork_board_read` — required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;

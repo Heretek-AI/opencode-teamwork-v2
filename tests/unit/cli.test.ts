@@ -2243,6 +2243,52 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "narrator.md view thread ids must be stated unique (#449)",
     ).toBe(true);
   });
+
+  test("#455: coordinator/worker/monitor transcriptions carry the seven bundle corrections", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("only when the count is above 1, else just `name`"),
+      "fan-out suffix applies only at count>1 (#455)",
+    ).toBe(true);
+    expect(coordinator.includes("`inherit` when none declared"), "status model must not claim inherit fallback (#455)").toBe(
+      false,
+    );
+    expect(
+      coordinator.includes("else the bound session's live model id, else `unknown`"),
+      "status model fallback is live modelID then unknown (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("(`commitsAhead > 0` and `landed !== true`"),
+      "kill land guard includes landed!==true (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("must pass `member` for subscribe/unsubscribe"),
+      "coordinator channel subscribe/unsubscribe requires member (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "coordinator monitor_wait timeoutMs range/default (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes(
+        "`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`",
+      ),
+      "tiers CLI form includes --list/--clear/--project (#455)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(
+      worker.includes("`waiting|working|stopped|killed|error`"),
+      "worker states include error (#455)",
+    ).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "monitor_wait timeoutMs range/default in monitor.md (#455)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

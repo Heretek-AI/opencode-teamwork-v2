@@ -49,7 +49,8 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   `quotaRemaining` (operator-declared TOTAL token allowance per member
   session — the monitor posts `@member [quota]` when cumulative spend
   reaches it; not host quota, and never a measured remaining balance),
-  `tasks`/`n` (fan-out 1–16, names become `name-1`..`name-n`),
+  `tasks`/`n` (fan-out 1–16; names become `name-1`..`name-n` only when the
+  count is above 1, else just `name`),
   `fork` (`{fromMember?, sessionID?}`; context-injection fallback: source
   session's recent context is prepended to the prompt). It creates
   the workspace, opens and binds the member's host session, posts the
@@ -61,14 +62,16 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   the brief yourself (double-post) and never predict the `#seq`.
 - `teamwork_swarm_status` — required `runId`; header counts plus one line
   per member: derived `state` (`killed` wins; a busy bound host session
-  reads `working`; otherwise the registry state), `model` (`inherit` when
-  none declared), `workspace` (path or mode — this is how a verifier finds
+  reads `working`; otherwise the registry state), `model` (declared model
+  id, else the bound session's live model id, else `unknown`), `workspace`
+  (path or mode — this is how a verifier finds
   a worker's workspace), `channels`, `lastReadSeq`/`parkedSinceSeq`
   receipts, bound/unbound session, tokens (`unknown` when the host session
   cannot be read — one member degrading never fails the whole status).
 - `teamwork_swarm_kill` — required `runId`, `name`; optional `force`.
   Land-before-kill: refuses a member whose workspace has unlanded commits
-  (`commitsAhead > 0`) unless `force:true`. Protocol: mark killed →
+  (`commitsAhead > 0` and `landed !== true`), or a dirty workspace, unless
+  `force:true`. Protocol: mark killed →
   interrupt the bound session → wait for it to settle → remove workspace
   and session → post `[killed] <name>`. Repeat kills are idempotent
   success. Killed names cannot be reused — add a replacement under a fresh
@@ -96,9 +99,11 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   posts `[title] <title>` as coordinator (no `run.json` field is mutated).
 - `teamwork_swarm_channel` — required `runId`, `op`
   (`create|subscribe|unsubscribe|list|archive`); optional `name`, `topic`,
-  `member`. Coordinator may run any op; a bound member subscribes/
-  unsubscribes only itself; `list` is open to any caller.
-- `teamwork_monitor_wait` — required `runId`; optional `timeoutMs`. The
+  `member`. Coordinator may run any op but must pass `member` for
+  subscribe/unsubscribe; a bound member subscribes/unsubscribes only itself
+  (`member` omitted = itself); `list` is open to any caller.
+- `teamwork_monitor_wait` — required `runId`; optional `timeoutMs`
+  (integer 0–55000, default 25000; 0 = one slice). The
   monitor's park tool (see Standing roles): delegate stall-watching by
   spawning a `monitor` member whose brief instructs it to park in
   `teamwork_monitor_wait` and re-call on timeout — it re-runs stall
@@ -296,7 +301,7 @@ cause/waitingOn/cite/since). `opencode-teamwork kill <runId> <member>
 [--force]` sets only the cooperative killed flag — the host interrupt
 requires a live plugin session, so it is void unless the member is parked
 in `teamwork_board_wait` (use `teamwork_swarm_kill` for a live kill).
-`opencode-teamwork tiers <runId> [<tier> <provider/model[#variant]>]`
+`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`
 sets the operator-declared workflow tiers `teamwork_workflow_run`
 resolves named tiers through. Driving a workflow from the bare CLI is
 blocked (it needs a live plugin session); prompt a coordinator session

@@ -129,7 +129,7 @@ summaries.
    `completed-no-artifacts` and will be rejected (#112).
 3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
    than guessing past the brief. Push only when the coordinator asks.
-4. Worker states are `waiting|working|stopped|killed`. `working`: you are
+4. Worker states are `waiting|working|stopped|killed|error`. `working`: you are
    in a turn — executing the brief or posting (`teamwork_board_post` and a
    `board_wait` wake set it); post nothing while working except a genuine
    blocker. `waiting` (parked): you are asleep inside `teamwork_board_wait`
