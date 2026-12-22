@@ -1798,7 +1798,11 @@ type MemberParse = { status: "error" } | { status: "ok"; member: string };
 function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | undefined {
   if (!isFlagPresent(arg, "--member")) return undefined;
   const value = flagValue(arg, rest, i, "--member");
-  if (value === undefined || value.trim().length === 0) return { status: "error" };
+  // Flag-like values are a missing-value typo, not a member named '--since'
+  // (#365): reject like --project/--clear and the kill/wake/add member
+  // positionals, which all refuse '-'-led tokens. Valid member names never
+  // start with '-'.
+  if (value === undefined || value.trim().length === 0 || value.startsWith("-")) return { status: "error" };
   return { status: "ok", member: value };
 }
 
