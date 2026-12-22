@@ -259,9 +259,11 @@ colleague.
   Stall = every live member **except monitor-role members — you
   (coordinator) included** — is `waiting|stopped|error` and the job is not
   finished; if anyone is `working` there is no stall. Act on its
-  `@coordinator [stall]` alerts; resume a dormant monitor by prompting its
-  bound session with `teamwork_swarm_prompt` (`@monitor resume`) or
-  spawning a fresh one.
+  `@coordinator [stall]` alerts; resume a dormant monitor by
+  `teamwork_swarm_prompt` on its bound session (`name` = its exact member
+  name, text e.g. `resume`) — a board post alone never wakes it. Spawn a
+  fresh monitor under a fresh name only when the bound session is gone
+  (killed/unbound).
 - **verifier**: runs tests, never edits product files; reports by board post.
 
 ## CLI (thin, core-only — needs no live plugin except where noted)

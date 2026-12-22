@@ -1838,6 +1838,27 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "coordinator.md must not present manual #seq prediction as the swarm_add path (#376)",
     ).toBe(false);
   });
+
+  test("#374/#348: dormant monitor resumes via teamwork_swarm_prompt; fresh spawn qualified to killed/unbound", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "monitor.md"] as const) {
+      const text = normalized(file);
+      expect(
+        text.includes("teamwork_swarm_prompt"),
+        `${file} must resume a dormant monitor via teamwork_swarm_prompt (#374/#348)`,
+      ).toBe(true);
+      expect(
+        text.includes("under a fresh name"),
+        `${file} must qualify fresh spawns to a fresh name (#374/#348)`,
+      ).toBe(true);
+    }
+    expect(normalized("coordinator.md").includes("or spawning a fresh one")).toBe(false);
+    expect(normalized("monitor.md").includes("or spawns a fresh monitor")).toBe(false);
+    // A board post alone must stay explicitly non-waking for dormant sessions.
+    expect(normalized("monitor.md").includes("a board post alone does not wake")).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----
