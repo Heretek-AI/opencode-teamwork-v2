@@ -1775,6 +1775,17 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
 // re-check shrinks that window to the check-to-write gap but cannot
 // eliminate it. A paused-but-alive owner is never reclaimed (pid proof,
 // not lock age).
+//
+// Malformed locks (#302/#435): an empty/garbage lock file carries no pid
+// to prove dead, so it is reclaimable only when aged (mtime at least
+// MALFORMED_LOCK_GRACE_MS old — a live writer sits between O_EXCL create
+// and token write with an empty file, and future mtimes fail closed) and
+// stable across a recheck delay (identical dev/ino/size/mtime/ctime/
+// content), then moved aside and re-verified like a stale lock above.
+// Honest bound: a writer suspended >1s between create and token-write is
+// indistinguishable from a crashed one; reclaiming it can cause at worst
+// a spurious `io` via assertBoardLockOwned, never split-brain (the
+// token+inode re-check before append still guards seq allocation).
 // Ownership token written into our lock file; release verifies it before
 // unlinking so we never delete another process's fresh lock.
 interface BoardLock {
@@ -1842,6 +1853,78 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
   }
 }
 
+const MALFORMED_LOCK_GRACE_MS = 1000;
+const MALFORMED_LOCK_RECHECK_MS = 100;
+
+interface MalformedLockSnapshot {
+  content: Buffer;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+/**
+ * Snapshot of a malformed lock file (empty/garbage, no complete
+ * `pid:hex` token), or null when missing, symlinked, non-regular,
+ * unreadable, oversized, or carrying a valid token. The `lstat` pre-open
+ * check refuses non-regular files before any open that could block
+ * (e.g. a FIFO). A non-null snapshot is necessary (never sufficient) for
+ * malformed-lock reclaim.
+ */
+function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | null {
+  let pathStats;
+  try {
+    pathStats = lstatSync(lockPath);
+  } catch {
+    // Missing/unreadable lock: unknown, never reclaimed as malformed.
+    return null;
+  }
+  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/malformed/symlinked lock: unknown, never reclaimed.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return null;
+    if (stats.size > 4096) return null;
+    const content = readFileSync(fd);
+    if (parseLockTokenPid(content.toString("utf8")) !== null) return null;
+    return {
+      content,
+      dev: stats.dev,
+      ino: stats.ino,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+      ctimeMs: stats.ctimeMs,
+    };
+  } catch {
+    // Unreadable lock contents: unknown, never reclaimed.
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function malformedLockSnapshotsEqual(
+  a: MalformedLockSnapshot,
+  b: MalformedLockSnapshot,
+): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.content.equals(b.content)
+  );
+}
+
 function lockStatusByPath(lockPath: string): BoardLockStatus {
   let stats;
   try {
@@ -1881,6 +1964,69 @@ export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLo
 }
 
 /**
+ * Race-safe malformed-lock reclaim by path (#302): an empty/garbage lock
+ * is removed only when aged past the writer grace window (mtime only;
+ * future mtimes fail closed) and stable across the recheck delay, then
+ * moved aside and re-verified against the second snapshot before unlink.
+ * On mismatch (a fresh lock was grabbed) link the file back to the lock
+ * path, or unlink our copy when the path is already reoccupied.
+ */
+function reclaimMalformedLockByPath(lockPath: string): boolean {
+  const snap1 = readMalformedLockSnapshot(lockPath);
+  if (snap1 === null) return false;
+  if (Date.now() - snap1.mtimeMs < MALFORMED_LOCK_GRACE_MS) return false;
+  spinBoardLockWait(MALFORMED_LOCK_RECHECK_MS);
+  const snap2 = readMalformedLockSnapshot(lockPath);
+  if (snap2 === null || !malformedLockSnapshotsEqual(snap1, snap2)) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readMalformedLockSnapshot(trashPath);
+  // rename itself bumps ctimeMs, so the moved-file check compares every
+  // field except ctime (dev+ino+size+mtime+content still pin identity);
+  // the snap1/snap2 stability check above does include ctimeMs.
+  const matches =
+    moved !== null &&
+    moved.dev === snap2.dev &&
+    moved.ino === snap2.ino &&
+    moved.size === snap2.size &&
+    moved.mtimeMs === snap2.mtimeMs &&
+    moved.content.equals(snap2.content);
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return false;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+  return false;
+}
+
+/**
  * Race-safe stale-lock reclaim by path (#224): rename the lock to a unique
  * sibling trash name, verify the moved file's token+inode match the dead
  * token captured, and only then unlink the trash. On mismatch (a fresh
@@ -1890,7 +2036,7 @@ export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLo
  */
 function reclaimStaleLockByPath(lockPath: string): boolean {
   const captured = readLockSnapshot(lockPath);
-  if (captured === null) return false;
+  if (captured === null) return reclaimMalformedLockByPath(lockPath);
   if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
@@ -1936,9 +2082,9 @@ function reclaimStaleLockByPath(lockPath: string): boolean {
 }
 
 /**
- * Reclaim a proven-stale board lock for a contained run dir (#224/#248).
- * Returns true iff a stale lock (dead-owner proof, see
- * {@link reclaimStaleLockByPath}) was removed.
+ * Reclaim a proven-stale board lock for a contained run dir (#224/#248),
+ * or an aged+stable malformed (empty/garbage) lock (#302). Returns true
+ * iff such a lock was removed (see {@link reclaimStaleLockByPath}).
  */
 export function recoverStaleBoardLock(runDir: string, options?: StoreOptions): boolean {
   const dir = assertContainedRunDir(runDir, options);
@@ -1951,15 +2097,15 @@ function boardLockToken(): string {
 
 const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 
-function spinBoardLockWait(): void {
-  // Yield ~10ms without busy-spinning (CodeRabbit #111). Atomics.wait is
+function spinBoardLockWait(ms = 10): void {
+  // Yield briefly without busy-spinning (CodeRabbit #111). Atomics.wait is
   // unavailable on some host threads (e.g. Bun main thread restrictions);
   // fall back to a short bounded spin there. Either way the acquire
   // deadline bounds total wait.
   try {
-    Atomics.wait(LOCK_WAIT_CELL, 0, 0, 10);
+    Atomics.wait(LOCK_WAIT_CELL, 0, 0, ms);
   } catch {
-    const spinUntil = Date.now() + 10;
+    const spinUntil = Date.now() + ms;
     while (Date.now() < spinUntil) {
       // Intentionally empty spin body; deadline bounds the loop.
     }

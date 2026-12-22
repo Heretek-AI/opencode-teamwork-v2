@@ -1170,7 +1170,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
     expect(readFileSync(lockPath, "utf8")).toBe(token);
   });
 
-  test("empty/unparseable lock is unknown and never reclaimed", () => {
+  test("fresh empty lock is unknown and not reclaimed inside the writer grace window (#302)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const lockPath = join(run.runDir, "board.jsonl.lock");
@@ -1180,8 +1180,76 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
       lockPath,
       ownerPid: null,
     });
+    // A live writer sits between O_EXCL create and token write with an
+    // empty file; a fresh empty lock must never be stolen on first sight.
     expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
     expect(existsSync(lockPath)).toBe(true);
+  });
+
+  test("aged empty lock is unknown, recoverable, and appends without the 10s wedge (#302)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, "");
+    const aged = new Date(Date.now() - 10_000);
+    utimesSync(lockPath, aged, aged);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg })).toEqual({
+      state: "unknown",
+      lockPath,
+      ownerPid: null,
+    });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("none");
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "after recovery" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+  });
+
+  test("fresh empty lock is reclaimed by append after the grace window, not at the 10s deadline (#302)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl.lock"), "");
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("aged garbage locks are recoverable like empty locks (#302/#435)", () => {
+    for (const garbage of ["garbage-no-pid", "12345", "999999:zz", "  \n"]) {
+      const { xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+      const lockPath = join(run.runDir, "board.jsonl.lock");
+      writeFileSync(lockPath, garbage);
+      const aged = new Date(Date.now() - 10_000);
+      utimesSync(lockPath, aged, aged);
+      expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+      expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+    }
+  });
+
+  test("symlinked or non-regular lock is unknown and never reclaimed (#302 fail-closed residue)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    const target = join(run.runDir, "elsewhere.lock");
+    writeFileSync(target, "");
+    const aged = new Date(Date.now() - 10_000);
+    utimesSync(target, aged, aged);
+    symlinkSync(target, lockPath);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+
+    const run2 = createRun(project, { dataDir: xdg, runId: "run-2" });
+    const dirLockPath = join(run2.runDir, "board.jsonl.lock");
+    mkdirSync(dirLockPath);
+    expect(boardLockStatus(run2.runDir, { dataDir: xdg }).state).toBe("unknown");
+    expect(recoverStaleBoardLock(run2.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(dirLockPath)).toBe(true);
   });
 });
 
