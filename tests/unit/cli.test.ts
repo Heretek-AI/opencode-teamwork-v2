@@ -263,6 +263,11 @@ describe("cli wake mirror conformance with core (#113)", () => {
       { seq: 7, from: "coordinator", text: "hi there", mentions: [" alice "] },
       // "@-alice" is not a mention token (core regex needs alphanumeric start).
       { seq: 8, from: "coordinator", text: "ping @-alice weird", mentions: [] },
+      // Core preserves `from` verbatim ("@alice" is not own-post for alice),
+      // so an @all post from "@alice" still wakes alice (CodeRabbit #117).
+      { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
+      // Stored "@@alice" normalizes once to "@alice" — must NOT wake alice.
+      { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
     ];
     const coreMessages: BoardMessage[] = raw.map((entry) => {
       const rec = entry as { seq: number; from: string; text: string; mentions: string[] };
@@ -271,7 +276,7 @@ describe("cli wake mirror conformance with core (#113)", () => {
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 9]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
