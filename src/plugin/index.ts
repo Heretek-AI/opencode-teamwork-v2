@@ -27,11 +27,15 @@
  * `tool.hook("execute.before")` on v2.6.6 (the long `"tool.execute.before"`
  * name throws there, #196) — plus plausible fallback shapes
  * (`ctx.tool.execute.before`, `ctx.hook("evaluate"|"execute.before")`), each
- * isolated so one registrar failure cannot break `setup`. The returned
- * `hooks` record keeps the long-name keys for compatibility. Deny here is a
- * best-effort mutation (`effect: "deny"` / `denied: true`) on the event
- * object; whether the live host honours that mutation is unverified and is
- * proven in M4 (GROUND_TRUTH §9: deny mutation not exercised in the spike).
+ * isolated so one registrar failure cannot break `setup` (but is loud via
+ * the guarded `[teamwork] WARN` signal, #169). The returned `hooks` record
+ * keeps the long-name keys for compatibility. Deny here is a best-effort
+ * mutation (`effect: "deny"` / `denied: true`) on the event object, read
+ * back to verify it took effect; whether the live host honours that
+ * mutation is unverified (GROUND_TRUTH §9: deny mutation not exercised in
+ * the spike) — see `markDenied`. `board_post` authorship fails closed on
+ * unknown/object/sharded agent identities (#168), and subagent-spawn tools
+ * are denied for every non-coordinator agent (#243).
  *
  * Never-throw invariant (#149/#150/#163/#199): `setup` and both hook
  * handlers tolerate any host object shape — missing/nullish context,
@@ -148,8 +152,7 @@ function safeGet(source: unknown, key: string): unknown {
   try {
     if (source === null || source === undefined) return undefined;
     return (source as Record<string, unknown>)[key];
-  } catch (error) {
-    void errorMessage(error);
+  } catch {
     return undefined;
   }
 }
@@ -304,9 +307,30 @@ function agentOf(source: unknown): string {
       safeGet(source, "agent"),
       isRecord(info) ? safeGet(info, "agent") : undefined,
     );
-  } catch (error) {
-    void errorMessage(error);
+  } catch {
     return "";
+  }
+}
+
+/**
+ * Raw host agent value (string, object-shaped, or absent) from an event /
+ * call context; never throws. `undefined` means no agent field was found
+ * at any probed location — distinct from a present-but-malformed value,
+ * which callers such as board_post (#168) must refuse.
+ */
+function rawAgentValue(source: unknown): unknown {
+  try {
+    if (!isRecord(source)) return undefined;
+    const direct = safeGet(source, "agent");
+    if (direct !== undefined) return direct;
+    const info = safeGet(source, "info");
+    if (isRecord(info)) {
+      const nested = safeGet(info, "agent");
+      if (nested !== undefined) return nested;
+    }
+    return safeGet(source, "agentName");
+  } catch {
+    return undefined;
   }
 }
 
@@ -322,8 +346,7 @@ function toolNameOf(event: unknown): string {
       safeGet(event, "name"),
       isRecord(info) ? asString(safeGet(info, "name"), safeGet(info, "tool"), safeGet(info, "id")) : undefined,
     );
-  } catch (error) {
-    void errorMessage(error);
+  } catch {
     return "";
   }
 }
@@ -350,22 +373,95 @@ function isPlanWriteAgent(agent: string): boolean {
 }
 
 /**
- * Board authorship binding (#113): a standing-role session (exact
- * coordinator/narrator/monitor/verifier) must post as itself. Worker,
- * generic, and unknown/empty agents stay unconstrained so worker instance
- * member names (@alice wake routing) and default-agent flows keep working.
+ * Board-post identity gate (#168, superseding the #113 binding):
+ * - unknown/empty agent, or a non-string (object-shaped) agent value:
+ *   REFUSED — authorship must never default/fail open;
+ * - a sharded/lookalike identity containing a standing-role token
+ *   (`narrator-1`, `team/monitor`, `worker-coordinator`): REFUSED;
+ * - an exact standing role (coordinator/narrator/monitor/verifier,
+ *   case-insensitive): bound — must post as itself;
+ * - any other named identity (`worker`, a member name, a member shard):
+ *   unconstrained, so worker instance member names (@alice wake routing)
+ *   keep working.
  * Integrity hygiene against confused-model authorship, not a security
  * boundary — board.jsonl remains directly FS-writable.
  */
-function assertBoundPosting(from: string, agent: string): void {
-  const role = agent.trim().toLowerCase();
-  if (!STANDING_ROLE_AGENTS.has(role)) return;
-  const author = from.trim().replace(/^@/, "").toLowerCase();
-  if (author !== role) {
+function assertBoardPostIdentity(from: string, source: unknown): void {
+  const raw = rawAgentValue(source);
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new InputError("board_post denied: unknown agent identity");
+  }
+  const identity = raw.trim();
+  const lower = identity.toLowerCase();
+  const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
+  if (roleToken !== undefined && lower !== roleToken) {
     throw new InputError(
-      `board_post denied: agent ${role} must post as ${role}, not ${author === "" ? "<empty>" : author}`,
+      `board_post denied: agent ${identity} is not a bound standing-role identity`,
     );
   }
+  if (STANDING_ROLE_AGENTS.has(lower)) {
+    const author = from.trim().replace(/^@/, "").toLowerCase();
+    if (author !== lower) {
+      throw new InputError(
+        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : author}`,
+      );
+    }
+  }
+}
+
+/** Spawn/coordinator allow-gate: exact coordinator identity only (#243). */
+function isCoordinatorAgent(agent: string): boolean {
+  return agent.trim().toLowerCase() === "coordinator";
+}
+
+/**
+ * Agent name candidates hidden in string or object-shaped agent values, for
+ * DENY-direction matching only (#169): an object `{name:"narrator"}` still
+ * proves a read-only session for shell denial, even though the same shape
+ * is refused as an allow identity above. Never throws.
+ */
+function agentNameCandidates(source: unknown): string[] {
+  const out: string[] = [];
+  const pushValue = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (value.trim() !== "") out.push(value);
+      return;
+    }
+    if (isRecord(value)) {
+      for (const key of ["name", "id", "agent"]) {
+        const inner = safeGet(value, key);
+        if (typeof inner === "string" && inner.trim() !== "") out.push(inner);
+      }
+    }
+  };
+  try {
+    if (!isRecord(source)) return out;
+    pushValue(safeGet(source, "agent"));
+    pushValue(safeGet(source, "agentName"));
+    const info = safeGet(source, "info");
+    if (isRecord(info)) pushValue(safeGet(info, "agent"));
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+function agentTokensForDeny(source: unknown): string[] {
+  return agentNameCandidates(source).flatMap((candidate) => agentTokens(candidate));
+}
+
+/** Shell-like action/tool tokens for the read-only shell denial (#169). */
+const SHELL_TOKENS: ReadonlySet<string> = new Set(["shell", "bash", "sh", "powershell", "pwsh"]);
+
+/** Subagent-spawn tool/action tokens (#243): task/subagent/spawn in any compound name. */
+const SPAWN_TOKENS: ReadonlySet<string> = new Set(["task", "subagent", "spawn"]);
+
+function valueHintsShell(value: string): boolean {
+  return agentTokens(value).some((token) => SHELL_TOKENS.has(token));
+}
+
+function isSpawnTool(toolName: string): boolean {
+  return agentTokens(toolName).some((token) => SPAWN_TOKENS.has(token));
 }
 
 function isViewWriteTool(toolName: string): boolean {
@@ -376,18 +472,43 @@ function isPlanWriteTool(toolName: string): boolean {
   return toolName === "plan_write" || toolName.endsWith("_plan_write");
 }
 
-/** Mutate `effect`/`denied` on the event when the host object allows it; note otherwise. Never throws (#150). */
-function markDenied(event: HookEvent, notes: string[], reason: string): void {
+/**
+ * Mutate `effect`/`denied` on the event when the host object allows it,
+ * then READ BACK to verify the mutation actually took effect (#169). On
+ * frozen/non-extensible events or silent set failures the deny is loud
+ * (`[teamwork] WARN` through the guarded signal) instead of silently
+ * allowing execution. Never throws into the host (#150/#163).
+ *
+ * Residual limitation, honestly: permission deny mutation was never
+ * proven on the live host (GROUND_TRUTH §9 — the spike ran `--auto` with
+ * effect `allow` only). The loud signal gives operator visibility; it is
+ * not evidence the host honours `effect: "deny"`/`denied: true`.
+ */
+function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?: unknown): void {
+  const loudNotApplied = (detail: string): void => {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: permission deny not applied (${detail}): ${reason} — permission deny mutation was never proven on the live host (GROUND_TRUTH §9); this denial may not be enforced`,
+    );
+  };
   try {
     if (!isRecord(event) || !Object.isExtensible(event)) {
       notes.push(`deny not applied (event not mutable): ${reason}`);
+      loudNotApplied("event not mutable");
       return;
     }
     event["effect"] = "deny";
     event["denied"] = true;
+    if (safeGet(event, "effect") !== "deny" || safeGet(event, "denied") !== true) {
+      notes.push(`deny not applied (mutation unverified): ${reason}`);
+      loudNotApplied("mutation unverified");
+      return;
+    }
     notes.push(`deny marked: ${reason}`);
   } catch (error) {
     notes.push(`deny failed (${errorMessage(error)}): ${reason}`);
+    loudNotApplied(`failed: ${errorMessage(error)}`);
   }
 }
 
@@ -458,7 +579,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   editor.add({
     name: "board_post",
     description:
-      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/narrator/monitor/verifier) must post as themselves (#113); workers post under their instance member name.",
+      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/narrator/monitor/verifier) must post as themselves (#113); unknown/sharded agent identities are refused (#168); workers post under their instance member name.",
     input: {
       type: "object",
       properties: {
@@ -477,7 +598,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const runId = requireRunId(record);
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
-        assertBoundPosting(from, agentOf(callCtx));
+        assertBoardPostIdentity(from, callCtx);
         const message = appendBoardMessage(runDirFor(ctx, runId), { from, text });
         return jsonResult(message);
       }),
@@ -601,15 +722,24 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
   });
 }
 
-function permissionEvaluateHandler(notes: string[]): HookHandler {
+function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
     try {
       if (!isRecord(event)) return;
       const agent = agentOf(event);
-      const action = asString(safeGet(event, "action")).toLowerCase();
-      const readOnly = agentTokens(agent).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
-      if (readOnly && action === "shell") {
-        markDenied(event, notes, `permission shell denied for read-only agent ${agent}`);
+      const display = agent === "" ? (agentNameCandidates(event)[0] ?? "<unknown>") : agent;
+      const action = asString(safeGet(event, "action"));
+      const tool = toolNameOf(event);
+      // Deny-direction extraction (#169): object-shaped agents and
+      // bash/shell.execute/tool-field shell variants must not slip past.
+      const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+      if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
+        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx);
+      }
+      // Spawn denial (#243): only an exact coordinator identity may spawn
+      // subagents; unknown/object/sharded identities fail closed.
+      if (!isCoordinatorAgent(agent) && (isSpawnTool(action) || isSpawnTool(tool))) {
+        markDenied(event, notes, `subagent spawn denied for non-coordinator agent ${display}`, hostCtx);
       }
     } catch (error) {
       notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
@@ -617,24 +747,31 @@ function permissionEvaluateHandler(notes: string[]): HookHandler {
   };
 }
 
-function toolExecuteBeforeHandler(notes: string[]): HookHandler {
+function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
     try {
       if (!isRecord(event)) return;
       const toolName = toolNameOf(event);
       const agent = agentOf(event);
+      const display = agent === "" ? "<unknown>" : agent;
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
         markDenied(
           event,
           notes,
-          `view_write requires narrator/coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+          `view_write requires narrator/coordinator (agent: ${display})`,
+          hostCtx,
         );
       }
       if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
+        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx);
+      }
+      // Workers (and every non-coordinator) must not spawn subagents (#243).
+      if (isSpawnTool(toolName) && !isCoordinatorAgent(agent)) {
         markDenied(
           event,
           notes,
-          `plan_write requires coordinator (agent: ${agent === "" ? "<unknown>" : agent})`,
+          `subagent spawn denied for non-coordinator agent ${display} (tool ${toolName})`,
+          hostCtx,
         );
       }
     } catch (error) {
@@ -653,8 +790,8 @@ function toolExecuteBeforeHandler(notes: string[]): HookHandler {
  * invariant, #149/#150/#163/#199).
  */
 function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandler> {
-  const permissionEvaluate = permissionEvaluateHandler(notes);
-  const toolExecuteBefore = toolExecuteBeforeHandler(notes);
+  const permissionEvaluate = permissionEvaluateHandler(notes, ctx);
+  const toolExecuteBefore = toolExecuteBeforeHandler(notes, ctx);
   const attempts: Array<{ label: string; run: () => void }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
@@ -730,7 +867,22 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
       notes.push(`registered: ${attempt.label}`);
     } catch (error) {
       notes.push(`hook registration failed (${attempt.label}): ${errorMessage(error)}`);
+      // Loud, not note-only (#169): a silently hookless plugin must be
+      // visible in host logs at setup time, not only at unload.
+      loudSignal(
+        ctx,
+        "warn",
+        `[teamwork] WARN: hook registration failed (${attempt.label}): ${errorMessage(error)}`,
+      );
     }
+  }
+  if (attempts.length === 0) {
+    notes.push("hook registration degraded: no hook registrar available");
+    loudSignal(
+      ctx,
+      "warn",
+      "[teamwork] WARN: hook registration degraded: no hook registrar available on host context (permission/tool hooks not registered)",
+    );
   }
 
   return {
@@ -846,6 +998,7 @@ const plugin = {
       hooks = registerHooks(hostCtx, notes);
     } catch (error) {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
     }
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {

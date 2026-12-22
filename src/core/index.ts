@@ -16,10 +16,15 @@
  * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
  * always matches `^[a-z0-9-]{1,40}$`.
  *
- * Containment: store components from the XDG base downwards are `lstat`-checked
- * (symlinks refused), and any existing run dir must realpath-resolve inside the
- * canonical store root. Escapes (`..`, wrong root, symlinked components or
- * files) fail closed with {@link RunError} before any read/write.
+ * Containment: a run dir must be exactly
+ * `<canonical XDG base>/opencode/teamwork/<projectKey>/<runId>` (options or
+ * the `$XDG_DATA_HOME` default, #166); missing paths canonicalize through
+ * their longest existing ancestor (#167). Store components from the XDG base
+ * downwards are `lstat`-checked (symlinks refused), and file reads go
+ * through `O_NOFOLLOW` fds pinned by dev+ino `fstat` (#165). Escapes (`..`,
+ * wrong root, symlinked components or files) fail closed with
+ * {@link RunError} before any read/write. Everything the store creates is
+ * owner-only: directories `0700`, files `0600` (#174).
  *
  * Wake rule (§4.1): a waiting member wakes only on messages mentioning its own
  * name, a `@prefix` of its (possibly sharded, e.g. `name-1`) name, or `@all`.
@@ -31,8 +36,10 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fstatSync,
   ftruncateSync,
   linkSync,
@@ -129,13 +136,39 @@ function xdgDataHome(options?: StoreOptions): string {
   return resolve(raw);
 }
 
-/** Canonicalize a path that exists; return it lexically resolved if absent. */
+/**
+ * Canonicalize a path that may not exist yet (#167): resolve the longest
+ * existing ancestor with `realpathSync.native`, append the missing tail, and
+ * re-check that the tail cannot escape the canonical ancestor. A purely
+ * lexical fallback would silently follow a symlinked ancestor above a
+ * missing base and report a run dir under a path that is not where files
+ * actually land.
+ */
 function canonicalIfExists(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return resolve(path);
-    return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+  let current = resolve(path);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const canonical = realpathSync.native(current);
+      const result = missing.length === 0 ? canonical : join(canonical, ...missing);
+      const rel = relative(canonical, result);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        fail("containment", `path escapes its canonical ancestor: ${path}`);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return fail("io", `cannot canonicalize path ${path}: ${errorMessage(error)}`);
+      }
+      missing.unshift(basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -176,7 +209,7 @@ export function projectKeyForProjectDir(projectDir: string): string {
 
 function assertInside(parent: string, target: string, what: string): void {
   const rel = relative(parent, target);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     fail("containment", `${what} escapes its root: ${target}`);
   }
 }
@@ -187,9 +220,9 @@ function assertInside(parent: string, target: string, what: string): void {
  * `base` must already be canonical when it exists.
  */
 function assertNoSymlinkComponents(base: string, target: string): void {
-  assertInside(base, target, "path");
   const rel = relative(base, target);
   if (rel === "") return;
+  assertInside(base, target, "path");
   let current = base;
   for (const part of rel.split(sep)) {
     if (part === "" || part === ".") continue;
@@ -207,14 +240,38 @@ function assertNoSymlinkComponents(base: string, target: string): void {
   }
 }
 
+/** Owner-only permissions for everything the store creates (#174). */
+const DIR_MODE = 0o700;
+const FILE_MODE = 0o600;
+
+function chmodDirOwnerOnly(dir: string): void {
+  try {
+    chmodSync(dir, DIR_MODE);
+  } catch (error) {
+    fail("io", `cannot set directory permissions on ${dir}: ${errorMessage(error)}`);
+  }
+}
+
 function ensureDirectoryWithin(base: string, dir: string): void {
   assertNoSymlinkComponents(base, dir);
   try {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   } catch (error) {
     fail("io", `cannot create directory ${dir}: ${errorMessage(error)}`);
   }
   assertNoSymlinkComponents(base, dir);
+  // mkdir modes are umask-masked (#174): chmod every store-owned component
+  // below the base explicitly. Components are symlink-checked above, and
+  // nothing at/above the base (or outside the store) is touched.
+  const rel = relative(base, dir);
+  if (rel !== "") {
+    let current = base;
+    for (const part of rel.split(sep)) {
+      if (part === "" || part === ".") continue;
+      current = join(current, part);
+      chmodDirOwnerOnly(current);
+    }
+  }
   const realDir = canonicalIfExists(dir);
   const realBase = canonicalIfExists(base);
   assertInside(realBase, realDir, "directory");
@@ -300,30 +357,6 @@ function parseRunDirSegments(resolved: string): string[] {
   return segments;
 }
 
-function hasExplicitStoreOptions(options?: StoreOptions): boolean {
-  return options?.dataDir !== undefined || options?.xdgDataHome !== undefined;
-}
-
-function runDirExists(resolved: string): boolean {
-  try {
-    lstatSync(resolved);
-    return true;
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    return fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
-  }
-}
-
-function assertStoreRootRunDir(resolved: string, options?: StoreOptions): void {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const expectedRoot = join(base, "opencode", "teamwork");
-  assertInside(expectedRoot, resolved, "runDir");
-  assertNoSymlinkComponents(base, resolved);
-  if (runDirExists(resolved)) {
-    assertInside(canonicalIfExists(expectedRoot), canonicalIfExists(resolved), "runDir");
-  }
-}
-
 function assertTailComponentsUnsymlinked(segments: string[]): void {
   const tailStart = segments.length - 4;
   let current = `${sep}${segments.slice(0, tailStart).join(sep)}`;
@@ -355,10 +388,14 @@ function assertRunDirIsRealDirectory(resolved: string): void {
 }
 
 /**
- * Validate an existing run dir: structural tail
- * `.../opencode/teamwork/<projectKey>/<runId>`, no symlinked store components,
- * real directory. With store options the dir must also sit under that store
- * root and realpath-resolve inside it. Returns the resolved absolute path.
+ * Validate an existing run dir (#166): it must be exactly
+ * `<base>/opencode/teamwork/<projectKey>/<runId>`, where `<base>` is the
+ * canonical XDG data home resolved from `options` (dataDir/xdgDataHome) or,
+ * with no options, the default `$XDG_DATA_HOME`/`~/.local/share` base — a
+ * tail-shaped look-alike dir anywhere else on disk is refused. Symlink
+ * components in the base..runDir chain (and in the caller's lexical tail)
+ * are refused, and the final component must be a real directory. Returns
+ * the resolved absolute path.
  */
 export function assertContainedRunDir(runDir: string, options?: StoreOptions): string {
   if (typeof runDir !== "string" || runDir.trim() === "") {
@@ -366,11 +403,20 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
   }
   const resolved = resolve(runDir);
   const segments = parseRunDirSegments(resolved);
-  if (hasExplicitStoreOptions(options)) {
-    assertStoreRootRunDir(resolved, options);
-  } else {
-    assertTailComponentsUnsymlinked(segments);
+  const base = canonicalIfExists(xdgDataHome(options));
+  const canonicalResolved = canonicalIfExists(resolved);
+  const canonicalSegments = parseRunDirSegments(canonicalResolved);
+  const keySegment = canonicalSegments.at(-2);
+  const runIdSegment = canonicalSegments.at(-1);
+  if (keySegment === undefined || runIdSegment === undefined) {
+    fail("containment", `runDir escapes its root: ${resolved}`);
   }
+  const expected = join(base, "opencode", "teamwork", keySegment, runIdSegment);
+  if (canonicalResolved !== expected) {
+    fail("containment", `runDir escapes its root: ${resolved}`);
+  }
+  assertNoSymlinkComponents(base, canonicalResolved);
+  assertTailComponentsUnsymlinked(segments);
   assertRunDirIsRealDirectory(resolved);
   return resolved;
 }
@@ -386,6 +432,68 @@ function assertFileSafe(filePath: string): void {
   }
   if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked file: ${filePath}`);
   if (!stats.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
+}
+
+/**
+ * Open a regular file for reading without following a symlink swapped in
+ * after the `lstat` check (#165 read-side TOCTOU): `O_NOFOLLOW` refuses a
+ * symlink at open time (ELOOP → `symlink`), and the fd `fstatSync` must
+ * confirm a regular file whose dev+ino match the `lstat`. The caller owns
+ * the fd and reads from it (never re-opens by pathname); a missing file
+ * fails `not_found`, matching the historical read-path codes/messages.
+ */
+function openRegularFileNoFollow(filePath: string): number {
+  let expected: ReturnType<typeof lstatSync>;
+  try {
+    expected = lstatSync(filePath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot inspect file ${filePath}: ${errorMessage(error)}`);
+  }
+  if (expected.isSymbolicLink()) fail("symlink", `refusing symlinked file: ${filePath}`);
+  if (!expected.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${filePath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
+  }
+  try {
+    const actual = fstatSync(fd);
+    if (!actual.isFile()) fail("invalid_input", `not a regular file: ${filePath}`);
+    if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
+      fail("io", `file changed while opening ${filePath}: refusing swapped file`);
+    }
+  } catch (error) {
+    let closeFailed = false;
+    let closeError: unknown;
+    try {
+      closeSync(fd);
+    } catch (cleanupError) {
+      closeFailed = true;
+      closeError = cleanupError;
+    }
+    if (closeFailed) {
+      fail("io", `cannot read ${filePath}: ${errorMessage(error)}; close failed: ${errorMessage(closeError)}`);
+    }
+    throw error;
+  }
+  return fd;
+}
+
+/** Read a whole utf8 file through an `O_NOFOLLOW` fd (#165); never re-opens by path. */
+function readTextNoFollow(filePath: string): string {
+  const fd = openRegularFileNoFollow(filePath);
+  try {
+    return readFileSync(fd, "utf8");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +533,8 @@ function writeTextAtomic(filePath: string, content: string): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: FILE_MODE });
+    chmodSync(tmpPath, FILE_MODE);
   } catch (error) {
     try {
       rmSync(tmpPath, { force: true });
@@ -528,18 +637,13 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
 }
 
 function readJsonFile(filePath: string): unknown {
-  assertFileSafe(filePath);
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf8");
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
-    fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
-  }
+  const content = readTextNoFollow(filePath);
   try {
     return JSON.parse(content) as unknown;
-  } catch (error) {
-    fail("invalid_json", `invalid JSON in ${filePath}: ${errorMessage(error)}`);
+  } catch {
+    // No parser detail in the message (#174): V8 JSON errors quote a
+    // snippet of the input, which must never echo file contents.
+    fail("invalid_json", `invalid JSON in ${filePath}`);
   }
 }
 
@@ -588,8 +692,10 @@ function refuseExistingRunDir(runDir: string): never {
 
 function mkdirRunDir(runDir: string): void {
   try {
-    mkdirSync(runDir);
+    mkdirSync(runDir, { mode: DIR_MODE });
+    chmodDirOwnerOnly(runDir);
   } catch (error) {
+    if (error instanceof RunError) throw error;
     if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
@@ -816,11 +922,9 @@ export function mentionsFromText(text: string): string[] {
 function parseBoardLine(line: string, index: number, boardPath: string): unknown {
   try {
     return JSON.parse(line) as unknown;
-  } catch (error) {
-    return fail(
-      "invalid_board_message",
-      `invalid JSON on board line ${index + 1} of ${boardPath}: ${errorMessage(error)}`,
-    );
+  } catch {
+    // No parser detail (#174): V8 JSON errors quote input snippets.
+    return fail("invalid_board_message", `invalid JSON on board line ${index + 1} of ${boardPath}`);
   }
 }
 
@@ -1025,16 +1129,24 @@ interface LockSnapshot {
  * non-null snapshot is necessary (never sufficient) for stale proof.
  */
 function readLockSnapshot(lockPath: string): LockSnapshot | null {
+  let fd: number;
   try {
-    const stats = lstatSync(lockPath);
-    if (stats.isSymbolicLink() || !stats.isFile()) return null;
-    const token = readFileSync(lockPath, "utf8").trim();
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/malformed/symlinked lock: unknown, never proven stale.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    const token = readFileSync(fd, "utf8").trim();
     const pid = parseLockTokenPid(token);
     if (pid === null) return null;
     return { token, pid, dev: stats.dev, ino: stats.ino };
   } catch {
-    // Missing/unreadable/malformed lock: unknown, never proven stale.
+    // Unreadable lock contents: unknown, never proven stale.
     return null;
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -1177,8 +1289,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       const fd = openSync(
         lockPath,
         fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        FILE_MODE,
       );
       try {
+        fchmodSync(fd, FILE_MODE);
         writeFileSync(fd, token);
       } catch (writeError) {
         closeSync(fd);
@@ -1204,35 +1318,36 @@ function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
   // Ownership check before append (CodeRabbit #111; #225): token text AND
   // inode identity — the pathname must still name our fd's file. If our
   // lock file was removed/replaced underneath us, appending would race
-  // another writer minting the same seq.
-  let pathStats;
-  try {
-    pathStats = lstatSync(lockPath);
-  } catch (error) {
-    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
-  }
+  // another writer minting the same seq. The pathname is read through an
+  // O_NOFOLLOW fd (#165), never re-opened following a swapped symlink.
   let fdStats;
   try {
     fdStats = fstatSync(lock.fd);
   } catch (error) {
-    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+    return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
   }
-  if (
-    pathStats.isSymbolicLink() ||
-    !pathStats.isFile() ||
-    pathStats.dev !== fdStats.dev ||
-    pathStats.ino !== fdStats.ino
-  ) {
-    fail("io", `board lock ownership lost before append: ${lockPath}`);
-  }
-  let current: string;
+  let opened: number;
   try {
-    current = readFileSync(lockPath, "utf8");
+    opened = openRegularFileNoFollow(lockPath);
   } catch (error) {
-    fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+    return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
   }
-  if (current !== lock.token) {
-    fail("io", `board lock ownership lost before append: ${lockPath}`);
+  try {
+    const openedStats = fstatSync(opened);
+    if (!openedStats.isFile() || openedStats.dev !== fdStats.dev || openedStats.ino !== fdStats.ino) {
+      fail("io", `board lock ownership lost before append: ${lockPath}`);
+    }
+    let current: string;
+    try {
+      current = readFileSync(opened, "utf8");
+    } catch (error) {
+      return fail("io", `board lock lost before append (${lockPath}): ${errorMessage(error)}`);
+    }
+    if (current !== lock.token) {
+      fail("io", `board lock ownership lost before append: ${lockPath}`);
+    }
+  } finally {
+    closeSync(opened);
   }
 }
 
@@ -1255,15 +1370,14 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   // never delete a successor's fresh lock.
   try {
     const pathStats = lstatSync(lockPath);
-    if (
+    const stillOurs =
       fdDev !== undefined &&
       fdIno !== undefined &&
       !pathStats.isSymbolicLink() &&
       pathStats.isFile() &&
       pathStats.dev === fdDev &&
-      pathStats.ino === fdIno &&
-      readFileSync(lockPath, "utf8") === lock.token
-    ) {
+      pathStats.ino === fdIno;
+    if (stillOurs && readTextNoFollow(lockPath) === lock.token) {
       rmSync(lockPath, { force: true });
     }
   } catch {
@@ -1365,15 +1479,42 @@ function parseTailSegment(
  * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
+  // Pin the board's identity before opening (#165): a symlink swapped in
+  // after this lstat is refused by O_NOFOLLOW at open, and a regular file
+  // swapped in is caught by the dev+ino fstat comparison below.
+  let expected: ReturnType<typeof lstatSync> | undefined;
+  try {
+    expected = lstatSync(boardPath);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") {
+      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    }
+    expected = undefined;
+  }
+  if (expected !== undefined && expected.isSymbolicLink()) {
+    fail("symlink", `refusing symlinked file: ${boardPath}`);
+  }
+  if (expected !== undefined && !expected.isFile()) {
+    fail("invalid_input", `not a regular file: ${boardPath}`);
+  }
   let fd: number;
   try {
     fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
   } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
     fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
   }
   try {
-    const size = fstatSync(fd).size;
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    if (
+      expected !== undefined &&
+      (fdStats.dev !== expected.dev || fdStats.ino !== expected.ino)
+    ) {
+      fail("io", `board changed while reading ${boardPath}: refusing swapped file`);
+    }
+    const size = fdStats.size;
     if (size === 0) return { seq: 0, needsSeparator: false };
     let windowBytes = 64 * 1024;
     let segments: BoardTailSegment[] = [];
@@ -1474,7 +1615,9 @@ function appendMessageToBoard(
     // board at append time is corruption to fail closed on, never a
     // silent restart of seq at 1.
     fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
-    rollbackSize = fstatSync(fd).size;
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    rollbackSize = fdStats.size;
     if (tail.truncateTo !== undefined) {
       ftruncateSync(fd, tail.truncateTo);
       rollbackSize = tail.truncateTo;
@@ -1485,6 +1628,7 @@ function appendMessageToBoard(
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).
     rollbackPartialAppend(fd, rollbackSize);
+    if (error instanceof RunError) throw error;
     if (fd === undefined && errorCode(error) === "ENOENT") {
       fail("not_found", `board missing: ${boardPath}`);
     }
@@ -1565,13 +1709,14 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
   const since = validateSinceSeq(sinceSeq);
   const dir = assertContainedRunDir(runDir, options);
   const boardPath = join(dir, "board.jsonl");
-  assertFileSafe(boardPath);
   let content: string;
   try {
-    content = readFileSync(boardPath, "utf8");
+    content = readTextNoFollow(boardPath);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return [];
-    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    // A missing board reads as empty (historical contract); a symlinked or
+    // swapped board fails closed through the O_NOFOLLOW fd read (#165).
+    if (error instanceof RunError && error.code === "not_found") return [];
+    throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
 }
@@ -1613,6 +1758,7 @@ export function messagesFor(
   member: string,
   messagesOrSinceOrRunDir: readonly BoardMessage[] | number | string,
   sinceSeqOrRunDir: number | string = 0,
+  options?: StoreOptions,
 ): BoardMessage[] {
   const target = requireMemberName(member, "member").toLowerCase();
   let messages: readonly BoardMessage[];
@@ -1628,13 +1774,13 @@ export function messagesFor(
       fail("invalid_input", "messagesFor(member, sinceSeq, runDir) requires a runDir string");
     }
     sinceSeq = messagesOrSinceOrRunDir;
-    messages = readBoard(sinceSeqOrRunDir, validateSinceSeq(sinceSeq));
+    messages = readBoard(sinceSeqOrRunDir, validateSinceSeq(sinceSeq), options);
   } else if (typeof messagesOrSinceOrRunDir === "string") {
     if (typeof sinceSeqOrRunDir !== "number") {
       fail("invalid_input", "messagesFor(member, runDir, sinceSeq) requires a numeric sinceSeq");
     }
     sinceSeq = sinceSeqOrRunDir;
-    messages = readBoard(messagesOrSinceOrRunDir, validateSinceSeq(sinceSeq));
+    messages = readBoard(messagesOrSinceOrRunDir, validateSinceSeq(sinceSeq), options);
   } else {
     fail("invalid_input", "messagesFor requires (member, messages, sinceSeq?), (member, sinceSeq, runDir), or (member, runDir, sinceSeq?)");
   }

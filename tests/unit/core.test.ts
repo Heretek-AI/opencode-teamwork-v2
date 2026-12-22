@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -6,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -181,7 +183,7 @@ describe("run lifecycle", () => {
       goal: "Ship it",
     });
     expect(readFileSync(join(run.runDir, "board.jsonl"), "utf8")).toBe("");
-    const loaded = loadRun(run.runDir);
+    const loaded = loadRun(run.runDir, { dataDir: xdg });
     expect(loaded).toEqual(run);
   });
 
@@ -239,16 +241,19 @@ describe("containment and symlinks", () => {
     const { root, xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const escape = join(xdg, "opencode", "teamwork", "..", "evil");
-    expectCode(() => loadRun(escape), "containment");
+    expectCode(() => loadRun(escape, { dataDir: xdg }), "containment");
     const outside = join(root, "evil");
     mkdirSync(outside, { recursive: true });
-    expectCode(() => loadRun(outside), "containment");
+    expectCode(() => loadRun(outside, { dataDir: xdg }), "containment");
     expectCode(
-      () => appendBoardMessage(outside, { from: "coordinator", text: "hi" }),
+      () => appendBoardMessage(outside, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
       "containment",
     );
     expectCode(() => loadRun(run.runDir, { dataDir: join(root, "other-xdg") }), "containment");
-    expectCode(() => loadRun(join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-404")), "not_found");
+    expectCode(
+      () => loadRun(join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-404"), { dataDir: xdg }),
+      "not_found",
+    );
   });
 
   test("symlinked run entries are refused and skipped, never followed", () => {
@@ -256,9 +261,9 @@ describe("containment and symlinks", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const linkPath = join(dirname(run.runDir), "link-run");
     symlinkSync(run.runDir, linkPath, "dir");
-    expectCode(() => loadRun(linkPath), "symlink");
+    expectCode(() => loadRun(linkPath, { dataDir: xdg }), "symlink");
     expectCode(
-      () => appendBoardMessage(linkPath, { from: "coordinator", text: "@all hi" }),
+      () => appendBoardMessage(linkPath, { from: "coordinator", text: "@all hi" }, { dataDir: xdg }),
       "symlink",
     );
     expect(listRuns(project, { dataDir: xdg }).map((entry) => entry.runId)).toEqual(["run-1"]);
@@ -272,9 +277,9 @@ describe("containment and symlinks", () => {
     const outside = join(root, "outside.jsonl");
     writeFileSync(outside, "");
     symlinkSync(outside, boardPath);
-    expectCode(() => readBoard(run.runDir), "symlink");
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "symlink");
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi" }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
       "symlink",
     );
     expect(readFileSync(outside, "utf8")).toBe("");
@@ -285,10 +290,14 @@ describe("board append/read and wake rule", () => {
   test("append assigns sequence numbers and readBoard filters by sinceSeq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    const first = appendBoardMessage(run.runDir, {
-      from: "coordinator",
-      text: "@alpha-1 brief, see #3",
-    });
+    const first = appendBoardMessage(
+      run.runDir,
+      {
+        from: "coordinator",
+        text: "@alpha-1 brief, see #3",
+      },
+      { dataDir: xdg },
+    );
     expect(first).toEqual({
       seq: 1,
       from: "coordinator",
@@ -296,62 +305,70 @@ describe("board append/read and wake rule", () => {
       mentions: ["alpha-1"],
       kind: "message",
     });
-    const second = appendBoardMessage(run.runDir, {
-      from: "alpha-1",
-      text: "ack, no mention",
-      mentions: ["coordinator"],
-    });
-    const third = appendBoardMessage(run.runDir, { from: "beta-1", text: "@all status?" });
+    const second = appendBoardMessage(
+      run.runDir,
+      {
+        from: "alpha-1",
+        text: "ack, no mention",
+        mentions: ["coordinator"],
+      },
+      { dataDir: xdg },
+    );
+    const third = appendBoardMessage(run.runDir, { from: "beta-1", text: "@all status?" }, { dataDir: xdg });
     expect([second.seq, third.seq]).toEqual([2, 3]);
     expect(third.mentions).toEqual(["all"]);
-    expect(readBoard(run.runDir).map((message) => message.seq)).toEqual([1, 2, 3]);
-    expect(readBoard(run.runDir, 1).map((message) => message.seq)).toEqual([2, 3]);
-    expect(readBoard(run.runDir, 3)).toEqual([]);
-    expectCode(() => readBoard(run.runDir, -1), "invalid_input");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((message) => message.seq)).toEqual([1, 2, 3]);
+    expect(readBoard(run.runDir, 1, { dataDir: xdg }).map((message) => message.seq)).toEqual([2, 3]);
+    expect(readBoard(run.runDir, 3, { dataDir: xdg })).toEqual([]);
+    expectCode(() => readBoard(run.runDir, -1, { dataDir: xdg }), "invalid_input");
   });
 
   test("append validates author, text, mentions, and kind", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "bad name", text: "hi" }),
+      () => appendBoardMessage(run.runDir, { from: "bad name", text: "hi" }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "   " }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "   " }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
-      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["bad name"] }),
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "hi", mentions: ["bad name"] }, { dataDir: xdg }),
       "invalid_board_message",
     );
     expectCode(
       () =>
-        appendBoardMessage(run.runDir, {
-          from: "coordinator",
-          text: "hi",
-          kind: "bogus" as never,
-        }),
+        appendBoardMessage(
+          run.runDir,
+          {
+            from: "coordinator",
+            text: "hi",
+            kind: "bogus" as never,
+          },
+          { dataDir: xdg },
+        ),
       "invalid_board_message",
     );
-    expect(readBoard(run.runDir)).toEqual([]);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
   });
 
   test("wake rule: own name, @prefix sharded name, @all; others do not wake", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }); // 1
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }); // 2 prefix
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }); // 3 own
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta-1 not you" }); // 4 other
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post, refs #2" }); // 5 none
-    appendBoardMessage(run.runDir, { from: "alpha-1", text: "@all my own post" }); // 6 self
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }, { dataDir: xdg }); // 1
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }, { dataDir: xdg }); // 2 prefix
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }, { dataDir: xdg }); // 3 own
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta-1 not you" }, { dataDir: xdg }); // 4 other
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post, refs #2" }, { dataDir: xdg }); // 5 none
+    appendBoardMessage(run.runDir, { from: "alpha-1", text: "@all my own post" }, { dataDir: xdg }); // 6 self
 
-    expect(readBoardForMember(run.runDir, "alpha-1").map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
     // Seq 6 is alpha-1's own @all post: it wakes everyone except its author.
-    expect(readBoardForMember(run.runDir, "alpha-2").map((m) => m.seq)).toEqual([1, 2, 6]);
-    expect(readBoardForMember(run.runDir, "beta-1").map((m) => m.seq)).toEqual([1, 4, 6]);
-    expect(readBoardForMember(run.runDir, "alpha-1", 2).map((m) => m.seq)).toEqual([3]);
+    expect(readBoardForMember(run.runDir, "alpha-2", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 6]);
+    expect(readBoardForMember(run.runDir, "beta-1", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 4, 6]);
+    expect(readBoardForMember(run.runDir, "alpha-1", 2, { dataDir: xdg }).map((m) => m.seq)).toEqual([3]);
     // #seq refs never wake anyone by themselves.
     expect(wakesMember({ text: "see #2", mentions: [] }, "alpha-1")).toBe(false);
     expect(wakesMember({ text: "hi", mentions: ["alpha"] }, "alpha-12")).toBe(true);
@@ -361,13 +378,13 @@ describe("board append/read and wake rule", () => {
   test("messagesFor supports (member, messages, sinceSeq) and (member, sinceSeq, runDir)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all one" });
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 two" });
-    const all = readBoard(run.runDir);
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@all one" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 two" }, { dataDir: xdg });
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
     expect(messagesFor("alpha-1", all).map((m) => m.seq)).toEqual([1, 2]);
     expect(messagesFor("alpha-1", all, 1).map((m) => m.seq)).toEqual([2]);
-    expect(messagesFor("alpha-1", 1, run.runDir).map((m) => m.seq)).toEqual([2]);
-    expect(messagesFor("alpha-1", run.runDir).map((m) => m.seq)).toEqual([1, 2]);
+    expect(messagesFor("alpha-1", 1, run.runDir, { dataDir: xdg }).map((m) => m.seq)).toEqual([2]);
+    expect(messagesFor("alpha-1", run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
     expectCode(() => messagesFor("alpha-1", 0), "invalid_input");
   });
 
@@ -381,11 +398,11 @@ describe("board append/read and wake rule", () => {
       kind: "done",
     });
     const done = doneMessage("store implemented", "alpha-1");
-    const posted = appendBoardMessage(run.runDir, done);
+    const posted = appendBoardMessage(run.runDir, done, { dataDir: xdg });
     expect(posted.kind).toBe("done");
     expect(posted.text).toBe("[done] store implemented");
-    expect(readBoardForMember(run.runDir, "coordinator").map((m) => m.seq)).toEqual([1]);
-    expect(readBoardForMember(run.runDir, "alpha-1")).toEqual([]);
+    expect(readBoardForMember(run.runDir, "coordinator", 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+    expect(readBoardForMember(run.runDir, "alpha-1", 0, { dataDir: xdg })).toEqual([]);
     expectCode(() => doneMessage("  "), "invalid_board_message");
   });
 });
@@ -396,7 +413,7 @@ describe("view validation (§8)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const view = validView();
     expect(validateView(view) as unknown).toEqual(view);
-    const written = writeView(run.runDir, view);
+    const written = writeView(run.runDir, view, { dataDir: xdg });
     expect(written.as_of_seq).toBe(3);
     const file = join(run.runDir, "view.json");
     expect(existsSync(file)).toBe(true);
@@ -435,7 +452,7 @@ describe("view validation (§8)", () => {
       const view = validView();
       mutate(view);
       expectCode(() => validateView(view), "invalid_view");
-      expectCode(() => writeView(run.runDir, view), "invalid_view");
+      expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
       expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
     });
   }
@@ -443,11 +460,11 @@ describe("view validation (§8)", () => {
   test("a refused view write leaves the previous view.json untouched", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    writeView(run.runDir, validView());
+    writeView(run.runDir, validView(), { dataDir: xdg });
     const before = readFileSync(join(run.runDir, "view.json"), "utf8");
     const bad = validView();
     items(bad["workstreams"])[0]!["state"] = "nope";
-    expectCode(() => writeView(run.runDir, bad), "invalid_view");
+    expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
     expect(readFileSync(join(run.runDir, "view.json"), "utf8")).toBe(before);
   });
 });
@@ -458,7 +475,7 @@ describe("plan validation (§8)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const plan = validPlan();
     expect(validatePlan(plan) as unknown).toEqual(plan);
-    writePlan(run.runDir, plan);
+    writePlan(run.runDir, plan, { dataDir: xdg });
     const file = join(run.runDir, "plan.json");
     expect(existsSync(file)).toBe(true);
     expect(rec(JSON.parse(readFileSync(file, "utf8")) as unknown)["goal"]).toEqual(
@@ -497,7 +514,7 @@ describe("plan validation (§8)", () => {
       const plan = validPlan();
       mutate(plan);
       expectCode(() => validatePlan(plan), "invalid_plan");
-      expectCode(() => writePlan(run.runDir, plan), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
       expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
     });
   }
@@ -825,4 +842,222 @@ describe("agy board parity (#249)", () => {
     expect(posted.seq).toBe(3);
     expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3]);
   });
+});
+
+// Tier 1C regression suites (#165/#166/#167/#174). Each test below fails on
+// the pre-fix core (verified by stash-and-run against the base sources),
+// except the race test's leak count, which is probabilistic pre-fix and
+// deterministically zero post-fix (O_NOFOLLOW + dev/ino pinning).
+describe("exact-base containment (#166)", () => {
+  test("a tail-shaped look-alike dir outside the default base is refused without options", () => {
+    const { root } = makeTemp();
+    const previousXdg = process.env["XDG_DATA_HOME"];
+    process.env["XDG_DATA_HOME"] = join(root, "default-xdg");
+    try {
+      const evilRun = join(root, "evil", "opencode", "teamwork", "evilkey1", "run-evil1");
+      mkdirSync(evilRun, { recursive: true });
+      writeFileSync(
+        join(evilRun, "run.json"),
+        JSON.stringify({ runId: "run-evil1", projectDir: root, createdAt: "2026-01-01T00:00:00.000Z" }),
+      );
+      writeFileSync(join(evilRun, "board.jsonl"), "");
+      expectCode(() => loadRun(evilRun), "containment");
+      expectCode(() => appendBoardMessage(evilRun, { from: "mallory", text: "outside-store write" }), "containment");
+      expectCode(() => readBoard(evilRun), "containment");
+      expectCode(() => writeView(evilRun, validView()), "containment");
+      expectCode(() => writePlan(evilRun, validPlan()), "containment");
+      // Nothing landed in the look-alike dir.
+      expect(readFileSync(join(evilRun, "board.jsonl"), "utf8")).toBe("");
+      expect(existsSync(join(evilRun, "view.json"))).toBe(false);
+      expect(existsSync(join(evilRun, "plan.json"))).toBe(false);
+    } finally {
+      if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previousXdg;
+    }
+  });
+
+  test("the same run dir is accepted when the default base names its store (env path)", () => {
+    const { xdg, project } = makeTemp();
+    const previousXdg = process.env["XDG_DATA_HOME"];
+    process.env["XDG_DATA_HOME"] = xdg;
+    try {
+      const run = createRun(project, { runId: "run-env1" });
+      expect(loadRun(run.runDir).runId).toBe("run-env1");
+      expect(appendBoardMessage(run.runDir, { from: "w1", text: "via env base" }).seq).toBe(1);
+    } finally {
+      if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previousXdg;
+    }
+  });
+});
+
+describe("symlinked-ancestor canonicalization (#167)", () => {
+  test("createRun under a symlinked ancestor of a missing base lands/reports the canonical path", () => {
+    const { root, project } = makeTemp();
+    const realTarget = join(root, "real-target");
+    mkdirSync(realTarget, { recursive: true });
+    const linkPath = join(root, "xdg-link");
+    symlinkSync(realTarget, linkPath, "dir");
+    const run = createRun(project, { xdgDataHome: join(linkPath, "sub"), runId: "run-link1" });
+    // Reported runDir is canonical (under the real target), never the
+    // lexical lie through the link.
+    expect(run.runDir.startsWith(join(realTarget, "sub", "opencode", "teamwork"))).toBe(true);
+    expect(run.runDir.startsWith(linkPath)).toBe(false);
+    // And it loads through either spelling of the base.
+    expect(loadRun(run.runDir, { xdgDataHome: join(linkPath, "sub") }).runId).toBe("run-link1");
+    expect(loadRun(run.runDir, { xdgDataHome: join(realTarget, "sub") }).runId).toBe("run-link1");
+  });
+
+  test("projectKeyForProjectDir canonicalizes a missing project through its ancestor", () => {
+    const { root } = makeTemp();
+    const realTarget = join(root, "real-anchor");
+    mkdirSync(realTarget, { recursive: true });
+    const linkPath = join(root, "anchor-link");
+    symlinkSync(realTarget, linkPath, "dir");
+    expect(projectKeyForProjectDir(join(linkPath, "not-yet-created"))).toBe(
+      projectKeyForProjectDir(join(realTarget, "not-yet-created")),
+    );
+  });
+});
+
+describe("owner-only file modes (#174)", () => {
+  test("created dirs are 0700 and created files are 0600", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-mode1" });
+    writeView(run.runDir, validView(), { dataDir: xdg });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "mode check" }, { dataDir: xdg });
+    const modeOf = (path: string): number => statSync(path).mode & 0o777;
+    expect(modeOf(join(xdg, "opencode"))).toBe(0o700);
+    expect(modeOf(join(xdg, "opencode", "teamwork"))).toBe(0o700);
+    expect(modeOf(dirname(run.runDir))).toBe(0o700);
+    expect(modeOf(run.runDir)).toBe(0o700);
+    expect(modeOf(join(run.runDir, "run.json"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "board.jsonl"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "view.json"))).toBe(0o600);
+    expect(modeOf(join(run.runDir, "plan.json"))).toBe(0o600);
+  });
+
+  test(
+    "the board lock file is created 0600",
+    async () => {
+      const { root, xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-lockmode" });
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "lock-mode-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { appendBoardMessage } from ${JSON.stringify(corePath)};`,
+          "const [runDir, dataDir] = process.argv.slice(2);",
+          "for (let i = 0; i < 600; i++) {",
+          "  appendBoardMessage(runDir, { from: 'w1', text: 'm' + i }, { dataDir });",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const child = spawn(process.execPath, [scriptPath, run.runDir, xdg], { stdio: "ignore" });
+      let exited = false;
+      const done = new Promise<void>((resolveDone) => {
+        child.once("exit", () => {
+          exited = true;
+          resolveDone();
+        });
+        child.once("error", () => {
+          exited = true;
+          resolveDone();
+        });
+      });
+      const lockPath = join(run.runDir, "board.jsonl.lock");
+      let observed: number | undefined;
+      const deadline = Date.now() + 25_000;
+      while (!exited && observed === undefined && Date.now() < deadline) {
+        try {
+          observed = statSync(lockPath).mode & 0o777;
+        } catch {
+          await new Promise((resolveSleep) => setTimeout(resolveSleep, 1));
+        }
+      }
+      await done;
+      expect(observed).toBe(0o600);
+    },
+    30_000,
+  );
+
+  test("parse errors never echo file contents (#174)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-canary" });
+    const canary = "CANARY-SECRET-98765";
+    writeFileSync(join(run.runDir, "board.jsonl"), `{"seq":1,"from":"x","text":"${canary}" broken\n`);
+    let boardMessage = "";
+    try {
+      readBoard(run.runDir, 0, { dataDir: xdg });
+    } catch (error) {
+      boardMessage = (error as RunError).message;
+      expect(boardMessage).toContain("invalid JSON on board line 1");
+    }
+    expect(boardMessage).not.toContain(canary);
+    writeFileSync(join(run.runDir, "run.json"), `{"runId":"run-canary","projectDir":"${canary}`);
+    let runMessage = "";
+    try {
+      loadRun(run.runDir, { dataDir: xdg });
+    } catch (error) {
+      runMessage = (error as RunError).message;
+    }
+    expect(runMessage).toContain("invalid JSON");
+    expect(runMessage).not.toContain(canary);
+  });
+});
+
+describe("read-side TOCTOU race (#165)", () => {
+  test(
+    "board reads never return a victim file swapped in after the lstat check",
+    async () => {
+      const { root, xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-race1" });
+      appendBoardMessage(run.runDir, { from: "w1", text: "legit" }, { dataDir: xdg });
+      const boardPath = join(run.runDir, "board.jsonl");
+      const victim = join(root, "victim.jsonl");
+      writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
+      const bak = join(root, "board.bak");
+      const swapperPath = join(root, "swapper.ts");
+      writeFileSync(
+        swapperPath,
+        [
+          "import { renameSync, rmSync, symlinkSync } from 'node:fs';",
+          "const [board, victimPath, bakPath] = process.argv.slice(2);",
+          "for (let i = 0; i < 4000; i++) {",
+          "  try { renameSync(board, bakPath); } catch { continue; }",
+          "  try { symlinkSync(victimPath, board); } catch { /* raced */ }",
+          "  const until = Date.now() + 1;",
+          "  while (Date.now() < until) { /* hold the symlink window */ }",
+          "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
+          "  try { renameSync(bakPath, board); } catch { /* raced */ }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak], { stdio: "ignore" });
+      child.once("error", () => {
+        // A swapper that cannot start cannot leak either; reads below stand.
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 120));
+      let leaked = 0;
+      let completed = 0;
+      const total = 3000;
+      for (let i = 0; i < total; i++) {
+        try {
+          const messages = readBoard(run.runDir, 0, { dataDir: xdg });
+          if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
+        } catch {
+          // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+        }
+        completed += 1;
+      }
+      child.kill();
+      expect(completed).toBe(total);
+      expect(leaked).toBe(0);
+    },
+    60_000,
+  );
 });
