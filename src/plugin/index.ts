@@ -147,7 +147,7 @@ import {
   messagesFor,
   nextMonitorAlert,
   readBoard,
-  readBoardForMember,
+  readBoardForChannel,
   refreshMemberWorkspace,
   removeMemberWorkspace,
   resolveRunDir,
@@ -1229,6 +1229,36 @@ function optionalChannels(input: Record<string, unknown>): string[] | undefined 
     if (!out.includes(entry)) out.push(entry);
   }
   return out;
+}
+
+/**
+ * Channel-scoped data plane (#318) input parsing. Write side
+ * (`optionalHomeChannel`): a strict channel name (optional `@#` prefix
+ * stripped, pattern-checked — core re-validates on append). Read side
+ * (`optionalChannelFilter`): `"*"` (all channels) or a comparison-normalized
+ * name (lowercased like core's read path). Both return undefined when the
+ * field is absent (historical defaults: home `"main"`, reads unfiltered).
+ */
+function optionalHomeChannel(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const name = raw.trim().replace(/^@#/, "");
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
+}
+
+function optionalChannelFilter(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "*") return "*";
+  const name = trimmed.replace(/^@#/, "").toLowerCase();
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
 }
 
 /** Fan-out count: `tasks`/`n` integer aliases in [1, 16]; both present must agree. */
@@ -3458,6 +3488,9 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             'Post kind (default "message"). "done" posts a structured completion via core doneMessage: kind "done", mentions ["coordinator"], text prefixed "[done] " when absent (#213).',
         },
+        channel: channelNameSchema(
+          'Home channel for this post (#318; default "main"). Channel-scoped wake: subscribers wake on addressed posts in their channel, and mentionsOnly:false members wake on any post homed there.',
+        ),
       },
       required: ["runId", "from", "text"],
       additionalProperties: false,
@@ -3466,11 +3499,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "from", "text", "kind"]);
+        assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel"]);
         const runId = requireRunId(record);
         const from = requireNonEmptyString(record, "from");
         const text = requireNonEmptyString(record, "text");
         const kind = optionalString(record, "kind");
+        const homeChannel = optionalHomeChannel(record);
         if (kind !== undefined && kind !== "message" && kind !== "done") {
           throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
         }
@@ -3485,7 +3519,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding run before either append).
-        const message = appendBoardMessage(runDir, kind === "done" ? doneMessage(text, from) : { from, text });
+        // #318: the explicit home channel reaches core (done posts via the
+        // channel-aware doneMessage; absent = historical "main" home).
+        const message = appendBoardMessage(
+          runDir,
+          kind === "done"
+            ? doneMessage(text, from, homeChannel)
+            : { from, text, ...(homeChannel !== undefined ? { channel: homeChannel } : {}) },
+        );
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
@@ -3513,6 +3554,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         member: memberSchema(
           "Optional member name; when present, annotate each message with `wakes` for that member. Omit to read the whole board.",
         ),
+        channel: {
+          type: "string",
+          description:
+            'Optional home-channel filter (#318): a channel name returns only posts homed there; "*" (or omitted) reads every channel. A channel-filtered member read does not advance lastReadSeq.',
+        },
       },
       required: ["runId"],
       additionalProperties: false,
@@ -3521,10 +3567,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "sinceSeq", "member"]);
+        assertAllowedKeys(record, ["runId", "sinceSeq", "member", "channel"]);
         const runId = requireRunId(record);
         const sinceSeq = optionalSinceSeq(record) ?? 0;
         const member = optionalString(record, "member");
+        // #318: optional home-channel filter ("*" or absent = every channel).
+        const channelFilter = optionalChannelFilter(record);
         const runDir = runDirFor(ctx, runId);
         // #155/#251 split: board_read is the VISIBILITY view — every post
         // after sinceSeq, for every member (readBoardForMember no longer
@@ -3534,16 +3582,21 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // validated by core (e.g. "@" fails invalid_input -> ERROR content)
         // and annotates each message with its wake status for that member.
         if (member === undefined || member.trim() === "") {
-          return jsonResult(readBoard(runDir, sinceSeq));
+          return jsonResult(readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq));
         }
-        const messages = readBoardForMember(runDir, member, sinceSeq);
+        // Core validates the wake member even on an empty filtered result
+        // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
+        wakesMember({ text: "" }, member);
+        const messages = readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
         // member's bound session or the member is still unbound — a read
         // by a different session must not advance someone else's receipt.
         const readReceiptFailures: string[] = [];
         try {
-          if (messages.length > 0) {
+          // #318: a channel-filtered read must not advance the global
+          // lastReadSeq receipt past unreturned channels' messages.
+          if (messages.length > 0 && (channelFilter === undefined || channelFilter === "*")) {
             const current = registryMember(runDir, member);
             const sessionID = callSessionID(callCtx);
             const sessionMatches =
@@ -3589,6 +3642,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           description:
             "Park duration in ms (0..55000, default 25000). 0 returns a single immediate snapshot. On outcome timeout, re-call (with sinceSeq=headSeq) to keep parking.",
         },
+        channel: {
+          type: "string",
+          description:
+            'Optional home-channel scope (#318): only wake on posts homed in this channel ("*" or omitted = every channel). The timeout headSeq cursor still advances over the full snapshot.',
+        },
       },
       required: ["runId", "member", "sinceSeq"],
       additionalProperties: false,
@@ -3597,11 +3655,12 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs"]);
+        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel"]);
         const runId = requireRunId(record);
         const member = requireNonEmptyString(record, "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
+        const channelFilter = optionalChannelFilter(record);
         // #238: the narrator is files-only (GT §4.1) — it may board_read
         // and view_write, but must not wait on the board either. Denied
         // before any binding or polling (hook Tier 2B mirrors this).
@@ -3643,7 +3702,14 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           // could otherwise be skipped forever by the exclusive timeout
           // cursor (`sinceSeq=headSeq` on re-call).
           const snapshot = readBoard(runDir, sinceSeq);
-          const messages = messagesFor(member, snapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
+          // #318: optional home-channel scope over the SAME snapshot (the
+          // timeout headSeq below still derives from the full snapshot, so
+          // the re-call cursor invariant holds for filtered waits too).
+          const wakeSnapshot =
+            channelFilter !== undefined && channelFilter !== "*"
+              ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
+              : snapshot;
+          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, wakeOptionsOfMember(current));
           if (messages.length > 0) {
             const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
             if (current !== null) {
@@ -3978,7 +4044,17 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           workflowSessionDepths.set(sessionID, callerSpawnDepth + 1);
           let briefMessage;
           try {
-            briefMessage = appendBoardMessage(runDir, { from: "coordinator", text: `@${memberName} ${brief}` });
+            // #318: the brief lands in the member's first channel (its
+            // first explicit subscription — the channels passed here for a
+            // new member, the stored channels for a resumed unbound one;
+            // "main" when it has none).
+            const memberChannels = existing !== null ? existing.channels : (channels ?? []);
+            const briefChannel = memberChannels[0] ?? "main";
+            briefMessage = appendBoardMessage(runDir, {
+              from: "coordinator",
+              text: `@${memberName} ${brief}`,
+              channel: briefChannel,
+            });
           } catch (error) {
             throw new InputError(
               `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,

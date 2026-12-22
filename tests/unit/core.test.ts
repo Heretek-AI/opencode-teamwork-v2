@@ -57,6 +57,7 @@ import {
   pinRunHead,
   projectKeyForProjectDir,
   readBoard,
+  readBoardForChannel,
   readBoardForMember,
   recoverStaleBoardLock,
   refreshMemberWorkspace,
@@ -605,6 +606,36 @@ describe("board append/read and wake rule", () => {
         subscribedChannels: [],
       }),
     ).toBe(false);
+  });
+
+  test("#318 readBoardForChannel filters by home channel; '*' reads all; sinceSeq composes", () => {
+    const { xdg, project } = makeTemp();
+    const handle = createRun(project, { dataDir: xdg, runId: "run-318" });
+    const opts = { dataDir: xdg };
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, opts);
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, opts);
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, opts);
+    appendBoardMessage(handle.runDir, { from: "alice", text: "ops two", channel: "ops" }, opts);
+
+    expect(readBoardForChannel(handle.runDir, "ops", 0, opts).map((m) => m.seq)).toEqual([2, 4]);
+    expect(readBoardForChannel(handle.runDir, "main", 0, opts).map((m) => m.seq)).toEqual([1, 3]);
+    expect(readBoardForChannel(handle.runDir, "*", 0, opts).map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+    expect(readBoardForChannel(handle.runDir, "ops", 2, opts).map((m) => m.seq)).toEqual([4]);
+    expect(readBoardForChannel(handle.runDir, "nosuchchannel", 0, opts)).toEqual([]);
+    expectCode(() => readBoardForChannel(handle.runDir, "Bad Channel", 0, opts), "invalid_input");
+    expectCode(() => readBoardForChannel(handle.runDir, "", 0, opts), "invalid_input");
+  });
+
+  test("#318 doneMessage accepts a home channel; absent channel stays keyless", () => {
+    expect(doneMessage("landed", "alice", "ops")).toEqual({
+      from: "alice",
+      text: "[done] landed",
+      mentions: ["coordinator"],
+      kind: "done",
+      channel: "ops",
+    });
+    expect("channel" in doneMessage("landed", "alice")).toBe(false);
+    expectCode(() => doneMessage("landed", "alice", "Bad Channel"), "invalid_board_message");
   });
 
   test("own-post variants never wake (#241): case/@/space author forms are all own", () => {

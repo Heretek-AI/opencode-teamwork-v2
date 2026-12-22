@@ -3096,6 +3096,95 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(touchPerm["effect"]).toBe("deny");
   });
 
+  test("#318 channel data plane: briefs/posts land in the member's first channel; reads filter by channel", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue318-data-plane" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops" }, coordCtx));
+
+    // swarm_add brief lands in the member's first (explicit) channel.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief", channels: ["ops"] });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [w2] = await addViaTool(captured, handle.runId, { name: "w2", brief: "w2 brief" });
+    void w2;
+    let board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => [m.seq, m.channel])).toEqual([
+      [1, "ops"],
+      [2, "main"],
+    ]);
+
+    // board_post carries an explicit home channel (message + done kinds).
+    const post = toolByName(captured.tools, "board_post").execute;
+    const mainPost = parseJsonText(
+      await post({ runId: handle.runId, from: "coordinator", text: "@alpha main-note" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(mainPost["channel"]).toBe("main");
+    const opsPost = parseJsonText(
+      await post({ runId: handle.runId, from: "coordinator", text: "@alpha ops-note", channel: "ops" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(opsPost["channel"]).toBe("ops");
+    const donePost = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "alpha", text: "ops done", kind: "done", channel: "ops" },
+        { agent: "worker", sessionID: alphaSession },
+      ),
+    ) as Record<string, unknown>;
+    expect(donePost["channel"]).toBe("ops");
+    expect(donePost["kind"]).toBe("done");
+    expectError(
+      await post({ runId: handle.runId, from: "coordinator", text: "bad channel", channel: "Bad Channel" }, coordCtx),
+    );
+
+    // board_read channel filter: specific channel, "*" = all, absent = all.
+    const read = toolByName(captured.tools, "board_read").execute;
+    const opsRead = parseJsonText(await read({ runId: handle.runId, channel: "ops" }, coordCtx)) as Array<
+      Record<string, unknown>
+    >;
+    expect(opsRead.map((m) => m["seq"])).toEqual([1, 4, 5]);
+    const starRead = parseJsonText(await read({ runId: handle.runId, channel: "*" }, coordCtx)) as Array<
+      Record<string, unknown>
+    >;
+    expect(starRead.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    const memberOpsRead = parseJsonText(
+      await read({ runId: handle.runId, member: "alpha", channel: "ops" }, { agent: "worker", sessionID: alphaSession }),
+    ) as Array<Record<string, unknown>>;
+    expect(memberOpsRead.map((m) => m["seq"])).toEqual([1, 4, 5]);
+    expect(typeof memberOpsRead[0]?.["wakes"]).toBe("boolean");
+    // A channel-filtered read must not advance the global lastReadSeq receipt
+    // past messages in other channels it never returned.
+    expect(getMember(handle.runDir, "alpha").lastReadSeq).toBe(0);
+  });
+
+  test("#318 board_wait channel filter: wake scan can be scoped to one home channel", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue318-wait-channel" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const alphaCtx = { agent: "worker", sessionID: alphaSession };
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops" }, coordCtx));
+    parseJsonText(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx),
+    );
+    parseJsonText(
+      await toolByName(captured.tools, "board_post").execute(
+        { runId: handle.runId, from: "coordinator", text: "@#ops deploy window", channel: "ops" },
+        coordCtx,
+      ),
+    );
+    const wait = toolByName(captured.tools, "board_wait").execute;
+    const mainWait = parseJsonText(
+      await wait({ runId: handle.runId, member: "alpha", sinceSeq: 1, timeoutMs: 0, channel: "main" }, alphaCtx),
+    ) as { outcome: string; messages: unknown[] };
+    expect(mainWait.outcome).toBe("timeout");
+    expect(mainWait.messages).toEqual([]);
+    const opsWait = parseJsonText(
+      await wait({ runId: handle.runId, member: "alpha", sinceSeq: 1, timeoutMs: 0, channel: "ops" }, alphaCtx),
+    ) as { outcome: string; messages: Array<Record<string, unknown>> };
+    expect(opsWait.outcome).toBe("wake");
+    expect(opsWait.messages.map((m) => m["channel"])).toEqual(["ops"]);
+  });
+
   test("#322 bound members and swarm-role agents cannot spawn via swarm_add/workflow_run tool bodies", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue322-spawn-gate" });

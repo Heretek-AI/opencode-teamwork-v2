@@ -1095,6 +1095,36 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
     expect(alice.out).toEqual(["#1 coordinator: @#ops deploy window", "#2 coordinator: ops plain chatter"]);
   });
+
+  test("#318 board --channel filters by home channel over the real core store", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "channel board", xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, { xdgDataHome: xdg });
+
+    const ops = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "ops"], ops.io)).toBe(0);
+    expect(ops.out).toEqual(["#2 coordinator: ops one"]);
+
+    const star = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "*"], star.io)).toBe(0);
+    expect(star.out).toEqual([
+      "#1 coordinator: main one",
+      "#2 coordinator: ops one",
+      "#3 coordinator: main two",
+    ]);
+
+    const dup = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "ops", "--channel", "main"], dup.io)).toBe(2);
+
+    const bad = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "Bad Channel"], bad.io)).toBe(2);
+
+    const missing = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel"], missing.io)).toBe(2);
+  });
 });
 
 describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions", () => {
