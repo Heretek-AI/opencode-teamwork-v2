@@ -3424,11 +3424,20 @@ function channelNameSchema(description: string): ToolInputSchema {
 }
 
 function workspaceModeSchema(): ToolInputSchema {
+  // #429: schema and runtime must agree in BOTH directions — parseWorkspaceMode
+  // accepts a bare mode string AND a {mode} object, so the declared schema
+  // admits both forms (anyOf) instead of object-only.
   return {
-    type: "object",
-    description: "Workspace selection {mode: inherit|share|branch} (a bare mode string is also accepted); default inherit.",
-    properties: { mode: { type: "string", enum: ["inherit", "share", "branch"] } },
-    additionalProperties: false,
+    description:
+      "Workspace selection: a bare mode string (inherit|share|branch) or a {mode} object with the same values; default inherit.",
+    anyOf: [
+      { type: "string", enum: ["inherit", "share", "branch"] },
+      {
+        type: "object",
+        properties: { mode: { type: "string", enum: ["inherit", "share", "branch"] } },
+        additionalProperties: false,
+      },
+    ],
   };
 }
 

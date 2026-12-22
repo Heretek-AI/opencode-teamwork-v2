@@ -3997,6 +3997,28 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
   });
 
+  test("#429 swarm_add workspace schema admits both the bare mode string and the {mode} object the runtime accepts", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue429-workspace-schema" });
+    const workspaceProp = toolByName(captured.tools, "swarm_add").input.properties["workspace"] as Record<
+      string,
+      unknown
+    >;
+    const anyOf = workspaceProp["anyOf"] as Array<Record<string, unknown>>;
+    expect(Array.isArray(anyOf)).toBe(true);
+    expect(anyOf).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "string", enum: ["inherit", "share", "branch"] }),
+        expect.objectContaining({ type: "object", additionalProperties: false }),
+      ]),
+    );
+    // Both documented forms actually work at runtime (#429 inverse divergence).
+    const [bare] = await addViaTool(captured, handle.runId, { name: "barews", brief: "bare", workspace: "inherit" });
+    expect(bare?.["workspaceMode"]).toBe("inherit");
+    const [obj] = await addViaTool(captured, handle.runId, { name: "objws", brief: "obj", workspace: { mode: "inherit" } });
+    expect(obj?.["workspaceMode"]).toBe("inherit");
+  });
+
   test("#400 swarm_add oversized brief is rejected before any member/session/board side effect", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue400-bigbrief" });
