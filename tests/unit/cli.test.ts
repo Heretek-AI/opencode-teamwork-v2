@@ -1711,4 +1711,34 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       expect(coordinator.includes(name), `coordinator.md missing ${name}`).toBe(true);
     }
   });
+
+  test('#343: completion-touching prompts offer board_post kind:"done"; narrator (never posts) does not', () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md"]) {
+      expect(
+        normalized(file).includes('kind:"done"'),
+        `${file} must offer board_post kind:"done" so structured completion is reachable (#343)`,
+      ).toBe(true);
+    }
+    expect(normalized("narrator.md").includes('kind:"done"')).toBe(false);
+  });
+
+  test("#343: completions use canonical structured form `[done] brief=#<N>`; coordinator owns the final dormant done", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md"]) {
+      expect(
+        normalized(file).includes("`[done] brief=#<N>"),
+        `${file} must use the canonical structured completion text form (#343)`,
+      ).toBe(true);
+    }
+    const coordinator = normalized("coordinator.md");
+    expect(
+      /kind:"done"[^.]{0,240}dormant|dormant[^.]{0,240}kind:"done"/i.test(coordinator),
+      'coordinator.md must connect its own structured kind:"done" post to the monitor dormant-done outcome (#343)',
+    ).toBe(true);
+  });
 });

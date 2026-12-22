@@ -53,9 +53,11 @@ only).
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_monitor_wait` — required `runId`, optional
-`timeoutMs`; `teamwork_board_post` — required `runId`, `from`, `text`;
-`teamwork_board_read` — required `runId`, optional `sinceSeq` (non-negative
-integer, default 0) and `member`; `teamwork_board_wait` — required `runId`,
+`timeoutMs`; `teamwork_board_post` — required `runId`, `from`, `text`,
+optional `kind` (`"message"` default for your alerts; never `kind:"done"`
+— see the dormant rule below); `teamwork_board_read` — required `runId`,
+optional `sinceSeq` (non-negative integer, default 0) and `member`;
+`teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`. Your own member identity is `monitor`: use
 `from="monitor"` on every `teamwork_board_post` and `member="monitor"` on
 `teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
@@ -77,7 +79,8 @@ your dispatch — you do not create the run.
   the member registry does, and the check over both is deterministic.
 - **Stall definition (fixed): every live member except monitor-role
   members — the coordinator included — is `waiting|stopped|error`, and the
-  job is not finished** (no coordinator `[done]` completion stands).
+  job is not finished** (no coordinator structured done — a
+  `from="coordinator"` post with `kind:"done"` at the board head — stands).
   If anyone is `working`, it is not a stall. Monitor-role members are
   excluded from the watched set only; everyone else counts, coordinator
   included.
@@ -86,9 +89,11 @@ your dispatch — you do not create the run.
   episode. Never post a manual alert duplicating the tool's — normal
   progress is silence, not alerts.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
-  and report the reason once if asked: the coordinator posted `[done]`
-  (job finished), no live non-monitor members remain (nothing left to
-  watch), or 5 quiet ticks with the board head unmoved. Dormant is not
+  and report the reason once if asked: the coordinator posted a structured
+  done — `from="coordinator"` with `kind:"done"` at the board head (job
+  finished; a worker/verifier structured done, or a text-only `[done]`
+  post, does not count), no live non-monitor members remain (nothing left
+  to watch), or 5 quiet ticks with the board head unmoved. Dormant is not
   failure. You resume when the coordinator prompts your bound session
   (`@monitor resume`) or spawns a fresh monitor — a board post alone does
   not wake a dormant (unparked) monitor session.

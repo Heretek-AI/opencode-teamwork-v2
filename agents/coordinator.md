@@ -20,7 +20,9 @@ own their conversations. The shared board is your only control channel.
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_run_create` — none required, optional `goal`
 (string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
-required `runId`, `from`, `text`; `teamwork_board_read` — required `runId`,
+required `runId`, `from`, `text`, optional `kind` (`"message"` default,
+`kind:"done"` = structured completion, steps 6–7); `teamwork_board_read` —
+required `runId`,
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`, `member`, `sinceSeq`, optional
 `timeoutMs` (integer 0–55000, default 25000; 0 = immediate snapshot);
@@ -173,20 +175,29 @@ colleague.
    Wake rule: a waiting worker wakes only on
    `@own-name|@prefix|@all`; `@name` is a doorbell, not a CC — do not expect
    other workers to react to a post addressed to one member.
-6. Completion arrives as `@coordinator [done] brief=#<N> <summary>` — the
-   worker binds its report to the `#seq` of the brief it satisfies. Read the
-   board by `#seq` references; dispatch a verifier before accepting work.
+6. Completion arrives as a structured done post: the worker posts with
+   `kind:"done"` and text `[done] brief=#<N> <summary>` — the structured
+   kind records `mentions: ["coordinator"]` and `kind: "done"` on the board
+   (`[done]` is prefixed when absent) — and binds its report to the `#seq`
+   of the brief it satisfies. Read the board by `#seq` references; dispatch
+   a verifier before accepting work.
 7. **Verify completion on the board, never from session text (#112).** A
    worker subagent can return successfully having posted nothing at all
    (narration-only/probe-verified 2026-12-22: zero board posts, clean
    return). Before you declare any worker done, `teamwork_board_read` must
-   show that member's `@coordinator [done] brief=#<N>` post where `#<N>` is
-   the `#seq` of its **latest** brief (a completion predating a re-brief —
+   show that member's structured done post (`kind:"done"`, text
+   `[done] brief=#<N> <summary>`) where `#<N>` is the `#seq` of its
+   **latest** brief (a completion predating a re-brief —
    or from a still-running earlier session reporting old work — does not
    count for the new brief), and the cited evidence artifact must exist on
    disk — session return text is never evidence. If no such bound `[done]`
    post exists, the leaf is `completed-no-artifacts`: do not accept, do not
-   narrate it as done.
+   narrate it as done. When every brief is verified and the job is
+   finished, post your own structured completion as the final board post:
+   `teamwork_board_post` with `from="coordinator"`, `kind:"done"`, text
+   `[done] <summary>` — only that coordinator-authored structured done at
+   the board head makes the monitor go `dormant` with reason `done`, so
+   make it the last post of the job.
 8. **Re-wake: parked ≠ stopped (#112).** A member parked inside
    `teamwork_board_wait` wakes directly on your `@name` post — no respawn
    needed. A stopped/ended session is different: `teamwork_board_post`
