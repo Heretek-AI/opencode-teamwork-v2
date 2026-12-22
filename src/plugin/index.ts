@@ -104,6 +104,11 @@
  * no `ctx.log` and surfaces plugin `console.warn` under `--print-logs`);
  * successful registration emits `[teamwork] registered N tools` on the same
  * channel so the host-drift smoke can assert positive evidence (#201).
+ * Because v2.6.6 defers the transform callback past setup-end, an
+ * accepted-but-never-fired callback is signalled by a bounded watchdog
+ * (`TEAMWORK_TRANSFORM_WATCHDOG_MS`, default 5000ms) and deterministically
+ * at cleanup/unload if it still never fired (#438/#287) — never by a
+ * fabricated synchronous claim at setup-end.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -5393,6 +5398,33 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   };
 }
 
+/**
+ * Never-fired transform watchdog bound (#438/#287): on v2.6.6 the host
+ * invokes the transform callback deferred (~60ms after setup returns,
+ * GROUND_TRUTH §9), so setup-end cannot honestly claim registration —
+ * nor honestly claim degradation — for an accepted-but-unfired callback.
+ * The watchdog is the honest later detection point: if the callback has
+ * not fired within the bound, emit the degraded WARN (registration may
+ * still complete afterwards; the registered line then follows). Default
+ * 5000ms is ~80x the probed deferral, prompt within a live session, and
+ * short-lived host commands that exit first are still caught by the
+ * host-drift positive-evidence grep. `TEAMWORK_TRANSFORM_WATCHDOG_MS`
+ * (integer 1..600000) overrides it (operator/test knob, mirroring
+ * `TEAMWORK_HOST_TIMEOUT_MS`); invalid values fall back to the default.
+ * The cleanup/unload signal in `setup` covers never-fired-before-unload
+ * deterministically regardless of the bound.
+ */
+const TRANSFORM_WATCHDOG_DEFAULT_MS = 5_000;
+
+function transformWatchdogMs(): number {
+  const raw = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+  if (raw !== undefined && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 600_000) return parsed;
+  }
+  return TRANSFORM_WATCHDOG_DEFAULT_MS;
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // Hardcoded, not imported from package.json: the shipped entry may be
@@ -5413,10 +5445,23 @@ const plugin = {
     // returns with the callback unfired; the host invokes it ~60ms later,
     // once per registration context), so the degraded/registered signal
     // is emitted when the callback completes. Setup-end signals only an
-    // unavailable/throwing transform; a transform that accepts the
-    // callback but never fires it stays silent here and fails the
-    // host-drift smoke's positive-evidence grep (#201) — fail-closed.
+    // unavailable/throwing transform. An accepted-but-never-fired
+    // callback is signalled at the honest later detection points
+    // (#438/#287): the bounded watchdog above `plugin` and the
+    // cleanup/unload check below — the host-drift smoke's
+    // positive-evidence grep (#201) remains the external backstop.
     let toolsFailure: string | undefined;
+    let transformAccepted = false;
+    let transformFired = false;
+    let neverFiredWarned = false;
+    let neverFiredNoted = false;
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearWatchdog = (): void => {
+      if (watchdogTimer !== undefined) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = undefined;
+      }
+    };
     const recordToolsFailure = (message: string): void => {
       if (toolsFailure === undefined) toolsFailure = message;
       notes.push(`tool registration degraded: ${message}`);
@@ -5440,6 +5485,8 @@ const plugin = {
           (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
             toolObj,
             (editor: ToolEditor) => {
+              transformFired = true;
+              clearWatchdog();
               let localFailure: string | undefined;
               let localRegistered = 0;
               const fail = (message: string): void => {
@@ -5483,6 +5530,26 @@ const plugin = {
               emitToolSignal(localFailure, localRegistered);
             },
           );
+          transformAccepted = true;
+          if (!transformFired) {
+            const watchdogMs = transformWatchdogMs();
+            watchdogTimer = setTimeout(() => {
+              watchdogTimer = undefined;
+              if (transformFired || neverFiredWarned) return;
+              neverFiredWarned = true;
+              loudSignal(
+                hostCtx,
+                "warn",
+                `[teamwork] WARN: tool registration degraded: tool.transform callback never fired within ${watchdogMs}ms (0 tools registered at watchdog; registration is deferred on v2.6.6, so it may still complete)`,
+              );
+            }, watchdogMs);
+            // The watchdog must never keep a short-lived host process
+            // alive solely to deliver bad news.
+            const timerObj = watchdogTimer as unknown as { unref?: unknown };
+            if (typeof timerObj?.unref === "function") {
+              (timerObj.unref as () => unknown).call(timerObj);
+            }
+          }
         } catch (error) {
           const message = `tool.transform failed: ${errorMessage(error)}`;
           recordToolsFailure(message);
@@ -5508,6 +5575,21 @@ const plugin = {
     }
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
+        clearWatchdog();
+        if (transformAccepted && !transformFired) {
+          if (!neverFiredNoted) {
+            neverFiredNoted = true;
+            recordToolsFailure("tool.transform callback never fired before unload; no tools registered");
+          }
+          if (!neverFiredWarned) {
+            neverFiredWarned = true;
+            loudSignal(
+              hostCtx,
+              "warn",
+              "[teamwork] WARN: tool registration degraded: tool.transform callback never fired before unload (0 tools registered)",
+            );
+          }
+        }
         notes.push("cleanup: plugin unloaded");
         return [...notes];
       },
