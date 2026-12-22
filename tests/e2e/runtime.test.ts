@@ -355,10 +355,18 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
         `7. teamwork_view_write with that runId and view set to exactly this JSON object: ${viewFixture}\n` +
         `8. teamwork_plan_write with that runId and plan set to exactly this JSON object: ${planFixture}\n` +
         "Then reply with ONLY the runId and nothing else.";
-      const run = await runProcess("opencode", opencodeRunArgs(prompt), {
-        cwd: project.dir,
-        env: { ...process.env, XDG_DATA_HOME: project.xdg },
-      });
+      // Seam (#373/#377): board_post from="coordinator" + plan_write/view_write
+      // are coordinator-identity gated in the tool bodies, so the root
+      // session must run AS the coordinator agent (same pattern as the
+      // #405/#407 scenarios below), not the host-default build agent.
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
       saveEvidence("scenario1-run.jsonl", run.stdout);
       saveEvidence("scenario1-run.stderr.txt", run.stderr);
       saveEvidence(
@@ -410,17 +418,17 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // its author -> Tier 3C timeout outcome, board head at seq 1.
       expect(JSON.parse(waited.output)).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
 
-      // view_write / plan_write role gates: this root session runs under the
-      // DEFAULT host agent (not "coordinator"/"narrator"), so both tools
-      // deterministically refuse with ERROR content. The tool_use still
-      // completes on the real host — that completed, gated outcome is the
-      // exercised behaviour here; the allow paths are unit-tested with real
-      // agent identities (plugin.test.ts). Asserting the exact denial text
-      // also goes red if the gate is deleted or the tools unregistered.
+      // view_write / plan_write role gates (seam #373): this root session
+      // now runs AS the coordinator agent (see the run above), so both
+      // write gates pass and the §8 fixtures persist with ok:true. The
+      // denial legs for non-coordinator/narrator identities are pinned in
+      // plugin.test.ts unit tests (and narrator denial on host in
+      // scenario 5); asserting ok:true here also goes red if the tools
+      // are unregistered or the coordinator identity seam breaks.
       const viewAttempt = completedTool(parsed, "teamwork_view_write");
-      expect(viewAttempt.output).toContain("view_write denied");
+      expect(JSON.parse(viewAttempt.output)["ok"]).toBe(true);
       const planAttempt = completedTool(parsed, "teamwork_plan_write");
-      expect(planAttempt.output).toContain("plan_write denied");
+      expect(JSON.parse(planAttempt.output)["ok"]).toBe(true);
 
       // #405 order pin: the prompt above demands this exact sequence and
       // the title claims "in order" — assert first-completed indices are
@@ -467,14 +475,13 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   test(
     "valid §8 writes on host: coordinator plan_write then view_write persist plan.json/view.json (#405)",
     async () => {
-      // Scenario 1 above runs under the DEFAULT host agent, whose
-      // view_write/plan_write attempts are (correctly) denied by the
-      // role gate BEFORE core validation — so no valid §8 write ever
-      // happened on the real host. Here the root session runs AS the
-      // coordinator agent (`--agent coordinator`, the identity seam
-      // scenario 3 uses): both gates pass, core §8 validation runs on
-      // the host path, and the artifacts must land on disk byte-equal
-      // (as parsed JSON) to the fixtures. The run is pre-created
+      // Scenario 1 above drives the ordered tool sequence as the
+      // coordinator agent but does not pin on-disk §8 artifact equality.
+      // Here the root session runs AS the coordinator agent
+      // (`--agent coordinator`, the identity seam scenario 3 uses):
+      // both gates pass, core §8 validation runs on the host path, and
+      // the artifacts must land on disk byte-equal (as parsed JSON) to
+      // the fixtures. The run is pre-created
       // deterministically via the shipped dist CLI, so runId is known
       // up front and the model only copies fixture JSON verbatim.
       const project = makeProject(bundlePath);
@@ -793,14 +800,18 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // swarm_models: live roster lines, honest unknown quota, default line.
       const models = completedTool(parsed, "teamwork_swarm_models");
       expect(models.output.startsWith("ERROR:")).toBe(false);
-      expect(models.output).toContain("quota_remaining=unknown quota_resets=unknown");
+      expect(models.output).toContain(
+        "quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)",
+      );
       expect(models.output).toContain("default: ");
 
-      // swarm_title: {seq} only; the [title] post lands on the board.
+      // swarm_title (#334): {seq, title, open_board}; the [title] post
+      // lands on the board and the title persists on the run record.
       const titled = completedTool(parsed, "teamwork_swarm_title");
       const titleOut = JSON.parse(titled.output) as Record<string, unknown>;
-      expect(Object.keys(titleOut)).toEqual(["seq"]);
+      expect(Object.keys(titleOut)).toEqual(["seq", "title", "open_board"]);
       expect(typeof titleOut["seq"]).toBe("number");
+      expect(typeof titleOut["title"]).toBe("string");
 
       // swarm_channel create then list (first/second completed calls).
       const channelCalls = parsed.tools.filter(
