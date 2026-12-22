@@ -632,6 +632,56 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
+  test("#452: a grandchild holding the stdout pipe does not discard the printed version", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-grandchild-"));
+    // Direct child prints its version, backgrounds a sleeper inheriting
+    // stdout, and exits 0 at once. spawnSync waits for pipe EOF (held by
+    // the grandchild), so the pre-fix probe burned the full timeout and
+    // reported `timeout`, discarding the good version.
+    const daemonBin = writeProbeScript(
+      dir,
+      "oc-daemon",
+      "#!/bin/sh\necho 'opencode v9.9.9'\n(sleep 6) &\nexit 0\n",
+    );
+    const started = Date.now();
+    expect(defaultVersionProbe(daemonBin, ["--version"], 600)).toEqual({
+      status: "ok",
+      version: "opencode v9.9.9",
+    });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("#445: bare probe names resolve via absolute PATH entries only (never a relative/cwd entry)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-path-"));
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeProbeScript(binDir, "oc-pathprobe", "#!/bin/sh\necho 'opencode v8.8.8'\n");
+    const savedPath = process.env["PATH"];
+    const savedCwd = process.cwd();
+    try {
+      // Absolute entry: the bare name resolves to that absolute file.
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({
+        status: "ok",
+        version: "opencode v8.8.8",
+      });
+      // Relative entries ("." / a bare relative dir) are never honoured:
+      // a binary planted in the cwd must not be picked up by bare name.
+      process.chdir(binDir);
+      process.env["PATH"] = ".";
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+      process.chdir(savedCwd);
+      // A non-executable PATH entry does not count as found.
+      chmodSync(join(binDir, "oc-pathprobe"), 0o644);
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
   test("doctor lines distinguish all probe states and still exit 0", async () => {
     const cases: Array<{ probe: VersionProbeResult; line: string; warn: string }> = [
       { probe: { status: "ok", version: "2.6.6" }, line: "opencode: 2.6.6", warn: "" },

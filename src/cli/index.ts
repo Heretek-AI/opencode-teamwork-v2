@@ -40,7 +40,9 @@
  * `wakesMember`, #247 parity: stored `mentions: []` foreign/agy lines derive
  * mentions from text at parse and wake identically here and in the plugin).
  * The normalized BoardMessage carries `mentions`/`channel`/`channels`.
- * No shell interpolation anywhere: version probes use spawnSync with an argv array.
+ * No shell interpolation anywhere: version probes spawn argv arrays only
+ * (bare names first resolve to absolute canonical paths, #445; the probe
+ * runs under a supervisor settling on child exit, not pipe EOF, #452).
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -49,12 +51,16 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readFileSync,
+  realpathSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -358,10 +364,36 @@ export function doctorLines(info: DoctorInfo): string[] {
 }
 
 /**
- * Default version probe: spawnSync argv array + timeout with SIGKILL escalation
- * (SIGTERM alone never bounds a SIGTERM-ignoring child, #152), never a shell
- * string. Non-zero exit is `failed` even when stdout printed a version (#143).
+ * Resolve a bare probe command name to an absolute, verified-executable
+ * path (#445), mirroring core's `resolveGitPath` discipline: search PATH
+ * entries in order but only accept ABSOLUTE entries (a relative entry or
+ * "." resolves against the caller's cwd — attacker-controllable here),
+ * canonicalize through symlinks, and require a regular executable file.
+ * An explicit path (contains a separator) is used as given — test seams
+ * pass absolute temp paths. Returns null when no entry qualifies (the
+ * probe then reports `not_found` without spawning anything). Never spawns
+ * by bare PATH name, where a writable PATH entry could substitute a
+ * trojan binary for the diagnostics run.
  */
+function resolveProbeCommand(command: string): string | null {
+  if (command.includes("/") || command.includes("\\")) return command;
+  const pathEnv = process.env["PATH"];
+  if (pathEnv === undefined || pathEnv === "") return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    const candidate = join(dir, command);
+    try {
+      const resolved = realpathSync.native(candidate);
+      const stats = lstatSync(resolved);
+      if (!stats.isFile() || stats.isSymbolicLink()) continue;
+      if ((stats.mode & 0o111) === 0) continue;
+      return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 /**
  * Buffer ceiling for version probes (#431). Real `--version` output is one
  * short line, but wrapper binaries may log banners before it; 16MiB
@@ -372,13 +404,164 @@ export function doctorLines(info: DoctorInfo): string[] {
  */
 const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Probe supervisor (#452): a tiny standalone script run via
+ * `process.execPath` that spawns the probe target async and settles on
+ * the target's `exit` — NOT on pipe EOF/`close`. A daemonized grandchild
+ * inheriting the target's stdout pipe keeps that pipe open after the
+ * direct child printed its version and exited; a plain `spawnSync`
+ * waits for EOF, burns the full timeout, and discards the good version.
+ * The supervisor does not inherit into the grandchild (the grandchild
+ * inherits only the target's pipes), and it exits as soon as the target
+ * exits (+ a short drain grace for already-buffered pipe data), so the
+ * parent `spawnSync` returns promptly with the captured output. The
+ * supervisor enforces the same timeout SIGKILL (#152) and per-stream
+ * byte cap (#431, overflow kills the target) and reports one JSON line.
+ * Written to a fresh 0600 temp dir per probe and removed afterwards;
+ * if it cannot run, the caller falls back to the direct spawnSync path.
+ */
+const PROBE_SUPERVISOR_SOURCE = `
+import { spawn } from "node:child_process";
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const timeoutMs = Number(argv[1]);
+const maxBytes = Number(argv[2]);
+const args = argv.slice(3);
+let stdout = "";
+let stderr = "";
+let outBytes = 0;
+let errBytes = 0;
+let overflow = false;
+let timedOut = false;
+let errorCode = null;
+let errorMessage = "";
+let done = false;
+function killTarget() {
+  try { child.kill("SIGKILL"); } catch (killError) { void killError; }
+}
+function finish(code, signal) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  try { child.stdout.destroy(); } catch (destroyError) { void destroyError; }
+  try { child.stderr.destroy(); } catch (destroyError) { void destroyError; }
+  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdout: stdout, stderr: stderr }) + "\\n");
+}
+let child;
+try {
+  child = spawn(cmd, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] });
+} catch (spawnError) {
+  errorCode = spawnError && spawnError.code ? String(spawnError.code) : "ERR";
+  errorMessage = String(spawnError && spawnError.message ? spawnError.message : spawnError);
+  child = { kill: function () {}, stdout: { destroy: function () {} }, stderr: { destroy: function () {} } };
+  finish(null, null);
+  process.exit(0);
+}
+const timer = setTimeout(function () { timedOut = true; killTarget(); }, timeoutMs);
+child.on("error", function (err) {
+  errorCode = err && err.code ? String(err.code) : "ERR";
+  errorMessage = String(err && err.message ? err.message : err);
+  finish(null, null);
+});
+child.stdout.on("data", function (chunk) {
+  outBytes += chunk.length;
+  if (outBytes <= maxBytes) { stdout += chunk.toString("utf8"); }
+  else if (!overflow) { overflow = true; killTarget(); }
+});
+child.stderr.on("data", function (chunk) {
+  errBytes += chunk.length;
+  if (errBytes <= maxBytes) { stderr += chunk.toString("utf8"); }
+  else if (!overflow) { overflow = true; killTarget(); }
+});
+child.on("exit", function (code, signal) {
+  setTimeout(function () { finish(code, signal); }, 25);
+});
+`;
+
+/**
+ * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
+ * JSON report onto the discriminated probe result (same ordering as the
+ * direct path: timeout > not_found > ENOBUFS > signal > error > exit
+ * code > parse). Returns null when the supervisor could not run or its
+ * report is unusable — the caller then falls back to direct spawnSync.
+ */
+function probeViaSupervisor(
+  resolvedCommand: string,
+  args: readonly string[],
+  timeoutMs: number,
+): VersionProbeResult | null {
+  let dir: string | undefined;
+  let cleanupFailed = false;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    const scriptPath = join(dir, "probe.mjs");
+    writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
+    const result = spawnSync(
+      process.execPath,
+      [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
+      {
+        timeout: timeoutMs + 5000,
+        killSignal: "SIGKILL",
+        maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
+        encoding: "utf8",
+        shell: false,
+      },
+    );
+    const outText = typeof result.stdout === "string" ? result.stdout : "";
+    const lastLine = outText.trim().split("\n").pop() ?? "";
+    let report: unknown;
+    try {
+      report = JSON.parse(lastLine) as unknown;
+    } catch {
+      return null;
+    }
+    if (typeof report !== "object" || report === null) return null;
+    const rec = report as Record<string, unknown>;
+    const reportStdout = typeof rec["stdout"] === "string" ? rec["stdout"] : "";
+    const reportStderr = typeof rec["stderr"] === "string" ? rec["stderr"] : "";
+    if (rec["timedOut"] === true) return { status: "timeout" };
+    if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
+    if (rec["overflow"] === true) {
+      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+    }
+    if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
+      return { status: "signal", signal: rec["signal"] };
+    }
+    if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
+      const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
+      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+    }
+    const status = typeof rec["status"] === "number" ? rec["status"] : null;
+    if (status !== 0) {
+      return { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
+    }
+    const line = firstLine(reportStdout);
+    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  } catch {
+    return null;
+  } finally {
+    if (dir !== undefined) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        cleanupFailed = true;
+      }
+    }
+    void cleanupFailed;
+  }
+}
+
 export function defaultVersionProbe(
   command: string,
   args: readonly string[],
   timeoutMs = 5000,
 ): VersionProbeResult {
   try {
-    const result = spawnSync(command, [...args], {
+    const resolved = resolveProbeCommand(command);
+    if (resolved === null) return { status: "not_found" };
+    const supervised = probeViaSupervisor(resolved, args, timeoutMs);
+    if (supervised !== null) return supervised;
+    const result = spawnSync(resolved, [...args], {
       timeout: timeoutMs,
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
