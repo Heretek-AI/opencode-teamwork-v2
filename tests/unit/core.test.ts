@@ -1192,6 +1192,37 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
   });
 
+  test("view size gate measures the written (pretty) form in both validator and writer (#423)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const prettyBytes = (v: unknown): number =>
+      Buffer.byteLength(`${JSON.stringify(v, null, 2)}\n`, "utf8");
+    // Disagreement window: compact <64KB but pretty >=64KB. Validator and
+    // writer must AGREE — both refuse (the written form governs).
+    const windowed = validView();
+    windowed["attention"] = Array.from({ length: 800 }, () => ({ text: "x".repeat(60) }));
+    expect(Buffer.byteLength(JSON.stringify(windowed), "utf8")).toBeLessThan(64 * 1024);
+    expect(prettyBytes(windowed)).toBeGreaterThanOrEqual(64 * 1024);
+    expectCode(() => validateView(windowed), "invalid_view");
+    expectCode(() => writeView(run.runDir, windowed, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+    // Exact exclusive boundary on the written form: 65535 accepted, 65536 refused.
+    const base = validView();
+    const headline = String(base["headline"]);
+    const fillerLen = 64 * 1024 - 1 - (prettyBytes(base) - headline.length);
+    const atBoundary = validView();
+    atBoundary["headline"] = "x".repeat(fillerLen);
+    expect(prettyBytes(atBoundary)).toBe(64 * 1024 - 1);
+    expect(validateView(atBoundary) as unknown).toEqual(atBoundary);
+    writeView(run.runDir, atBoundary, { dataDir: xdg });
+    const overBoundary = validView();
+    overBoundary["headline"] = "x".repeat(fillerLen + 1);
+    overBoundary["as_of_seq"] = 4;
+    expect(prettyBytes(overBoundary)).toBe(64 * 1024);
+    expectCode(() => validateView(overBoundary), "invalid_view");
+    expectCode(() => writeView(run.runDir, overBoundary, { dataDir: xdg }), "invalid_view");
+  });
+
   test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });

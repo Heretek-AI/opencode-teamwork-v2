@@ -85,10 +85,12 @@ export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 /**
  * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
  * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
- * <64KB, exactly as before); the other three are INCLUSIVE maxima on UTF-8
- * byte length (board `text`, `run_create` goal) or compact serialized bytes
- * (plan), so exactly-at-cap is accepted and cap+1 is refused. Core
- * enforcement is the invariant; plugin/CLI schemas only mirror them.
+ * <64KB) and measures the WRITTEN pretty serialization in both
+ * validateView and writeView (#423); the other three are INCLUSIVE maxima
+ * on UTF-8 byte length (board `text`, `run_create` goal) or compact
+ * serialized bytes (plan), so exactly-at-cap is accepted and cap+1 is
+ * refused. Core enforcement is the invariant; plugin/CLI schemas only
+ * mirror them.
  */
 export const VIEW_MAX_BYTES = 64 * 1024;
 export const MAX_PLAN_BYTES = 64 * 1024;
@@ -5071,7 +5073,9 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
  * non-object, BigInt, circular, and getter-throwing inputs fail closed with
  * the artifact's RunError code instead of a raw TypeError. `exclusiveMax`
  * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
- * inclusive {@link MAX_PLAN_BYTES} maximum.
+ * inclusive {@link MAX_PLAN_BYTES} maximum. `pretty` measures the WRITTEN
+ * (2-space + trailing newline) serialization so validator acceptance
+ * predicts write acceptance (#423).
  */
 function serializeJsonWithinLimit(
   value: unknown,
@@ -5079,11 +5083,12 @@ function serializeJsonWithinLimit(
   what: string,
   maxBytes: number,
   exclusiveMax: boolean,
+  pretty = false,
 ): void {
   assertJsonValue(value, code, what);
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    serialized = pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
   } catch (error) {
     fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
@@ -5093,14 +5098,16 @@ function serializeJsonWithinLimit(
     fail(
       code,
       exclusiveMax
-        ? `${what} must be <64KB (serialized ${bytes} bytes)`
+        ? `${what} must be <64KB (written ${bytes} bytes)`
         : `${what} must be at most ${maxBytes} bytes (serialized ${bytes} bytes)`,
     );
   }
 }
 
 function serializeViewWithinLimit(view: unknown): void {
-  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true);
+  // #423: the view cap measures the written pretty form (same bytes
+  // writeView re-checks), so validateView acceptance is writable.
+  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true, true);
 }
 
 /** Pretty-write serialization for a validated artifact; never leaks a raw throw (#162). */
