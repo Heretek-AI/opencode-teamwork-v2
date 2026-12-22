@@ -528,6 +528,37 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expectError(await post({ runId, from: "Alice", text: "hi" }, { agent: "worker" }));
   });
 
+  test("#417 board_read/board_wait enforce the member pattern at runtime, not only in the host schema", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({}),
+    ) as { runId: string };
+    const runId = created.runId;
+    await toolByName(tools, "board_post").execute(
+      { runId, from: "coordinator", text: "@all hello team" },
+      { agent: "coordinator" },
+    );
+    const wait = toolByName(tools, "board_wait").execute;
+    const read = toolByName(tools, "board_read").execute;
+    for (const bad of ["@all", "all", "../evil", "a b", "Alice", "@@ALICE!!!", "alice\u0000x", "a".repeat(33)]) {
+      expectError(await wait({ runId, member: bad, sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }));
+      expectError(await read({ runId, member: bad }));
+    }
+    // Pattern-valid identities still work, including the coordinator
+    // standing identity (a real member that legitimately waits/reads).
+    const aliceWait = parseJsonText(
+      await wait({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }),
+    ) as { outcome: string };
+    expect(aliceWait.outcome).toBe("wake");
+    const coordWait = parseJsonText(
+      await wait({ runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 }, { agent: "coordinator" }),
+    ) as { outcome: string };
+    expect(coordWait.outcome).toBe("timeout");
+    const coordRead = extractMessages(parseJsonText(await read({ runId, member: "coordinator" })));
+    expect(coordRead[0]?.["wakes"]).toBe(false);
+  });
+
   test("view_write and plan_write delegate §8 validation to core and succeed on valid shapes", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);

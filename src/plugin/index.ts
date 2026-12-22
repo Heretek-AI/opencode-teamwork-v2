@@ -421,6 +421,23 @@ function requireNonEmptyString(input: Record<string, unknown>, field: string): s
   return value;
 }
 
+/**
+ * Member-name gate for NEW caller-supplied identities (#417): the plugin
+ * runtime mirrors the declared memberSchema exactly (MEMBER_PATTERN,
+ * plus the reserved bare "all" which is not a registrable member), so
+ * direct execute / call_tool dispatch cannot bypass the host schema.
+ * Core's wake comparison stays lenient for LEGACY STORED names (#241) —
+ * this gate applies only to caller fields on board_read/board_wait,
+ * never to stored-author comparisons. The coordinator standing identity
+ * remains valid (it legitimately waits/reads as itself).
+ */
+function requireValidMemberName(value: string, field: string): string {
+  if (!MEMBER_PATTERN.test(value) || value === "all") {
+    throw new InputError(`${field} is not a valid member name: ${boundedEcho(value)}`);
+  }
+  return value;
+}
+
 function optionalString(input: Record<string, unknown>, field: string): string | undefined {
   const value = input[field];
   if (value === undefined) return undefined;
@@ -3894,7 +3911,10 @@ function markDenied(
  * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
  * `MEMBER_PATTERN` (2A lowercase member names). Text maxLength values mirror
  * the core UTF-8 byte caps char-for-char as a generous advisory bound;
- * multibyte enforcement stays in core.
+ * multibyte enforcement stays in core. Member fields on
+ * board_read/board_wait are pattern-enforced in the tool bodies too
+ * (#417, requireValidMemberName) — core's lenient wake compare remains
+ * only for legacy stored-author normalization (#241).
  */
 function runIdSchema(): ToolInputSchema {
   return {
@@ -4246,11 +4266,13 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // wake-filters). A present-but-empty/whitespace member is treated
         // as absent (documented): there is no filter left to silently drop,
         // and no `wakes` annotation without a member. A non-empty member is
-        // validated by core (e.g. "@" fails invalid_input -> ERROR content)
-        // and annotates each message with its wake status for that member.
+        // pattern-validated here (#417, mirroring memberSchema exactly, so
+        // direct dispatch cannot bypass the host schema) and annotates
+        // each message with its wake status for that member.
         if (member === undefined || member.trim() === "") {
           return jsonResult(readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq));
         }
+        requireValidMemberName(member, "member");
         // Core validates the wake member even on an empty filtered result
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
@@ -4329,7 +4351,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
         const runId = requireRunId(record);
-        const member = requireNonEmptyString(record, "member");
+        const member = requireValidMemberName(requireNonEmptyString(record, "member"), "member");
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
