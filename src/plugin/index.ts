@@ -3043,7 +3043,10 @@ function agentTokens(agent: string): string[] {
  * Deny paths (read-only shell) keep token matching in the safe direction.
  */
 function isViewWriteAgent(agent: string): boolean {
-  return VIEW_WRITE_AGENTS.has(agent.trim().toLowerCase());
+  const lower = agent.trim().toLowerCase();
+  // #384: a fanned-out narrator-N identity keeps the narrator write right;
+  // non-digit lookalikes (narrator-x, worker-coordinator) stay refused.
+  return VIEW_WRITE_AGENTS.has(lower) || /^narrator-\d+$/.test(lower);
 }
 
 /** Allow-gate for plan_write: exact coordinator only (§8 artifact), fail closed (#113). */
@@ -3082,7 +3085,7 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   // view_write, but never post, even as itself. Frontmatter denies this
   // too, but custom-tool actions may not be permission-checked by the
   // host, so the tool itself refuses (mirroring the view/plan gates).
-  if (lower === "narrator") {
+  if (lower === "narrator" || /^narrator-\d+$/.test(lower)) {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
   if (STANDING_ROLE_AGENTS.has(lower)) {
@@ -3174,7 +3177,9 @@ function isBoardWaitTool(toolName: string): boolean {
 }
 
 function isNarratorAgentString(agent: string): boolean {
-  return agent.trim().toLowerCase() === "narrator";
+  const lower = agent.trim().toLowerCase();
+  // #384: narrator fan-out shards (narrator-1, …) are files-only too.
+  return lower === "narrator" || /^narrator-\d+$/.test(lower);
 }
 
 /**
@@ -3665,7 +3670,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         // and view_write, but must not wait on the board either. Denied
         // before any binding or polling (hook Tier 2B mirrors this).
         const rawAgent = rawAgentValue(callCtx);
-        if (typeof rawAgent === "string" && rawAgent.trim().toLowerCase() === "narrator") {
+        if (typeof rawAgent === "string" && isNarratorAgentString(rawAgent)) {
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
         const runDir = runDirFor(ctx, runId);

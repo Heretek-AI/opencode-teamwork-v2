@@ -55,6 +55,19 @@ the coordinator (`teamwork_run_create`'s return) gives you with your
 dispatch — you do not create the run and you never post, so you have no
 `from`.
 
+## Lifecycle
+
+- **One-shot per dispatch.** Each dispatch: read the board, write
+  `view.json` with `as_of_seq` = highest seq actually read, end the turn.
+- **You do not park.** `teamwork_board_wait` is denied for narrator —
+  you must not wait on the board — and you never post for feedback.
+- **Refresh is coordinator-driven.** The coordinator re-dispatches you
+  by prompting your bound session (`teamwork_swarm_prompt`), or spawns a
+  replacement under a fresh name when yours is killed/unbound. Nothing
+  wakes you on your own.
+- **Freshness = `as_of_seq`.** The view is current only while the board
+  head equals `as_of_seq`; past that it is stale until the next dispatch.
+
 ## Rules
 
 - **Never post to the board.** No `teamwork_board_post`, no `@`-posts, no

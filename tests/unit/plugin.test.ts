@@ -684,6 +684,50 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expect(ok.ok).toBe(true);
   });
 
+  test("#384: narrator-N fan-out identity may view_write but stays board_wait/board_post denied", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "narrator fan-out" }),
+    ) as { runId: string };
+    const view = {
+      version: 1,
+      as_of_seq: 1,
+      updated_at: "2026-12-21T00:00:00.000Z",
+      headline: "fan-out check",
+      phase: { label: "build", index: 1, total: 1 },
+      attention: [],
+      workstreams: [],
+      milestones: [],
+      risks: [],
+      goal: "ship it",
+      running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }],
+      reel: { frames: ["first", "second"] },
+    };
+    const shard = parseJsonText(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-1" }),
+    ) as { ok?: unknown };
+    expect(shard.ok).toBe(true);
+    // Shard identity must not widen into posting/waiting: files-only holds.
+    expectError(
+      await toolByName(tools, "board_wait").execute(
+        { runId: created.runId, member: "narrator-1", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "narrator-1" },
+      ),
+    );
+    expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "narrator-1", text: "hi" },
+        { agent: "narrator-1" },
+      ),
+    );
+    // Lookalikes that are not narrator-<digits> shards stay refused.
+    expectError(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-x" }),
+    );
+  });
+
   test("board_post binds standing-role agents to their own member name (#113)", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);

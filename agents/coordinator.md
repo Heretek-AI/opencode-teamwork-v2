@@ -253,7 +253,11 @@ colleague.
 
 ## Standing roles you dispatch
 
-- **narrator**: files only (`view.json` via `teamwork_view_write`), never posts.
+- **narrator**: files only (`view.json` via `teamwork_view_write`), never
+  posts, never parks (`teamwork_board_wait` denied). One-shot per
+  dispatch: refresh by `teamwork_swarm_prompt` on its bound session
+  (fresh name only if killed/unbound); freshness is its `as_of_seq`
+  against the board head.
 - **monitor**: parks in `teamwork_monitor_wait` (spawn it with
   `teamwork_swarm_add` role `monitor`; its brief says park and re-call).
   Stall = every live member **except monitor-role members — you

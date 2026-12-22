@@ -1859,6 +1859,28 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     // A board post alone must stay explicitly non-waking for dormant sessions.
     expect(normalized("monitor.md").includes("a board post alone does not wake")).toBe(true);
   });
+
+  test("#384: narrator lifecycle contract (one-shot dispatch, no park, coordinator refresh) in both prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const narrator = normalized("narrator.md");
+    expect(/one-shot per dispatch/i.test(narrator), "narrator.md must state one-shot-per-dispatch lifecycle (#384)").toBe(true);
+    expect(
+      narrator.includes("must not wait on the board") || narrator.includes("does not park"),
+      "narrator.md must state it cannot park/wait (#384)",
+    ).toBe(true);
+    expect(
+      narrator.includes("teamwork_swarm_prompt"),
+      "narrator.md must name coordinator swarm_prompt re-dispatch as refresh trigger (#384)",
+    ).toBe(true);
+    expect(narrator.includes("as_of_seq"), "narrator.md must tie freshness to as_of_seq (#384)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("teamwork_swarm_prompt"),
+      "coordinator.md must document narrator refresh via swarm_prompt (#384)",
+    ).toBe(true);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----
