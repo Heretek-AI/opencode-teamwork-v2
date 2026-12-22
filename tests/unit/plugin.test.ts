@@ -8,6 +8,7 @@ import type {
   ToolDefinition,
   ToolResult,
 } from "../../src/plugin/index.ts";
+import { MAX_BOARD_TEXT_BYTES, MAX_GOAL_BYTES, MAX_PLAN_BYTES } from "../../src/core/index.ts";
 
 // Isolate the XDG store in a temp dir BEFORE importing the plugin (core
 // reads XDG_DATA_HOME at call time, but set it early regardless).
@@ -761,10 +762,12 @@ describe("board_post identity fail-closed (#168)", () => {
 
   test("legitimate coordinator and named-member identities still post", async () => {
     const { post, runId } = await setupRun();
+    // #238 supersedes the old "exact narrator as itself" ok-case: the
+    // narrator is files-only and its board_post is now refused (Tier 2B
+    // suite below pins the denial with its reason).
     const okCases: Array<[string, string, unknown]> = [
       ["exact coordinator", "coordinator", { agent: "coordinator" }],
       ["case-variant Coordinator", "coordinator", { agent: "Coordinator" }],
-      ["exact narrator as itself", "narrator", { agent: "narrator" }],
       ["exact monitor as itself", "monitor", { agent: "MONITOR" }],
       ["worker agent, instance member name", "alice", { agent: "worker" }],
       ["named member shard alice-1", "alice-1", { agent: "alice-1" }],
@@ -921,5 +924,222 @@ describe("workers must not spawn subagents (#243)", () => {
     const allowed: Record<string, unknown> = { agent: "coordinator", action: "subagent", effect: "allow" };
     handler(allowed);
     expect(allowed["effect"]).toBe("allow");
+  });
+});
+
+describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159)", () => {
+  test("tool schemas mirror core constraints: runId/member patterns, sinceSeq minimum, text caps, §8 required lists", () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const props = (name: string) => toolByName(tools, name).input.properties;
+
+    for (const name of ["board_post", "board_read", "board_wait", "view_write", "plan_write"]) {
+      const runId = props(name)["runId"];
+      expect(runId?.type).toBe("string");
+      expect(runId?.pattern).toBe("^[a-z0-9-]{1,40}$");
+      expect(runId?.minLength).toBe(1);
+      expect(runId?.maxLength).toBe(40);
+    }
+    for (const name of ["board_read", "board_wait"]) {
+      const sinceSeq = props(name)["sinceSeq"];
+      expect(sinceSeq?.type).toBe("integer");
+      expect(sinceSeq?.minimum).toBe(0);
+      const member = props(name)["member"];
+      expect(member?.type).toBe("string");
+      expect(member?.pattern).toBe("^[a-z][a-z0-9-]{0,31}$");
+      expect(member?.minLength).toBe(1);
+    }
+    expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
+    expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
+
+    const view = props("view_write")["view"];
+    expect(view?.type).toBe("object");
+    expect(view?.required).toEqual([
+      "version",
+      "as_of_seq",
+      "updated_at",
+      "headline",
+      "phase",
+      "attention",
+      "workstreams",
+      "milestones",
+      "risks",
+      "goal",
+      "running_summary",
+      "threads",
+      "reel",
+    ]);
+    expect(view?.properties?.["threads"]?.minItems).toBe(1);
+    expect(view?.properties?.["threads"]?.maxItems).toBe(6);
+    expect(view?.properties?.["threads"]?.items?.required).toEqual(["id"]);
+    expect(view?.properties?.["reel"]?.properties?.["frames"]?.minItems).toBe(2);
+    expect(view?.properties?.["reel"]?.properties?.["frames"]?.maxItems).toBe(24);
+
+    const plan = props("plan_write")["plan"];
+    expect(plan?.type).toBe("object");
+    expect(plan?.required).toEqual(["goal", "tasks", "threads"]);
+    expect(plan?.description).toContain(String(MAX_PLAN_BYTES));
+    expect(plan?.properties?.["goal"]?.required).toEqual(["title", "line"]);
+    expect(plan?.properties?.["threads"]?.minItems).toBe(1);
+    expect(plan?.properties?.["threads"]?.maxItems).toBe(6);
+    expect(plan?.properties?.["threads"]?.items?.required).toEqual(["id", "title", "goal", "tasks"]);
+    expect(plan?.properties?.["tasks"]?.additionalProperties).toEqual({ type: "string", minLength: 1 });
+  });
+
+  test("oversize goal/text yield bounded ERROR content via core caps (#153)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const goalError = expectError(
+      await toolByName(tools, "run_create").execute({ goal: "g".repeat(MAX_GOAL_BYTES + 1) }),
+    );
+    expect(goalError).toContain("goal must be at most");
+
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "bounds" }),
+    ) as { runId: string };
+    const textError = expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "coordinator", text: "x".repeat(MAX_BOARD_TEXT_BYTES + 1) },
+        { agent: "coordinator" },
+      ),
+    );
+    expect(textError).toContain("message text must be at most");
+  });
+
+  test("huge echoed fragments truncated with marker (#159): runId, unknown key, newline member", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "echo bounds" }),
+    ) as { runId: string };
+    const runIdError = expectError(
+      await toolByName(tools, "board_read").execute({ runId: "a".repeat(10_000) }),
+    );
+    expect(runIdError.length).toBeLessThan(400);
+    expect(runIdError).toContain("…");
+    expect(runIdError.startsWith("ERROR: invalid runId: ")).toBe(true);
+
+    const keyError = expectError(
+      await toolByName(tools, "board_post").execute(
+        {
+          runId: created.runId,
+          from: "coordinator",
+          text: "hi",
+          ["k".repeat(10_000)]: 1,
+        },
+        { agent: "coordinator" },
+      ),
+    );
+    expect(keyError.length).toBeLessThan(400);
+    expect(keyError).toContain("…");
+    expect(keyError).toContain("unexpected input field:");
+
+    const newlineError = expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "alice\nFAKE-LOG", text: "hi" },
+        { agent: "worker" },
+      ),
+    );
+    expect(newlineError).not.toContain("\n");
+    expect(newlineError).toContain("\\nFAKE-LOG");
+  });
+});
+
+describe("narrator files-only role binding (#238)", () => {
+  const validViewFixture = {
+    version: 1,
+    as_of_seq: 1,
+    updated_at: "2026-12-21T00:00:00.000Z",
+    headline: "narrator gate",
+    phase: { label: "build", index: 1, total: 1 },
+    attention: [],
+    workstreams: [],
+    milestones: [],
+    risks: [],
+    goal: "ship it",
+    running_summary: "in progress",
+    threads: [{ id: "main", state: "active" }],
+    reel: { frames: ["first", "second"] },
+  };
+
+  test("tool.execute.before denies narrator board_post/board_wait with reason; allows view_write, coordinator and worker posts", () => {
+    const { ctx, beforeHandlers } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const handler = beforeHandlers[0];
+    if (!handler) throw new Error("tool.execute.before handler not registered");
+
+    const postNarrator: Record<string, unknown> = { tool: "teamwork_board_post", agent: "narrator", effect: "allow" };
+    handler(postNarrator);
+    expect(postNarrator["effect"]).toBe("deny");
+    expect(postNarrator["denied"]).toBe(true);
+
+    const waitNarrator: Record<string, unknown> = { tool: "board_wait", agent: "Narrator", effect: "allow" };
+    handler(waitNarrator);
+    expect(waitNarrator["effect"]).toBe("deny");
+
+    const objectNarrator: Record<string, unknown> = {
+      tool: "board_post",
+      agent: { name: "narrator" },
+      effect: "allow",
+    };
+    handler(objectNarrator);
+    expect(objectNarrator["effect"]).toBe("deny");
+
+    const viewNarrator: Record<string, unknown> = { tool: "teamwork_view_write", agent: "narrator", effect: "allow" };
+    handler(viewNarrator);
+    expect(viewNarrator["effect"]).toBe("allow");
+
+    const postCoordinator: Record<string, unknown> = { tool: "board_post", agent: "coordinator", effect: "allow" };
+    handler(postCoordinator);
+    expect(postCoordinator["effect"]).toBe("allow");
+
+    const postWorker: Record<string, unknown> = { tool: "board_post", agent: "worker", effect: "allow" };
+    handler(postWorker);
+    expect(postWorker["effect"]).toBe("allow");
+
+    const notes = cleanup().join("\n");
+    expect(notes).toContain("board_post denied for narrator");
+    expect(notes).toContain("board_wait denied for narrator");
+  });
+
+  test("tool bodies refuse narrator posts/waits with reason; narrator view_write, coordinator and worker posts allowed", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "narrator gate" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+
+    const denied = expectError(
+      await post({ runId: created.runId, from: "narrator", text: "@all hi" }, { agent: "narrator" }),
+    );
+    expect(denied).toContain("board_post denied");
+    expect(denied).toContain("narrator");
+
+    const waitDenied = expectError(
+      await toolByName(tools, "board_wait").execute(
+        { runId: created.runId, member: "narrator", sinceSeq: 0 },
+        { agent: "narrator" },
+      ),
+    );
+    expect(waitDenied).toContain("board_wait denied");
+
+    const viewOk = parseJsonText(
+      await toolByName(tools, "view_write").execute(
+        { runId: created.runId, view: validViewFixture },
+        { agent: "narrator" },
+      ),
+    ) as { ok?: unknown };
+    expect(viewOk.ok).toBe(true);
+
+    const coordinatorPost = parseJsonText(
+      await post({ runId: created.runId, from: "coordinator", text: "@alice brief" }, { agent: "coordinator" }),
+    ) as { seq?: unknown };
+    expect(typeof coordinatorPost.seq).toBe("number");
+
+    const workerPost = parseJsonText(
+      await post({ runId: created.runId, from: "alice", text: "@coordinator [done] x" }, { agent: "worker" }),
+    ) as { seq?: unknown };
+    expect(typeof workerPost.seq).toBe("number");
   });
 });

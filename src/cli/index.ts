@@ -34,7 +34,14 @@ import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { channelsFromText, isValidRunId, messagesFor, wakesMember, VERSION } from "../core/index.js";
+import {
+  boundedEcho,
+  channelsFromText,
+  isValidRunId,
+  messagesFor,
+  wakesMember,
+  VERSION,
+} from "../core/index.js";
 
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
 export const PACKAGE_VERSION = VERSION;
@@ -196,7 +203,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       ? [`config error: ${info.configError}`]
       : []),
     ...(info.projectConfigError !== null && info.projectConfigError !== undefined
-      ? [`project config error: ${info.projectConfigError}`]
+      ? [`project config error: ${boundedEcho(info.projectConfigError)}`]
       : []),
     `experimental.todo: ${String(info.experimental.todo)}`,
     `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
@@ -206,7 +213,7 @@ export function doctorLines(info: DoctorInfo): string[] {
     if (info.pluginFound === true) {
       lines.push(`plugin: ${info.pluginPath} (found)`);
     } else if (info.pluginInvalidReason !== undefined) {
-      lines.push(`plugin: ${info.pluginPath} (invalid: ${info.pluginInvalidReason})`);
+      lines.push(`plugin: ${info.pluginPath} (invalid: ${boundedEcho(info.pluginInvalidReason)})`);
     } else {
       lines.push(`plugin: ${info.pluginPath} (not found)`);
     }
@@ -219,7 +226,7 @@ export function doctorLines(info: DoctorInfo): string[] {
   // doctor never fails the process (§11: diagnostics only); problems are WARN lines.
   if (info.cwdError !== null && info.cwdError !== undefined && info.cwdError !== "") {
     lines.push(
-      `WARN: cannot determine current working directory: ${info.cwdError} (project config and plugin checks degraded; doctor still exits 0)`,
+      `WARN: cannot determine current working directory: ${boundedEcho(info.cwdError)} (project config and plugin checks degraded; doctor still exits 0)`,
     );
   }
   const probe = info.opencodeProbe;
@@ -228,7 +235,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
     } else if (probe.status === "failed") {
       lines.push(
-        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${probe.stderrFirstLine}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
+        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${boundedEcho(probe.stderrFirstLine)}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
       );
     } else if (probe.status === "timeout") {
       lines.push("WARN: opencode --version timed out (binary present but hung; doctor still exits 0)");
@@ -236,18 +243,18 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push(`WARN: opencode --version terminated by signal ${probe.signal} (doctor still exits 0)`);
     } else if (probe.status === "unparsed") {
       lines.push(
-        `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? probe.output : "(empty)"} (doctor still exits 0)`,
+        `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? boundedEcho(probe.output) : "(empty)"} (doctor still exits 0)`,
       );
     }
   } else if (info.opencode === "not found") {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
   if (info.configError !== null && info.configError !== undefined) {
-    lines.push(`WARN: opencode config error at ${info.configPath}: ${info.configError} (doctor still exits 0)`);
+    lines.push(`WARN: opencode config error at ${info.configPath}: ${boundedEcho(info.configError)} (doctor still exits 0)`);
   }
   if (info.projectConfigError !== null && info.projectConfigError !== undefined && info.projectConfigPath !== undefined) {
     lines.push(
-      `WARN: project opencode config error at ${info.projectConfigPath}: ${info.projectConfigError} (doctor still exits 0)`,
+      `WARN: project opencode config error at ${info.projectConfigPath}: ${boundedEcho(info.projectConfigError)} (doctor still exits 0)`,
     );
   }
   const anyConfigFound = info.configFound || info.projectConfigFound === true;
@@ -269,7 +276,7 @@ export function doctorLines(info: DoctorInfo): string[] {
   }
   if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
     lines.push(
-      `WARN: plugin at ${info.pluginPath} is invalid: ${info.pluginInvalidReason} (doctor still exits 0)`,
+      `WARN: plugin at ${info.pluginPath} is invalid: ${boundedEcho(info.pluginInvalidReason)} (doctor still exits 0)`,
     );
   } else if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
     lines.push(
@@ -515,8 +522,21 @@ interface ConfigRead {
   experimental: ExperimentalConfig;
 }
 
+/**
+ * Bounded error text for CLI diagnostics (#159): same pattern as core —
+ * CR/LF escaped (no forged log lines) and capped at 512 chars with a `…`
+ * marker, so a huge user-supplied path/flag or underlying error cannot flood
+ * stderr. Short diagnostics pass through unchanged; never throws.
+ */
 function errorMessageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  let raw: string;
+  try {
+    raw = error instanceof Error ? error.message : String(error);
+  } catch {
+    return "<unprintable error>";
+  }
+  const escaped = raw.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
 function readConfigFile(path: string): ConfigRead {
@@ -1039,7 +1059,7 @@ function usageExit(io: ResolvedIO): number {
 
 /** Malformed-flag rejection: ERROR line + usage, exit 2 (usage-error contract). */
 function flagErrorExit(io: ResolvedIO, message: string): number {
-  io.stderr(`ERROR: ${message}`);
+  io.stderr(`ERROR: ${boundedEcho(message)}`);
   io.stderr(USAGE);
   return 2;
 }
@@ -1049,7 +1069,7 @@ function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): s
   const dir = flagProject ?? io.projectDir;
   if (dir === undefined || dir === "") {
     io.stderr(
-      `ERROR: cannot determine project directory${flagProject === undefined ? `: ${io.cwdError ?? "no --project given and cwd unavailable"}` : ": --project value is empty"}`,
+      `ERROR: cannot determine project directory${flagProject === undefined ? `: ${boundedEcho(io.cwdError ?? "no --project given and cwd unavailable")}` : ": --project value is empty"}`,
     );
     return undefined;
   }
@@ -1070,7 +1090,7 @@ function explicitProjectError(io: ResolvedIO, flagProject: string | undefined): 
     isDir = false;
   }
   if (!isDir) {
-    io.stderr(`ERROR: project dir does not exist: ${flagProject}`);
+    io.stderr(`ERROR: project dir does not exist: ${boundedEcho(flagProject)}`);
     return 1;
   }
   return undefined;
@@ -1278,7 +1298,7 @@ function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFl
   if (memberResult?.status === "ok") {
     return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
   }
-  return { status: "error", message: `unknown board flag: ${arg}` };
+  return { status: "error", message: `unknown board flag: ${boundedEcho(arg)}` };
 }
 
 // Indices beyond `index` consumed by this flag occurrence (value token for

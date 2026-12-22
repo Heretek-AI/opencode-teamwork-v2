@@ -14,9 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  MAX_BOARD_TEXT_BYTES,
+  MAX_GOAL_BYTES,
+  MAX_PLAN_BYTES,
   RunError,
   VERSION,
   appendBoardMessage,
+  boundedEcho,
   assertModelAvailable,
   boardLockStatus,
   channelsFromText,
@@ -84,6 +88,16 @@ function expectCode(fn: () => unknown, code: RunErrorCode): void {
     return;
   }
   throw new Error(`expected RunError with code ${code}`);
+}
+
+function catchRunError(fn: () => unknown): RunError {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof RunError) return error;
+    throw error;
+  }
+  throw new Error("expected a RunError");
 }
 
 function validView(): Record<string, unknown> {
@@ -738,6 +752,275 @@ describe("quota gate (§5, runtime-governed)", () => {
       "quota_exhausted",
     );
     expectCode(() => assertModelAvailable({ quotaRemaining: Number.NaN }), "invalid_input");
+  });
+});
+
+// Tier 2B schema/bounds suites (#153 #159 #161 #162 #164 #188). Each test
+// below fails on the pre-fix core (caps, vacuous plans, duplicate ids, raw
+// TypeErrors, and unbounded error echoes).
+describe("Tier 2B payload bounds, artifact strictness, error reflection", () => {
+  test("board text cap (#153): exactly-at-cap accepted, cap+1 rejected, multibyte counted in bytes", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const atCap = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES) },
+      { dataDir: xdg },
+    );
+    expect(atCap.text.length).toBe(MAX_BOARD_TEXT_BYTES);
+    expectCode(
+      () =>
+        appendBoardMessage(
+          run.runDir,
+          { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES + 1) },
+          { dataDir: xdg },
+        ),
+      "invalid_board_message",
+    );
+    // "é" is 2 UTF-8 bytes: 32769 chars < cap chars, but 65538 bytes > cap.
+    const multibyteOver = "é".repeat(MAX_BOARD_TEXT_BYTES / 2 + 1);
+    expect(multibyteOver.length).toBeLessThan(MAX_BOARD_TEXT_BYTES);
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "alice", text: multibyteOver }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const multibyteAtCap = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "é".repeat(MAX_BOARD_TEXT_BYTES / 2) },
+      { dataDir: xdg },
+    );
+    expect(multibyteAtCap.text.length).toBe(MAX_BOARD_TEXT_BYTES / 2);
+  });
+
+  test("doneMessage respects the board text cap (#153)", () => {
+    expect(doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES - "[done] ".length)).text.length).toBe(
+      MAX_BOARD_TEXT_BYTES,
+    );
+    expectCode(() => doneMessage("x".repeat(MAX_BOARD_TEXT_BYTES)), "invalid_board_message");
+  });
+
+  test("run goal cap (#153): exactly-at-cap accepted, cap+1 and multibyte-over rejected", () => {
+    const { xdg, project } = makeTemp();
+    const atCap = createRun(project, {
+      dataDir: xdg,
+      runId: "run-at-cap",
+      goal: "g".repeat(MAX_GOAL_BYTES),
+    });
+    expect(atCap.goal?.length).toBe(MAX_GOAL_BYTES);
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-over",
+          goal: "g".repeat(MAX_GOAL_BYTES + 1),
+        }),
+      "invalid_input",
+    );
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-multi",
+          goal: "é".repeat(MAX_GOAL_BYTES / 2 + 1),
+        }),
+      "invalid_input",
+    );
+  });
+
+  test("plan serialized cap (#153): exactly-at-cap accepted by validator, cap+1 rejected, bytes not chars", () => {
+    const base = validPlan();
+    const baseBytes = Buffer.byteLength(JSON.stringify(base), "utf8");
+    const emptyFillerOverhead =
+      Buffer.byteLength(JSON.stringify({ ...base, filler: "" }), "utf8") - baseBytes;
+    const fillerLen = MAX_PLAN_BYTES - baseBytes - emptyFillerOverhead;
+    const atCap = { ...base, filler: "x".repeat(fillerLen) };
+    expect(Buffer.byteLength(JSON.stringify(atCap), "utf8")).toBe(MAX_PLAN_BYTES);
+    expect(validatePlan(atCap) as unknown).toEqual(atCap);
+
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const overCap = { ...base, filler: "x".repeat(fillerLen + 1) };
+    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBe(MAX_PLAN_BYTES + 1);
+    expectCode(() => validatePlan(overCap), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, overCap, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+
+    const multibyteOver = {
+      ...base,
+      filler: "é".repeat(MAX_PLAN_BYTES / 2 + 1),
+    };
+    expect(JSON.stringify(multibyteOver).length).toBeLessThan(MAX_PLAN_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(multibyteOver), "utf8")).toBeGreaterThan(MAX_PLAN_BYTES);
+    expectCode(() => validatePlan(multibyteOver), "invalid_plan");
+  });
+
+  test("error reflection bounded (#159): huge echoes truncated with marker, newlines escaped", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const memberError = catchRunError(() =>
+      appendBoardMessage(
+        run.runDir,
+        { from: "A".repeat(10_000), text: "hi" },
+        { dataDir: xdg },
+      ),
+    );
+    expect(memberError.code).toBe("invalid_board_message");
+    expect(memberError.message.length).toBeLessThan(400);
+    expect(memberError.message).toContain("…");
+    expect(memberError.message.startsWith("message author is not a valid member name: ")).toBe(true);
+
+    const newlineError = catchRunError(() =>
+      appendBoardMessage(run.runDir, { from: "alice\nFAKE-LOG", text: "hi" }, { dataDir: xdg }),
+    );
+    expect(newlineError.message).not.toContain("\n");
+    expect(newlineError.message).toContain("\\nFAKE-LOG");
+
+    const runIdError = catchRunError(() =>
+      createRun(project, { dataDir: xdg, runId: "a".repeat(10_000) }),
+    );
+    expect(runIdError.code).toBe("invalid_run_id");
+    expect(runIdError.message.length).toBeLessThan(400);
+    expect(runIdError.message).toContain("…");
+
+    expect(boundedEcho("short")).toBe("short");
+    expect(boundedEcho("x".repeat(300))).toHaveLength(201);
+    expect(boundedEcho("x".repeat(300))).toContain("…");
+    expect(boundedEcho(Object.create(null))).toBe("<unprintable>");
+  });
+
+  const vacuousPlans: Array<[string, (plan: Record<string, unknown>) => void]> = [
+    ["top-level tasks empty record", (p) => (p["tasks"] = {})],
+    ["top-level task empty string", (p) => (rec(p["tasks"])["alpha-1"] = "")],
+    ["top-level task whitespace", (p) => (rec(p["tasks"])["alpha-1"] = "   ")],
+    ["thread tasks empty-string entry", (p) => (items(p["threads"])[0]!["tasks"] = [""])],
+    ["thread tasks whitespace entry", (p) => (items(p["threads"])[0]!["tasks"] = ["   "])],
+    ["thread tasks record empty value", (p) => (items(p["threads"])[0]!["tasks"] = { "alpha-1": "" })],
+    [
+      "thread tasks record whitespace value",
+      (p) => (items(p["threads"])[0]!["tasks"] = { "alpha-1": "  " }),
+    ],
+    ["thread tasks whitespace string", (p) => (items(p["threads"])[0]!["tasks"] = "   ")],
+    ["goal line empty", (p) => (rec(p["goal"])["line"] = "")],
+    ["goal line whitespace", (p) => (rec(p["goal"])["line"] = "   ")],
+  ];
+
+  for (const [name, mutate] of vacuousPlans) {
+    test(`vacuous plan refused (#161): ${name}`, () => {
+      const { xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+      const plan = validPlan();
+      mutate(plan);
+      expectCode(() => validatePlan(plan), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+      expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    });
+  }
+
+  test("plan goal word boundaries accepted (#188): title 8 words, line 12 words", () => {
+    const plan = validPlan();
+    rec(plan["goal"])["title"] = "one two three four five six seven eight";
+    rec(plan["goal"])["line"] = Array.from({ length: 12 }, (_, i) => `w${i}`).join(" ");
+    expect(validatePlan(plan) as unknown).toEqual(plan);
+  });
+
+  test("duplicate thread ids refused in view and plan (#164)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const view = validView();
+    view["threads"] = [{ id: "t-1" }, { id: "t-1" }];
+    expectCode(() => validateView(view), "invalid_view");
+    expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+
+    const plan = validPlan();
+    items(plan["threads"]).push({ id: "thread-1", title: "again", goal: "dup", tasks: ["y"] });
+    expectCode(() => validatePlan(plan), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+  });
+
+  test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const bad of [null, [], "x", 42, { goal: 42 }]) {
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+    const planBadGoal = validPlan();
+    planBadGoal["goal"] = 42;
+    expectCode(() => writePlan(run.runDir, planBadGoal, { dataDir: xdg }), "invalid_plan");
+    const viewBadGoal = validView();
+    viewBadGoal["goal"] = 42;
+    expectCode(() => writeView(run.runDir, viewBadGoal, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("non-serializable artifact extras rejected with coded RunError (#162)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const circularPlan: Record<string, unknown> = { ...validPlan() };
+    circularPlan["self"] = circularPlan;
+    const circularView: Record<string, unknown> = { ...validView() };
+    circularView["self"] = circularView;
+    const badPlans: unknown[] = [
+      { ...validPlan(), extra: 10n },
+      circularPlan,
+      { ...validPlan(), extraFn: () => 1 },
+      { ...validPlan(), extra: undefined },
+      { ...validPlan(), extra: Number.NaN },
+    ];
+    for (const bad of badPlans) {
+      expectCode(() => validatePlan(bad), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+    }
+    const badViews: unknown[] = [
+      { ...validView(), extra: 10n },
+      circularView,
+      { ...validView(), extraFn: () => 1 },
+      { ...validView(), extra: undefined },
+    ];
+    for (const bad of badViews) {
+      expectCode(() => validateView(bad), "invalid_view");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+
+    const getterPlan = validPlan();
+    Object.defineProperty(getterPlan, "goal", {
+      enumerable: true,
+      get: () => {
+        throw new Error("getter boom");
+      },
+    });
+    expectCode(() => validatePlan(getterPlan), "invalid_plan");
+    const getterView = validView();
+    Object.defineProperty(getterView, "headline", {
+      enumerable: true,
+      get: () => {
+        throw new Error("getter boom");
+      },
+    });
+    expectCode(() => validateView(getterView), "invalid_view");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("view audit (#188): object goal rejected; any nested id must match the §8 pattern", () => {
+    const objectGoal = validView();
+    objectGoal["goal"] = { title: "Ship the core store", line: "Build it" };
+    expectCode(() => validateView(objectGoal), "invalid_view");
+
+    const badPhaseId = validView();
+    rec(badPhaseId["phase"])["id"] = "BAD_ID";
+    expectCode(() => validateView(badPhaseId), "invalid_view");
+
+    const badFrameId = validView();
+    rec(badFrameId["reel"])["frames"] = [{ id: "NOPE" }, {}];
+    expectCode(() => validateView(badFrameId), "invalid_view");
+
+    const badNestedId = validView();
+    items(badNestedId["workstreams"])[0]!["child"] = { id: "BAD_ID" };
+    expectCode(() => validateView(badNestedId), "invalid_view");
   });
 });
 

@@ -71,6 +71,19 @@ export const VERSION = "0.1.0";
 /** Run/thread ids per GROUND_TRUTH §8: `^[a-z0-9-]{1,40}$`. */
 export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 
+/**
+ * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
+ * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
+ * <64KB, exactly as before); the other three are INCLUSIVE maxima on UTF-8
+ * byte length (board `text`, `run_create` goal) or compact serialized bytes
+ * (plan), so exactly-at-cap is accepted and cap+1 is refused. Core
+ * enforcement is the invariant; plugin/CLI schemas only mirror them.
+ */
+export const VIEW_MAX_BYTES = 64 * 1024;
+export const MAX_PLAN_BYTES = 64 * 1024;
+export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
+export const MAX_GOAL_BYTES = 64 * 1024;
+
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && ID_PATTERN.test(id);
 }
@@ -90,12 +103,48 @@ export type RunErrorCode =
   | "quota_exhausted"
   | "io";
 
+/** Hard ceiling for any {@link RunError} message (#159): see the constructor. */
+const RUN_ERROR_MESSAGE_LIMIT = 512;
+
+/** Echo limit for user-controlled fragments embedded in error messages (#159). */
+const ERROR_ECHO_LIMIT = 200;
+
+/**
+ * Bound a user-controlled value echoed into an error message (#159): at most
+ * `ERROR_ECHO_LIMIT` chars plus a `…` marker when truncated, with embedded
+ * CR/LF escaped so a rejected value cannot forge log/error lines. Short
+ * values pass through unchanged. Never throws, even for values whose
+ * `String(...)` conversion throws (null-prototype objects). Callers in
+ * plugin/CLI reuse this helper for the same fragments.
+ */
+export function boundedEcho(value: unknown): string {
+  let text: string;
+  try {
+    text = typeof value === "string" ? value : String(value);
+  } catch {
+    return "<unprintable>";
+  }
+  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > ERROR_ECHO_LIMIT ? `${escaped.slice(0, ERROR_ECHO_LIMIT)}…` : escaped;
+}
+
+function capRunErrorMessage(message: string): string {
+  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return escaped.length > RUN_ERROR_MESSAGE_LIMIT
+    ? `${escaped.slice(0, RUN_ERROR_MESSAGE_LIMIT - 1)}…`
+    : escaped;
+}
+
 /** Typed fail-closed error for every validation/containment refusal. */
 export class RunError extends Error {
   readonly code: RunErrorCode;
 
   constructor(code: RunErrorCode, message: string) {
-    super(message);
+    // Belt-and-braces bound (#159): fragment sites use {@link boundedEcho},
+    // and this cap guarantees no RunError message — including interpolated
+    // paths — can flood a caller with unbounded user input. Messages at or
+    // under the limit (every normal diagnostic) are unchanged.
+    super(capRunErrorMessage(message));
     this.name = "RunError";
     this.code = code;
   }
@@ -294,22 +343,22 @@ function canonicalProjectDir(projectDir: string): string {
     stats = lstatSync(resolved);
   } catch (error) {
     if (errorCode(error) === "ENOENT") {
-      fail("not_found", `project dir does not exist: ${resolved}`);
+      fail("not_found", `project dir does not exist: ${boundedEcho(resolved)}`);
     }
-    fail("io", `cannot inspect project dir ${resolved}: ${errorMessage(error)}`);
+    fail("io", `cannot inspect project dir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
   if (!stats.isSymbolicLink() && !stats.isDirectory()) {
-    fail("invalid_project_dir", `project dir is not a directory: ${resolved}`);
+    fail("invalid_project_dir", `project dir is not a directory: ${boundedEcho(resolved)}`);
   }
   const canonical = canonicalIfExists(resolved);
   let realStats;
   try {
     realStats = statSync(canonical);
   } catch (error) {
-    fail("io", `cannot inspect project dir ${resolved}: ${errorMessage(error)}`);
+    fail("io", `cannot inspect project dir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
   if (!realStats.isDirectory()) {
-    fail("invalid_project_dir", `project dir is not a directory: ${resolved}`);
+    fail("invalid_project_dir", `project dir is not a directory: ${boundedEcho(resolved)}`);
   }
   return canonical;
 }
@@ -331,7 +380,7 @@ export function resolveRunDir(
   options?: StoreOptions,
 ): string {
   if (!isValidRunId(runId)) {
-    fail("invalid_run_id", `invalid run id: ${String(runId)}`);
+    fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   }
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(projectDir);
@@ -343,7 +392,7 @@ export function resolveRunDir(
 function parseRunDirSegments(resolved: string): string[] {
   const segments = resolved.split(sep).filter((part) => part.length > 0);
   if (segments.length < 4) {
-    fail("containment", `runDir is not a store run dir: ${resolved}`);
+    fail("containment", `runDir is not a store run dir: ${boundedEcho(resolved)}`);
   }
   const runIdSegment = segments.at(-1);
   const keySegment = segments.at(-2);
@@ -352,14 +401,14 @@ function parseRunDirSegments(resolved: string): string[] {
   if (opencodeSegment !== "opencode" || teamworkSegment !== "teamwork") {
     fail(
       "containment",
-      `runDir must end with opencode/teamwork/<projectKey>/<runId>: ${resolved}`,
+      `runDir must end with opencode/teamwork/<projectKey>/<runId>: ${boundedEcho(resolved)}`,
     );
   }
   if (runIdSegment === undefined || !isValidRunId(runIdSegment)) {
-    fail("invalid_run_id", `invalid run id segment in runDir: ${resolved}`);
+    fail("invalid_run_id", `invalid run id segment in runDir: ${boundedEcho(resolved)}`);
   }
   if (keySegment === undefined || !ID_PATTERN.test(keySegment)) {
-    fail("containment", `invalid projectKey segment in runDir: ${resolved}`);
+    fail("containment", `invalid projectKey segment in runDir: ${boundedEcho(resolved)}`);
   }
   return segments;
 }
@@ -387,11 +436,11 @@ function assertRunDirIsRealDirectory(resolved: string): void {
   try {
     stats = lstatSync(resolved);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") fail("not_found", `run dir does not exist: ${resolved}`);
-    fail("io", `cannot inspect runDir ${resolved}: ${errorMessage(error)}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `run dir does not exist: ${boundedEcho(resolved)}`);
+    fail("io", `cannot inspect runDir ${boundedEcho(resolved)}: ${errorMessage(error)}`);
   }
-  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${resolved}`);
-  if (!stats.isDirectory()) fail("containment", `runDir is not a directory: ${resolved}`);
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${boundedEcho(resolved)}`);
+  if (!stats.isDirectory()) fail("containment", `runDir is not a directory: ${boundedEcho(resolved)}`);
 }
 
 /**
@@ -416,11 +465,11 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
   const keySegment = canonicalSegments.at(-2);
   const runIdSegment = canonicalSegments.at(-1);
   if (keySegment === undefined || runIdSegment === undefined) {
-    fail("containment", `runDir escapes its root: ${resolved}`);
+    fail("containment", `runDir escapes its root: ${boundedEcho(resolved)}`);
   }
   const expected = join(base, "opencode", "teamwork", keySegment, runIdSegment);
   if (canonicalResolved !== expected) {
-    fail("containment", `runDir escapes its root: ${resolved}`);
+    fail("containment", `runDir escapes its root: ${boundedEcho(resolved)}`);
   }
   assertNoSymlinkComponents(base, canonicalResolved);
   assertTailComponentsUnsymlinked(segments);
@@ -656,13 +705,21 @@ function readJsonFile(filePath: string): unknown {
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
   const runId = options?.runId ?? generateRunId();
-  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${String(runId)}`);
+  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   return runId;
 }
 
 function validateGoalOption(options?: CreateRunOptions): void {
   if (options?.goal !== undefined && typeof options.goal !== "string") {
     fail("invalid_input", "goal must be a string when provided");
+  }
+  if (options?.goal !== undefined) {
+    // #153: the goal is persisted in run.json and echoed by run_list, so it
+    // is capped like every other persistent payload (UTF-8 bytes, inclusive).
+    const goalBytes = byteLength(options.goal);
+    if (goalBytes > MAX_GOAL_BYTES) {
+      fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (UTF-8, got ${goalBytes})`);
+    }
   }
 }
 
@@ -922,7 +979,7 @@ export interface WakesMemberOptions {
 // Enforced on NEW validated inputs (write path) via requireMemberName; the
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
-const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 function normalizeMemberName(raw: string): string {
@@ -956,7 +1013,7 @@ function requireMemberName(raw: unknown, what: string): string {
   if (typeof raw !== "string") fail("invalid_board_message", `${what} must be a string`);
   const name = normalizeMemberName(raw);
   if (!MEMBER_PATTERN.test(name)) {
-    fail("invalid_board_message", `${what} is not a valid member name: ${String(raw)}`);
+    fail("invalid_board_message", `${what} is not a valid member name: ${boundedEcho(raw)}`);
   }
   return name;
 }
@@ -966,7 +1023,7 @@ function requireChannelName(raw: unknown, what: string): string {
   if (typeof raw !== "string") fail("invalid_board_message", `${what} must be a string`);
   const name = raw.trim().replace(/^@#/, "");
   if (!CHANNEL_PATTERN.test(name)) {
-    fail("invalid_board_message", `${what} is not a valid channel name: ${String(raw)}`);
+    fail("invalid_board_message", `${what} is not a valid channel name: ${boundedEcho(raw)}`);
   }
   return name;
 }
@@ -1146,7 +1203,7 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
 
 function validateSinceSeq(sinceSeq: number): number {
   if (typeof sinceSeq !== "number" || !Number.isInteger(sinceSeq) || sinceSeq < 0) {
-    fail("invalid_input", `sinceSeq must be a non-negative integer: ${String(sinceSeq)}`);
+    fail("invalid_input", `sinceSeq must be a non-negative integer: ${boundedEcho(sinceSeq)}`);
   }
   return sinceSeq;
 }
@@ -1162,6 +1219,14 @@ export function doneMessage(text: string, from = "coordinator"): BoardMessageInp
   }
   const author = requireMemberName(from, "done message author");
   const body = text.startsWith("[done]") ? text : `[done] ${text}`;
+  // #153: same persistent-payload ceiling as any board post (UTF-8 bytes).
+  const bodyBytes = byteLength(body);
+  if (bodyBytes > MAX_BOARD_TEXT_BYTES) {
+    fail(
+      "invalid_board_message",
+      `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${bodyBytes})`,
+    );
+  }
   return { from: author, text: body, mentions: ["coordinator"], kind: "done" };
 }
 
@@ -1216,9 +1281,17 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input.text !== "string" || input.text.trim() === "") {
     fail("invalid_board_message", "message text must be a non-empty string");
   }
+  // #153: bound the persisted payload by UTF-8 bytes (not chars), inclusive.
+  const textBytes = byteLength(input.text);
+  if (textBytes > MAX_BOARD_TEXT_BYTES) {
+    fail(
+      "invalid_board_message",
+      `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
+    );
+  }
   const kind = input.kind ?? "message";
   if (kind !== "message" && kind !== "done") {
-    fail("invalid_board_message", `invalid message kind: ${String(input.kind)}`);
+    fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }
   const channel =
     input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
@@ -2105,8 +2178,6 @@ export interface Plan {
   [key: string]: unknown;
 }
 
-const VIEW_MAX_BYTES = 64 * 1024;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -2145,16 +2216,109 @@ function requireEnum<T extends string>(
   return value as T;
 }
 
-function serializeViewWithinLimit(view: unknown): void {
+/**
+ * Strict loss-free JSON-value check for artifact inputs (#162): rejects
+ * BigInt/circular/non-plain values and every value `JSON.stringify` would
+ * silently drop or rewrite (`undefined`, functions, symbols, non-finite
+ * numbers, sparse-array holes, symbol-keyed or non-index properties).
+ * Iterative (explicit stack + ancestor set), so deeply nested input cannot
+ * overflow the call stack, and shared non-circular references are accepted.
+ * Any raw throw (throwing getter/proxy) is converted to a coded RunError.
+ */
+function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void {
+  const notSerializable = (detail: string): never =>
+    fail(code, `${what} is not JSON-serializable: ${detail}`);
+  try {
+    const ancestors = new Set<object>();
+    const stack: Array<{ value: unknown; exit: boolean }> = [{ value, exit: false }];
+    while (stack.length > 0) {
+      const frame = stack.pop() as { value: unknown; exit: boolean };
+      if (frame.exit) {
+        ancestors.delete(frame.value as object);
+        continue;
+      }
+      const current = frame.value;
+      if (current === null || typeof current === "string" || typeof current === "boolean") continue;
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable("non-finite number");
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(`unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable("cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable("symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable("array with non-index properties");
+          }
+        }
+        ancestors.add(current);
+        stack.push({ value: current, exit: true });
+        for (let index = current.length - 1; index >= 0; index -= 1) {
+          stack.push({ value: current[index], exit: false });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        ancestors.add(obj);
+        stack.push({ value: current, exit: true });
+        for (const entryValue of Object.values(obj)) stack.push({ value: entryValue, exit: false });
+      }
+    }
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+}
+
+/**
+ * Serialize an artifact input under its byte cap (#153/#162). Runs the strict
+ * JSON-value check BEFORE any property reads in the shape validators, so
+ * non-object, BigInt, circular, and getter-throwing inputs fail closed with
+ * the artifact's RunError code instead of a raw TypeError. `exclusiveMax`
+ * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
+ * inclusive {@link MAX_PLAN_BYTES} maximum.
+ */
+function serializeJsonWithinLimit(
+  value: unknown,
+  code: RunErrorCode,
+  what: string,
+  maxBytes: number,
+  exclusiveMax: boolean,
+): void {
+  assertJsonValue(value, code, what);
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(view);
+    serialized = JSON.stringify(value);
   } catch (error) {
-    fail("invalid_view", `view is not JSON-serializable: ${errorMessage(error)}`);
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
-  if (serialized === undefined) fail("invalid_view", "view is not JSON-serializable");
-  if (byteLength(serialized) >= VIEW_MAX_BYTES) {
-    fail("invalid_view", `view must be <64KB (serialized ${byteLength(serialized)} bytes)`);
+  if (serialized === undefined) fail(code, `${what} is not JSON-serializable`);
+  const bytes = byteLength(serialized);
+  if (exclusiveMax ? bytes >= maxBytes : bytes > maxBytes) {
+    fail(
+      code,
+      exclusiveMax
+        ? `${what} must be <64KB (serialized ${bytes} bytes)`
+        : `${what} must be at most ${maxBytes} bytes (serialized ${bytes} bytes)`,
+    );
+  }
+}
+
+function serializeViewWithinLimit(view: unknown): void {
+  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true);
+}
+
+/** Pretty-write serialization for a validated artifact; never leaks a raw throw (#162). */
+function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: string): string {
+  try {
+    return `${JSON.stringify(value, null, 2)}\n`;
+  } catch (error) {
+    return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
 }
 
@@ -2225,10 +2389,34 @@ function validateViewThreads(view: Record<string, unknown>): void {
   if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
     fail("invalid_view", "view.threads must contain 1-6 entries");
   }
+  const seenIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_view", "view.threads items must be objects");
-    requireId("invalid_view", thread["id"], "view thread id");
+    const id = requireId("invalid_view", thread["id"], "view thread id");
+    // #164: thread ids key downstream state, so they must be unique.
+    if (seenIds.has(id)) fail("invalid_view", `view.threads contains duplicate thread id "${id}"`);
+    seenIds.add(id);
     validateViewOptionalFields(thread, "view thread");
+  }
+}
+
+/**
+ * §8 id rule over the whole document (#188 audit): any `id` present anywhere
+ * in the view (phase, reel frames, nested extras — not only list/thread
+ * items) must match `^[a-z0-9-]{1,40}$`. Runs after the strict JSON gate, so
+ * the document is acyclic; the walk is iterative regardless.
+ */
+function validateViewAllIds(view: Record<string, unknown>): void {
+  const stack: unknown[] = [view];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    if (!isRecord(current)) continue;
+    if (hasKey(current, "id")) requireId("invalid_view", current["id"], "view id");
+    for (const entryValue of Object.values(current)) stack.push(entryValue);
   }
 }
 
@@ -2276,6 +2464,7 @@ export function validateView(view: unknown): ViewArtifact {
   validateViewLists(view);
   validateViewThreads(view);
   validateViewReel(view);
+  validateViewAllIds(view);
   return view as ViewArtifact;
 }
 
@@ -2283,9 +2472,10 @@ export function validateView(view: unknown): ViewArtifact {
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateView(view);
-  const content = `${JSON.stringify(validated, null, 2)}\n`;
-  if (byteLength(content) >= VIEW_MAX_BYTES) {
-    fail("invalid_view", `view must be <64KB (written ${byteLength(content)} bytes)`);
+  const content = stringifyArtifactForWrite(validated, "invalid_view", "view");
+  const writtenBytes = byteLength(content);
+  if (writtenBytes >= VIEW_MAX_BYTES) {
+    fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
   writeTextAtomic(join(dir, "view.json"), content);
   return validated;
@@ -2302,15 +2492,26 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
     return;
   }
   if (Array.isArray(value)) {
-    if (value.length === 0 || value.some((task) => typeof task !== "string")) {
-      fail("invalid_plan", `${what} must be a non-empty array of strings`);
+    if (
+      value.length === 0 ||
+      value.some((task) => typeof task !== "string" || task.trim() === "")
+    ) {
+      fail("invalid_plan", `${what} must be a non-empty array of non-empty strings`);
     }
     return;
   }
   if (isRecord(value)) {
     const entries = Object.entries(value);
-    if (entries.length === 0 || entries.some(([, task]) => typeof task !== "string")) {
-      fail("invalid_plan", `${what} must be a non-empty member->task object`);
+    if (
+      entries.length === 0 ||
+      entries.some(
+        ([member, task]) => member.trim() === "" || typeof task !== "string" || task.trim() === "",
+      )
+    ) {
+      fail(
+        "invalid_plan",
+        `${what} must be a non-empty member->task object with non-empty string values`,
+      );
     }
     return;
   }
@@ -2320,11 +2521,19 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
 /**
  * Validate a §8 coordinator plan: `goal.title` a non-empty string of 4-8 words
  * (§8 verbatim title range; audit F11), `goal.line`
- * at most 12 words, `tasks` a member->string record, and `threads[1-6]` each
- * with a §8-valid `id`, non-empty `title`/`goal`, and `tasks`. Throws
+ * a non-empty string of at most 12 words, `tasks` a non-empty
+ * member->non-empty-string record, and `threads[1-6]` each
+ * with a unique §8-valid `id`, non-empty `title`/`goal`, and non-vacuous
+ * `tasks`; the whole document must be loss-free JSON within
+ * {@link MAX_PLAN_BYTES}. Throws
  * {@link RunError} `invalid_plan` fail-closed; returns the typed plan.
  */
 export function validatePlan(plan: unknown): Plan {
+  // #153/#162: strict JSON + size gate BEFORE any property reads, mirroring
+  // validateView — non-objects still fail as "plan must be an object" below,
+  // while BigInt/circular/getter-throwing and oversize inputs fail here with
+  // invalid_plan instead of a raw TypeError from the write path.
+  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
   requireKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
@@ -2336,23 +2545,40 @@ export function validatePlan(plan: unknown): Plan {
   if (titleWords < 4 || titleWords > 8) {
     fail("invalid_plan", "plan.goal.title must be 4-8 words");
   }
-  const line = requireString("invalid_plan", goal["line"], "plan.goal.line");
+  // #161: an empty goal line is vacuous (0 words passes a bare ≤12 check);
+  // require a non-empty string, then the §8 ≤12-word ceiling.
+  const line = requireString("invalid_plan", goal["line"], "plan.goal.line", true);
   if (wordCount(line) > 12) fail("invalid_plan", "plan.goal.line must be at most 12 words");
 
   const tasks = plan["tasks"];
   if (!isRecord(tasks)) fail("invalid_plan", "plan.tasks must be a member->task object");
-  for (const [member, task] of Object.entries(tasks)) {
-    if (typeof task !== "string") fail("invalid_plan", `plan.tasks["${member}"] must be a string`);
+  const taskEntries = Object.entries(tasks);
+  if (taskEntries.length === 0) {
+    fail("invalid_plan", "plan.tasks must be a non-empty member->task object");
+  }
+  for (const [member, task] of taskEntries) {
+    if (member.trim() === "" || typeof task !== "string" || task.trim() === "") {
+      fail(
+        "invalid_plan",
+        `plan.tasks["${boundedEcho(member)}"] must be a non-empty string`,
+      );
+    }
   }
 
   const threads = plan["threads"];
   if (!Array.isArray(threads) || threads.length < 1 || threads.length > 6) {
     fail("invalid_plan", "plan.threads must contain 1-6 entries");
   }
+  const seenThreadIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_plan", "plan.threads items must be objects");
     requireKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
-    requireId("invalid_plan", thread["id"], "plan thread id");
+    const threadId = requireId("invalid_plan", thread["id"], "plan thread id");
+    // #164: thread ids key downstream state, so they must be unique.
+    if (seenThreadIds.has(threadId)) {
+      fail("invalid_plan", `plan.threads contains duplicate thread id "${threadId}"`);
+    }
+    seenThreadIds.add(threadId);
     requireString("invalid_plan", thread["title"], "plan thread title", true);
     requireString("invalid_plan", thread["goal"], "plan thread goal", true);
     validatePlanThreadTasks(thread["tasks"], "plan thread tasks");
@@ -2365,7 +2591,12 @@ export function validatePlan(plan: unknown): Plan {
 export function writePlan(runDir: string, plan: unknown, options?: StoreOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validatePlan(plan);
-  writeJsonAtomic(join(dir, "plan.json"), validated);
+  const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
+  const writtenBytes = byteLength(content);
+  if (writtenBytes > MAX_PLAN_BYTES) {
+    fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
+  }
+  writeTextAtomic(join(dir, "plan.json"), content);
   return validated;
 }
 
@@ -2393,7 +2624,7 @@ export function assertModelAvailable(input: ModelAvailabilityInput): void {
   }
   const remaining = input.quotaRemaining;
   if (typeof remaining !== "number" || Number.isNaN(remaining) || !Number.isFinite(remaining)) {
-    fail("invalid_input", `quotaRemaining must be a finite number: ${String(remaining)}`);
+    fail("invalid_input", `quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
   }
   if (remaining <= 0 && input.useCredits !== true && input.creditsAvailable !== true) {
     fail("quota_exhausted", `model quota exhausted (quotaRemaining=${remaining})`);

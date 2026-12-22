@@ -26,7 +26,7 @@ import {
   type DoctorInfo,
   type VersionProbeResult,
 } from "../../src/cli/index.ts";
-import { messagesFor, type BoardMessage } from "../../src/core/index.ts";
+import { MAX_GOAL_BYTES, messagesFor, type BoardMessage } from "../../src/core/index.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
 
@@ -90,6 +90,15 @@ describe("cli scaffold", () => {
     const lines = doctorLines(info);
     expect(lines[0]).toBe("opencode: opencode v2.6.6");
     expect(lines).toContain("experimental.subagent_depth: 2");
+  });
+
+  test("huge --project value echoed in ERROR is truncated with marker (#159)", async () => {
+    const { io, err } = captureIO();
+    expect(await main(["status", "--project", "x".repeat(10_000)], io)).toBe(1);
+    expect(err).toHaveLength(1);
+    expect(err[0]?.length).toBeLessThan(400);
+    expect(err[0]).toContain("…");
+    expect(err[0]?.startsWith("ERROR: project dir does not exist: ")).toBe(true);
   });
 
   test("no/unknown command prints usage and exits 2", async () => {
@@ -281,6 +290,17 @@ describe("cli integration against the real core store (Team 1 seam)", () => {
     const status = captureIO({ env, projectDir: xdg });
     expect(await main(["status"], status.io)).toBe(0);
     expect(status.out.join("\n")).toContain(runId);
+  });
+
+  test("oversize run goal refused by the real core cap (#153)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const created = captureIO({ env, projectDir: xdg });
+    expect(await main(["run", "create", "g".repeat(MAX_GOAL_BYTES + 1)], created.io)).toBe(1);
+    expect(created.out).toEqual([]);
+    expect(created.err).toHaveLength(1);
+    expect(created.err[0]).toContain("goal must be at most");
+    expect(created.err[0]?.length).toBeLessThan(400);
   });
 });
 
