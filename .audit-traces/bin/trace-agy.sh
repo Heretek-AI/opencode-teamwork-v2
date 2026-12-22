@@ -1,0 +1,619 @@
+#!/usr/bin/env bash
+# trace-agy.sh — mandatory full-capture harness for ANY live `agy` execution
+# during the opencode-teamwork-v2 vs agy adversarial audit.
+#
+# Usage:
+#   trace-agy.sh <team-id> [--workspace DIR] [--timeout SECONDS]
+#                [--allow-helium-tier] [--state-dir DIR ...] -- <agy args...>
+#
+# Hard model lock: only `gemini-helium-medium` is accepted for model-taking
+# invocations (optionally any gemini-helium-* tier with --allow-helium-tier).
+# Non-Helium models are rejected before `agy` is spawned. Meta commands
+# (--version, --help, models, agent, agents, changelog, usage, help) take no
+# model and are recorded with lock_mode=meta-no-model.
+#
+# Artifacts per run in .audit-traces/<team-id>/<run-id>/:
+#   command.json stdout.log stderr.log stream.jsonl subprocesses.log
+#   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
+#   skipped-files.log (brain/conversations files newer than the start marker
+#   that were NOT copied, with path + reason: size/filter — so an incomplete
+#   capture is self-evident from the bundle instead of hidden by MANIFEST)
+# Logs are redacted (tokens/keys JWTs) before they enter the bundle; raw
+# captures live only in a mktemp dir that is shredded on exit.
+set -u
+
+LOCKED_MODEL="gemini-helium-medium"
+QUIESCE_SECS="${QUIESCE_SECS:-10}"
+case "$QUIESCE_SECS" in
+'' | *[!0-9]*) QUIESCE_SECS=10 ;;
+esac
+if [ "$QUIESCE_SECS" -gt 120 ]; then QUIESCE_SECS=120; fi
+QUIESCE_HARD_CAP_SECS=120
+ALLOW_ANY_HELIUM_TIER=0
+TIMEOUT_SECS=600
+WORKSPACE=""
+STATE_DIRS=()
+TEAM_ID=""
+
+die_usage() {
+  echo "usage: trace-agy.sh <team-id> [--workspace DIR] [--timeout SECONDS] [--allow-helium-tier] [--state-dir DIR ...] -- <agy args...>" >&2; exit 64
+}
+
+[ $# -ge 1 ] || die_usage
+TEAM_ID="$1"; shift
+case "$TEAM_ID" in
+*[!a-z0-9-]* | '')
+  echo "ERROR: bad team-id '$TEAM_ID'" >&2; exit 64
+  ;;
+esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --workspace)
+    WORKSPACE="${2:?$1 needs a value}"; shift 2
+    ;;
+  --workspace=*)
+    WORKSPACE="${1#--workspace=}"; shift
+    ;;
+  --timeout)
+    TIMEOUT_SECS="${2:?$1 needs a value}"; shift 2
+    ;;
+  --timeout=*)
+    TIMEOUT_SECS="${1#--timeout=}"; shift
+    ;;
+  --allow-helium-tier)
+    ALLOW_ANY_HELIUM_TIER=1; shift
+    ;;
+  --state-dir)
+    STATE_DIRS+=("${2:?$1 needs a value}"); shift 2
+    ;;
+  --state-dir=*)
+    STATE_DIRS+=("${1#--state-dir=}"); shift
+    ;;
+  --)
+    shift; break
+    ;;
+  *)
+    echo "ERROR: unknown harness option '$1' (agy args must follow --)" >&2; exit 64
+    ;;
+  esac
+done
+[ $# -ge 1 ] || die_usage
+AGY_ARGS=("$@")
+[ -n "$WORKSPACE" ] || WORKSPACE="$PWD"
+WORKSPACE="$(cd "$WORKSPACE" 2>/dev/null && pwd)" || {
+  echo "ERROR: workspace not a directory: $WORKSPACE" >&2; exit 64
+}
+
+AGY_BIN="$(command -v agy || true)"
+[ -n "$AGY_BIN" ] || AGY_BIN="$HOME/.local/bin/agy"
+[ -x "$AGY_BIN" ] || {
+  echo "ERROR: agy binary not executable: $AGY_BIN" >&2; exit 127
+}
+AGY_SHA256="$(sha256sum "$AGY_BIN" | awk '{print $1}')"
+
+REPO_ROOT="$(git -C "$WORKSPACE" rev-parse --show-toplevel 2>/dev/null || git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || echo "$WORKSPACE")"
+AUDIT_ROOT="$REPO_ROOT/.audit-traces"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+BUNDLE="$AUDIT_ROOT/$TEAM_ID/$RUN_ID"
+[ ! -e "$BUNDLE" ] || {
+  echo "ERROR: bundle already exists: $BUNDLE" >&2; exit 1
+}
+mkdir -p "$BUNDLE/state-snapshot" "$BUNDLE/agent-traces" || exit 1
+RAW_DIR="$(mktemp -d /tmp/trace-agy.XXXXXX)" || exit 1
+trap 'rm -rf "$RAW_DIR"' EXIT
+
+redact() { # redact <src> <dst>
+  python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+patterns = [
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
+    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
+    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+]
+try:
+    text = open(src, "rb").read().decode("utf-8", "replace")
+except FileNotFoundError:
+    text = ""
+for pat, repl in patterns:
+    text = re.sub(pat, repl, text)
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+}
+
+snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
+  local dir="$1" out="$2"
+  : >"$out"
+  if [ -d "$dir" ]; then
+    (cd "$dir" && find . -follow -type f -printf '%s %p\n' 2>/dev/null | sort -k2 >>"$out") || true
+  else
+    echo "# absent: $dir" >>"$out"
+  fi
+}
+
+# Content-hash snapshot for the brain swarm subtree only. The whole-tree
+# snapshot above stays size-only (hashing every file under the state dirs
+# would blow up runtime); swarm state files (members.json, swarm.json,
+# subagents/*.json, messages/*.json under */.system_generated/swarm/) are
+# small, so sha256 them: a same-size content edit is then visible in fs-diff.
+snapshot_hashed_swarm() { # snapshot_hashed_swarm <brain-dir> <outfile>
+  local brain="$1" out="$2"
+  : >"$out"
+  if [ -d "$brain" ]; then
+    (cd "$brain" && find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
+      printf '%s %s %s\n' "$(sha256sum "$f" 2>/dev/null | awk '{print $1}')" "$(stat -c %s "$f" 2>/dev/null || echo '?')" "$f"
+    done >>"$out") || true
+  else
+    echo "# absent: $brain" >>"$out"
+  fi
+}
+
+brain_signature() { # brain_signature <dir>: cheap change signature (size+mtime+path, no content reads)
+  local brain="$1"
+  if [ -d "$brain" ]; then
+    (cd "$brain" && find . -type f -printf '%s %T@ %p\0' 2>/dev/null | sort -z | sha256sum | awk '{print $1}')
+  else
+    echo absent
+  fi
+}
+
+quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
+  local brain="$1" log="$2" stable=0 elapsed=0 sig="" prev=""
+  if [ ! -d "$brain" ]; then
+    echo "# post-exit quiescence: brain dir absent; skipping" >>"$log"
+    return 0
+  fi
+  if [ "$QUIESCE_SECS" -eq 0 ]; then
+    echo "# post-exit quiescence: QUIESCE_SECS=0; no settling wait" >>"$log"
+    return 0
+  fi
+  echo "# --- post-exit quiescence (brain): QUIESCE_SECS=$QUIESCE_SECS hard_cap=${QUIESCE_HARD_CAP_SECS}s ---" >>"$log"
+  while [ "$elapsed" -lt "$QUIESCE_HARD_CAP_SECS" ]; do
+    sig="$(brain_signature "$brain")"
+    if [ "$sig" = "$prev" ]; then
+      stable=$((stable + 1))
+    else
+      stable=0
+      prev="$sig"
+    fi
+    echo "# quiesce poll elapsed=${elapsed}s stable=${stable}/${QUIESCE_SECS}s sig=$sig" >>"$log"
+    if [ "$stable" -ge "$QUIESCE_SECS" ]; then
+      echo "# quiesce: brain stable for ${QUIESCE_SECS}s after ${elapsed}s of polling" >>"$log"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  echo "# quiesce: hard cap ${QUIESCE_HARD_CAP_SECS}s reached; brain may still be changing (capture may be incomplete; see skipped-files.log)" >>"$log"
+}
+
+# /proc cmdline capture for a pid tree. pstree -a truncates and merges argv
+# ("--dangerously-skip-permissions--print=You are th"); reading the
+# NUL-separated /proc/<pid>/cmdline and joining with spaces (shlex-quoted)
+# preserves each argument. NOTE: swarm workers are conversations inside the
+# single agy process, not child processes — this cannot attribute a
+# conversation_id / spawn / kill to a pid. Per-worker evidence is the brain
+# swarm .json + transcripts copied into agent-traces/.
+capture_proc_tree() { # capture_proc_tree <rootpid> <logfile>
+  python3 - "$1" >>"$2" 2>/dev/null <<'PYEOF' || true
+import os, shlex, sys
+from collections import defaultdict
+try:
+    root = int(sys.argv[1])
+except ValueError:
+    sys.exit(0)
+children = defaultdict(list)
+ppid_of = {}
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    try:
+        with open("/proc/%d/status" % pid, "rb") as f:
+            for line in f:
+                if line.startswith(b"PPid:"):
+                    ppid = int(line.split()[1])
+                    ppid_of[pid] = ppid
+                    children[ppid].append(pid)
+                    break
+    except (OSError, ValueError, IndexError):
+        continue
+queue = [root]
+seen = set()
+order = []
+while queue:
+    pid = queue.pop(0)
+    if pid in seen:
+        continue
+    seen.add(pid)
+    order.append(pid)
+    queue.extend(sorted(children.get(pid, [])))
+for pid in sorted(order):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read()
+    except OSError:
+        continue
+    parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    argv = shlex.join(parts) if parts else "(empty cmdline: kernel thread or zombie)"
+    print("proc pid=%d ppid=%d argv=%s" % (pid, ppid_of.get(pid, -1), argv))
+PYEOF
+}
+
+# --- model lock ------------------------------------------------------------
+# Parse ONLY the pre-prompt flag region of argv: stop at the --print=...
+# token or at the first non-flag (positional/subcommand/prompt) argument, so
+# a --model token in prompt position cannot spoof the lock decision.
+# The separated `--print <prompt>` form is rejected outright: agy consumes
+# the next token as the prompt and ignores the real prompt (exit 2), so the
+# harness mandates the attached --print='...' form. Duplicate --model in the
+# flag region rejects (agy precedence unverified; never last-wins).
+# Env tier: a set AGY_MODEL (or ANTIGRAVITY_MODEL/GEMINI_MODEL) must exactly
+# equal the argv-resolved model; any other gemini-helium-* tier rejects even
+# with --allow-helium-tier, unless argv itself resolves to that tier and env
+# matches argv exactly.
+MODEL=""
+MODEL_COUNT=0
+SEPARATED_PRINT=0
+LOCK_MODE=""
+LOCK_DECISION="accept"
+LOCK_REASON=""
+
+evaluate_model_lock() {
+  local first="" a="" i=0 v="" val="" required=""
+  MODEL=""
+  MODEL_COUNT=0
+  SEPARATED_PRINT=0
+  LOCK_MODE=""
+  LOCK_DECISION="accept"
+  LOCK_REASON=""
+  while [ "$i" -lt "${#AGY_ARGS[@]}" ]; do
+    a="${AGY_ARGS[$i]}"
+    case "$a" in
+    --)
+      break
+      ;;
+    --print)
+      SEPARATED_PRINT=1
+      break
+      ;;
+    --print=*)
+      break
+      ;;
+    --model)
+      MODEL_COUNT=$((MODEL_COUNT + 1))
+      if [ $((i + 1)) -lt "${#AGY_ARGS[@]}" ]; then
+        MODEL="${AGY_ARGS[$((i + 1))]}"
+        i=$((i + 2))
+      else
+        MODEL=""
+        i=$((i + 1))
+      fi
+      ;;
+    --model=*)
+      MODEL_COUNT=$((MODEL_COUNT + 1))
+      MODEL="${a#--model=}"
+      i=$((i + 1))
+      ;;
+    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port)
+      # Known flags taking a separated value: consume the value so it is
+      # neither mistaken for a prompt nor scanned as a flag.
+      i=$((i + 2))
+      ;;
+    -p)
+      SEPARATED_PRINT=1
+      break
+      ;;
+    -p*)
+      break
+      ;;
+    --*)
+      # Boolean flag or --flag=value: still in the flag region.
+      i=$((i + 1))
+      ;;
+    -*)
+      i=$((i + 1))
+      ;;
+    *)
+      # First non-flag (subcommand or prompt) ends the pre-prompt region.
+      break
+      ;;
+    esac
+  done
+  first="${AGY_ARGS[0]:-}"
+  case "$first" in
+  --version | --help | -h | help | models | model | agent | agents | changelog | usage | conversations | plugin | plugins | install)
+    if [ -z "$MODEL" ] && [ "$MODEL_COUNT" -eq 0 ]; then LOCK_MODE="meta-no-model"; fi
+    ;;
+  esac
+  if [ "$SEPARATED_PRINT" = "1" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="separated --print/-p form rejected; use attached --print='...' form (agy consumes the next token as the prompt and ignores the real prompt, exit 2)"
+  elif [ "$MODEL_COUNT" -gt 1 ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="duplicate --model ($MODEL_COUNT occurrences in pre-prompt flag region); rejecting instead of last-wins (agy precedence unverified)"
+  elif [ "$MODEL_COUNT" -eq 1 ] && [ -z "$MODEL" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="--model given without a value in pre-prompt flag region"
+  elif [ -n "$MODEL" ]; then
+    if [ "$MODEL" = "$LOCKED_MODEL" ]; then
+      LOCK_MODE="locked"
+      LOCK_REASON="exact $LOCKED_MODEL"
+    elif [ "$ALLOW_ANY_HELIUM_TIER" = "1" ] && printf '%s' "$MODEL" | grep -Eq '^gemini-helium-(low|medium|high|xhigh)$'; then
+      LOCK_MODE="helium-tier-allowed"
+      LOCK_REASON="--allow-helium-tier: $MODEL"
+    else
+      LOCK_DECISION="reject"
+      LOCK_MODE="locked"
+      LOCK_REASON="model '$MODEL' != required '$LOCKED_MODEL'"
+    fi
+  elif [ -z "$LOCK_MODE" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="no --model given for a model-taking invocation; harness requires explicit --model $LOCKED_MODEL"
+  fi
+  # Env-var model overrides must not smuggle a different model.
+  if [ "$LOCK_DECISION" = "accept" ]; then
+    if [ -n "$MODEL" ]; then required="$MODEL"; else required="$LOCKED_MODEL"; fi
+    for v in AGY_MODEL ANTIGRAVITY_MODEL GEMINI_MODEL; do
+      val="$(printenv "$v" || true)"
+      [ -n "$val" ] || continue
+      if [ "$val" != "$required" ]; then
+        LOCK_DECISION="reject"
+        LOCK_REASON="env $v=$val does not exactly match argv-resolved model '$required' (required '$LOCKED_MODEL' unless argv itself resolves to an allowed helium tier and env matches argv exactly)"
+        break
+      fi
+    done
+  fi
+}
+evaluate_model_lock
+
+START_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+MARKER="$RAW_DIR/marker"
+: >"$MARKER"
+sleep 0.05
+
+write_command_json() { # write_command_json <exit> <end_iso> <extra_note>
+  python3 - "$BUNDLE/command.json" "$TEAM_ID" "$RUN_ID" "$WORKSPACE" "$AGY_BIN" "$AGY_SHA256" \
+    "$LOCKED_MODEL" "$LOCK_MODE" "$LOCK_DECISION" "$LOCK_REASON" "$START_ISO" "$2" "$1" "$3" \
+    "${AGY_ARGS[@]}" <<'PYEOF'
+import json, os, sys
+(out, team, run_id, workspace, agy_bin, agy_sha, locked, lock_mode, decision,
+ reason, start, end, exit_code, note) = sys.argv[1:15]
+argv = sys.argv[15:]
+env_names = sorted(k for k in os.environ.keys())
+doc = {
+  "team_id": team, "run_id": run_id, "workspace": workspace,
+  "agy_bin": agy_bin, "agy_sha256": agy_sha, "agy_argv": argv,
+  "cwd": workspace, "started_utc": start, "ended_utc": end,
+  "exit_code": int(exit_code) if str(exit_code).lstrip("-").isdigit() else exit_code,
+  "model_lock": {"locked_model": locked, "mode": lock_mode,
+                 "decision": decision, "reason": reason},
+  "env_var_names_redacted_values": env_names,
+  "harness": "trace-agy.sh", "note": note,
+}
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2, sort_keys=True)
+PYEOF
+}
+
+finish_manifest() {
+  (
+    cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp" 2>/dev/null
+    mv ".MANIFEST.tmp" MANIFEST.sha256
+  )
+}
+
+if [ "$LOCK_DECISION" = "reject" ]; then
+  echo "TRACE-AGY REJECTED (model lock): $LOCK_REASON" | tee "$RAW_DIR/stderr.raw" >&2
+  redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
+  : >"$BUNDLE/stdout.log"
+  : >"$BUNDLE/stream.jsonl"
+  : >"$BUNDLE/subprocesses.log"
+  echo "# rejected before spawn; no agy process ran" >"$BUNDLE/fs-diff.patch"
+  echo "# rejected before spawn; no copy attempted (no files considered, none skipped)" >"$BUNDLE/skipped-files.log"
+  write_command_json 2 "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "rejected-by-model-lock; agy never spawned"
+  finish_manifest
+  echo "bundle: $BUNDLE"
+  exit 2
+fi
+
+# --- agy --version probe (pre-trace, labelled) ------------------------------
+# Runs BEFORE the before-snapshots: its filesystem effects are then excluded
+# from fs-diff/agent-traces (the start marker is refreshed after it), and
+# subprocesses.log carries a labelled pre-trace section, instead of the probe
+# landing unattributed between before/after snapshots.
+AGY_VERSION_PROBE="$(timeout 20 "$AGY_BIN" --version 2>/dev/null || echo unknown)"
+touch "$MARKER"
+
+# --- snapshots (before) -----------------------------------------------------
+STATE_SNAPSHOT_DIRS=("$WORKSPACE")
+for d in "$HOME/.gemini/antigravity-cli/conversations" "$HOME/.gemini/antigravity-cli"; do
+  [ -d "$d" ] && STATE_SNAPSHOT_DIRS+=("$d")
+done
+for d in "${STATE_DIRS[@]}"; do STATE_SNAPSHOT_DIRS+=("$d"); done
+i=0
+for d in "${STATE_SNAPSHOT_DIRS[@]}"; do
+  snapshot "$d" "$RAW_DIR/before-$i.txt"
+  echo "$d" >>"$BUNDLE/state-snapshot/directories.txt"
+  i=$((i + 1))
+done
+cp "$RAW_DIR"/before-*.txt "$BUNDLE/state-snapshot/" 2>/dev/null || true
+snapshot_hashed_swarm "$HOME/.gemini/antigravity-cli/brain" "$RAW_DIR/before-brain-swarm-sha256.txt"
+cp "$RAW_DIR/before-brain-swarm-sha256.txt" "$BUNDLE/state-snapshot/" 2>/dev/null || true
+git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-before.txt" 2>/dev/null || echo "# not a git workspace" >"$RAW_DIR/git-before.txt"
+
+# --- run (subprocess capture) ----------------------------------------------
+{
+  echo "# trace-agy subprocess capture for $TEAM_ID/$RUN_ID"
+  echo "# --- pre-trace probe (ran before before-snapshots; effects excluded from fs-diff) ---"
+  echo "# agy_version_probe: $AGY_VERSION_PROBE"
+  echo "# NOTE: swarm workers are conversations inside the single agy pid, not child processes; pstree//proc capture cannot correlate a conversation_id/spawn/kill to a pid (see agent-traces brain swarm .json/transcripts for per-worker evidence)"
+  echo "# agy_sha256: $AGY_SHA256"
+  if command -v strace >/dev/null 2>&1; then
+    echo "# strace: present (execve/openat appended to subprocesses.strace)"
+  else
+    echo "# strace: NOT INSTALLED on this host; using pstree/ps polling only (known harness limitation)"
+  fi
+} >"$RAW_DIR/subproc.log"
+
+(
+  cd "$WORKSPACE" || exit 126
+  if command -v strace >/dev/null 2>&1; then
+    timeout "$TIMEOUT_SECS" strace -f -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
+      "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw"
+  else
+    timeout "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
+    AGY_PID=$!
+    while kill -0 "$AGY_PID" 2>/dev/null; do
+      echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) pid=$AGY_PID ===" >>"$RAW_DIR/subproc.log"
+      # Filter Go thread pseudo-entries (-{name},<tid> at end of line: leaf
+      # thread lines only) out of the pstree dump; real process lines stay.
+      # /proc cmdline capture below carries argv (pstree truncates/merges it).
+      pstree -ap "$AGY_PID" 2>/dev/null | grep -vE -- '-{[A-Za-z0-9_.-]+\},[0-9]+[[:space:]]*$' >>"$RAW_DIR/subproc.log" || true
+      echo "# /proc cmdlines (tree rooted at $AGY_PID; NUL-separated argv joined with spaces):" >>"$RAW_DIR/subproc.log"
+      capture_proc_tree "$AGY_PID" "$RAW_DIR/subproc.log"
+      sleep 0.5
+    done
+    wait "$AGY_PID"
+  fi
+)
+EXIT_CODE=$?
+
+# Post-exit quiescence: server-side swarm workers can land brain files after
+# the main agy process exits. Poll the brain dir until its signature is
+# stable for QUIESCE_SECS (env-overridable, default 10, hard cap 120s)
+# BEFORE the after-snapshot/agent-traces copy/MANIFEST, so late-landing
+# workers are not missed. END_ISO is taken after quiescence.
+quiesce_brain "$HOME/.gemini/antigravity-cli/brain" "$RAW_DIR/subproc.log"
+
+END_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+[ -f "$RAW_DIR/subprocesses.strace" ] && cat "$RAW_DIR/subprocesses.strace" >>"$RAW_DIR/subproc.log"
+
+# --- artifacts --------------------------------------------------------------
+redact "$RAW_DIR/stdout.raw" "$BUNDLE/stdout.log"
+redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
+WANT_STREAM=0
+for a in "${AGY_ARGS[@]}"; do [ "$a" = "stream-json" ] && WANT_STREAM=1; done
+if [ "$WANT_STREAM" = "1" ]; then
+  redact "$RAW_DIR/stdout.raw" "$BUNDLE/stream.jsonl"
+else
+  echo "# stream-json not requested (--output-format stream-json absent); see stdout.log" >"$BUNDLE/stream.jsonl"
+fi
+redact "$RAW_DIR/subproc.log" "$BUNDLE/subprocesses.log"
+
+# fs diff (manifests + optional git status)
+: >"$BUNDLE/fs-diff.patch"
+i=0
+for d in "${STATE_SNAPSHOT_DIRS[@]}"; do
+  snapshot "$d" "$RAW_DIR/after-$i.txt"
+  {
+    echo "# state dir: $d"
+    diff -u --label "a/$d" --label "b/$d" "$RAW_DIR/before-$i.txt" "$RAW_DIR/after-$i.txt" || true
+  } >>"$BUNDLE/fs-diff.patch"
+  cp "$RAW_DIR/after-$i.txt" "$BUNDLE/state-snapshot/" 2>/dev/null || true
+  i=$((i + 1))
+done
+snapshot_hashed_swarm "$HOME/.gemini/antigravity-cli/brain" "$RAW_DIR/after-brain-swarm-sha256.txt"
+cp "$RAW_DIR/after-brain-swarm-sha256.txt" "$BUNDLE/state-snapshot/" 2>/dev/null || true
+{
+  echo "# brain swarm sha256 (content hashes under */.system_generated/swarm/; same-size edits visible)"
+  diff -u --label a/brain-swarm-sha256 --label b/brain-swarm-sha256 "$RAW_DIR/before-brain-swarm-sha256.txt" "$RAW_DIR/after-brain-swarm-sha256.txt" || true
+} >>"$BUNDLE/fs-diff.patch"
+git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-after.txt" 2>/dev/null || echo "# not a git workspace" >"$RAW_DIR/git-after.txt"
+{
+  echo "# git status (workspace)"
+  diff -u --label a/git-status --label b/git-status "$RAW_DIR/git-before.txt" "$RAW_DIR/git-after.txt" || true
+} >>"$BUNDLE/fs-diff.patch"
+
+# agent-traces: changed workspace files + briefing/handoff artifacts + transcripts
+mkdir -p "$BUNDLE/agent-traces"
+(cd "$WORKSPACE" && find . -type f -newer "$MARKER" \
+  ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' \
+  -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
+    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+  done)
+(cd "$WORKSPACE" && find . -type f \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \
+  ! -path './.git/*' ! -path './node_modules/*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
+    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+  done)
+GEM_CONV="$HOME/.gemini/antigravity-cli/conversations"
+GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
+if [ -d "$GEM_CONV" ]; then
+  mkdir -p "$BUNDLE/agent-traces/gemini-conversations"
+  # *.json added alongside the text types; *.db (conversation databases) up
+  # to the same -size -10M cap. DBs are copied byte-for-byte: text-mode
+  # redaction would corrupt the sqlite file (bundle stays local-only).
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M \
+    -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      base="$(basename "$f")"
+      case "$base" in
+      *.db) cp "$f" "$BUNDLE/agent-traces/gemini-conversations/$base" 2>/dev/null || true ;;
+      *) redact "$f" "$BUNDLE/agent-traces/gemini-conversations/$base" ;;
+      esac
+    done
+fi
+if [ -d "$GEM_BRAIN" ]; then
+  # *.json included under brain (covers .system_generated/swarm state:
+  # members.json, swarm.json, subagents/*.json, messages/*.json) subject to
+  # the same -size -10M cap as the other copied types.
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M \
+    -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      rel="gemini-brain/${f#"$GEM_BRAIN"/}"
+      mkdir -p "$BUNDLE/agent-traces/$(dirname "$rel")"
+      redact "$f" "$BUNDLE/agent-traces/$rel"
+    done
+fi
+# skipped-files.log: every file newer than the start marker under brain/ or
+# conversations/ that was NOT copied, with path + reason (size/filter), so
+# the bundle itself proves when the capture is incomplete. This file is
+# covered by MANIFEST.sha256 (written after it), unlike a silently
+# incomplete agent-traces/ whose MANIFEST would merely verify as all-OK.
+{
+  echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
+  echo "# scope: files newer than the start marker under brain/ and conversations/ that were not copied into agent-traces/"
+  echo "# format: <path><TAB><reason>  reason=size (exceeds the existing -size -10M copy cap) | filter (extension not in copy allowlist)"
+} >"$BUNDLE/skipped-files.log"
+SKIP_TMP="$RAW_DIR/skipped.tmp"
+: >"$SKIP_TMP"
+if [ -d "$GEM_BRAIN" ]; then
+  find "$GEM_BRAIN" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'brain/%s\tsize\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
+  done
+  find "$GEM_BRAIN" -type f -newer "$MARKER" -size -10M ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'brain/%s\tfilter\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
+  done
+fi
+if [ -d "$GEM_CONV" ]; then
+  find "$GEM_CONV" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'conversations/%s\tsize\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
+  done
+  find "$GEM_CONV" -type f -newer "$MARKER" -size -10M ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'conversations/%s\tfilter\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
+  done
+fi
+sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
+# Redact copied workspace traces in place (they may contain pasted tokens).
+# Binary conversation DBs are excluded: text redaction would corrupt them.
+find "$BUNDLE/agent-traces" -type f -size -10M ! -name '*.db' ! -name '*.sqlite' ! -name '*.sqlite3' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  redact "$f" "$RAW_DIR/tmp-copy"
+  cat "$RAW_DIR/tmp-copy" >"$f" 2>/dev/null || true
+done
+
+write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE"
+finish_manifest
+echo "bundle: $BUNDLE"
+echo "agy exit: $EXIT_CODE"
+exit "$EXIT_CODE"

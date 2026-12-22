@@ -13,8 +13,10 @@ code. Worker evidence: `.scratch/re-work/RE_FINDINGS.md` (Team A), `.scratch/spi
 ## 2. Command contract (`agy`, live CLI)
 
 19 top-level subcommands: `acp agent agents agentview changelog conversations help install login logout mcp mic-serve models plugin plugins remote-control server update usage`.
+
 - Modes: `--mode accept-edits|auto|plan`; effort `--effort none|low|medium|high|xhigh|max`; `--dangerously-skip-permissions`; `--sandbox`.
 - Headless: `-p/--print`, `--prompt-interactive`, `--input-format text|stream-json`, `--output-format text|json|stream-json`, `--json-schema`, `--print-timeout`.
+- Headless print semantics (live-observed): only the attached `--print='...'` form works. The separated `--print <prompt>` form fails exit 2, verbatim `Error: --print took "--output-format" as its prompt, so the intended prompt was left as an argument and ignored. Attach the prompt to the flag (--print='your prompt')...` — agy consumes the next token as the prompt and ignores the real prompt. In headless print mode the swarm board is local (`"board":"local"`): `There is no live board to open here, so don't point the user at one.`, and `post_message`, `read_board` and `swarm_wait` are `not available until your next turn`; a headless coordinator therefore falls back to a schedule timer (20s timer observed, `Timer cancelled early...`) instead of `swarm_wait`. Stream token accounting is in §8.
 - Serve: `--server/--no-server/--hub(--hub-port 0→4400)/--remote-control/--remote-agent`; `server {start,status,stop,restart,run}` (global flags before `server`).
 - `plugin {list --json, import, install, uninstall, enable, disable, validate --strict/--json, link}`; `plugin validate` accepts dir/plugin.json/.zip/https/github/marketplace.json.
 - `mcp {add --type stdio|http --env --header, remove, list, enable, disable}` (flags before name).
@@ -30,6 +32,7 @@ code. Worker evidence: `.scratch/re-work/RE_FINDINGS.md` (Team A), `.scratch/spi
 ## 4. Topologies (the product to port)
 
 ### 4.1 Native swarm (primary)
+
 - Coordinator tools: `swarm{status,models,add,model,kill,title,channel}`, `post_message`, `read_board`, `swarm_wait`.
 - Each worker = own conversation; shared board; brief = public `@name <brief>` post = worker's first message (owner scope, must-not-touch, context, done-test; refs by `#seq`, never copy-paste summaries across workers).
 - Wake rule: waiting worker wakes only on `@own-name|@prefix|@all`; `@name` is doorbell not CC; completion post `@coordinator [done] <summary>`.
@@ -38,6 +41,7 @@ code. Worker evidence: `.scratch/re-work/RE_FINDINGS.md` (Team A), `.scratch/spi
 - Binary corroboration: first-class `swarm/board` package (members, lifecycle, channels, JSON tags) — names only.
 
 ### 4.2 Dynamic workflow (scripted pipeline)
+
 - `run_workflow(Script|ScriptPath, Description[, Args, WaitMsBeforeAsync≤10000, Cwd])` background; primitives `log, phase, agent(prompt,schema,role,type_name,workspace,model), parallel (concurrent, one failure cancels), pipeline (sequential), tokens_used, with_budget(max_tokens|max_agents|max_seconds|timeout →
   BudgetExceeded), trajectory`; `call_tool` denial → `ToolError.denied=True`; no user prompts inside workflow.
 - **Required JSON Schema + `finish` gate**: no finish = workflow fails. `workspace∈{inherit,branch,share}`, `model∈{inherit,flash_lite,flash,pro}`.
@@ -50,7 +54,11 @@ Skill aliases: `inherit|flash_lite|flash|pro` (default `flash`). Binary picker b
 
 ## 6. Gates / permissions / modes
 
-CLI `--mode/--effort/--dangerously-skip-permissions/--sandbox`; automations start DISABLED, verified-prefix grants only, `command(*)` forbidden, snake_case keys, `restart_policy:"always"` for daemons; workflow denies unapproved tools silently (no prompt possible); swarm_board `allows_user_interactions:false`; binary `Gate.TryAcquire`/`FeatureFlag` vocabulary only (no flag-service name found).
+CLI `--mode/--effort/--dangerously-skip-permissions/--sandbox`; automations start DISABLED, verified-prefix grants only, snake_case keys, `restart_policy:"always"` for daemons; workflow denies unapproved tools silently (no prompt possible); swarm_board `allows_user_interactions:false`; binary `Gate.TryAcquire`/`FeatureFlag` vocabulary only (no flag-service name found).
+
+The `command(*)`-forbidden rule is scoped to automation (and sidecar `agent_permissions`) grants — verified prefixes only, `(never command(*))`. It does not describe the global CLI permissions surface: on this host `~/.gemini/antigravity-cli/settings.json` grants `permissions.allow: ['command(*)','execute_url(*)','mcp(*)','command(mkdir)']`, `ask: ['write_file(*)','replace_file_content(*)','multi_replace_file_content(*)']`, `allowNonWorkspaceAccess: true`. A port must not treat wildcard grants as impossible globally, nor apply the automation grant rules to user-level permissions (or vice versa).
+
+Hooks (split surfaces, live-observed): the builtin hooks doc supports exactly `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`. `~/.gemini/settings.json` registers `BeforeTool`, `BeforeAgent`, `AfterAgent`, `AfterTool` (plus a valid `SessionStart`) — events agy does not support, so those gates (an orca status command on Before/AfterAgent, tool reminders on BeforeTool) silently never fire under agy CLI: dead gates. `~/.gemini/config/hooks.json` (`orca-status`) instead uses the supported vocabulary (`PreInvocation`, `PostInvocation`, `Stop`, `PreToolUse`, `PostToolUse`). Two settings surfaces coexist with different vocabularies; a gate registered in the wrong surface/vocabulary does not exist at runtime.
 
 ## 7. Assets: plugins / skills / sidecars
 
@@ -62,7 +70,7 @@ CLI `--mode/--effort/--dangerously-skip-permissions/--sandbox`; automations star
 ## 8. Config / state / handoff formats
 
 - Brief/completion posts as §4.1. Narrator `view.json`: `version,as_of_seq,updated_at,headline,phase{label,index,total},attention[],workstreams[],milestones[],risks[],goal,running_summary,threads[1-6],reel{frames[2-24]}`; enums `state∈{queued,active,blocked,review,done,failed}`, `kind∈{decision,failure,review,stuck,quota,error,fyi}`, `severity∈{high,med,low}`; ids `^[a-z0-9-]{1,40}$`; <64KB. Coordinator plan `plan.json`: `{goal{title 4-8w,line ≤12w},tasks{member:task},threads[1-6]{id,title,goal,tasks}}` (cut by outcome).
-- Workflow: schema-valid `finish` required; budget counters `input/output/cache_read/total`.
+- Workflow: schema-valid `finish` required; budget counters `input/output/cache_read/total`. Live stream `result` usage is observed as `total_tokens = input_tokens + output_tokens` EXCLUDING `cache_read_tokens` (21146+156=21302 with cache_read 16554 separate; 72003+2892=74895 with cache_read 198080 separate) — this contradicts the builtin run-workflow SKILL.md definition (total includes cache_read); size token budgets from the live stream semantics, not the skill text.
 - Transport (observed skill text): `POST $ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<Method>` (env names only, values never read). Snapshots (750 conversations/4.41GB, server PID) are not contract.
 
 ## 9. OpenCode v2.6.6 runtime contract (spike-proven, zero mocks)
@@ -76,7 +84,7 @@ CLI `--mode/--effort/--dangerously-skip-permissions/--sandbox`; automations star
 
 ## 10. REA limits (honesty boundary)
 
-No deep provider bound → no decompile/xref/call-graph; `inspect_file_strings` refused (>32768 strings window); Rizin `/x jetski` exceeded 10MiB MCP budget; Go literal scan truncated at 0. All binary claims above are therefore bounded to identity/Go-build/hardening + string vocabulary. Topology/model/gate semantics rest on live CLI help + builtin skill bodies.
+No deep provider bound → no decompile/xref/call-graph (`binary_overview` → `provider_unavailable`). The Ghidra blocker is pinpointed: the Ghidra 12.2 install is present (installation/version/headless/decompiler checks ok) but `JAVA_HOME` in `mcpServers.rea.env` in `~/.gemini/settings.json` pointed at a stale flatpak jbr path (`runtime_missing …/jbr/bin/java: spawn … ENOENT`, java check ok=false) — fix that env path rather than assuming Ghidra is absent. Windowed `inspect_file_strings` works today when bounded by offset/length (offset 151358400, length 4096 returned a complete sha256-bound window, subject sha256 `93a2c733…`, containing `invalid --effort %q (valid: %s)`); Rizin `/x jetski` exceeded 10MiB MCP budget and the Go string-literals scan still truncates at 0 (`max_string_header_scan_bytes`). All binary claims above are therefore bounded to identity/Go-build/hardening + string vocabulary. Topology/model/gate semantics rest on live CLI help + builtin skill bodies.
 
 ## 11. Implications for greenfield rebuild (M2+)
 
