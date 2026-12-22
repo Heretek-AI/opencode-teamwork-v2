@@ -29,6 +29,54 @@ describe("lint hasEmptyCatch (#158/#170/#194)", () => {
     expect(hasEmptyCatch('p["catch"](() => {});')).toBe(true);
   });
 
+  test("flags pure-expression promise handlers (#450: return-null/constant family)", () => {
+    expect(hasEmptyCatch("p.catch(() => null);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => false);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => 0);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => 42);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => -1);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => x);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => x.y);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => undefined);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => ({}));")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => []);")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => ({ a: 1, b: x }));")).toBe(true);
+    expect(hasEmptyCatch("p.catch(() => [null, 2]);")).toBe(true);
+    expect(hasEmptyCatch('p.catch(() => "");')).toBe(true);
+    expect(hasEmptyCatch("p.catch(async () => null);")).toBe(true);
+    expect(hasEmptyCatch("p?.catch(() => null);")).toBe(true);
+    expect(hasEmptyCatch('p["catch"](() => null);')).toBe(true);
+  });
+
+  test("flags two-arg .then rejection swallows (#450), all spellings", () => {
+    expect(hasEmptyCatch("p.then(ok, () => {});")).toBe(true);
+    expect(hasEmptyCatch("p.then(ok, () => null);")).toBe(true);
+    expect(hasEmptyCatch("p.then(ok, () => undefined);")).toBe(true);
+    expect(hasEmptyCatch("p.then(ok, function () {});")).toBe(true);
+    expect(hasEmptyCatch('p["then"](ok, () => {});')).toBe(true);
+    expect(hasEmptyCatch("p?.then(ok, () => {});")).toBe(true);
+  });
+
+  test("does not flag legitimate documented promise handlers (#450)", () => {
+    // Resolution mapping is NOT a rejection handler (Promise.race tags).
+    expect(hasEmptyCatch("p.then(() => true);")).toBe(false);
+    expect(hasEmptyCatch("p.then(() => false);")).toBe(false);
+    expect(hasEmptyCatch("sleepMs(5).then(() => false);")).toBe(false);
+    // Named/identifier rejection handlers are not judged.
+    expect(hasEmptyCatch("p.then(ok, onError);")).toBe(false);
+    // Effectful handlers: calls, assignments, pushes.
+    expect(hasEmptyCatch("p.catch(() => recover());")).toBe(false);
+    expect(hasEmptyCatch("p.catch((e) => recover(e));")).toBe(false);
+    expect(hasEmptyCatch("p.catch((e) => { notes.push(e); });")).toBe(false);
+    expect(hasEmptyCatch("p.then(ok, (e) => { record(e); });")).toBe(false);
+    expect(hasEmptyCatch("p.catch(() => obj.method());")).toBe(false);
+    expect(hasEmptyCatch("p.catch(() => ({ value: compute() }));")).toBe(false);
+    // Block bodies with an explicit return are deliberate handlers
+    // (mirrors try/catch `catch { return 1; }`, never flagged).
+    expect(hasEmptyCatch("p.catch(() => { return fallback; });")).toBe(false);
+    expect(hasEmptyCatch("p.then(ok, () => { return null; });")).toBe(false);
+  });
+
   test("does not flag effectful catches", () => {
     expect(hasEmptyCatch("try { f(); } catch { return 1; }")).toBe(false);
     expect(hasEmptyCatch("try { f(); } catch (e) { throw e; }")).toBe(false);
