@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -16,8 +17,10 @@ import {
   appendBoardMessage,
   createRun,
   getMember,
+  listMembers,
   markMemberKilled,
   readBoard,
+  updateMember,
 } from "../../src/core/index.ts";
 
 // Isolate the XDG store in a temp dir BEFORE importing the plugin (core
@@ -46,15 +49,149 @@ interface Captured {
   namespaces: Array<{ name: string; description: string }>;
   permissionHandlers: Map<string, HookHandler>;
   beforeHandlers: HookHandler[];
+  host: HostControl;
 }
 
-function fakeContext(options?: { throwOnPermissionHook?: boolean }): Captured {
+/** Tier 3D1 fake host seam: recording `ctx.session`/`ctx.model` stand-ins. */
+interface HostControl {
+  calls: Array<{ api: "session" | "model"; method: string; arg: unknown }>;
+  sessions: Map<string, Record<string, unknown>>;
+  contexts: Map<string, unknown>;
+  removedSessions: Set<string>;
+  getBusy: Set<string>;
+  getThrow: Set<string>;
+  createThrowAgents: Set<string>;
+  promptThrowSessions: Set<string>;
+  interruptThrowSessions: Set<string>;
+  waitThrowSessions: Set<string>;
+  listResult: unknown;
+  defaultResult: unknown;
+}
+
+function newHostControl(): HostControl {
+  return {
+    calls: [],
+    sessions: new Map(),
+    contexts: new Map(),
+    removedSessions: new Set(),
+    getBusy: new Set(),
+    getThrow: new Set(),
+    createThrowAgents: new Set(),
+    promptThrowSessions: new Set(),
+    interruptThrowSessions: new Set(),
+    waitThrowSessions: new Set(),
+    listResult: {
+      data: [
+        { id: "group/muse-x", providerID: "magpie", variants: [{ id: "low" }, { id: "high" }] },
+        { id: "plain-1", providerID: "acme", variants: [] },
+      ],
+    },
+    defaultResult: { data: { id: "group/muse-x", providerID: "magpie" } },
+  };
+}
+
+let fakeSessionCounter = 0;
+
+function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
+  const argRecord = (arg: unknown): Record<string, unknown> =>
+    arg !== null && typeof arg === "object" && !Array.isArray(arg) ? (arg as Record<string, unknown>) : {};
+  const record = (method: string, arg: unknown): Record<string, unknown> => {
+    host.calls.push({ api: "session", method, arg });
+    return argRecord(arg);
+  };
+  return {
+    create: async (arg?: unknown) => {
+      const input = record("create", arg);
+      const agent = typeof input["agent"] === "string" ? input["agent"] : "";
+      if (host.createThrowAgents.has(agent)) throw new Error(`boom-create-${agent}`);
+      fakeSessionCounter += 1;
+      const id = `ses_3d1fake_${fakeSessionCounter}`;
+      host.sessions.set(id, { id, agent: input["agent"], model: input["model"], location: input["location"] });
+      return { id, agent: input["agent"], location: input["location"] };
+    },
+    prompt: async (arg?: unknown) => {
+      const input = record("prompt", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.promptThrowSessions.has(sessionID)) throw new Error("boom-prompt");
+      return { id: `msg_${sessionID}`, sessionID };
+    },
+    get: async (arg?: unknown) => {
+      const input = record("get", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.getThrow.has(sessionID)) throw new Error("boom-get");
+      const existing = host.sessions.get(sessionID);
+      const busy = host.getBusy.has(sessionID);
+      return {
+        id: sessionID,
+        agent: existing?.["agent"] ?? "worker",
+        model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
+        tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
+        outcome: busy ? undefined : "succeeded",
+        time: busy ? { busy: 12345 } : { idle: 12345 },
+      };
+    },
+    context: async (arg?: unknown) => {
+      const input = record("context", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.contexts.has(sessionID)) return host.contexts.get(sessionID);
+      return [{ role: "user", content: `context-${sessionID}` }];
+    },
+    interrupt: async (arg?: unknown) => {
+      const input = record("interrupt", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.interruptThrowSessions.has(sessionID)) throw new Error("boom-interrupt");
+      return { interrupted: true };
+    },
+    wait: async (arg?: unknown) => {
+      const input = record("wait", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      if (host.waitThrowSessions.has(sessionID)) throw new Error("boom-wait");
+      return {};
+    },
+    remove: async (arg?: unknown) => {
+      const input = record("remove", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      host.removedSessions.add(sessionID);
+      host.sessions.delete(sessionID);
+      return {};
+    },
+    switchModel: async (arg?: unknown) => {
+      const input = record("switchModel", arg);
+      const sessionID = String(input["sessionID"] ?? "");
+      const existing = host.sessions.get(sessionID);
+      if (existing !== undefined) existing["model"] = input["model"];
+      else host.sessions.set(sessionID, { id: sessionID, model: input["model"] });
+      return {};
+    },
+  };
+}
+
+function fakeModelApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
+  return {
+    list: async (arg?: unknown) => {
+      host.calls.push({ api: "model", method: "list", arg });
+      return host.listResult;
+    },
+    default: async (arg?: unknown) => {
+      host.calls.push({ api: "model", method: "default", arg });
+      return host.defaultResult;
+    },
+  };
+}
+
+function fakeContext(options?: {
+  throwOnPermissionHook?: boolean;
+  projectDir?: string;
+  withHostApi?: boolean;
+  hostControl?: HostControl;
+}): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
   const permissionHandlers = new Map<string, HookHandler>();
   const beforeHandlers: HookHandler[] = [];
+  const host = options?.hostControl ?? newHostControl();
   const ctx: PluginContext = {
-    location: { directory: projectDir },
+    location: { directory: options?.projectDir ?? projectDir },
     tool: {
       transform: (fn) =>
         fn({
@@ -71,8 +208,11 @@ function fakeContext(options?: { throwOnPermissionHook?: boolean }): Captured {
         permissionHandlers.set(name, handler);
       },
     },
+    ...(options?.withHostApi === true
+      ? { session: fakeSessionApi(host), model: fakeModelApi(host) }
+      : {}),
   };
-  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers };
+  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers, host };
 }
 
 function toolByName(tools: ToolDefinition[], name: string): ToolDefinition {
@@ -127,6 +267,13 @@ const EXPECTED_TOOLS = [
   "board_wait",
   "view_write",
   "plan_write",
+  "swarm_add",
+  "swarm_status",
+  "swarm_kill",
+  "swarm_model",
+  "swarm_models",
+  "swarm_title",
+  "swarm_channel",
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
@@ -136,7 +283,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(typeof plugin.setup).toBe("function");
   });
 
-  test("setup registers the teamwork namespace and all 8 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 15 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -153,6 +300,16 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(toolByName(tools, "plan_write").input.required).toEqual(["runId", "plan"]);
     expect(toolByName(tools, "run_create").input.required ?? []).toEqual([]);
     expect(toolByName(tools, "board_read").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "swarm_add").input.required).toEqual(["runId", "name", "brief"]);
+    expect(toolByName(tools, "swarm_status").input.required).toEqual(["runId"]);
+    expect(toolByName(tools, "swarm_kill").input.required).toEqual(["runId", "name"]);
+    expect(toolByName(tools, "swarm_model").input.required).toEqual(["runId", "model"]);
+    expect(toolByName(tools, "swarm_models").input.required ?? []).toEqual([]);
+    expect(toolByName(tools, "swarm_title").input.required).toEqual(["runId", "title"]);
+    expect(toolByName(tools, "swarm_channel").input.required).toEqual(["runId", "op"]);
+    const addProps = toolByName(tools, "swarm_add").input.properties;
+    expect(addProps["name"]?.pattern).toBeDefined();
+    expect(addProps["model"]?.required).toEqual(["id", "providerID"]);
   });
 
   test("ping execute replies pong, echoing an optional message", async () => {
@@ -699,7 +856,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 8 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 15 tools");
   });
 
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
@@ -1889,5 +2046,640 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
     expect(Date.now() - t0).toBeLessThan(1000);
     expect(denied).toContain("board_wait denied");
     expect(denied).toContain("narrator");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 3D1 (§3.4): swarm lifecycle tools over the guarded host seam.
+// Real core temp store + recording fake `ctx.session`/`ctx.model`.
+// These tests FAIL on the pre-3D1 plugin (no swarm_* tools registered) —
+// verified by stash-and-run against the pre-3D1 plugin source.
+// ---------------------------------------------------------------------------
+
+describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #244)", () => {
+  const coordCtx = { agent: "coordinator", sessionID: "ses_3d1_coord_root" };
+
+  function swarmSetup(options?: { projectDir?: string }): Captured {
+    const captured = fakeContext({
+      withHostApi: true,
+      ...(options?.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+    });
+    plugin.setup(captured.ctx);
+    return captured;
+  }
+
+  function hostCalls(captured: Captured, method: string): Array<Record<string, unknown>> {
+    return captured.host.calls
+      .filter((call) => call.api === "session" && call.method === method)
+      .map((call) => (call.arg ?? {}) as Record<string, unknown>);
+  }
+
+  function promptTextFor(captured: Captured, sessionID: string): string {
+    const found = hostCalls(captured, "prompt").find((arg) => arg["sessionID"] === sessionID);
+    return typeof found?.["text"] === "string" ? (found["text"] as string) : "";
+  }
+
+  async function addViaTool(
+    captured: Captured,
+    runId: string,
+    extra: Record<string, unknown>,
+    callCtx: Record<string, unknown> = coordCtx,
+  ): Promise<Array<Record<string, unknown>>> {
+    const parsed = parseJsonText(
+      await toolByName(captured.tools, "swarm_add").execute({ runId, ...extra }, callCtx),
+    ) as { members: Array<Record<string, unknown>> };
+    return parsed.members;
+  }
+
+  function makeGitProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), "teamwork-3d1-git-"));
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+    };
+    git(["init", "-q"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "Tier3D1"]);
+    writeFileSync(join(dir, "seed.txt"), "seed\n", "utf8");
+    git(["add", "seed.txt"]);
+    git(["commit", "-qm", "seed"]);
+    return dir;
+  }
+
+  test("host API absent: setup still registers all tools and swarm_add/swarm_models ERROR cleanly", async () => {
+    const captured = fakeContext();
+    plugin.setup(captured.ctx);
+    expect(captured.tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    const handle = createRun(projectDir, { goal: "tier3d1-host-absent" });
+    const addError = expectError(
+      await toolByName(captured.tools, "swarm_add").execute({
+        runId: handle.runId,
+        name: "alpha",
+        brief: "do alpha",
+      }),
+    );
+    expect(addError).toContain("host session API unavailable");
+    // Preflight fails before any member/board side effect.
+    expect(listMembers(handle.runDir)).toEqual([]);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+    const modelsError = expectError(await toolByName(captured.tools, "swarm_models").execute({}));
+    expect(modelsError).toContain("host model API unavailable");
+  });
+
+  test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-add" });
+    const members = await addViaTool(captured, handle.runId, {
+      name: "alpha",
+      brief: "do alpha work",
+      model: { id: "m1", providerID: "p1", variant: "high" },
+    });
+    expect(members).toHaveLength(1);
+    const member = members[0] as Record<string, unknown>;
+    const sessionID = String(member["sessionID"] ?? "");
+    expect(sessionID).toMatch(/^ses_3d1fake_/);
+    expect(member["createdSeq"]).toBe(1);
+
+    const record = getMember(handle.runDir, "alpha");
+    expect(record.sessionID).toBe(sessionID);
+    expect(record.agent).toBe("worker");
+    expect(record.parentMember).toBe("coordinator");
+    expect(record.model).toEqual({ id: "m1", providerID: "p1", variant: "high" });
+    expect(record.workspace.mode).toBe("inherit");
+    expect(member["workspace"]).toBe(record.workspace.path);
+    expect(member["workspaceMode"]).toBe("inherit");
+
+    const board = readBoard(handle.runDir, 0);
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@alpha do alpha work" });
+    expect(board[0]?.mentions).toContain("alpha");
+
+    const creates = hostCalls(captured, "create");
+    expect(creates).toHaveLength(1);
+    expect(creates[0]).toMatchObject({
+      agent: "worker",
+      model: { id: "m1", providerID: "p1", variant: "high" },
+      location: { directory: record.workspace.path },
+    });
+    expect(promptTextFor(captured, sessionID)).toBe("do alpha work");
+    const methods = captured.host.calls.filter((c) => c.api === "session").map((c) => c.method);
+    expect(methods.indexOf("create")).toBeLessThan(methods.indexOf("prompt"));
+  });
+
+  test("swarm_add fan-out: n=3 names name-1..3 with three bound sessions and briefs", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fanout" });
+    const members = await addViaTool(captured, handle.runId, { name: "parser", brief: "parse it", n: 3 });
+    expect(members.map((m) => m["name"])).toEqual(["parser-1", "parser-2", "parser-3"]);
+    expect(members.map((m) => m["createdSeq"])).toEqual([1, 2, 3]);
+    expect(new Set(members.map((m) => m["sessionID"])).size).toBe(3);
+    const board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => m.text)).toEqual(["@parser-1 parse it", "@parser-2 parse it", "@parser-3 parse it"]);
+    expect(hostCalls(captured, "create")).toHaveLength(3);
+    // tasks alias agrees with n; a mismatched pair is refused before creation.
+    const mismatch = expectError(
+      await toolByName(captured.tools, "swarm_add").execute({
+        runId: handle.runId,
+        name: "other",
+        brief: "x",
+        tasks: 2,
+        n: 3,
+      }, coordCtx),
+    );
+    expect(mismatch).toContain("must agree");
+    expect(() => getMember(handle.runDir, "other-1")).toThrow();
+  });
+
+  test("swarm_add resume: session.create failure leaves an unbound record; retry resumes without duplicating the brief", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-resume-create" });
+    captured.host.createThrowAgents.add("worker");
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "alpha", brief: "resume me" },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("session.create step failed");
+    expect(failed).toContain("unbound record remains");
+    expect(getMember(handle.runDir, "alpha").sessionID).toBeNull();
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    captured.host.createThrowAgents.delete("worker");
+    const members = await addViaTool(captured, handle.runId, { name: "alpha", brief: "resume me" });
+    expect(members[0]?.["createdSeq"]).toBe(1);
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(String(members[0]?.["sessionID"] ?? ""));
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+  });
+
+  test("swarm_add resume: workspace failure leaves an unbound record; retry with inherit resumes", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-resume-ws" });
+    // projectDir is not a git repo, so a share workspace must fail closed.
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "beta", brief: "needs a repo", workspace: { mode: "share" } },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("workspace step failed");
+    expect(getMember(handle.runDir, "beta").sessionID).toBeNull();
+
+    await addViaTool(captured, handle.runId, { name: "beta", brief: "needs a repo" });
+    expect(getMember(handle.runDir, "beta").sessionID).not.toBeNull();
+    expect(getMember(handle.runDir, "beta").workspace.mode).toBe("inherit");
+  });
+
+  test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });
+    const sessionsBefore = captured.host.sessions.size;
+    // The fake create assigns the next id; pre-arm its prefix by throwing
+    // for every prompt via a wildcard session id is impractical, so arm by
+    // predicting the monotonic id the fake will issue next.
+    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
+    captured.host.promptThrowSessions.add(predicted);
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "gamma", brief: "prompt me" },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("prompt step failed");
+    expect(failed).toContain("session");
+    expect(failed).toContain(predicted);
+    expect(captured.host.sessions.size).toBe(sessionsBefore + 1);
+    expect(getMember(handle.runDir, "gamma").sessionID).toBe(predicted);
+    void sessionsBefore;
+  });
+
+  test("swarm_add fork: context tail (last 20) is injected before the brief; unresolvable fork creates nothing", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-fork" });
+    const [source] = await addViaTool(captured, handle.runId, { name: "source", brief: "original work" });
+    const sourceSessionID = String(source?.["sessionID"] ?? "");
+    const messages: Array<Record<string, unknown>> = Array.from({ length: 25 }, (_, i) => ({
+      role: "user",
+      content: `fork-msg-${i}`,
+    }));
+    messages[24] = { role: "assistant", payload: { text: "fork-msg-24" } };
+    captured.host.contexts.set(sourceSessionID, messages);
+
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "child",
+      brief: "continue from fork",
+      fork: { fromMember: "source" },
+    });
+    const childPrompt = promptTextFor(captured, String(child?.["sessionID"] ?? ""));
+    expect(childPrompt).toContain("--- forked context");
+    expect(childPrompt).toContain("fork-msg-24");
+    expect(childPrompt).toContain("fork-msg-5");
+    expect(childPrompt).not.toContain("fork-msg-4\n");
+    expect(childPrompt).not.toContain("fork-msg-0");
+    expect(childPrompt.endsWith("continue from fork")).toBe(true);
+
+    const createsBefore = hostCalls(captured, "create").length;
+    const failed = expectError(
+      await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "orphan", brief: "never created", fork: { fromMember: "nosuch" } },
+        coordCtx,
+      ),
+    );
+    expect(failed).toContain("fork source");
+    expect(() => getMember(handle.runDir, "orphan")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
+  test("swarm_status derives working/waiting/stopped/killed and degrades per-member on get failure", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-status" });
+    addMember(handle.runDir, {
+      name: "busyone",
+      sessionID: "ses_status_busy",
+      agent: "worker",
+      channels: ["main"],
+      model: { id: "declared-1", providerID: "p1" },
+    });
+    addMember(handle.runDir, { name: "idleone", sessionID: "ses_status_idle", agent: "worker" });
+    addMember(handle.runDir, { name: "stoppedone" });
+    updateMember(handle.runDir, "stoppedone", { state: "stopped", parkedSinceSeq: 7 });
+    addMember(handle.runDir, { name: "killedone", sessionID: "ses_status_killed", agent: "worker" });
+    markMemberKilled(handle.runDir, "killedone");
+    addMember(handle.runDir, { name: "brokenone", sessionID: "ses_status_broken", agent: "worker" });
+    captured.host.getBusy.add("ses_status_busy");
+    captured.host.getThrow.add("ses_status_broken");
+
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const lines = text.split("\n");
+    expect(lines[0]).toContain(`runId=${handle.runId}`);
+    expect(lines[0]).toContain("members=5");
+    expect(lines[0]).toContain("bound=4");
+    expect(lines[0]).toContain("killed=1");
+    const byName = new Map(lines.slice(1).map((line) => [line.split(" ")[0], line] as const));
+    expect(byName.get("busyone")).toContain("state=working");
+    expect(byName.get("busyone")).toContain("model=declared-1");
+    expect(byName.get("busyone")).toContain("channels=main");
+    expect(byName.get("busyone")).toContain("tokens=17");
+    expect(byName.get("idleone")).toContain("state=waiting");
+    expect(byName.get("idleone")).toContain("tokens=17");
+    expect(byName.get("stoppedone")).toContain("state=stopped");
+    expect(byName.get("stoppedone")).toContain("session=unbound");
+    expect(byName.get("stoppedone")).toContain("tokens=unknown");
+    expect(byName.get("stoppedone")).toContain("parkedSinceSeq=7");
+    expect(byName.get("killedone")).toContain("state=killed");
+    expect(byName.get("brokenone")).toContain("state=waiting");
+    expect(byName.get("brokenone")).toContain("tokens=unknown");
+
+    // Host API absent entirely: status still renders with registry states.
+    const noHost = fakeContext();
+    plugin.setup(noHost.ctx);
+    const degraded = resultText(
+      await toolByName(noHost.tools, "swarm_status").execute({ runId: handle.runId }),
+    );
+    expect(degraded.split("\n")[0]).toContain("members=5");
+    const degradedBusy = degraded.split("\n").find((line) => line.startsWith("busyone "));
+    expect(degradedBusy).toContain("state=waiting");
+    expect(degradedBusy).toContain("tokens=unknown");
+  });
+
+  test("swarm_kill land guard refuses unlanded commits, force overrides, and the protocol order settles", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "tier3d1-kill-land" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "make a change", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      writeFileSync(join(wsPath, "work.txt"), "work\n", "utf8");
+      const git = (args: string[]): void => {
+        const result = spawnSync("git", args, { cwd: wsPath, encoding: "utf8" });
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+      };
+      git(["add", "work.txt"]);
+      git(["commit", "-qm", "author work"]);
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toContain("unlanded commits");
+      expect(refused).toContain("force:true");
+      expect(getMember(handle.runDir, "author").state).not.toBe("killed");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const callMark = captured.host.calls.length;
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "author", force: true }, coordCtx)) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["interrupted"]).toBe(true);
+      expect(killed["workspaceRemoved"]).toBe(true);
+      expect(getMember(handle.runDir, "author").state).toBe("killed");
+      expect(existsSync(wsPath)).toBe(false);
+      const sessionMethods = captured.host.calls
+        .slice(callMark)
+        .filter((c) => c.api === "session")
+        .map((c) => c.method);
+      const interruptAt = sessionMethods.indexOf("interrupt");
+      const waitAt = sessionMethods.indexOf("wait");
+      const removeAt = sessionMethods.indexOf("remove");
+      expect(interruptAt).toBeGreaterThanOrEqual(0);
+      expect(waitAt).toBeGreaterThan(interruptAt);
+      expect(removeAt).toBeGreaterThan(waitAt);
+      const board = readBoard(handle.runDir, 0);
+      expect(board.some((m) => m.text.includes("[killed] author"))).toBe(true);
+
+      // Idempotent re-kill: already-killed success, no ERROR.
+      const again = parseJsonText(await kill({ runId: handle.runId, name: "author" }, coordCtx)) as Record<string, unknown>;
+      expect(again["outcome"]).toBe("killed");
+      expect(again["alreadyKilled"]).toBe(true);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm_kill already-killed resume: leftover workspace is removed on the repeat kill", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "tier3d1-kill-resume" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "brief", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // Simulate a crash after markMemberKilled but before workspace removal.
+      markMemberKilled(handle.runDir, "author");
+      const again = parseJsonText(
+        await toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "author" }, coordCtx),
+      ) as Record<string, unknown>;
+      expect(again["alreadyKilled"]).toBe(true);
+      expect(again["workspaceRemoved"]).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm_kill authority: coordinator any, parent member its own helpers, strangers refused", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-kill-auth" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const [helper1] = await addViaTool(
+      captured,
+      handle.runId,
+      { name: "helper1", brief: "helper one" },
+      { agent: "worker", sessionID: alphaSession },
+    );
+    expect(getMember(handle.runDir, "helper1").parentMember).toBe("alpha");
+    expect(String(helper1?.["sessionID"] ?? "")).not.toBe("");
+
+    const kill = toolByName(captured.tools, "swarm_kill").execute;
+    // Stranger member (beta did not add alpha) and unbound general are refused.
+    const stranger = expectError(
+      await kill({ runId: handle.runId, name: "alpha" }, { agent: "worker", sessionID: betaSession }),
+    );
+    expect(stranger).toContain("swarm_kill denied");
+    expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+    expectError(await kill({ runId: handle.runId, name: "alpha" }, { agent: "general", sessionID: "ses_unbound_3d1" }));
+    expectError(await kill({ runId: handle.runId, name: "nosuchmember" }, coordCtx));
+
+    // Parent (alpha) kills its own helper; coordinator kills alpha.
+    const helperKilled = parseJsonText(
+      await kill({ runId: handle.runId, name: "helper1" }, { agent: "worker", sessionID: alphaSession }),
+    ) as Record<string, unknown>;
+    expect(helperKilled["outcome"]).toBe("killed");
+    const alphaKilled = parseJsonText(await kill({ runId: handle.runId, name: "alpha" }, coordCtx)) as Record<string, unknown>;
+    expect(alphaKilled["outcome"]).toBe("killed");
+    expect(alphaKilled["interrupted"]).toBe(true);
+  });
+
+  test("swarm_model: busy refusal, switch keeps the session, unbound registry-only, coordinator self-switch", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-model" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+
+    captured.host.getBusy.add(alphaSession);
+    const busy = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" } },
+        coordCtx,
+      ),
+    );
+    expect(busy).toContain("is busy; wait for it to stop");
+    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+
+    captured.host.getBusy.delete(alphaSession);
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2", variant: "low" } }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("alpha");
+    expect(switched["sessionID"]).toBe(alphaSession);
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(alphaSession);
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
+    const switchCalls = hostCalls(captured, "switchModel");
+    expect(switchCalls.at(-1)).toMatchObject({ sessionID: alphaSession, model: { id: "m2", providerID: "p2", variant: "low" } });
+
+    // Member self-switch without a name targets the caller-bound member.
+    const selfViaMember = parseJsonText(
+      await modelTool(
+        { runId: handle.runId, model: { id: "m3", providerID: "p3" } },
+        { agent: "worker", sessionID: alphaSession },
+      ),
+    ) as Record<string, unknown>;
+    expect(selfViaMember["switched"]).toBe("alpha");
+
+    // Unbound member: registry-only, no switchModel call.
+    addMember(handle.runDir, { name: "gamma" });
+    const switchCountBefore = hostCalls(captured, "switchModel").length;
+    const unbound = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "gamma", model: { id: "m4", providerID: "p4" } }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(unbound["sessionID"]).toBeNull();
+    expect(getMember(handle.runDir, "gamma").model).toEqual({ id: "m4", providerID: "p4" });
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchCountBefore);
+
+    // Coordinator self-switch: no name, no registry side effect.
+    const self = parseJsonText(
+      await modelTool(
+        { runId: handle.runId, model: { id: "m5", providerID: "p5" } },
+        { agent: "coordinator", sessionID: "ses_3d1_coord_self" },
+      ),
+    ) as Record<string, unknown>;
+    expect(self).toMatchObject({ switched: "coordinator-self", model: { id: "m5", providerID: "p5" } });
+    expect(hostCalls(captured, "switchModel").at(-1)).toMatchObject({
+      sessionID: "ses_3d1_coord_self",
+      model: { id: "m5", providerID: "p5" },
+    });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m3", providerID: "p3" });
+
+    expectError(await modelTool({ runId: handle.runId, name: "alpha", model: { id: 7, providerID: "p" } }, coordCtx));
+    expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
+  });
+
+  test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
+    const captured = swarmSetup();
+    const models = toolByName(captured.tools, "swarm_models").execute;
+    const text = resultText(await models({}));
+    const lines = text.split("\n");
+    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown quota_resets=unknown");
+    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown quota_resets=unknown");
+    expect(lines.at(-1)).toBe("default: magpie/group/muse-x");
+
+    captured.host.listResult = [
+      { id: "bare-1", providerID: "bareprov", variants: ["v1"] },
+    ];
+    captured.host.defaultResult = { id: "bare-1", providerID: "bareprov" };
+    const bare = resultText(await models({})).split("\n");
+    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown quota_resets=unknown");
+    expect(bare.at(-1)).toBe("default: bareprov/bare-1");
+    expectError(await models({ bogus: 1 }));
+  });
+
+  test("swarm_title is coordinator-only and posts the [title] board message", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-title" });
+    const title = toolByName(captured.tools, "swarm_title").execute;
+    const denied = expectError(
+      await title({ runId: handle.runId, title: "Sneaky" }, { agent: "worker", sessionID: "ses_title_worker" }),
+    );
+    expect(denied).toContain("swarm_title denied");
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    const ok = parseJsonText(await title({ runId: handle.runId, title: "Hello Run" }, coordCtx)) as Record<string, unknown>;
+    expect(ok["seq"]).toBe(1);
+    const board = readBoard(handle.runDir, 0);
+    expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("swarm_channel: coordinator ops, member self-only subscribe, list with archived flags", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-channels" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    addMember(handle.runDir, { name: "beta" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    const alphaCtx = { agent: "worker", sessionID: alphaSession };
+
+    const created = parseJsonText(
+      await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops topic" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(created["channel"]).toBe("ops");
+
+    const subscribed = parseJsonText(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(subscribed["member"]).toBe("alpha");
+    expect(getMember(handle.runDir, "alpha").channels).toContain("ops");
+
+    // Member may create neither channels nor subscribe anyone else.
+    expectError(await channel({ runId: handle.runId, op: "create", name: "dev" }, alphaCtx));
+    expectError(await channel({ runId: handle.runId, op: "archive", name: "ops" }, alphaCtx));
+    const wrongMember = expectError(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "beta" }, alphaCtx),
+    );
+    expect(wrongMember).toContain("only itself");
+
+    // Member self-subscribe with member omitted resolves to the caller.
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "dev" }, coordCtx));
+    await channel({ runId: handle.runId, op: "subscribe", name: "dev" }, alphaCtx);
+    expect(getMember(handle.runDir, "alpha").channels).toContain("dev");
+
+    const unsubscribed = parseJsonText(
+      await channel({ runId: handle.runId, op: "unsubscribe", name: "ops", member: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(unsubscribed["op"]).toBe("unsubscribe");
+    expect(getMember(handle.runDir, "alpha").channels).not.toContain("ops");
+
+    await channel({ runId: handle.runId, op: "archive", name: "ops" }, coordCtx);
+    const listed = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<Record<string, unknown>>;
+    };
+    const ops = listed.channels.find((c) => c["name"] === "ops");
+    expect(ops).toMatchObject({ topic: "ops topic", creator: "coordinator", archived: true });
+    expect(listed.channels.some((c) => c["name"] === "main")).toBe(true);
+    // Archived channels refuse new subscriptions (core rule surfaces as ERROR).
+    expectError(await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "bogus", name: "ops" }, coordCtx));
+  });
+
+  test("bound member sessions are denied spawn in BOTH handlers regardless of agent name (#243-residual)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-bound-spawn" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const boundSession = String(alpha?.["sessionID"] ?? "");
+
+    const permissionHandler = captured.permissionHandlers.get("evaluate");
+    const beforeHandler = captured.beforeHandlers[0];
+    if (permissionHandler === undefined || beforeHandler === undefined) {
+      throw new Error("hook handlers not registered");
+    }
+    const permBound: Record<string, unknown> = { agent: "general", action: "subagent", sessionID: boundSession, effect: "allow" };
+    permissionHandler(permBound);
+    expect(permBound["effect"]).toBe("deny");
+    const permFree: Record<string, unknown> = { agent: "general", action: "subagent", sessionID: "ses_unbound_3d1_spawn", effect: "allow" };
+    permissionHandler(permFree);
+    expect(permFree["effect"]).toBe("allow");
+
+    const beforeBound: Record<string, unknown> = { tool: "task", agent: "general", sessionID: boundSession, effect: "allow" };
+    beforeHandler(beforeBound);
+    expect(beforeBound["effect"]).toBe("deny");
+    const beforeFree: Record<string, unknown> = { tool: "task", agent: "general", sessionID: "ses_unbound_3d1_spawn", effect: "allow" };
+    beforeHandler(beforeFree);
+    expect(beforeFree["effect"]).toBe("allow");
+    // Missing sessionID: role-token rule only (general stays allowed).
+    const noSession: Record<string, unknown> = { tool: "task", agent: "general", effect: "allow" };
+    beforeHandler(noSession);
+    expect(noSession["effect"]).toBe("allow");
+
+    // First-touch binding (3C) also registers: a general-agent session
+    // that binds via board_post is denied spawn afterwards.
+    addMember(handle.runDir, { name: "touchy" });
+    const posted = parseJsonText(
+      await toolByName(captured.tools, "board_post").execute(
+        { runId: handle.runId, from: "touchy", text: "@coordinator [done] touched" },
+        { agent: "general", sessionID: "ses_touchy_3d1" },
+      ),
+    ) as Record<string, unknown>;
+    expect(typeof posted["seq"]).toBe("number");
+    const touchSpawn: Record<string, unknown> = { tool: "subagent", agent: "general", sessionID: "ses_touchy_3d1", effect: "allow" };
+    beforeHandler(touchSpawn);
+    expect(touchSpawn["effect"]).toBe("deny");
+    const touchPerm: Record<string, unknown> = { agent: "build", action: "spawn", sessionID: "ses_touchy_3d1", effect: "allow" };
+    permissionHandler(touchPerm);
+    expect(touchPerm["effect"]).toBe("deny");
+  });
+
+  test("swarm validation: bad names, counts, models, and force values ERROR without side effects", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-validation" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    expectError(await add({ runId: handle.runId, name: "Bad_Name", brief: "x" }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "coordinator", brief: "x" }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", n: 17 }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", n: 0 }, coordCtx));
+    expectError(
+      await add({ runId: handle.runId, name: "alpha", brief: "x", model: { id: "m", providerID: "p", extra: 1 } }, coordCtx),
+    );
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", channels: ["Bad Channel"] }, coordCtx));
+    expectError(await add({ runId: handle.runId, name: "alpha", brief: "x", bogus: true }, coordCtx));
+    expect(listMembers(handle.runDir)).toEqual([]);
+
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    void alpha;
+    expectError(
+      await toolByName(captured.tools, "swarm_kill").execute(
+        { runId: handle.runId, name: "alpha", force: "yes" },
+        coordCtx,
+      ),
+    );
+    expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
   });
 });
