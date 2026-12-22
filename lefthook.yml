@@ -15,12 +15,16 @@
 #     code-quality and dead-code-and-deps callers are ADVISORY
 #     (`blocking: false`), so their findings do not fail merges unless a
 #     repo variable ratchets them. Lefthook-only checks (gitleaks, typos,
-#     rumdl, agnix, actionlint, zizmor, shellcheck fallback) have no
+#     rumdl, agnix, actionlint, zizmor, shellcheck) have no
 #     equivalent step in this repo's workflows — skipping them locally via
 #     LEFTHOOK_STRICT=0 / AGNIX_BLOCKING=0 is not caught by any dedicated
 #     CI anti-bypass step.
 #   * An installed tool that fails always fails the job, except the checks explicitly
 #     documented below as advisory (fallow-health, fallow-dead-code and qlty-check on pre-push).
+#     Documented fail-closed exception (#282): qlty-check is a permanent no-op
+#     while this repo has no .qlty/qlty.toml — it prints WARN and exits 0 even
+#     under LEFTHOOK_STRICT (run `qlty init` to activate it). No other job is
+#     exempt: in particular shellcheck missing now fails closed like the rest.
 #     fallow-dead-code stays advisory unless FALLOW_BLOCKING=1 ratchets it to a hard gate.
 #     The agent-config-agnix job is blocking by default; AGNIX_BLOCKING=0 is an
 #     explicit local opt-out that really skips it (WARN only).
@@ -141,8 +145,11 @@ pre-commit:
         if command -v shellcheck >/dev/null 2>&1; then
           shellcheck {staged_files}
         else
-          # `bash -n file1 file2` only parses the first file, so loop over all staged files.
+          # Fail closed like every other required tool (#282): the bash -n
+          # syntax-only fallback runs only under explicit LEFTHOOK_STRICT=0.
           echo "WARN: shellcheck not installed; falling back to bash -n (syntax only)."
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates)." >&2; exit 1; fi
+          # `bash -n file1 file2` only parses the first file, so loop over all staged files.
           for f in {staged_files}; do
             bash -n "$f" || exit 1
           done
@@ -221,8 +228,12 @@ pre-push:
           if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates)." >&2; exit 1; fi
           exit 0
         fi
+        # Documented fail-closed exception (#282, header): no .qlty/qlty.toml
+        # in this repo, so this is a permanent no-op until `qlty init` lands a
+        # config. WARN+exit 0 here is the documented advisory behaviour, not
+        # a silent skip of an installed-and-configured gate.
         if [ ! -f .qlty/qlty.toml ]; then
-          echo "WARN: .qlty/qlty.toml not found; skipping Qlty check (run qlty init)."
+          echo "WARN: .qlty/qlty.toml not found; skipping Qlty check (documented exception, #282; run qlty init)."
           exit 0
         fi
         qlty check --no-progress || echo "WARN: qlty reported lint findings (advisory)."
