@@ -107,6 +107,15 @@ let bundlePath: string;
 /** Shipped CLI entry (package.json `bin`), executed for deterministic run pre-creation. */
 const distCliPath = join(repoRoot, "dist", "cli", "index.js");
 
+/**
+ * The five shipped agent files, copied BY NAME like every shipped install
+ * path (agents/README.md: "copy them by name, never a `*.md` glob: this
+ * `README.md` … registers a bogus agent"). #411/#441: the old glob copy
+ * installed that bogus README primary into every e2e project, diverging
+ * from shipped installs and masking install-shape breakage.
+ */
+const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md"];
+
 function makeProject(bundle: string): Project {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-e2e-")));
   const xdg = join(dir, "xdg");
@@ -118,10 +127,8 @@ function makeProject(bundle: string): Project {
     join(dir, "opencode.json"),
     `${JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }, null, 2)}\n`,
   );
-  for (const file of readdirSync(join(repoRoot, "agents"))) {
-    if (file.endsWith(".md")) {
-      copyFileSync(join(repoRoot, "agents", file), join(dir, ".opencode/agents", file));
-    }
+  for (const file of SHIPPED_AGENT_FILES) {
+    copyFileSync(join(repoRoot, "agents", file), join(dir, ".opencode/agents", file));
   }
   const init = spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
   if (init.status !== 0) throw new Error(`git init failed in ${dir}: ${init.stderr}`);
@@ -269,9 +276,14 @@ async function exportSession(project: Project, sessionID: string): Promise<ProcR
 
 describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   test(
-    "host parses agents/*.md via `opencode debug agents`",
+    "host parses the five shipped agents (by-name install) via `opencode debug agents`",
     async () => {
       const project = makeProject(bundlePath);
+      // #411/#441 harness fidelity: the installed agents dir is EXACTLY the
+      // five shipped files — no README.md (the glob-copy bogus agent).
+      expect(readdirSync(join(project.dir, ".opencode/agents")).sort()).toEqual(
+        [...SHIPPED_AGENT_FILES].sort(),
+      );
       const result = await runProcess("opencode", ["debug", "agents"], {
         cwd: project.dir,
         env: { ...process.env },
@@ -281,11 +293,23 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(result.exitCode).toBe(0);
       const agents = JSON.parse(result.stdout) as Array<Record<string, unknown>>;
       const byId = new Map(agents.map((a) => [String(a["id"]), a]));
-      for (const id of ["coordinator", "narrator", "monitor", "verifier", "worker"]) {
+      // #441: a glob-installed README.md registers a bogus allow-all primary
+      // agent; shipped installs never have it, so its absence is asserted.
+      expect(byId.has("README"), "debug agents must not contain the bogus README agent").toBe(false);
+      // #368: ALL FIVE shipped modes are pinned (coordinator=primary, the
+      // other four=subagent) — sabotaging any one agent's mode (e.g.
+      // narrator→primary) now fails here instead of staying green.
+      const expectedModes: Record<string, string> = {
+        coordinator: "primary",
+        narrator: "subagent",
+        monitor: "subagent",
+        verifier: "subagent",
+        worker: "subagent",
+      };
+      for (const [id, mode] of Object.entries(expectedModes)) {
         expect(byId.has(id), `debug agents missing ${id}`).toBe(true);
+        expect(byId.get(id)?.["mode"], `agent ${id} mode`).toBe(mode);
       }
-      expect(byId.get("coordinator")?.["mode"]).toBe("primary");
-      expect(byId.get("worker")?.["mode"]).toBe("subagent");
 
       // #407 host leg: `debug agents` runs plugin setup() on the real
       // host, and the plugin's loudSignal reaches stderr under
