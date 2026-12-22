@@ -58,6 +58,7 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fsyncSync,
   fstatSync,
   ftruncateSync,
   linkSync,
@@ -71,7 +72,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -870,13 +870,63 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
 }
 
+/**
+ * fsync a directory so a rename inside it is power-loss durable (#304):
+ * without this the rename itself can vanish on OS crash even though the
+ * renamed file's bytes were synced. Fails closed (`io`) when the sync
+ * cannot be proven — durability is part of the write contract.
+ */
+function fsyncDirectorySync(dirPath: string): void {
+  let fd: number;
+  try {
+    fd = openSync(dirPath, fsConstants.O_RDONLY);
+  } catch (error) {
+    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function writeTextAtomic(filePath: string, content: string): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let tmpFd: number | undefined;
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: FILE_MODE });
-    chmodSync(tmpPath, FILE_MODE);
+    tmpFd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      FILE_MODE,
+    );
+    writeAllSync(tmpFd, Buffer.from(content, "utf8"));
+    fchmodSync(tmpFd, FILE_MODE);
+    // #304: the tmp file's bytes must be durable BEFORE the rename
+    // publishes them — tmp+rename alone is only process-crash atomic.
+    fsyncSync(tmpFd);
+    closeSync(tmpFd);
+    tmpFd = undefined;
   } catch (error) {
+    if (tmpFd !== undefined) {
+      try {
+        closeSync(tmpFd);
+      } catch (closeError) {
+        // Best-effort fd cleanup: the write error below stays authoritative,
+        // but a failed close is reported alongside it, never swallowed.
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch (cleanupError) {
+          fail(
+            "io",
+            `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}; cleanup failed: ${errorMessage(cleanupError)}`,
+          );
+        }
+        fail("io", `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}`);
+      }
+    }
     try {
       rmSync(tmpPath, { force: true });
     } catch (cleanupError) {
@@ -916,6 +966,10 @@ function writeTextAtomic(filePath: string, content: string): void {
     }
     fail("io", `cannot rename ${tmpPath} to ${filePath}: ${errorMessage(error)}`);
   }
+  // #304: sync the directory so the rename itself survives a power loss.
+  // (If this fails the file is already published; the io error still
+  // surfaces rather than claiming a durability the write cannot prove.)
+  fsyncDirectorySync(dirname(filePath));
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
@@ -2182,7 +2236,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       );
       try {
         fchmodSync(fd, FILE_MODE);
-        writeFileSync(fd, token);
+        writeAllSync(fd, Buffer.from(token, "utf8"));
+        // #304: a power loss must not leave an empty lock token behind a
+        // supposedly-held lock; sync the token before publishing it.
+        fsyncSync(fd);
       } catch (writeError) {
         closeSync(fd);
         rmSync(lockPath, { force: true });
@@ -2311,6 +2368,9 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   if (fd === undefined || originalSize === undefined) return false;
   try {
     ftruncateSync(fd, originalSize);
+    // #304: the truncation itself must be durable, or a power loss can
+    // resurrect the rolled-back partial append.
+    fsyncSync(fd);
     return true;
   } catch {
     // Best-effort rollback failed; the io error reported by the caller
@@ -2521,6 +2581,11 @@ function appendMessageToBoard(
     }
     const prefix = tail.needsSeparator ? "\n" : "";
     writeAllSync(fd, Buffer.from(`${prefix}${JSON.stringify(message)}\n`, "utf8"));
+    // #304: an acknowledged post (its seq may already be observed by
+    // readers) must be durable before the lock releases — otherwise a
+    // power loss loses it and the torn-tail heal reuses its seq for a
+    // different message.
+    fsyncSync(fd);
   } catch (error) {
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).

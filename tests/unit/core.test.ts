@@ -1583,6 +1583,28 @@ describe("writeView/writePlan: lock, monotonicity, CAS (#305)", () => {
   }, 30_000);
 });
 
+describe("power-loss durability: fsync on atomic writes and board appends (#304)", () => {
+  // The #304 defect is a proven ABSENCE (grep fsyncSync|fdatasyncSync src/ = 0
+  // hits at filing): tmp+rename alone is process-crash-atomic but a power
+  // loss can lose the rename, revert content, or lose acknowledged board
+  // posts. Power loss cannot be simulated on this host, so — like the
+  // Wave-2 verification — the regression pin is at the code level: the
+  // sync points must exist in the write paths. Behavioral atomicity
+  // (tmp+rename, no torn files) is pinned by the rest of the suite.
+  test("core write paths fsync the tmp file before rename, the directory after rename, and board appends before close", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    expect(source.match(/fsyncSync\(/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("fsyncDirectorySync");
+    // The directory sync must run after the rename in writeTextAtomic.
+    const atomicStart = source.indexOf("function writeTextAtomic");
+    const renameAt = source.indexOf("renameSync(tmpPath, filePath)", atomicStart);
+    const dirSyncAt = source.indexOf("fsyncDirectorySync(dirname(filePath))", atomicStart);
+    expect(atomicStart).toBeGreaterThan(-1);
+    expect(renameAt).toBeGreaterThan(-1);
+    expect(dirSyncAt).toBeGreaterThan(renameAt);
+  });
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();
