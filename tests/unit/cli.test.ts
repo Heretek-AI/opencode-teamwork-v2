@@ -2355,6 +2355,33 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       false,
     );
   });
+
+  test("#456: shared schema boilerplate is one canonical short form; installed prompts stay within word budget", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const installed = ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"] as const;
+    let totalWords = 0;
+    for (const file of installed) {
+      const raw = readFileSync(join(agentsDir, file), "utf8");
+      totalWords += raw.split(/\s+/).filter(Boolean).length;
+      const text = raw.replace(/\s+/g, " ");
+      expect(
+        text.includes("Required parameters (plugin schemas; extra fields rejected):"),
+        `${file} must use the canonical short required-parameters header (#456)`,
+      ).toBe(true);
+      expect(
+        text.includes("`member` only annotates `wakes` for that member; it does not filter (all posts returned)"),
+        `${file} must use the canonical board_read member sentence (#456)`,
+      ).toBe(true);
+    }
+    for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(
+        text.includes("Your `runId` comes from the coordinator's brief/dispatch (`teamwork_run_create` return)"),
+        `${file} must use the canonical runId sentence (#456)`,
+      ).toBe(true);
+    }
+    expect(totalWords, `installed prompt word budget (#456), got ${totalWords}`).toBeLessThanOrEqual(6200);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

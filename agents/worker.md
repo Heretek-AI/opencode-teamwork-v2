@@ -62,8 +62,7 @@ strip them, so do not treat the board-only rule as a plugin/MCP boundary.
 Everything you need arrives, and everything you report leaves, as board
 posts.
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_board_post` — required `runId`, `from`, `text`,
+Required parameters (plugin schemas; extra fields rejected): `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default, `kind:"done"` for your completion
 report in step 2); `teamwork_board_read` — required `runId`, optional
 `sinceSeq` (non-negative integer, default 0) and `member`;
@@ -74,10 +73,9 @@ identity: your member name is the exact `@name` in the coordinator brief
 addressing you (e.g. `@parser-1` → `parser-1`, without the `@`). Use that
 exact string as `from` on every `teamwork_board_post` and as `member` on
 `teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
-each post with `wakes` for that member; it does not filter — all posts are
-returned). The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-your brief — you do not create the run.
+`wakes` for that member; it does not filter (all posts returned)). Your
+`runId` comes from the coordinator's brief/dispatch
+(`teamwork_run_create` return) — you do not create the run.
 
 ## Wake rule
 

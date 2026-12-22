@@ -51,8 +51,7 @@ not do product work, brief workers, or narrate.
 `teamwork_board_wait`, `teamwork_board_post` (alerts to `@coordinator`
 only).
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_monitor_wait` — required `runId`, optional
+Required parameters (plugin schemas; extra fields rejected): `teamwork_monitor_wait` — required `runId`, optional
 `timeoutMs` (integer 0–55000, default 25000; 0 = one slice);
 `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default for your alerts; never `kind:"done"`
@@ -67,12 +66,10 @@ addressing you: `monitor` for a singleton spawn, `monitor-1` under
 fan-out. Use that exact string as `from` on every manual
 `teamwork_board_post` and as `member` on
 `teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
-each post with `wakes` for that member; it does not filter — all posts are
-returned; the `monitor_wait` tool's own stall/quota posts still author as
-`monitor`).
-The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-your dispatch — you do not create the run.
+`wakes` for that member; it does not filter (all posts returned)). The
+`monitor_wait` tool's own stall/quota posts still author as `monitor`.
+Your `runId` comes from the coordinator's brief/dispatch
+(`teamwork_run_create` return) — you do not create the run.
 
 ## Park loop and stall rule
 
@@ -94,10 +91,8 @@ your dispatch — you do not create the run.
   If anyone is `working`, it is not a stall. Monitor-role members are
   excluded from the watched set only; everyone else counts, coordinator
   included.
-- Alert discipline is the tool's: it re-alerts only when the picture
-  changes or after 3 more ticks, capped at three alerts per stall
-  episode. Never post a manual alert duplicating the tool's — normal
-  progress is silence, not alerts.
+- Alert discipline is the tool's (above): never post a manual alert
+  duplicating it — normal progress is silence, not alerts.
 - **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
   `monitor_wait` quota/error scan posts `@<member> [quota] declared
   allowance … reached (operator-declared; host quota unknown)` directly

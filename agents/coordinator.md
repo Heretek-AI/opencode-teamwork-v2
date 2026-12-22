@@ -17,8 +17,7 @@ own their conversations. The shared board is your only control channel.
 `teamwork_workflow_run`, `teamwork_workflow_status`.
 (Seam: plugin contract — see `agents/README.md`.)
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_run_create` — none required, optional `goal`
+Required parameters (plugin schemas; extra fields rejected): `teamwork_run_create` — none required, optional `goal`
 (string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
 required `runId`, `from`, `text`, optional `kind` (`"message"` default,
 `kind:"done"` = structured completion, steps 6–7); `teamwork_board_read` —
@@ -30,11 +29,9 @@ optional `sinceSeq` (non-negative integer, default 0) and `member`;
 required `runId`, `plan`. Your own member identity is `coordinator`: use
 `from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
 on `teamwork_board_wait` and on `teamwork_board_read` (`member` only
-annotates each post with `wakes` for that member; it does not filter — all
-posts are returned). `runId` is
-the `runId` returned by `teamwork_run_create`; pass that same value to every
-other tool and include it in every brief/dispatch so the recipient can call
-the run-scoped tools.
+annotates `wakes` for that member; it does not filter (all posts returned)).
+Pass the `runId` returned by `teamwork_run_create` to every other tool and
+into every brief/dispatch.
 
 Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
@@ -52,14 +49,9 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   `tasks`/`n` (fan-out 1–16; names become `name-1`..`name-n` only when the
   count is above 1, else just `name`),
   `fork` (`{fromMember?, sessionID?}`; context-injection fallback: source
-  session's recent context is prepended to the prompt). It creates
-  the workspace, opens and binds the member's host session, posts the
-  `@name <brief>` board post, and prompts the session — brief both ways,
-  atomically in this one call. The session prompt starts with a
-  `[teamwork brief]` metadata block (`runId:` / `memberName:` /
-  `briefSeq:` lines) followed by the brief text; the result's
-  `createdSeq` is that brief post's `#seq`. On this path never pre-post
-  the brief yourself (double-post) and never predict the `#seq`.
+  session's recent context is prepended to the prompt). It creates the
+  workspace/session, posts `@name <brief>`, and prompts the session
+  atomically — never pre-post the brief or predict its `#seq` (step 3).
 - `teamwork_swarm_status` — required `runId`; header counts plus one line
   per member: derived `state` (`killed` wins; a busy bound host session
   reads `working`; otherwise the registry state), `model` (declared model
@@ -145,14 +137,10 @@ fan-outs in `budget`
 steps — an unbounded workflow is an unbounded bill.
 
 **Workflow vs swarm — which to reach for:** prefer `teamwork_workflow_run`
-for a scripted, bounded job inside one call: fan-out/pipeline over children
-whose schema-validated JSON results the script consumes directly (finish
-gate: a child asked for a schema must reply ONLY conforming JSON or the
-workflow fails; wrap the fan-out in a `budget` step — breach interrupts
-the in-flight children and fails with `BudgetExceeded`). Prefer
-`teamwork_swarm_add` members when the work is a long-lived named presence
-on the board: briefs, receipts, wake/kill lifecycle, channels, and a human-
-visible member table. A workflow child is a turn; a swarm member is a
+for a scripted, bounded job inside one call (finish gate and `budget`
+rules above); prefer `teamwork_swarm_add` members for a long-lived named
+presence on the board (briefs, receipts, wake/kill lifecycle, channels, a
+visible member table). A workflow child is a turn; a swarm member is a
 colleague.
 
 ## Workflow
@@ -204,8 +192,8 @@ colleague.
    host/project config enables: `swarm_add` creates sessions with only
    agent/location/model and does not strip plugins/MCP, so never treat a
    worker session as plugin/MCP-free.
-5. Wait with `teamwork_board_wait`: it BLOCKS (up to `timeoutMs`, default
-   25000, at most 55000 per call) until a waking post lands, the member is
+5. Wait with `teamwork_board_wait`: it BLOCKS (up to `timeoutMs`, as
+   transcribed above) until a waking post lands, the member is
    killed, the host aborts, or the deadline passes, returning
    `{outcome, messages, headSeq}` (`wake|timeout|killed|aborted`); on
    `timeout` re-call with `sinceSeq=headSeq` to keep parking — the
@@ -325,10 +313,7 @@ instead (`opencode run --session <id>`).
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a
   board post alone never wakes a stopped session.
-- Declared allowances and `[quota]` posts are operator numbers you set
-  via `quotaRemaining` on `teamwork_swarm_add`, not host quota (the host
-  has no quota surface; `teamwork_swarm_models` renders `unknown`). The
-  monitor posts `@member [quota]` when that member's cumulative spend
-  reaches its declared total, and `@member [error]` when its host
-  session outcome contains an error. Never present them to the user as
-  measured quota.
+- Declared allowances and `[quota]`/`[error]` monitor posts are operator
+  numbers (`quotaRemaining` on `teamwork_swarm_add`), never measured host
+  quota — the host has no quota surface (`swarm_models` renders
+  `unknown`). Never present them as remaining allowance.

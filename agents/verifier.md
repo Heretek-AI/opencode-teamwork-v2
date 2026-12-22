@@ -60,8 +60,7 @@ workers. You run tests; you never fix product code.
 `teamwork_swarm_status` (read-only: locate the author's workspace).
 Your channel is the board only — no subagents, no messaging side-channels.
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_board_post` — required `runId`, `from`, `text`,
+Required parameters (plugin schemas; extra fields rejected): `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default, `kind:"done"` for your report in
 step 3); `teamwork_board_read` — required `runId`, optional `sinceSeq`
 (non-negative integer, default 0) and `member`;
@@ -73,11 +72,10 @@ member name from the dispatch — the `[teamwork brief]` block's
 singleton spawn, `verifier-1`/`verifier-2` under fan-out. Use that exact
 string as `from` on every `teamwork_board_post` and as `member` on
 `teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
-each post with `wakes` for that member; it does not filter — all posts are
-returned) — never the
-bare role name unless your `memberName:` is exactly that. The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-its dispatch — you do not create the run.
+`wakes` for that member; it does not filter (all posts returned)) — never
+the bare role name unless your `memberName:` is exactly that. Your `runId`
+comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
+— you do not create the run.
 
 ## Workflow
 
