@@ -26,8 +26,11 @@
  *    block). Anything else (return/throw/assign/call/control flow/...)
  *    is effectful and never flagged. Promise handlers are flagged only
  *    for the documented swallow shapes: an arrow/function body that is
- *    a noop body, `() => void <operand>`, or `() => undefined`. A named
- *    or identifier handler (`.catch(handler)`) is not judged.
+ *    a noop body, `() => void <operand>`, or `() => undefined`. An
+ *    identifier handler (`.catch(handler)`) is judged only when the same
+ *    file binds that name to a noop handler (#280: function declaration,
+ *    const/let/var initialiser, or alias of one); imported, unknown and
+ *    member handlers cannot be resolved locally and are not judged.
  *  - .skip/.only are recognised after `.` or `[...]` (bracket contents
  *    are read back from the original text at the masked offsets), each
  *    followed — after optional whitespace/comments and optional further
@@ -556,11 +559,14 @@ function findTopLevelArrow(s) {
 /**
  * Handler shapes that swallow a promise rejection with no effect:
  * arrow/function with a noop `{...}` body, `=> void <operand>`, or
- * `=> undefined`. Everything else is left alone.
+ * `=> undefined`, plus an identifier bound in the same file to one of
+ * those shapes (#280, see collectNoopHandlerNames). Everything else is
+ * left alone.
  * @param {string} rawArg masked handler argument (first call argument)
+ * @param {Set<string>} [noopNames] same-file noop handler names
  * @returns {boolean}
  */
-function isNoopPromiseHandler(rawArg) {
+function isNoopPromiseHandler(rawArg, noopNames) {
   let s = trimWhitespace(rawArg);
   if (s === "") return false;
   if (startsWithWord(s, 0, "async")) {
@@ -578,6 +584,7 @@ function isNoopPromiseHandler(rawArg) {
     if (closeBrace === -1) return false;
     return isNoopBody(s.slice(braceAt + 1, closeBrace));
   }
+  if (noopNames !== undefined && isSimpleIdentifierWord(s) && noopNames.has(s)) return true;
   const arrow = findTopLevelArrow(s);
   if (arrow === -1) return false;
   const rhs = trimWhitespace(s.slice(arrow + 2));
@@ -595,12 +602,129 @@ function isNoopPromiseHandler(rawArg) {
 }
 
 /**
+ * Names bound in this masked file to a noop promise handler (#280):
+ * function declarations with noop bodies and const/let/var initialisers
+ * that are noop handlers or aliases of an already-collected name
+ * (bounded fixpoint passes for alias chains). Best-effort linear scan:
+ * a TS type annotation (`const h: T = ...`, `function h(): void {...}`)
+ * is skipped to the `=`/`{`, and exotic shapes simply stay unjudged.
+ * @param {string} masked
+ * @returns {Set<string>}
+ */
+function collectNoopHandlerNames(masked) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  // Function declarations: `function name(...) { ... }` (async allowed).
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("function", from);
+    if (at === -1) break;
+    from = at + "function".length;
+    if (isIdChar(masked[at - 1])) continue;
+    let i = skipWhitespace(masked, at + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (!isIdStart(masked[i])) continue;
+    let j = i;
+    while (isIdChar(masked[j])) j += 1;
+    const name = masked.slice(i, j);
+    j = skipWhitespace(masked, j);
+    if (masked[j] !== "(") continue;
+    const closeParen = findMatching(masked, j, "(", ")");
+    if (closeParen === -1) continue;
+    j = skipWhitespace(masked, closeParen + 1);
+    if (masked[j] === ":") {
+      // Return-type annotation: skip to the body brace.
+      const braceAt = masked.indexOf("{", j);
+      if (braceAt === -1) continue;
+      j = braceAt;
+    }
+    if (masked[j] !== "{") continue;
+    const closeBrace = findMatching(masked, j, "{", "}");
+    if (closeBrace === -1) continue;
+    if (isNoopBody(masked.slice(j + 1, closeBrace))) names.add(name);
+  }
+  // Variable declarations, repeated so alias chains resolve (bounded).
+  for (let pass = 0; pass < 8; pass += 1) {
+    let grew = false;
+    for (const kw of ["const", "let", "var"]) {
+      let f = 0;
+      for (;;) {
+        const at = masked.indexOf(kw, f);
+        if (at === -1) break;
+        f = at + kw.length;
+        if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+        let i = skipWhitespace(masked, at + kw.length);
+        if (!isIdStart(masked[i])) continue;
+        let j = i;
+        while (isIdChar(masked[j])) j += 1;
+        const name = masked.slice(i, j);
+        if (names.has(name)) continue;
+        j = skipWhitespace(masked, j);
+        if (masked[j] === ":") {
+          // Type annotation: skip to the top-level `=` of the initialiser.
+          let dParen = 0;
+          let dBracket = 0;
+          let dBrace = 0;
+          let found = -1;
+          for (let k = j + 1; k < masked.length; k += 1) {
+            const c = masked[k] ?? "";
+            if (c === "(") dParen += 1;
+            else if (c === ")") dParen = Math.max(0, dParen - 1);
+            else if (c === "[") dBracket += 1;
+            else if (c === "]") dBracket = Math.max(0, dBracket - 1);
+            else if (c === "{") dBrace += 1;
+            else if (c === "}") dBrace = Math.max(0, dBrace - 1);
+            else if (c === "=" && dParen === 0 && dBracket === 0 && dBrace === 0 && masked[k + 1] !== "=" && masked[k + 1] !== ">") {
+              found = k;
+              break;
+            } else if ((c === ";" || c === ",") && dParen === 0 && dBracket === 0 && dBrace === 0) break;
+          }
+          if (found === -1) continue;
+          j = found;
+        }
+        if (masked[j] !== "=" || masked[j + 1] === "=" || masked[j + 1] === ">") continue;
+        const initStart = skipWhitespace(masked, j + 1);
+        // Initialiser end: first top-level `;` or `,` (or unmatched `}`).
+        let paren = 0;
+        let bracket = 0;
+        let brace = 0;
+        let end = masked.length;
+        for (let k = initStart; k < masked.length; k += 1) {
+          const c = masked[k] ?? "";
+          if (c === "(") paren += 1;
+          else if (c === ")") paren = Math.max(0, paren - 1);
+          else if (c === "[") bracket += 1;
+          else if (c === "]") bracket = Math.max(0, bracket - 1);
+          else if (c === "{") brace += 1;
+          else if (c === "}") {
+            if (brace === 0) { end = k; break; }
+            brace -= 1;
+          } else if ((c === ";" || c === ",") && paren === 0 && bracket === 0 && brace === 0) {
+            end = k;
+            break;
+          }
+        }
+        const init = masked.slice(initStart, end);
+        const trimmed = trimWhitespace(init);
+        if (isNoopPromiseHandler(init) || (isSimpleIdentifierWord(trimmed) && names.has(trimmed))) {
+          names.add(name);
+          grew = true;
+        }
+      }
+    }
+    if (!grew) break;
+  }
+  return names;
+}
+
+/**
  * True when the call at `parenAt` in masked text has a noop first handler.
  * @param {string} masked
  * @param {number} parenAt
+ * @param {Set<string>} [noopNames] same-file noop handler names (#280)
  * @returns {boolean}
  */
-function callHasNoopHandler(masked, parenAt) {
+function callHasNoopHandler(masked, parenAt, noopNames) {
   const close = findMatching(masked, parenAt, "(", ")");
   if (close === -1) return false;
   // First top-level argument only.
@@ -621,7 +745,7 @@ function callHasNoopHandler(masked, parenAt) {
       break;
     }
   }
-  return isNoopPromiseHandler(masked.slice(parenAt + 1, argEnd));
+  return isNoopPromiseHandler(masked.slice(parenAt + 1, argEnd), noopNames);
 }
 
 /**
@@ -632,6 +756,9 @@ function callHasNoopHandler(masked, parenAt) {
 function findEmptyCatchOffsetsInMasked(original, masked) {
   /** @type {number[]} */
   const offsets = [];
+  // Same-file noop handler names for identifier `.catch(handler)` (#280),
+  // computed once per file and only when a catch spelling is present.
+  const noopNames = masked.includes("catch") ? collectNoopHandlerNames(masked) : undefined;
   let from = 0;
   for (;;) {
     const at = masked.indexOf("catch", from);
@@ -642,7 +769,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (prev === ".") {
       // Promise handler: `.catch(...)` / `?.catch(...)`.
       const parenAt = skipWhitespace(masked, at + "catch".length);
-      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt)) offsets.push(at);
+      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, noopNames)) offsets.push(at);
       continue;
     }
     if (isIdChar(masked[at + "catch".length])) continue; // e.g. `catcher`
@@ -666,7 +793,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     const br = bracketString(original, masked, at);
     if (br === undefined || br.content !== "catch") continue;
     const parenAt = skipWhitespace(masked, br.end);
-    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt)) offsets.push(at);
+    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, noopNames)) offsets.push(at);
   }
   return offsets;
 }

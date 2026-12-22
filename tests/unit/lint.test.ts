@@ -29,6 +29,22 @@ describe("lint hasEmptyCatch (#158/#170/#194)", () => {
     expect(hasEmptyCatch('p["catch"](() => {});')).toBe(true);
   });
 
+  test("flags identifier handlers bound to a same-file noop (#280)", () => {
+    expect(hasEmptyCatch("const noop = () => {}; p.catch(noop);")).toBe(true);
+    expect(hasEmptyCatch("const swallow = () => { /* x */ }; p.catch(swallow);")).toBe(true);
+    expect(hasEmptyCatch("function swallow() {} p.catch(swallow);")).toBe(true);
+    expect(hasEmptyCatch("const a = () => {}; const b = a; p.catch(b);")).toBe(true);
+    expect(hasEmptyCatch("const h = async () => void 0; p.catch(h);")).toBe(true);
+  });
+
+  test("does not flag identifier handlers bound to effectful or unknown handlers (#280)", () => {
+    expect(hasEmptyCatch("const h = () => recover(); p.catch(h);")).toBe(false);
+    expect(hasEmptyCatch("function h() { recover(); } p.catch(h);")).toBe(false);
+    // Imported/unknown identifiers and member handlers cannot be judged locally.
+    expect(hasEmptyCatch("p.catch(importedHandler);")).toBe(false);
+    expect(hasEmptyCatch("p.catch(obj.noop);")).toBe(false);
+  });
+
   test("does not flag effectful catches", () => {
     expect(hasEmptyCatch("try { f(); } catch { return 1; }")).toBe(false);
     expect(hasEmptyCatch("try { f(); } catch (e) { throw e; }")).toBe(false);
