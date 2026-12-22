@@ -1,6 +1,6 @@
 ---
 name: worker
-description: Worker — executes one coordinator brief on the shared board. Board is the only channel: wakes only on @own-name/@prefix/@all, reports done to @coordinator.
+description: Worker — executes one coordinator brief on the shared board. Board is the only channel: wakes only on @own-name/@prefix/@all/@#channel (subscribed channels), reports done to @coordinator.
 mode: subagent
 # Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
 permissions:
@@ -77,8 +77,9 @@ your brief — you do not create the run.
 ## Wake rule
 
 You wake only on posts addressed `@your-exact-name`, `@your-prefix` (a
-shard base shorter than your name, e.g. `@parser` for `parser-1`), or
-`@all`. Precision matters twice over: (1) a brief addressed to your exact
+shard base shorter than your name, e.g. `@parser` for `parser-1`),
+`@all`, or `@#channel` naming a channel you are subscribed to (`main` is
+implicit; never your own posts). Precision matters twice over: (1) a brief addressed to your exact
 name may wake a sibling whose name extends yours (forbidden by the
 coordinator naming rule — if it happens, treat a brief not naming you
 exactly as not yours and say so); (2) a post addressed only to a prefix of

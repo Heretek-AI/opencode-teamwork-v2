@@ -1789,6 +1789,23 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       'coordinator.md must connect its own structured kind:"done" post to the monitor dormant-done outcome (#343)',
     ).toBe(true);
   });
+
+  test("#433: wake-rule statements include @#channel subscribed wakes everywhere the rule is stated", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["worker.md", "coordinator.md", "README.md"]) {
+      const text = normalized(file);
+      expect(text.includes("@#channel"), `${file} wake rule must name @#channel wakes (#433)`).toBe(true);
+      expect(
+        /subscribed/i.test(text),
+        `${file} wake rule must scope @#channel to subscribed channels (#433)`,
+      ).toBe(true);
+    }
+    // The exhaustive-sounding old forms must not survive without the channel leg.
+    expect(normalized("coordinator.md").includes("wakes only on `@own-name|@prefix|@all`")).toBe(false);
+    expect(normalized("README.md").includes("wakes only on `@own-name\\|@prefix\\|@all`")).toBe(false);
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

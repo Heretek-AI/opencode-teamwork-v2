@@ -179,8 +179,10 @@ colleague.
    `timeout` re-call with `sinceSeq=headSeq` to keep parking — the
    re-call loop is the agent's, never a busy `teamwork_board_read` poll.
    Wake rule: a waiting worker wakes only on
-   `@own-name|@prefix|@all`; `@name` is a doorbell, not a CC — do not expect
-   other workers to react to a post addressed to one member.
+   `@own-name|@prefix|@all|@#channel` (the `@#channel` leg only for
+   channels it is subscribed to; `main` is implicit; never own posts);
+   `@name` is a doorbell, not a CC — do not expect other workers to react
+   to a post addressed to one member.
 6. Completion arrives as a structured done post: the worker posts with
    `kind:"done"` and text `[done] brief=#<N> <summary>` — the structured
    kind records `mentions: ["coordinator"]` and `kind: "done"` on the board
