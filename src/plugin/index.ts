@@ -301,9 +301,28 @@ function jsonResult(value: unknown): ToolResult {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof RunError) return error.message;
-  if (error instanceof Error) return error.message;
-  return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
+  // #396: NEVER throws, for any rejection value. `instanceof` itself throws
+  // on a revoked Proxy, and a hostile `message` getter can throw anything
+  // (a revoked Proxy, or even the error object itself) — either would escape
+  // guard's own catch and reject into the host. Every failure path here
+  // degrades to the fixed "unknown error" text.
+  try {
+    if (error instanceof RunError) return error.message;
+    if (error instanceof Error) return error.message;
+    return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
+  } catch {
+    return "unknown error";
+  }
+}
+
+/** Hostile-safe `error.name` for workflow record rendering (#396, same posture as `errorMessage`). */
+function safeErrorName(error: unknown): string {
+  try {
+    if (error instanceof Error && typeof error.name === "string" && error.name !== "") return error.name;
+  } catch {
+    return "Error";
+  }
+  return "Error";
 }
 
 /**
@@ -5126,7 +5145,7 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           } catch (error) {
             record.status = "failed";
             record.error = {
-              name: error instanceof Error && error.name !== "" ? error.name : "Error",
+              name: safeErrorName(error),
               message: boundedEcho(errorMessage(error)),
             };
           } finally {

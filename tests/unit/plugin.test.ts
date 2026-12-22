@@ -956,6 +956,84 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
     });
   });
+
+  test("#396 errorMessage/guard never throw on hostile rejection values", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    plugin.setup(captured.ctx);
+    const handle = createRun(projectDir, { goal: "issue396-hostile" });
+    const coord = { agent: "coordinator", sessionID: "ses_396_coord" };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const plainGetter = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw new Error("boom-getter");
+        },
+      });
+      return error;
+    };
+    const getterThrowsRevoked = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw revoked.proxy;
+        },
+      });
+      return error;
+    };
+    const getterThrowsSelf = (): unknown => {
+      const error: Error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw error;
+        },
+      });
+      return error;
+    };
+    const legs: Array<{ label: string; make: () => unknown }> = [
+      { label: "plain-getter", make: plainGetter },
+      { label: "revoked-direct", make: () => revoked.proxy },
+      { label: "getter-throws-revoked", make: getterThrowsRevoked },
+      { label: "getter-throws-self", make: getterThrowsSelf },
+    ];
+    for (const [index, leg] of legs.entries()) {
+      captured.ctx.session = {
+        ...fakeSessionApi(captured.host),
+        create: async () => {
+          throw leg.make();
+        },
+      };
+      // Must RESOLVE with ERROR content — a hostile rejection must never
+      // escape the never-throw guard into the host.
+      const res = await add(
+        { runId: handle.runId, name: `hostile396-${index}`, brief: "hostile brief" },
+        coord,
+      );
+      expectError(res);
+    }
+
+    // Direct guard leg: a hostile input getter throwing itself reaches
+    // guard's catch -> errorResult -> errorMessage; that path must also
+    // resolve with ERROR content, never reject.
+    const evilInput: Record<string, unknown> = {};
+    const selfError: Error = new Error("placeholder");
+    Object.defineProperty(selfError, "message", {
+      get() {
+        throw selfError;
+      },
+    });
+    Object.defineProperty(evilInput, "message", {
+      enumerable: true,
+      get() {
+        throw selfError;
+      },
+    });
+    const pingRes = await toolByName(captured.tools, "ping").execute(evilInput, coord);
+    expectError(pingRes);
+  });
 });
 
 // Tier 1C regression suites (#168/#169/#243). Each test below fails on the
