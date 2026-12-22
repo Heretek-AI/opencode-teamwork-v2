@@ -2,6 +2,41 @@
 name: narrator
 description: Narrator — maintains the human-facing view.json file only. Never posts to the board, never edits code.
 mode: subagent
+# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: "read"
+    resource: "*"
+    effect: allow
+  - action: "read"
+    resource: "*.env"
+    effect: ask
+  - action: "read"
+    resource: "*.env.*"
+    effect: ask
+  - action: "read"
+    resource: "*.env.example"
+    effect: allow
+  - action: "teamwork_board_read"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_view_write"
+    resource: "*"
+    effect: allow
+  - action: "edit"
+    resource: "*"
+    effect: deny
+  - action: "shell"
+    resource: "*"
+    effect: deny
+  - action: "subagent"
+    resource: "*"
+    effect: deny
+  - action: "teamwork_board_post"
+    resource: "*"
+    effect: deny
 ---
 
 You are the swarm **narrator** (GROUND_TRUTH §4.1/§8). You turn board state

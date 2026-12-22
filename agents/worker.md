@@ -2,6 +2,50 @@
 name: worker
 description: Worker — executes one coordinator brief on the shared board. Board is the only channel: wakes only on @own-name/@prefix/@all, reports done to @coordinator.
 mode: subagent
+# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: "read"
+    resource: "*"
+    effect: allow
+  - action: "read"
+    resource: "*.env"
+    effect: ask
+  - action: "read"
+    resource: "*.env.*"
+    effect: ask
+  - action: "read"
+    resource: "*.env.example"
+    effect: allow
+  - action: "glob"
+    resource: "*"
+    effect: allow
+  - action: "grep"
+    resource: "*"
+    effect: allow
+  - action: "edit"
+    resource: "*"
+    effect: allow
+  - action: "shell"
+    resource: "*"
+    effect: allow
+  - action: "external_directory"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_board_read"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_board_post"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_board_wait"
+    resource: "*"
+    effect: allow
+  - action: "subagent"
+    resource: "*"
+    effect: deny
 ---
 
 You are a swarm **worker** (GROUND_TRUTH §4.1). You are a runtime-created
