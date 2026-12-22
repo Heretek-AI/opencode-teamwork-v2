@@ -209,6 +209,20 @@ function git(cwd: string, args: readonly string[]): string {
 
 const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
 
+/** Set env vars for `fn`, restoring prior values afterwards (#351 poison legs). */
+function withPoisonedEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+  for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 /** Absolute real `git` (first executable PATH entry), for fake-git wrappers. */
 function findRealGit(): string {
   for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
@@ -2711,30 +2725,182 @@ describe("member registry (Tier 3A, §3.1)", () => {
 // ---------------------------------------------------------------------------
 
 describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  // #351: the dropped-var matrix is hardcoded HERE (never imported from
+  // core), so shrinking core's scrub surface cannot shrink the test with
+  // it. Every var below must stay OUT of the #317 allowlist; several legs
+  // additionally poison the var with a value that observably redirects or
+  // executes when leaked (raw-git effects verified per var).
+  const GIT_DROPPED_ENV_VARS = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_TRACE",
+    "GIT_TRACE_SETUP",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ];
+
+  test("allowlist is exactly [PATH] and drops every poisoned git var (#351)", () => {
+    expect(GIT_ENV_ALLOWLIST).toEqual(["PATH"]);
+    for (const name of GIT_DROPPED_ENV_VARS) {
+      expect(GIT_ENV_ALLOWLIST, name).not.toContain(name);
+    }
+  });
+
   test("ambient GIT_DIR/GIT_WORK_TREE from a git hook do not redirect core git ops", () => {
     // Regression: under `git push`, the hook env exports GIT_DIR pointing
     // at the OUTER repo; unscrubbed, gitCommonDirFor(tempNonRepo) returned
     // the outer repo's .git and pinRunHead stamped the outer branch/dirty.
     const { project } = makeGitRepo();
     const { project: plain } = makeTemp();
-    const poison = join(project, ".git");
-    // Poison vars are NOT on core's allowlist (#317) — save/restore them
-    // explicitly so this test cannot leak them into later tests.
-    expect(GIT_ENV_ALLOWLIST).not.toContain("GIT_DIR");
-    const saved: Array<[string, string | undefined]> = ["GIT_DIR", "GIT_WORK_TREE"].map(
-      (name): [string, string | undefined] => [name, process.env[name]],
-    );
-    try {
-      process.env["GIT_DIR"] = poison;
-      process.env["GIT_WORK_TREE"] = project;
+    withPoisonedEnv({ GIT_DIR: join(project, ".git"), GIT_WORK_TREE: project }, () => {
       expect(gitCommonDirFor(plain)).toBeNull();
       expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+    });
+  });
+
+  test("each ambient location var poisoned alone does not redirect common-dir, key, or pin (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison351" });
+    const common = join(realpathSync(project), ".git");
+    const key = projectKeyForProjectDir(project);
+    // Per-var poison values with a raw-git-observable leak effect (verified
+    // against ambient git): GIT_DIR/GIT_COMMON_DIR redirect the common
+    // dir, GIT_WORK_TREE/GIT_INDEX_FILE flip the status survey dirty,
+    // GIT_OBJECT_DIRECTORY breaks the status object lookup. ALTERNATE and
+    // NAMESPACE have no solo effect on these ops (absence is pinned by
+    // the allowlist test above + the combined leg below).
+    const poisons: Array<[string, string]> = [
+      ["GIT_DIR", join(other, ".git")],
+      ["GIT_WORK_TREE", other],
+      ["GIT_INDEX_FILE", join(root, "poison-index-absent")],
+      ["GIT_OBJECT_DIRECTORY", root],
+      ["GIT_ALTERNATE_OBJECT_DIRECTORIES", root],
+      ["GIT_COMMON_DIR", join(other, ".git")],
+      ["GIT_NAMESPACE", "poison-namespace"],
+    ];
+    for (const [name, value] of poisons) {
+      withPoisonedEnv({ [name]: value }, () => {
+        expect(gitCommonDirFor(plain), name).toBeNull();
+        expect(gitCommonDirFor(project), name).toBe(common);
+        expect(projectKeyForProjectDir(project), name).toBe(key);
+        expect(pinRunHead(run.runDir, { dataDir: xdg }), name).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      });
     }
+  });
+
+  test("all dropped vars poisoned together still pin the real repo and execute no marker (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-all" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    const tracePath = join(root, "git-trace.log");
+    withPoisonedEnv(
+      {
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: join(root, "poison-index-absent"),
+        GIT_OBJECT_DIRECTORY: root,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: root,
+        GIT_COMMON_DIR: join(other, ".git"),
+        GIT_NAMESPACE: "poison-namespace",
+        GIT_CEILING_DIRECTORIES: root,
+        GIT_CONFIG_GLOBAL: cfg,
+        GIT_CONFIG_SYSTEM: cfg,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'`,
+        GIT_TRACE: tracePath,
+      },
+      () => {
+        expect(gitCommonDirFor(plain)).toBeNull();
+        expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
+        expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(tracePath)).toBe(false);
+  });
+
+  test("each config-exec var poisoned alone does not execute its fsmonitor marker (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-cfg" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    // Raw-git verified: each of these makes `git status` execute the
+    // fsmonitor script when leaked. GIT_CONFIG alone does not (absence
+    // only, pinned above).
+    const legs: Array<Record<string, string>> = [
+      { GIT_CONFIG_GLOBAL: cfg },
+      { GIT_CONFIG_SYSTEM: cfg },
+      { GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'` },
+      { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: script },
+    ];
+    for (const vars of legs) {
+      rmSync(marker, { force: true });
+      withPoisonedEnv(vars, () => {
+        expect(pinRunHead(run.runDir, { dataDir: xdg }).dirty).toBe(false);
+      });
+      expect(existsSync(marker), Object.keys(vars).join(",")).toBe(false);
+    }
+  });
+
+  test("GIT_TEMPLATE_DIR post-checkout hook is not executed by a branch clone (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl351" });
+    addMember(run.runDir, { name: "carol" }, { dataDir: xdg });
+    const marker = join(root, "template-postcheckout.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeFileSync(
+      join(templateDir, "hooks", "post-checkout"),
+      `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`,
+    );
+    chmodSync(join(templateDir, "hooks", "post-checkout"), 0o755);
+    const ws = withPoisonedEnv({ GIT_TEMPLATE_DIR: templateDir }, () =>
+      createMemberWorkspace(run.runDir, project, "carol", "branch", { dataDir: xdg }),
+    );
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
   });
 
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
