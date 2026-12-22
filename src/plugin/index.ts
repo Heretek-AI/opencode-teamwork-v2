@@ -82,7 +82,9 @@
  * `tool.execute.before` mutation was observed NOT blocking custom-tool
  * execution in the same probe (the tool body ran and its own gate denied)
  * — execute.before denies are defence-in-depth, and the tool-body gates
- * are the enforcement on that surface. `board_post` authorship fails closed on
+ * of teamwork-owned tools are the enforcement on that surface (the hook
+ * name-matches broader sets such as `other_board_post`/host `subagent`,
+ * which carry no teamwork body gate). `board_post` authorship fails closed on
  * unknown/object/sharded agent identities (#168), and subagent-spawn tools
  * are denied for swarm subagent-role agents (worker/narrator/monitor/
  * verifier, #243). Coordinator and primary/default sessions may spawn —
@@ -2997,8 +2999,9 @@ function eventIsNarrator(event: unknown): boolean {
  * this mutation read back, while a worker-identity control executed. The
  * `tool.execute.before` mutation was observed NOT blocking in the same
  * probe (the custom tool body still ran and its own gate denied) —
- * enforcement on that surface rests on the tool-body checks, not this
- * mutation. The loud signal below covers the not-applied case on either
+ * enforcement on that surface rests on the tool-body checks of
+ * teamwork-owned tools, not this mutation. The loud signal below covers
+ * the not-applied case on either
  * surface.
  */
 function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?: unknown): void {

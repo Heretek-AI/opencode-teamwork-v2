@@ -39,6 +39,6 @@ cwd (poll), `--format json` streams root-session parts only, and effective
 tool ids come from `editor.add` `options.namespace` (not `editor.namespace()`).
 Known: permission-hook deny split-proven on the live host (GROUND_TRUTH §9
 Tier B1 probe 2026-12-22 — `permission.evaluate` enforced,
-`tool.execute.before` mutation not honored, tool-body gates enforce
-there); still unverified: codemode:true exposure. See `docs/NOTES.md` M4
+`tool.execute.before` mutation not honored, teamwork-owned tool-body
+gates enforce there); still unverified: codemode:true exposure. See `docs/NOTES.md` M4
 audit (F1–F16) before claiming enforcement.
