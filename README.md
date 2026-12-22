@@ -37,7 +37,7 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | 92 tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | Real-runtime E2E: bundled plugin in a throwaway project, driven by the installed `opencode` binary (no mocked loader) |
-| `.github/workflows/host-drift.yml` | Nightly/dispatch host-drift probe (no-model checks vs latest CLI; infra vs drift reporting) |
+| `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs latest CLI; infra vs drift reporting) |
 
 ## Tools (`teamwork_*`)
 
@@ -97,10 +97,10 @@ bun run test:e2e   # real opencode runtime (needs global model config)
 bun run src/cli/index.ts doctor
 ```
 
-Nightly host drift: `.github/workflows/host-drift.yml` (schedule +
-manual dispatch only) installs the latest OpenCode CLI and asserts
-plugin load + agent catalog with no model call; infra failures are
-reported distinctly from drift.
+Host drift: `.github/workflows/host-drift.yml` runs weekly (Mondays
+05:17 UTC) + manual dispatch only, installs the latest OpenCode CLI and
+asserts plugin load + agent catalog with no model call; infra failures
+are reported distinctly from drift.
 
 ## Docs
 
