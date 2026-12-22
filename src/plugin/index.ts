@@ -1043,12 +1043,61 @@ async function applyEffortVariant(
 /** One validated host session/model function, called with its owner as `this`. */
 type HostFn = (arg?: unknown) => Promise<unknown>;
 
+/**
+ * Host-call timeouts (#390): every host session/model await goes through
+ * `hostFn` (plus `tool.call` in workflow `call_tool`), and a hung host call
+ * previously wedged the tool call — and, in `parallel`, the first-failure
+ * `allSettled` — forever. Control-plane calls (create/prompt/get/context/
+ * interrupt/remove/switchModel/list/default) must return promptly: 30s.
+ * `wait` awaits a whole agent turn, so its bound is generous (600s) but
+ * still finite. `TEAMWORK_HOST_TIMEOUT_MS` (integer 1..600000) overrides
+ * both bounds when set (operator/test knob); invalid values fall back to
+ * the defaults above so a typo can never unbound the calls.
+ */
+const HOST_CALL_TIMEOUT_MS = 30_000;
+const HOST_WAIT_TIMEOUT_MS = 600_000;
+
+function hostCallTimeoutMs(method: string): number {
+  const raw = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+  if (raw !== undefined && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= HOST_WAIT_TIMEOUT_MS) return parsed;
+  }
+  return method === "wait" ? HOST_WAIT_TIMEOUT_MS : HOST_CALL_TIMEOUT_MS;
+}
+
+/**
+ * Race a host call against its deadline. The underlying promise may settle
+ * later (its late rejection is absorbed by the race subscription); the
+ * caller always settles within the bound with a `timed out` error that
+ * existing step wrappers surface through `detailText`.
+ */
+async function withHostTimeout<T>(
+  call: () => Promise<T> | T,
+  label: string,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(call), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefined {
   const owner = safeGet(ctx, ownerKey);
   const fn = safeGet(owner, name);
   if (typeof fn !== "function") return undefined;
   const callable = fn as (arg?: unknown) => unknown;
-  return async (arg?: unknown) => callable.call(owner, arg);
+  // #390: every call through this seam is deadline-bounded (see above).
+  return async (arg?: unknown) =>
+    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, hostCallTimeoutMs(name));
 }
 
 function requireHostSessionFn(ctx: unknown, name: string): HostFn {
@@ -2489,10 +2538,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const hostCall = safeGet(hostTool, "call");
     if (typeof hostCall === "function") {
       try {
-        const raw = await (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-          hostTool,
-          name,
-          callArgs,
+        // #390: host tool.call is a host await outside the hostFn seam —
+        // bound it with the same control-plane deadline.
+        const raw = await withHostTimeout(
+          () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+            hostTool,
+            name,
+            callArgs,
+          ),
+          `host tool.call ${name}`,
+          hostCallTimeoutMs("call"),
         );
         return toolResultText(raw);
       } catch (hostError) {

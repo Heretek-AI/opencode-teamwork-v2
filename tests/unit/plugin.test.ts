@@ -2369,6 +2369,125 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(q1Prompts).toHaveLength(2);
   });
 
+  test("#390 hung session.create: swarm_add times out instead of wedging forever", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue390-create-hung" });
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origCreate = sessionApi["create"] as (arg?: unknown) => Promise<unknown>;
+    sessionApi["create"] = () => new Promise<unknown>(() => {});
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      const raced = await Promise.race([
+        toolByName(captured.tools, "swarm_add").execute(
+          { runId: handle.runId, name: "hung", brief: "never created" },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(raced).not.toBe("STILL_PENDING");
+      const text = resultText(raced as ToolResult);
+      expect(text.startsWith("ERROR:")).toBe(true);
+      expect(text).toContain("timed out");
+      expect(getMember(handle.runDir, "hung").sessionID).toBeNull();
+    } finally {
+      sessionApi["create"] = origCreate;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#390 hung prompt: workflow_run agent step fails with a timeout instead of wedging", async () => {
+    const captured = swarmSetup();
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origPrompt = sessionApi["prompt"] as (arg?: unknown) => Promise<unknown>;
+    sessionApi["prompt"] = () => new Promise<unknown>(() => {});
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      const raced = await Promise.race([
+        toolByName(captured.tools, "workflow_run").execute(
+          {
+            description: "hung-prompt-wf",
+            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task" } }] }),
+          },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(raced).not.toBe("STILL_PENDING");
+      const out = parseJsonText(raced as ToolResult) as Record<string, unknown>;
+      expect(out["status"]).toBe("failed");
+      const error = out["error"] as { name: string; message: string };
+      expect(error.message).toContain("timed out");
+    } finally {
+      sessionApi["prompt"] = origPrompt;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#390 hung wait: swarm_kill settles with a timed-out detail; hung parallel sibling still settles", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue390-kill-wait" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origWait = sessionApi["wait"] as (arg?: unknown) => Promise<unknown>;
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      sessionApi["wait"] = () => new Promise<unknown>(() => {});
+      const racedKill = await Promise.race([
+        toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(racedKill).not.toBe("STILL_PENDING");
+      const killed = parseJsonText(racedKill as ToolResult) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(String(killed["detail"] ?? "")).toContain("timed out");
+      expect(captured.host.removedSessions.has(alphaSession)).toBe(true);
+
+      // Parallel: one item fails fast (schema), the sibling's wait hangs.
+      // First-failure interrupt + allSettled must still settle bounded.
+      sessionApi["wait"] = async (arg?: unknown) => {
+        const sid = String((arg as Record<string, unknown>)?.["sessionID"] ?? "");
+        if ((captured.host.promptTexts.get(sid) ?? "").includes("hangme")) {
+          return new Promise<unknown>(() => {});
+        }
+        return origWait(arg);
+      };
+      captured.host.assistantForPrompt = (_sid, text) => (text.includes("baditem") ? "not json at all" : '{"n":1}');
+      const racedWf = await Promise.race([
+        toolByName(captured.tools, "workflow_run").execute(
+          {
+            description: "hung-parallel-wf",
+            script: JSON.stringify({
+              steps: [
+                {
+                  agentMany: {
+                    items: ["baditem", "hangme"],
+                    prompt: { $template: "{{item}}" },
+                    schema: { type: "object", required: ["n"] },
+                  },
+                },
+              ],
+            }),
+          },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 4000)),
+      ]);
+      expect(racedWf).not.toBe("STILL_PENDING");
+      const out = parseJsonText(racedWf as ToolResult) as Record<string, unknown>;
+      expect(out["status"]).toBe("failed");
+    } finally {
+      sessionApi["wait"] = origWait;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
   test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });
