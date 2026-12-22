@@ -253,6 +253,16 @@ function fakeContext(options?: {
   projectDir?: string;
   withHostApi?: boolean;
   hostControl?: HostControl;
+  /**
+   * #413: when set, `tool.transform` ACCEPTS the callback but fires it
+   * deferred after this many ms — modelling the real host (v2.6.6 defers
+   * ~60ms past setup-end, src/plugin registration notes), instead of the
+   * default synchronous fire every other test uses. Tools therefore do
+   * NOT exist synchronously after setup() in this variant, exactly like
+   * production. Tests using it must poll for registration, never assume
+   * setup-end completeness.
+   */
+  deferTransformMs?: number;
 }): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
@@ -262,11 +272,17 @@ function fakeContext(options?: {
   const ctx: PluginContext = {
     location: { directory: options?.projectDir ?? projectDir },
     tool: {
-      transform: (fn) =>
-        fn({
-          namespace: (ns) => namespaces.push(ns),
-          add: (tool) => tools.push(tool),
-        }),
+      transform: (fn) => {
+        const editor = {
+          namespace: (ns: { name: string; description: string }) => namespaces.push(ns),
+          add: (tool: ToolDefinition) => tools.push(tool),
+        };
+        if (options?.deferTransformMs !== undefined) {
+          setTimeout(() => fn(editor), options.deferTransformMs);
+        } else {
+          fn(editor);
+        }
+      },
       execute: {
         before: (handler: HookHandler) => beforeHandlers.push(handler),
       },
@@ -317,6 +333,19 @@ function captureWarnLines(fn: () => void): string[] {
     console.warn = original;
   }
   return lines;
+}
+
+/**
+ * Poll `condition` until true or `timeoutMs` elapses (then fail loudly).
+ * Condition-based waiting for deferred host effects (#413) — never a
+ * fixed sleep hoped to be long enough.
+ */
+async function waitUntil(condition: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2));
+  }
 }
 
 function extractMessages(parsed: unknown): Array<Record<string, unknown>> {
@@ -371,7 +400,13 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
     expect(namespaces).toEqual([{ name: "teamwork", description: expect.any(String) }]);
-    expect(tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    // #416: the host-visible contract is the tool INVENTORY as a set (names +
+    // namespace/codemode below), not registration order — a legitimate
+    // reorder in registerTools must not false-red here, while a dropped/
+    // renamed/duplicated tool still fails (size + set equality).
+    const registeredNames = tools.map((tool) => tool.name);
+    expect(new Set(registeredNames).size).toBe(registeredNames.length);
+    expect(new Set(registeredNames)).toEqual(new Set(EXPECTED_TOOLS));
     for (const tool of tools) {
       expect(tool.options).toEqual({ namespace: "teamwork", codemode: false });
       expect(tool.input.type).toBe("object");
@@ -604,8 +639,11 @@ describe("run + board roundtrip (temp XDG store)", () => {
     const invalidViewText = expectError(
       await toolByName(tools, "view_write").execute({ runId, view: {} }, { agent: "narrator" }),
     );
-    // Prove core validation (not the agent gate) rejected it: exact message.
-    expect(invalidViewText).toBe('ERROR: view is missing required key "version"');
+    // Prove core validation (not the agent gate) rejected it (#416: assert
+    // the behavioral parts — ERROR prefix + named missing key — not the
+    // exact sentence, so wording tweaks don't false-red):
+    expect(invalidViewText.startsWith("ERROR:")).toBe(true);
+    expect(invalidViewText).toContain('missing required key "version"');
     expect(invalidViewText).not.toContain("view_write denied");
     // Authorize first (coordinator) so this exercises core validation, not the agent gate (#113).
     const invalidPlanText = expectError(
@@ -1288,6 +1326,88 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       }
       expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
       expect(lines.join("\n")).not.toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  // #413 remainder: the #438 tests above fire the stored callback by hand
+  // (synchronously) or never fire it. The host instead fires ASYNC,
+  // deferred past setup-end — so no tools and no registration signal may
+  // exist at setup-end, and tool USE must work after the deferred fire.
+  // The default fakeContext fires synchronously, which hides exactly this
+  // coupling; `deferTransformMs` models the host timing faithfully.
+  test("#413: async-deferred transform registers after setup-end (no tools/signals before fire), tools usable after", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "2000";
+    try {
+      const captured = fakeContext({ deferTransformMs: 30 });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        // Synchronously after setup-end (host reality): nothing registered,
+        // and honestly no completion/degradation signal either yet.
+        expect(captured.tools).toHaveLength(0);
+        expect(lines.join("\n")).not.toContain("registered");
+        expect(lines.join("\n")).not.toContain("degraded");
+        await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).not.toContain("degraded");
+      expect(lines.join("\n")).not.toContain("never fired");
+      // Tool USE after deferred registration (the sync-fake blind spot):
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "deferred" });
+      expect(resultText(ping)).toBe("pong:deferred");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#413: transform firing after the watchdog bound warns degraded first, then still registers and serves tools", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
+    try {
+      const captured = fakeContext({ deferTransformMs: 90 });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        expect(captured.tools).toHaveLength(0);
+        await waitUntil(
+          () => lines.join("\n").includes("never fired within"),
+          "watchdog degraded WARN for unfired transform",
+        );
+        // At watchdog time the callback has still not fired (90ms > 20ms):
+        expect(captured.tools).toHaveLength(0);
+        await waitUntil(() => captured.tools.length === 19, "late deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      const joined = lines.join("\n");
+      expect(joined).toContain("[teamwork] WARN: tool registration degraded");
+      expect(joined).toContain("[teamwork] registered 19 tools");
+      // Ordering is the contract: degraded WARN strictly before the
+      // eventual success signal, never the reverse, never silent.
+      expect(joined.indexOf("never fired within")).toBeLessThan(joined.indexOf("[teamwork] registered 19 tools"));
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "late" });
+      expect(resultText(ping)).toBe("pong:late");
       if (!cleanup) throw new Error("setup returned no cleanup");
       expect(cleanup().join("\n")).not.toContain("never fired");
     } finally {
@@ -2969,7 +3089,12 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(members).toHaveLength(1);
     const member = members[0] as Record<string, unknown>;
     const sessionID = String(member["sessionID"] ?? "");
-    expect(sessionID).toMatch(/^ses_3d1fake_/);
+    // #416: assert the host-visible binding (a created session id that the
+    // host recorded creation for), never the fake's minted-id format —
+    // renaming the fake's id scheme must not false-red this.
+    expect(typeof sessionID).toBe("string");
+    expect(sessionID.length).toBeGreaterThan(0);
+    expect(captured.host.sessions.has(sessionID)).toBe(true);
     expect(member["createdSeq"]).toBe(1);
 
     const record = getMember(handle.runDir, "alpha");
@@ -3113,28 +3238,44 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
   test("#388 swarm_add fan-out prompt failure: retry re-prompts the bound member, brief posted once", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue388-prompt-resume" });
-    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
-    captured.host.promptThrowSessions.add(predicted);
+    // #416: arm the failure by BEHAVIOR (first prompt call throws), never by
+    // predicting the fake's next minted session id from its counter. The
+    // bound session id is read back from the registry after the failure.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origPrompt = sessionApi["prompt"] as (arg?: unknown) => Promise<unknown>;
+    let promptAttempts = 0;
+    let failFirstPrompt = true;
+    sessionApi["prompt"] = async (arg?: unknown) => {
+      promptAttempts += 1;
+      if (failFirstPrompt && promptAttempts === 1) throw new Error("boom-prompt-first");
+      return origPrompt(arg);
+    };
     const add = toolByName(captured.tools, "swarm_add").execute;
     const first = expectError(
       await add({ runId: handle.runId, name: "q", brief: "prompt resume brief", n: 2 }, coordCtx),
     );
     expect(first).toContain("prompt step failed");
-    expect(getMember(handle.runDir, "q-1").sessionID).toBe(predicted);
+    const q1Session = getMember(handle.runDir, "q-1").sessionID;
+    expect(q1Session).not.toBeNull();
+    expect(q1Session as string).not.toBe("");
     expect(readBoard(handle.runDir, 0)).toHaveLength(1);
 
-    captured.host.promptThrowSessions.delete(predicted);
+    failFirstPrompt = false;
     const members = await addViaTool(captured, handle.runId, { name: "q", brief: "prompt resume brief", n: 2 });
     expect(members.map((m) => m["name"])).toEqual(["q-1", "q-2"]);
-    expect(members[0]?.["sessionID"]).toBe(predicted);
+    expect(members[0]?.["sessionID"]).toBe(q1Session);
     expect(readBoard(handle.runDir, 0).map((m) => m.text)).toEqual([
       "@q-1 prompt resume brief",
       "@q-2 prompt resume brief",
     ]);
-    // q-1 prompted twice in total (failed attempt + resume re-prompt),
-    // never re-created.
-    const q1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === predicted);
-    expect(q1Prompts).toHaveLength(2);
+    // q-1 was attempted twice in total (1 failed wrapper attempt + 1
+    // successful resume re-prompt reaching the fake host), never
+    // re-created: exactly one recorded prompt for its bound session.
+    expect(promptAttempts).toBe(3);
+    const q1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === q1Session);
+    expect(q1Prompts).toHaveLength(1);
+    expect(getMember(handle.runDir, "q-2").sessionID).not.toBeNull();
+    expect(getMember(handle.runDir, "q-2").sessionID).not.toBe(q1Session);
   });
 
   test("#390 hung session.create: swarm_add times out instead of wedging forever", async () => {
@@ -3292,23 +3433,27 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });
     const sessionsBefore = captured.host.sessions.size;
-    // The fake create assigns the next id; pre-arm its prefix by throwing
-    // for every prompt via a wildcard session id is impractical, so arm by
-    // predicting the monotonic id the fake will issue next.
-    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
-    captured.host.promptThrowSessions.add(predicted);
+    // #416: arm by behavior (the first prompt throws), never by predicting
+    // the fake's next minted id. The live session id is read back from the
+    // member registry — the host-visible ground truth — and the error must
+    // name THAT id.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    sessionApi["prompt"] = async () => {
+      throw new Error("boom-prompt-gamma");
+    };
     const failed = expectError(
       await toolByName(captured.tools, "swarm_add").execute(
         { runId: handle.runId, name: "gamma", brief: "prompt me" },
         coordCtx,
       ),
     );
+    const gammaSession = getMember(handle.runDir, "gamma").sessionID;
+    expect(gammaSession).not.toBeNull();
     expect(failed).toContain("prompt step failed");
     expect(failed).toContain("session");
-    expect(failed).toContain(predicted);
+    expect(failed).toContain(gammaSession as string);
     expect(captured.host.sessions.size).toBe(sessionsBefore + 1);
-    expect(getMember(handle.runDir, "gamma").sessionID).toBe(predicted);
-    void sessionsBefore;
+    expect(captured.host.sessions.has(gammaSession as string)).toBe(true);
   });
 
   test("swarm_add fork: context tail (last 20) is injected before the brief; unresolvable fork creates nothing", async () => {
@@ -3388,6 +3533,11 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     addMember(handle.runDir, { name: "killedone", sessionID: "ses_status_killed", agent: "worker" });
     markMemberKilled(handle.runDir, "killedone");
     addMember(handle.runDir, { name: "brokenone", sessionID: "ses_status_broken", agent: "worker" });
+    // #416: token expectations derive from THIS test's controlled host
+    // tokens (cache excluded per GROUND_TRUTH §8 live-stream semantics),
+    // never from the fake get()'s default breakdown.
+    captured.host.tokensOverride = { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } };
+    const expectedTokens = 10 + 5 + 2;
     captured.host.getBusy.add("ses_status_busy");
     captured.host.getThrow.add("ses_status_broken");
 
@@ -3401,9 +3551,10 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(byName.get("busyone")).toContain("state=working");
     expect(byName.get("busyone")).toContain("model=declared-1");
     expect(byName.get("busyone")).toContain("channels=main");
-    expect(byName.get("busyone")).toContain("tokens=17");
+    expect(byName.get("busyone")).toContain(`tokens=${expectedTokens}`);
+    expect(byName.get("busyone")).not.toContain(`tokens=${expectedTokens + 999}`);
     expect(byName.get("idleone")).toContain("state=waiting");
-    expect(byName.get("idleone")).toContain("tokens=17");
+    expect(byName.get("idleone")).toContain(`tokens=${expectedTokens}`);
     expect(byName.get("stoppedone")).toContain("state=stopped");
     expect(byName.get("stoppedone")).toContain("session=unbound");
     expect(byName.get("stoppedone")).toContain("tokens=unknown");
@@ -4572,6 +4723,10 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
     const captured = wfSetup();
+    // #416: controlled host tokens, deliberately distinct from the fake's
+    // defaults (input 30 + output 7 + reasoning 3 = 40; cache 999/7 excluded
+    // from total_tokens per GROUND_TRUTH §8, so 1046 would prove inclusion).
+    captured.host.tokensOverride = { input: 30, output: 7, reasoning: 3, cache: { read: 999, write: 7 } };
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
     const out = await runWorkflow(captured, {
       description: "happy",
@@ -4590,8 +4745,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       }),
     });
     expect(out["status"]).toBe("completed");
-    // Fake get tokens: input 10 + output 5 + reasoning 2 = 17; cache 999/7 excluded.
-    expect(out["result"]).toEqual({ n: 7, total: 17 });
+    // Controlled tokens above: 30 + 7 + 3 = 40 total, cache excluded.
+    expect(out["result"]).toEqual({ n: 7, total: 40 });
     expect(out["phases"]).toEqual(["main"]);
     expect(out["logs"]).toEqual(expect.arrayContaining([expect.stringContaining("starting")]));
     const creates = hostCreateArgs(captured);
