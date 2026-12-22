@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   findEmptyCatchOffsets,
   hasEmptyCatch,
+  hasExplicitAnyOrTsIgnore,
   hasFocusedOrSkippedTest,
   maskNonCode,
 } from "../../scripts/lint.mjs";
@@ -94,6 +95,35 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest("const only = cfg.only;")).toBe(false);
     expect(hasFocusedOrSkippedTest('// test.only("x")\ntest("x", () => {});')).toBe(false);
     expect(hasFocusedOrSkippedTest('const s = "test.only(";\ntest("x", () => {});')).toBe(false);
+  });
+});
+
+describe("lint hasExplicitAnyOrTsIgnore (#281)", () => {
+  test("flags explicit any in type positions", () => {
+    expect(hasExplicitAnyOrTsIgnore("const x: any = 1;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("const v = f() as any;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type T = Array<any>;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type R = Record<string, any>;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("function g(): any { return 1; }")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type U = string | any;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("type W<T extends any> = T;")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("const y = <any>z;")).toBe(true);
+  });
+
+  test("flags @ts-ignore / @ts-nocheck comment directives", () => {
+    expect(hasExplicitAnyOrTsIgnore("// @ts-ignore\nfoo();")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("foo(); // @ts-ignore reason\nbar();")).toBe(true);
+    expect(hasExplicitAnyOrTsIgnore("/* @ts-nocheck */")).toBe(true);
+  });
+
+  test("does not flag prose, strings, or identifiers containing any", () => {
+    expect(hasExplicitAnyOrTsIgnore("// any old thing\nconst x = 1;")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore('const s = "any";')).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore('const s = "@ts-ignore";')).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("const anything = manyThings();")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("obj.any();")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("const any = 1;")).toBe(false);
+    expect(hasExplicitAnyOrTsIgnore("type Cfg = { any: string };")).toBe(false);
   });
 });
 

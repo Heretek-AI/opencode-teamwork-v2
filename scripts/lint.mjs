@@ -8,6 +8,9 @@
  *     promise `.catch(...)` handler, that after stripping comments holds
  *     no effectful statement (empty, `;`-only, comment-only, or made only
  *     of noop statements such as `void 0;` / a bare literal or identifier).
+ *  4. no explicit `any` type or `@ts-ignore`/`@ts-nocheck` directive in
+ *     src/ (#281 no-suppression gate): `any` is judged on masked code in
+ *     type positions only, directives only in comment position.
  *
  * Scanner heuristic (best-effort, zero-dependency, linear-time):
  *  - `maskNonCode` blanks comments, string/template contents and regex
@@ -907,6 +910,93 @@ export function hasFocusedOrSkippedTest(text) {
   return hasFocusedOrSkippedInMasked(text, maskNonCode(text));
 }
 
+/**
+ * Explicit `any` in a type position in masked text (#281): a standalone
+ * `any` word whose previous non-whitespace token is a type introducer
+ * (`:`, `<`, `,`, `(`, `|`, `&`, `[`, `=`, `?`) or one of the keywords
+ * `as`/`extends`/`satisfies`/`is`. Member access (`x.any`), calls
+ * (`any(...)`), declaration names (`const any`), property names
+ * (`{ any: ... }`) and identifiers merely containing `any` are not
+ * flagged. Comments/strings/regexes are already masked out, so prose
+ * uses of the word "any" never match.
+ * @param {string} masked
+ * @returns {boolean}
+ */
+function hasExplicitAnyInMasked(masked) {
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("any", from);
+    if (at === -1) return false;
+    from = at + "any".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + 3])) continue;
+    let p = at - 1;
+    while (p >= 0 && isWhitespace(masked[p])) p -= 1;
+    const prevCh = p >= 0 ? (masked[p] ?? "") : "";
+    if (prevCh === "" || prevCh === ".") continue;
+    let wStart = p + 1;
+    while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
+    const prevWord = masked.slice(wStart, p + 1);
+    if (prevWord === "as" || prevWord === "extends" || prevWord === "satisfies" || prevWord === "is") return true;
+    if (prevCh === "(") {
+      // Call argument `f(any)` vs grouping/tuple `(any)`: a call's paren
+      // follows an operand (identifier, `)`, `]`); anything else groups.
+      let q = p - 1;
+      while (q >= 0 && isWhitespace(masked[q])) q -= 1;
+      const beforeParen = q >= 0 ? (masked[q] ?? "") : "";
+      if (isIdChar(beforeParen) || beforeParen === ")" || beforeParen === "]" || beforeParen === ".") continue;
+      return true;
+    }
+    if (prevCh === ":" || prevCh === "<" || prevCh === "," || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "=" || prevCh === "?") {
+      return true;
+    }
+  }
+}
+
+/**
+ * `@ts-ignore`/`@ts-nocheck` directive in comment position (#281): the
+ * occurrence must sit in masked-out (non-code) text and its line prefix
+ * must end at a comment opener (`//`, `/*`, or a docblock `*`), so the
+ * same spelling inside a string literal is not flagged.
+ * @param {string} original
+ * @param {string} masked
+ * @returns {boolean}
+ */
+function hasTsIgnoreInText(original, masked) {
+  for (const needle of ["@ts-ignore", "@ts-nocheck"]) {
+    let from = 0;
+    for (;;) {
+      const at = original.indexOf(needle, from);
+      if (at === -1) break;
+      from = at + needle.length;
+      const m = masked[at];
+      if (m === undefined || !isWhitespace(m)) continue;
+      const lineStart = original.lastIndexOf("\n", at - 1) + 1;
+      const prefix = trimWhitespace(original.slice(lineStart, at));
+      if (prefix === "" || prefix.endsWith("//") || prefix.endsWith("/*") || prefix.endsWith("*")) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} original
+ * @param {string} masked
+ * @returns {boolean}
+ */
+function hasExplicitAnyOrTsIgnoreInMasked(original, masked) {
+  return hasExplicitAnyInMasked(masked) || hasTsIgnoreInText(original, masked);
+}
+
+/**
+ * True when `text` uses an explicit `any` type or a
+ * `@ts-ignore`/`@ts-nocheck` directive (#281; gated in src/ only).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasExplicitAnyOrTsIgnore(text) {
+  return hasExplicitAnyOrTsIgnoreInMasked(text, maskNonCode(text));
+}
+
 /** @type {string[]} */
 const violations = [];
 
@@ -920,6 +1010,7 @@ function check(path) {
   const masked = maskNonCode(text);
   if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.only/xit/xdescribe)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
+  if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck (no-suppression gate, #281)`);
 }
 
 /**
@@ -947,7 +1038,7 @@ function runMain() {
     for (const v of violations) console.error(v);
     process.exit(1);
   }
-  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/)");
+  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/, no explicit any/@ts-ignore in src/)");
 }
 
 function isMainModule() {
