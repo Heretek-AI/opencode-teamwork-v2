@@ -55,7 +55,7 @@ jobs:
           # npm `opencode-ai` latest is the old v1 line (verified 2026-12-22);
           # the v2 host ships only via GitHub releases. Latest = releases/latest.
           # Absolute path: GITHUB_PATH updates later steps, not this shell.
-          curl -fsSL -o "$RUNNER_TEMP/oc.tar.gz" \
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/oc.tar.gz" \
             "https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-x64.tar.gz"
           tar -xzf "$RUNNER_TEMP/oc.tar.gz" -C "$RUNNER_TEMP/oc-bin"
           "$RUNNER_TEMP/oc-bin/opencode" --version
@@ -125,20 +125,32 @@ jobs:
       - name: Record outcome and diagnostics
         id: record
         if: always()
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PREP_OUTCOME: ${{ steps.prep.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          DEPS_OUTCOME: ${{ steps.deps.outcome }}
+          UNIT_OUTCOME: ${{ steps.unit.outcome }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
         run: |
           set -uo pipefail
-          install_outcome="${{ steps.install.outcome }}"
-          prep_outcome="${{ steps.prep.outcome }}"
-          smoke_outcome="${{ steps.smoke.outcome }}"
-          deps_outcome="${{ steps.deps.outcome }}"
-          unit_outcome="${{ steps.unit.outcome }}"
+          install_outcome="$INSTALL_OUTCOME"
+          prep_outcome="$PREP_OUTCOME"
+          smoke_outcome="$SMOKE_OUTCOME"
+          deps_outcome="$DEPS_OUTCOME"
+          unit_outcome="$UNIT_OUTCOME"
+          ok=success
           version="$("$RUNNER_TEMP/oc-bin/opencode" --version 2>/dev/null || echo unknown)"
           # Infra = a prerequisite failed before a check could run; drift =
           # a check that ran failed. Skipped smoke/unit due to failed
           # prep/deps are infra, never drift.
-          if [ "$install_outcome" != "success" ] || [ "$prep_outcome" != "success" ] || [ "$deps_outcome" != "success" ]; then
+          if [ "$install_outcome" != "$ok" ] || [ "$prep_outcome" != "$ok" ] || [ "$deps_outcome" != "$ok" ]; then
             outcome=infra
-          elif [ "$smoke_outcome" != "success" ] || [ "$unit_outcome" != "success" ]; then
+          elif [ "$smoke_outcome" != "$ok" ] || [ "$unit_outcome" != "$ok" ]; then
             outcome=drift
           else
             outcome=ok
@@ -153,9 +165,9 @@ jobs:
             echo "smoke: $smoke_outcome"
             echo "deps: $deps_outcome"
             echo "unit: $unit_outcome"
-            echo "run_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "ref: ${{ github.ref }}"
-            echo "sha: ${{ github.sha }}"
+            echo "run_url: $SERVER_URL/$REPO/actions/runs/$RUN_ID"
+            echo "ref: $REF"
+            echo "sha: $SHA"
           } > "$RUNNER_TEMP/diagnostics/diagnostics.txt"
           cp "$RUNNER_TEMP/plugin-list.log" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
           cp "$RUNNER_TEMP/agents.json" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
@@ -166,7 +178,7 @@ jobs:
 
       - name: Upload diagnostics artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d0ad7e90b518e65e5e8e2b3a1b8 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: host-drift-diagnostics
           path: ${{ runner.temp }}/diagnostics/
