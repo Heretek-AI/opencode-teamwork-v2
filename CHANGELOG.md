@@ -4,6 +4,10 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Host-drift probe (#114)**: scheduled/manual workflow installs the
+  latest release CLI, runs a no-model catalog smoke + unit check, and
+  files a single deduped drift issue (infra distinguished from drift);
+  green and sabotage-red dispatches proven.
 - **Leaf supervision (#112)**: real-runtime probe reproduced narration-only
   zero-artifact completion; coordinator prompt now requires board-verified
   `[done]` + on-disk artifacts and fresh-spawn re-wake; CLI `status`
