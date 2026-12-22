@@ -15,9 +15,12 @@
 # Artifacts per run in .audit-traces/<team-id>/<run-id>/:
 #   command.json stdout.log stderr.log stream.jsonl subprocesses.log
 #   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
-#   skipped-files.log (brain/conversations files newer than the start marker
-#   that were NOT copied, with path + reason: size/filter — so an incomplete
-#   capture is self-evident from the bundle instead of hidden by MANIFEST)
+#   skipped-files.log (brain/conversations/workspace files newer than the
+#   start marker that were NOT copied, with path + reason:
+#   size/filter/binary/copy-missing — a final completeness pass records
+#   copy/redact failures and late arrivals as copy-missing before the
+#   MANIFEST is written (#355), so an incomplete capture is
+#   self-evident from the bundle instead of hidden by MANIFEST)
 # Logs are redacted (tokens/keys JWTs) before they enter the bundle; raw
 # captures live only in a mktemp dir that is shredded on exit.
 set -u
@@ -663,6 +666,55 @@ find "$BUNDLE/agent-traces" -type f ! -name '*.db' ! -name '*.sqlite' ! -name '*
   cat "$RAW_DIR/tmp-copy" >"$f" 2>/dev/null || true
 done
 echo "# workspace skipped count: $(grep -c '^workspace/' "$BUNDLE/skipped-files.log" 2>/dev/null || echo 0)" >>"$BUNDLE/skipped-files.log"
+
+# Final completeness pass (#355): re-scan for allowlisted <10M files
+# newer than the marker whose bundle counterpart is MISSING (copy/redact
+# failures above are swallowed by `|| true`, and files landing after
+# the copy scan would otherwise vanish) or EMPTY while the source is
+# non-empty (redact() turns a vanished source into an empty payload).
+# Every such file is recorded in skipped-files.log as copy-missing
+# BEFORE finish_manifest, so a MANIFEST-valid bundle can no longer
+# silently omit payloads the snapshot proves existed (Run-1 team-09
+# bundles omitted members.json/swarm.json this way). Workspace entries
+# already logged by the redaction pass (size/binary) are not repeated.
+FINAL_TMP="$RAW_DIR/final-missing.tmp"
+: >"$FINAL_TMP"
+if [ -d "$GEM_BRAIN" ]; then
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    dst="$BUNDLE/agent-traces/gemini-brain/${f#"$GEM_BRAIN"/}"
+    if [ ! -f "$dst" ]; then
+      printf 'brain/%s\tcopy-missing\n' "${f#"$GEM_BRAIN"/}" >>"$FINAL_TMP"
+    elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+      rm -f "$dst"
+      printf 'brain/%s\tcopy-missing\n' "${f#"$GEM_BRAIN"/}" >>"$FINAL_TMP"
+    fi
+  done
+fi
+if [ -d "$GEM_CONV" ]; then
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    dst="$BUNDLE/agent-traces/gemini-conversations/$(basename "$f")"
+    if [ ! -f "$dst" ]; then
+      printf 'conversations/%s\tcopy-missing\n' "${f#"$GEM_CONV"/}" >>"$FINAL_TMP"
+    elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+      rm -f "$dst"
+      printf 'conversations/%s\tcopy-missing\n' "${f#"$GEM_CONV"/}" >>"$FINAL_TMP"
+    fi
+  done
+fi
+(cd "$WORKSPACE" && find . -type f -newer "$MARKER" ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' -size -10M -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+  dst="$BUNDLE/agent-traces/$f"
+  rel="${f#./}"
+  if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
+    continue
+  fi
+  if grep -Fq "workspace/$rel" "$BUNDLE/skipped-files.log" 2>/dev/null; then
+    continue
+  fi
+  [ -f "$dst" ] && rm -f "$dst"
+  printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
+done
+sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
 
 write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE"
 finish_manifest

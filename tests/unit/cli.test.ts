@@ -22,6 +22,7 @@ import {
   normalizeBoardMessages,
   normalizeProbeResult,
   opencodeConfigPath,
+  pluginPathForCliDir,
   PACKAGE_VERSION,
   parseExperimentalConfig,
   formatTierLine,
@@ -764,6 +765,37 @@ describe("doctor plugin check (#142)", () => {
     expect(dirRun.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
   });
 
+  test("#437 garbage plugin file is invalid via parse probe, not '(found)'", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-plugin-garbage-"));
+    const garbagePath = join(dir, "teamwork.js");
+    writeFileSync(garbagePath, "not a plugin {{{\n");
+    const garbageRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: garbagePath,
+    });
+    expect(await main(["doctor"], garbageRun.io)).toBe(0);
+    expect(garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes("(found)"))).toBe(false);
+    expect(
+      garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes(garbagePath) && l.includes("invalid:")),
+    ).toBe(true);
+    expect(garbageRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    // Control: syntactically valid JS/TS remains "(found)" with no WARN.
+    const validPath = join(dir, "valid.ts");
+    writeFileSync(validPath, "export default { id: \"x\" };\n");
+    const validRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: validPath,
+    });
+    expect(await main(["doctor"], validRun.io)).toBe(0);
+    expect(validRun.out.some((l) => l.startsWith("plugin:") && l.includes(validPath) && l.includes("(found)"))).toBe(
+      true,
+    );
+    expect(validRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(false);
+  });
+
   test("default search covers project .opencode/plugins and the global plugins dir, reporting both", async () => {
     const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
     const projectPlugin = join(projectDir, ".opencode", "plugins", "teamwork.js");
@@ -1160,6 +1192,27 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     const pluginPath = defaultPluginPath();
     expect(pluginPath).toBe(join(import.meta.dir, "../../src/plugin/index.ts"));
     expect(readFileSync(pluginPath, "utf8")).toContain("opencode-teamwork");
+  });
+
+  test("#436 pluginPathForCliDir resolves in both src/ and dist/ layouts (never a phantom .ts)", () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-pluginpath-"));
+    // src layout: <root>/src/cli + <root>/src/plugin/index.ts
+    const srcCli = join(root, "src", "cli");
+    const srcPlugin = join(root, "src", "plugin", "index.ts");
+    mkdirSync(join(root, "src", "plugin"), { recursive: true });
+    writeFileSync(srcPlugin, "// src plugin\n");
+    expect(pluginPathForCliDir(srcCli)).toBe(srcPlugin);
+    // dist layout (shipped bundle, #394): <root>/dist/cli + .js only.
+    const distCli = join(root, "dist", "cli");
+    const distPlugin = join(root, "dist", "plugin", "index.js");
+    mkdirSync(join(root, "dist", "plugin"), { recursive: true });
+    writeFileSync(distPlugin, "// dist plugin\n");
+    expect(pluginPathForCliDir(distCli)).toBe(distPlugin);
+    expect(readFileSync(pluginPathForCliDir(distCli), "utf8")).toContain("dist plugin");
+    // Neither present: fall back to the historical src-layout default.
+    expect(pluginPathForCliDir(join(root, "elsewhere", "cli"))).toBe(
+      join(root, "elsewhere", "plugin", "index.ts"),
+    );
   });
 
   test("collectDoctorInfo reads a real temp config file: valid parses clean, corrupt WARNs", () => {

@@ -74,8 +74,11 @@
  * isolated so one registrar failure cannot break `setup` (but is loud via
  * the guarded `[teamwork] WARN` signal, #169). The returned `hooks` record
  * keeps the long-name keys for compatibility. Deny here mutates
- * (`effect: "deny"` / `denied: true`) the event object, read back to verify
- * it took effect — see `markDenied`. Live-host verdict (2026-12-22 Tier B1
+ * (`effect: "deny"` / `denied: true`) the event object; read-back
+ * verifies it only on `permission.evaluate` — on
+ * `tool.execute.before` the host discards both fields (copy-back is
+ * tool/input only), so that deny is loud-unverified by construction
+ * (#286) — see `markDenied`. Live-host verdict (2026-12-22 Tier B1
  * probe, GROUND_TRUTH §9, v2.6.6): the `permission.evaluate` mutation IS
  * honoured (narrator shell permission-rejected under allow-all
  * frontmatter; worker-identity control executed), but the
@@ -104,6 +107,11 @@
  * no `ctx.log` and surfaces plugin `console.warn` under `--print-logs`);
  * successful registration emits `[teamwork] registered N tools` on the same
  * channel so the host-drift smoke can assert positive evidence (#201).
+ * Because v2.6.6 defers the transform callback past setup-end, an
+ * accepted-but-never-fired callback is signalled by a bounded watchdog
+ * (`TEAMWORK_TRANSFORM_WATCHDOG_MS`, default 5000ms) and deterministically
+ * at cleanup/unload if it still never fired (#438/#287) — never by a
+ * fabricated synchronous claim at setup-end.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -3188,24 +3196,38 @@ function eventIsNarrator(event: unknown): boolean {
 }
 
 /**
- * Mutate `effect`/`denied` on the event when the host object allows it,
- * then READ BACK to verify the mutation actually took effect (#169). On
- * frozen/non-extensible events or silent set failures the deny is loud
- * (`[teamwork] WARN` through the guarded signal) instead of silently
- * allowing execution. Never throws into the host (#150/#163).
+ * Mutate `effect`/`denied` on the event when the host object allows it.
+ * The two hook surfaces differ fundamentally (#286, binary-proven on
+ * v2.6.6/v2.6.7 copy-back analysis + the Tier B1 live probe,
+ * GROUND_TRUTH §9):
  *
- * Live-host verdict (2026-12-22 Tier B1 probe, GROUND_TRUTH §9, opencode
- * v2.6.6): the `permission.evaluate` mutation IS honoured — a narrator
- * shell attempt under allow-all frontmatter was permission-rejected after
- * this mutation read back, while a worker-identity control executed. The
- * `tool.execute.before` mutation was observed NOT blocking in the same
- * probe (the custom tool body still ran and its own gate denied) —
- * enforcement on that surface rests on the tool-body checks of
- * teamwork-owned tools, not this mutation. The loud signal below covers
- * the not-applied case on either
- * surface.
+ * - `permission.evaluate`: the host passes the ORIGINAL event object
+ *   and its evaluator reads back `effect`. The mutation is honoured
+ *   (narrator shell attempt under allow-all frontmatter was
+ *   permission-rejected; worker control executed), so READ BACK here
+ *   verifies the mutation took effect (#169). On
+ *   frozen/non-extensible events or silent set failures the deny is
+ *   loud (`[teamwork] WARN` through the guarded signal) instead of
+ *   silently allowing execution.
+ * - `tool.execute.before`: the host hands handlers a COPY and copies
+ *   back only `tool`/`input`; `effect`/`denied` are discarded and the
+ *   consumer reads only `tool`/`input`. Read-back on the copy therefore
+ *   proves NOTHING on this surface (#286 false confidence) — the deny
+ *   is unverified-by-construction here: it is still marked (defence in
+ *   depth for any host that does honour it) but always emitted as a
+ *   loud unverified WARN, and enforcement rests on the deterministic tool-body
+ *   gates of teamwork-owned tools, never on this mutation. No wording
+ *   in this file may claim execute.before enforcement.
+ *
+ * Never throws into the host (#150/#163).
  */
-function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?: unknown): void {
+function markDenied(
+  event: HookEvent,
+  notes: string[],
+  reason: string,
+  hostCtx: unknown,
+  surface: "permission.evaluate" | "tool.execute.before",
+): void {
   const loudNotApplied = (detail: string): void => {
     loudSignal(
       hostCtx,
@@ -3224,6 +3246,15 @@ function markDenied(event: HookEvent, notes: string[], reason: string, hostCtx?:
     if (safeGet(event, "effect") !== "deny" || safeGet(event, "denied") !== true) {
       notes.push(`deny not applied (mutation unverified): ${reason}`);
       loudNotApplied("mutation unverified");
+      return;
+    }
+    if (surface === "tool.execute.before") {
+      notes.push(`deny marked unverified (tool.execute.before host discards effect/denied): ${reason}`);
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: tool.execute.before deny unverified (host discards effect/denied, copies back only tool/input): ${reason} — this denial may not block execution; enforcement rests on tool-body gates of teamwork-owned tools (GROUND_TRUTH §9 Tier B1, #286)`,
+      );
       return;
     }
     notes.push(`deny marked: ${reason}`);
@@ -5201,13 +5232,13 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       // bash/shell.execute/tool-field shell variants must not slip past.
       const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
-        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx);
+        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
       }
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
       const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
       if (spawnAction && isSwarmSubagentRoleAgent(event)) {
-        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx);
+        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx, "permission.evaluate");
       } else if (spawnAction) {
         // #243-residual (3D1): a session this process bound to a member
         // must not spawn regardless of its agent name (e.g. `general`).
@@ -5219,6 +5250,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
             hostCtx,
+            "permission.evaluate",
           );
         }
       }
@@ -5240,10 +5272,10 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       // actions may not be permission-checked by the host. All other
       // agents keep their existing rules (no general role table here).
       if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
-        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       if (isBoardWaitTool(toolName) && eventIsNarrator(event)) {
-        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
         markDenied(
@@ -5251,10 +5283,11 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
           notes,
           `view_write requires narrator/coordinator (agent: ${display})`,
           hostCtx,
+          "tool.execute.before",
         );
       }
       if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
-        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx);
+        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       // Swarm subagent-role agents must not spawn subagents (#243).
       if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(event)) {
@@ -5263,6 +5296,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
           notes,
           `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
           hostCtx,
+          "tool.execute.before",
         );
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
@@ -5273,6 +5307,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
             hostCtx,
+            "tool.execute.before",
           );
         }
       }
@@ -5393,6 +5428,33 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   };
 }
 
+/**
+ * Never-fired transform watchdog bound (#438/#287): on v2.6.6 the host
+ * invokes the transform callback deferred (~60ms after setup returns,
+ * GROUND_TRUTH §9), so setup-end cannot honestly claim registration —
+ * nor honestly claim degradation — for an accepted-but-unfired callback.
+ * The watchdog is the honest later detection point: if the callback has
+ * not fired within the bound, emit the degraded WARN (registration may
+ * still complete afterwards; the registered line then follows). Default
+ * 5000ms is ~80x the probed deferral, prompt within a live session, and
+ * short-lived host commands that exit first are still caught by the
+ * host-drift positive-evidence grep. `TEAMWORK_TRANSFORM_WATCHDOG_MS`
+ * (integer 1..600000) overrides it (operator/test knob, mirroring
+ * `TEAMWORK_HOST_TIMEOUT_MS`); invalid values fall back to the default.
+ * The cleanup/unload signal in `setup` covers never-fired-before-unload
+ * deterministically regardless of the bound.
+ */
+const TRANSFORM_WATCHDOG_DEFAULT_MS = 5_000;
+
+function transformWatchdogMs(): number {
+  const raw = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+  if (raw !== undefined && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 600_000) return parsed;
+  }
+  return TRANSFORM_WATCHDOG_DEFAULT_MS;
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // Hardcoded, not imported from package.json: the shipped entry may be
@@ -5413,10 +5475,23 @@ const plugin = {
     // returns with the callback unfired; the host invokes it ~60ms later,
     // once per registration context), so the degraded/registered signal
     // is emitted when the callback completes. Setup-end signals only an
-    // unavailable/throwing transform; a transform that accepts the
-    // callback but never fires it stays silent here and fails the
-    // host-drift smoke's positive-evidence grep (#201) — fail-closed.
+    // unavailable/throwing transform. An accepted-but-never-fired
+    // callback is signalled at the honest later detection points
+    // (#438/#287): the bounded watchdog above `plugin` and the
+    // cleanup/unload check below — the host-drift smoke's
+    // positive-evidence grep (#201) remains the external backstop.
     let toolsFailure: string | undefined;
+    let transformAccepted = false;
+    let transformFired = false;
+    let neverFiredWarned = false;
+    let neverFiredNoted = false;
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearWatchdog = (): void => {
+      if (watchdogTimer !== undefined) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = undefined;
+      }
+    };
     const recordToolsFailure = (message: string): void => {
       if (toolsFailure === undefined) toolsFailure = message;
       notes.push(`tool registration degraded: ${message}`);
@@ -5440,6 +5515,8 @@ const plugin = {
           (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
             toolObj,
             (editor: ToolEditor) => {
+              transformFired = true;
+              clearWatchdog();
               let localFailure: string | undefined;
               let localRegistered = 0;
               const fail = (message: string): void => {
@@ -5483,6 +5560,26 @@ const plugin = {
               emitToolSignal(localFailure, localRegistered);
             },
           );
+          transformAccepted = true;
+          if (!transformFired) {
+            const watchdogMs = transformWatchdogMs();
+            watchdogTimer = setTimeout(() => {
+              watchdogTimer = undefined;
+              if (transformFired || neverFiredWarned) return;
+              neverFiredWarned = true;
+              loudSignal(
+                hostCtx,
+                "warn",
+                `[teamwork] WARN: tool registration degraded: tool.transform callback never fired within ${watchdogMs}ms (0 tools registered at watchdog; registration is deferred on v2.6.6, so it may still complete)`,
+              );
+            }, watchdogMs);
+            // The watchdog must never keep a short-lived host process
+            // alive solely to deliver bad news.
+            const timerObj = watchdogTimer as unknown as { unref?: unknown };
+            if (typeof timerObj?.unref === "function") {
+              (timerObj.unref as () => unknown).call(timerObj);
+            }
+          }
         } catch (error) {
           const message = `tool.transform failed: ${errorMessage(error)}`;
           recordToolsFailure(message);
@@ -5508,6 +5605,21 @@ const plugin = {
     }
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
+        clearWatchdog();
+        if (transformAccepted && !transformFired) {
+          if (!neverFiredNoted) {
+            neverFiredNoted = true;
+            recordToolsFailure("tool.transform callback never fired before unload; no tools registered");
+          }
+          if (!neverFiredWarned) {
+            neverFiredWarned = true;
+            loudSignal(
+              hostCtx,
+              "warn",
+              "[teamwork] WARN: tool registration degraded: tool.transform callback never fired before unload (0 tools registered)",
+            );
+          }
+        }
         notes.push("cleanup: plugin unloaded");
         return [...notes];
       },

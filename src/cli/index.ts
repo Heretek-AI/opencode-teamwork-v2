@@ -35,7 +35,7 @@
  * No shell interpolation anywhere: version probes use spawnSync with an argv array.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,10 +111,29 @@ export function opencodeConfigPath(env: EnvMap = process.env): string {
   return join(base, "opencode", "opencode.json");
 }
 
-/** Repo root inferred from this file (src/cli/index.ts); plugin entry is src/plugin/index.ts. */
+/**
+ * Plugin entry for a given CLI directory, in whichever layout the CLI
+ * actually ships (#436): `src/cli/` sits beside `src/plugin/index.ts`,
+ * but the shipped bundle `dist/cli/index.js` sits beside
+ * `dist/plugin/index.js` — hardcoding `index.ts` returned a phantom
+ * path from dist. Prefer the `.ts` candidate when it exists (src
+ * layout and packed tarballs that include both), else the `.js`
+ * candidate when it exists (dist layout), else fall back to the
+ * historical `.ts` default so the return value stays deterministic
+ * for a not-yet-built tree. (`doctor` itself uses search locations,
+ * not this helper — it is the exported default for consumers.)
+ */
+export function pluginPathForCliDir(cliDir: string): string {
+  const tsCandidate = join(cliDir, "..", "plugin", "index.ts");
+  if (existsSync(tsCandidate)) return tsCandidate;
+  const jsCandidate = join(cliDir, "..", "plugin", "index.js");
+  if (existsSync(jsCandidate)) return jsCandidate;
+  return tsCandidate;
+}
+
+/** Plugin entry beside this CLI module, resolved for its own layout (#436). */
 export function defaultPluginPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "..", "plugin", "index.ts");
+  return pluginPathForCliDir(dirname(fileURLToPath(import.meta.url)));
 }
 
 export interface DoctorInfo {
@@ -764,6 +783,47 @@ type PluginCheck =
   | { state: "missing"; path: string }
   | { state: "invalid"; path: string; reason: string };
 
+/**
+ * Parse-only syntax probe for a plugin candidate (#437): `doctor` must
+ * not report a garbage/truncated file as "(found)", but it must also
+ * never EXECUTE or import the candidate — doctor is a diagnostic, and
+ * the candidate is operator-supplied code the host has not loaded.
+ * `Bun.Transpiler.transformSync` parses/transpiles without executing
+ * (the shipped runtime is Bun: `engines` + the `#!/usr/bin/env bun`
+ * shebang + `--target=bun` dist bundles), so a syntax error is
+ * reported invalid while valid JS/TS stays "found". Residual, stated
+ * honestly: a syntactically valid file that is not a plugin still
+ * reads "found" here — the load verdict belongs to the host, whose
+ * "failed to load plugin" log is the backstop; this probe removes the
+ * silent pass for files that cannot even parse. Without a Bun
+ * transpiler the probe fails closed (invalid) rather than reverting
+ * to the old stat-only pass.
+ */
+function pluginSyntaxError(path: string): string | null {
+  type TranspilerCtor = new (options: { loader: string }) => { transformSync: (code: string) => unknown };
+  const transpilerCtor = (globalThis as { Bun?: { Transpiler?: unknown } }).Bun?.Transpiler;
+  if (typeof transpilerCtor !== "function") return "parse probe unavailable (Bun runtime required)";
+  let code: string;
+  try {
+    code = readFileSync(path, "utf8");
+  } catch (error) {
+    return errorMessageOf(error);
+  }
+  const loader = path.endsWith(".tsx")
+    ? "tsx"
+    : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")
+      ? "ts"
+      : path.endsWith(".jsx")
+        ? "jsx"
+        : "js";
+  try {
+    new (transpilerCtor as TranspilerCtor)({ loader }).transformSync(code);
+    return null;
+  } catch (error) {
+    return `does not parse: ${errorMessageOf(error)}`;
+  }
+}
+
 function checkPluginCandidate(path: string): PluginCheck {
   let stat;
   try {
@@ -776,6 +836,8 @@ function checkPluginCandidate(path: string): PluginCheck {
   if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
   if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
   if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
+  const syntaxError = pluginSyntaxError(path);
+  if (syntaxError !== null) return { state: "invalid", path, reason: syntaxError };
   return { state: "ok", path };
 }
 

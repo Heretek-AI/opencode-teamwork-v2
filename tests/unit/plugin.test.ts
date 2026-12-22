@@ -871,8 +871,8 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     }
     // A throwing ctx.log.warn must fall back to console.warn, still never
     // throwing. No tool registrar here, so setup signals degraded at once
-    // (a transform that never fires its callback signals nothing — covered
-    // by the host-drift positive-evidence grep, not a unit assertion).
+    // (a transform that never fires its callback is covered by the
+    // #438/#287 watchdog/cleanup tests below).
     const throwingLog = {
       log: { warn: () => { throw new Error("log boom"); }, error: () => { throw new Error("log boom"); } },
     };
@@ -923,6 +923,100 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
   });
 
+  // #438/#287: a transform that ACCEPTS the callback but never fires it
+  // (host drift) must not stay silent. Registration on v2.6.6 is deferred
+  // (~60ms, GROUND_TRUTH §9), so the honest detection points are a bounded
+  // watchdog after setup and the cleanup/unload signal — never a fake
+  // synchronous claim at setup-end. TEAMWORK_TRANSFORM_WATCHDOG_MS is the
+  // test/operator knob for the watchdog bound (default in setup).
+  test("#438/#287: accept-but-never-fire transform warns via watchdog and cleanup notes", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "10";
+    try {
+      const ctx = { location: { directory: projectDir }, tool: { transform: (_fn: unknown) => {} } };
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(asCtx(ctx));
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+      expect(lines.join("\n")).toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).toContain("tool.transform callback never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#438/#287: cleanup before the watchdog still signals a never-fired transform", () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "600000";
+    try {
+      const ctx = { location: { directory: projectDir }, tool: { transform: (_fn: unknown) => {} } };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      captureWarn(() => {
+        cleanup = plugin.setup(asCtx(ctx));
+      });
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      const cleanupFn = cleanup;
+      let notes: string[] = [];
+      const lines = captureWarn(() => {
+        notes = cleanupFn();
+      });
+      expect(notes.join("\n")).toContain("tool.transform callback never fired");
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+      expect(lines.join("\n")).toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#438/#287: deferred transform firing inside the watchdog window registers without a degraded WARN", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "50";
+    try {
+      let stored: ((editor: unknown) => void) | undefined;
+      const ctx = {
+        location: { directory: projectDir },
+        tool: {
+          transform: (fn: (editor: unknown) => void) => {
+            stored = fn;
+          },
+        },
+      };
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(asCtx(ctx));
+        if (!stored) throw new Error("transform callback was not handed to the host");
+        stored({ namespace: () => {}, add: () => {} });
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).not.toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
     const { ctx } = fakeContext();
     const cleanup = plugin.setup(ctx);
@@ -955,6 +1049,35 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       }
       expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
     });
+  });
+
+  // #286: on tool.execute.before the host hands handlers a copy and
+  // copies back only tool/input (binary-proven, GROUND_TRUTH §9/B1), so
+  // effect/denied read-back on the copy is false confidence. The deny
+  // must be loud-unverified on that surface; permission.evaluate keeps
+  // the read-back-verified path (host passes the original object there).
+  test("#286: tool.execute.before deny is unverified-by-construction; permission.evaluate stays read-back verified", () => {
+    const { ctx } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const permission = cleanup.hooks["permission.evaluate"];
+    const before = cleanup.hooks["tool.execute.before"];
+    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+
+    const beforeLines = captureWarnLines(() => {
+      before({ tool: "teamwork_board_post", agent: "narrator" });
+    });
+    expect(beforeLines.join("\n")).toContain("[teamwork] WARN: tool.execute.before deny unverified");
+    expect(beforeLines.join("\n")).toContain("discards effect/denied");
+
+    const permissionLines = captureWarnLines(() => {
+      permission({ agent: "narrator", action: "shell" });
+    });
+    expect(permissionLines.join("\n")).not.toContain("tool.execute.before deny unverified");
+    expect(permissionLines.join("\n")).not.toContain("deny not applied");
+
+    const notes = cleanup().join("\n");
+    expect(notes).toContain("deny marked unverified");
+    expect(notes).toContain("deny marked: permission shell denied");
   });
 });
 
