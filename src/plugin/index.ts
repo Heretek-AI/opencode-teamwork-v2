@@ -4498,6 +4498,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
           if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
             workspaceNow = refreshMemberWorkspace(runDir, rec.name);
           }
+          if (workspaceNow.dirty === true && force !== true) {
+            throw new InputError(
+              `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
+            );
+          }
           if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
@@ -4662,6 +4667,11 @@ function registerTools(ctx: unknown, editor: ToolEditor): void {
         let workspaceNow = target.workspace;
         if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
           workspaceNow = refreshMemberWorkspace(runDir, target.name);
+        }
+        if (workspaceNow.dirty === true && force !== true) {
+          throw new InputError(
+            `swarm_kill refused: member ${target.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
+          );
         }
         if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
           throw new InputError(

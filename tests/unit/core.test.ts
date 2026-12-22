@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
@@ -32,7 +32,7 @@ import {
   boundedEcho,
   assertInside,
   assertModelAvailable,
-  GIT_LOCATION_ENV_VARS as GIT_LOCATION_VARS_FOR_TEST,
+  GIT_ENV_ALLOWLIST,
   boardLockStatus,
   channelsFromText,
   createChannel,
@@ -185,7 +185,7 @@ function items(value: unknown): Array<Record<string, unknown>> {
  * env) are scrubbed: inherited, they redirect every invocation at the
  * OUTER repo regardless of cwd — the failure this guards was reproduced
  * by running the suite from a git hook (26 tests saw the parent repo).
- * Mirrors core's GIT_LOCATION_ENV_VARS scrub.
+ * Mirrors the location-var half of core's scrubbedGitEnv (#317 allowlist).
  */
 function git(cwd: string, args: readonly string[]): string {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -208,6 +208,65 @@ function git(cwd: string, args: readonly string[]): string {
 }
 
 const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
+
+/** Absolute real `git` (first executable PATH entry), for fake-git wrappers. */
+function findRealGit(): string {
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (!dir.startsWith("/")) continue;
+    const candidate = join(dir, "git");
+    try {
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("no real git found on PATH for fake-git wrapper tests");
+}
+
+/** Env for child processes in fake-git tests: PATH override + git-location scrub. */
+function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) {
+    delete env[name];
+  }
+  env["PATH"] = `${fakeBin}${delimiter}${process.env["PATH"] ?? ""}`;
+  return env;
+}
+
+/** Write an executable fake `git` script into a fresh bin dir under `root`. */
+function writeFakeGit(root: string, body: string): string {
+  const bin = join(root, "fakebin");
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, "git");
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+  return bin;
+}
+
+/** Run a bun child script collecting stdout; resolves {code, stdout, stderr}. */
+function runChild(scriptPath: string, args: string[], env: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += String(chunk);
+    });
+    child.once("error", (error) => resolveRun({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
+    child.once("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
 
 /** Temp git repo with one committed file on branch `main` (Tier 3B). */
 function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
@@ -2659,7 +2718,10 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     const { project } = makeGitRepo();
     const { project: plain } = makeTemp();
     const poison = join(project, ".git");
-    const saved: Array<[string, string | undefined]> = GIT_LOCATION_VARS_FOR_TEST.map(
+    // Poison vars are NOT on core's allowlist (#317) — save/restore them
+    // explicitly so this test cannot leak them into later tests.
+    expect(GIT_ENV_ALLOWLIST).not.toContain("GIT_DIR");
+    const saved: Array<[string, string | undefined]> = ["GIT_DIR", "GIT_WORK_TREE"].map(
       (name): [string, string | undefined] => [name, process.env[name]],
     );
     try {
@@ -2807,6 +2869,207 @@ describe("#392 broken git must fail closed (probe/pin paths)", () => {
     writeFileSync(join(project, ".git"), "total garbage\n");
     expectCode(() => pinRunHead(run.runDir, { dataDir: xdg }), "io");
   });
+});
+
+describe("#431 core git spawns carry an explicit maxBuffer", () => {
+  test(
+    "createRun pins dirty on >1MiB git status output instead of ENOBUFS rollback",
+    async () => {
+      // Fake git (child process: core caches the resolved git path per
+      // process, so PATH injection must happen before the child's first
+      // spawn): `status --porcelain` emits ~3.6MB and exits 0, everything
+      // else delegates to the real git. Pre-fix the 1MiB spawnSync default
+      // raised ENOBUFS, surveyRunHead collapsed it to a causeless
+      // "exit unknown" io error and createRun rolled back a healthy repo.
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          "    yes '?? aaaaaaaaaaaaaaaaaaaa' | head -n 150000",
+          "    exit 0 ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "bigstatus-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-bigstatus' });",
+          "  console.log('CHILD_OK ' + JSON.stringify({ dirty: run.dirty, headSha: run.headSha ?? null }));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(scriptPath, [project, xdg], fakeGitChildEnv(fakeBin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).not.toContain("CHILD_THROW");
+      expect(result.code).toBe(0);
+      const okLine = result.stdout.split("\n").find((line) => line.startsWith("CHILD_OK ")) ?? "";
+      const payload = JSON.parse(okLine.slice("CHILD_OK ".length)) as { dirty: unknown; headSha: unknown };
+      expect(payload.dirty).toBe(true);
+      expect(payload.headSha).not.toBeNull();
+      // The pin actually persisted (no silent rollback to a missing run).
+      expect(existsSync(join(xdg, "opencode", "teamwork"))).toBe(true);
+    },
+    60_000,
+  );
+});
+
+describe("#317 ambient git-config env must not execute through core spawns", () => {
+  /** Set poison env vars for `fn`, restoring the prior env afterwards. */
+  function withPoisonEnv<T>(vars: Record<string, string>, fn: () => T): T {
+    const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+    for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+    try {
+      return fn();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  function writeScript(path: string, lines: string[]): void {
+    writeFileSync(path, `${lines.join("\n")}\n`);
+    chmodSync(path, 0o755);
+  }
+
+  test("GIT_CONFIG_COUNT core.fsmonitor does not fire on pinRunHead status survey", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-fsmon" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeScript(script, ["#!/bin/sh", `printf ran > ${JSON.stringify(marker)}`, "exit 0"]);
+    withPoisonEnv(
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: "",
+      },
+      () => {
+        pinRunHead(run.runDir, { dataDir: xdg });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_CONFIG_GLOBAL core.hooksPath does not fire on share worktree add", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-hooks" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const marker = join(root, "post-checkout.marker");
+    const hooksDir = join(root, "evil-hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    writeScript(join(hooksDir, "post-checkout"), [
+      "#!/bin/sh",
+      `printf ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, "[core]\n\thooksPath = " + hooksDir + "\n");
+    withPoisonEnv({ GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_PARAMETERS: "" }, () => {
+      createMemberWorkspace(run.runDir, project, "alice", "share", { dataDir: xdg });
+    });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_TEMPLATE_DIR hooks are not planted into branch clones", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl" });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const marker = join(root, "template.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeScript(join(templateDir, "hooks", "pre-commit"), [
+      "#!/bin/sh",
+      `printf tpl-ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const ws = withPoisonEnv({ GIT_TEMPLATE_DIR: templateDir, GIT_CONFIG_PARAMETERS: "" }, () => {
+      const created = createMemberWorkspace(run.runDir, project, "bob", "branch", { dataDir: xdg });
+      // Commit inside the clone (template hook would fire here if planted).
+      const wsPath = created.path as string;
+      writeFileSync(join(wsPath, "planted.txt"), "x\n");
+      git(wsPath, ["add", "planted.txt"]);
+      git(wsPath, [...GIT_ID, "commit", "-qm", "clone commit"]);
+      return created;
+    });
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("#432 compound ops carry an overall git deadline", () => {
+  test(
+    "failed share creation cleanup cannot spend 30s per cleanup call (90s total)",
+    async () => {
+      // Child process (core caches the resolved git path per process).
+      // Fake git: `worktree add` fails fast; every cleanup leg
+      // (`worktree remove`, `worktree prune`, `branch -D`) hangs. Pre-fix
+      // each cleanup spawn got its own 30s budget (~90s before the io
+      // error surfaces); with an overall operation deadline the whole
+      // createMemberWorkspace git spend is bounded by one budget (~30s).
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-deadline" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*) echo "fake add failure" >&2; exit 255 ;;',
+          '  *" worktree remove "*) sleep 120 ;;',
+          '  *" worktree prune "*) sleep 120 ;;',
+          '  *" branch -D "*) sleep 120 ;;',
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "deadline-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK');",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const started = Date.now();
+      const result = await runChild(scriptPath, [run.runDir, project, xdg], fakeGitChildEnv(fakeBin));
+      const elapsed = Date.now() - started;
+      expect(result.stdout).toContain("CHILD_THROW io");
+      expect(result.stdout).toContain("cannot create share workspace");
+      expect(elapsed).toBeLessThan(60_000);
+    },
+    180_000,
+  );
 });
 
 describe("Tier 3B run HEAD pin (#186)", () => {
@@ -3099,6 +3362,224 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
     expect(existsSync(join(project, ".teamwork-workspaces"))).toBe(false);
     expectCode(() => createMemberWorkspace(run.runDir, project, "ghost", "share", opts), "invalid_member");
     expectCode(() => refreshMemberWorkspace(run.runDir, "ghost", opts), "invalid_member");
+  });
+});
+
+describe("#327/#303 concurrent createMemberWorkspace for one member converges", () => {
+  test(
+    "two racing processes: one winner, the loser returns the existing workspace, nothing is deleted",
+    async () => {
+      // Deterministic interleaving: a fake git rendezvous holds every
+      // `worktree add` until BOTH racers have arrived (3s cap), so the
+      // pre-fix unlocked check-then-act window is forced open on every
+      // run — not a timing lottery. Pre-fix the loser fails the branch
+      // add and its cleanup removes the winner's worktree. Post-fix the
+      // per-member workspace lock admits one racer at a time; the loser
+      // then re-reads the registry inside the lock and returns the
+      // winner's workspace idempotently. (The barrier timeout only
+      // bounds the winner's wait when serialization holds; the outcome
+      // assertions do not depend on it.)
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-race" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const barrierDir = join(root, "barrier");
+      mkdirSync(barrierDir, { recursive: true });
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*)',
+          `    touch ${JSON.stringify(join(barrierDir, "arrived.$$"))}`,
+          "    n=0",
+          `    while [ $n -lt 60 ]; do`,
+          `      c=$(ls ${JSON.stringify(join(barrierDir, "arrived.*"))} 2>/dev/null | wc -l)`,
+          '      if [ "$c" -ge 2 ]; then break; fi',
+          "      sleep 0.05; n=$((n+1))",
+          "    done ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "race-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  const ws = createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK ' + JSON.stringify(ws));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const env = fakeGitChildEnv(fakeBin);
+      const [first, second] = await Promise.all([
+        runChild(scriptPath, [run.runDir, project, xdg], env),
+        runChild(scriptPath, [run.runDir, project, xdg], env),
+      ]);
+      const results = [first, second];
+      for (const result of results) {
+        expect(result.stderr).not.toContain("Cannot find");
+        expect(result.stdout).not.toContain("CHILD_THROW");
+        expect(result.code).toBe(0);
+      }
+      const paths = results.map((result) => {
+        const line = result.stdout.split("\n").find((entry) => entry.startsWith("CHILD_OK ")) ?? "";
+        return (JSON.parse(line.slice("CHILD_OK ".length)) as { path?: unknown }).path;
+      });
+      expect(paths[0]).toBeDefined();
+      expect(paths[1]).toBe(paths[0]);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-race", "alice");
+      expect(paths[0]).toBe(wsPath);
+      expect(existsSync(wsPath)).toBe(true);
+      expect(getMember(run.runDir, "alice", { dataDir: xdg }).workspace.path).toBe(wsPath);
+      expect(git(project, ["worktree", "list", "--porcelain"])).toContain(wsPath);
+    },
+    120_000,
+  );
+});
+
+describe("#324 share branch lifecycle: no leak, no wedge, crash orphans recover", () => {
+  const branchTip = (project: string, runId: string, member: string): string =>
+    git(project, ["rev-parse", `refs/heads/teamwork/${runId}/${member}`]);
+
+  test("remove share with no new commits deletes the branch; same-name recreate succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmbranch2" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(ws.path as string)).toBe(false);
+    expect(() => branchTip(project, "run-rmbranch2", "alice")).toThrow();
+    // The old leak wedged every same-name recreate on "branch already exists".
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(ws.path);
+    expect(branchTip(project, "run-rmbranch2", "alice")).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("remove share preserves unlanded commits on the branch; recreate adopts them", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-keepbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+    const keptSha = commitFile(wsPath, "work.txt", "alice work\n", "alice work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    // Not landed and not contained in project HEAD: the ref (and the only
+    // copy of the commit) must survive removal.
+    expect(branchTip(project, "run-keepbranch", "alice")).toBe(keptSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(wsPath);
+    expect(recreated.baseHead).toBe(head);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(keptSha);
+    expect(readFileSync(join(wsPath, "work.txt"), "utf8")).toBe("alice work\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+
+  test("remove share deletes a landed branch (coordinator-marked)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-landbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    commitFile(ws.path as string, "work.txt", "landed work\n", "landed work");
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(() => branchTip(project, "run-landbranch", "alice")).toThrow();
+  });
+
+  test("crash-orphaned share worktree+branch with no record is adopted on retry create", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crash" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    // Simulate SIGKILL between `worktree add -b` and record persist: the
+    // worktree and branch exist, the member record does not mention them.
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crash", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crash/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+    const adopted = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(adopted.path).toBe(wsPath);
+    expect(adopted.branch).toBe("teamwork/run-crash/alice");
+    expect(adopted.baseHead).toBe(head);
+    expect(adopted.commitsAhead).toBe(1);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(readFileSync(join(wsPath, "orphan.txt"), "utf8")).toBe("orphan work\n");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBe(wsPath);
+  });
+
+  test("pathless remove recovers a crash orphan (no 'has no workspace path' wedge)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crashrm" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    updateMember(run.runDir, "alice", { workspace: { mode: "share" } }, opts);
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crashrm", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crashrm/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
+    // Unlanded orphan commit survives on the preserved branch; recreate adopts.
+    expect(branchTip(project, "run-crashrm", "alice")).toBe(orphanSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(recreated.path).toBe(wsPath);
+  });
+});
+
+describe("#332 dirty workspaces are visible to refresh/land (no false landed)", () => {
+  test("refresh surveys uncommitted work; land is false while dirty even at commitsAhead=0", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-dirty332" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+
+    // Untracked work only: commitsAhead stays 0, but the workspace is dirty
+    // and landMemberWorkspace must NOT report landed=true.
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip\n");
+    const dirtyRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(dirtyRefresh.commitsAhead).toBe(0);
+    expect(dirtyRefresh.dirty).toBe(true);
+    expect(getMember(run.runDir, "alice", opts).workspace.dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 0 });
+
+    // Commit the work: clean again, now unlanded by commit count.
+    commitFile(wsPath, "uncommitted.txt", "wip\n", "alice wip");
+    const cleanRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(cleanRefresh.commitsAhead).toBe(1);
+    expect(cleanRefresh.dirty).toBe(false);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+
+    // A tracked modification re-dirties the workspace.
+    writeFileSync(join(wsPath, "file.txt"), "edited\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts).landed).toBe(false);
+
+    // Coordinator-marked landed still loses to dirty work.
+    git(wsPath, ["checkout", "-q", "--", "file.txt"]);
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip2\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
   });
 });
 

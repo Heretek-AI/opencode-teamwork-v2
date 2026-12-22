@@ -320,6 +320,45 @@ function legacyProjectKeyForProjectDir(projectDir: string): string {
 /** Hard budget for every git invocation spawned by core (CLI-probe discipline). */
 const GIT_TIMEOUT_MS = 30_000;
 
+/**
+ * Upper bound on buffered git output per spawn (#431). The largest
+ * legitimate core output is `git status --porcelain` on a dirty tree: at
+ * ~20 bytes per entry the spawnSync default (1MiB) breaks at ~50k dirty
+ * paths, collapsing `createRun` into a causeless io rollback (issue
+ * evidence: a 3MiB status failed the pin). 16MiB covers on the order of
+ * 800k dirty entries while keeping the in-memory buffer bounded; output
+ * past the cap still fails closed as `io` (ENOBUFS), never truncated
+ * silently.
+ */
+const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Overall git-time budget for one compound core operation (#432). The
+ * budget equals the existing per-call ceiling (30s): a healthy
+ * `createRun` issues 6 fast probes (3 of them the identical common-dir
+ * probe), so no operation is newly cut off on a call that would have
+ * succeeded within one per-call budget — what disappears is only the
+ * unbounded sum across repeated probes and best-effort cleanup legs,
+ * each of which formerly restarted a fresh 30s clock (issue evidence:
+ * 3 identical probes = 90s under a hanging git). All core operations
+ * are synchronous, so a module-level deadline stack is safe: nested
+ * operations take the earlier deadline and restore the outer one.
+ */
+const GIT_OPERATION_DEADLINE_MS = 30_000;
+
+let activeGitDeadlineMs: number | null = null;
+
+function withGitDeadline<T>(fn: () => T): T {
+  const deadlineMs = Date.now() + GIT_OPERATION_DEADLINE_MS;
+  const previous = activeGitDeadlineMs;
+  activeGitDeadlineMs = previous === null ? deadlineMs : Math.min(previous, deadlineMs);
+  try {
+    return fn();
+  } finally {
+    activeGitDeadlineMs = previous;
+  }
+}
+
 interface GitRunResult {
   status: number | null;
   stdout: string;
@@ -372,27 +411,34 @@ function findGitOnPath(): string | null {
 }
 
 /**
- * Ambient git-location variables that, when inherited, silently redirect
- * every git invocation at the CALLER's repository regardless of `cwd`
- * (observed live: `git push` hook env exports GIT_DIR/GIT_WORK_TREE for
- * the pushing repo, which once made this module's own test-suite temp
- * repos resolve to the outer checkout). Stripped from every core git
- * spawn; callers pass explicit `-C`/cwd instead. Not stripped:
- * GIT_CONFIG_* / GIT_AUTHOR_* etc. (identity/config still inherit).
+ * Env allowlist for core git spawns (#317): a core spawn inherits ONLY
+ * the variables git needs to locate its subcommands/helpers. Everything
+ * else is dropped, so ambient host env can neither redirect a core
+ * invocation at another repository nor supply config that executes code
+ * through a routine pin/survey/workspace op. Dropped families include:
+ * the location vars this list replaced (GIT_DIR/GIT_WORK_TREE/
+ * GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES/
+ * GIT_COMMON_DIR/GIT_NAMESPACE — observed live via `git push` hook env
+ * redirecting git at the OUTER repo regardless of cwd); the config-exec
+ * family (GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_COUNT with
+ * per-key GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n pairs, GIT_CONFIG_PARAMETERS) which can
+ * set core.hooksPath/core.fsmonitor to ambient scripts; GIT_TEMPLATE_DIR
+ * (planted hooks copied into clones); GIT_EXEC_PATH, the GIT_CEILING_
+ * and GIT_TRACE families, and loader variables such as LD_PRELOAD.
+ * Identity vars (the GIT_AUTHOR and GIT_COMMITTER families) are
+ * intentionally NOT inherited: no core
+ * spawn creates commits, so identity never affects a core outcome.
+ * HOME/XDG_CONFIG_HOME likewise stay out, so no ambient global config
+ * file is consulted — callers pass explicit `-C`/cwd instead.
  */
-export const GIT_LOCATION_ENV_VARS: readonly string[] = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_NAMESPACE",
-];
+export const GIT_ENV_ALLOWLIST: readonly string[] = ["PATH"];
 
 function scrubbedGitEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  const env: Record<string, string | undefined> = {};
+  for (const name of GIT_ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
   // Deterministic (English) git diagnostics: the not-a-repo verdict in
   // gitCommonDirFor is matched on stderr text (#392), so a localized git
   // must not turn a genuine non-repo into a spurious io failure.
@@ -406,12 +452,24 @@ function runGit(args: readonly string[], cwd?: string): GitRunResult {
   if (gitPath === null) {
     return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
   }
+  // Overall operation deadline (#432): once the compound budget is
+  // spent, later calls (including best-effort cleanup legs) fail closed
+  // as ETIMEDOUT without spawning at all.
+  let timeoutMs = GIT_TIMEOUT_MS;
+  if (activeGitDeadlineMs !== null) {
+    const remainingMs = activeGitDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+    }
+    timeoutMs = Math.min(timeoutMs, remainingMs);
+  }
   let result: ReturnType<typeof spawnSync>;
   try {
     result = spawnSync(gitPath, [...args], {
       cwd,
       env: scrubbedGitEnv(),
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
       shell: false,
@@ -1242,6 +1300,10 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
  * store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
+  return withGitDeadline(() => createRunInner(projectDir, options));
+}
+
+function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
   const runId = resolveCreateRunId(options);
   validateGoalOption(options);
@@ -1324,7 +1386,12 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
  * `status --porcelain` is an io error (fail-closed), as is any spawn
  * error/timeout/signal on any survey leg.
  */
+/** Survey under the shared overall git deadline (#432). */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
+  return withGitDeadline(() => surveyRunHeadInner(projectDir));
+}
+
+function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   const target = resolve(projectDir);
   if (gitCommonDirFor(target) === null) return null;
   const pin: RunHeadPin = {};
@@ -1348,7 +1415,7 @@ function surveyRunHead(projectDir: string): RunHeadPin | null {
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
-      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}): ${boundedEcho(statusResult.stderr.trim())}`,
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}${statusResult.spawnErrorCode !== undefined ? `, ${statusResult.spawnErrorCode}` : ""}): ${boundedEcho(statusResult.stderr.trim())}`,
     );
   }
   pin.dirty = statusResult.stdout.trim() !== "";
@@ -3062,6 +3129,15 @@ export interface MemberWorkspace {
   branch?: string;
   baseHead?: string;
   dirtyAtAdd?: boolean;
+  /**
+   * Last refreshed uncommitted-work state (tracked modifications or
+   * untracked files) surveyed by `refreshMemberWorkspace` (#332). Absent
+   * on inherit/legacy records = unknown. A dirty workspace is never
+   * landed: `landMemberWorkspace` reports `landed=false` while dirty
+   * even at `commitsAhead=0`, and the plugin kill guard refuses a
+   * non-force kill of a dirty workspace.
+   */
+  dirty?: boolean;
   commitsAhead?: number;
   landed?: boolean;
   /**
@@ -3295,6 +3371,10 @@ function parseWorkspacePresentFields(
   if (raw["dirtyAtAdd"] !== undefined) {
     if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
     out.dirtyAtAdd = raw["dirtyAtAdd"];
+  }
+  if (raw["dirty"] !== undefined) {
+    if (typeof raw["dirty"] !== "boolean") return failInvalidMember(`${what}.dirty must be a boolean`);
+    out.dirty = raw["dirty"];
   }
   if (raw["commitsAhead"] !== undefined) {
     out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
@@ -4034,16 +4114,47 @@ function failGitIo(action: string, result: GitRunResult): never {
       ? "git binary not found (ENOENT)"
       : result.spawnErrorCode === "ETIMEDOUT"
         ? "git timed out"
-        : result.spawnErrorCode !== undefined
-          ? `git spawn failed (${result.spawnErrorCode})`
-          : result.signal !== null
-            ? `git terminated by signal ${result.signal}`
-            : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+        : result.spawnErrorCode === "ENOBUFS"
+          ? "git output exceeded buffer limit (ENOBUFS)"
+          : result.spawnErrorCode !== undefined
+            ? `git spawn failed (${result.spawnErrorCode})`
+            : result.signal !== null
+              ? `git terminated by signal ${result.signal}`
+              : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
   return fail("io", `${action}: ${detail}`);
 }
 
 function gitOk(result: GitRunResult): boolean {
   return result.spawnErrorCode === undefined && result.signal === null && result.status === 0;
+}
+
+/**
+ * Per-member workspace lifecycle lock (#327/#303): serializes the whole
+ * check→git→register sequence of create/refresh/remove for one member
+ * across processes. Without it, concurrent duplicate creates raced on
+ * unlocked snapshots (`getMember`, `existedBefore`, branch probes):
+ * every racer saw "absent", losers failed the branch add, and the
+ * stale-snapshot cleanup deleted the winner's just-created worktree
+ * (and branch), leaving the persisted member record dangling. Under
+ * the lock a duplicate create re-reads the registry and returns the
+ * winner's workspace idempotently. Reuses the board-lock primitive
+ * (dead-owner stale reclaim included) on a dedicated per-member path
+ * inside the run dir — the board lock itself is non-reentrant and is
+ * only ever held briefly by the nested `updateMember` calls, so it
+ * cannot span the git work. Cross-cluster seam: the lock primitive
+ * lives in the core lock/store region (owned by another squad); this
+ * helper only calls it on a new path.
+ */
+function withMemberWorkspaceLock<T>(dir: string, memberName: string, fn: () => T): T {
+  const suffix = createHash("sha256").update(memberName).digest("hex").slice(0, 32);
+  const lockPath = join(dir, `workspace-${suffix}.lock`);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return fn();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
 }
 
 /**
@@ -4180,6 +4291,77 @@ function gitBranchExists(canonicalProject: string, branch: string): boolean {
   return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
 }
 
+/** Current branch checked out in `dir`, or null when not on a branch / not a repo. */
+function workspaceBranchOf(dir: string): string | null {
+  const result = runGit(["-C", dir, "branch", "--show-current"]);
+  if (!gitOk(result)) return null;
+  const branch = gitFirstLine(result);
+  return branch === "" ? null : branch;
+}
+
+/** `git rev-list --count <baseHead>..HEAD` in `wsDir` (adopt-time counting, #324). */
+function countCommitsAhead(wsDir: string, baseHead: string, memberName: string): number {
+  const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot count adopted commits for member ${memberName}`, result);
+  }
+  const text = gitFirstLine(result);
+  if (!/^[0-9]+$/.test(text)) {
+    return fail("io", `cannot count adopted commits for member ${memberName}: invalid rev-list count: ${boundedEcho(text)}`);
+  }
+  return Number(text);
+}
+
+/** Tip sha of `refs/heads/<branch>` in the project repo, or null when absent/unreadable. */
+function shareBranchTipSha(canonicalProject: string, branch: string): string | null {
+  const result = runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+  if (!gitOk(result)) return null;
+  const sha = gitFirstLine(result).toLowerCase();
+  return GIT_SHA_PATTERN.test(sha) ? sha : null;
+}
+
+/**
+ * Whether a share branch may be deleted on workspace removal (#324
+ * semantics, chosen deliberately): delete only when the step cannot
+ * destroy the sole copy of member work — the branch is absent, its tip
+ * is exactly the recorded baseHead (no commits were added), the
+ * coordinator marked the workspace landed, or its tip is already an
+ * ancestor of the project HEAD. Otherwise the branch is PRESERVED and
+ * a later same-name create adopts it (see createMemberWorkspaceInner);
+ * blindly `-D`-ing on remove would compound the dirty-work loss (#332).
+ * This governs only ref retention after the worktree itself is removed;
+ * it never decides the worktree's fate.
+ */
+function shareBranchSafeToDelete(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  baseHead: string | undefined,
+): boolean {
+  const tip = shareBranchTipSha(canonicalProject, branch);
+  if (tip === null) return true;
+  if (landed === true) return true;
+  if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip === baseHead.toLowerCase()) return true;
+  const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
+  return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
+}
+
+/**
+ * Delete the share branch when {@link shareBranchSafeToDelete} allows.
+ * Best-effort like other cleanup legs: a failed delete preserves the
+ * branch, and recreate-adopt (#324) recovers from the preserved ref —
+ * a spurious leak is recoverable, destroyed commits are not.
+ */
+function deleteShareBranchIfSafe(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  baseHead: string | undefined,
+): void {
+  if (!shareBranchSafeToDelete(canonicalProject, branch, landed, baseHead)) return;
+  runGit(["-C", canonicalProject, "branch", "-D", branch]);
+}
+
 function runIdFromRunDir(dir: string): string {
   const runId = parseRunDirSegments(dir).at(-1);
   if (runId === undefined) {
@@ -4268,9 +4450,29 @@ function replaceMemberWorkspace(
  * Idempotence: a member already holding a workspace path returns it
  * unchanged when mode+path match this request, and fails `invalid_member`
  * otherwise. Git failures fail closed (`io`) with no record update and a
- * best-effort cleanup of any partially created wsDir.
+ * best-effort cleanup of any partially created wsDir. A crash-orphaned
+ * checkout/branch with no record is adopted instead of wedging (#324):
+ * `baseHead` is then the project HEAD surveyed now and `commitsAhead`
+ * counts the preserved commits.
  */
 export function createMemberWorkspace(
+  runDir: string,
+  projectDir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  // Serialize per member across processes (#327/#303): lock first (the
+  // deadline starts only once this call actually runs), canonical
+  // member name from the registry record so aliases serialize together.
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => createMemberWorkspaceInner(runDir, projectDir, memberName, mode, options)),
+  );
+}
+
+function createMemberWorkspaceInner(
   runDir: string,
   projectDir: string,
   memberName: string,
@@ -4348,23 +4550,49 @@ export function createMemberWorkspace(
   // attempt created may be deleted. For share, probe existence before the
   // `worktree add -b` so a failed add that nevertheless created the branch
   // cleans up, while a pre-existing branch is always preserved.
+  //
+  // Crash-orphan adoption (#324): a kill between the git work and the
+  // record persist (or a prior remove that preserved an unlanded branch)
+  // leaves wsDir/branch behind with no record. Retrying create must
+  // recover, not wedge forever on "branch already exists": when wsDir
+  // already is a checkout of our branch, adopt it in place; when only
+  // the branch survives, add the worktree on the EXISTING branch
+  // (createdBranch stays null so failure cleanup preserves the ref and
+  // its commits). An adopted workspace bases `baseHead` on the project
+  // HEAD surveyed now, so commitsAhead honestly counts the preserved
+  // commits as ahead instead of falsely reporting them landed.
   let createdBranch: string | null = null;
+  let adoptedExisting = false;
   if (mode === "share") {
     const branchExistedBefore = gitBranchExists(canonicalProject, branch);
-    const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
-    if (!gitOk(result)) {
-      cleanupPartialWorkspace(
-        canonicalProject,
-        wsDir,
-        wsRootParent,
-        member.name,
-        mode,
-        existedBefore,
-        branchExistedBefore ? null : branch,
-      );
-      return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+    if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+      adoptedExisting = true;
+    } else if (branchExistedBefore && !existedBefore) {
+      const result = runGit(["-C", canonicalProject, "worktree", "add", wsDir, branch]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
+        return failGitIo(`cannot adopt share branch for member ${member.name}`, result);
+      }
+      adoptedExisting = true;
+    } else {
+      const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(
+          canonicalProject,
+          wsDir,
+          wsRootParent,
+          member.name,
+          mode,
+          existedBefore,
+          branchExistedBefore ? null : branch,
+        );
+        return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+      }
+      createdBranch = branch;
     }
-    createdBranch = branch;
+  } else if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+    // Branch-mode crash orphan: clone+checkout landed, record did not.
+    adoptedExisting = true;
   } else {
     const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
@@ -4381,8 +4609,16 @@ export function createMemberWorkspace(
   }
 
   let baseHead: string;
+  let initialCommitsAhead = 0;
+  let initialDirty = false;
   try {
-    baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    baseHead = adoptedExisting
+      ? gitHeadSha(canonicalProject, `cannot read project HEAD to adopt orphaned workspace for member ${member.name}`)
+      : gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    if (adoptedExisting) {
+      initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
+      initialDirty = porcelainDirty(wsDir, `cannot survey adopted workspace status for member ${member.name}`);
+    }
   } catch (error) {
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
     throw error;
@@ -4401,7 +4637,8 @@ export function createMemberWorkspace(
           branch,
           baseHead,
           dirtyAtAdd,
-          commitsAhead: 0,
+          dirty: initialDirty,
+          commitsAhead: initialCommitsAhead,
           landed: false,
           rootDir: canonicalProject,
         },
@@ -4418,14 +4655,27 @@ export function createMemberWorkspace(
 }
 
 /**
- * Refresh a share/branch workspace's `commitsAhead` (§3.2):
- * `git rev-list --count <baseHead>..HEAD` inside the workspace (an absent
- * `baseHead` refreshes to 0; a recorded-but-unreachable baseHead fails
- * `io`). Persists via `updateMember` and returns the workspace record.
+ * Refresh a share/branch workspace's `commitsAhead` and `dirty` (§3.2):
+ * `git rev-list --count <baseHead>..HEAD` plus a porcelain survey
+ * inside the workspace (an absent `baseHead` refreshes the count to 0;
+ * a recorded-but-unreachable baseHead fails `io`). Persists via
+ * `updateMember` and returns the workspace record.
  * `inherit` returns the record unchanged. The stored path is shape-checked
  * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
  */
 export function refreshMemberWorkspace(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => refreshMemberWorkspaceInner(runDir, memberName, options)),
+  );
+}
+
+function refreshMemberWorkspaceInner(
   runDir: string,
   memberName: string,
   options?: WorkspaceOptions,
@@ -4452,21 +4702,27 @@ export function refreshMemberWorkspace(
     }
     commitsAhead = Number(text);
   }
+  // Uncommitted work is member work too (#332): survey porcelain state
+  // alongside the commit count so land/kill guards can refuse to
+  // destroy dirty trees. Fails closed (io) like the rev-list leg.
+  const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
   const updated = updateMember(
     dir,
     member.name,
-    { workspace: { ...member.workspace, commitsAhead } },
+    { workspace: { ...member.workspace, commitsAhead, dirty } },
     options,
   );
   return { ...updated.workspace };
 }
 
 /**
- * Land check (§3.2): refreshes `commitsAhead`, then
- * `landed := (workspace.landed === true) || commitsAhead === 0`. Persists
- * only the refreshed `commitsAhead` (never the landed flag — explicit
+ * Land check (§3.2): refreshes `commitsAhead` and `dirty`, then
+ * `landed := !dirty && ((workspace.landed === true) || commitsAhead === 0)`.
+ * Persists only the refreshed counters (never the landed flag — explicit
  * landing is {@link markWorkspaceLanded}, asserted by the coordinator
- * after cherry-pick/merge back).
+ * after cherry-pick/merge back). Dirty work vetoes landed even when
+ * the coordinator previously marked it: uncommitted edits are not
+ * captured by any cherry-pick/merge of commits (#332).
  */
 export function landMemberWorkspace(
   runDir: string,
@@ -4475,7 +4731,8 @@ export function landMemberWorkspace(
 ): { landed: boolean; commitsAhead: number } {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
   const commitsAhead = refreshed.commitsAhead ?? 0;
-  return { landed: refreshed.landed === true || commitsAhead === 0, commitsAhead };
+  const dirty = refreshed.dirty === true;
+  return { landed: !dirty && (refreshed.landed === true || commitsAhead === 0), commitsAhead };
 }
 
 /**
@@ -4511,6 +4768,17 @@ export function markWorkspaceLanded(
  * {@link replaceMemberWorkspace}) AFTER removal is verified (directory
  * absent via lstat); on failure the path is retained and a coded `io`
  * error propagates so cleanup can be retried.
+ *
+ * Share-branch lifecycle (#324): after a verified share removal the
+ * `teamwork/<runId>/<member>` branch is deleted only when safe (tip ==
+ * baseHead, marked landed, or already an ancestor of project HEAD —
+ * see {@link shareBranchSafeToDelete}); an unlanded branch is preserved
+ * so its commits survive, and a later create adopts it. A pathless
+ * record (crash between git work and persist, or post-remove state)
+ * recovers instead of wedging on "has no workspace path": an orphan at
+ * the expected path is removed with the same verified legs, and the
+ * branch rule above applies; only a record with neither path, orphan
+ * dir, nor branch fails `invalid_member`.
  */
 export function removeMemberWorkspace(
   runDir: string,
@@ -4519,14 +4787,20 @@ export function removeMemberWorkspace(
 ): void {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
+  withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => removeMemberWorkspaceInner(runDir, memberName, options)),
+  );
+}
+
+function removeMemberWorkspaceInner(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return;
   const stored = member.workspace.path;
-  if (stored === undefined) {
-    failInvalidMember(`member ${member.name} has no workspace path to remove`);
-  }
-  if (!isAbsolute(stored)) {
-    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
-  }
   const runId = runIdFromRunDir(dir);
   const handle = loadRun(dir, options);
   // Owning checkout: the persisted rootDir when present (creation may have
@@ -4536,6 +4810,42 @@ export function removeMemberWorkspace(
       ? canonicalProjectDir(member.workspace.rootDir)
       : canonicalProjectDir(handle.projectDir);
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
+  if (stored === undefined) {
+    // Pathless recovery (#324): crash-orphaned dir/branch at the exact
+    // expected path, or a preserved unlanded branch from a prior remove.
+    // Recover with the same verified legs instead of wedging forever.
+    const expectedWs = join(wsRootParent, member.name);
+    const branch = `teamwork/${runId}/${member.name}`;
+    const wsExists = pathExistsLstat(expectedWs);
+    const branchExists = member.workspace.mode === "share" && gitBranchExists(canonicalProject, branch);
+    if (!wsExists && !branchExists) {
+      failInvalidMember(`member ${member.name} has no workspace path to remove`);
+    }
+    assertNoSymlinkComponents(canonicalProject, expectedWs);
+    if (wsExists) {
+      if (member.workspace.mode === "share") {
+        runGit(["-C", canonicalProject, "worktree", "remove", "--force", expectedWs]);
+        removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        runGit(["-C", canonicalProject, "worktree", "prune"]);
+        if (pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`);
+        }
+      } else {
+        const containedRemoved = removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        if (!containedRemoved || pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
+        }
+      }
+    }
+    if (member.workspace.mode === "share") {
+      deleteShareBranchIfSafe(canonicalProject, branch, member.workspace.landed, member.workspace.baseHead);
+    }
+    replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
+    return;
+  }
+  if (!isAbsolute(stored)) {
+    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
+  }
   const canonicalStored = canonicalIfExists(stored);
   if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
     failInvalidMember(
@@ -4561,6 +4871,18 @@ export function removeMemberWorkspace(
     }
     if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
       failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
+    }
+    // Branch lifecycle (#324): the worktree is gone and verified; delete
+    // the branch only when it cannot hold the sole copy of member work.
+    // Only the exact derived branch name is ever deleted.
+    const derivedBranch = `teamwork/${runId}/${member.name}`;
+    if (member.workspace.branch === derivedBranch) {
+      deleteShareBranchIfSafe(
+        canonicalProject,
+        derivedBranch,
+        member.workspace.landed,
+        member.workspace.baseHead,
+      );
     }
   } else {
     const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);

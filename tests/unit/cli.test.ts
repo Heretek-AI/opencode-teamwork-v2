@@ -598,6 +598,31 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
     const killBin = writeProbeScript(dir, "oc-kill", "#!/bin/sh\nkill -9 $$\n");
     expect(defaultVersionProbe(killBin, ["--version"])).toEqual({ status: "signal", signal: "SIGKILL" });
 
+    // #431: a chatty binary emitting multiple MiB must not be mislabeled as
+    // signal death. spawnSync overflow kills the child (SIGKILL) AND sets
+    // ENOBUFS; the probe must discriminate overflow from a real signal.
+    const chattyBin = writeProbeScript(
+      dir,
+      "oc-chatty",
+      "#!/bin/sh\nyes 'opencode v2.6.6 padding padding padding' | head -n 80000\nexit 0\n",
+    );
+    const chatty = defaultVersionProbe(chattyBin, ["--version"]);
+    expect(chatty.status).not.toBe("signal");
+    expect(chatty.status).toBe("unparsed");
+
+    // Beyond the explicit buffer ceiling the outcome is a failed probe
+    // naming ENOBUFS — never "terminated by signal SIGKILL".
+    const spewBin = writeProbeScript(
+      dir,
+      "oc-spew",
+      "#!/bin/sh\nyes 'opencode v2.6.6 padding padding padding' | head -n 600000\nexit 0\n",
+    );
+    const spew = defaultVersionProbe(spewBin, ["--version"]);
+    expect(spew.status).toBe("failed");
+    if (spew.status === "failed") {
+      expect(spew.stderrFirstLine).toContain("ENOBUFS");
+    }
+
     // #152: SIGTERM-ignoring child must still stop at the timeout (SIGKILL).
     const ignBin = writeProbeScript(dir, "oc-ignore-term", "#!/bin/sh\ntrap '' TERM\necho starting\nsleep 30\n");
     const started = Date.now();
