@@ -207,9 +207,11 @@ jobs:
       - name: Open or update the single drift issue
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          repo="${{ github.repository }}"
+          repo="$REPO"
           diag="$RUNNER_TEMP/diagnostics/diagnostics.txt"
           title="OpenCode host drift detected"
           marker="host-drift-probe"
@@ -221,7 +223,7 @@ jobs:
             cat "$diag"
             echo '```'
             echo
-            echo "Diagnostics artifact: \`host-drift-diagnostics\` on run ${{ github.run_id }}."
+            echo "Diagnostics artifact: \`host-drift-diagnostics\` on run $RUN_ID."
             echo
             echo "<!-- $marker -->"
           } > "$body_file"
