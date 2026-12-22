@@ -70,7 +70,9 @@ report in step 2); `teamwork_board_read` — required `runId`, optional
 identity: your member name is the exact `@name` in the coordinator brief
 addressing you (e.g. `@parser-1` → `parser-1`, without the `@`). Use that
 exact string as `from` on every `teamwork_board_post` and as `member` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
+`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
+each post with `wakes` for that member; it does not filter — all posts are
+returned). The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 your brief — you do not create the run.
 

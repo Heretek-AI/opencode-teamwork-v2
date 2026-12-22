@@ -2206,6 +2206,19 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "coordinator.md swarm_model must state model-or-effort (#360)",
     ).toBe(true);
   });
+
+  test("#399: board_read member annotates wakes and does not filter in every prompt that passes member", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"]) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(text.includes("member-filtered"), `${file} must not call board_read member-filtered (#399)`).toBe(false);
+      expect(text.includes("`wakes`"), `${file} must explain board_read member annotates wakes (#399)`).toBe(true);
+      expect(
+        text.includes("does not filter"),
+        `${file} must state board_read member does not filter posts (#399)`,
+      ).toBe(true);
+    }
+  });
 });
 
 // ---- #401: subprocess exit codes (the process.exit glue) ----

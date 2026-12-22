@@ -72,7 +72,9 @@ member name from the dispatch — the `[teamwork brief]` block's
 `memberName:` value, or the exact `@name` addressing you: `verifier` for a
 singleton spawn, `verifier-1`/`verifier-2` under fan-out. Use that exact
 string as `from` on every `teamwork_board_post` and as `member` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read` — never the
+`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
+each post with `wakes` for that member; it does not filter — all posts are
+returned) — never the
 bare role name unless your `memberName:` is exactly that. The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 its dispatch — you do not create the run.

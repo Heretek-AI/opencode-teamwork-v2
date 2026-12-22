@@ -53,8 +53,9 @@ lifecycle below).
 
 Required parameters (transcribed from the plugin schemas; no other fields
 are accepted): `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0) and `member` (omit `member` to read the
-whole board; if you filter, your member name is `narrator`);
+(non-negative integer, default 0) and `member` (`member` only annotates
+each post with `wakes` for that member; it does not filter — all posts are
+returned; omit it, or pass your member name `narrator`);
 `teamwork_view_write` — required `runId`, `view`. The `runId` is the value
 the coordinator (`teamwork_run_create`'s return) gives you with your
 dispatch — you do not create the run and you never post, so you have no

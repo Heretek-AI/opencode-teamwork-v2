@@ -29,7 +29,9 @@ optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_view_write` — required `runId`, `view`; `teamwork_plan_write` —
 required `runId`, `plan`. Your own member identity is `coordinator`: use
 `from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
-on `teamwork_board_wait`/member-filtered `teamwork_board_read`. `runId` is
+on `teamwork_board_wait` and on `teamwork_board_read` (`member` only
+annotates each post with `wakes` for that member; it does not filter — all
+posts are returned). `runId` is
 the `runId` returned by `teamwork_run_create`; pass that same value to every
 other tool and include it in every brief/dispatch so the recipient can call
 the run-scoped tools.

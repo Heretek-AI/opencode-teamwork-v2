@@ -65,8 +65,10 @@ identity is your exact member name from the dispatch — the
 addressing you: `monitor` for a singleton spawn, `monitor-1` under
 fan-out. Use that exact string as `from` on every manual
 `teamwork_board_post` and as `member` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read` (the
-`monitor_wait` tool's own stall/quota posts still author as `monitor`).
+`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
+each post with `wakes` for that member; it does not filter — all posts are
+returned; the `monitor_wait` tool's own stall/quota posts still author as
+`monitor`).
 The `runId` is
 the value the coordinator (`teamwork_run_create`'s return) gives you with
 your dispatch — you do not create the run.
