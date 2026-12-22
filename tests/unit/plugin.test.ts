@@ -5097,6 +5097,23 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(bigError).toContain("cap");
   });
 
+  test("#426 script parse errors never echo file/inline content into the workflow error", async () => {
+    const captured = wfSetup();
+    const canaryFile = join(projectDir, "wf-canary.txt");
+    writeFileSync(canaryFile, "CANARYSECRET123 not json at all", "utf8");
+    const fromFile = await runWorkflow(captured, { description: "canary-file", scriptPath: canaryFile });
+    expect(fromFile["status"]).toBe("failed");
+    expect(errorOf(fromFile).message).toContain("not a declarative JSON spec");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET123");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET");
+    const fromInline = await runWorkflow(captured, {
+      description: "canary-inline",
+      script: "CANARYSECRET123 not json at all",
+    });
+    expect(fromInline["status"]).toBe("failed");
+    expect(errorOf(fromInline).message).not.toContain("CANARYSECRET123");
+  });
+
   test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
     const captured = wfSetup();
     const out = await runWorkflow(captured, { description: "syntax", script: "const = 1;" });

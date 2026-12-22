@@ -3347,9 +3347,12 @@ async function runWorkflowScript(
   let spec: unknown;
   try {
     spec = JSON.parse(text) as unknown;
-  } catch (error) {
+  } catch {
+    // #426/#174: no parser detail — V8 JSON errors quote input snippets,
+    // so a targeted scriptPath file's opening bytes would echo into the
+    // returned workflow error. Fixed message only, like core readJsonFile.
     throw new WorkflowError(
-      `workflow script is not a declarative JSON spec (steps/expressions per the tool description): ${detailText(error)}`,
+      "workflow script is not a declarative JSON spec (steps/expressions per the tool description)",
     );
   }
   if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
