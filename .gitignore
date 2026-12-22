@@ -3,6 +3,13 @@ dist/
 *.log
 .DS_Store
 
+# Audit traces: never commit trace bundles (portable ignore in committed
+# config, not only machine-local .git/info/exclude). The trace harness
+# script in bin/ is the one tracked exception.
+.audit-traces/
+!.audit-traces/bin/
+!.audit-traces/bin/trace-agy.sh
+
 # npm pack artifacts
 *.tgz
 
