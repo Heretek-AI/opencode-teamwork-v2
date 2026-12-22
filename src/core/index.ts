@@ -724,11 +724,19 @@ function readTextNoFollow(filePath: string): string {
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
 
+/** Age after which an atomic-write tmp sibling is provably orphaned (no live writer holds it that long). */
+const ATOMIC_TMP_STALE_MS = 60_000;
+
 /**
  * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
- * write (#231). Sweeps every sibling matching the target's tmp prefix
- * except `liveTmpPath` (the temp this call is about to rename). Symlinks
- * are unlinked, never followed; directories are left alone.
+ * write (#231), except `liveTmpPath` (the temp this call is about to
+ * rename) and any sibling younger than {@link ATOMIC_TMP_STALE_MS}: a
+ * fresh sibling may belong to ANOTHER process mid-write (writeView/
+ * writePlan hold no cross-process lock), and deleting it would fail that
+ * writer's chmod/rename. Age is the proven-inactive proxy — a writer
+ * killed after the sweep window still has its orphan reclaimed by a later
+ * sweep once it ages out. Symlinks are unlinked, never followed;
+ * directories are left alone.
  */
 function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const dir = dirname(filePath);
@@ -741,10 +749,19 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
     if (errorCode(error) === "ENOENT") return;
     fail("io", `cannot sweep stale temp files in ${dir}: ${errorMessage(error)}`);
   }
+  const staleBefore = Date.now() - ATOMIC_TMP_STALE_MS;
   for (const entry of entries) {
     if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     const stalePath = join(dir, entry.name);
+    let mtimeMs: number;
+    try {
+      mtimeMs = lstatSync(stalePath).mtimeMs;
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+      fail("io", `cannot inspect stale temp file ${stalePath}: ${errorMessage(error)}`);
+    }
+    if (mtimeMs >= staleBefore) continue;
     try {
       rmSync(stalePath, { force: true });
     } catch (error) {
@@ -1021,9 +1038,11 @@ function initializeRunDir(runDir: string, base: string, record: RunRecord): void
     // run.json exists the run is discoverable/loadable, and a concurrent
     // post must never be erased by creator board initialization.
     writeTextAtomic(join(runDir, "board.jsonl"), "");
-    // Tier 3A: the fresh dir gets its empty member registry (main channel)
-    // before run.json publishes it; no board lock is needed on a fresh dir.
-    writeJsonAtomic(join(runDir, "members.json"), emptyMembersFile());
+    // Tier 3A: the fresh dir gets its member registry (main channel plus
+    // the trusted coordinator record, so stall detection can see the
+    // actual coordinator) before run.json publishes it; no board lock is
+    // needed on a fresh dir.
+    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(record.createdAt));
     writeJsonAtomic(join(runDir, "run.json"), record);
   } catch (error) {
     rollbackFailedCreate(runDir, error);
@@ -1049,6 +1068,16 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   const runDir = join(projectStore, runId);
   assertInside(base, runDir, "runDir");
   ensureDirectoryWithin(base, projectStore);
+  // Dual-key existence (#183 stores): a runId already present under the
+  // legacy v1 key (linked checkout created it before the v2 key existed)
+  // must refuse as already_exists instead of shadowing it with a fresh v2
+  // run. The v2 dir itself keeps the mkdir EEXIST path below.
+  for (const storeKey of projectStoreKeys(canonicalProject)) {
+    const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
+    if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
+      refuseExistingRunDir(dualKeyDir);
+    }
+  }
 
   const record = makeRunRecord(runId, canonicalProject, createdAt, options);
   // #229: if creation fails after *we* created the run dir, remove that dir
@@ -2538,6 +2567,14 @@ export interface MemberWorkspace {
   dirtyAtAdd?: boolean;
   commitsAhead?: number;
   landed?: boolean;
+  /**
+   * Owning checkout root the workspace was created under (canonical
+   * project dir at creation). Runs resolve across linked worktrees, so
+   * creation may happen under a caller checkout different from
+   * run.json's projectDir; removal validates against this persisted
+   * owner (absent on legacy records = run.json root).
+   */
+  rootDir?: string;
 }
 
 export interface MemberRecord {
@@ -2654,6 +2691,41 @@ function emptyMembersFile(): MembersFile {
   return { version: 1, members: [], channels: [mainChannelRecord()] };
 }
 
+/**
+ * The trusted coordinator registry record, written by createRun at
+ * initialization (internal helper — the public addMember path refuses the
+ * reserved name forever). Stall detection (detectStall/monitor_wait)
+ * consumes this record's state/receipts so the actual coordinator is a
+ * watcher like any other member: `waiting` until it posts (board_post
+ * receipt flips it to `working`) or parks in board_wait. It never binds a
+ * host session (sessionID stays null; the plugin skips first-touch
+ * binding for it), and `swarm_kill` refuses it.
+ */
+function coordinatorMemberRecord(createdAt: string): MemberRecord {
+  return {
+    name: "coordinator",
+    role: "coordinator",
+    parentMember: null,
+    state: "waiting",
+    sessionID: null,
+    agent: null,
+    model: null,
+    workspace: { mode: "inherit" },
+    channels: [],
+    mentionsOnly: true,
+    createdSeq: 0,
+    lastReadSeq: 0,
+    lastPostSeq: null,
+    parkedSinceSeq: null,
+    createdAt,
+    updatedAt: createdAt,
+  };
+}
+
+function initialMembersFile(createdAt: string): MembersFile {
+  return { version: 1, members: [coordinatorMemberRecord(createdAt)], channels: [mainChannelRecord()] };
+}
+
 function membersFilePath(dir: string): string {
   return join(dir, "members.json");
 }
@@ -2726,6 +2798,7 @@ function parseWorkspacePresentFields(
     if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
     out.landed = raw["landed"];
   }
+  if (raw["rootDir"] !== undefined) out.rootDir = requireRegistryString(raw["rootDir"], `${what}.rootDir`);
   return out;
 }
 
@@ -2772,10 +2845,15 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   const what = `members[${index}] in ${path}`;
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryMemberName(raw["name"], `${what}.name`);
-  if (RESERVED_MEMBER_NAMES.has(name)) {
+  const roleRaw = raw["role"];
+  // Trusted coordinator record (createRun registers it internally; see
+  // coordinatorMemberRecord): the reserved name parses ONLY as the exact
+  // coordinator/role-coordinator pair. Public addMember still refuses the
+  // reserved names forever (validateAddMemberInput).
+  const trustedCoordinator = name === "coordinator" && roleRaw === "coordinator";
+  if (RESERVED_MEMBER_NAMES.has(name) && !trustedCoordinator) {
     return failInvalidMember(`${what}.name "${name}" is reserved`);
   }
-  const roleRaw = raw["role"];
   if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
     return failInvalidMember(`${what}.role is not a valid role: ${boundedEcho(roleRaw)}`);
   }
@@ -3534,6 +3612,7 @@ function cleanupPartialWorkspace(
   memberName: string,
   mode: WorkspaceMode,
   existedBefore: boolean,
+  createdBranch: string | null,
 ): boolean {
   if (existedBefore) return false;
   try {
@@ -3541,12 +3620,23 @@ function cleanupPartialWorkspace(
       runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
       removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
       runGit(["-C", canonicalProject, "worktree", "prune"]);
+      // A branch THIS attempt created (`worktree add -b`) survives the
+      // worktree removal; delete it so a same-name retry can succeed.
+      // A pre-existing branch is never touched (createdBranch stays null).
+      if (createdBranch !== null) {
+        runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+      }
       return true;
     }
     return removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
   } catch {
     return false;
   }
+}
+
+/** Whether `refs/heads/<branch>` already resolves in the project repo (pre-attempt probe for D9 ownership). */
+function gitBranchExists(canonicalProject: string, branch: string): boolean {
+  return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
 }
 
 function runIdFromRunDir(dir: string): string {
@@ -3661,7 +3751,14 @@ export function createMemberWorkspace(
     mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
   const existingPath = member.workspace.path;
   if (existingPath !== undefined) {
-    if (member.workspace.mode === mode && existingPath === expectedPath) {
+    // Idempotent return also matches a workspace persisted under its
+    // owning checkout (rootDir) when this caller resolved a different
+    // linked checkout of the same repo.
+    const existingRoot =
+      member.workspace.rootDir !== undefined ? canonicalIfExists(member.workspace.rootDir) : canonicalProject;
+    const existingExpected =
+      mode === "inherit" ? existingRoot : join(existingRoot, ".teamwork-workspaces", runId, member.name);
+    if (member.workspace.mode === mode && (existingPath === expectedPath || existingPath === existingExpected)) {
       return { ...member.workspace };
     }
     return failInvalidMember(
@@ -3672,7 +3769,7 @@ export function createMemberWorkspace(
     const updated = updateMember(
       dir,
       member.name,
-      { workspace: { mode, path: canonicalProject } },
+      { workspace: { mode, path: canonicalProject, rootDir: canonicalProject } },
       options,
     );
     return { ...updated.workspace };
@@ -3706,30 +3803,47 @@ export function createMemberWorkspace(
   }
 
   const branch = `teamwork/${runId}/${member.name}`;
+  // Branch ownership for failed-creation cleanup: only a branch this
+  // attempt created may be deleted. For share, probe existence before the
+  // `worktree add -b` so a failed add that nevertheless created the branch
+  // cleans up, while a pre-existing branch is always preserved.
+  let createdBranch: string | null = null;
   if (mode === "share") {
+    const branchExistedBefore = gitBranchExists(canonicalProject, branch);
     const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
     if (!gitOk(result)) {
-      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      cleanupPartialWorkspace(
+        canonicalProject,
+        wsDir,
+        wsRootParent,
+        member.name,
+        mode,
+        existedBefore,
+        branchExistedBefore ? null : branch,
+      );
       return failGitIo(`cannot create share workspace for member ${member.name}`, result);
     }
+    createdBranch = branch;
   } else {
     const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
-      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
       return failGitIo(`cannot clone branch workspace for member ${member.name}`, cloneResult);
     }
     const checkoutResult = runGit(["-C", wsDir, "checkout", "-b", branch]);
     if (!gitOk(checkoutResult)) {
-      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+      cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
       return failGitIo(`cannot create branch workspace for member ${member.name}`, checkoutResult);
     }
+    // Branch-mode cleanup needs no branch deletion: the branch lives only
+    // inside the clone, which the contained rm removes with the dir.
   }
 
   let baseHead: string;
   try {
     baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
   } catch (error) {
-    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
     throw error;
   }
   chmodDirBestEffort(wsDir);
@@ -3748,6 +3862,7 @@ export function createMemberWorkspace(
           dirtyAtAdd,
           commitsAhead: 0,
           landed: false,
+          rootDir: canonicalProject,
         },
       },
       options,
@@ -3756,7 +3871,7 @@ export function createMemberWorkspace(
   } catch (error) {
     // The workspace exists on disk but must not half-register: clean it up
     // best-effort and propagate the persistence failure unchanged.
-    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore);
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
     throw error;
   }
 }
@@ -3847,11 +3962,14 @@ export function markWorkspaceLanded(
  * contained leftover rm and `worktree prune`; `branch` removes the clone
  * dir with a contained recursive rm. The stored path is tamper-checked
  * first: its canonical parent must equal the expected
- * `<project>/.teamwork-workspaces/<runId>` exactly (project derived from
- * `loadRun(runDir).projectDir`, canonicalized) and its basename must be
- * the member name, else `invalid_member` and nothing is deleted. After
- * removal the record is cleared to `{mode}` only (wholesale replacement —
- * see {@link replaceMemberWorkspace}).
+ * `<owner>/.teamwork-workspaces/<runId>` exactly (owner = the persisted
+ * `workspace.rootDir` when present, else `loadRun(runDir).projectDir`,
+ * canonicalized) and its basename must be the member name, else
+ * `invalid_member` and nothing is deleted. The record is cleared to
+ * `{mode}` only (wholesale replacement — see
+ * {@link replaceMemberWorkspace}) AFTER removal is verified (directory
+ * absent via lstat); on failure the path is retained and a coded `io`
+ * error propagates so cleanup can be retried.
  */
 export function removeMemberWorkspace(
   runDir: string,
@@ -3870,7 +3988,12 @@ export function removeMemberWorkspace(
   }
   const runId = runIdFromRunDir(dir);
   const handle = loadRun(dir, options);
-  const canonicalProject = canonicalProjectDir(handle.projectDir);
+  // Owning checkout: the persisted rootDir when present (creation may have
+  // run under a linked checkout of the same repo), else the run.json root.
+  const canonicalProject =
+    member.workspace.rootDir !== undefined
+      ? canonicalProjectDir(member.workspace.rootDir)
+      : canonicalProjectDir(handle.projectDir);
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
   const canonicalStored = canonicalIfExists(stored);
   if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
@@ -3879,12 +4002,30 @@ export function removeMemberWorkspace(
     );
   }
   assertNoSymlinkComponents(canonicalProject, canonicalStored);
+  // Verified removal: the stored path is cleared ONLY after the directory
+  // is confirmed absent and the removal legs succeeded. On failure the
+  // record keeps its path and a coded io error propagates, so the caller
+  // can retry cleanup instead of stranding the directory.
+  const existedBefore = pathExistsLstat(canonicalStored);
   if (member.workspace.mode === "share") {
-    runGit(["-C", canonicalProject, "worktree", "remove", "--force", canonicalStored]);
-    removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
-    runGit(["-C", canonicalProject, "worktree", "prune"]);
+    const removeResult = runGit(["-C", canonicalProject, "worktree", "remove", "--force", canonicalStored]);
+    const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    const pruneResult = runGit(["-C", canonicalProject, "worktree", "prune"]);
+    const absentAfter = !pathExistsLstat(canonicalStored);
+    if (!absentAfter || !containedRemoved) {
+      fail(
+        "io",
+        `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`,
+      );
+    }
+    if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
+      failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
+    }
   } else {
-    removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
+    if (!containedRemoved || pathExistsLstat(canonicalStored)) {
+      fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
+    }
   }
   replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
 }
