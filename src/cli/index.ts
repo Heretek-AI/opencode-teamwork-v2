@@ -1867,7 +1867,7 @@ function parseBoardFlagStep(arg: string, rest: string[], index: number): BoardFl
   }
   const memberResult = parseMemberFlag(arg, rest, index);
   if (memberResult?.status === "error") {
-    return { status: "error", message: "--member requires a non-blank name" };
+    return { status: "error", message: "--member requires a non-blank name (a flag-like token is not a value)" };
   }
   if (memberResult?.status === "ok") {
     return { status: "ok", member: memberResult.member, consumed: consumedIndices(arg, "--member", index) };
