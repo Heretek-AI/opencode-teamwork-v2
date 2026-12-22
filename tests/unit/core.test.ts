@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
@@ -205,6 +205,65 @@ function git(cwd: string, args: readonly string[]): string {
 }
 
 const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
+
+/** Absolute real `git` (first executable PATH entry), for fake-git wrappers. */
+function findRealGit(): string {
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (!dir.startsWith("/")) continue;
+    const candidate = join(dir, "git");
+    try {
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("no real git found on PATH for fake-git wrapper tests");
+}
+
+/** Env for child processes in fake-git tests: PATH override + git-location scrub. */
+function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) {
+    delete env[name];
+  }
+  env["PATH"] = `${fakeBin}${delimiter}${process.env["PATH"] ?? ""}`;
+  return env;
+}
+
+/** Write an executable fake `git` script into a fresh bin dir under `root`. */
+function writeFakeGit(root: string, body: string): string {
+  const bin = join(root, "fakebin");
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, "git");
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+  return bin;
+}
+
+/** Run a bun child script collecting stdout; resolves {code, stdout, stderr}. */
+function runChild(scriptPath: string, args: string[], env: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += String(chunk);
+    });
+    child.once("error", (error) => resolveRun({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
+    child.once("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
 
 /** Temp git repo with one committed file on branch `main` (Tier 3B). */
 function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
@@ -2234,6 +2293,64 @@ describe("#392 broken git must fail closed (probe/pin paths)", () => {
     writeFileSync(join(project, ".git"), "total garbage\n");
     expectCode(() => pinRunHead(run.runDir, { dataDir: xdg }), "io");
   });
+});
+
+describe("#431 core git spawns carry an explicit maxBuffer", () => {
+  test(
+    "createRun pins dirty on >1MiB git status output instead of ENOBUFS rollback",
+    async () => {
+      // Fake git (child process: core caches the resolved git path per
+      // process, so PATH injection must happen before the child's first
+      // spawn): `status --porcelain` emits ~3.6MB and exits 0, everything
+      // else delegates to the real git. Pre-fix the 1MiB spawnSync default
+      // raised ENOBUFS, surveyRunHead collapsed it to a causeless
+      // "exit unknown" io error and createRun rolled back a healthy repo.
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          "    yes '?? aaaaaaaaaaaaaaaaaaaa' | head -n 150000",
+          "    exit 0 ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "bigstatus-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir] = process.argv.slice(2);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-bigstatus' });",
+          "  console.log('CHILD_OK ' + JSON.stringify({ dirty: run.dirty, headSha: run.headSha ?? null }));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(scriptPath, [project, xdg], fakeGitChildEnv(fakeBin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).not.toContain("CHILD_THROW");
+      expect(result.code).toBe(0);
+      const okLine = result.stdout.split("\n").find((line) => line.startsWith("CHILD_OK ")) ?? "";
+      const payload = JSON.parse(okLine.slice("CHILD_OK ".length)) as { dirty: unknown; headSha: unknown };
+      expect(payload.dirty).toBe(true);
+      expect(payload.headSha).not.toBeNull();
+      // The pin actually persisted (no silent rollback to a missing run).
+      expect(existsSync(join(xdg, "opencode", "teamwork"))).toBe(true);
+    },
+    60_000,
+  );
 });
 
 describe("Tier 3B run HEAD pin (#186)", () => {

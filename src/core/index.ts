@@ -290,6 +290,18 @@ function legacyProjectKeyForProjectDir(projectDir: string): string {
 /** Hard budget for every git invocation spawned by core (CLI-probe discipline). */
 const GIT_TIMEOUT_MS = 30_000;
 
+/**
+ * Upper bound on buffered git output per spawn (#431). The largest
+ * legitimate core output is `git status --porcelain` on a dirty tree: at
+ * ~20 bytes per entry the spawnSync default (1MiB) breaks at ~50k dirty
+ * paths, collapsing `createRun` into a causeless io rollback (issue
+ * evidence: a 3MiB status failed the pin). 16MiB covers on the order of
+ * 800k dirty entries while keeping the in-memory buffer bounded; output
+ * past the cap still fails closed as `io` (ENOBUFS), never truncated
+ * silently.
+ */
+const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
 interface GitRunResult {
   status: number | null;
   stdout: string;
@@ -382,6 +394,7 @@ function runGit(args: readonly string[], cwd?: string): GitRunResult {
       cwd,
       env: scrubbedGitEnv(),
       timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
       shell: false,
@@ -1254,7 +1267,7 @@ function surveyRunHead(projectDir: string): RunHeadPin | null {
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
-      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}): ${boundedEcho(statusResult.stderr.trim())}`,
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}${statusResult.spawnErrorCode !== undefined ? `, ${statusResult.spawnErrorCode}` : ""}): ${boundedEcho(statusResult.stderr.trim())}`,
     );
   }
   pin.dirty = statusResult.stdout.trim() !== "";
@@ -3750,11 +3763,13 @@ function failGitIo(action: string, result: GitRunResult): never {
       ? "git binary not found (ENOENT)"
       : result.spawnErrorCode === "ETIMEDOUT"
         ? "git timed out"
-        : result.spawnErrorCode !== undefined
-          ? `git spawn failed (${result.spawnErrorCode})`
-          : result.signal !== null
-            ? `git terminated by signal ${result.signal}`
-            : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+        : result.spawnErrorCode === "ENOBUFS"
+          ? "git output exceeded buffer limit (ENOBUFS)"
+          : result.spawnErrorCode !== undefined
+            ? `git spawn failed (${result.spawnErrorCode})`
+            : result.signal !== null
+              ? `git terminated by signal ${result.signal}`
+              : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
   return fail("io", `${action}: ${detail}`);
 }
 

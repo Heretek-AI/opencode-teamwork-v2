@@ -323,6 +323,16 @@ export function doctorLines(info: DoctorInfo): string[] {
  * (SIGTERM alone never bounds a SIGTERM-ignoring child, #152), never a shell
  * string. Non-zero exit is `failed` even when stdout printed a version (#143).
  */
+/**
+ * Buffer ceiling for version probes (#431). Real `--version` output is one
+ * short line, but wrapper binaries may log banners before it; 16MiB
+ * (mirroring core's git cap) tolerates chatty wrappers while bounding
+ * probe memory. Overflow past the cap is reported as an ENOBUFS failure
+ * below — spawnSync kills the child on overflow, so without that ordering
+ * a spewing-but-healthy binary was mislabeled "terminated by signal".
+ */
+const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
 export function defaultVersionProbe(
   command: string,
   args: readonly string[],
@@ -331,13 +341,18 @@ export function defaultVersionProbe(
   try {
     const result = spawnSync(command, [...args], {
       timeout: timeoutMs,
+      maxBuffer: PROBE_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
     });
     const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    // Order matters: a timed-out probe also carries a kill signal.
+    // Order matters: a timed-out probe also carries a kill signal, and so
+    // does a buffer-overflow kill — both must win over the signal branch.
     if (errCode === "ETIMEDOUT") return { status: "timeout" };
     if (errCode === "ENOENT") return { status: "not_found" };
+    if (errCode === "ENOBUFS") {
+      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+    }
     if (result.signal !== null && result.signal !== undefined) {
       return { status: "signal", signal: result.signal };
     }
