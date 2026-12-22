@@ -12,15 +12,19 @@
  * projectKey rule: canonicalize the project dir with `realpathSync.native`
  * when it exists (lexical `resolve` otherwise); lowercase it; collapse every
  * run of characters outside `[a-z0-9]` to a single `-`; trim leading/trailing
- * `-` (falling back to `project`); truncate to 31 chars; append `-` plus the
- * first 8 hex chars of the SHA-256 of the canonical path. The suffix keeps
- * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
- * always matches `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git
- * checkout the same slug+hash rule is applied to the canonical git common
- * dir's parent (the main checkout path), so main checkouts and linked
- * worktrees share one store key; non-repos keep the canonical-dir (v1)
- * rule above. Listing/resolve dual-read the legacy v1 store (see
- * {@link listRunsDetailed}). Runs also pin HEAD/branch/dirty into
+ * `-` (falling back to `project`); truncate the slug to 23 chars; append `-`
+ * plus the first 16 hex chars (64-bit) of the SHA-256 of the canonical path
+ * (#310: the legacy 32-bit suffix collided under birthday search, sharing
+ * one store between distinct projects). The suffix keeps distinct paths
+ * that slugify alike (e.g. `a/b` vs `a-b`) apart. The result always matches
+ * `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git checkout the same
+ * slug+hash rule is applied to the canonical git common dir's parent (the
+ * main checkout path), so main checkouts and linked worktrees share one
+ * store key; non-repos keep the canonical-dir rule. Listing/resolve
+ * dual-read the legacy stores (v1 checkout-dir and v2 git-parent keys, both
+ * with the old 31-char slug + 8-hex suffix) while new writes use the wide
+ * key; {@link listRunsDetailed} also flags a run whose record `projectDir`
+ * does not key back to the store segment it was found under. Runs also pin HEAD/branch/dirty into
  * `run.json` at creation and on {@link pinRunHead} (#186).
  *
  * Containment: a run dir must be exactly
@@ -290,15 +294,22 @@ function trimHyphensEnd(value: string): string {
 
 /**
  * Sanitized slug of a canonical path (rule in the module header): slugified
- * canonical path, truncated, plus an 8-hex-char SHA-256 suffix of that path.
+ * canonical path, truncated, plus a hex-char SHA-256 suffix of that path.
+ * Defaults are the legacy v1/v2 shape (31-char slug, 8-hex suffix); the wide
+ * v3 write key passes (23, 16) so the total stays within the 40-char cap.
  */
-function projectKeyFromCanonical(canonical: string): string {
+function projectKeyFromCanonical(canonical: string, slugChars = 31, suffixChars = 8): string {
   const slugRaw = trimHyphensEnd(
     trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
   );
-  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
-  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, slugChars));
+  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, suffixChars);
   return `${slug}-${suffix}`;
+}
+
+/** Wide v3 key material (#310): 23-char slug + 16-hex (64-bit) suffix. */
+function wideProjectKeyFromCanonical(canonical: string): string {
+  return projectKeyFromCanonical(canonical, 23, 16);
 }
 
 /**
@@ -565,34 +576,51 @@ export function gitCommonDirFor(projectDir: string): string | null {
 }
 
 /**
- * Project key v2 (#183, design §Q4d): when `projectDir` is inside a git
- * checkout, the slug rule is applied to the canonical git common dir's
- * parent — the main checkout path for a standard `.git` dir (the common
- * dir itself for a bare repo, whose common dir *is* the repo root). Main
- * checkouts therefore keep their v1 key, and every linked worktree of the
- * same repo collides to that one key. Genuine non-repo dirs fall back to
- * the v1 canonical-checkout-dir rule; a broken git probe (incl. a missing
- * git binary) throws `io` instead of silently changing identity (#392).
- * The result always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ * Key material path for a project (#183, design §Q4d): when `projectDir` is
+ * inside a git checkout, the canonical git common dir's parent — the main
+ * checkout path for a standard `.git` dir (the common dir itself for a bare
+ * repo, whose common dir *is* the repo root) — so every linked worktree of
+ * the same repo keys alike. Genuine non-repo dirs key on themselves; a
+ * broken git probe (incl. a missing git binary) throws `io` instead of
+ * silently changing identity (#392).
  */
-export function projectKeyForProjectDir(projectDir: string): string {
+function projectKeyInputFor(projectDir: string): string {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
     fail("invalid_project_dir", "projectDir must be a non-empty string");
   }
   const canonical = canonicalIfExists(projectDir);
   const commonDir = gitCommonDirFor(canonical);
   if (commonDir !== null) {
-    const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
-    return projectKeyFromCanonical(keyInput);
+    return basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
   }
-  return projectKeyFromCanonical(canonical);
+  return canonical;
 }
 
-/** Both store keys for a project, v2 first; a single entry when v1 === v2. */
+/**
+ * Project key (wide v3, #310): the v2 key-input rule above with a 64-bit
+ * SHA-256 suffix (23-char slug + 16 hex), replacing the legacy 32-bit
+ * suffix that birthday-collided distinct projects into one shared store.
+ * The result always stays `^[a-z0-9-]{1,40}$`. New writes use this key;
+ * listing/resolve dual-read the legacy keys (see {@link projectStoreKeys}).
+ */
+export function projectKeyForProjectDir(projectDir: string): string {
+  return wideProjectKeyFromCanonical(projectKeyInputFor(projectDir));
+}
+
+/**
+ * All store keys for a project, write key (wide v3) first, then the legacy
+ * v2 (git-parent, 31+8) and v1 (checkout-dir, 31+8) keys, de-duplicated.
+ * Listing/resolve enumerate every entry; creation writes only to the first
+ * and refuses runIds already present under any key.
+ */
 function projectStoreKeys(projectDir: string): string[] {
-  const v2 = projectKeyForProjectDir(projectDir);
-  const v1 = legacyProjectKeyForProjectDir(projectDir);
-  return v1 === v2 ? [v2] : [v2, v1];
+  const keyInput = projectKeyInputFor(projectDir);
+  const keys = [
+    wideProjectKeyFromCanonical(keyInput),
+    projectKeyFromCanonical(keyInput),
+    legacyProjectKeyForProjectDir(projectDir),
+  ];
+  return [...new Set(keys)];
 }
 
 /** Existence probe for store paths: ENOENT/ENOTDIR are "absent", not errors. */
@@ -708,9 +736,13 @@ function canonicalProjectDir(projectDir: string): string {
   return canonical;
 }
 
-/** Generated run id: `run-<base36 time>-<6 hex>`; always §8-valid. */
+/**
+ * Generated run id: `run-<base36 time>-<16 hex>`; always §8-valid. The
+ * suffix carries 64-bit entropy (#311: the legacy 24-bit suffix collided
+ * under same-millisecond bursts, and creation never retried).
+ */
 export function generateRunId(): string {
-  const id = `run-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+  const id = `run-${Date.now().toString(36)}-${randomBytes(8).toString("hex")}`;
   if (!isValidRunId(id)) fail("io", `generated invalid run id: ${id}`);
   return id;
 }
@@ -1112,6 +1144,12 @@ export interface CreateRunOptions extends StoreOptions {
   runId?: string;
   goal?: string;
   now?: Date | string;
+  /**
+   * Generated-id source when `runId` is absent (test seam, same pattern as
+   * `now`): supplies each candidate id, including collision retries.
+   * Ignored when an explicit `runId` is given (explicit ids never retry).
+   */
+  runIdGenerator?: () => string;
 }
 
 function parseRunRecord(raw: unknown, runDir: string): RunRecord {
@@ -1208,7 +1246,7 @@ function readJsonFile(filePath: string): unknown {
 }
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
-  const runId = options?.runId ?? generateRunId();
+  const runId = options?.runId ?? options?.runIdGenerator?.() ?? generateRunId();
   if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   return runId;
 }
@@ -1311,12 +1349,41 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   return withGitDeadline(() => createRunInner(projectDir, options));
 }
 
+/** Bounded generated-id attempts (#311): a collision retries with a fresh id. */
+const GENERATED_RUN_ID_ATTEMPTS = 5;
+
 function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
-  const runId = resolveCreateRunId(options);
   validateGoalOption(options);
   const createdAt = resolveCreatedAt(options);
+  // #311: only GENERATED ids retry — an explicit caller-chosen runId that
+  // collides must surface already_exists unchanged (never silently mint a
+  // different run than the caller asked for).
+  const attempts = options?.runId !== undefined ? 1 : GENERATED_RUN_ID_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const runId = resolveCreateRunId(options);
+    try {
+      return createRunAttempt(canonicalProject, runId, createdAt, options);
+    } catch (error) {
+      if (
+        attempt + 1 < attempts &&
+        error instanceof RunError &&
+        error.code === "already_exists"
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return fail("io", "createRun exhausted generated run id attempts");
+}
 
+function createRunAttempt(
+  canonicalProject: string,
+  runId: string,
+  createdAt: string,
+  options?: CreateRunOptions,
+): RunHandle {
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(canonicalProject);
   const projectStore = join(base, "opencode", "teamwork", key);
@@ -1511,16 +1578,37 @@ export interface RunListing {
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  // Tier 3B dual-read (#183): enumerate the v2 store first, then the legacy
-  // v1 store when its key differs (identical keys are enumerated once).
-  // Collision rule (deterministic): when the same runId exists in both
-  // stores, the v2 entry wins and the v1 copy surfaces as a corrupt entry
-  // with code "duplicate_store" — never silently dropped, never double-
-  // listed as a run.
+  // Dual-read (#183, widened #310): enumerate the wide write-key store
+  // first, then the legacy v2/v1 stores (identical keys enumerated once).
+  // Collision rule (deterministic): when the same runId exists in several
+  // stores, the write-key entry wins and later copies surface as corrupt
+  // entries with code "duplicate_store" — never silently dropped, never
+  // double-listed as a run. A loaded record whose projectDir does not key
+  // back to its store segment surfaces as "project_mismatch" (#310).
   const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
   const corrupt: CorruptRun[] = [];
   const seenRunIds = new Set<string>();
+  // #310 defense in depth: a loaded record whose `projectDir` does not key
+  // back to the store segment it was found under is a foreign/planted run
+  // sharing this store — surface it as corrupt instead of listing it as
+  // this project's. Key computation for the record's project is cached;
+  // a record project whose git probe now fails (broken repo) skips the
+  // check (null) rather than hiding an otherwise-loadable run.
+  const recordKeyCache = new Map<string, string[] | null>();
+  const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
+    const cached = recordKeyCache.get(recordProjectDir);
+    if (cached !== undefined) return cached;
+    let computed: string[] | null;
+    try {
+      computed = projectStoreKeys(recordProjectDir);
+    } catch (error) {
+      if (error instanceof RunError) computed = null;
+      else throw error;
+    }
+    recordKeyCache.set(recordProjectDir, computed);
+    return computed;
+  };
   for (let storeIndex = 0; storeIndex < keys.length; storeIndex += 1) {
     const key = keys[storeIndex] as string;
     const projectStore = join(base, "opencode", "teamwork", key);
@@ -1540,7 +1628,7 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
           runDir: candidate,
           runId: entry.name,
           code: "duplicate_store",
-          error: `duplicate runId in legacy v1 store (${boundedEcho(candidate)}); v2 entry wins`,
+          error: `duplicate runId in legacy store (${boundedEcho(candidate)}); write-key entry wins`,
         });
         continue;
       }
@@ -1556,7 +1644,18 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
       }
       if (!entry.isDirectory()) continue;
       try {
-        runs.push(loadRun(candidate, options));
+        const handle = loadRun(candidate, options);
+        const recordKeys = storeKeysForRecord(handle.projectDir);
+        if (recordKeys !== null && !recordKeys.includes(key)) {
+          corrupt.push({
+            runDir: candidate,
+            runId: entry.name,
+            code: "project_mismatch",
+            error: `run record projectDir does not match its store key (${boundedEcho(candidate)})`,
+          });
+          continue;
+        }
+        runs.push(handle);
       } catch (error) {
         // Per-entry isolation (#172): any RunError loading this one run
         // (invalid_json, not_found, symlink run.json, containment, io)

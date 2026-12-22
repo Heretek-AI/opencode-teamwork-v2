@@ -41,6 +41,7 @@ import {
   detectStall,
   doneMessage,
   getMember,
+  generateRunId,
   gitCommonDirFor,
   isValidRunId,
   landMemberWorkspace,
@@ -330,6 +331,15 @@ describe("projectKeyForProjectDir", () => {
     expect(key).toBe(key.toLowerCase());
   });
 
+  test("wide suffix carries 64-bit hash entropy within the 40-char cap (#310)", () => {
+    const { project } = makeTemp();
+    const key = projectKeyForProjectDir(project);
+    expect(key).toMatch(/-[0-9a-f]{16}$/);
+    expect(key.length).toBeLessThanOrEqual(40);
+    // The wide v3 key is a different store than the legacy 32-bit key.
+    expect(key).not.toBe(legacyProjectKey(project));
+  });
+
   test("differs for different dirs that slugify alike", () => {
     const { root } = makeTemp();
     const a = join(root, "a", "b-c");
@@ -369,10 +379,67 @@ describe("run lifecycle", () => {
     expect(loadRun(run.runDir, { dataDir: xdg }).runId).toBe(run.runId);
   });
 
+  test("generateRunId carries 64-bit suffix entropy (#311)", () => {
+    expect(generateRunId()).toMatch(/^run-[0-9a-z]+-[0-9a-f]{16}$/);
+    expect(isValidRunId(generateRunId())).toBe(true);
+  });
+
+  test("generated-id create retries on injected collision; explicit id never retries (#311)", () => {
+    const { xdg, project } = makeTemp();
+    createRun(project, { dataDir: xdg, runId: "run-taken" });
+    const ids = ["run-taken", "run-fresh"];
+    let calls = 0;
+    const run = createRun(project, {
+      dataDir: xdg,
+      runIdGenerator: () => ids[calls++] ?? "run-fallback",
+    });
+    expect(run.runId).toBe("run-fresh");
+    expect(calls).toBe(2);
+    let explicitCalls = 0;
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-taken",
+          runIdGenerator: () => {
+            explicitCalls += 1;
+            return "run-other";
+          },
+        }),
+      "already_exists",
+    );
+    expect(explicitCalls).toBe(0);
+  });
+
   test("createRun refuses a duplicate run id", () => {
     const { xdg, project } = makeTemp();
     createRun(project, { dataDir: xdg, runId: "run-1" });
     expectCode(() => createRun(project, { dataDir: xdg, runId: "run-1" }), "already_exists");
+  });
+
+  test("legacy 32-bit-key stores stay readable under the wide v3 key (#310)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-legacy310" });
+    const legacyStore = join(xdg, "opencode", "teamwork", legacyProjectKey(project));
+    mkdirSync(legacyStore, { recursive: true });
+    const moved = join(legacyStore, "run-legacy310");
+    renameSync(run.runDir, moved);
+    expect(listRuns(project, { dataDir: xdg }).map((r) => r.runDir)).toEqual([moved]);
+    expect(resolveRunDir(project, "run-legacy310", { dataDir: xdg })).toBe(moved);
+  });
+
+  test("foreign run planted under another project's key is corrupt, not listed (#310)", () => {
+    const { root, xdg, project } = makeTemp();
+    const other = join(root, "other-proj");
+    mkdirSync(other, { recursive: true });
+    const foreign = createRun(other, { dataDir: xdg, runId: "run-foreign" });
+    const storeA = join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project));
+    mkdirSync(storeA, { recursive: true });
+    renameSync(foreign.runDir, join(storeA, "run-foreign"));
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs).toEqual([]);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-foreign", code: "project_mismatch" });
   });
 
   test("createRun refuses a missing project dir and an invalid run id", () => {
@@ -2769,19 +2836,21 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     expect(gitCommonDirFor(subdir)).toBe(common);
     expect(projectKeyForProjectDir(linked)).toBe(projectKeyForProjectDir(project));
     expect(projectKeyForProjectDir(subdir)).toBe(projectKeyForProjectDir(project));
-    // Main checkout keeps its v1 key (common-dir parent IS the main path).
-    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    // Main checkout keys on the common-dir parent like its v1 key did, but
+    // with the wide v3 suffix (#310) — the legacy key stays readable only.
+    expect(projectKeyForProjectDir(project)).not.toBe(legacyProjectKey(project));
+    expect(projectKeyForProjectDir(project)).toMatch(/-[0-9a-f]{16}$/);
     expect(gitCommonDirFor(join(root, "nope"))).toBeNull();
     expect(gitCommonDirFor(join(project, "file.txt"))).toBeNull();
   });
 
-  test("non-repo project key is unchanged (v1 == v2) and carries no pin fields", () => {
+  test("non-repo project key is the wide v3 key and carries no pin fields", () => {
     const { xdg, project } = makeTemp();
     expect(gitCommonDirFor(project)).toBeNull();
-    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    expect(projectKeyForProjectDir(project)).not.toBe(legacyProjectKey(project));
     const run = createRun(project, { dataDir: xdg, runId: "run-plain" });
     expect(run.runDir).toBe(
-      join(xdg, "opencode", "teamwork", legacyProjectKey(project), "run-plain"),
+      join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-plain"),
     );
     expect(run.headSha).toBeUndefined();
     expect(run.branch).toBeUndefined();
@@ -2877,7 +2946,8 @@ describe("#392 broken git must fail closed (probe/pin paths)", () => {
     const plain = join(root, "plain");
     mkdirSync(plain, { recursive: true });
     expect(gitCommonDirFor(plain)).toBeNull();
-    expect(projectKeyForProjectDir(plain)).toBe(legacyProjectKey(plain));
+    expect(projectKeyForProjectDir(plain)).toMatch(/-[0-9a-f]{16}$/);
+    expect(projectKeyForProjectDir(plain)).not.toBe(legacyProjectKey(plain));
   });
 
   test("pinRunHead throws io when the repo breaks after creation (no silent unpin)", () => {
