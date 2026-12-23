@@ -171,7 +171,6 @@ import {
   loadWorkflowSessionDepths,
   markMemberKilled,
   memberBySession,
-  mentionsFromText,
   messagesFor,
   nextMonitorAlert,
   readBoard,
@@ -650,21 +649,44 @@ function allWakeBreakerFor(runDir: string, targetKey: string, callCtx: unknown):
   return state;
 }
 
-/** True when `message` wakes `targetKey` only through its `@all` doorbell (#372 classification). */
-function isAllOnlyWake(message: BoardMessage, targetKey: string): boolean {
-  const candidates = new Set<string>();
-  for (const mention of message.mentions ?? []) {
+/**
+ * Strip standalone `@all` tokens from free text (#488 #13) using the same
+ * boundary rule as core `mentionsFromText`, keeping every other mention,
+ * `@#channel` address and surrounding text untouched.
+ */
+function stripAllMentionsFromText(text: string): string {
+  return text.replace(
+    /(^|[^A-Za-z0-9._%+\-@])@+all(?![A-Za-z0-9_-])(?!\.[A-Za-z])/gi,
+    "$1",
+  );
+}
+
+/**
+ * True when `message` wakes `targetKey` only through its `@all` doorbell
+ * (#372 classification, channel/any-post aware per #488 #13). The message
+ * with `@all` removed is re-tested through core `wakesMember` with the same
+ * effective wake options the poll used: an independent direct/prefix
+ * mention, `@#channel` subscription or mentionsOnly:false any-post route
+ * makes it a real wake (so the breaker resets), not an all-only ping.
+ */
+function isAllOnlyWake(
+  message: BoardMessage,
+  targetKey: string,
+  wakeOptions?: WakesMemberOptions,
+): boolean {
+  const mentions = (message.mentions ?? []).filter((mention) => {
     const trimmed = mention.trim();
-    if (trimmed.startsWith("@#")) continue;
-    candidates.add(trimmed.replace(/^@+/, "").toLowerCase());
-  }
-  for (const mention of mentionsFromText(message.text)) candidates.add(mention);
-  if (!candidates.has("all")) return false;
-  if (candidates.has(targetKey)) return false;
-  for (const candidate of candidates) {
-    if (candidate !== "" && targetKey.startsWith(`${candidate}-`)) return false;
-  }
-  return true;
+    if (trimmed.startsWith("@#")) return true;
+    return trimmed.replace(/^@+/, "").toLowerCase() !== "all";
+  });
+  const withoutAll = {
+    text: stripAllMentionsFromText(message.text),
+    mentions,
+    from: message.from,
+    channel: message.channel,
+    channels: message.channels,
+  };
+  return !wakesMember(withoutAll, targetKey, wakeOptions);
 }
 
 function allWakeEpisodeSignature(messages: readonly BoardMessage[]): string {
@@ -1474,6 +1496,17 @@ async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberMod
   return null;
 }
 
+/**
+ * Base model ref for an explicit effort (#488 #14): when the caller did not
+ * supply a model, an inherited/declared/default base's stored variant is
+ * discarded before effort verification (the caller supplied only effort, not
+ * model.variant); an explicitly supplied model keeps its variant so
+ * `applyEffortVariant` still rejects a contradictory model.variant + effort.
+ */
+function effortBaseRef(base: MemberModelRef, explicitModel: boolean): MemberModelRef {
+  return explicitModel ? base : { id: base.id, providerID: base.providerID };
+}
+
 async function applyEffortVariant(
   ctx: unknown,
   base: MemberModelRef,
@@ -1543,6 +1576,9 @@ async function applyEffortVariant(
 /** One validated host session/model function, called with its owner as `this`. */
 type HostFn = (arg?: unknown) => Promise<unknown>;
 
+/** Best-effort late-resolve hook for host calls that settle after their timeout (#488 #12). */
+type HostLateResolve = (value: unknown) => void | Promise<void>;
+
 /**
  * Host-call timeouts (#390): every host session/model await goes through
  * `hostFn` (plus `tool.call` in workflow `call_tool`), and a hung host call
@@ -1568,7 +1604,10 @@ function hostCallTimeoutMs(method: string): number {
 
 /**
  * Race a host call against its deadline. The underlying promise may settle
- * later (its late rejection is absorbed by the race subscription); the
+ * later; its late rejection is absorbed. On a late resolution the optional
+ * `onLateResolve` hook runs best-effort (e.g. removing a session.create
+ * result the caller never learned about after a timeout, #488 #12) and its
+ * own failure is reported loudly, never as an unhandled rejection. The
  * caller always settles within the bound with a `timed out` error that
  * existing step wrappers surface through `detailText`.
  */
@@ -1576,21 +1615,48 @@ async function withHostTimeout<T>(
   call: () => Promise<T> | T,
   label: string,
   timeoutMs: number,
+  onLateResolve?: (value: T) => void | Promise<void>,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+  let timedOut = false;
+  return await new Promise<T>((resolve, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       reject(new Error(`${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    void Promise.resolve()
+      .then(call)
+      .then(
+        (value) => {
+          if (timedOut) {
+            if (onLateResolve !== undefined) {
+              void Promise.resolve()
+                .then(() => onLateResolve(value))
+                .catch((error: unknown) => {
+                  console.warn(`[teamwork] WARN: ${label} late cleanup failed: ${detailText(error)}`);
+                });
+            }
+            return;
+          }
+          if (timer !== undefined) clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (timedOut) return;
+          if (timer !== undefined) clearTimeout(timer);
+          reject(error);
+        },
+      );
   });
-  try {
-    return await Promise.race([Promise.resolve().then(call), timeoutPromise]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
-function hostFn(ctx: unknown, ownerKey: string, name: string, timeoutMs?: number): HostFn | undefined {
+function hostFn(
+  ctx: unknown,
+  ownerKey: string,
+  name: string,
+  timeoutMs?: number,
+  onLateResolve?: HostLateResolve,
+): HostFn | undefined {
   const owner = safeGet(ctx, ownerKey);
   const fn = safeGet(owner, name);
   if (typeof fn !== "function") return undefined;
@@ -1600,7 +1666,7 @@ function hostFn(ctx: unknown, ownerKey: string, name: string, timeoutMs?: number
   // uses the remaining monitor_wait budget); omit it for the default.
   const boundMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : hostCallTimeoutMs(name);
   return async (arg?: unknown) =>
-    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, boundMs);
+    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, boundMs, onLateResolve);
 }
 
 /**
@@ -1640,8 +1706,8 @@ function hostKillWaitFn(ctx: unknown): HostFn | undefined {
     withHostTimeout(() => callable.call(owner, arg), "host session.wait (kill)", killWaitTimeoutMs());
 }
 
-function requireHostSessionFn(ctx: unknown, name: string): HostFn {
-  const fn = hostFn(ctx, "session", name);
+function requireHostSessionFn(ctx: unknown, name: string, onLateResolve?: HostLateResolve): HostFn {
+  const fn = hostFn(ctx, "session", name, undefined, onLateResolve);
   if (fn === undefined) {
     throw new InputError(`host session API unavailable: ctx.session.${name} is not a function`);
   }
@@ -3068,8 +3134,8 @@ function recordTokensTotal(record: WorkflowRecord): number {
 }
 
 /** Host session fn or a loud script-visible WorkflowError when absent. */
-function wfSessionFn(rt: WorkflowRuntime, name: string): HostFn {
-  const fn = hostFn(rt.hostCtx, "session", name);
+function wfSessionFn(rt: WorkflowRuntime, name: string, onLateResolve?: HostLateResolve): HostFn {
+  const fn = hostFn(rt.hostCtx, "session", name, undefined, onLateResolve);
   if (fn === undefined) {
     throw new WorkflowError(`host session API unavailable: ctx.session.${name} is not a function`);
   }
@@ -3923,7 +3989,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       const resolved = await resolveWorkspace(opts, agentName);
       assertBudgetScopeActive();
       assertNotCancelled(record);
-      const createFn = wfSessionFn(rt, "create");
+      const createFn = wfSessionFn(rt, "create", async (created) => {
+        const lateID = createdSessionID(created);
+        if (lateID === null) {
+          reportWorkflowFailure(rt.hostCtx, record, "agent late create after timeout returned no session id");
+          return;
+        }
+        await discardWorkflowSession(rt.hostCtx, record, lateID, "late create after timeout");
+      });
       let created: unknown;
       try {
         created = await createFn({
@@ -5780,7 +5853,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // @all-only episode — is suppressed: no wake return, no
             // receipt advance; the park falls through to the deadline
             // poll below (timeout headSeq still scans past it).
-            const allOnlyEpisode = messages.every((message) => isAllOnlyWake(message, targetKey));
+            const allOnlyEpisode = messages.every((message) =>
+              isAllOnlyWake(message, targetKey, effectiveWakeOptions),
+            );
             const signature = allOnlyEpisode ? allWakeEpisodeSignature(messages) : null;
             const deduped = allOnlyEpisode && signature !== null && signature === allBreaker.lastAllSignature;
             const overBudget =
@@ -6043,7 +6118,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // Preflight the session functions before any member is created:
         // absence fails clean, while a mid-sequence create *failure*
         // leaves the unbound record for a resume retry (below).
-        const createFn = requireHostSessionFn(ctx, "create");
+        const activeWorkflow = currentWorkflowRecord();
+        const createFn = requireHostSessionFn(ctx, "create", async (created) => {
+          const lateID = createdSessionID(created);
+          if (lateID === null) {
+            loudSignal(ctx, "warn", "[teamwork] WARN: swarm_add late create after timeout returned no session id");
+            return;
+          }
+          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout");
+        });
         const promptFn = requireHostSessionFn(ctx, "prompt");
         // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
         // any member is created (a miss/conflict fails with zero side
@@ -6061,7 +6144,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
             );
           }
-          effectiveModelRef = await applyEffortVariant(ctx, baseRef, effort, "swarm_add");
+          const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
+          effectiveModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
         } else if (inheritedModelRef !== null) {
           effectiveModelRef = inheritedModelRef;
         }
@@ -6071,7 +6155,6 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // coordinator brief attribution below is truthful.
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
-        const activeWorkflow = currentWorkflowRecord();
         const membersOut: Array<Record<string, unknown>> = [];
         for (const plan of memberPlans) {
           const memberName = plan.name;
@@ -6434,7 +6517,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "swarm_kill",
     description:
-      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged). Protocol per member: mark killed, interrupt the bound session, wait for it to settle (kill-specific deadline, default 10s, TEAMWORK_KILL_WAIT_TIMEOUT_MS / TEAMWORK_HOST_TIMEOUT_MS override — a hung wait times out into a detail and cleanup still proceeds, #340), remove the workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
+      "Kill a swarm member (Tier 3D1, §Q2; #336 subtree): coordinator, or the member that added the target (parentMember), only. Killing a member also kills its whole parentMember descendant subtree (deepest first; result lists them in `descendants`). Land guard refuses unlanded workspace commits on the target OR any live descendant unless force:true (checked for the whole subtree before anything is flagged, and re-checked after every stopped workspace is quiet so work landing during interrupt/wait is retained). Protocol: mark killed, interrupt the bound session, wait for it to settle (deepest-first for the whole subtree; kill-specific deadline, default 10s, TEAMWORK_KILL_WAIT_TIMEOUT_MS / TEAMWORK_HOST_TIMEOUT_MS override — a hung wait times out into a detail and cleanup still proceeds, #340), then remove each workspace, remove the session, post a [killed] board notice. Repeat kills are idempotent (already-killed JSON, workspace cleanup resumed). Partial host failures still return killed JSON with a detail field.",
     input: {
       type: "object",
       properties: {
@@ -6475,10 +6558,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         // #336 subtree: collect the target's parentMember descendants
         // (post-order, deepest first, cycle-guarded) and preflight the
-        // land guard for every LIVE member of the subtree BEFORE anything
-        // is flagged — an unlanded descendant refuses the whole kill
-        // (unless force) with no partial marking. Already-killed members
-        // skip the guard (their cleanup resumes below regardless).
+        // land guard for every member of the subtree BEFORE anything is
+        // flagged — an unlanded descendant/target refuses the whole kill
+        // (unless force) with no partial marking; already-killed members
+        // with a leftover workspace still pass the guard (#552).
         const subtreePostOrder: MemberRecord[] = [];
         {
           const childrenByParent = new Map<string, MemberRecord[]>();
@@ -6523,247 +6606,150 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
         }
         const descendantNames = subtreePostOrder.filter((rec) => rec.name !== target.name).map((rec) => rec.name);
-        // Kill every descendant deepest-first with the same protocol as
-        // the target branches below (mark -> interrupt -> wait -> remove
-        // workspace -> remove session -> [killed] notice). Failures are
-        // collected as prefixed details; the registry kill still lands.
-        const killDescendants = async (): Promise<string[]> => {
-          const details: string[] = [];
-          for (const rec of subtreePostOrder) {
-            if (rec.name === target.name) continue;
-            const prefix = `${rec.name}: `;
-            const marked = rec.state === "killed" ? rec : markMemberKilled(runDir, rec.name);
-            const sid = marked.sessionID;
-            if (sid !== null) {
-              const interruptFn = hostFn(ctx, "session", "interrupt");
-              if (interruptFn === undefined) {
-                details.push(`${prefix}interrupt: host session API unavailable`);
-              } else {
-                try {
-                  await interruptFn({ sessionID: sid });
-                } catch (error) {
-                  details.push(`${prefix}interrupt: ${detailText(error)}`);
-                }
-              }
-              const waitFn = hostKillWaitFn(ctx);
-              if (waitFn === undefined) {
-                details.push(`${prefix}wait: host session API unavailable`);
-              } else {
-                try {
-                  await waitFn({ sessionID: sid });
-                } catch (error) {
-                  details.push(`${prefix}wait: ${detailText(error)}`);
-                }
-              }
-            }
-            if (marked.workspace.mode !== "inherit" && marked.workspace.path !== undefined) {
-              try {
-                removeMemberWorkspace(runDir, rec.name);
-                if (getMember(runDir, rec.name).workspace.path !== undefined) {
-                  details.push(`${prefix}workspace: path remains after removal`);
-                }
-              } catch (error) {
-                details.push(`${prefix}workspace: ${detailText(error)}`);
-              }
-            }
-            if (sid !== null) {
-              const removeFn = hostFn(ctx, "session", "remove");
-              if (removeFn === undefined) {
-                details.push(`${prefix}session.remove: host session API unavailable`);
-              } else {
-                try {
-                  await removeFn({ sessionID: sid });
-                } catch (error) {
-                  details.push(`${prefix}session.remove: ${detailText(error)}`);
-                }
-              }
-              // #325: forget the killed session locally (registry scan
-              // remains the cross-process authority for its record).
-              unregisterBoundSessionID(sid);
-            }
+        const alreadyKilled = target.state === "killed";
+        const details: string[] = [];
+        // #488 #15: stop the ENTIRE subtree first — mark -> interrupt -> wait
+        // for every member (deepest descendants then target) — BEFORE any
+        // destructive cleanup. A member can write during interrupt/wait, so
+        // workspaces are refreshed again below before removal is decided.
+        const stoppedMembers = new Map<string, MemberRecord>();
+        let interrupted = false;
+        for (const rec of subtreePostOrder) {
+          const isTarget = rec.name === target.name;
+          const prefix = isTarget ? "" : `${rec.name}: `;
+          const marked = markMemberKilled(runDir, rec.name);
+          stoppedMembers.set(rec.name, marked);
+          const sid = marked.sessionID;
+          if (sid === null) continue;
+          const interruptFn = hostFn(ctx, "session", "interrupt");
+          if (interruptFn === undefined) {
+            details.push(`${prefix}interrupt: host session API unavailable`);
+          } else {
             try {
-              const noticeText = `@coordinator [killed] ${rec.name}`;
-              const alreadyNoticed = readBoard(runDir, 0).some(
-                (m) => m.from === "coordinator" && m.text === noticeText,
-              );
-              if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
+              const interruptResult = await interruptFn({ sessionID: sid });
+              const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+              if (isTarget) interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
             } catch (error) {
-              details.push(`${prefix}board notice: ${detailText(error)}`);
+              details.push(`${prefix}interrupt: ${detailText(error)}`);
             }
           }
-          return details;
-        };
-        if (target.state === "killed") {
-          // Resume unfinished host cleanup: the first kill marks the
-          // member before interrupt/wait/remove run, and any of those may
-          // have failed (or the process died mid-protocol). Re-running the
-          // idempotent host steps here lets a retry finish the job; a
-          // fully-cleaned retry simply re-confirms each step.
-          const resumeDetails: string[] = [];
-          let interrupted = false;
-          const sessionID = target.sessionID;
-          if (sessionID !== null) {
-            const interruptFn = hostFn(ctx, "session", "interrupt");
-            if (interruptFn === undefined) {
-              resumeDetails.push("interrupt: host session API unavailable");
-            } else {
-              try {
-                const interruptResult = await interruptFn({ sessionID });
-                const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
-                interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
-              } catch (error) {
-                resumeDetails.push(`interrupt: ${detailText(error)}`);
-              }
-            }
-            const waitFn = hostKillWaitFn(ctx);
-            if (waitFn === undefined) {
-              resumeDetails.push("wait: host session API unavailable");
-            } else {
-              try {
-                await waitFn({ sessionID });
-              } catch (error) {
-                resumeDetails.push(`wait: ${detailText(error)}`);
-              }
-            }
-          }
-          let workspaceRemoved = true;
-          if (target.workspace.mode !== "inherit" && target.workspace.path !== undefined) {
+          const waitFn = hostKillWaitFn(ctx);
+          if (waitFn === undefined) {
+            details.push(`${prefix}wait: host session API unavailable`);
+          } else {
             try {
-              removeMemberWorkspace(runDir, target.name);
-              workspaceRemoved = getMember(runDir, target.name).workspace.path === undefined;
-              if (!workspaceRemoved) resumeDetails.push("workspace: path remains after removal");
+              await waitFn({ sessionID: sid });
             } catch (error) {
-              workspaceRemoved = false;
-              resumeDetails.push(`workspace: ${detailText(error)}`);
+              details.push(`${prefix}wait: ${detailText(error)}`);
             }
           }
-          if (sessionID !== null) {
+        }
+        // Re-check every stopped workspace after the subtree is quiet: a
+        // write that landed during interrupt/wait must survive a non-force
+        // kill. Refresh failures fail safe (retain workspace, report detail);
+        // force:true bypasses the guard/recheck entirely (#532).
+        const removeWorkspace = new Map<string, boolean>();
+        for (const rec of subtreePostOrder) {
+          const stopped = stoppedMembers.get(rec.name) ?? rec;
+          const isTarget = rec.name === target.name;
+          const prefix = isTarget ? "" : `${rec.name}: `;
+          const workspace = stopped.workspace;
+          if (workspace.mode === "inherit" || workspace.path === undefined) continue;
+          if (force === true) {
+            removeWorkspace.set(rec.name, true);
+            continue;
+          }
+          let refreshed: MemberWorkspace;
+          try {
+            refreshed = refreshMemberWorkspace(runDir, rec.name);
+          } catch (error) {
+            removeWorkspace.set(rec.name, false);
+            details.push(`${prefix}workspace: removal refused (refresh failed; workspace retained): ${detailText(error)}`);
+            continue;
+          }
+          const blockers: string[] = [];
+          if (refreshed.dirty === true) blockers.push("uncommitted work (dirty workspace)");
+          if ((refreshed.commitsAhead ?? 0) > 0 && refreshed.landed !== true) {
+            blockers.push(`unlanded commits (commitsAhead=${refreshed.commitsAhead ?? 0})`);
+          }
+          if (blockers.length > 0) {
+            removeWorkspace.set(rec.name, false);
+            details.push(
+              `${prefix}workspace: removal refused (${blockers.join("; ")}); workspace retained (pass force:true to remove anyway)`,
+            );
+            continue;
+          }
+          removeWorkspace.set(rec.name, true);
+        }
+        // Destructive cleanup after every workspace re-check: remove allowed
+        // workspaces, remove sessions (unregistering locally), post one
+        // idempotent [killed] notice per member. Failures are details, never
+        // abort the remaining safe cleanup.
+        let targetWorkspaceRemoved = true;
+        for (const rec of subtreePostOrder) {
+          const stopped = stoppedMembers.get(rec.name) ?? rec;
+          const isTarget = rec.name === target.name;
+          const prefix = isTarget ? "" : `${rec.name}: `;
+          const workspace = stopped.workspace;
+          const hasRemovableWorkspace = workspace.mode !== "inherit" && workspace.path !== undefined;
+          const shouldRemoveWorkspace = removeWorkspace.get(rec.name) === true;
+          if (hasRemovableWorkspace && !shouldRemoveWorkspace) {
+            if (isTarget) targetWorkspaceRemoved = false;
+          } else if (shouldRemoveWorkspace) {
+            try {
+              removeMemberWorkspace(runDir, rec.name);
+              if (getMember(runDir, rec.name).workspace.path !== undefined) {
+                details.push(`${prefix}workspace: path remains after removal`);
+                if (isTarget) targetWorkspaceRemoved = false;
+              }
+            } catch (error) {
+              details.push(`${prefix}workspace: ${detailText(error)}`);
+              if (isTarget) targetWorkspaceRemoved = false;
+            }
+          }
+          const sid = stopped.sessionID;
+          if (sid !== null) {
             const removeFn = hostFn(ctx, "session", "remove");
             if (removeFn === undefined) {
-              resumeDetails.push("session.remove: host session API unavailable");
+              details.push(`${prefix}session.remove: host session API unavailable`);
             } else {
               try {
-                await removeFn({ sessionID });
+                await removeFn({ sessionID: sid });
               } catch (error) {
-                resumeDetails.push(`session.remove: ${detailText(error)}`);
+                details.push(`${prefix}session.remove: ${detailText(error)}`);
               }
             }
-            unregisterBoundSessionID(sessionID);
+            // #325: forget the killed session locally (registry scan
+            // remains the cross-process authority for its record).
+            unregisterBoundSessionID(sid);
           }
           try {
-            // Idempotent notice: repeat kills must not re-post (documented
-            // no-op repeat contract). Scan first; post only if absent.
-            const noticeText = `@coordinator [killed] ${target.name}`;
+            const noticeText = `@coordinator [killed] ${rec.name}`;
             const alreadyNoticed = readBoard(runDir, 0).some(
               (m) => m.from === "coordinator" && m.text === noticeText,
             );
             if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
           } catch (error) {
-            resumeDetails.push(`board notice: ${detailText(error)}`);
-          }
-          // #336: a repeat kill also resumes/finishes the descendant sweep
-          // (orphans left by a pre-#336 target-only kill are cleaned here).
-          resumeDetails.push(...(await killDescendants()));
-          return jsonResult({
-            outcome: "killed",
-            alreadyKilled: true,
-            name: target.name,
-            interrupted,
-            workspaceRemoved,
-            descendants: descendantNames,
-            ...(sessionID !== null ? { sessionID } : {}),
-            ...(resumeDetails.length > 0 ? { detail: resumeDetails.join("; ") } : {}),
-          });
-        }
-        // Land guard (§Q2): refresh commits-ahead before flagging the kill;
-        // a refresh failure here fails with ERROR content, member NOT flagged.
-        // #532: force:true bypasses the guard completely (including refresh),
-        // so a force kill works even when the workspace dir is missing.
-        let workspaceNow = target.workspace;
-        if (force !== true && workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
-          workspaceNow = refreshMemberWorkspace(runDir, target.name);
-        }
-        if (workspaceNow.dirty === true && force !== true) {
-          throw new InputError(
-            `swarm_kill refused: member ${target.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
-          );
-        }
-        if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
-          throw new InputError(
-            `swarm_kill refused: member ${target.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
-          );
-        }
-        const marked = markMemberKilled(runDir, target.name);
-        const sessionID = marked.sessionID;
-        const details: string[] = [];
-        let interrupted = false;
-        if (sessionID !== null) {
-          const interruptFn = hostFn(ctx, "session", "interrupt");
-          if (interruptFn === undefined) {
-            details.push("interrupt: host session API unavailable");
-          } else {
-            try {
-              const interruptResult = await interruptFn({ sessionID });
-              const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
-              interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
-            } catch (error) {
-              details.push(`interrupt: ${detailText(error)}`);
-            }
-          }
-          const waitFn = hostKillWaitFn(ctx);
-          if (waitFn === undefined) {
-            details.push("wait: host session API unavailable");
-          } else {
-            try {
-              await waitFn({ sessionID });
-            } catch (error) {
-              details.push(`wait: ${detailText(error)}`);
-            }
+            details.push(`${prefix}board notice: ${detailText(error)}`);
           }
         }
-        let workspaceRemoved = false;
-        try {
-          removeMemberWorkspace(runDir, target.name);
-          workspaceRemoved =
-            marked.workspace.mode === "inherit" || getMember(runDir, target.name).workspace.path === undefined;
-          if (!workspaceRemoved) details.push("workspace: path remains after removal");
-        } catch (error) {
-          details.push(`workspace: ${detailText(error)}`);
-        }
-        if (sessionID !== null) {
-          const removeFn = hostFn(ctx, "session", "remove");
-          if (removeFn === undefined) {
-            details.push("session.remove: host session API unavailable");
-          } else {
-            try {
-              await removeFn({ sessionID });
-            } catch (error) {
-              details.push(`session.remove: ${detailText(error)}`);
-            }
-          }
-          unregisterBoundSessionID(sessionID);
-        }
-        try {
-          const noticeText = `@coordinator [killed] ${target.name}`;
-          const alreadyNoticed = readBoard(runDir, 0).some(
-            (m) => m.from === "coordinator" && m.text === noticeText,
-          );
-          if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
-        } catch (error) {
-          details.push(`board notice: ${detailText(error)}`);
-        }
-        // #336: propagate the kill to the descendant subtree (deepest
-        // first) before reporting — descendants keep no live session.
-        details.push(...(await killDescendants()));
-        return jsonResult({
+        const stoppedTarget = stoppedMembers.get(target.name) ?? target;
+        const sessionID = stoppedTarget.sessionID;
+        const payload: Record<string, unknown> = {
           outcome: "killed",
+          ...(alreadyKilled ? { alreadyKilled: true } : {}),
           name: target.name,
           interrupted,
-          workspaceRemoved,
+          workspaceRemoved: targetWorkspaceRemoved,
           descendants: descendantNames,
-          sessionID,
-          ...(details.length > 0 ? { detail: details.join("; ") } : {}),
-        });
+        };
+        if (alreadyKilled) {
+          if (sessionID !== null) payload["sessionID"] = sessionID;
+        } else {
+          payload["sessionID"] = sessionID;
+        }
+        if (details.length > 0) payload["detail"] = details.join("; ");
+        return jsonResult(payload);
       }),
   });
 
@@ -6890,7 +6876,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             );
           }
           const modelRef =
-            effort !== undefined ? await applyEffortVariant(ctx, selfBase, effort, "swarm_model") : selfBase;
+            effort !== undefined
+              ? await applyEffortVariant(ctx, effortBaseRef(selfBase, explicitRef !== undefined), effort, "swarm_model")
+              : selfBase;
           const switchFn = requireHostSessionFn(ctx, "switchModel");
           try {
             await switchFn({ sessionID: selfSessionID, model: modelRef });
@@ -6922,15 +6910,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         // Effort-only switch resolves against the target's declared model,
-        // else the host default (#235); explicit model always wins. An
-        // INHERITED (stored) variant is discarded when effort overrides it
-        // — the caller supplied no conflicting input; conflict rejection
-        // stays for an explicitly supplied model.variant ≠ effort.
-        const inheritedBase = explicitRef ?? target.model ?? null;
-        const resolvedBase = inheritedBase ?? (await defaultModelRef(ctx));
+        // else the host default (#235); explicit model always wins. Any
+        // non-explicit base variant (inherited/declared/default) is
+        // discarded when effort overrides it — the caller supplied no
+        // conflicting input; conflict rejection stays for an explicitly
+        // supplied model.variant ≠ effort (#488 #14).
+        const resolvedBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
         const targetBase =
-          effort !== undefined && explicitRef === undefined && target.model !== null && resolvedBase !== null
-            ? { id: resolvedBase.id, providerID: resolvedBase.providerID }
+          effort !== undefined && resolvedBase !== null
+            ? effortBaseRef(resolvedBase, explicitRef !== undefined)
             : resolvedBase;
         if (targetBase === null) {
           throw new InputError(
@@ -7718,9 +7706,84 @@ function verifierShellMutation(event: unknown): string | null {
     const t = target.replace(/^["']|["']$/g, "");
     return t.startsWith("&") || t === "/dev/null" || t === "/tmp" || t.startsWith("/tmp/") || t.startsWith("/var/tmp/");
   };
-  for (const m of cmd.matchAll(/>>?\s*([^\s;&|]+)/g)) {
-    const target = m[1];
-    if (target !== undefined && !allowedTarget(target)) return "output redirection into a file";
+  // #488 #16: redirection detection is quote/escape-aware. Operators inside
+  // quotes or backslash-escaped are operands (`grep -n '=>'`, `"a > b"`,
+  // `a \> b`); a real operator's target is unquoted (`> "out.txt"`) before
+  // allowedTarget classifies /dev/null, /tmp and &fd duplications.
+  const redirectTargets = (command: string): string[] => {
+    const targets: string[] = [];
+    let index = 0;
+    while (index < command.length) {
+      const ch = command.charAt(index);
+      if (ch === "'") {
+        index += 1;
+        while (index < command.length && command.charAt(index) !== "'") index += 1;
+        if (index < command.length) index += 1;
+        continue;
+      }
+      if (ch === '"') {
+        index += 1;
+        while (index < command.length && command.charAt(index) !== '"') {
+          if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
+          index += 1;
+        }
+        if (index < command.length) index += 1;
+        continue;
+      }
+      if (ch === "\\") {
+        index += 2;
+        continue;
+      }
+      if (ch !== ">") {
+        index += 1;
+        continue;
+      }
+      index += command.charAt(index + 1) === ">" ? 2 : 1;
+      while (index < command.length && /\s/.test(command.charAt(index))) index += 1;
+      let target = "";
+      while (index < command.length) {
+        const c = command.charAt(index);
+        if (c === "'") {
+          index += 1;
+          while (index < command.length && command.charAt(index) !== "'") {
+            target += command.charAt(index);
+            index += 1;
+          }
+          if (index < command.length) index += 1;
+          continue;
+        }
+        if (c === '"') {
+          index += 1;
+          while (index < command.length && command.charAt(index) !== '"') {
+            if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
+            target += command.charAt(index);
+            index += 1;
+          }
+          if (index < command.length) index += 1;
+          continue;
+        }
+        if (c === "\\") {
+          if (index + 1 < command.length) target += command.charAt(index + 1);
+          index += 2;
+          continue;
+        }
+        if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "&" || c === "|") {
+          if (c === "&" && target === "") {
+            target += c;
+            index += 1;
+            continue;
+          }
+          break;
+        }
+        target += c;
+        index += 1;
+      }
+      if (target !== "") targets.push(target);
+    }
+    return targets;
+  };
+  for (const target of redirectTargets(cmd)) {
+    if (!allowedTarget(target)) return "output redirection into a file";
   }
   for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
     const target = m[1];
