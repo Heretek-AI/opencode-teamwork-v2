@@ -72,6 +72,7 @@ import {
   repairRun,
   removeMemberWorkspace,
   resolveRunDir,
+  setGitPathForTest,
   setWorkflowTier,
   storeRootPath,
   subscribeMember,
@@ -4548,6 +4549,134 @@ describe("#324 share branch lifecycle: no leak, no wedge, crash orphans recover"
     const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
     expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
     expect(recreated.path).toBe(wsPath);
+  });
+});
+
+describe("#597 git probe failures must not delete preserved share branches", () => {
+  const branchTip = (project: string, runId: string, member: string): string =>
+    git(project, ["rev-parse", `refs/heads/teamwork/${runId}/${member}`]);
+
+  // Wrapper delegates to real git except it fails the exact probe used to
+  // decide branch ownership/preservation (`rev-parse --verify` on our
+  // teamwork ref) with exit 128, simulating a transient git fault.
+  function failVerifyGit(root: string, realGit: string): string {
+    const bin = writeFakeGit(
+      root,
+      [
+        "#!/bin/sh",
+        "verify=0",
+        "ref=''",
+        'for a in "$@"; do',
+        '  case "$a" in',
+        "    --verify) verify=1 ;;",
+        "    refs/heads/teamwork/*) ref=$a ;;",
+        "  esac",
+        "done",
+        'if [ "$verify" = "1" ] && [ -n "$ref" ]; then',
+        '  echo "fatal: simulated transient rev-parse --verify failure for $ref" >&2',
+        "  exit 128",
+        "fi",
+        `exec ${JSON.stringify(realGit)} "$@"`,
+        "",
+      ].join("\n"),
+    );
+    return join(bin, "git");
+  }
+
+  function withGitPath<T>(gitPath: string, fn: () => T): T {
+    const realGit = findRealGit();
+    setGitPathForTest(gitPath);
+    try {
+      return fn();
+    } finally {
+      setGitPathForTest(realGit);
+    }
+  }
+
+  test("remove share with unlanded commits preserves branch when rev-parse probe fails, and healthy control preserves it", () => {
+    const realGit = findRealGit();
+    // Healthy control: no probe failure -> unlanded branch stays.
+    {
+      const { xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-probeok" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      const keptSha = commitFile(ws.path as string, "work.txt", "alice work\n", "alice work");
+      withGitPath(realGit, () => removeMemberWorkspace(run.runDir, "alice", opts));
+      expect(branchTip(project, "run-probeok", "alice")).toBe(keptSha);
+    }
+    // Fault: the probe fails, but the branch (sole copy of unlanded work)
+    // must still exist with the same tip. Removal may complete or throw io.
+    {
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-probefail" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      const keptSha = commitFile(ws.path as string, "work.txt", "alice work\n", "alice work");
+      const faultGit = failVerifyGit(root, realGit);
+      let caught: unknown;
+      try {
+        withGitPath(faultGit, () => removeMemberWorkspace(run.runDir, "alice", opts));
+      } catch (error) {
+        caught = error;
+      }
+      if (caught !== undefined) {
+        expect(caught).toBeInstanceOf(RunError);
+        expect((caught as RunError).code).toBe("io");
+      }
+      expect(branchTip(project, "run-probefail", "alice")).toBe(keptSha);
+    }
+  });
+
+  test("create share adopting crash-orphaned branch fails closed on probe fault without deleting branch; healthy control adopts", () => {
+    const realGit = findRealGit();
+    // Healthy control: branch-only crash orphan (no worktree, record path
+    // absent) is adopted and commitsAhead counts the preserved commit.
+    {
+      const { xdg, project, head } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-adoptok" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-adoptok", "alice");
+      mkdirSync(dirname(wsPath), { recursive: true });
+      const branch = "teamwork/run-adoptok/alice";
+      git(project, ["worktree", "add", "-q", "-b", branch, wsPath, "HEAD"]);
+      const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+      git(project, ["worktree", "remove", "--force", wsPath]);
+      git(project, ["worktree", "prune"]);
+      expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+      const adopted = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      expect(adopted.path).toBe(wsPath);
+      expect(adopted.branch).toBe(branch);
+      expect(adopted.baseHead).toBe(head);
+      expect(adopted.commitsAhead).toBe(1);
+      expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    }
+    // Fault: probe says the branch is absent; create must fail closed with
+    // io rather than worktree-add -b and delete the pre-existing branch.
+    {
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-adoptfail" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-adoptfail", "alice");
+      mkdirSync(dirname(wsPath), { recursive: true });
+      const branch = "teamwork/run-adoptfail/alice";
+      git(project, ["worktree", "add", "-q", "-b", branch, wsPath, "HEAD"]);
+      const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+      git(project, ["worktree", "remove", "--force", wsPath]);
+      git(project, ["worktree", "prune"]);
+      expect(branchTip(project, "run-adoptfail", "alice")).toBe(orphanSha);
+      const faultGit = failVerifyGit(root, realGit);
+      const error = catchRunError(() =>
+        withGitPath(faultGit, () => createMemberWorkspace(run.runDir, project, "alice", "share", opts)),
+      );
+      expect(error.code).toBe("io");
+      expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+      expect(branchTip(project, "run-adoptfail", "alice")).toBe(orphanSha);
+    }
   });
 });
 
