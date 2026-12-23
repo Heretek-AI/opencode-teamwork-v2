@@ -63,7 +63,8 @@ Your channel is the board only — no subagents, no messaging side-channels.
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default, `kind:"done"` for your report in
 step 3); `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0) and `member`;
+(non-negative integer, default 0), `member`, and `channel` (omitted: own
+view; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`, optional `timeoutMs` (integer 0–55000, default
 25000; 0 = immediate snapshot). Your own member identity is your exact
@@ -88,8 +89,9 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
    you, and `@all` acknowledgements are not your brief either (they may
    wake the park mechanically, but only an exact-name dispatch is your
    trigger): the coordinator dispatches you by name after checking the
-   board. Read the brief and completion by `#seq`
-   references — never work from second-hand summaries.
+   board. Read the brief and completion by `#seq` references (use
+   `channel:"*"` on `teamwork_board_read` for evidence outside your view)
+   — never work from second-hand summaries.
 2. Run the project's tests against the landed work, in the worker's
    workspace mode (`inherit|share|branch`, §4.1). Find that workspace
    path first: call `teamwork_swarm_status` — required `runId` — for the

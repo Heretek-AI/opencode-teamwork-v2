@@ -2886,7 +2886,15 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   // Unknown member throws here -> main ERROR exit 1 (no doorbell posted).
   const getMemberFn = seamRequired(core.getMember, "getMember");
   await getMemberFn(runDir, member, { projectDir, env: io.env });
-  await appendAndPrint(core, runDir, "coordinator", text ?? `@${member} wake`, projectDir, io.env, io);
+  const doorbell =
+    text === undefined
+      ? `@${member} wake`
+      : text === `@${member}` ||
+          text.startsWith(`@${member} `) ||
+          text.startsWith(`@${member}\t`)
+        ? text
+        : `@${member} ${text}`;
+  await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
 }
 

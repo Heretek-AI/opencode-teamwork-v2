@@ -59,7 +59,11 @@ optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`, optional `timeoutMs` and `mentionsOnly` (false =
-wake on any post — your dormant-revival park, #321). Your own member
+wake on any post in a visible/subscribed open channel, own posts excluded;
+monitor standing role sees all channels — dormant-revival park,
+
+# 321). Your own member
+
 identity is your exact member name from the dispatch — the
 `[teamwork brief]` block's `memberName:` value, or the exact `@name`
 addressing you: `monitor` for a singleton spawn, `monitor-1` under
@@ -117,12 +121,14 @@ Your `runId` comes from the coordinator's brief/dispatch
   unmoved (receipt churn resets the quiet count, #371). Dormant is not
   failure. For `done`/`no-live-members`, report
   once if asked, then stop (terminal). For `quiet-ticks`, do
-  not go blind: park in
-  `teamwork_board_wait` with your exact member name as `member`,
-  `mentionsOnly: false`, and `sinceSeq` at the current board head — ANY
-  new post wakes you (#321 revival park), then re-enter
-  `teamwork_monitor_wait`. On a `timeout` from that park, re-park with
-  the returned `headSeq` — a board post alone does not wake a dormant
+  not go blind: park in `teamwork_board_wait` with your exact member name
+  as `member`, `mentionsOnly: false`, and `sinceSeq` at the current board
+  head — any post in a visible/subscribed open channel wakes you, own
+  posts excluded (#321 revival park); then re-enter `teamwork_monitor_wait`
+  so quota/error/stall scans keep running while a member works without
+  posting. On a `timeout` from that park, re-enter
+  `teamwork_monitor_wait`; if quiet-ticks dormant again, re-park with the
+  returned `headSeq` — a board post alone does not wake a dormant
   (unparked) monitor session: if you ever exit without parking, you
   resume when the coordinator prompts your bound session with
   `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`),

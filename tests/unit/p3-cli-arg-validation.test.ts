@@ -390,7 +390,7 @@ describe("#543 add/wake reject flag-like next tokens as missing values", () => {
         wake.io,
       ),
     ).toBe(0);
-    expect(wake.out).toEqual(["#1 coordinator: do the thing"]);
+    expect(wake.out).toEqual(["#1 coordinator: @carol do the thing"]);
 
     const add = captureIO({ env: fx.env, projectDir: fx.project });
     expect(
@@ -431,15 +431,15 @@ describe("#543 add/wake reject flag-like next tokens as missing values", () => {
         inlineWake.io,
       ),
     ).toBe(0);
-    expect(inlineWake.out).toEqual(["#4 coordinator: inline ping"]);
+    expect(inlineWake.out).toEqual(["#4 coordinator: @carol inline ping"]);
 
     expect(
       readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg }).map((m) => `${m.from}: ${m.text}`),
     ).toEqual([
-      "coordinator: do the thing",
+      "coordinator: @carol do the thing",
       "coordinator: @dave do the thing",
       "coordinator: @erin inline brief",
-      "coordinator: inline ping",
+      "coordinator: @carol inline ping",
     ]);
   });
 });
@@ -535,7 +535,7 @@ describe("#539 -- end-of-options terminator for --project and free text", () => 
         wake.io,
       ),
     ).toBe(0);
-    expect(wake.out).toEqual(["#1 coordinator: see --project docs"]);
+    expect(wake.out).toEqual(["#1 coordinator: @carol see --project docs"]);
 
     const add = captureIO({ env: fx.env, projectDir: fx.project });
     expect(
@@ -555,7 +555,7 @@ describe("#539 -- end-of-options terminator for --project and free text", () => 
     expect(add.out[0]).toContain("added-unbound dave");
     expect(
       readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg }).map((m) => `${m.from}: ${m.text}`),
-    ).toEqual(["coordinator: see --project docs", "coordinator: @dave see --project docs"]);
+    ).toEqual(["coordinator: @carol see --project docs", "coordinator: @dave see --project docs"]);
   });
 
   test("#539 HELP_LINES documents the -- terminator; existing flag-at-end form still works", async () => {

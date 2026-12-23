@@ -60,15 +60,8 @@ pre-commit:
           echo "ERROR: git grep failed with exit code $status while scanning staged files."
           exit 1
         fi
-        # Allowlist (#420), exactly one fake fixture: the made-up config path
-        # asserted in tests/unit/cli.test.ts (built by concatenation below so
-        # this config file does not itself contain the literal). Test data
-        # with a placeholder username, not a machine-local leak; every other
-        # match fails the commit.
-        if [ -n "$hits" ]; then
-          fixture='"/ho''me/x/.config/opencode/opencode.json"'
-          hits=$(printf '%s\n' "$hits" | grep -vF "$fixture" || true)
-        fi
+        # Synthetic single-char fixtures such as /home/x/... stay allowed by
+        # the pattern itself; every other match fails the commit.
         if [ -n "$hits" ]; then
           printf '%s\n' "$hits"
           echo "ERROR: Machine-local paths found in staged files. Use repo-relative paths or owner/name."
