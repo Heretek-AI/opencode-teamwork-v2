@@ -741,9 +741,10 @@ describe("board append/read and wake rule", () => {
         ),
       "invalid_board_message",
     );
-    // #251: NEW member names must be short lowercase agy names; uppercase,
-    // underscore-leading and digit-leading authors/mentions are rejected.
-    for (const badFrom of ["Alice", "_alice", "1alice", "alice_1", "ALICE"]) {
+    // #251/#633: NEW member names must be short lowercase agy 1.6.3 names;
+    // uppercase, underscore-leading, hyphen-leading and >24-char names are
+    // rejected (internal `_` and digit-leading names are now valid).
+    for (const badFrom of ["Alice", "_alice", "-alice", "ALICE", "a".repeat(25)]) {
       expectCode(
         () => appendBoardMessage(run.runDir, { from: badFrom, text: "hi" }, { dataDir: xdg }),
         "invalid_board_message",
@@ -888,11 +889,14 @@ describe("board append/read and wake rule", () => {
     expect(wakesMember({ from: "coordinator", text: "@@alice hi", mentions: [] }, "alice")).toBe(true);
     expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["@@alice"] }, "alice")).toBe(true);
     expect(wakesMember({ from: "coordinator", text: "@@all hi", mentions: [] }, "bob")).toBe(true);
-    // Non-MEMBER_PATTERN text tokens are filtered (write-path parity): the
-    // whole underscore token must not wake via its `alice` prefix either.
-    expect(mentionsFromText("hi @alice_1 @9lives")).toEqual([]);
+    // #633 agy 1.6.3 parity: underscore and digit-leading member names are
+    // valid MEMBER_PATTERN tokens, so they parse as mentions; the whole
+    // token still never wakes the shorter `alice` prefix.
+    expect(mentionsFromText("hi @alice_1 @9lives")).toEqual(["alice_1", "9lives"]);
     expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice")).toBe(false);
-    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice_1")).toBe(false);
+    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice_1")).toBe(true);
+    // Overlong (>24) tokens remain filtered out by MEMBER_PATTERN.
+    expect(mentionsFromText(`hi @${"a".repeat(25)}`)).toEqual([]);
     // Stored (explicit) legacy mentions stay lenient on the read path (#251).
     expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["alice_1"] }, "alice_1")).toBe(true);
   });
@@ -906,9 +910,10 @@ describe("board append/read and wake rule", () => {
     expect(messagesFor("alice", all, 0)).toEqual([]);
   });
 
-  test("@#channel wake rules (#251): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
+  test("@#channel wake rules (#251/#587): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    createChannel(run.runDir, { name: "parser" }, { dataDir: xdg });
     const addressedMain = appendBoardMessage(
       run.runDir,
       { from: "coordinator", text: "@#main channel news" },
@@ -931,25 +936,31 @@ describe("board append/read and wake rule", () => {
     expect(routed).toMatchObject({ channel: "main", channels: ["parser"], mentions: [] });
 
     const all = readBoard(run.runDir, 0, { dataDir: xdg });
-    // Default options (mentionsOnly=true, subscribed=["main"]): only the
-    // @#main-addressed post wakes alice; parser posts do not.
-    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([1]);
+    // #587: @#main is refused as a channel address, so the default
+    // (mentionsOnly=true, subscribed=["main"]) wakes on none of these.
+    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([]);
     // mentionsOnly:false + default subscribed ["main"]: any main-home post
-    // wakes (seq 1 and seq 4); parser-home posts still do not.
+    // wakes (seq 1 and seq 4; @#main being refused only removes the address
+    // leg, seq 1 is still a plain post in subscribed main); parser-home
+    // posts still do not wake.
     expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([1, 4]);
-    // Subscribed to parser: addressed parser posts wake (seq 2 home+addressed,
-    // seq 4 addressed but home main — channel rule needs channels∋channel, so
-    // seq 4 does NOT wake via parser subscription); plain parser post wakes
-    // only with mentionsOnly:false.
+    // Subscribed to parser: @#parser wakes from ANY home channel (seq 2
+    // home+addressed, seq 4 addressed from main); @#main never does; plain
+    // parser post wakes only with mentionsOnly:false.
     expect(
       messagesFor("alice", all, 0, undefined, { subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2]);
+    ).toEqual([2, 4]);
     expect(
       messagesFor("alice", all, 0, undefined, { mentionsOnly: false, subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2, 3]);
+    ).toEqual([2, 3, 4]);
     // Direct predicate parity on partial messages (no stored fields).
-    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(false);
     expect(wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice")).toBe(false);
+    expect(
+      wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice", {
+        subscribedChannels: ["parser"],
+      }),
+    ).toBe(true);
     expect(
       wakesMember({ from: "coordinator", text: "plain", mentions: [], channel: "main", channels: [] }, "alice", {
         mentionsOnly: false,
@@ -963,6 +974,7 @@ describe("board append/read and wake rule", () => {
     const handle = createRun(project, { dataDir: xdg, runId: "run-318" });
     addMember(handle.runDir, { name: "alice" }, { dataDir: xdg });
     const opts = { dataDir: xdg };
+    createChannel(handle.runDir, { name: "ops" }, opts);
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, opts);
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, opts);
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, opts);
@@ -1577,7 +1589,7 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
   test("plan task member keys must be valid member names in top-level and thread-record forms (#419)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    for (const key of ["../evil", "A B\nC", "@all", "🚀x", "Alice", "a_b", "a b", "-abc", "a".repeat(60_000)]) {
+    for (const key of ["../evil", "A B\nC", "@all", "🚀x", "Alice", "a".repeat(25), "a b", "-abc", "a".repeat(60_000)]) {
       const plan = validPlan();
       plan["tasks"] = { [key]: "do the thing" };
       const err = catchRunError(() => validatePlan(plan));
@@ -1590,9 +1602,10 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expectCode(() => validatePlan(threadBad), "invalid_plan");
     expectCode(() => writePlan(run.runDir, threadBad, { dataDir: xdg }), "invalid_plan");
     expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
-    // Pattern-valid keys (incl. the coordinator standing name) still pass.
+    // Pattern-valid keys (incl. the coordinator standing name and #633
+    // underscore/digit-leading names) still pass.
     const ok = validPlan();
-    ok["tasks"] = { coordinator: "coordinate", a: "single char" };
+    ok["tasks"] = { coordinator: "coordinate", a: "single char", parser_2: "underscore", "2fa": "digit" };
     items(ok["threads"])[0]!["tasks"] = { "alpha-1": "do the thing" };
     expect(validatePlan(ok) as unknown).toEqual(ok);
   });
@@ -2446,7 +2459,7 @@ describe("members.json registry string/count caps (#410)", () => {
       "invalid_member",
     );
     expectCode(
-      () => createChannel(run.runDir, { name: `c${"a".repeat(32)}` }, { dataDir: xdg }),
+      () => createChannel(run.runDir, { name: `c${"a".repeat(24)}` }, { dataDir: xdg }),
       "invalid_member",
     );
     expectCode(
@@ -2455,8 +2468,8 @@ describe("members.json registry string/count caps (#410)", () => {
     );
     const ok = createChannel(run.runDir, { name: "ops", topic: "t".repeat(1024) }, { dataDir: xdg });
     expect(ok.topic).toHaveLength(1024);
-    const longName = createChannel(run.runDir, { name: `c${"a".repeat(31)}` }, { dataDir: xdg });
-    expect(longName.name).toHaveLength(32);
+    const longName = createChannel(run.runDir, { name: `c${"a".repeat(23)}` }, { dataDir: xdg });
+    expect(longName.name).toHaveLength(24);
   });
 
   test("stored members.json over caps fails closed on load (strings, channels list, member/channel counts)", () => {
@@ -2852,6 +2865,10 @@ describe("owner-only file modes (#174)", () => {
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-lockmode" });
+      // Register the child's author so the appends actually run and hold the
+      // lock long enough to observe (previously the first append threw and
+      // the child exited before the parent reliably saw the lock file).
+      addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
       const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
       const scriptPath = join(root, "lock-mode-child.ts");
       writeFileSync(
@@ -3111,8 +3128,8 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expectCode(() => addMember(run.runDir, { name: "all" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "Alice" }, opts), "invalid_member");
-    expectCode(() => addMember(run.runDir, { name: "alice_1" }, opts), "invalid_member");
-    expectCode(() => addMember(run.runDir, { name: "1alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "a".repeat(25) }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "coordinator-1" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "bob", role: "Bad Role" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "bob", parentMember: "Bad Parent" }, opts), "invalid_member");

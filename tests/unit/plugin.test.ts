@@ -1893,8 +1893,9 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       expect(sinceSeq?.minimum).toBe(0);
       const member = props(name)["member"];
       expect(member?.type).toBe("string");
-      expect(member?.pattern).toBe("^[a-z][a-z0-9-]{0,31}$");
+      expect(member?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
       expect(member?.minLength).toBe(1);
+      expect(member?.maxLength).toBe(24);
     }
     expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
     expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
@@ -4476,7 +4477,8 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       await post({ runId: handle.runId, from: "coordinator", text: "bad channel", channel: "Bad Channel" }, coordCtx),
     );
 
-    // board_read channel filter: specific channel, "*" = all, absent = all.
+    // board_read channel filter: specific channel, "*" = all; absent uses
+    // the member's own view (no member here => legacy all-channels view).
     const read = toolByName(captured.tools, "board_read").execute;
     const opsRead = parseJsonText(await read({ runId: handle.runId, channel: "ops" }, coordCtx)) as Array<
       Record<string, unknown>

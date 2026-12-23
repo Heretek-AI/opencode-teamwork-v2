@@ -156,6 +156,8 @@ import {
   detectStall,
   doneMessage,
   getMember,
+  isAllChannelMember,
+  isReservedMemberName,
   isValidRunId,
   listMembers,
   listRuns,
@@ -181,11 +183,13 @@ import {
   writePlan,
   writeView,
   type BoardMessage,
+  type ChannelRecord,
   type MemberModelRef,
   type MemberRecord,
   type MemberWorkspace,
   type StallReport,
   type UpdateMemberPatch,
+  type WakesMemberOptions,
   type WorkspaceMode,
 } from "../core/index.js";
 
@@ -463,7 +467,10 @@ function hasControlChars(value: string): boolean {
  * remains valid (it legitimately waits/reads as itself).
  */
 function requireValidMemberName(value: string, field: string): string {
-  if (!MEMBER_PATTERN.test(value) || value === "all") {
+  // #633: reserved SINGLETON identity "coordinator" stays a legitimate
+  // read/wait/board_post identity; only registration/spawn refuses it.
+  // "all" and coordinator-* are never valid caller member names.
+  if (!MEMBER_PATTERN.test(value) || (isReservedMemberName(value) && value !== "coordinator")) {
     throw new InputError(`${field} is not a valid member name: ${boundedEcho(value)}`);
   }
   return value;
@@ -712,19 +719,43 @@ function registryMember(runDir: string, memberRaw: string): MemberRecord | null 
   return found ?? null;
 }
 
+/** Member record + registry channels in one locked read (wake derivation, #587). */
+function registryMemberEntry(
+  runDir: string,
+  memberRaw: string,
+): { member: MemberRecord | null; channels: ChannelRecord[] } {
+  const registry = loadMembers(runDir);
+  const key = memberRaw.trim().replace(/^@+/, "").toLowerCase();
+  const member =
+    key === "" ? null : (registry.members.find((entry) => entry.name === key) ?? null);
+  return { member, channels: registry.channels };
+}
+
 /**
  * Registry-derived wake options for one member record (same derivation as
  * core's registryWakeFor): stored channels are explicit subscriptions with
- * `"main"` implicit. Null (unregistered) yields undefined = legacy
- * defaults at the wakesMember call site.
+ * `"main"` implicit, standing roles see every channel (#587), and the
+ * registry channel records gate unknown/archived @#channel addresses.
+ * Null (unregistered) yields undefined = legacy defaults at the
+ * wakesMember call site.
  */
-function wakeOptionsOfMember(member: MemberRecord | null): { mentionsOnly: boolean; subscribedChannels: string[] } | undefined {
+function wakeOptionsOfMember(
+  member: MemberRecord | null,
+  channels?: readonly ChannelRecord[],
+): WakesMemberOptions | undefined {
   if (member === null) return undefined;
   const subscribedChannels = ["main"];
   for (const channel of member.channels) {
     if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
   }
-  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+  return {
+    mentionsOnly: member.mentionsOnly,
+    subscribedChannels,
+    allChannels: isAllChannelMember(member),
+    ...(channels !== undefined
+      ? { channels: channels.map(({ name, archived }) => ({ name, archived })) }
+      : {}),
+  };
 }
 
 /**
@@ -1673,6 +1704,41 @@ function optionalChannelFilter(input: Record<string, unknown>): string | undefin
     throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
   }
   return name;
+}
+
+/** Comparison key for channel names (same normalization as core's compare helpers). */
+function normalizeChannelKey(raw: string): string {
+  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+}
+
+/**
+ * #588 board_read default visibility: an explicit channel filter wins; with
+ * no channel, a registered member reads its own view (`main` plus its
+ * subscribed channels), standing roles (coordinator/narrator/monitor) see
+ * every channel, and callers with no member record keep the legacy
+ * all-channels view. Archived channel history stays readable through this
+ * own-view/standing visibility.
+ */
+function readBoardForMemberView(
+  runDir: string,
+  channelFilter: string | undefined,
+  sinceSeq: number,
+  member: MemberRecord | null,
+): BoardMessage[] {
+  if (channelFilter !== undefined) {
+    return readBoardForChannel(runDir, channelFilter, sinceSeq);
+  }
+  if (member === null || isAllChannelMember(member)) {
+    return readBoardForChannel(runDir, "*", sinceSeq);
+  }
+  const visible = new Set<string>(["main"]);
+  for (const channel of member.channels) {
+    const key = normalizeChannelKey(channel);
+    if (key !== "") visible.add(key);
+  }
+  return readBoard(runDir, sinceSeq).filter((message) =>
+    visible.has(normalizeChannelKey(message.channel ?? "main")),
+  );
 }
 
 /** Fan-out count: `tasks`/`n` integer aliases in [1, 16]; both present must agree. */
@@ -4017,6 +4083,13 @@ function isPlanWriteAgent(agent: string): boolean {
   return PLAN_WRITE_AGENTS.has(agent.trim().toLowerCase());
 }
 
+/** Standing role owning an author name, including verifier/monitor/narrator shards (#605). */
+function standingRoleOfAuthor(author: string): string | null {
+  if (STANDING_ROLE_AGENTS.has(author)) return author;
+  const match = /^(verifier|monitor|narrator)-\d+$/.exec(author);
+  return match?.[1] ?? null;
+}
+
 /**
  * Board-post identity gate (#168, superseding the #113 binding):
  * - unknown/empty agent, or a non-string (object-shaped) agent value:
@@ -4027,10 +4100,12 @@ function isPlanWriteAgent(agent: string): boolean {
  *   case-insensitive): bound — must post as itself (verifier/monitor may
  *   also post as a `<role>-<digits>` fan-out member name, #375/#361;
  *   coordinator remains exact-only);
- * - #373 inverse: a standing-role author name in `from` may only be used
- *   by that exact identity (or a same-role verifier/monitor fan-out shard,
- *   #375/#361) — worker/general/cross-role callers posting as another
- *   standing role (incl. kind "done") are refused;
+ * - #373/#609/#605 inverse: a standing-role author name in `from` —
+ *   exact OR a `<role>-<digits>` shard — may only be used by a same-role
+ *   caller (exact coordinator for coordinator; same-role verifier/monitor
+ *   role or shard for verifier/monitor; narrator never posts). All leading
+ *   `@` prefixes are stripped before comparing (matching core
+ *   normalizeMemberName), so `@@coordinator` etc. cannot bypass the gate;
  * - any other named identity (`worker`, a member name, a member shard):
  *   unconstrained, so worker instance member names (@alice wake routing)
  *   keep working.
@@ -4065,7 +4140,8 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
   if (lower === "narrator" || /^narrator-\d+$/.test(lower)) {
     throw new InputError("board_post denied: narrator is files-only and must never post to the board");
   }
-  const author = from.trim().replace(/^@/, "").toLowerCase();
+  // #609: strip ALL leading `@` (core normalizeMemberName parity), not one.
+  const author = from.trim().replace(/^@+/, "").toLowerCase();
   if (STANDING_ROLE_AGENTS.has(lower) || shardOfRole) {
     const role = roleToken ?? lower;
     const authorOk =
@@ -4077,19 +4153,15 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
       );
     }
   }
-  // #373 inverse binding: a standing-role AUTHOR name may only be used by
-  // that exact role identity (or a same-role verifier/monitor fan-out
-  // shard, #375/#361). Without this, any worker/general session could
-  // forge coordinator briefs/[title] posts, structured done completions,
-  // and monitor/verifier posts by simply naming them in `from` — the
-  // caller-bound check above only ever constrained callers who themselves
-  // claimed a standing role.
+  // #373/#605 inverse binding: standing-role AUTHOR names (exact or
+  // shard forms) require a same-role caller. Narrator never posts, so any
+  // narrator/narrator-N author is refused even for unbound records.
+  const authorRole = standingRoleOfAuthor(author);
   const callerOwnsRole =
-    author === lower ||
-    (shardOfRole &&
-      (author === "verifier" || author === "monitor") &&
-      new RegExp(`^${author}-\\d+$`).test(lower));
-  if (STANDING_ROLE_AGENTS.has(author) && !callerOwnsRole) {
+    authorRole !== null &&
+    authorRole !== "narrator" &&
+    (authorRole === "coordinator" ? lower === "coordinator" : roleToken === authorRole);
+  if (authorRole !== null && !callerOwnsRole) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} must not post as standing role ${author}`,
     );
@@ -4289,7 +4361,7 @@ function memberSchema(description: string): ToolInputSchema {
     type: "string",
     pattern: MEMBER_PATTERN.source,
     minLength: 1,
-    maxLength: 32,
+    maxLength: 24,
     description,
   };
 }
@@ -4408,7 +4480,7 @@ function planSchema(): ToolInputSchema {
         type: "object",
         minProperties: 1,
         description: "Non-empty member->non-empty-string record (keys are member names, #419).",
-        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 24 },
         additionalProperties: { type: "string", minLength: 1 },
       },
       threads: {
@@ -4544,7 +4616,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "board_post",
     description:
-      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell. Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name. Tier 3C first-touch session binding applies to registered authors: an unbound member binds to this session, a different live session is refused, and a killed member cannot post.",
+      "Append a message to a run's shared board. Mentions in text (@name/@all) are the §4.1 doorbell; @#channel wakes subscribers to that channel from any channel (@#main is refused — use @all). Standing-role agents (coordinator/monitor/verifier) must post as themselves (#113); the narrator is files-only and is denied (#238); unknown/sharded agent identities are refused (#168); workers post under their instance member name. With no channel, the post lands in the author member's first/home channel (its first subscribed channel, else main). Tier 3C first-touch session binding applies to registered authors: an unbound member binds to this session, a different live session is refused, and a killed member cannot post.",
     input: {
       type: "object",
       properties: {
@@ -4563,7 +4635,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             'Post kind (default "message"). "done" posts a structured completion via core doneMessage: kind "done", mentions ["coordinator"], text prefixed "[done] " when absent (#213).',
         },
         channel: channelNameSchema(
-          'Home channel for this post (#318; default "main"). Channel-scoped wake: subscribers wake on addressed posts in their channel, and mentionsOnly:false members wake on any post homed there.',
+          'Optional home channel for this post (#318/#588). When omitted, defaults to the author member\'s first/home channel (first subscribed channel), else "main". The channel must exist in the registry and not be archived (#634). @#channel text addresses wake subscribers to that channel from any home channel; mentionsOnly:false members wake on any post homed in a visible channel.',
         ),
       },
       required: ["runId", "from", "text"],
@@ -4590,22 +4662,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // here and nothing is appended. Unregistered authors (incl. the
         // reserved coordinator name) keep legacy behavior.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
+        // #588: absent channel defaults to the author member's first/home
+        // channel (member.channels[0]); coordinator/system or members with
+        // no channels land in "main". Explicit channel wins unchanged.
+        const authorEntry = registryMemberEntry(runDir, from);
+        const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
-        // first-touch binding run before either append).
-        // #318: the explicit home channel reaches core (done posts via the
-        // channel-aware doneMessage; absent = historical "main" home).
+        // first-touch binding run before either append). Both message and
+        // done forms carry the resolved home channel.
         const message = appendBoardMessage(
           runDir,
           kind === "done"
-            ? doneMessage(text, from, homeChannel)
-            : { from, text, ...(homeChannel !== undefined ? { channel: homeChannel } : {}) },
+            ? doneMessage(text, from, resolvedHomeChannel)
+            : { from, text, channel: resolvedHomeChannel },
         );
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
         try {
-          if (registryMember(runDir, from) !== null) {
+          if (authorEntry.member !== null) {
             bestEffortUpdateMember(runDir, from, { lastPostSeq: message.seq, state: "working" }, postReceiptFailures);
           }
         } catch (error) {
@@ -4619,19 +4695,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "board_read",
     description:
-      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): all posts are returned, including peer briefs. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt.",
+      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): peer briefs are returned by seq. With no channel, a member reads its own view — posts homed in main plus its subscribed channels (coordinator/narrator/monitor standing roles see every channel); callers with no member record keep the all-channels view. Explicit channel selects one home channel, and \"*\" reads every channel. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt (explicit channel-filtered reads do not).",
     input: {
       type: "object",
       properties: {
         runId: runIdSchema(),
         sinceSeq: sinceSeqSchema("Only messages with seq > sinceSeq."),
         member: memberSchema(
-          "Optional member name; when present, annotate each message with `wakes` for that member. Omit to read the whole board.",
+          "Optional member name; when present, annotate each message with `wakes` for that member and use that member's default channel view. Omit to use the caller's bound member view when available, else every channel.",
         ),
         channel: {
           type: "string",
           description:
-            'Optional home-channel filter (#318): a channel name returns only posts homed there; "*" (or omitted) reads every channel. A channel-filtered member read does not advance lastReadSeq.',
+            'Optional channel selection (#318/#588): a channel name returns only posts homed there; "*" returns every channel. Omitted = the member\'s own view (main plus subscribed channels; standing roles see every channel), or every channel when no member/caller record exists. A channel-filtered member read does not advance lastReadSeq.',
         },
       },
       required: ["runId"],
@@ -4645,25 +4721,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runId = requireRunId(record);
         const sinceSeq = optionalSinceSeq(record) ?? 0;
         const member = optionalString(record, "member");
-        // #318: optional home-channel filter ("*" or absent = every channel).
+        // #318/#588: optional home-channel selection ("*" = every channel;
+        // absent = member own view / legacy all-channels without a record).
         const channelFilter = optionalChannelFilter(record);
         const runDir = runDirFor(ctx, runId);
-        // #155/#251 split: board_read is the VISIBILITY view — every post
-        // after sinceSeq, for every member (readBoardForMember no longer
-        // wake-filters). A present-but-empty/whitespace member is treated
-        // as absent (documented): there is no filter left to silently drop,
-        // and no `wakes` annotation without a member. A non-empty member is
-        // pattern-validated here (#417, mirroring memberSchema exactly, so
-        // direct dispatch cannot bypass the host schema) and annotates
-        // each message with its wake status for that member.
+        // #155/#251 split: board_read is the VISIBILITY view — wake-filtered
+        // reads are board_wait's job. A present-but-empty/whitespace member
+        // is treated as absent (documented): no `wakes` annotation without
+        // a member, no filtering by that blank value. With no explicit
+        // member, a caller session bound to a member still gets that
+        // member's own view (#588); unbound/anonymous callers keep "*".
         if (member === undefined || member.trim() === "") {
-          return jsonResult(readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq));
+          const boundMember = callerBoundMember(runDir, callCtx);
+          return jsonResult(readBoardForMemberView(runDir, channelFilter, sinceSeq, boundMember));
         }
         requireValidMemberName(member, "member");
         // Core validates the wake member even on an empty filtered result
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
-        const messages = readBoardForChannel(runDir, channelFilter ?? "*", sinceSeq);
+        const memberEntry = registryMemberEntry(runDir, member);
+        const messages = readBoardForMemberView(runDir, channelFilter, sinceSeq, memberEntry.member);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
         // member's bound session or the member is still unbound — a read
@@ -4673,7 +4750,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // #318: a channel-filtered read must not advance the global
           // lastReadSeq receipt past unreturned channels' messages.
           if (messages.length > 0 && (channelFilter === undefined || channelFilter === "*")) {
-            const current = registryMember(runDir, member);
+            const current = memberEntry.member;
             const sessionID = callSessionID(callCtx);
             const sessionMatches =
               current !== null &&
@@ -4704,7 +4781,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         reportBestEffortFailures(ctx, "board_read receipt", readReceiptFailures);
         // Wake annotation uses the member's registry-derived options (the
         // same derivation board_wait parks on), not the legacy defaults.
-        const wakeOptions = wakeOptionsOfMember(registryMember(runDir, member));
+        const wakeOptions = wakeOptionsOfMember(memberEntry.member, memberEntry.channels);
         return jsonResult(
           messages.map((message) => ({ ...message, wakes: wakesMember(message, member, wakeOptions) })),
         );
@@ -4836,7 +4913,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
-          const current = registryMember(runDir, member);
+          const registryView = registryMemberEntry(runDir, member);
+          const current = registryView.member;
           if (current !== null && current.state === "killed") {
             reportReceipts();
             return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
@@ -4854,14 +4932,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
               : snapshot;
           // #321: explicit mentionsOnly overrides the registry-derived
-          // filter (channels still derive from the member record).
-          const baseWakeOptions = wakeOptionsOfMember(current);
-          const effectiveWakeOptions =
+          // filter (channels, all-channel standing visibility and registry
+          // channel state still derive from the member record/registry).
+          const baseWakeOptions = wakeOptionsOfMember(current, registryView.channels);
+          const effectiveWakeOptions: WakesMemberOptions | undefined =
             mentionsOnlyInput === undefined
               ? baseWakeOptions
               : {
+                  ...(baseWakeOptions ?? { subscribedChannels: ["main"] }),
                   mentionsOnly: mentionsOnlyInput,
-                  subscribedChannels: baseWakeOptions?.subscribedChannels ?? ["main"],
                 };
           const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, effectiveWakeOptions);
           if (messages.length > 0) {
@@ -5051,7 +5130,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
         }
         const baseName = requireNonEmptyString(record, "name");
-        if (!MEMBER_PATTERN.test(baseName) || baseName === "all" || baseName === "coordinator") {
+        if (!MEMBER_PATTERN.test(baseName) || isReservedMemberName(baseName)) {
           throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
         }
         const brief = requireNonEmptyString(record, "brief");
@@ -5080,7 +5159,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const memberNames: string[] = [];
         for (let i = 1; i <= count; i += 1) {
           const memberName = count > 1 ? `${baseName}-${i}` : baseName;
-          if (!MEMBER_PATTERN.test(memberName)) {
+          if (!MEMBER_PATTERN.test(memberName) || isReservedMemberName(memberName)) {
             throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
           }
           memberNames.push(memberName);
@@ -6198,9 +6277,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         if (record["member"] !== undefined) {
           const presentMember = optionalString(record, "member") as string;
-          if (!MEMBER_PATTERN.test(presentMember)) {
-            throw new InputError(`member is not a valid member name: ${boundedEcho(presentMember)}`);
-          }
+          requireValidMemberName(presentMember, "member");
         }
         const runDir = runDirFor(ctx, runId);
         const coordinator = isCoordinatorAgent(callCtx);

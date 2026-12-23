@@ -107,7 +107,8 @@ export const MAX_GOAL_BYTES = 64 * 1024;
  * `members.json` fields are too — they are re-parsed on hot paths
  * (wake derivation, status) for the run's whole lifetime. String caps
  * are INCLUSIVE maxima on UTF-8 byte length; name patterns carry their
- * own length bounds (32 chars, the MEMBER_PATTERN precedent).
+ * own length bounds (24 chars, the MEMBER_PATTERN / CHANNEL_PATTERN
+ * agy 1.6.3 parity bound).
  */
 export const MAX_REGISTRY_STRING_BYTES = 1024;
 export const MAX_CHANNEL_TOPIC_BYTES = 1024;
@@ -2184,15 +2185,21 @@ export interface BoardMessageInput {
 export interface WakesMemberOptions {
   mentionsOnly?: boolean;
   subscribedChannels?: readonly string[];
+  /** Standing-role all-channel view (#587): @#channel wakes on any active channel. */
+  allChannels?: boolean;
+  /** Registry channel records (#587/#634) for addressed-channel existence/archive checks. */
+  channels?: readonly { name: string; archived?: boolean }[];
 }
 
-// New member names are short lowercase agy names (#251): a leading lowercase
-// letter, then lowercase letters/digits/hyphens, at most 32 chars total.
+// New member names are short lowercase agy 1.6.3 names (#251/#633): a leading
+// lowercase letter or digit, then lowercase letters/digits/hyphens/underscores,
+// at most 24 chars total. Channel names start with a lowercase letter and use
+// only lowercase letters/digits/hyphens, at most 24 chars total.
 // Enforced on NEW validated inputs (write path) via requireMemberName; the
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
-export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+export const MEMBER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
 
 function normalizeMemberName(raw: string): string {
   // #382: strip ALL leading `@` (not one) so `@@alice` normalizes to
@@ -2261,8 +2268,8 @@ function normalizeChannelForCompare(raw: string): string {
  * `example`), while `@@alice` still parses as `alice` (all leading `@`
  * stripped, one normalization at every layer). Only tokens matching
  * {@link MEMBER_PATTERN} survive — the same filter the write path applies
- * in `collectMentionsAndChannels` — so `alice_1` / digit-leading handles in
- * prose never become wake candidates.
+ * in `collectMentionsAndChannels` — so agy-valid `parser_2` / `2fa`
+ * handles become wake candidates while overlong / invalid tokens never do.
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
@@ -2480,7 +2487,7 @@ interface ValidatedBoardInput {
   text: string;
   kind: BoardMessageKind;
   mentions: string[];
-  channel: string;
+  channel?: string;
   channels: string[];
 }
 
@@ -2547,7 +2554,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
     fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }
   const channel =
-    input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
+    input.channel === undefined ? undefined : requireChannelName(input.channel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
   // #312: kind "done" is a structured completion signal, not a free-form
   // label — core refuses shapeless done posts so direct core callers
@@ -2563,7 +2570,14 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
       fail("invalid_board_message", "done message must mention coordinator");
     }
   }
-  return { from, text: input.text, kind, mentions, channel, channels };
+  return {
+    from,
+    text: input.text,
+    kind,
+    mentions,
+    ...(channel !== undefined ? { channel } : {}),
+    channels,
+  };
 }
 
 // Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
@@ -3338,6 +3352,23 @@ function appendMessageToBoard(
  */
 const SYSTEM_BOARD_AUTHORS: ReadonlySet<string> = new Set(["coordinator", "monitor"]);
 
+/**
+ * #634: a home channel on a post must exist in the registry and not be
+ * archived ("no more posts there"). `"main"` is always present and never
+ * archivable. Callers hold the board lock (append path) or the registry
+ * mutator lock (add/update member).
+ */
+function assertOpenBoardChannel(registry: MembersFile, channel: string): void {
+  if (channel === "main") return;
+  const record = registry.channels.find((entry) => entry.name === channel);
+  if (record === undefined) {
+    fail("invalid_board_message", `unknown channel: ${channel}`);
+  }
+  if (record.archived) {
+    fail("invalid_board_message", `channel is archived: ${channel}`);
+  }
+}
+
 function appendUnderLock(
   boardPath: string,
   validated: ValidatedBoardInput,
@@ -3354,16 +3385,24 @@ function appendUnderLock(
   // authors and killed members never mint board records through core;
   // a corrupt members.json fails closed via the loader (repairMembers
   // is the recovery surface, #307). System authors pass by name (above).
+  const registry = loadMembersUnlocked(dirname(boardPath));
+  const authorRecord = registry.members.find((member) => member.name === validated.from);
   if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
-    const registry = loadMembersUnlocked(dirname(boardPath));
-    const author = registry.members.find((member) => member.name === validated.from);
-    if (author === undefined) {
+    if (authorRecord === undefined) {
       fail("invalid_board_message", `unregistered board author: ${validated.from}`);
     }
-    if (author.state === "killed") {
+    if (authorRecord.state === "killed") {
       fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
     }
   }
+  // #588: absent home channel defaults to the author member's first/home
+  // channel (member.channels[0], else "main"). #634: the resolved home
+  // channel must exist in the registry and not be archived — checked under
+  // the lock before allocating a seq or writing the board.
+  const effectiveChannel =
+    validated.channel ??
+    (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
+  assertOpenBoardChannel(registry, effectiveChannel);
   // #306: appendable must imply readable. The tail-only allocation below
   // cannot see mid-board corruption (a garbage/dup-seq line), so validate
   // the WHOLE board first — same parser and fail-closed semantics as
@@ -3388,7 +3427,7 @@ function appendUnderLock(
     from: validated.from,
     text: validated.text,
     mentions: validated.mentions,
-    channel: validated.channel,
+    channel: effectiveChannel,
     channels: validated.channels,
     kind: validated.kind,
   };
@@ -3637,11 +3676,16 @@ export function repairRun(
  * - Wake on a member mention: normalized mentions include `"all"` or the
  *   normalized member (exact, or a `@prefix` of a sharded `<prefix>-<n>`
  *   member name). Mentions come from the stored list and `@tokens` in text.
- * - Wake on a channel address: `message.channels` includes
- *   `message.channel` AND `subscribedChannels` includes `message.channel`.
- * - Wake on any post in a subscribed channel when
- *   `mentionsOnly === false` and `subscribedChannels` includes
- *   `message.channel`.
+ * - Wake on a channel address (#587): `@#channel` wakes every member
+ *   subscribed to that channel from ANY home channel, and standing-role
+ *   members with `allChannels` wake on any active channel address; `@#main`
+ *   is refused as a channel address (that is `@all`), and an unknown or
+ *   archived addressed channel wakes nobody. Channel existence/archive
+ *   state comes from `options.channels` when the caller supplies the
+ *   registry; direct callers without it keep the subscribed-channel match.
+ * - Wake on any post in a subscribed/visible channel when
+ *   `mentionsOnly === false` (own posts and archived/unknown home channels
+ *   still never wake).
  * Defaults: `mentionsOnly=true`, `subscribedChannels=["main"]`. An
  * empty/blank member fails `invalid_input` (never wake-on-everything).
  *
@@ -3703,9 +3747,26 @@ export function wakesMember(
     const normalized = normalizeChannelForCompare(channel);
     if (normalized !== "") subscribed.add(normalized);
   }
-  if (addressedChannels.has(messageChannel) && subscribed.has(messageChannel)) return true;
+  const channelKnownOpen = (channel: string): boolean => {
+    if (channel === "main") return true;
+    if (options?.channels === undefined) return true;
+    const record = options.channels.find((entry) => normalizeChannelForCompare(entry.name) === channel);
+    return record !== undefined && record.archived !== true;
+  };
+  const allChannels = options?.allChannels === true;
+  for (const addressed of addressedChannels) {
+    if (addressed === "main") continue;
+    if (!channelKnownOpen(addressed)) continue;
+    if (subscribed.has(addressed) || allChannels) return true;
+  }
   const mentionsOnly = options?.mentionsOnly ?? true;
-  if (mentionsOnly === false && subscribed.has(messageChannel)) return true;
+  if (
+    mentionsOnly === false &&
+    (subscribed.has(messageChannel) || allChannels) &&
+    channelKnownOpen(messageChannel)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -3771,6 +3832,8 @@ export function messagesFor(
     effectiveWakeOptions = {
       mentionsOnly: derived.mentionsOnly,
       subscribedChannels: derived.subscribedChannels,
+      allChannels: derived.allChannels,
+      channels: derived.channels,
     };
   }
   // wakesMember performs the normalized own-post exclusion (#241), so this
@@ -3984,6 +4047,36 @@ const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
 const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
+const RESERVED_CHANNEL_NAMES: ReadonlySet<string> = new Set(["main", "all", "here"]);
+
+/** #633: registration-reserved member names (`all`, `coordinator`, `coordinator-*`). */
+export function isReservedMemberName(name: string): boolean {
+  return RESERVED_MEMBER_NAMES.has(name) || name.startsWith("coordinator-");
+}
+
+/** #633: creation-reserved channel names (`main`, `all`, `here`). */
+export function isReservedChannelName(name: string): boolean {
+  return RESERVED_CHANNEL_NAMES.has(name);
+}
+
+/**
+ * #587: standing roles with all-channel visibility/wakes: coordinator,
+ * narrator and monitor (by role or standing name form, including fan-out
+ * `narrator-N` / `monitor-N` shards).
+ */
+export function isAllChannelMember(member: Pick<MemberRecord, "name" | "role">): boolean {
+  const role = member.role.trim().toLowerCase();
+  if (role === "coordinator" || role === "narrator" || role === "monitor") return true;
+  const name = member.name.trim().toLowerCase();
+  return (
+    name === "coordinator" ||
+    name === "narrator" ||
+    name === "monitor" ||
+    /^narrator-\d+$/.test(name) ||
+    /^monitor-\d+$/.test(name)
+  );
+}
+
 const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
   "state",
   "model",
@@ -4168,6 +4261,25 @@ function parseChannelList(raw: unknown, what: string): string[] {
   return out;
 }
 
+/**
+ * #634: every channel a member is added/updated with must exist in the
+ * registry and not be archived (`"main"` always exists and is allowed).
+ * Called inside the registry mutator so a refusal leaves no partial record
+ * or change.
+ */
+function assertMemberChannelsRegistered(registry: MembersFile, channels: readonly string[]): void {
+  for (const channel of channels) {
+    if (channel === "main") continue;
+    const record = registry.channels.find((entry) => entry.name === channel);
+    if (record === undefined) {
+      return failInvalidMember(`unknown channel: ${channel}`);
+    }
+    if (record.archived) {
+      return failInvalidMember(`channel is archived: ${channel}`);
+    }
+  }
+}
+
 function parseQuotaRemaining(raw: unknown, what: string): number {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
     return failInvalidMember(`${what} must be a finite number >= 0: ${boundedEcho(raw)}`);
@@ -4194,7 +4306,7 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   // coordinator/role-coordinator pair. Public addMember still refuses the
   // reserved names forever (validateAddMemberInput).
   const trustedCoordinator = name === "coordinator" && roleRaw === "coordinator";
-  if (RESERVED_MEMBER_NAMES.has(name) && !trustedCoordinator) {
+  if (isReservedMemberName(name) && !trustedCoordinator) {
     return failInvalidMember(`${what}.name "${name}" is reserved`);
   }
   if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
@@ -4360,27 +4472,47 @@ function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
 }
 
 /**
- * Registry wake derivation: a found member contributes its `mentionsOnly`
- * and `unique(["main", ...channels])` (stored channels are explicit only;
- * "main" is implicit, never required in the stored list). An absent
- * member yields the legacy defaults with `lastReadSeq` 0 — compat for
+ * Registry wake derivation: a found member contributes its `mentionsOnly`,
+ * `unique(["main", ...channels])` (stored channels are explicit only;
+ * "main" is implicit, never required in the stored list), standing-role
+ * all-channel visibility (#587), and the registry channel records so
+ * unknown/archived @#channel addresses call nobody. An absent member
+ * yields the legacy defaults with `lastReadSeq` 0 — compat for
  * unregistered authors; Tier 3C binding registers before use. (A missing
  * FILE never reaches here: loadMembers fails `not_found`, #448.)
  */
 function registryWakeFor(
   registry: MembersFile,
   memberRaw: string,
-): { mentionsOnly: boolean; subscribedChannels: string[]; lastReadSeq: number } {
+): {
+  mentionsOnly: boolean;
+  subscribedChannels: string[];
+  lastReadSeq: number;
+  allChannels: boolean;
+  channels: Array<{ name: string; archived: boolean }>;
+} {
+  const channels = registry.channels.map((channel) => ({
+    name: channel.name,
+    archived: channel.archived,
+  }));
   const key = normalizeWakeIdentity(memberRaw);
   const member = registry.members.find((entry) => entry.name === key);
   if (member === undefined) {
-    return { mentionsOnly: true, subscribedChannels: ["main"], lastReadSeq: 0 };
+    return {
+      mentionsOnly: true,
+      subscribedChannels: ["main"],
+      lastReadSeq: 0,
+      allChannels: false,
+      channels,
+    };
   }
   const subscribedChannels = ["main", ...member.channels.filter((channel) => channel !== "main")];
   return {
     mentionsOnly: member.mentionsOnly,
     subscribedChannels,
     lastReadSeq: member.lastReadSeq,
+    allChannels: isAllChannelMember(member),
+    channels,
   };
 }
 
@@ -4504,7 +4636,7 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
     return failInvalidMember("member input must be an object");
   }
   const name = requireRegistryMemberName(input.name, "member name");
-  if (RESERVED_MEMBER_NAMES.has(name)) {
+  if (isReservedMemberName(name)) {
     return failInvalidMember(`member name "${name}" is reserved`);
   }
   let role = "worker";
@@ -4578,6 +4710,7 @@ export function addMember(
     if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
       return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_MEMBERS} members`);
     }
+    assertMemberChannelsRegistered(registry, validated.channels);
     const record: MemberRecord = {
       name: validated.name,
       role: validated.role,
@@ -4730,6 +4863,9 @@ export function updateMember(
     if (member.state === "killed") {
       return failInvalidMember(`cannot update a killed member: ${member.name}`);
     }
+    if (validated.channels !== undefined) {
+      assertMemberChannelsRegistered(registry, validated.channels);
+    }
     if (validated.state !== undefined) member.state = validated.state;
     if (validated.model !== undefined) member.model = validated.model;
     if (validated.channels !== undefined) member.channels = validated.channels;
@@ -4795,8 +4931,11 @@ export function createChannel(
   const creator =
     input.creator === undefined ? "coordinator" : requireRegistryChannelName(input.creator, "channel creator");
   return mutateMembers(dir, (registry) => {
-    if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
+    if (registry.channels.some((channel) => channel.name === name)) {
       return failInvalidMember(`channel already exists: ${name}`);
+    }
+    if (isReservedChannelName(name)) {
+      return failInvalidMember(`channel name "${name}" is reserved`);
     }
     if (registry.channels.length >= MAX_REGISTRY_CHANNELS) {
       return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_CHANNELS} channels`);
@@ -4907,6 +5046,8 @@ export function undeliveredFor(
   return messagesFor(name, all, derived.lastReadSeq, undefined, {
     mentionsOnly: derived.mentionsOnly,
     subscribedChannels: derived.subscribedChannels,
+    allChannels: derived.allChannels,
+    channels: derived.channels,
   });
 }
 
@@ -6563,7 +6704,7 @@ function stallWakeOptions(member: MemberRecord): WakesMemberOptions {
   for (const channel of member.channels) {
     if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
   }
-  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+  return { mentionsOnly: member.mentionsOnly, subscribedChannels, allChannels: isAllChannelMember(member) };
 }
 
 /** Total `wakesMember` probe for the pure scan: a blank/unusual member name simply never wakes. */

@@ -68,6 +68,7 @@ import {
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
+  isAllChannelMember,
   isValidRunId,
   mentionsFromText,
   messagesFor,
@@ -797,6 +798,8 @@ export interface CoreSeam {
   resolveRunDir?: (input: { runId: string; projectDir: string; env: EnvMap }) => unknown;
   /** Tier 3E: member records in file order (array or {members} shape). */
   listMembers?: (runDir: string, input: RunDirInput) => unknown;
+  /** #587: full registry ({version,members,channels}) for wake channel state. */
+  loadMembers?: (runDir: string, input: RunDirInput) => unknown;
   /** Tier 3E: one member by name; absent members throw (kill maps that to exit 1). */
   getMember?: (runDir: string, name: string, input: RunDirInput) => unknown;
   /** Tier 3E: land guard check — { landed, commitsAhead } (refreshes first in core). */
@@ -854,6 +857,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
         : {}),
       ...passThrough("resolveRunDir"),
       ...passThrough("listMembers"),
+      ...passThrough("loadMembers"),
       ...passThrough("getMember"),
       ...passThrough("landMemberWorkspace"),
       ...passThrough("markMemberKilled"),
@@ -915,6 +919,10 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       : typeof mod["loadMembers"] === "function"
         ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
         : undefined;
+  const loadMembersT =
+    typeof mod["loadMembers"] === "function"
+      ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
+      : undefined;
   const getMemberT =
     typeof mod["getMember"] === "function"
       ? (mod["getMember"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
@@ -1020,6 +1028,9 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     resolveRunDir: (input) => resolveRunDirT(input.projectDir, input.runId, storeOpts(input.env)),
     ...(listMembersT !== undefined
       ? { listMembers: (runDir: string, input: RunDirInput) => listMembersT(runDir, storeOpts(input.env)) }
+      : {}),
+    ...(loadMembersT !== undefined
+      ? { loadMembers: (runDir: string, input: RunDirInput) => loadMembersT(runDir, storeOpts(input.env)) }
       : {}),
     ...(getMemberT !== undefined
       ? {
@@ -2407,7 +2418,14 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   // the same corrupt registry, so the CLI wake view must not diverge).
   let messages = normalizeBoardMessages(rawMessages);
   if (member !== undefined) {
-    let wakeOptions: { mentionsOnly: boolean; subscribedChannels: string[] } | undefined;
+    let wakeOptions:
+      | {
+          mentionsOnly: boolean;
+          subscribedChannels: string[];
+          allChannels: boolean;
+          channels?: Array<{ name: string; archived: boolean }>;
+        }
+      | undefined;
     if (typeof core.resolveRunDir === "function" && typeof core.listMembers === "function") {
       const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
       const records = normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env: io.env }));
@@ -2423,9 +2441,31 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
             }
           }
         }
+        let registryChannels: Array<{ name: string; archived: boolean }> | undefined;
+        if (typeof core.loadMembers === "function") {
+          const loaded = await core.loadMembers(runDir, { projectDir, env: io.env });
+          const loadedChannels = asRecord(loaded)?.["channels"];
+          if (Array.isArray(loadedChannels)) {
+            registryChannels = [];
+            for (const entry of loadedChannels) {
+              const rec = asRecord(entry);
+              const name = rec === null ? undefined : pickString(rec, ["name"]);
+              if (name !== undefined) {
+                registryChannels.push({
+                  name,
+                  archived: rec?.["archived"] === true,
+                });
+              }
+            }
+          }
+        }
+        const memberName = pickString(found, ["name"]) ?? key;
+        const memberRole = pickString(found, ["role"]) ?? "worker";
         wakeOptions = {
           mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
           subscribedChannels,
+          allChannels: isAllChannelMember({ name: memberName, role: memberRole }),
+          ...(registryChannels !== undefined ? { channels: registryChannels } : {}),
         };
       }
     }

@@ -71,8 +71,9 @@ member name from the dispatch — the `[teamwork brief]` block's
 `memberName:` value, or the exact `@name` addressing you: `verifier` for a
 singleton spawn, `verifier-1`/`verifier-2` under fan-out. Use that exact
 string as `from` on every `teamwork_board_post` and as `member` on
-`teamwork_board_wait` and on `teamwork_board_read` (`member` only annotates
-`wakes` for that member; it does not filter (all posts returned)) — never
+`teamwork_board_wait` and on `teamwork_board_read` (`member` annotates
+`wakes`; without `channel` it selects that member's view (`main`+subscriptions;
+standing roles all; `"*"` all)) — never
 the bare role name unless your `memberName:` is exactly that. Your `runId`
 comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
 — you do not create the run.

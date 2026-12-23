@@ -42,6 +42,7 @@ import {
   MAX_GOAL_BYTES,
   addMember,
   appendBoardMessage,
+  createChannel,
   createMemberWorkspace,
   createRun,
   getMember,
@@ -289,17 +290,17 @@ describe("cli status/run/board against injected core seam", () => {
         { seq: 3, from: "coordinator", text: "@#main channel news", mentions: [] },
       ],
     };
+    // #587: @#main is refused as a channel address (that is @all), so the
+    // seq 3 @#main post wakes neither alice nor bob.
     const alice = captureIO({ core });
     expect(await main(["board", "run-fake", "--member", "alice"], alice.io)).toBe(0);
     expect(alice.out).toEqual([
       "#1 coordinator: @alice brief carried only in text",
-      "#3 coordinator: @#main channel news",
     ]);
     const bob = captureIO({ core });
     expect(await main(["board", "run-fake", "--member", "bob"], bob.io)).toBe(0);
     expect(bob.out).toEqual([
       "#2 coordinator: @bob for bob only",
-      "#3 coordinator: @#main channel news",
     ]);
   });
 
@@ -374,8 +375,8 @@ describe("cli wake mirror conformance with core (#113)", () => {
       { seq: 13, from: "coordinator", text: "mail user@alice.com details", mentions: [] },
       // "@@alice" as AUTHOR is own under the strip-all-@ author compare.
       { seq: 11, from: "@@alice", text: "broadcast", mentions: ["all"] },
-      // Text-only @#channel address with stored mentions=[] wakes via the
-      // channel rule on both paths (#247 parity, subscribed default main).
+      // Text-only @#channel address with stored mentions=[]: @#main is
+      // refused as a channel address (#587), so it wakes neither path.
       { seq: 12, from: "coordinator", text: "@#main channel ping", mentions: [] },
     ];
     const coreMessages: BoardMessage[] = raw.map((entry) => {
@@ -393,7 +394,7 @@ describe("cli wake mirror conformance with core (#113)", () => {
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7, 10, 12]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 10]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
@@ -1361,6 +1362,7 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "registry board", xdgDataHome: xdg });
+    createChannel(handle.runDir, { name: "ops" }, { xdgDataHome: xdg });
     addMember(handle.runDir, { name: "alice", channels: ["ops"], mentionsOnly: false }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "@#ops deploy window" }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops plain chatter", channel: "ops" }, { xdgDataHome: xdg });
@@ -1391,6 +1393,7 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "channel board", xdgDataHome: xdg });
+    createChannel(handle.runDir, { name: "ops" }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, { xdgDataHome: xdg });
@@ -2796,15 +2799,25 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     ).toBe(true);
   });
 
-  test("#399: board_read member annotates wakes and does not filter in every prompt that passes member", () => {
+  test("#399: board_read member annotates wakes and selects member's own view when channel omitted", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
+    const canonical =
+      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)";
     for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"]) {
       const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
       expect(text.includes("member-filtered"), `${file} must not call board_read member-filtered (#399)`).toBe(false);
       expect(text.includes("`wakes`"), `${file} must explain board_read member annotates wakes (#399)`).toBe(true);
       expect(
         text.includes("does not filter"),
-        `${file} must state board_read member does not filter posts (#399)`,
+        `${file} must not retain the stale board_read 'does not filter' sentence (#399/#588)`,
+      ).toBe(false);
+      expect(
+        text.includes("(all posts returned)"),
+        `${file} must not retain the stale all-posts-returned claim (#399/#588)`,
+      ).toBe(false);
+      expect(
+        text.includes(canonical),
+        `${file} must state the canonical board_read member/channel view sentence (#399/#588)`,
       ).toBe(true);
     }
   });
@@ -2958,8 +2971,10 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
         `${file} must use the canonical short required-parameters header (#456)`,
       ).toBe(true);
       expect(
-        text.includes("`member` only annotates `wakes` for that member; it does not filter (all posts returned)"),
-        `${file} must use the canonical board_read member sentence (#456)`,
+        text.includes(
+          "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)",
+        ),
+        `${file} must use the canonical board_read member sentence (#456/#588)`,
       ).toBe(true);
     }
     for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
