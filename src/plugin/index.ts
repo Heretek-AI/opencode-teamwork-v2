@@ -2014,6 +2014,18 @@ function markWorkflowCancelled(record: WorkflowRecord): void {
 }
 /** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
 const toolExecuteRegistry = new Map<string, ToolDefinition["execute"]>();
+
+/**
+ * Bare tool name from every host-accepted teamwork alias (#624/#625):
+ * `teamwork_<name>` (effective namespaced id), dotted `teamwork.<name>`
+ * (qualified host alias), or the bare `<name>` itself.
+ */
+function bareTeamworkToolName(name: string): string {
+  if (name.startsWith("teamwork_")) return name.slice("teamwork_".length);
+  if (name.startsWith("teamwork.")) return name.slice("teamwork.".length);
+  return name;
+}
+
 let workflowIdCounter = 0;
 
 interface WorkflowRuntime {
@@ -3489,7 +3501,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       throw new WorkflowError("call_tool(name, args?) requires a non-empty string name");
     }
     const name = nameArg.trim();
-    const bareName = name.startsWith("teamwork_") ? name.slice("teamwork_".length) : name;
+    const bareName = bareTeamworkToolName(name);
     // #329: a nested workflow_run executes one depth level deeper than
     // this workflow (rt.callerDepth), whatever surface dispatches it —
     // propagate that through AsyncLocalStorage so the nested execute's
@@ -3528,6 +3540,11 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const hostCall = safeGet(hostTool, "call");
     let hostText: string | undefined;
     if (typeof hostCall === "function") {
+      // #624: the real host catalog keys teamwork tools by their effective
+      // namespaced id (`teamwork_<name>`), so resolve bare and dotted
+      // aliases of plugin-registered tools to that id. Non-teamwork /
+      // arbitrary external bare names stay unchanged for host dispatch.
+      const hostName = toolExecuteRegistry.has(bareName) ? `teamwork_${bareName}` : name;
       let raw: unknown;
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
@@ -3536,7 +3553,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           withHostTimeout(
             () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
               hostTool,
-              name,
+              hostName,
               callArgs,
             ),
             `host tool.call ${name}`,
