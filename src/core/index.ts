@@ -453,6 +453,86 @@ const SYSTEM_BIN_DIRS: ReadonlySet<string> = new Set([
 
 const LINUXBREW_BIN_RE = /^\/(?:home|Users)\/[^/]+\/\.linuxbrew\/(?:bin|sbin)$/;
 
+let cachedAccountHome: string | null | undefined;
+
+function passwdHomeForUid(line: string, uid: number): string | null {
+  const fields = line.split(":");
+  if (fields.length < 7) return null;
+  if (fields[2] !== String(uid)) return null;
+  const home = fields[5];
+  if (home === undefined || home === "" || !isAbsolute(home)) return null;
+  return home;
+}
+
+/**
+ * Parse the real account home for `uid` from `/etc/passwd` (#531). Never
+ * consults HOME or `os.userInfo().homedir` (Bun 1.4.4 honors ambient HOME),
+ * so an attacker-controlled HOME cannot relocate the user-home trust class.
+ */
+function accountHomeFromPasswd(uid: number): string | null {
+  let content: string;
+  try {
+    content = readFileSync("/etc/passwd", "utf8");
+  } catch {
+    return null;
+  }
+  for (const line of content.split("\n")) {
+    if (line === "" || line.startsWith("#")) continue;
+    const home = passwdHomeForUid(line, uid);
+    if (home !== null) return home;
+  }
+  return null;
+}
+
+const GETENT_CANDIDATES: readonly string[] = ["/usr/bin/getent", "/bin/getent"];
+
+/**
+ * Fallback account-home lookup via absolute `getent` (#531): argv only,
+ * minimal fixed environment (no ambient HOME/PATH), fixed timeout.
+ */
+function accountHomeFromGetent(uid: number): string | null {
+  for (const candidate of GETENT_CANDIDATES) {
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+      return null;
+    }
+    if (!stats.isFile() || (stats.mode & 0o111) === 0) continue;
+    const result = spawnSync(candidate, ["passwd", String(uid)], {
+      env: { LC_ALL: "C", LANG: "C" },
+      encoding: "utf8",
+      timeout: 5000,
+      maxBuffer: 64 * 1024,
+      shell: false,
+    });
+    if (result.error !== undefined || result.status !== 0) continue;
+    const line = String(result.stdout ?? "").split("\n")[0] ?? "";
+    const home = passwdHomeForUid(line, uid);
+    if (home !== null) return home;
+  }
+  return null;
+}
+
+function resolveAccountHomeCanonical(): string | null {
+  const uid = currentUid();
+  if (uid < 0) return null;
+  const raw = accountHomeFromPasswd(uid) ?? accountHomeFromGetent(uid);
+  if (raw === null) return null;
+  try {
+    return realpathSync.native(raw);
+  } catch {
+    return null;
+  }
+}
+
+function accountHomeCanonical(): string | null {
+  if (cachedAccountHome !== undefined) return cachedAccountHome;
+  cachedAccountHome = resolveAccountHomeCanonical();
+  return cachedAccountHome;
+}
+
 /**
  * A PATH directory earns trust (per-#342) only when ALL hold: canonical
  * dir owned by root/current user, not world-writable (group-writable
@@ -460,11 +540,12 @@ const LINUXBREW_BIN_RE = /^\/(?:home|Users)\/[^/]+\/\.linuxbrew\/(?:bin|sbin)$/;
  * ancestor, never inside the system temp dir — AND it matches a trust
  * class: root-owned system dirs, the well-known system/Homebrew bins,
  * Linuxbrew homes (`/home/<user>/.linuxbrew/bin`), or user bin dirs
- * directly under `$HOME` (`<seg>/bin|sbin|shims`, `.local/share/<seg>/shims`).
- * A trojan shadow dir (temp dir, project checkout, world/foreign-writable
- * dir) matches no class and is skipped. Residual, documented: a
- * bin-shaped dir directly under `$HOME` is trusted by design — writing
- * there already means home-directory write access.
+ * directly under the REAL account home (`<seg>/bin|sbin|shims`,
+ * `.local/share/<seg>/shims`, #531 — anchored on /etc/passwd/getent, not
+ * ambient HOME). A trojan shadow dir (temp dir, project checkout,
+ * world/foreign-writable dir) matches no class and is skipped. If the
+ * real account home cannot be determined, user-home classes are disabled
+ * (fail closed) while root/system classes stay trusted.
  */
 function trustedBinDir(canonicalDir: string): boolean {
   let stats;
@@ -485,16 +566,13 @@ function trustedBinDir(canonicalDir: string): boolean {
   if (stats.uid === 0 && (stats.mode & 0o022) === 0) return true;
   if (SYSTEM_BIN_DIRS.has(canonicalDir)) return true;
   if (LINUXBREW_BIN_RE.test(canonicalDir)) return true;
-  let homeCanon: string;
-  try {
-    homeCanon = realpathSync.native(homedir());
-  } catch {
-    homeCanon = homedir();
-  }
-  const rel = relative(homeCanon, canonicalDir);
-  if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
-    if (/^[^/]+\/(?:bin|sbin|shims)$/.test(rel)) return true;
-    if (/^\.local\/share\/[^/]+\/shims$/.test(rel)) return true;
+  const homeCanon = accountHomeCanonical();
+  if (homeCanon !== null) {
+    const rel = relative(homeCanon, canonicalDir);
+    if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      if (/^[^/]+\/(?:bin|sbin|shims)$/.test(rel)) return true;
+      if (/^\.local\/share\/[^/]+\/shims$/.test(rel)) return true;
+    }
   }
   return false;
 }
@@ -776,6 +854,59 @@ function isNotAGitRepository(stderr: string): boolean {
 }
 
 /**
+ * #536: git 2.56.1 emits the SAME "not a git repository" stderr for a
+ * genuine non-repo and for a `.git` directory it cannot read (chmod 000)
+ * or a corrupt repo marker. Before treating that verdict as a non-repo,
+ * lstat every ancestor (including the target) for a `.git` entry or a
+ * bare-repository marker triple (HEAD + objects + refs). A marker that
+ * exists while git failed to discover it means the probe is broken, not
+ * that the directory is a plain non-repo: fail closed with
+ * RunError("io") instead of flipping project identity. An EACCES/IO error
+ * inspecting a marker is likewise fail-closed io.
+ */
+function assertNoRepositoryMarkerOnNotARepoVerdict(startDir: string): void {
+  let current = startDir;
+  for (;;) {
+    const gitEntry = join(current, ".git");
+    try {
+      lstatSync(gitEntry);
+      fail(
+        "io",
+        `git reported not a git repository but ${boundedEcho(gitEntry)} exists (unreadable or corrupt repository metadata)`,
+      );
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        fail("io", `cannot inspect repository marker ${boundedEcho(gitEntry)}: ${errorMessage(error)}`);
+      }
+    }
+    const bareEntries = [join(current, "HEAD"), join(current, "objects"), join(current, "refs")];
+    let barePresent = 0;
+    for (const marker of bareEntries) {
+      try {
+        lstatSync(marker);
+        barePresent += 1;
+      } catch (error) {
+        const code = errorCode(error);
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          fail("io", `cannot inspect repository marker ${boundedEcho(marker)}: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (barePresent === bareEntries.length) {
+      fail(
+        "io",
+        `git reported not a git repository but ${boundedEcho(current)} has bare-repository markers (unreadable or corrupt repository metadata)`,
+      );
+    }
+    const parent = dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
+/**
  * Canonical git common dir for `projectDir` (Tier 3B, §Q4d/#183): runs
  * `git -C <dir> rev-parse --git-common-dir` as an argv array, resolves a
  * relative answer against `dir`, and canonicalizes with
@@ -811,6 +942,8 @@ export function gitCommonDirFor(projectDir: string): string | null {
       result.status !== 0 &&
       isNotAGitRepository(result.stderr)
     ) {
+      const markerStart = canonicalIfExists(resolved);
+      assertNoRepositoryMarkerOnNotARepoVerdict(markerStart);
       return null;
     }
     return failGitIo(`git rev-parse --git-common-dir failed in ${boundedEcho(resolved)}`, result);
@@ -4453,6 +4586,15 @@ export interface MemberWorkspace {
   commitsAhead?: number;
   landed?: boolean;
   /**
+   * Workspace HEAD commit sha recorded when `markWorkspaceLanded` marked
+   * the workspace landed (#525). Refresh revalidates `landed` against the
+   * live workspace HEAD and remove revalidates the share branch tip
+   * against this marker, so later unmerged commits reopen the land guard
+   * instead of staying sticky-landed. Absent on legacy records (fails
+   * closed: landed:true alone is not trusted).
+   */
+  landedHead?: string;
+  /**
    * Owning checkout root the workspace was created under (canonical
    * project dir at creation). Runs resolve across linked worktrees, so
    * creation may happen under a caller checkout different from
@@ -4740,6 +4882,9 @@ function parseWorkspacePresentFields(
   if (raw["landed"] !== undefined) {
     if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
     out.landed = raw["landed"];
+  }
+  if (raw["landedHead"] !== undefined) {
+    out.landedHead = requireRegistryString(raw["landedHead"], `${what}.landedHead`);
   }
   if (raw["rootDir"] !== undefined) out.rootDir = requireRegistryString(raw["rootDir"], `${what}.rootDir`);
   return out;
@@ -5750,6 +5895,12 @@ function removeWorkspaceDirIfContained(
  * Best-effort cleanup of a wsDir a failed git op partially created (only
  * when the dir did not exist before the op). The original git failure is
  * what propagates; cleanup success/failure never masks it.
+ *
+ * #535: when wsDir pre-existed, NEVER remove/alter it, but a branch THIS
+ * attempt created (`worktree add -b` can create the ref before failing on
+ * the occupied path) must still be deleted so the failure leaks no ref and
+ * a retry is coherent. A pre-existing branch is never touched
+ * (`createdBranch` stays null).
  */
 function cleanupPartialWorkspace(
   canonicalProject: string,
@@ -5760,21 +5911,27 @@ function cleanupPartialWorkspace(
   existedBefore: boolean,
   createdBranch: string | null,
 ): boolean {
-  if (existedBefore) return false;
+  let cleaned = false;
   try {
-    if (mode === "share") {
-      runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
-      removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
-      runGit(["-C", canonicalProject, "worktree", "prune"]);
-      // A branch THIS attempt created (`worktree add -b`) survives the
-      // worktree removal; delete it so a same-name retry can succeed.
-      // A pre-existing branch is never touched (createdBranch stays null).
-      if (createdBranch !== null) {
-        runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+    if (!existedBefore) {
+      if (mode === "share") {
+        runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
+        removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+        runGit(["-C", canonicalProject, "worktree", "prune"]);
+      } else {
+        cleaned = removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
       }
-      return true;
     }
-    return removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+    if (mode === "share" && createdBranch !== null) {
+      // A branch THIS attempt created (`worktree add -b`) survives worktree
+      // removal (or was created before the worktree add failed on an
+      // occupied wsDir); delete it with -D (best effort) so same-name
+      // retries succeed.
+      const deleteResult = runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+      if (gitOk(deleteResult)) cleaned = true;
+    }
+    if (!existedBefore && mode === "share") cleaned = true;
+    return cleaned;
   } catch {
     return false;
   }
@@ -5871,6 +6028,7 @@ function shareBranchSafeToDelete(
   canonicalProject: string,
   branch: string,
   landed: boolean | undefined,
+  landedHead: string | undefined,
   baseHead: string | undefined,
 ): boolean {
   const tip = shareBranchTip(canonicalProject, branch);
@@ -5878,7 +6036,11 @@ function shareBranchSafeToDelete(
   if (tip.state === "absent") return true;
   // Probe failure or malformed tip: branch state is unknown, so preserve it.
   if (tip.state === "failed") return false;
-  if (landed === true) return true;
+  // #525: landed alone is never trusted. Only when the recorded landed
+  // tip marker still equals the live branch tip is the branch known to
+  // hold only already-landed work; otherwise fall through to the
+  // baseHead/ancestor checks so new unmerged commits preserve the branch.
+  if (landed === true && landedHead !== undefined && tip.sha === landedHead.toLowerCase()) return true;
   if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip.sha === baseHead.toLowerCase()) return true;
   const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
   return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
@@ -5894,9 +6056,10 @@ function deleteShareBranchIfSafe(
   canonicalProject: string,
   branch: string,
   landed: boolean | undefined,
+  landedHead: string | undefined,
   baseHead: string | undefined,
 ): void {
-  if (!shareBranchSafeToDelete(canonicalProject, branch, landed, baseHead)) return;
+  if (!shareBranchSafeToDelete(canonicalProject, branch, landed, landedHead, baseHead)) return;
   runGit(["-C", canonicalProject, "branch", "-D", branch]);
 }
 
@@ -5909,13 +6072,66 @@ function runIdFromRunDir(dir: string): string {
 }
 
 /**
- * Verify a stored workspace path against the exact
- * `<project>/.teamwork-workspaces/<runId>/<member>` shape (segment-exact
- * after canonicalization). Refreshed/removed workspaces must satisfy this
- * before any git op or deletion runs against the path — a tampered
- * `members.json` path outside the root fails `invalid_member`.
+ * Canonical worktree roots known to the trusted run repository (#534):
+ * the canonical run projectDir plus every path listed by
+ * `git worktree list --porcelain` run in that trusted projectDir (never in
+ * the untrusted persisted rootDir).
  */
-function storedWorkspacePath(member: MemberRecord, runId: string): string {
+function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string): string[] {
+  const result = runGit(["-C", canonicalRunProject, "worktree", "list", "--porcelain"]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot list project worktrees to validate workspace root for member ${memberName}`, result);
+  }
+  const roots = new Set<string>([canonicalRunProject]);
+  for (const rawLine of result.stdout.split("\n")) {
+    if (!rawLine.startsWith("worktree ")) continue;
+    const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
+    if (listed === "" || !isAbsolute(listed)) continue;
+    roots.add(canonicalIfExists(listed));
+  }
+  return [...roots];
+}
+
+/**
+ * Resolve and validate the member's persisted workspace root against the
+ * run's trusted repository (#534). Absent rootDir = canonical run
+ * projectDir (legacy records). A present rootDir must be absolute and
+ * equal to or inside a checkout/worktree of the same repository (e.g. a
+ * linked worktree rootDir allowed); anything else fails `invalid_member`
+ * before any git op or deletion. The validated canonical root is used for
+ * both stored-path validation and pathless crash-orphan recovery.
+ */
+function validatedWorkspaceRoot(member: MemberRecord, canonicalRunProject: string): string {
+  const rawRoot = member.workspace.rootDir;
+  if (rawRoot === undefined) return canonicalRunProject;
+  if (!isAbsolute(rawRoot)) {
+    return failInvalidMember(
+      `member ${member.name} workspace rootDir is not absolute: ${boundedEcho(rawRoot)}`,
+    );
+  }
+  const canonicalRoot = canonicalIfExists(rawRoot);
+  const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
+  if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalRoot, root))) {
+    return failInvalidMember(
+      `member ${member.name} workspace rootDir escapes the run project's repository: ${boundedEcho(rawRoot)}`,
+    );
+  }
+  return canonicalRoot;
+}
+
+/**
+ * Verify a stored workspace path against the exact
+ * `<validatedRoot>/.teamwork-workspaces/<runId>/<member>` shape.
+ * Refreshed/removed workspaces must satisfy this before any git op or
+ * deletion runs against the path — a tampered `members.json` path outside
+ * the validated root fails `invalid_member`. The expected path is built
+ * lexically under the already-canonical validated root and never
+ * canonicalized itself: a leaf or ancestor symlink at the expected path
+ * must be rejected instead of resolving both sides to the same foreign
+ * target. The stored path must both normalize lexically to expected (no
+ * alias/`..` paths) and canonicalize (following symlinks) to expected.
+ */
+function storedWorkspacePath(member: MemberRecord, runId: string, validatedRoot: string): string {
   const stored = member.workspace.path;
   if (stored === undefined) {
     return failInvalidMember(`member ${member.name} has no workspace path`);
@@ -5925,14 +6141,18 @@ function storedWorkspacePath(member: MemberRecord, runId: string): string {
       `member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`,
     );
   }
-  const canonical = canonicalIfExists(stored);
-  const parts = canonical.split(sep).filter((part) => part !== "");
-  if (parts.at(-1) !== member.name || parts.at(-2) !== runId || parts.at(-3) !== ".teamwork-workspaces") {
+  const expected = join(validatedRoot, ".teamwork-workspaces", runId, member.name);
+  if (resolve(stored) !== expected) {
     return failInvalidMember(
       `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
     );
   }
-  return canonical;
+  if (canonicalIfExists(stored) !== expected) {
+    return failInvalidMember(
+      `member ${member.name} workspace path is symlinked or escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  return expected;
 }
 
 function porcelainDirty(cwd: string, action: string): boolean {
@@ -6312,7 +6532,16 @@ function refreshMemberWorkspaceInner(
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return { ...member.workspace };
-  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir));
+  // #533: a pathless share/branch record is legitimate before workspace
+  // creation (e.g. CLI `add --workspace share|branch`). There is no
+  // workspace to survey/refresh: treat it as a no-op like inherit. This
+  // also keeps landMemberWorkspace at {landed:true, commitsAhead:0} so
+  // CLI non-force kill agrees with the plugin pathless kill behavior.
+  if (member.workspace.path === undefined) return { ...member.workspace };
+  const handle = loadRun(dir, options);
+  const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+  const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
+  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
   let commitsAhead = 0;
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
@@ -6335,11 +6564,20 @@ function refreshMemberWorkspaceInner(
   // alongside the commit count so land/kill guards can refuse to
   // destroy dirty trees. Fails closed (io) like the rev-list leg.
   const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
-  // #524: a clean workspace whose HEAD commit is already contained in the
-  // project HEAD (e.g. its branch was merged) counts as landed without an
-  // explicit mark. Preserve an explicit landed:true, and never treat dirty
-  // work as landed (landMemberWorkspace still vetoes it).
-  let landed = member.workspace.landed === true;
+  // #524/#525: a clean workspace whose HEAD commit is already contained in
+  // the project HEAD (e.g. its branch was merged) counts as landed without
+  // an explicit mark. An explicit landed:true is revalidated against the
+  // persisted landedHead tip marker: marker missing (legacy) or mismatch
+  // (new unmerged commits after marking) reopens landed=false, after which
+  // the ancestry check above may still auto-land clean contained work.
+  let landed = false;
+  if (member.workspace.landed === true && member.workspace.landedHead !== undefined) {
+    const headSha = gitHeadSha(
+      wsDir,
+      `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
+    );
+    landed = headSha === member.workspace.landedHead.toLowerCase();
+  }
   if (!dirty && !landed && commitsAhead > 0) {
     landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
   }
@@ -6391,10 +6629,27 @@ export function markWorkspaceLanded(
   options?: WorkspaceOptions,
 ): MemberWorkspace {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  // #525: bind landed:true to the workspace HEAD sha at marking time so a
+  // later unmerged commit reopens the land guard on refresh/remove. Inherit
+  // and pathless records have no workspace branch to pin; mark them without
+  // a marker (refresh returns them unchanged).
+  let landedHead: string | undefined;
+  if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
+    landedHead = gitHeadSha(
+      refreshed.path,
+      `cannot read workspace HEAD to mark landed for member ${memberName}`,
+    );
+  }
+  const workspacePatch: MemberWorkspace = { ...refreshed, landed: true };
+  if (landedHead !== undefined) {
+    workspacePatch.landedHead = landedHead;
+  } else {
+    delete workspacePatch.landedHead;
+  }
   const updated = updateMember(
     runDir,
     memberName,
-    { workspace: { ...refreshed, landed: true } },
+    { workspace: workspacePatch },
     options,
   );
   return { ...updated.workspace };
@@ -6449,12 +6704,13 @@ function removeMemberWorkspaceInner(
   const stored = member.workspace.path;
   const runId = runIdFromRunDir(dir);
   const handle = loadRun(dir, options);
-  // Owning checkout: the persisted rootDir when present (creation may have
-  // run under a linked checkout of the same repo), else the run.json root.
-  const canonicalProject =
-    member.workspace.rootDir !== undefined
-      ? canonicalProjectDir(member.workspace.rootDir)
-      : canonicalProjectDir(handle.projectDir);
+  // #534: owning checkout must be the run's canonical project root or a
+  // checkout/worktree of the same repository (validated against the trusted
+  // run project's `git worktree list`, never by running git in the
+  // untrusted persisted rootDir). A tampered/foreign rootDir fails
+  // invalid_member before any git op or deletion.
+  const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+  const canonicalProject = validatedWorkspaceRoot(member, canonicalRunProject);
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
   if (stored === undefined) {
     // Pathless recovery (#324): crash-orphaned dir/branch at the exact
@@ -6491,20 +6747,18 @@ function removeMemberWorkspaceInner(
       }
     }
     if (member.workspace.mode === "share") {
-      deleteShareBranchIfSafe(canonicalProject, branch, member.workspace.landed, member.workspace.baseHead);
+      deleteShareBranchIfSafe(
+        canonicalProject,
+        branch,
+        member.workspace.landed,
+        member.workspace.landedHead,
+        member.workspace.baseHead,
+      );
     }
     replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
     return;
   }
-  if (!isAbsolute(stored)) {
-    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
-  }
-  const canonicalStored = canonicalIfExists(stored);
-  if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
-    failInvalidMember(
-      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
-    );
-  }
+  const canonicalStored = storedWorkspacePath(member, runId, canonicalProject);
   assertNoSymlinkComponents(canonicalProject, canonicalStored);
   // Verified removal: the stored path is cleared ONLY after the directory
   // is confirmed absent and the removal legs succeeded. On failure the
@@ -6534,6 +6788,7 @@ function removeMemberWorkspaceInner(
         canonicalProject,
         derivedBranch,
         member.workspace.landed,
+        member.workspace.landedHead,
         member.workspace.baseHead,
       );
     }

@@ -6296,6 +6296,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           visit(target);
         }
         for (const rec of subtreePostOrder) {
+          // #532: force:true overrides the land guard entirely, so do not
+          // refresh workspaces for guard preflight — a force kill must still
+          // succeed when a workspace directory is already missing/corrupt.
+          if (force === true) continue;
           // #552: already-killed members with a leftover workspace must
           // still pass the land guard before the resume path deletes it;
           // killed members whose workspace path was cleared stay inert.
@@ -6304,12 +6308,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             workspaceNow = refreshMemberWorkspace(runDir, rec.name);
           }
           if (workspaceNow.path === undefined) continue;
-          if (workspaceNow.dirty === true && force !== true) {
+          if (workspaceNow.dirty === true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
             );
           }
-          if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true && force !== true) {
+          if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
             );
@@ -6470,8 +6474,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         // Land guard (§Q2): refresh commits-ahead before flagging the kill;
         // a refresh failure here fails with ERROR content, member NOT flagged.
+        // #532: force:true bypasses the guard completely (including refresh),
+        // so a force kill works even when the workspace dir is missing.
         let workspaceNow = target.workspace;
-        if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
+        if (force !== true && workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
           workspaceNow = refreshMemberWorkspace(runDir, target.name);
         }
         if (workspaceNow.dirty === true && force !== true) {
