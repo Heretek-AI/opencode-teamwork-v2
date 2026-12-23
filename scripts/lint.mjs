@@ -2,8 +2,9 @@
 /**
  * Zero-dependency lint for the greenfield tree (M2):
  *  1. no imports/refs into legacy_quarantine/ from src/ or tests/
- *  2. no focused/skipped tests (.skip/.only/xit/xdescribe, incl. spaced,
- *     bracketed and newline-separated call forms) in src/ or tests/
+ *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe,
+ *     incl. spaced, bracketed, chained and unicode/hex-escaped call forms;
+ *     #506) in src/ or tests/
  *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
  *     promise `.catch(...)` handler, that after stripping comments holds
  *     no effectful statement (empty, `;`-only, comment-only, or made only
@@ -42,11 +43,13 @@
  *    name to a noop handler (#280: function declaration, const/let/var
  *    initialiser, or alias of one); imported, unknown and member
  *    handlers cannot be resolved locally and are not judged.
- *  - .skip/.only are recognised after `.` or `[...]` (bracket contents
- *    are read back from the original text at the masked offsets), each
- *    followed — after optional whitespace/comments and optional further
- *    `.member`/`[...]` chain segments — by a call `(`. `xit`/`xdescribe`
- *    likewise allow whitespace before `(`.
+ *  - .skip/.skipIf/.only/.if are recognised after `.` or `[...]` as
+ *    modifier words (bracket contents are read back from the original
+ *    text at the masked offsets — JS string escapes `\uXXXX`/`\u{...}`/
+ *    `\xXX` and escaped identifiers such as `.\u0073kip` are decoded,
+ *    #506), each followed — after optional whitespace/comments and
+ *    optional further `.member`/`[...]` chain segments — by a call `(`.
+ *    `xit`/`xdescribe` likewise allow whitespace before `(`.
  *  - No unbounded-input regexes: all scans are indexOf/char loops over
  *    the masked text (see the S8786 note below), and bracket-string
  *    extraction is capped so per-candidate work stays bounded.
@@ -77,10 +80,12 @@ const REGEX_ALLOWED_WORDS = new Set([
   "return", "throw", "typeof", "case", "delete", "void", "in", "of",
   "instanceof", "yield", "await", "else", "do", "new",
 ]);
-/** Cap for bracket-string extraction: skip/only/catch are <=5 chars. */
+/** Cap for bracket-string extraction: skip/only/catch/skipIf are <=6 chars. */
 const MAX_BRACKET_STRING = 64;
 /** Cap for remembered previous-word tracking in the masker. */
 const MAX_PREV_WORD = 32;
+/** Dotted/bracketed test modifiers that focus or skip a test (#506). */
+const FOCUSED_OR_SKIPPED_WORDS = new Set(["skip", "skipIf", "only", "if"]);
 
 /**
  * @param {string | undefined} ch
@@ -402,9 +407,159 @@ export function maskNonCode(text) {
 }
 
 /**
+ * @param {string | undefined} ch
+ * @returns {number}
+ */
+function hexDigitValue(ch) {
+  if (ch === undefined) return -1;
+  if (ch >= "0" && ch <= "9") return ch.charCodeAt(0) - 48;
+  if (ch >= "a" && ch <= "f") return ch.charCodeAt(0) - 87;
+  if (ch >= "A" && ch <= "F") return ch.charCodeAt(0) - 55;
+  return -1;
+}
+
+/**
+ * Decode a JS `\uXXXX`/`\u{...}` escape starting at `at`, or undefined
+ * when malformed. Bounded to at most 6 hex digits for the brace form.
+ * @param {string} text
+ * @param {number} at
+ * @returns {{ ch: string, end: number } | undefined}
+ */
+function decodeUnicodeEscapeAt(text, at) {
+  if (text[at] !== "\\" || text[at + 1] !== "u") return undefined;
+  let i = at + 2;
+  if (text[i] === "{") {
+    i += 1;
+    let value = 0;
+    let digits = 0;
+    while (i < text.length && digits < 7) {
+      const digit = hexDigitValue(text[i]);
+      if (digit < 0) break;
+      value = value * 16 + digit;
+      digits += 1;
+      i += 1;
+    }
+    if (digits === 0 || digits > 6 || text[i] !== "}" || value > 0x10ffff) return undefined;
+    return { ch: String.fromCodePoint(value), end: i + 1 };
+  }
+  if (at + 6 > text.length) return undefined;
+  let value = 0;
+  for (let k = 0; k < 4; k += 1) {
+    const digit = hexDigitValue(text[at + 2 + k]);
+    if (digit < 0) return undefined;
+    value = value * 16 + digit;
+  }
+  return { ch: String.fromCharCode(value), end: at + 6 };
+}
+
+/**
+ * Decode a JS `\xXX` escape starting at `at`, or undefined when malformed.
+ * @param {string} text
+ * @param {number} at
+ * @returns {{ ch: string, end: number } | undefined}
+ */
+function decodeHexEscapeAt(text, at) {
+  if (text[at] !== "\\" || text[at + 1] !== "x") return undefined;
+  const hi = hexDigitValue(text[at + 2]);
+  const lo = hexDigitValue(text[at + 3]);
+  if (hi < 0 || lo < 0) return undefined;
+  return { ch: String.fromCharCode(hi * 16 + lo), end: at + 4 };
+}
+
+/**
+ * Decode JS string-literal escapes (`\uXXXX`, `\u{...}`, `\xXX` and the
+ * ordinary single-character/line-continuation escapes) in a raw bracket
+ * key so escaped modifier/catch spellings compare by value (#506).
+ * Malformed escapes return the raw text unchanged (never a false match).
+ * @param {string} raw
+ * @returns {string}
+ */
+function decodeStringEscapes(raw) {
+  if (!raw.includes("\\")) return raw;
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i] ?? "";
+    if (ch !== "\\") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= raw.length) return raw;
+    const next = raw[i + 1];
+    if (next === "u") {
+      const esc = decodeUnicodeEscapeAt(raw, i);
+      if (esc === undefined) return raw;
+      out += esc.ch;
+      i = esc.end;
+      continue;
+    }
+    if (next === "x") {
+      const esc = decodeHexEscapeAt(raw, i);
+      if (esc === undefined) return raw;
+      out += esc.ch;
+      i = esc.end;
+      continue;
+    }
+    if (next === "\r") {
+      i += raw[i + 2] === "\n" ? 3 : 2;
+      continue;
+    }
+    if (next === "\n" || next === "\u2028" || next === "\u2029") {
+      i += 2;
+      continue;
+    }
+    if (next === "n") out += "\n";
+    else if (next === "r") out += "\r";
+    else if (next === "t") out += "\t";
+    else if (next === "b") out += "\b";
+    else if (next === "f") out += "\f";
+    else if (next === "v") out += "\v";
+    else if (next === "0") out += "\0";
+    else out += next;
+    i += 2;
+  }
+  return out;
+}
+
+/**
+ * Read a JS identifier starting at `start` from masked code text,
+ * decoding `\uXXXX`/`\u{...}` identifier escapes (#506). Returns undefined
+ * when no identifier starts there or a backslash is not a valid unicode
+ * escape.
+ * @param {string} text
+ * @param {number} start
+ * @returns {{ value: string, end: number } | undefined}
+ */
+function readIdentifierAt(text, start) {
+  let i = start;
+  let value = "";
+  let first = true;
+  while (i < text.length) {
+    let ch;
+    if (text[i] === "\\") {
+      const esc = decodeUnicodeEscapeAt(text, i);
+      if (esc === undefined) return undefined;
+      ch = esc.ch;
+      if (first ? !isIdStart(ch) : !isIdChar(ch)) return undefined;
+      i = esc.end;
+    } else {
+      ch = text[i] ?? "";
+      if (first ? !isIdStart(ch) : !isIdChar(ch)) break;
+      i += 1;
+    }
+    if (value.length < MAX_PREV_WORD) value += ch;
+    first = false;
+  }
+  if (first) return undefined;
+  return { value, end: i };
+}
+
+/**
  * If a bracketed string (`["..."]` / `['...']` / `` [`...`] ``) starts at
- * `at` in the masked text, return its original contents and the index just
- * past `]`. Bounded to MAX_BRACKET_STRING so per-candidate work is capped.
+ * `at` in the masked text, return its decoded contents and the index just
+ * past `]`. Bounded to MAX_BRACKET_STRING so per-candidate work is capped;
+ * JS escapes are decoded so `["\u0073kip"]` compares as `skip` (#506).
  * @param {string} original
  * @param {string} masked
  * @param {number} at
@@ -419,7 +574,7 @@ function bracketString(original, masked, at) {
   if (j >= masked.length || masked[j] !== quote) return undefined;
   const k = skipWhitespace(masked, j + 1);
   if (masked[k] !== "]") return undefined;
-  return { content: original.slice(i + 1, j), end: k + 1 };
+  return { content: decodeStringEscapes(original.slice(i + 1, j)), end: k + 1 };
 }
 
 /**
@@ -944,9 +1099,10 @@ export function hasEmptyCatch(text) {
 }
 
 /**
- * After a `.skip`/`.only` modifier (or its bracket form), is there a call?
- * Allows whitespace/comments (masked), further `.member`/`[...]` chain
- * segments (`test.only.concurrent(...)`, `test["skip"].if(...)`), then `(`.
+ * After a `.skip`/`.only`/`.skipIf`/`.if` modifier (or its bracket form),
+ * is there a call? Allows whitespace/comments (masked), further
+ * `.member`/`[...]` chain segments (`test.only.concurrent(...)`,
+ * `test["skip"].if(...)`, escaped members included — #506), then `(`.
  * @param {string} original
  * @param {string} masked
  * @param {number} pos index just past the modifier
@@ -958,10 +1114,9 @@ function isModifierCall(original, masked, pos) {
     const ch = masked[i];
     if (ch === "(") return true;
     if (ch === ".") {
-      let j = skipWhitespace(masked, i + 1);
-      if (!isIdStart(masked[j])) return false;
-      while (isIdChar(masked[j])) j += 1;
-      i = skipWhitespace(masked, j);
+      const ident = readIdentifierAt(masked, skipWhitespace(masked, i + 1));
+      if (ident === undefined) return false;
+      i = skipWhitespace(masked, ident.end);
       continue;
     }
     if (ch === "[") {
@@ -981,22 +1136,25 @@ function isModifierCall(original, masked, pos) {
  * @returns {boolean}
  */
 function hasFocusedOrSkippedInMasked(original, masked) {
-  // Dotted forms: `.skip(...)`, `.only (`, `.skip\n(`, `.only.concurrent(`.
+  // Dotted forms: `.skip(...)`, `.skipIf(cond)(...)`, `.if(cond)(...)`,
+  // `.only (`, `.skip\n(`, `.only.concurrent(`, and unicode-escaped
+  // identifiers (`.\u0073kip(...)`, #506).
   let from = 0;
   for (;;) {
     const at = masked.indexOf(".", from);
     if (at === -1) break;
     from = at + 1;
-    for (const word of ["skip", "only"]) {
-      if (
-        startsWithWord(masked, at + 1, word) &&
-        isModifierCall(original, masked, at + 1 + word.length)
-      ) {
-        return true;
-      }
+    const ident = readIdentifierAt(masked, at + 1);
+    if (
+      ident !== undefined &&
+      FOCUSED_OR_SKIPPED_WORDS.has(ident.value) &&
+      isModifierCall(original, masked, ident.end)
+    ) {
+      return true;
     }
   }
-  // Bracketed forms: `test["only"](...)`, `test [ 'skip' ] (...)`.
+  // Bracketed forms: `test["only"](...)`, `test [ 'skip' ] (...)`,
+  // `test["skipIf"](...)`, escaped strings (`test["\u0073kip"]`, #506).
   from = 0;
   for (;;) {
     const at = masked.indexOf("[", from);
@@ -1005,7 +1163,7 @@ function hasFocusedOrSkippedInMasked(original, masked) {
     const br = bracketString(original, masked, at);
     if (br === undefined) continue;
     if (
-      (br.content === "skip" || br.content === "only") &&
+      FOCUSED_OR_SKIPPED_WORDS.has(br.content) &&
       isModifierCall(original, masked, br.end)
     ) {
       return true;
@@ -1027,7 +1185,8 @@ function hasFocusedOrSkippedInMasked(original, masked) {
 }
 
 /**
- * True when `text` focuses/skips a test in any recognised spelling.
+ * True when `text` focuses/skips a test in any recognised spelling
+ * (including `.skipIf`/`.if`, chained and escaped forms — #506).
  * @param {string} text
  * @returns {boolean}
  */
@@ -1133,7 +1292,7 @@ function check(path) {
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
   const masked = maskNonCode(text);
-  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.only/xit/xdescribe)`);
+  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
   if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck (no-suppression gate, #281)`);
 }

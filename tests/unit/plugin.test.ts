@@ -533,13 +533,40 @@ describe("run + board roundtrip (temp XDG store)", () => {
     plugin.setup(ctx);
     const created = parseJsonText(
       await toolByName(tools, "run_create").execute({}),
-    ) as { runId: string };
+    ) as { runId: string; path: string };
     const runId = created.runId;
+    addMember(created.path, { name: "alice" });
     const post = toolByName(tools, "board_post").execute;
-    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
-    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
-    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
-    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
+    const postResults = [
+      await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" }),
+      await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" }),
+      await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" }),
+      await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" }),
+    ];
+    const postedTexts: unknown[] = [];
+    for (const result of postResults) {
+      const text = resultText(result);
+      expect(text.startsWith("ERROR:")).toBe(false);
+      postedTexts.push((parseJsonText(result) as { text?: unknown }).text);
+    }
+    expect(postedTexts).toEqual([
+      "@alice hello alice",
+      "@bob for bob only",
+      "@all news for everyone",
+      "@alice talking to myself",
+    ]);
+
+    // The own post must actually exist on the board before board_wait runs;
+    // otherwise the own-post exclusion assertion below is vacuous (#643).
+    const boardBeforeWait = extractMessages(
+      parseJsonText(await toolByName(tools, "board_read").execute({ runId })),
+    );
+    expect(boardBeforeWait.map((message) => message["text"])).toEqual([
+      "@alice hello alice",
+      "@bob for bob only",
+      "@all news for everyone",
+      "@alice talking to myself",
+    ]);
 
     const woken = extractMessages(
       parseJsonText(

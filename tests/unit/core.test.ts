@@ -2852,6 +2852,7 @@ describe("owner-only file modes (#174)", () => {
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-lockmode" });
+      addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
       const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
       const scriptPath = join(root, "lock-mode-child.ts");
       writeFileSync(
@@ -2866,28 +2867,34 @@ describe("owner-only file modes (#174)", () => {
         ].join("\n"),
       );
       const child = spawn(process.execPath, [scriptPath, run.runDir, xdg], { stdio: "ignore" });
-      let exited = false;
-      const done = new Promise<void>((resolveDone) => {
-        child.once("exit", () => {
-          exited = true;
-          resolveDone();
-        });
-        child.once("error", () => {
-          exited = true;
-          resolveDone();
-        });
-      });
+      let finished = false;
+      const exitPromise = new Promise<{ code: number | null; signal: string | null; error: Error | null }>(
+        (resolveExit) => {
+          child.once("exit", (code, signal) => {
+            finished = true;
+            resolveExit({ code, signal, error: null });
+          });
+          child.once("error", (error) => {
+            finished = true;
+            resolveExit({ code: null, signal: null, error });
+          });
+        },
+      );
       const lockPath = join(run.runDir, "board.jsonl.lock");
       let observed: number | undefined;
       const deadline = Date.now() + 25_000;
-      while (!exited && observed === undefined && Date.now() < deadline) {
+      while (!finished && observed === undefined && Date.now() < deadline) {
         try {
           observed = statSync(lockPath).mode & 0o777;
         } catch {
           await new Promise((resolveSleep) => setTimeout(resolveSleep, 1));
         }
       }
-      await done;
+      const exit = await exitPromise;
+      expect(exit.error).toBeNull();
+      expect(exit.code).toBe(0);
+      expect(exit.signal).toBeNull();
+      expect(readBoard(run.runDir, 0, { dataDir: xdg })).toHaveLength(600);
       expect(observed).toBe(0o600);
     },
     30_000,

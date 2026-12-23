@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   findEmptyCatchOffsets,
   findMachineLocalPathOffsets,
@@ -133,6 +143,21 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest('test.only("x", () => {});')).toBe(true);
   });
 
+  test("flags skipIf/if and unicode-escaped skip spellings (#506)", () => {
+    expect(hasFocusedOrSkippedTest('test.skipIf(true)("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test.if(false)("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest(String.raw`test.\u0073kip("x", () => {});`)).toBe(true);
+    expect(hasFocusedOrSkippedTest(String.raw`test["\u0073kip"]("x", () => {});`)).toBe(true);
+    // Bracket spellings of skipIf/if are skip-producing too.
+    expect(hasFocusedOrSkippedTest('test["skipIf"](true)("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test["if"](false)("x", () => {});')).toBe(true);
+    // Controls: the pre-existing focused form still flags; ordinary calls
+    // and non-test lookalikes stay unflagged.
+    expect(hasFocusedOrSkippedTest('test.only("x", () => {});')).toBe(true);
+    expect(hasFocusedOrSkippedTest('test("x", () => {});')).toBe(false);
+    expect(hasFocusedOrSkippedTest("const skipIf = true;")).toBe(false);
+  });
+
   test("postfix ++/-- before a division slash does not mask later code as a regex", () => {
     expect(hasFocusedOrSkippedTest('let n = 4; const rate = n++ / 2; test.only("x", () => {}); // tail')).toBe(true);
     expect(hasFocusedOrSkippedTest('let n = 4; const rate = n-- / 2; test.only("x", () => {}); // tail')).toBe(true);
@@ -147,6 +172,65 @@ describe("lint hasFocusedOrSkippedTest (#195)", () => {
     expect(hasFocusedOrSkippedTest("const only = cfg.only;")).toBe(false);
     expect(hasFocusedOrSkippedTest('// test.only("x")\ntest("x", () => {});')).toBe(false);
     expect(hasFocusedOrSkippedTest('const s = "test.only(";\ntest("x", () => {});')).toBe(false);
+  });
+});
+
+describe("lint CLI focused/skipped test gate (#636)", () => {
+  const repoRoot = join(import.meta.dir, "..", "..");
+
+  function runLintFixture(files: Record<string, string>): {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+  } {
+    const root = mkdtempSync(join(tmpdir(), "teamwork-lint-cli-"));
+    try {
+      mkdirSync(join(root, "scripts"), { recursive: true });
+      copyFileSync(join(repoRoot, "scripts", "lint.mjs"), join(root, "scripts", "lint.mjs"));
+      writeFileSync(join(root, "package.json"), JSON.stringify({ files: [] }));
+      for (const [rel, content] of Object.entries(files)) {
+        const path = join(root, rel);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, content);
+      }
+      const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+        cwd: root,
+        encoding: "utf8",
+      });
+      return {
+        status: result.status,
+        stdout: result.stdout ?? "",
+        stderr: result.stderr ?? "",
+      };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("exits 1 and reports a planted focused/skipped test", () => {
+    // Assemble the specimen from parts so this file itself carries no raw
+    // `.skip(` text for the repo's lint scanner.
+    const violating = [
+      'import { test } from "bun:test";',
+      'test.' + 'skip("planted", () => {});',
+      "",
+    ].join("\n");
+    const run = runLintFixture({ "tests/violation.test.ts": violating });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("tests/violation.test.ts");
+    expect(run.stderr).toContain("focused/skipped test");
+  });
+
+  test("clean fixture exits 0 (fixture baseline is valid)", () => {
+    const clean = [
+      'import { test } from "bun:test";',
+      'test("clean", () => {});',
+      "",
+    ].join("\n");
+    const run = runLintFixture({ "tests/clean.test.ts": clean });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain("lint: ok");
+    expect(run.stderr).toBe("");
   });
 });
 
