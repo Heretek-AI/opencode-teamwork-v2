@@ -1589,7 +1589,7 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
 
 describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
   const baseInfo = (patch: Partial<DoctorInfo> = {}): DoctorInfo => ({
-    opencode: "opencode v2.6.6",
+    opencode: "opencode v2.6.7",
     bun: "1.4.4",
     node: "v26.15.1",
     configPath: "/home/x/.config/opencode/opencode.json",
@@ -1603,7 +1603,7 @@ describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
     const ancient = doctorLines(
       baseInfo({ opencodeProbe: { status: "ok", version: "opencode v1.0.0-ancient" } }),
     );
-    expect(ancient.some((l) => l.startsWith("WARN: opencode version") && l.includes("1.0.0") && l.includes("2.6.6"))).toBe(true);
+    expect(ancient.some((l) => l.startsWith("WARN: opencode version") && l.includes("1.0.0") && l.includes("2.6.7"))).toBe(true);
 
     const newer = doctorLines(baseInfo({ opencodeProbe: { status: "ok", version: "opencode v9.9.9" } }));
     expect(newer.some((l) => l.startsWith("WARN: opencode version"))).toBe(true);
@@ -2526,10 +2526,11 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     // Valid core-shaped names still work at the CLI.
     const ok = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "ok-tier_2", "p/m"], ok.io)).toBe(0);
-    // The accepted charset is documented in --help.
+    // The accepted bounded tier pattern is documented in --help.
     const help = captureIO({});
     expect(await main(["--help"], help.io)).toBe(0);
-    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]*"))).toBe(true);
+    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]{0,31}"))).toBe(true);
+    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]*"))).toBe(false);
   });
 
   test("real core: tiers --list on a fresh run is empty (loadRun surface, works pre-3E-A)", async () => {

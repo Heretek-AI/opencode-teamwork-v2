@@ -29,7 +29,7 @@ whose text starts `[done] brief=#<N> <summary>`. Standing roles: **narrator** (w
 > never from session return text — a leaf can return cleanly having
 > posted nothing at all.
 
-Verified against **OpenCode v2.6.6** (host runtime contract in
+Verified against **OpenCode v2.6.7** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
 
 ## Layout
@@ -38,7 +38,7 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 |---|---|
 | `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; teamwork tools under namespace `teamwork` (see Tools) |
-| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `monitor` / `kill` / `tiers` |
+| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `tiers` |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
@@ -123,7 +123,7 @@ after landing.
 
 Requires bun ≥1.4.4 (declared as `engines.bun` in `package.json`; the CLI
 bin runs under its `#!/usr/bin/env bun` shebang, so a node-only install
-cannot execute it) and OpenCode v2.6.6. In your project `opencode.json`:
+cannot execute it) and OpenCode v2.6.7. In your project `opencode.json`:
 
 ```json
 { "experimental": { "todo": true, "subagent_depth": 2 } }

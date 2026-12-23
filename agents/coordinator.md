@@ -277,23 +277,17 @@ board members (briefs, receipts, wake/kill, channels, table).
   `verifier-1`, `verifier-2`, …: address each brief to its exact member
   name and it posts/waits as that name.
 
-## CLI (thin, core-only — needs no live plugin except where noted)
+## CLI (thin, core-only — live plugin only where noted)
 
-`opencode-teamwork status [--project <dir>]` lists runs with member
-sublines (`state/role/workspace/lastReadSeq`) when members exist and exits
-1 on corrupt runs/boards/members. `opencode-teamwork monitor <runId>` is
-the one-shot stall check (exit 0 = `stall: none`, 3 = stalled with
-cause/waitingOn/cite/since). `opencode-teamwork kill <runId> <member>
-[--force]` sets only the cooperative killed flag — the host interrupt
-requires a live plugin session, so it is void unless the member is parked
-in `teamwork_board_wait` (use `teamwork_swarm_kill` for a live kill).
-`opencode-teamwork land <runId> <member> [--project <dir>]` marks a
-workspace landed (merged ancestry auto-lands on refresh; dirty still vetoes).
-`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`
-sets the operator-declared workflow tiers `teamwork_workflow_run`
-resolves named tiers through. Driving a workflow from the bare CLI is
-blocked (it needs a live plugin session); prompt a coordinator session
-instead (`opencode run --session <id>`).
+`opencode-teamwork status [--project <dir>]` lists runs + member sublines
+(`state/role/workspace/lastReadSeq`); exits 1 on corrupt runs/boards/members.
+`opencode-teamwork monitor <runId> [--project <dir>]` prints `stall: none` (exit 0) or stall (exit 3).
+`opencode-teamwork kill <runId> <member> [--force] [--project <dir>]` sets only the cooperative flag (host kill needs a live plugin session; use `teamwork_swarm_kill`).
+`opencode-teamwork land <runId> <member> [--project <dir>]` marks a workspace landed (dirty vetoes).
+`opencode-teamwork post <runId> <from> <text...> [--project <dir>]` appends board text (doorbell for parked `board_wait`).
+`opencode-teamwork wake <runId> <member> [--text <text>] [--project <dir>]` posts `@<member> wake` (parked members).
+`opencode-teamwork add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]` registers unbound member (exit 4; bind via `teamwork_swarm_add`).
+`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]` sets operator workflow tiers for `teamwork_workflow_run`; bare-CLI workflow is blocked (prompt session: `opencode run --session <id>`).
 
 ## Hard rules
 

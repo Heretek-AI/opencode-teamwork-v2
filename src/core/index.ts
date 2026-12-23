@@ -4796,7 +4796,8 @@ export interface CreateChannelInput {
   creator?: string;
 }
 
-const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+/** Role shape, shared with the CLI `add --role` gate (#544): lowercase-led `[a-z0-9-]`, max 32 chars. */
+export const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
 const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
@@ -7975,8 +7976,8 @@ export function nextMonitorAlert(input: {
   return { alert: false, reason: "waiting-ticks" };
 }
 
-/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, e.g. `flash_lite`. */
-export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]*$/;
+/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, max 32 chars (#620), e.g. `flash_lite`. */
+export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 
 /**
  * Set or clear one operator-declared workflow tier in `run.json`
