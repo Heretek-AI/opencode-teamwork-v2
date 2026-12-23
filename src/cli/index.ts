@@ -67,6 +67,9 @@ import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
   MAX_BOARD_TEXT_BYTES,
+  MAX_REGISTRY_STRING_BYTES,
+  MEMBER_PATTERN,
+  ROLE_PATTERN,
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
@@ -83,9 +86,42 @@ import {
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
 export const PACKAGE_VERSION = VERSION;
 
+/**
+ * Escape terminal/control characters into visible text (#542): line-oriented
+ * CLI output must never carry raw CR/LF, C0, DEL or C1 bytes that could forge
+ * records or emit terminal escape sequences. Printable Unicode (including
+ * `…`) is preserved byte-for-byte; the escape is idempotent on its output.
+ */
+export function escapeControlChars(value: unknown): string {
+  let text: string;
+  try {
+    text = typeof value === "string" ? value : String(value);
+  } catch {
+    return "<unprintable>";
+  }
+  let out = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x0d) out += "\\r";
+    else if (code === 0x0a) out += "\\n";
+    else if (code === 0x09) out += "\\t";
+    else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      out += `\\x${code.toString(16).padStart(2, "0")}`;
+    } else {
+      out += text[index] as string;
+    }
+  }
+  return out;
+}
+
+/** boundedEcho + full control escaping for dynamic CLI fragments (#542). */
+function safeBoundedEcho(value: unknown): string {
+  return escapeControlChars(boundedEcho(value));
+}
+
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|post <runId> <from> <text...>|wake <runId> <member> [--text <text>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...> [--project <dir>]|board <runId> [--since N] [--member name] [--channel <name>] [--project <dir>]|post <runId> <from> <text...> [--project <dir>]|wake <runId> <member> [--text <text>] [--project <dir>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>] [--project <dir>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -101,10 +137,10 @@ export const HELP_LINES: readonly string[] = [
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
   "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
-  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} — max 32 chars, same charset as [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
-  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected.",
+  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; -- ends option parsing on free-text commands and remaining tokens are literal free text (never flags).",
 ];
 
 export interface ExperimentalConfig {
@@ -176,6 +212,11 @@ export function defaultPluginPath(): string {
   return pluginPathForCliDir(dirname(fileURLToPath(import.meta.url)));
 }
 
+export interface InvalidPluginCandidate {
+  path: string;
+  reason: string;
+}
+
 export interface DoctorInfo {
   opencode: string;
   bun: string;
@@ -196,6 +237,8 @@ export interface DoctorInfo {
   pluginLocations?: readonly string[];
   /** Why a found plugin candidate was rejected (empty file / directory), if any. */
   pluginInvalidReason?: string;
+  /** Every invalid plugin candidate found across the full search (#541). */
+  pluginInvalidCandidates?: readonly InvalidPluginCandidate[];
   /** process.cwd() failure message (deleted cwd, #145); project checks degrade to WARN. */
   cwdError?: string | null;
   /** Git probe outcome (#447), discriminated like the opencode probe. */
@@ -239,7 +282,7 @@ function firstLine(text: string): string {
 }
 
 /** Verified host baseline (README/GROUND_TRUTH §9) and the bun engines floor (package.json). */
-export const VERIFIED_OPENCODE_VERSION = "2.6.6";
+export const VERIFIED_OPENCODE_VERSION = "2.6.7";
 export const MINIMUM_BUN_VERSION = "1.4.4";
 
 function parseVersionTriple(text: string): readonly [number, number, number] | null {
@@ -269,7 +312,7 @@ function safeConfigErrorText(error: string): string {
   if (/JSON Parse error|Unexpected (identifier|token|string|number|character)|SyntaxError/i.test(error)) {
     return "invalid JSON";
   }
-  return boundedEcho(error);
+  return safeBoundedEcho(error);
 }
 
 /** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
@@ -309,17 +352,17 @@ function probeDisplayLine(probe: VersionProbeResult, label = "opencode"): string
   // trojan-shaped probe must not flood/corrupt pasted doctor output.
   switch (probe.status) {
     case "ok":
-      return `${label}: ${boundedEcho(probe.version)}`;
+      return `${label}: ${safeBoundedEcho(probe.version)}`;
     case "not_found":
       return `${label}: not found`;
     case "failed":
-      return `${label}: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${boundedEcho(probe.stderrFirstLine)}` : ""}`;
+      return `${label}: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}`;
     case "timeout":
       return `${label}: timeout (version probe exceeded its time budget)`;
     case "signal":
-      return `${label}: terminated by signal ${boundedEcho(probe.signal)}`;
+      return `${label}: terminated by signal ${safeBoundedEcho(probe.signal)}`;
     case "unparsed":
-      return `${label}: unparsed version output: ${probe.output !== "" ? boundedEcho(probe.output) : "(empty)"}`;
+      return `${label}: unparsed version output: ${probe.output !== "" ? safeBoundedEcho(probe.output) : "(empty)"}`;
   }
 }
 
@@ -333,11 +376,11 @@ export function doctorLines(info: DoctorInfo): string[] {
       : info.git !== undefined
         ? [`git: ${boundedEcho(info.git)}`]
         : []),
-    `config: ${info.configPath} (${info.configFound ? "found" : "not found"})`,
+    `config: ${escapeControlChars(info.configPath)} (${info.configFound ? "found" : "not found"})`,
   ];
   if (info.projectConfigPath !== undefined) {
     lines.push(
-      `project config: ${info.projectConfigPath} (${info.projectConfigFound === true ? "found" : "not found"})`,
+      `project config: ${escapeControlChars(info.projectConfigPath)} (${info.projectConfigFound === true ? "found" : "not found"})`,
     );
   }
   lines.push(
@@ -353,27 +396,29 @@ export function doctorLines(info: DoctorInfo): string[] {
   const searched = info.pluginLocations !== undefined && info.pluginLocations.length > 0 ? info.pluginLocations : undefined;
   if (info.pluginPath !== undefined) {
     if (info.pluginFound === true) {
-      lines.push(`plugin: ${info.pluginPath} (found)`);
+      lines.push(`plugin: ${escapeControlChars(info.pluginPath)} (found)`);
     } else if (info.pluginInvalidReason !== undefined) {
-      lines.push(`plugin: ${info.pluginPath} (invalid: ${boundedEcho(info.pluginInvalidReason)})`);
+      lines.push(
+        `plugin: ${escapeControlChars(info.pluginPath)} (invalid: ${safeBoundedEcho(info.pluginInvalidReason)})`,
+      );
     } else {
-      lines.push(`plugin: ${info.pluginPath} (not found)`);
+      lines.push(`plugin: ${escapeControlChars(info.pluginPath)} (not found)`);
     }
   } else if (searched !== undefined) {
     lines.push("plugin: none found in the searched locations");
   }
   if (searched !== undefined) {
-    lines.push(`plugin searched: ${searched.join("; ")}`);
+    lines.push(`plugin searched: ${escapeControlChars(searched.join("; "))}`);
   }
   if (info.storePath !== undefined || (info.storeError !== null && info.storeError !== undefined) || info.storeWritable !== undefined) {
     lines.push(
-      `store: ${info.storePath !== undefined ? boundedEcho(info.storePath) : "(unavailable)"} (${info.storeWritable === true ? "writable" : "not writable"})`,
+      `store: ${info.storePath !== undefined ? safeBoundedEcho(info.storePath) : "(unavailable)"} (${info.storeWritable === true ? "writable" : "not writable"})`,
     );
   }
   // doctor never fails the process (§11: diagnostics only); problems are WARN lines.
   if (info.cwdError !== null && info.cwdError !== undefined && info.cwdError !== "") {
     lines.push(
-      `WARN: cannot determine current working directory: ${boundedEcho(info.cwdError)} (project config and plugin checks degraded; doctor still exits 0)`,
+      `WARN: cannot determine current working directory: ${safeBoundedEcho(info.cwdError)} (project config and plugin checks degraded; doctor still exits 0)`,
     );
   }
   const probe = info.opencodeProbe;
@@ -382,24 +427,26 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
     } else if (probe.status === "failed") {
       lines.push(
-        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${boundedEcho(probe.stderrFirstLine)}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
+        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
       );
     } else if (probe.status === "timeout") {
       lines.push("WARN: opencode --version timed out (binary present but hung; doctor still exits 0)");
     } else if (probe.status === "signal") {
-      lines.push(`WARN: opencode --version terminated by signal ${probe.signal} (doctor still exits 0)`);
+      lines.push(`WARN: opencode --version terminated by signal ${safeBoundedEcho(probe.signal)} (doctor still exits 0)`);
     } else if (probe.status === "unparsed") {
       lines.push(
-        `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? boundedEcho(probe.output) : "(empty)"} (doctor still exits 0)`,
+        `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? safeBoundedEcho(probe.output) : "(empty)"} (doctor still exits 0)`,
       );
     }
   } else if (info.opencode === "not found") {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
   // #354: a version-shaped answer is not enough — name a host that is not
-  // the verified v2.6.6 baseline, and a missing/too-old bun (engines floor).
-  const opencodeVersionText =
-    probe?.status === "ok" ? probe.version : probe === undefined && info.opencode !== "not found" ? info.opencode : undefined;
+  // the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
+  // The structured probe is the baseline source of truth; legacy hand-built
+  // DoctorInfo without a probe only renders its display string (and the
+  // separate not-found WARN above).
+  const opencodeVersionText = probe?.status === "ok" ? probe.version : undefined;
   if (opencodeVersionText !== undefined) {
     const triple = parseVersionTriple(opencodeVersionText);
     const baseline = parseVersionTriple(VERIFIED_OPENCODE_VERSION);
@@ -411,7 +458,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       triple[2] === baseline[2];
     if (!matchesBaseline) {
       lines.push(
-        `WARN: opencode version ${boundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
+        `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (previous baseline v2.6.6; host contract unverified for this version; doctor still exits 0)`,
       );
     }
   }
@@ -419,7 +466,7 @@ export function doctorLines(info: DoctorInfo): string[] {
     lines.push(`WARN: bun not found (requires bun >=${MINIMUM_BUN_VERSION} per package engines; doctor still exits 0)`);
   } else if (!isVersionAtLeast(info.bun, [1, 4, 4])) {
     lines.push(
-      `WARN: bun version ${boundedEcho(info.bun)} is below the required >=${MINIMUM_BUN_VERSION} (package.json engines floor; doctor still exits 0)`,
+      `WARN: bun version ${safeBoundedEcho(info.bun)} is below the required >=${MINIMUM_BUN_VERSION} (package.json engines floor; doctor still exits 0)`,
     );
   }
   // #447: git + store breakage are primary failure modes for pin/workspaces
@@ -430,40 +477,44 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
     } else if (gitProbe.status === "failed") {
       lines.push(
-        `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${gitProbe.stderrFirstLine !== "" ? `: ${boundedEcho(gitProbe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
+        `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${gitProbe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(gitProbe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
       );
     } else if (gitProbe.status === "timeout") {
       lines.push("WARN: git --version timed out (doctor still exits 0)");
     } else if (gitProbe.status === "signal") {
-      lines.push(`WARN: git --version terminated by signal ${boundedEcho(gitProbe.signal)} (doctor still exits 0)`);
+      lines.push(`WARN: git --version terminated by signal ${safeBoundedEcho(gitProbe.signal)} (doctor still exits 0)`);
     } else if (gitProbe.status === "unparsed") {
       lines.push(
-        `WARN: git --version output is not a recognizable version: ${gitProbe.output !== "" ? boundedEcho(gitProbe.output) : "(empty)"} (doctor still exits 0)`,
+        `WARN: git --version output is not a recognizable version: ${gitProbe.output !== "" ? safeBoundedEcho(gitProbe.output) : "(empty)"} (doctor still exits 0)`,
       );
     }
   } else if (info.git === "not found") {
     lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
   }
   if (info.storeWritable === false) {
-    const storeText = info.storePath !== undefined ? ` at ${boundedEcho(info.storePath)}` : "";
+    const storeText = info.storePath !== undefined ? ` at ${safeBoundedEcho(info.storePath)}` : "";
     const reasonText =
       info.storeError !== null && info.storeError !== undefined && info.storeError !== ""
-        ? `: ${boundedEcho(info.storeError)}`
+        ? `: ${safeBoundedEcho(info.storeError)}`
         : "";
     lines.push(`WARN: store${storeText} is not writable${reasonText} (doctor still exits 0)`);
   }
   if (info.configError !== null && info.configError !== undefined) {
-    lines.push(`WARN: opencode config error at ${info.configPath}: ${safeConfigErrorText(info.configError)} (doctor still exits 0)`);
+    lines.push(
+      `WARN: opencode config error at ${escapeControlChars(info.configPath)}: ${safeConfigErrorText(info.configError)} (doctor still exits 0)`,
+    );
   }
   if (info.projectConfigError !== null && info.projectConfigError !== undefined && info.projectConfigPath !== undefined) {
     lines.push(
-      `WARN: project opencode config error at ${info.projectConfigPath}: ${safeConfigErrorText(info.projectConfigError)} (doctor still exits 0)`,
+      `WARN: project opencode config error at ${escapeControlChars(info.projectConfigPath)}: ${safeConfigErrorText(info.projectConfigError)} (doctor still exits 0)`,
     );
   }
   const anyConfigFound = info.configFound || info.projectConfigFound === true;
   if (!anyConfigFound) {
     const where =
-      info.projectConfigPath !== undefined ? ` (searched ${info.configPath} and ${info.projectConfigPath})` : "";
+      info.projectConfigPath !== undefined
+        ? ` (searched ${escapeControlChars(info.configPath)} and ${escapeControlChars(info.projectConfigPath)})`
+        : "";
     lines.push(`WARN: opencode config not found${where} (experimental values unknown; doctor still exits 0)`);
   } else {
     if (info.experimental.todo !== true) {
@@ -477,16 +528,24 @@ export function doctorLines(info: DoctorInfo): string[] {
       );
     }
   }
-  if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
-    lines.push(
-      `WARN: plugin at ${info.pluginPath} is invalid: ${boundedEcho(info.pluginInvalidReason)} (doctor still exits 0)`,
-    );
+  const invalidCandidates: readonly InvalidPluginCandidate[] =
+    info.pluginInvalidCandidates !== undefined && info.pluginInvalidCandidates.length > 0
+      ? info.pluginInvalidCandidates
+      : info.pluginInvalidReason !== undefined && info.pluginPath !== undefined
+        ? [{ path: info.pluginPath, reason: info.pluginInvalidReason }]
+        : [];
+  if (invalidCandidates.length > 0) {
+    for (const candidate of invalidCandidates) {
+      lines.push(
+        `WARN: plugin at ${escapeControlChars(candidate.path)} is invalid: ${safeBoundedEcho(candidate.reason)} (doctor still exits 0)`,
+      );
+    }
   } else if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
     lines.push(
-      `WARN: plugin entry not found${searched !== undefined ? ` (searched: ${searched.join("; ")})` : ""} (doctor still exits 0)`,
+      `WARN: plugin entry not found${searched !== undefined ? ` (searched: ${escapeControlChars(searched.join("; "))})` : ""} (doctor still exits 0)`,
     );
   }
-  return lines;
+  return lines.map((line) => escapeControlChars(line));
 }
 
 /**
@@ -1353,32 +1412,82 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
   } catch (error) {
     return { storeWritable: false, storeError: errorMessageOf(error) };
   }
-  let candidate = storePath;
-  for (;;) {
+  // `storeRootPath` is `<base>/opencode/teamwork`; an existing base was
+  // canonicalized (a valid symlinked XDG_DATA_HOME already resolved to its
+  // target), while a dangling XDG symlink remains as a symlink component
+  // under its canonical parent. Mirror core's fail-closed lstat walk (#540):
+  // symlinks at base/opencode/teamwork are refused, never followed.
+  const base = dirname(dirname(storePath));
+  const components = [base, join(base, "opencode"), storePath];
+  let existing: string | undefined;
+  for (const component of components) {
     let stats;
     try {
-      stats = statSync(candidate);
+      stats = lstatSync(component);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        const parent = dirname(candidate);
-        if (parent === candidate) {
-          return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
-        }
-        candidate = parent;
-        continue;
-      }
+      if (code === "ENOENT" || code === "ENOTDIR") break;
       return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+    }
+    if (stats.isSymbolicLink()) {
+      return {
+        storePath,
+        storeWritable: false,
+        storeError: `refusing symlinked path component: ${component}`,
+      };
     }
     if (!stats.isDirectory()) {
-      return { storePath, storeWritable: false, storeError: "store path exists but is not a directory" };
+      return {
+        storePath,
+        storeWritable: false,
+        storeError: `store path component is not a directory: ${component}`,
+      };
     }
-    try {
-      accessSync(candidate, fsConstants.W_OK | fsConstants.X_OK);
-      return { storePath, storeWritable: true, storeError: null };
-    } catch (error) {
-      return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+    existing = component;
+  }
+  if (existing === undefined) {
+    // Base missing: climb to the nearest existing canonical ancestor (a
+    // normal missing directory under a writable ancestor stays allowed).
+    let candidate = dirname(base);
+    for (;;) {
+      let stats;
+      try {
+        stats = lstatSync(candidate);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          const parent = dirname(candidate);
+          if (parent === candidate) {
+            return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+          }
+          candidate = parent;
+          continue;
+        }
+        return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+      }
+      if (stats.isSymbolicLink()) {
+        return {
+          storePath,
+          storeWritable: false,
+          storeError: `refusing symlinked path component: ${candidate}`,
+        };
+      }
+      if (!stats.isDirectory()) {
+        return {
+          storePath,
+          storeWritable: false,
+          storeError: `store path component is not a directory: ${candidate}`,
+        };
+      }
+      existing = candidate;
+      break;
     }
+  }
+  try {
+    accessSync(existing, fsConstants.W_OK | fsConstants.X_OK);
+    return { storePath, storeWritable: true, storeError: null };
+  } catch (error) {
+    return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
   }
 }
 
@@ -1468,21 +1577,28 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
           join(dirname(configPath), "plugins", "teamwork.js"),
           join(dirname(configPath), "plugins", "teamwork", "index.js"),
         ];
+  // #541: scan ALL plugin candidates (never break at the first valid one)
+  // so a syntax-broken project/global candidate is surfaced even when
+  // another candidate is found; the first valid candidate stays `plugin:`.
   let pluginPath: string | undefined;
   let pluginFound = false;
   let pluginInvalidReason: string | undefined;
+  const pluginInvalidCandidates: InvalidPluginCandidate[] = [];
   for (const candidate of pluginLocations) {
     const check = checkPluginCandidate(candidate);
     if (check.state === "ok") {
-      pluginPath = check.path;
-      pluginFound = true;
-      pluginInvalidReason = undefined;
-      break;
+      if (!pluginFound) {
+        pluginPath = check.path;
+        pluginFound = true;
+      }
+    } else if (check.state === "invalid") {
+      pluginInvalidCandidates.push({ path: check.path, reason: check.reason });
     }
-    if (check.state === "invalid" && pluginInvalidReason === undefined) {
-      pluginPath = check.path;
-      pluginInvalidReason = check.reason;
-    }
+  }
+  if (!pluginFound && pluginInvalidCandidates.length > 0) {
+    const firstInvalid = pluginInvalidCandidates[0] as InvalidPluginCandidate;
+    pluginPath = firstInvalid.path;
+    pluginInvalidReason = firstInvalid.reason;
   }
 
   return {
@@ -1507,6 +1623,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
       : {}),
     experimental,
     pluginLocations,
+    pluginInvalidCandidates,
     ...(pluginPath !== undefined ? { pluginPath, pluginFound } : { pluginFound: false }),
     ...(pluginInvalidReason !== undefined ? { pluginInvalidReason } : {}),
     cwdError,
@@ -1869,7 +1986,9 @@ export function memberStatusLine(rec: Record<string, unknown>): string {
   const state = pickString(rec, ["state"]) ?? "unknown";
   const role = pickString(rec, ["role"]) ?? "unknown";
   const lastReadSeq = typeof rec["lastReadSeq"] === "number" && Number.isFinite(rec["lastReadSeq"]) ? Math.trunc(rec["lastReadSeq"] as number) : 0;
-  return `  member ${name} state=${state} role=${role} workspace=${memberWorkspaceText(rec)} lastReadSeq=${lastReadSeq}`;
+  return escapeControlChars(
+    `  member ${name} state=${state} role=${role} workspace=${memberWorkspaceText(rec)} lastReadSeq=${lastReadSeq}`,
+  );
 }
 
 /** Defensive StallReport normalization (§3.5 contract shape). */
@@ -1898,12 +2017,32 @@ const TIER_NAME_PATTERN = WORKFLOW_TIER_PATTERN;
 
 export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error: string };
 
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function validateModelRefField(field: string, value: string): string | undefined {
+  if (hasControlChars(value)) {
+    return `model ref.${field} must not contain control characters: ${safeBoundedEcho(value)}`;
+  }
+  const bytes = new TextEncoder().encode(value).length;
+  if (bytes > MAX_REGISTRY_STRING_BYTES) {
+    return `model ref.${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
+  }
+  return undefined;
+}
+
 /**
  * Parse a `tiers` model spec `provider/model[#variant]`: variant splits at
  * the LAST `#`, provider at the FIRST `/` (model ids contain slashes, e.g.
  * `magpie/group/muse-ember` -> provider `magpie`, id `group/muse-ember`).
- * A missing slash, empty provider/model/variant, or embedded whitespace is
- * a flag error (exit 2 at the CLI layer).
+ * A missing slash, empty provider/model/variant, embedded whitespace,
+ * control chars, or any field over MAX_REGISTRY_STRING_BYTES (#545) is a
+ * flag error (exit 2 at the CLI layer), mirroring core requireRegistryString.
  */
 export function parseTierModelSpec(spec: string): TierSpecParse {
   if (typeof spec !== "string" || spec.trim() === "" || /\s/.test(spec)) {
@@ -1927,6 +2066,14 @@ export function parseTierModelSpec(spec: string): TierSpecParse {
   const id = main.slice(slash + 1);
   if (providerID === "" || id === "") {
     return { ok: false, error: "model spec must be provider/model[#variant] (empty provider or model)" };
+  }
+  for (const [field, value] of [
+    ["providerID", providerID],
+    ["id", id],
+    ...(variant !== undefined ? ([["variant", variant]] as Array<[string, string]>) : []),
+  ] as Array<[string, string]>) {
+    const fieldError = validateModelRefField(field, value);
+    if (fieldError !== undefined) return { ok: false, error: fieldError };
   }
   return variant === undefined ? { ok: true, ref: { id, providerID } } : { ok: true, ref: { id, providerID, variant } };
 }
@@ -1974,6 +2121,9 @@ interface ProjectFlagResult {
  * Extracts `--project <dir>` / `--project=<dir>` tokens; returns remainder.
  * Strict (#146): empty values, a flag-like value token, a missing value and
  * duplicates are all errors instead of silent last-wins / swallowed flags.
+ * `--` ends option parsing (#539): the terminator is dropped and every
+ * following token is appended verbatim to `rest` (literal `--project`,
+ * later `--`, free text), so free-text operands can mention flags safely.
  */
 function takeProjectFlag(args: string[]): ProjectFlagResult {
   const rest: string[] = [];
@@ -1981,6 +2131,10 @@ function takeProjectFlag(args: string[]): ProjectFlagResult {
   let seen = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] as string;
+    if (arg === "--") {
+      rest.push(...args.slice(i + 1));
+      break;
+    }
     if (arg === "--project" || arg.startsWith("--project=")) {
       if (seen) return { projectDir, rest, error: "--project given more than once" };
       seen = true;
@@ -2016,6 +2170,11 @@ interface ResolvedIO {
   raw: CliIO;
 }
 
+/** Wrap a sink so every emitted line has control bytes escaped (#542). */
+function escapeControlSink(sink: (line: string) => void): (line: string) => void {
+  return (line: string) => sink(escapeControlChars(line));
+}
+
 function resolveIO(ioOrPrint: CliIO | ((line: string) => void)): ResolvedIO {
   // Legacy M2 signature: main(argv, print) sent everything (incl. usage) to one sink.
   const raw: CliIO =
@@ -2023,8 +2182,8 @@ function resolveIO(ioOrPrint: CliIO | ((line: string) => void)): ResolvedIO {
   // process.cwd() must never escape before main's guard (#145: deleted cwd).
   const cwdResolved = raw.projectDir !== undefined ? { cwd: raw.projectDir, cwdError: undefined } : safeCwd();
   return {
-    stdout: raw.stdout ?? ((line: string) => console.log(line)),
-    stderr: raw.stderr ?? ((line: string) => console.error(line)),
+    stdout: escapeControlSink(raw.stdout ?? ((line: string) => console.log(line))),
+    stderr: escapeControlSink(raw.stderr ?? ((line: string) => console.error(line))),
     projectDir: cwdResolved.cwd,
     cwdError: raw.cwdError ?? cwdResolved.cwdError,
     env: raw.env ?? process.env,
@@ -2050,7 +2209,7 @@ function isRunIdToken(token: string | undefined): token is string {
 
 /** Malformed-flag rejection: ERROR line + usage, exit 2 (usage-error contract). */
 function flagErrorExit(io: ResolvedIO, message: string): number {
-  io.stderr(`ERROR: ${boundedEcho(message)}`);
+  io.stderr(`ERROR: ${safeBoundedEcho(message)}`);
   io.stderr(USAGE);
   return 2;
 }
@@ -2173,7 +2332,11 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
   let unhealthy = false;
   for (const c of corrupt) {
     unhealthy = true;
-    io.stdout(`${c.runId} corrupt code=${c.code} error=${c.error} runDir=${c.runDir}`);
+    io.stdout(
+      escapeControlChars(
+        `${c.runId} corrupt code=${c.code} error=${c.error} runDir=${c.runDir}`,
+      ),
+    );
   }
   for (const s of summaries) {
     // Per-run isolation: one bad run (missing/unreadable board, broken lock
@@ -2203,7 +2366,9 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
       }
     }
     io.stdout(
-      `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText} title=${s.title ?? "-"} head=${headText} open_board=${s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-"}`,
+      escapeControlChars(
+        `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText} title=${s.title ?? "-"} head=${headText} open_board=${s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-"}`,
+      ),
     );
     // Tier 3E-B (#214/#191): member sublines under each run line, in file
     // order, only when members exist. A seam without listMembers (legacy
@@ -2248,7 +2413,9 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
           const hint =
             "recovery: confirm no live writer holds this run, then remove the stale lock file (status/doctor never delete it)";
           io.stdout(
-            `${s.runId} board lock stale: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+            escapeControlChars(
+              `${s.runId} board lock stale: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+            ),
           );
           io.stderr(`WARN: stale board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
         } else if (lock.state === "unknown") {
@@ -2256,7 +2423,9 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
           const hint =
             "recovery: confirm no live writer holds this run, then remove the malformed/empty lock file (status/doctor never delete it)";
           io.stdout(
-            `${s.runId} board lock unknown: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+            escapeControlChars(
+              `${s.runId} board lock unknown: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+            ),
           );
           io.stderr(`WARN: unknown board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
         }
@@ -2524,7 +2693,7 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   if (channel !== undefined && channel !== "*") {
     messages = messages.filter((m) => (m.channel ?? "main").toLowerCase() === channel);
   }
-  for (const m of messages) io.stdout(`#${m.seq} ${m.from}: ${m.text}`);
+  for (const m of messages) io.stdout(escapeControlChars(`#${m.seq} ${m.from}: ${m.text}`));
   return 0;
 }
 
@@ -2653,7 +2822,7 @@ async function appendAndPrint(
   const messages = normalizeBoardMessages([raw]);
   const message = messages[0];
   if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
-  io.stdout(`#${message.seq} ${message.from}: ${message.text}`);
+  io.stdout(escapeControlChars(`#${message.seq} ${message.from}: ${message.text}`));
   await updateAuthorReceipt(core, runDir, from, message.seq, projectDir, env, io);
 }
 
@@ -2694,7 +2863,9 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--text" || token.startsWith("--text=")) {
       if (text !== undefined) return flagErrorExit(io, "--text given more than once");
       const value = token === "--text" ? rest[i + 1] : token.slice("--text=".length);
-      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--text requires a value");
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return flagErrorExit(io, "--text requires a value (a flag-like token is not a value)");
+      }
       text = value;
       if (token === "--text") i += 1;
     } else if (token.startsWith("-")) {
@@ -2727,6 +2898,9 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   }
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
+  if (!MEMBER_PATTERN.test(name)) {
+    return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
+  }
   let brief: string | undefined;
   let role: string | undefined;
   let workspaceMode: string | undefined;
@@ -2745,16 +2919,26 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--brief" || inlineValue("--brief") !== undefined) {
       if (brief !== undefined) return flagErrorExit(io, "--brief given more than once");
       const value = takeValue("--brief");
-      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--brief requires a value");
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return flagErrorExit(io, "--brief requires a value (a flag-like token is not a value)");
+      }
       brief = value;
     } else if (token === "--role" || inlineValue("--role") !== undefined) {
       if (role !== undefined) return flagErrorExit(io, "--role given more than once");
       const value = takeValue("--role");
-      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--role requires a value");
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return flagErrorExit(io, "--role requires a value (a flag-like token is not a value)");
+      }
+      if (!ROLE_PATTERN.test(value)) {
+        return flagErrorExit(io, `member role is not valid: ${safeBoundedEcho(value)}`);
+      }
       role = value;
     } else if (token === "--workspace" || inlineValue("--workspace") !== undefined) {
       if (workspaceMode !== undefined) return flagErrorExit(io, "--workspace given more than once");
       const value = takeValue("--workspace");
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return flagErrorExit(io, "--workspace requires a value (a flag-like token is not a value)");
+      }
       if (value !== "inherit" && value !== "share" && value !== "branch") {
         return flagErrorExit(io, "--workspace requires inherit|share|branch");
       }
@@ -2762,7 +2946,9 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     } else if (token === "--model" || inlineValue("--model") !== undefined) {
       if (model !== undefined) return flagErrorExit(io, "--model given more than once");
       const value = takeValue("--model");
-      if (value === undefined || value.trim() === "") return flagErrorExit(io, "--model requires a value");
+      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+        return flagErrorExit(io, "--model requires a value (a flag-like token is not a value)");
+      }
       const parsed = parseTierModelSpec(value);
       if (!parsed.ok) return flagErrorExit(io, parsed.error);
       model = parsed.ref;
@@ -3045,8 +3231,8 @@ export async function main(
     const raw: CliIO =
       typeof ioOrPrint === "function" ? { stdout: ioOrPrint, stderr: ioOrPrint } : ioOrPrint;
     io = {
-      stdout: raw.stdout ?? ((line: string) => console.log(line)),
-      stderr: raw.stderr ?? ((line: string) => console.error(line)),
+      stdout: escapeControlSink(raw.stdout ?? ((line: string) => console.log(line))),
+      stderr: escapeControlSink(raw.stderr ?? ((line: string) => console.error(line))),
       projectDir: raw.projectDir,
       cwdError: raw.cwdError ?? errorMessageOf(error),
       env: raw.env ?? process.env,
