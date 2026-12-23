@@ -323,4 +323,56 @@ describe("shipped dist entries load standalone (#394)", () => {
     expectRunOk(direct, "unpacked bin direct exec --version");
     expect(direct.stdout.trim()).toBe("0.1.0");
   }, 180_000);
+
+  // #505: npm pack runs prepack+prepare (scripts/build.mjs) BEFORE it
+  // writes the `--json` report, so build stdout is prepended to the JSON
+  // stream and breaks JSON.parse ("Bundled 2 modules..." before `[`).
+  // Build progress must stay on stderr, leaving stdout empty.
+  test("#505: scripts/build.mjs keeps stdout empty and routes build progress to stderr", () => {
+    const build = runCaptured(["node", "scripts/build.mjs"], { cwd: REPO_ROOT });
+    expectRunOk(build, "node scripts/build.mjs (#505)");
+    expect(build.stdout).toBe("");
+    expect(build.stderr).toContain("Bundled");
+    expect(build.stderr).toContain("build: ok");
+  }, 120_000);
+
+  // #505: the exact packaging guard from .github/workflows/ci.yml must see
+  // pure JSON on stdout, the exact 21-file tarball set, and empty root
+  // dependencies.
+  test("#505: npm pack --dry-run --json emits pure JSON with the exact 21-file set and empty root dependencies", () => {
+    const pack = runCaptured(["npm", "pack", "--dry-run", "--json"], { cwd: REPO_ROOT });
+    expectRunOk(pack, "npm pack --dry-run --json (#505)");
+    const parsed = JSON.parse(pack.stdout) as Array<{ files?: Array<{ path: string }> }>;
+    expect(Array.isArray(parsed)).toBe(true);
+    const paths = (parsed[0]?.files ?? []).map((file) => file.path).sort();
+    const expected = [
+      "AGENTS.md",
+      "CHANGELOG.md",
+      "LICENSE",
+      "README.md",
+      "SECURITY.md",
+      "agents/coordinator.md",
+      "agents/monitor.md",
+      "agents/narrator.md",
+      "agents/verifier.md",
+      "agents/worker.md",
+      "dist/cli/index.d.ts",
+      "dist/cli/index.js",
+      "dist/core/index.d.ts",
+      "dist/core/index.js",
+      "dist/plugin/index.d.ts",
+      "dist/plugin/index.js",
+      "docs/GROUND_TRUTH.md",
+      "package.json",
+      "src/cli/index.ts",
+      "src/core/index.ts",
+      "src/plugin/index.ts",
+    ].sort();
+    expect(expected).toHaveLength(21);
+    expect(paths).toEqual(expected);
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+    };
+    expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
+  }, 180_000);
 });

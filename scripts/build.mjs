@@ -24,6 +24,13 @@
  * Artifacts: dist/core/index.js (tsc), dist/plugin/index.js and
  * dist/cli/index.js (single-file bundles). `dist/` is gitignored;
  * `bun run build` / `prepack` regenerate it.
+ *
+ * #505: stdout must stay completely empty. `npm pack --dry-run --json`
+ * runs `prepack`/`prepare` (this script) before writing its JSON report,
+ * so any build stdout is prepended to the JSON array and breaks parsers.
+ * All build progress and diagnostics — child `tsc` / `bun build` output
+ * and the final `build: ok` line — go to stderr; failures report
+ * `build: ...` on stderr and exit 1.
  */
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, rmSync } from "node:fs";
@@ -35,12 +42,13 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST_DIR = join(ROOT, "dist");
 
+class BuildFailure extends Error {}
+
 /**
  * @param {string} message
  */
 function fail(message) {
-  console.error(`build: ${message}`);
-  process.exit(1);
+  throw new BuildFailure(message);
 }
 
 /**
@@ -49,7 +57,16 @@ function fail(message) {
  * @param {string[]} args
  */
 function runStep(label, command, args) {
-  const result = spawnSync(command, args, { cwd: ROOT, stdio: "inherit" });
+  // #505: capture child stdout and forward it to parent stderr so the
+  // build's own stdout stays empty for `npm pack --json`; child stderr
+  // stays inherited (stderr) as-is.
+  const result = spawnSync(command, args, {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  if (result.stdout !== null && result.stdout.length > 0) {
+    process.stderr.write(result.stdout);
+  }
   if (result.error !== undefined) {
     fail(`${label} could not start (${result.error.message}); command: ${command} ${args.join(" ")}`);
   }
@@ -58,46 +75,58 @@ function runStep(label, command, args) {
   }
 }
 
-// Containment: DIST_DIR is built by join(ROOT, "dist") directly, so its
-// parent is always the package root — assert it before any recursive rm.
-if (dirname(DIST_DIR) !== ROOT) {
-  fail(`refusing to clean unexpected dist path: ${DIST_DIR}`);
+function main() {
+  // Containment: DIST_DIR is built by join(ROOT, "dist") directly, so its
+  // parent is always the package root — assert it before any recursive rm.
+  if (dirname(DIST_DIR) !== ROOT) {
+    fail(`refusing to clean unexpected dist path: ${DIST_DIR}`);
+  }
+  rmSync(DIST_DIR, { recursive: true, force: true });
+
+  // 1. Type gate + dist/core emit (same compiler pass prepack ran before).
+  const tscBin = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+  if (!existsSync(tscBin)) {
+    fail("typescript not installed (run `bun install` first); expected node_modules/typescript/bin/tsc");
+  }
+  runStep("tsc", process.execPath, [tscBin, "-p", "tsconfig.build.json"]);
+
+  // 2-3. Single-file bundles for the shipped entrypoints (package.json
+  // `exports["."].default` and `bin`), so each loads copied alone (#394).
+  runStep("bun build (plugin)", "bun", [
+    "build",
+    "src/plugin/index.ts",
+    "--target=bun",
+    "--format=esm",
+    "--outfile=dist/plugin/index.js",
+  ]);
+  runStep("bun build (cli)", "bun", [
+    "build",
+    "src/cli/index.ts",
+    "--target=bun",
+    "--format=esm",
+    "--outfile=dist/cli/index.js",
+  ]);
+
+  // #451: the shipped `bin` entry must be executable as shipped. `dist/`
+  // is gitignored build output, so the mode cannot ride in git; the build
+  // sets 0755 on the bundle and `npm pack` preserves that mode in the
+  // tarball. At 0644, direct execution (`./dist/cli/index.js doctor`)
+  // died EACCES before main() ran — only npm install's chmod masked it.
+  try {
+    chmodSync(join(DIST_DIR, "cli", "index.js"), 0o755);
+  } catch (error) {
+    fail(`chmod 0755 on dist/cli/index.js failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  console.error("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");
 }
-rmSync(DIST_DIR, { recursive: true, force: true });
 
-// 1. Type gate + dist/core emit (same compiler pass prepack ran before).
-const tscBin = join(ROOT, "node_modules", "typescript", "bin", "tsc");
-if (!existsSync(tscBin)) {
-  fail("typescript not installed (run `bun install` first); expected node_modules/typescript/bin/tsc");
-}
-runStep("tsc", process.execPath, [tscBin, "-p", "tsconfig.build.json"]);
-
-// 2-3. Single-file bundles for the shipped entrypoints (package.json
-// `exports["."].default` and `bin`), so each loads copied alone (#394).
-runStep("bun build (plugin)", "bun", [
-  "build",
-  "src/plugin/index.ts",
-  "--target=bun",
-  "--format=esm",
-  "--outfile=dist/plugin/index.js",
-]);
-runStep("bun build (cli)", "bun", [
-  "build",
-  "src/cli/index.ts",
-  "--target=bun",
-  "--format=esm",
-  "--outfile=dist/cli/index.js",
-]);
-
-// #451: the shipped `bin` entry must be executable as shipped. `dist/`
-// is gitignored build output, so the mode cannot ride in git; the build
-// sets 0755 on the bundle and `npm pack` preserves that mode in the
-// tarball. At 0644, direct execution (`./dist/cli/index.js doctor`)
-// died EACCES before main() ran — only npm install's chmod masked it.
 try {
-  chmodSync(join(DIST_DIR, "cli", "index.js"), 0o755);
+  main();
 } catch (error) {
-  fail(`chmod 0755 on dist/cli/index.js failed: ${error instanceof Error ? error.message : String(error)}`);
+  if (!(error instanceof BuildFailure)) throw error;
+  // Setting exitCode instead of calling process.exit lets queued stderr
+  // writes (child diagnostics + this failure line) flush before exit.
+  console.error(`build: ${error.message}`);
+  process.exitCode = 1;
 }
-
-console.log("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");
