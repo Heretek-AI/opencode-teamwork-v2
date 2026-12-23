@@ -3944,6 +3944,11 @@ export interface MembersOptions extends StoreOptions {
   now?: Date | string;
 }
 
+/** `bindMemberSession` options: the clock plus an optional role update (#586). */
+export interface BindMemberSessionOptions extends MembersOptions {
+  role?: string;
+}
+
 export interface AddMemberInput {
   name: string;
   role?: string;
@@ -4604,21 +4609,30 @@ export function addMember(
 
 /**
  * Bind a member to a host session (first-touch or coordinator-declared).
- * Idempotent for the same sessionID; a live member bound to a different
- * sessionID refuses rebind, as does a killed member.
+ * Idempotent for the same sessionID (and any same agent/role options); a
+ * live member bound to a different sessionID refuses rebind, as does a
+ * killed member. An optional `options.role` updates the registry role in
+ * the same atomic write (#586), validated against the role pattern.
  */
 export function bindMemberSession(
   runDir: string,
   name: string,
   sessionID: string,
   agent?: string | null,
-  options?: MembersOptions,
+  options?: BindMemberSessionOptions,
 ): MemberRecord {
   const dir = assertContainedRunDir(runDir, options);
   const boundSessionID = requireRegistryString(sessionID, "sessionID");
   let boundAgent: string | null | undefined;
   if (agent !== undefined) {
     boundAgent = agent === null ? null : requireRegistryString(agent, "agent");
+  }
+  let boundRole: string | undefined;
+  if (options?.role !== undefined) {
+    if (typeof options.role !== "string" || !ROLE_PATTERN.test(options.role)) {
+      return failInvalidMember(`role is not a valid role: ${boundedEcho(options.role)}`);
+    }
+    boundRole = options.role;
   }
   const now = resolveCreatedAt(options);
   return mutateMembers(dir, (registry) => {
@@ -4638,11 +4652,16 @@ export function bindMemberSession(
     ) {
       return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
     }
-    if (member.sessionID === boundSessionID && (boundAgent === undefined || boundAgent === member.agent)) {
+    if (
+      member.sessionID === boundSessionID &&
+      (boundAgent === undefined || boundAgent === member.agent) &&
+      (boundRole === undefined || boundRole === member.role)
+    ) {
       return { value: cloneMember(member), changed: false };
     }
     member.sessionID = boundSessionID;
     if (boundAgent !== undefined) member.agent = boundAgent;
+    if (boundRole !== undefined) member.role = boundRole;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
   });
