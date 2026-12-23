@@ -17,12 +17,15 @@
 #   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
 #   skipped-files.log (files newer than the start marker that were NOT
 #   copied, with path + reason: size/filter/binary/copy-missing/
-#   unattributed/snapshot-only — a final completeness pass records
+#   unattributed/snapshot-only — workspace/<path> entries use
+#   reason=size|binary|copy-missing; a final completeness pass records
 #   copy/redact failures and late arrivals as copy-missing before the
 #   MANIFEST is written (#355), so an incomplete capture is
 #   self-evident from the bundle instead of hidden by MANIFEST)
-# Logs are redacted (tokens/keys JWTs) before they enter the bundle; raw
-# captures live only in a mktemp dir that is shredded on exit.
+# Logs and text workspace traces are redacted (tokens/keys/JWTs) before
+# they enter the bundle; oversized/binary workspace files are omitted and
+# logged, and raw captures live only in a mktemp dir that is shredded on
+# exit.
 #
 # STATE MUTATION — BY DESIGN, BOUNDED (#470):
 # Running this harness is NOT read-only w.r.t. ~/.gemini. It spawns `agy`
@@ -40,6 +43,13 @@
 # torn-copy risk), daemon/, log/, and ~/.gemini/config/. Newer
 # snapshot-only files are listed in skipped-files.log
 # (reason=snapshot-only), so the bound is visible in every bundle.
+# Workspace copies newer than the marker (plus briefing/dispatch/handoff/
+# progress artifacts) are uniformly size-capped (<10M), binary-screened
+# (NUL/non-UTF-8 omitted) and text-redacted before entering the bundle —
+# including *.db/*.sqlite*/*.pb (no extension exemption); omissions are
+# logged workspace/<path> reason=size|binary (#629). ~/.gemini
+# conversation DBs and root/implicit/annotations *.pb stay local-only
+# byte-for-byte copies under their own <10M cap.
 #
 # ATTRIBUTION (#474): conversations/brain files are copied ONLY when
 # their conversation id was observed in this run — `conversation_id`
@@ -319,13 +329,16 @@ PYEOF
 }
 
 # --- model lock ------------------------------------------------------------
-# Parse ONLY the pre-prompt flag region of argv: stop at the --print=...
-# token or at the first non-flag (positional/subcommand/prompt) argument, so
-# a --model token in prompt position cannot spoof the lock decision.
-# The separated `--print <prompt>` form is rejected outright: agy consumes
-# the next token as the prompt and ignores the real prompt (exit 2), so the
-# harness mandates the attached --print='...' form. Duplicate --model in the
-# flag region rejects (agy precedence unverified; never last-wins).
+# Parse the flag region of argv up to a separated --print/-p form or the
+# first non-flag (subcommand/positional prompt) argument, so a --model token
+# in positional prompt text cannot spoof the lock decision. Known agy 1.6.3
+# separated-value flags consume their value. An attached --print=... (or
+# -p...) does NOT end the scan: agy parses trailing flags, so any token
+# after an attached prompt flag rejects fail-closed (#610). The separated
+# `--print <prompt>` form is rejected outright: agy consumes the next token
+# as the prompt and ignores the real prompt (exit 2), so the harness
+# mandates the attached --print='...' form. Duplicate --model in the flag
+# region rejects (agy precedence unverified; never last-wins).
 # Env tier: a set AGY_MODEL (or ANTIGRAVITY_MODEL/GEMINI_MODEL) must exactly
 # equal the argv-resolved model; any other gemini-helium-* tier rejects even
 # with --allow-helium-tier, unless argv itself resolves to that tier and env
@@ -338,7 +351,7 @@ LOCK_DECISION="accept"
 LOCK_REASON=""
 
 evaluate_model_lock() {
-  local first="" a="" i=0 v="" val="" required=""
+  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0
   MODEL=""
   MODEL_COUNT=0
   SEPARATED_PRINT=0
@@ -347,6 +360,9 @@ evaluate_model_lock() {
   LOCK_REASON=""
   while [ "$i" -lt "${#AGY_ARGS[@]}" ]; do
     a="${AGY_ARGS[$i]}"
+    if [ "$attached_print" = "1" ]; then
+      trailing_after_print=1
+    fi
     case "$a" in
     --)
       break
@@ -356,7 +372,10 @@ evaluate_model_lock() {
       break
       ;;
     --print=*)
-      break
+      # Attached prompt: keep scanning so trailing flags/models cannot
+      # reach agy unvalidated (#610); any token after it rejects below.
+      attached_print=1
+      i=$((i + 1))
       ;;
     --model)
       MODEL_COUNT=$((MODEL_COUNT + 1))
@@ -373,7 +392,7 @@ evaluate_model_lock() {
       MODEL="${a#--model=}"
       i=$((i + 1))
       ;;
-    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port)
+    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
       # Known flags taking a separated value: consume the value so it is
       # neither mistaken for a prompt nor scanned as a flag.
       i=$((i + 2))
@@ -383,7 +402,8 @@ evaluate_model_lock() {
       break
       ;;
     -p*)
-      break
+      attached_print=1
+      i=$((i + 1))
       ;;
     --*)
       # Boolean flag or --flag=value: still in the flag region.
@@ -408,6 +428,10 @@ evaluate_model_lock() {
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
     LOCK_REASON="separated --print/-p form rejected; use attached --print='...' form (agy consumes the next token as the prompt and ignores the real prompt, exit 2)"
+  elif [ "$trailing_after_print" = "1" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="token(s) after attached --print=... form rejected fail-closed (agy parses trailing flags; model lock cannot verify the trailing region)"
   elif [ "$MODEL_COUNT" -gt 1 ]; then
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
@@ -615,11 +639,13 @@ redact "$RAW_DIR/stdout.raw" "$BUNDLE/stdout.log"
 redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
 # Stream detection (#476): parse ONLY the pre-prompt --output-format flag
 # (same boundary rules as the model lock: stop at --print*/-p*/-- or the
-# first non-flag token; separated-value flags consume their value). Both
-# `--output-format stream-json` and `--output-format=stream-json` count;
-# `--input-format stream-json` alone does NOT (its value is consumed as
-# the input-format value, never mistaken for the output format), and a
-# `stream-json` token inside the prompt text cannot qualify the run.
+# first non-flag token; all known agy 1.6.3 separated-value flags consume
+# their value, including --settings/--add-dir/--agent/--conversation/
+# --log-file/--project). Both `--output-format stream-json` and
+# `--output-format=stream-json` count; `--input-format stream-json` alone
+# does NOT (its value is consumed as the input-format value, never mistaken
+# for the output format), and a `stream-json` token inside the prompt text
+# cannot qualify the run.
 WANT_STREAM=0
 OUTPUT_FORMAT_REQUESTED=""
 STREAM_I=0
@@ -643,7 +669,7 @@ while [ "$STREAM_I" -lt "${#AGY_ARGS[@]}" ]; do
     [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
     STREAM_I=$((STREAM_I + 1))
     ;;
-  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port)
+  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
     STREAM_I=$((STREAM_I + 2))
     ;;
   --* | -*)
@@ -692,16 +718,64 @@ git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-after.txt" 2>/dev/nu
 
 # agent-traces: changed workspace files + briefing/handoff artifacts + transcripts
 mkdir -p "$BUNDLE/agent-traces"
+# Workspace traces (all extensions, including .db/.sqlite*/.pb) get uniform
+# capture rules (#629): >=10M omitted+logged size, NUL/non-UTF-8 omitted+
+# logged binary, text redacted before entering the bundle.
+WORKSPACE_SKIPPED_TMP="$RAW_DIR/workspace-skipped.tmp"
+: >"$WORKSPACE_SKIPPED_TMP"
+ws_skip_log() { # ws_skip_log <rel> <reason detail>
+  local rel="$1" detail="$2" line
+  line="$(printf 'workspace/%s\t%s' "$rel" "$detail")"
+  if ! grep -Fqx -- "$line" "$WORKSPACE_SKIPPED_TMP" 2>/dev/null; then
+    printf '%s\n' "$line" >>"$WORKSPACE_SKIPPED_TMP"
+  fi
+}
+is_text_trace() { # is_text_trace <file>: 0=UTF-8 text, 1=binary (NUL/non-UTF-8), 2=unreadable
+  python3 - "$1" 2>/dev/null <<'PYEOF'
+import sys
+try:
+    data = open(sys.argv[1], "rb").read()
+except OSError:
+    sys.exit(2)
+if b"\x00" in data:
+    sys.exit(1)
+try:
+    data.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+PYEOF
+}
+capture_workspace_trace() { # capture_workspace_trace <src> <rel>
+  local src="$1" rel="$2" dst="$BUNDLE/agent-traces/$2" fsize text_rc
+  fsize="$(stat -c %s "$src" 2>/dev/null || echo 0)"
+  if [ "$fsize" -ge 10485760 ]; then
+    ws_skip_log "$rel" "size (oversized >=10M; omitted unredacted)"
+    return 0
+  fi
+  is_text_trace "$src"
+  text_rc=$?
+  if [ "$text_rc" -eq 1 ]; then
+    ws_skip_log "$rel" "binary (omitted; not safely text-redactable)"
+    return 0
+  fi
+  if [ "$text_rc" -ne 0 ]; then
+    # Unreadable/vanished source: leave copy to the final completeness pass
+    # (copy-missing), not mislabeled as binary.
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  redact "$src" "$dst"
+}
 (cd "$WORKSPACE" && find . -type f -newer "$MARKER" \
   ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' \
   -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
-    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+    rel="${f#./}"
+    capture_workspace_trace "$WORKSPACE/$rel" "$rel"
   done)
 (cd "$WORKSPACE" && find . -path './.audit-traces' -prune -o -type f \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \
   ! -path './.git/*' ! -path './node_modules/*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
-    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+    rel="${f#./}"
+    capture_workspace_trace "$WORKSPACE/$rel" "$rel"
   done)
 GEM_CONV="$HOME/.gemini/antigravity-cli/conversations"
 GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
@@ -839,16 +913,16 @@ if [ -d "$GEM_ROOT" ]; then
       done
   done
 fi
-# skipped-files.log: every file newer than the start marker in a copy or
-# snapshot scope that was NOT copied, with path + reason (size/filter/
-# unattributed/snapshot-only), so the bundle itself proves when the
-# capture is incomplete. This file is covered by MANIFEST.sha256
-# (written after it), unlike a silently incomplete agent-traces/ whose
-# MANIFEST would merely verify as all-OK.
+# skipped-files.log: every file newer than the start marker (or briefing/
+# handoff artifact) in a copy or snapshot scope that was NOT copied, with
+# path + reason (size/binary/filter/unattributed/snapshot-only/copy-missing),
+# so the bundle itself proves when the capture is incomplete. This file is
+# covered by MANIFEST.sha256 (written after it), unlike a silently
+# incomplete agent-traces/ whose MANIFEST would merely verify as all-OK.
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
-  echo "# scope: files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
-  echo "# format: <path><TAB><reason>  reason=size (exceeds the existing -size -10M copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470); workspace/<path> entries appended by the workspace redaction pass below use reason=size|binary"
+  echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
+  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | copy-missing; gemini-scope entries use reason=size (exceeds the -size -10M copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
@@ -924,30 +998,12 @@ if [ -d "$GEM_CONFIG" ]; then
 fi
 sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
 echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
-# Redact copied workspace traces in place (they may contain pasted tokens).
-# Binary files stay byte-for-byte: conversation DBs (*.db/*.sqlite*) and
-# protobuf stores (*.pb, #470) — text redaction would corrupt them
-# (bundle is local-only, see above).
-# Oversized (>=10M) and binary copies are OMITTED and recorded in
-# skipped-files.log — never left in the bundle unredacted, and binaries
-# never pass through text decoding (which would alter their bytes).
-find "$BUNDLE/agent-traces" -type f ! -name '*.db' ! -name '*.sqlite' ! -name '*.sqlite3' ! -name '*.pb' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-  fsize="$(stat -c %s "$f" 2>/dev/null || echo 0)"
-  rel="/${f#"$BUNDLE"/agent-traces/}"
-  if [ "$fsize" -ge 10485760 ]; then
-    printf 'workspace%s\tsize (oversized >=10M; omitted unredacted)\n' "$rel" >>"$BUNDLE/skipped-files.log"
-    rm -f "$f"
-    continue
-  fi
-  if ! python3 -c 'import sys; data = open(sys.argv[1], "rb").read(); data.decode("utf-8"); sys.exit(1 if b"\x00" in data[:8192] else 0)' "$f" 2>/dev/null; then
-    printf 'workspace%s\tbinary (omitted; not safely text-redactable)\n' "$rel" >>"$BUNDLE/skipped-files.log"
-    rm -f "$f"
-    continue
-  fi
-  redact "$f" "$RAW_DIR/tmp-copy"
-  cat "$RAW_DIR/tmp-copy" >"$f" 2>/dev/null || true
-done
-echo "# workspace skipped count: $(grep -c '^workspace/' "$BUNDLE/skipped-files.log" 2>/dev/null || echo 0)" >>"$BUNDLE/skipped-files.log"
+# Workspace traces were size-capped, binary-screened and redacted at copy
+# time for ALL extensions (including *.db/*.sqlite*/*.pb, #629); append
+# their size/binary skip entries (deduped by ws_skip_log) and record the
+# exact workspace skipped count.
+sort -u "$WORKSPACE_SKIPPED_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' "$BUNDLE/skipped-files.log")" >>"$BUNDLE/skipped-files.log"
 
 # Final completeness pass (#355): re-scan for allowlisted <10M files
 # newer than the marker whose bundle counterpart is MISSING (copy/redact
@@ -958,11 +1014,12 @@ echo "# workspace skipped count: $(grep -c '^workspace/' "$BUNDLE/skipped-files.
 # BEFORE finish_manifest, so a MANIFEST-valid bundle can no longer
 # silently omit payloads the snapshot proves existed (Run-1 team-09
 # bundles omitted members.json/swarm.json this way). Workspace entries
-# already logged by the redaction pass (size/binary) are not repeated.
-# Scope note (#474/#470): only files owed a copy are checked here —
-# attributed brain/conversations plus root/implicit/annotations stores.
-# Unattributed files are logged reason=unattributed above, snapshot-only
-# scopes reason=snapshot-only; neither is owed a copy.
+# already logged at copy time (size/binary) are not repeated.
+# Scope note (#474/#470/#629): only files owed a copy are checked here —
+# attributed brain/conversations plus root/implicit/annotations stores,
+# plus workspace newer-than-marker files (<10M). Unattributed files are
+# logged reason=unattributed above, snapshot-only scopes
+# reason=snapshot-only; neither is owed a copy.
 FINAL_TMP="$RAW_DIR/final-missing.tmp"
 : >"$FINAL_TMP"
 # Unattributed files (#474) are excluded here: already logged
@@ -1027,7 +1084,7 @@ fi
   if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
     continue
   fi
-  if grep -Fq "workspace/$rel" "$BUNDLE/skipped-files.log" 2>/dev/null; then
+  if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
     continue
   fi
   [ -f "$dst" ] && rm -f "$dst"
