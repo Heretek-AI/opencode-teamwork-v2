@@ -178,19 +178,19 @@ src, dst = sys.argv[1], sys.argv[2]
 # consume them (e.g. leave a Bearer token behind). Keep this list in
 # sync with the copy in write_command_json below.
 patterns = [
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\.)*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\.)*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")[^\"]*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')[^']*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\.)*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\.)*'", r"\1\2[REDACTED]'"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -281,13 +281,15 @@ extract_conversation_ids() { # extract_conversation_ids <file...>: print convers
   python3 - "$@" <<'PYEOF' || true
 import re, sys
 pat = re.compile(r'"conversation_id"\s*:\s*"([^"\s]+)"')
+uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 for path in sys.argv[1:]:
     try:
         text = open(path, "rb").read().decode("utf-8", "replace")
     except OSError:
         continue
     for m in pat.finditer(text):
-        print(m.group(1))
+        if uuid_pat.fullmatch(m.group(1)):
+            print(m.group(1))
 PYEOF
 }
 
@@ -515,19 +517,19 @@ argv = sys.argv[15:]
 # serialization, on both accepted and rejected paths — the same patterns
 # as redact() above; keep in sync.
 _redact_patterns = [
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\.)*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\.)*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")[^\"]*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')[^']*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\.)*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\.)*'", r"\1\2[REDACTED]'"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -560,7 +562,7 @@ doc = {
   # pre-prompt --output-format flag requested (stream.jsonl labels
   # against this). Env-fed so the positional argv contract above is
   # unchanged; empty on the rejected-before-spawn path.
-  "attributed_conversation_ids": [v for v in os.environ.get("TRACE_ATTRIBUTED_IDS_CSV", "").split(",") if v],
+  "attributed_conversation_ids": [_redact_text(v) for v in os.environ.get("TRACE_ATTRIBUTED_IDS_CSV", "").split(",") if v],
   "output_format_requested": os.environ.get("TRACE_OUTPUT_FORMAT", "") or None,
 }
 with open(out, "w", encoding="utf-8") as f:
@@ -825,12 +827,14 @@ OBSERVED_IDS_FILE="$RAW_DIR/observed-conversation-ids.txt"
 extract_conversation_ids "$RAW_DIR/stdout.raw" "$RAW_DIR/stderr.raw" >>"$OBSERVED_IDS_FILE" || true
 printf '%s\n' "${AGY_ARGS[@]}" | python3 -c '
 import re, sys
+uuid_pat = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 for tok in sys.stdin.read().splitlines():
     tok = tok.strip()
     m = re.search(r"\"conversation_id\"\s*:\s*\"([^\"]+)\"", tok)
     if m:
-        print(m.group(1))
-    elif re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", tok):
+        if re.fullmatch(uuid_pat, m.group(1)):
+            print(m.group(1))
+    elif re.fullmatch(uuid_pat, tok):
         print(tok)
 ' >>"$OBSERVED_IDS_FILE" || true
 sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || true
@@ -849,6 +853,7 @@ try:
 except OSError:
     pass
 pat = re.compile(r'"conversation_id"\s*:\s*"([^"\s]+)"')
+uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 for _ in range(5):
     grew = False
     for root, _dirs, files in os.walk(brain):
@@ -869,6 +874,8 @@ for _ in range(5):
             except OSError:
                 continue
             for m in pat.finditer(text):
+                if not uuid_pat.fullmatch(m.group(1)):
+                    continue
                 if m.group(1) not in observed:
                     observed.add(m.group(1))
                     grew = True
@@ -1111,7 +1118,7 @@ if [ -d "$GEM_ROOT" ]; then
     done
   done
 fi
-(cd "$WORKSPACE" && find . -type f -newer "$MARKER" ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' -size -10M -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+(cd "$WORKSPACE" && find . -type f -newer "$MARKER" ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' -size -10485760c -print0 2>/dev/null) | while IFS= read -r -d '' f; do
   dst="$BUNDLE/agent-traces/$f"
   rel="${f#./}"
   if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
