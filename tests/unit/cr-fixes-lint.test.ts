@@ -20,6 +20,10 @@ describe("CR #488 lint regression: shadowed noop handler name (#2)", () => {
     );
   });
 
+  test("does not flag a class-declaration binding that shadows an outer noop handler", () => {
+    expect(hasEmptyCatch("const h = () => {}; { class h {} p.catch(h); }")).toBe(false);
+  });
+
   test("keeps flagging unshadowed noop handler references (controls)", () => {
     expect(hasEmptyCatch("const h = () => {}; p.catch(h);")).toBe(true);
     expect(hasEmptyCatch("function h() {} p.catch(h);")).toBe(true);
