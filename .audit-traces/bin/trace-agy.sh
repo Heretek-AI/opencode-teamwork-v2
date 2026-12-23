@@ -79,6 +79,25 @@ case "$QUIESCE_SECS" in
 esac
 if [ "$QUIESCE_SECS" -gt 120 ]; then QUIESCE_SECS=120; fi
 QUIESCE_HARD_CAP_SECS=120
+# Snapshot bounds (#661 P2): a state dir containing a symlink farm into
+# /proc/self/fd, /proc/<pid>/root, or a dense symlink DAG previously
+# expanded unboundedly under `find -follow` (13.2M lines/60s in the wild,
+# reaching sort). The entry cap (enforced before sort, so sort temp
+# stays bounded too) and the per-snapshot find timeout fail closed with
+# the P1 INCOMPLETE marker instead. Env-overridable for deterministic
+# small-scale tests; invalid/zero values fall back to the defaults.
+SNAPSHOT_MAX_ENTRIES="${TRACE_SNAPSHOT_MAX_ENTRIES:-200000}"
+case "$SNAPSHOT_MAX_ENTRIES" in
+'' | *[!0-9]*) SNAPSHOT_MAX_ENTRIES=200000 ;;
+esac
+if [ "$SNAPSHOT_MAX_ENTRIES" -eq 0 ]; then SNAPSHOT_MAX_ENTRIES=200000; fi
+if [ "$SNAPSHOT_MAX_ENTRIES" -gt 1000000 ]; then SNAPSHOT_MAX_ENTRIES=1000000; fi
+SNAPSHOT_TIMEOUT_SECS="${TRACE_SNAPSHOT_TIMEOUT_SECS:-30}"
+case "$SNAPSHOT_TIMEOUT_SECS" in
+'' | *[!0-9]*) SNAPSHOT_TIMEOUT_SECS=30 ;;
+esac
+if [ "$SNAPSHOT_TIMEOUT_SECS" -eq 0 ]; then SNAPSHOT_TIMEOUT_SECS=30; fi
+if [ "$SNAPSHOT_TIMEOUT_SECS" -gt 300 ]; then SNAPSHOT_TIMEOUT_SECS=300; fi
 ALLOW_ANY_HELIUM_TIER=0
 TIMEOUT_SECS=600
 WORKSPACE=""
@@ -212,7 +231,7 @@ PYEOF
 }
 
 snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
-  local dir="$1" out="$2" rc=0
+  local dir="$1" out="$2" rc=0 entries=0
   : >"$out"
   if [ -d "$dir" ]; then
     # Fail-closed (#661 P1): pipefail is scoped to this subshell so a
@@ -220,11 +239,29 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
     # being masked, without changing the harness's other pipelines.
     # The marker leads with a newline so it starts its own line even
     # when a dying sort left a prefix-truncated partial last line.
+    # Bounded traversal (#661 P2), keeping the find|sort -k2 pipeline:
+    # symlinks stay followed (legitimate symlinked state dirs are
+    # captured), but (a) virtual-FS roots and "/" are pruned when
+    # reached via a symlink (-samefile compares the resolved inode, so
+    # ./link -> /proc, /sys, /dev, or /proc/<pid>/root -> / never
+    # descend; -xdev was rejected because under -follow it also drops
+    # legitimate cross-device symlinked dirs), (b) `timeout` bounds
+    # find wall-time (rc=124 surfaces via pipefail), and (c) `head`
+    # caps find output at MAX+1 lines BEFORE sort, bounding sort temp
+    # as well; the +1 sentinel plus the post-count below makes cap
+    # truncation deterministically detectable (a SIGPIPE race with
+    # <=pipe-buffer excess lines would otherwise pass rc=0).
     (
       set -o pipefail
-      cd "$dir" && find . -follow -type f -printf '%s %p\n' 2>/dev/null | sort -k2 >>"$out"
+      cd "$dir" && timeout "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>/dev/null | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
     ) || rc=$?
-    if [ "$rc" -ne 0 ]; then
+    entries="$(awk '!/^#/ {n++} END {print n + 0}' "$out" 2>/dev/null || echo 0)"
+    case "$entries" in
+    '' | *[!0-9]*) entries=0 ;;
+    esac
+    if [ "$entries" -gt "$SNAPSHOT_MAX_ENTRIES" ]; then
+      printf '\n# INCOMPLETE: snapshot entry cap %s exceeded scope=%s\n' "$SNAPSHOT_MAX_ENTRIES" "$dir" >>"$out" || true
+    elif [ "$rc" -ne 0 ]; then
       printf '\n# INCOMPLETE: snapshot pipeline failed rc=%s scope=%s\n' "$rc" "$dir" >>"$out" || true
     fi
   else
@@ -608,11 +645,53 @@ with open(out, "w", encoding="utf-8") as f:
 PYEOF
 }
 
+manifest_expected_count() { # bundle files the MANIFEST must list (recipe excludes MANIFEST.sha256 + .MANIFEST.tmp)
+  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
+}
+
 finish_manifest() {
-  (
-    cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp" 2>/dev/null
-    mv ".MANIFEST.tmp" MANIFEST.sha256
-  )
+  # Completeness cross-check (#661 P2): `sha256sum -c` alone validates
+  # only listed entries, so a truncated generation (find/sort/xargs or
+  # sha256sum death, stderr no longer suppressed) would pass silently.
+  # Compare MANIFEST line count against the bundle file count (same
+  # exclusion recipe as generation); on mismatch record
+  # MANIFEST-INCOMPLETE.txt in-bundle, regenerate once (the retry
+  # counts the marker file itself, so a recovered manifest lists it),
+  # and fail non-zero if any attempt mismatched or the pipeline died.
+  local attempt=0 gen_rc=0 mismatch=0 expected=0 manifest_lines=0 inner_rc=0
+  while [ "$attempt" -lt 2 ]; do
+    attempt=$((attempt + 1))
+    gen_rc=0
+    (
+      set -o pipefail
+      cd "$BUNDLE" || exit 1
+      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
+      inner_rc=$?
+      mv ".MANIFEST.tmp" MANIFEST.sha256 || exit 1
+      exit "$inner_rc"
+    ) || gen_rc=$?
+    expected="$(manifest_expected_count)"
+    case "$expected" in
+    '' | *[!0-9]*) expected=0 ;;
+    esac
+    if [ -f "$BUNDLE/MANIFEST.sha256" ]; then
+      manifest_lines="$(awk 'END {print NR + 0}' "$BUNDLE/MANIFEST.sha256")"
+    else
+      manifest_lines=0
+    fi
+    case "$manifest_lines" in
+    '' | *[!0-9]*) manifest_lines=0 ;;
+    esac
+    if [ "$gen_rc" -eq 0 ] && [ "$expected" = "$manifest_lines" ]; then
+      if [ "$mismatch" -eq 0 ]; then
+        return 0
+      fi
+      return 1
+    fi
+    mismatch=1
+    printf '# MANIFEST INCOMPLETE: manifest_lines=%s bundle_files=%s gen_rc=%s (bundle_files excludes MANIFEST.sha256/.MANIFEST.tmp)\n' "$manifest_lines" "$expected" "$gen_rc" >"$BUNDLE/MANIFEST-INCOMPLETE.txt" || true
+  done
+  return 1
 }
 
 if [ "$LOCK_DECISION" = "reject" ]; then
@@ -1175,7 +1254,12 @@ sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
 echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
 
 write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE; output_format_requested=${OUTPUT_FORMAT_REQUESTED:-absent}"
-finish_manifest
+MANIFEST_RC=0
+finish_manifest || MANIFEST_RC=$?
 echo "bundle: $BUNDLE"
 echo "agy exit: $EXIT_CODE"
+if [ "$MANIFEST_RC" -ne 0 ]; then
+  echo "manifest incomplete: see MANIFEST-INCOMPLETE.txt in bundle" >&2
+  exit 3
+fi
 exit "$EXIT_CODE"
