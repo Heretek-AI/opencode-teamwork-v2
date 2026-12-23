@@ -65,6 +65,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
+  MAX_BOARD_TEXT_BYTES,
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
@@ -799,6 +800,13 @@ export interface CoreSeam {
   listMembers?: (runDir: string, input: RunDirInput) => unknown;
   /** Tier 3E: one member by name; absent members throw (kill maps that to exit 1). */
   getMember?: (runDir: string, name: string, input: RunDirInput) => unknown;
+  /** #585: whitelisted member patch (author post receipts/state after a landed CLI post). */
+  updateMember?: (
+    runDir: string,
+    name: string,
+    patch: { lastPostSeq?: number; state?: string },
+    input: RunDirInput,
+  ) => unknown;
   /** Tier 3E: land guard check — { landed, commitsAhead } (refreshes first in core). */
   landMemberWorkspace?: (runDir: string, name: string, input: RunDirInput) => unknown;
   /** Tier 3E: set the cooperative killed flag (idempotent in core). */
@@ -855,6 +863,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("resolveRunDir"),
       ...passThrough("listMembers"),
       ...passThrough("getMember"),
+      ...passThrough("updateMember"),
       ...passThrough("landMemberWorkspace"),
       ...passThrough("markMemberKilled"),
       ...passThrough("loadRun"),
@@ -918,6 +927,15 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const getMemberT =
     typeof mod["getMember"] === "function"
       ? (mod["getMember"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const updateMemberT =
+    typeof mod["updateMember"] === "function"
+      ? (mod["updateMember"] as (
+          runDir: string,
+          name: string,
+          patch: { lastPostSeq?: number; state?: string },
+          options?: StoreOptions,
+        ) => unknown)
       : undefined;
   const landMemberWorkspaceT =
     typeof mod["landMemberWorkspace"] === "function"
@@ -1025,6 +1043,16 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ? {
           getMember: (runDir: string, name: string, input: RunDirInput) =>
             getMemberT(runDir, name, storeOpts(input.env)),
+        }
+      : {}),
+    ...(updateMemberT !== undefined
+      ? {
+          updateMember: (
+            runDir: string,
+            name: string,
+            patch: { lastPostSeq?: number; state?: string },
+            input: RunDirInput,
+          ) => updateMemberT(runDir, name, patch, storeOpts(input.env)),
         }
       : {}),
     ...(landMemberWorkspaceT !== undefined
@@ -2502,6 +2530,59 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   return 3;
 }
 
+/**
+ * #585/#440: surface bounded best-effort bookkeeping failures without changing
+ * the command outcome; a broken stderr sink must not fail a landed board post.
+ */
+function reportBestEffortWarning(io: ResolvedIO, context: string, failures: readonly string[]): void {
+  if (failures.length === 0) return;
+  const shown = failures.slice(0, 3).join("; ");
+  const suffix = failures.length > 3 ? ` (+${failures.length - 3} more)` : "";
+  try {
+    io.stderr(`WARN: ${context} best-effort failures (delivery unaffected): ${shown}${suffix}`);
+  } catch {
+    return;
+  }
+}
+
+/**
+ * #585: registered-author receipt parity with the plugin's board_post —
+ * after a board post lands, refresh `lastPostSeq`/`state` for the author
+ * only when that author is a registered member. Unregistered system authors
+ * (e.g. `monitor`) are skipped without error; a receipt failure is reported
+ * as a bounded warning but never fails the landed post. Injected fakes
+ * without the receipt/list ops skip the bookkeeping; the real core wires both.
+ */
+async function updateAuthorReceipt(
+  core: CoreSeam,
+  runDir: string,
+  author: string,
+  seq: number,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<void> {
+  const updateFn = core.updateMember;
+  const listFn = core.listMembers;
+  if (typeof updateFn !== "function" || typeof listFn !== "function") return;
+  const failures: string[] = [];
+  try {
+    const key = author.trim().replace(/^@+/, "").toLowerCase();
+    const members = normalizeMemberRecords(await listFn(runDir, { projectDir, env }));
+    const registered =
+      key !== "" &&
+      members.some((member) => {
+        const name = pickString(member, ["name"]);
+        return name !== undefined && name.trim().replace(/^@+/, "").toLowerCase() === key;
+      });
+    if (!registered) return;
+    await updateFn(runDir, author, { lastPostSeq: seq, state: "working" }, { projectDir, env });
+  } catch (error) {
+    failures.push(errorMessageOf(error));
+  }
+  reportBestEffortWarning(io, "CLI post author receipt", failures);
+}
+
 /** Append one board message through the seam and print it board-style (#350 post/wake). */
 async function appendAndPrint(
   core: CoreSeam,
@@ -2518,6 +2599,7 @@ async function appendAndPrint(
   const message = messages[0];
   if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
   io.stdout(`#${message.seq} ${message.from}: ${message.text}`);
+  await updateAuthorReceipt(core, runDir, from, message.seq, projectDir, env, io);
 }
 
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
@@ -2639,6 +2721,19 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const briefText = brief !== undefined ? `@${name} ${brief}` : undefined;
+  // #538: validate the exact brief board post (UTF-8 cap) and the board
+  // precondition BEFORE addMember mutates members.json, so a rejected add
+  // --brief leaves no partial member/board state and the name stays reusable.
+  if (briefText !== undefined) {
+    const briefBytes = new TextEncoder().encode(briefText).length;
+    if (briefBytes > MAX_BOARD_TEXT_BYTES) {
+      throw new Error(
+        `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${briefBytes})`,
+      );
+    }
+    await core.readBoard(runId, { projectDir, env: io.env });
+  }
   const addFn = seamRequired(core.addMember, "addMember");
   await addFn(
     runDir,
@@ -2651,13 +2746,20 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     },
     { projectDir, env: io.env },
   );
-  if (brief !== undefined) {
+  let briefSeq: number | undefined;
+  if (briefText !== undefined) {
     const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
-    await appendFn(runDir, { from: "coordinator", text: `@${name} ${brief}` }, { projectDir, env: io.env });
+    const raw = await appendFn(runDir, { from: "coordinator", text: briefText }, { projectDir, env: io.env });
+    const message = normalizeBoardMessages([raw])[0];
+    if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
+    briefSeq = message.seq;
   }
   io.stdout(
     `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
   );
+  if (briefSeq !== undefined) {
+    await updateAuthorReceipt(core, runDir, "coordinator", briefSeq, projectDir, io.env, io);
+  }
   return 4;
 }
 
