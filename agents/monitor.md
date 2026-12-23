@@ -60,11 +60,8 @@ optional `sinceSeq` (non-negative integer, default 0) and `member`;
 `teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`, optional `timeoutMs` and `mentionsOnly` (false =
 wake on any post in a visible/subscribed open channel, own posts excluded;
-monitor standing role sees all channels — dormant-revival park,
-
-# 321). Your own member
-
-identity is your exact member name from the dispatch — the
+monitor standing role sees all channels — dormant-revival park, #321).
+Your own member identity is your exact member name from the dispatch — the
 `[teamwork brief]` block's `memberName:` value, or the exact `@name`
 addressing you: `monitor` for a singleton spawn, `monitor-1` under
 fan-out. Use that exact string as `from` on every manual

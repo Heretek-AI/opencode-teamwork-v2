@@ -116,7 +116,10 @@ test("#0 coordinator.md documents non-atomic swarm_add partial state and recover
 });
 
 test("#1 monitor.md revival timeout, own-post exclusion, and standing all-channel scope", () => {
-  const monitor = normalize(readRepo("agents/monitor.md"));
+  const rawMonitor = readRepo("agents/monitor.md");
+  expect(rawMonitor).not.toMatch(/^#\s*321/m);
+  expect(rawMonitor).toContain("dormant-revival park, #321).");
+  const monitor = normalize(rawMonitor);
   expect(monitor).toContain("a board post alone does not wake");
   expect(monitor).toContain("re-enter `teamwork_monitor_wait`");
   expect(monitor).not.toContain(
