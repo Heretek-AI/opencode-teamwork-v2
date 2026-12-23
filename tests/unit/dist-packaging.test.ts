@@ -227,7 +227,14 @@ describe("shipped dist entries load standalone (#394)", () => {
     // the build, so it also lands executable in the npm tarball). Mode
     // 644 made direct execution fail EACCES before main() ever ran; only
     // npm install's chmod masked it.
-    expect(fstatSync(openSync(resolvedBin, "r")).mode & 0o777).toBe(0o755);
+    {
+      const binFd = openSync(resolvedBin, "r");
+      try {
+        expect(fstatSync(binFd).mode & 0o777).toBe(0o755);
+      } finally {
+        closeSync(binFd);
+      }
+    }
     const directExec = runCaptured([resolvedBin, "--version"], {
       env: { XDG_DATA_HOME: xdgDataHome },
     });

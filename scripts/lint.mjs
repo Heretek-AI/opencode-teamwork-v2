@@ -609,6 +609,71 @@ function bracketString(original, masked, at) {
  * @param {string} s
  * @returns {boolean}
  */
+/**
+ * Names assigned to somewhere in masked text (`name = ...`, `name += ...`,
+ * `name++`, destructuring targets' plain names are NOT writes — only
+ * simple assignment/update forms). CR #488: a noop handler that is later
+ * reassigned is no longer a noop, so `collectNoopHandlerNames` must leave
+ * such names unclassified. Conservative: any simple-name write counts,
+ * including writes in scopes that cannot reach the declaration.
+ * @param {string} masked
+ * @returns {Set<string>}
+ */
+function collectReassignedNames(masked) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  const compoundOps = ["+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "&&=", "||=", "??="];
+  let i = 0;
+  while (i < masked.length) {
+    const start = i;
+    while (i < masked.length && isIdChar(masked[i])) i += 1;
+    if (i === start) {
+      i += 1;
+      continue;
+    }
+    if (!isIdStart(masked[start])) continue;
+    const word = masked.slice(start, i);
+    const after = skipWhitespace(masked, i);
+    const ch = masked[after] ?? "";
+    const next = masked[after + 1] ?? "";
+    let isWrite = false;
+    if (ch === "=" && next !== "=" && next !== ">") isWrite = true;
+    else if (ch === "+" && next === "+") isWrite = true;
+    else if (ch === "-" && next === "-") isWrite = true;
+    else if (ch === "+" && next === "=") isWrite = true;
+    else {
+      for (const op of compoundOps) {
+        if (op.length === 2 && masked.startsWith(op, after)) {
+          isWrite = true;
+          break;
+        }
+        if (op.length === 3 && masked.startsWith(op, after)) {
+          isWrite = true;
+          break;
+        }
+      }
+    }
+    // Exclude declaration initialisers (`const x =`, `let x =`, `var x =`):
+    // a write follows a declaration keyword for the declarator name itself.
+    // A plain assignment has no such keyword immediately before the name.
+    // (An annotated declarator `let h: T = ...` fails the write test above
+    // anyway — the `:` sits between name and `=`.)
+    if (isWrite) {
+      let back = start - 1;
+      while (back >= 0 && isWhitespace(masked[back])) back -= 1;
+      let kwStart = back;
+      while (kwStart > 0 && isIdChar(masked[kwStart - 1])) kwStart -= 1;
+      const kw = back >= 0 && isIdChar(masked[back]) ? masked.slice(kwStart, back + 1) : "";
+      if (kw !== "const" && kw !== "let" && kw !== "var") names.add(word);
+    }
+  }
+  return names;
+}
+
+/**
+ * @param {string} s
+ * @returns {boolean}
+ */
 function isSimpleIdentifierWord(s) {
   if (s.length === 0 || !isIdStart(s[0])) return false;
   for (let i = 1; i < s.length; i += 1) {
@@ -1820,6 +1885,15 @@ function collectNoopHandlerNames(masked) {
     if (closeBrace === -1) continue;
     if (isNoopBody(masked.slice(j + 1, closeBrace))) recordNoop(name);
   }
+  // CR #488: names written after their noop initialiser (`let h = () => {};
+  // h = () => report();`) — the recorded handler is no longer the noop, so
+  // the name must stay unclassified. Collected up front; checked below at
+  // record time so alias propagation never records through a reassigned name.
+  /** @type {Set<string>} */
+  const reassignedNames = collectReassignedNames(masked);
+  // CR #488 (alias/shadow): whole-file binding counts are needed BEFORE the
+  // alias passes (a source name with != 1 binding may resolve elsewhere).
+  const allBindings = collectBindingCounts(masked);
   // Variable declarations, repeated so alias chains resolve (bounded).
   for (let pass = 0; pass < 8; pass += 1) {
     let grew = false;
@@ -1883,7 +1957,23 @@ function collectNoopHandlerNames(masked) {
         }
         const init = masked.slice(initStart, end);
         const trimmed = trimWhitespace(init);
-        if (isNoopPromiseHandler(init) || (isSimpleIdentifierWord(trimmed) && names.has(trimmed))) {
+        // CR #488 (alias/shadow): an alias is only as noop as its SOURCE
+        // binding. If the source name has any other lexical binding in the
+        // file (parameter, second declaration, ...), the identifier here
+        // may resolve to that other binding — leave unclassified. The
+        // unshadowed case (exactly one binding, the noop itself) keeps
+        // working. Reassigned sources are likewise excluded via
+        // reassignedNames, checked in recordNoop and here.
+        const sourceBindingCount = isSimpleIdentifierWord(trimmed) ? (allBindings.get(trimmed) ?? 0) : 0;
+        const sourceIsUnshadowedNoop =
+          isSimpleIdentifierWord(trimmed) &&
+          names.has(trimmed) &&
+          sourceBindingCount === 1 &&
+          !reassignedNames.has(trimmed);
+        if (
+          (isNoopPromiseHandler(init) || sourceIsUnshadowedNoop) &&
+          !reassignedNames.has(name)
+        ) {
           recordNoop(name);
           grew = true;
         }
@@ -1892,7 +1982,7 @@ function collectNoopHandlerNames(masked) {
     if (!grew) break;
   }
   if (names.size === 0) return names;
-  const bindings = collectBindingCounts(masked);
+  const bindings = allBindings;
   /** @type {Set<string>} */
   const resolved = new Set();
   for (const name of names) {
@@ -2717,14 +2807,25 @@ function hasExplicitAnyInMasked(masked) {
       while (q >= 0 && isWhitespace(masked[q])) q -= 1;
       const beforeParen = q >= 0 ? (masked[q] ?? "") : "";
       if (isIdChar(beforeParen) || beforeParen === ")" || beforeParen === "]" || beforeParen === ".") continue;
-      return true;
+      return isTypeContextAt(masked, p, 0);
     }
-    if (prevCh === ":") return true;
+    // CR #488: value positions after these punctuation forms must NOT be
+    // flagged merely for the punctuation: object values (`{ n: any }`),
+    // array elements (`[any]`), bitwise-or (`flags | any`), ternary
+    // branches (`flag ? any : 0`). They are type positions only when the
+    // enclosing context is a type context — ask isTypeContextAt, which
+    // already classifies a `:` via isColonTypeAnnotation (object type
+    // literal vs value object), the `[`/`{` openers via brace/angle
+    // classification, and `|`/`&`/`,` as transparent continuations.
+    if (prevCh === ":" || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "?") {
+      if (isTypeContextAt(masked, at, 0)) return true;
+      continue;
+    }
     if (prevCh === "=" || prevCh === "," || (prevCh === ">" && p > 0 && masked[p - 1] === "=")) {
       if (isTypeContextAt(masked, at, 0)) return true;
       continue;
     }
-    if (prevCh === "<" || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "?") {
+    if (prevCh === "<") {
       return true;
     }
   }

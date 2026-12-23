@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -121,13 +122,18 @@ function bundlesUnder(repoRoot: string, teamId: string): string[] {
     .sort();
 }
 
-function runHarness(fixture: Fixture, args: string[]): RunOutcome {
+function runHarness(fixture: Fixture, args: string[], extraEnv: Record<string, string> = {}): RunOutcome {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${fixture.binDir}${delimiter}${process.env.PATH ?? ""}`,
     HOME: fixture.home,
     QUIESCE_SECS: "0",
     STUB_INVOKED_MARKER: fixture.markerPath,
+    // Fixture paths for late-arrival stub writers (absolute; stub cwd is
+    // the fixture root, not the workspace).
+    LATE_AUDITED: fixture.auditedRoot,
+    LATE_WORKSPACE: fixture.workspace,
+    ...extraEnv,
   };
   delete env.AGY_MODEL;
   delete env.ANTIGRAVITY_MODEL;
@@ -183,10 +189,11 @@ function withRun(
   bodyLines: readonly string[],
   args: string[],
   body: (result: RunOutcome) => void,
+  extraEnv: Record<string, string> = {},
 ): void {
   const fixture = createFixture(bodyLines);
   try {
-    body(runHarness(fixture, args));
+    body(runHarness(fixture, args, extraEnv));
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -276,22 +283,34 @@ describe("trace-agy CodeRabbit PR #488 regressions (#17/#19/#20/#21)", () => {
   });
 
   test("PR #488 #21 workspace completeness scan includes 9.5MiB file under 10485760 bytes", () => {
+    // CR #488: deterministic copy failure instead of chmod-000. A privileged
+    // runner (root / CAP_DAC_OVERRIDE) can still read a 000 file, which
+    // turns this into a `binary` skip entry and fails the copy-missing
+    // assertion below — every permission-based unreadability trick has the
+    // same hole. Instead, make the bundle DESTINATION unwritable in a
+    // privilege-proof way: pre-create agent-traces/late-9.5m.bin as a
+    // directory (the bundle dir exists before the stub spawns). The scan
+    // reads the 9.5MiB text source fine, redact() then fails to open the
+    // directory for writing (IsADirectoryError for every uid, root
+    // included), no copy lands, and the final completeness pass records
+    // copy-missing. The source is real text (9.5MiB of 'a') so the binary
+    // screen passes it through to the copy attempt.
     const bodyLines = [
-      'truncate -s 9961472 "$PWD/late-9.5m.bin" && chmod 000 "$PWD/late-9.5m.bin"',
+      `head -c 9961472 /dev/zero | tr '\\0' 'a' > "$LATE_WORKSPACE/late-9.5m.bin"`,
+      // NOTE: glob the EXISTING agent-traces dirs (a trailing new component
+      // would make the whole pattern unmatchable and mkdir literal).
+      `for d in "$LATE_AUDITED"/.audit-traces/"${TEAM_ID}"/*/agent-traces; do mkdir -p "$d/late-9.5m.bin"; done`,
       `printf '${RESULT_LINE}\\n'`,
     ];
-    withRun(
-      bodyLines,
-      ["--model", LOCKED_MODEL, "--print=probe-9.5m"],
-      (result) => {
-        expect(result.status).toBe(0);
-        expect(result.spawned).toBe(true);
-        const skippedLines = result.skippedLog.split("\n");
-        expect(skippedLines).toContain("workspace/late-9.5m.bin\tcopy-missing");
-        expect(
-          existsSync(join(result.bundle, "agent-traces", "late-9.5m.bin")),
-        ).toBe(false);
-      },
-    );
+    withRun(bodyLines, ["--model", LOCKED_MODEL, "--print=probe-9.5m"], (result) => {
+      expect(result.status).toBe(0);
+      expect(result.spawned).toBe(true);
+      const skippedLines = result.skippedLog.split("\n");
+      expect(skippedLines).toContain("workspace/late-9.5m.bin\tcopy-missing");
+      // No copied payload landed: the bundle path is only the empty
+      // directory the stub pre-created to force the copy failure.
+      const bundleEntry = join(result.bundle, "agent-traces", "late-9.5m.bin");
+      expect(statSync(bundleEntry).isFile()).toBe(false);
+    });
   });
 });
