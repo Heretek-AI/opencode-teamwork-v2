@@ -11,14 +11,18 @@
 #     Set LEFTHOOK_STRICT=0 only as an explicit local opt-out.
 #   * Reality check on CI coverage (no anti-bypass step exists in this repo):
 #     ci.yml runs `bun run check` (typecheck + lint + unit tests) plus the
-#     packaging guard; hygiene runs reusable-workflow checks; the
-#     code-quality and dead-code-and-deps callers are ADVISORY
-#     (`blocking: false`), so their findings do not fail merges unless a
-#     repo variable ratchets them. Lefthook-only checks (gitleaks, typos,
-#     rumdl, agnix, actionlint, zizmor, shellcheck) have no
-#     equivalent step in this repo's workflows — skipping them locally via
-#     LEFTHOOK_STRICT=0 / AGNIX_BLOCKING=0 is not caught by any dedicated
-#     CI anti-bypass step.
+#     packaging guard; hygiene runs reusable-workflow checks
+#     (`audit_workflows: true`, `check_typos: true`): zizmor runs in the
+#     blocking high-severity `workflow-security` job, while typos runs in
+#     the advisory `source-typos` job (not blocking). The code-quality and
+#     dead-code-and-deps callers are ADVISORY (`blocking: false`), so their
+#     findings do not fail merges unless a repo variable ratchets them. The
+#     remaining Lefthook-only checks (gitleaks, rumdl, agnix, actionlint,
+#     shellcheck) have no equivalent step in this repo's workflows —
+#     skipping them locally via LEFTHOOK_STRICT=0 / AGNIX_BLOCKING=0 is
+#     not caught by any dedicated CI anti-bypass step. Locally, the
+#     workflow-audit job still runs actionlint and zizmor on staged
+#     workflow files.
 #   * An installed tool that fails always fails the job, except the checks explicitly
 #     documented below as advisory (fallow-health, fallow-dead-code and qlty-check on pre-push).
 #     Documented fail-closed exception (#282): qlty-check is a permanent no-op
@@ -35,13 +39,18 @@ pre-commit:
   jobs:
     - name: no-local-paths
       run: |
-        # Any /home/<user>/... or /Users/<user>/... path (username >=2 chars and
-        # not a <placeholder>), not only known subdirs like Projects/ or .local/
-        # (#277 hole: .local/bin previously passed; #420). Synthetic
-        # single-char fixtures such as /home/x/... stay allowed. Durable CI
-        # backstop: the LOCAL-PATHS leg in scripts/lint.mjs scans the shipped
-        # `files` set on every `bun run check` (#420).
-        PATTERN='file:///(home|Users|root)/|/(home|Users)/[A-Za-z0-9._][A-Za-z0-9._-]+/'
+        # Any /home/<user> or /Users/<user> path (username >=2 chars and not a
+        # <placeholder>), with or without a trailing slash, and not only known
+        # subdirs like Projects/ or .local/ (#277 hole: .local/bin previously
+        # passed; #420; bare username-rooted paths #514). The leading boundary
+        # rejects prose like relative/home/...; leading-dot usernames of >=2
+        # chars (e.g. /.alice) still match, while single-char fixtures and
+        # `/Users/...` ellipses (needs an alnum/underscore after the first
+        # dot) do not match. Synthetic single-char fixtures such as
+        # /home/x/... stay allowed.
+        # Durable CI backstop: the LOCAL-PATHS leg in scripts/lint.mjs scans
+        # the shipped `files` set on every `bun run check` (#420).
+        PATTERN='(^|[^A-Za-z0-9._/-])file:///(home|Users|root)/|(^|[^A-Za-z0-9._/-])/(home|Users)/([A-Za-z0-9_][A-Za-z0-9._-]+|\.[A-Za-z0-9_][A-Za-z0-9._-]*)'
         # Scan the git index (--cached), not the working tree, so the staged bytes are what
         # gets checked even when the file on disk has been edited again since staging.
         hits=$(git grep --cached -nIE "$PATTERN" -- {staged_files})

@@ -14,13 +14,9 @@
 /.github/workflows/ @BillyOutlast
 /.github/CODEOWNERS @BillyOutlast
 
-# Release guards and their self-tests: a weakened guard must not merge
+# Live release, build and lint guards: a weakened guard must not merge
 # unreviewed.
-/scripts/check-release-* @BillyOutlast
-/scripts/test-release-* @BillyOutlast
+/scripts/ @BillyOutlast
 
-# Privilege and trust boundaries in the plugin and verifier.
-/plugins/opencode-teamwork/auth.ts @BillyOutlast
-/plugins/opencode-teamwork/tools.ts @BillyOutlast
-/plugins/opencode-teamwork/url-guard.mjs @BillyOutlast
-/lib/verify.mjs @BillyOutlast
+# Privilege and trust boundaries in the shipped core, plugin and CLI source.
+/src/ @BillyOutlast
