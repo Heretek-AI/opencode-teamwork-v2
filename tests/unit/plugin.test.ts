@@ -5483,8 +5483,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
   });
 
-  test("agent sessionID reuse: multi-turn on one session, no create, cleanup removes it", async () => {
+  test("agent sessionID reuse: multi-turn on caller's own session, no create, cleanup keeps it alive", async () => {
     const captured = wfSetup();
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", agent: "coordinator" });
     captured.host.assistantForPrompt = (_sid, text) => {
       if (text.startsWith("TURN1")) return '{"v":1}';
       if (text.startsWith("TURN2")) return '{"v":2}';
@@ -5496,8 +5497,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
         steps: [
           {
             bindings: {
-              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
-              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_wfcaller" } } },
+              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_wfcaller" } } },
             },
           },
           { return: [{ $get: [{ $var: "a" }, "v"] }, { $get: [{ $var: "b" }, "v"] }] },
@@ -5509,7 +5510,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(hostCreateArgs(captured)).toHaveLength(0);
     const prompts = captured.host.calls.filter((call) => call.api === "session" && call.method === "prompt");
     expect(prompts).toHaveLength(2);
-    expect(captured.host.removedSessions.has("ses_fixedturn")).toBe(true);
+    expect(captured.host.removedSessions.has("ses_wfcaller")).toBe(false);
+    expect(captured.host.sessions.has("ses_wfcaller")).toBe(true);
   });
 
   test("parallel: results in item order; first failure interrupts the in-flight sibling", async () => {
@@ -5751,7 +5753,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
               limits: { max_agents: 1 },
               steps: [
                 { bindings: { a: { $agent: { prompt: "create-one", schema: { type: "object", required: ["n"] } } } } },
-                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_fixedturn" } } } } },
+                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_wfcaller" } } } } },
               ],
             },
           },
