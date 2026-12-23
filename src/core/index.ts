@@ -7658,13 +7658,18 @@ export function setWorkflowTier(
  * Set (or clear, with null/empty) the persisted run title in `run.json`
  * (#334 — agy's swarm title property, returned by status). The title is
  * queryable state, unlike a `[title]` board post. Validation: a set
- * title must be a non-empty string within the goal byte cap; clearing
- * deletes the key. The read-modify-write runs under the board lock via
- * {@link mutateRunRecord}; corrupt/missing runs propagate load errors.
+ * title must be a non-empty, control-character-free string within the
+ * goal byte cap (#613: C0/DEL would forge line-oriented status output);
+ * clearing deletes the key. The read-modify-write runs under the board
+ * lock via {@link mutateRunRecord}; corrupt/missing runs propagate load
+ * errors.
  */
 export function setRunTitle(runDir: string, title: string | null, options?: StoreOptions): string | null {
   if (title !== null && (typeof title !== "string" || title.trim() === "")) {
     fail("invalid_input", "run title must be a non-empty string (or null to clear)");
+  }
+  if (title !== null && hasControlChars(title)) {
+    fail("invalid_input", `run title must not contain control characters: ${boundedEcho(title)}`);
   }
   if (title !== null && byteLength(title) > MAX_GOAL_BYTES) {
     fail("invalid_input", `run title must be at most ${MAX_GOAL_BYTES} bytes`);
