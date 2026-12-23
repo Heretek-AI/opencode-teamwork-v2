@@ -439,7 +439,8 @@ function hexDigitValue(ch) {
 
 /**
  * Decode a JS `\uXXXX`/`\u{...}` escape starting at `at`, or undefined
- * when malformed. Bounded to at most 6 hex digits for the brace form.
+ * when malformed. The brace form ignores arbitrary leading zeros and
+ * caps the significant hex digits at 6 (codepoint <= 0x10FFFF).
  * @param {string} text
  * @param {number} at
  * @returns {{ ch: string, end: number } | undefined}
@@ -1510,6 +1511,82 @@ const NON_METHOD_PAREN_WORDS = new Set([
 ]);
 
 /**
+ * Scan a variable declarator's initializer starting just past `=` in masked
+ * text. Continues until the top-level declarator comma (returned so the
+ * caller can parse the next binding pattern), or until a declaration end:
+ * top-level `;`, newline (JS ASI), enclosing `)`/`}` (e.g. for-header),
+ * or end of input. Nested (), [], {} and masked string/template literals
+ * are skipped so their commas never look like declarator separators.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {{ kind: "comma" | "end", index: number }}
+ */
+function skipDeclaratorInitializer(masked, start) {
+  let i = skipWhitespace(masked, start);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  const limit = masked.length;
+  while (i < limit) {
+    const ch = masked[i] ?? "";
+    if (ch === "'" || ch === '"' || ch === "`") {
+      let j = i + 1;
+      while (j < limit && masked[j] !== ch) j += 1;
+      if (j >= limit) return { kind: "end", index: limit };
+      i = j + 1;
+      continue;
+    }
+    if (ch === "(") {
+      paren += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (paren === 0) return { kind: "end", index: i };
+      paren -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracket === 0) return { kind: "end", index: i };
+      bracket -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (brace === 0) return { kind: "end", index: i };
+      brace -= 1;
+      i += 1;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === ",") return { kind: "comma", index: i };
+      if (ch === ";" || ch === "\n" || ch === "\r") {
+        if (ch !== ";") {
+          // A leading comma on the next line continues the same declaration
+          // (`const a = 1\n, b = 2`); otherwise this is an ASI boundary.
+          const next = skipWhitespace(masked, i + 1);
+          if (masked[next] === ",") return { kind: "comma", index: next };
+        }
+        return { kind: "end", index: i };
+      }
+    }
+    i += 1;
+  }
+  return { kind: "end", index: limit };
+}
+
+/**
  * Count every lexical binding occurrence of each identifier in `masked`:
  * variable declarations, function/class declaration/expression names,
  * enum/namespace/module declarations, parameters of functions/arrows/
@@ -1528,7 +1605,8 @@ function collectBindingCounts(masked) {
     if (!isSimpleIdentifierWord(name) || name === "this") return;
     counts.set(name, (counts.get(name) ?? 0) + 1);
   };
-  // Variable declarations: first declarator pattern after const/let/var.
+  // Variable declarations: all top-level comma-separated declarator
+  // patterns after const/let/var (e.g. `const x = 1, h = ...;`).
   for (const kw of ["const", "let", "var"]) {
     let from = 0;
     for (;;) {
@@ -1536,9 +1614,51 @@ function collectBindingCounts(masked) {
       if (at === -1) break;
       from = at + kw.length;
       if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
-      const i = skipWhitespace(masked, at + kw.length);
-      if (!isIdStart(masked[i]) && masked[i] !== "{" && masked[i] !== "[" && !masked.startsWith("...", i)) continue;
-      parseBindingPattern(masked, i, add, 0);
+      let cursor = skipWhitespace(masked, at + kw.length);
+      for (let declarator = 0; declarator < 128; declarator += 1) {
+        if (
+          !isIdStart(masked[cursor]) &&
+          masked[cursor] !== "{" &&
+          masked[cursor] !== "[" &&
+          !masked.startsWith("...", cursor)
+        ) {
+          break;
+        }
+        const afterPattern = parseBindingPattern(masked, cursor, add, 0);
+        if (afterPattern <= cursor) break;
+        let next = skipWhitespace(masked, afterPattern);
+        if (masked[next] === "!" || masked[next] === "?") {
+          const afterModifier = skipWhitespace(masked, next + 1);
+          if (
+            masked[afterModifier] === ":" ||
+            masked[afterModifier] === "=" ||
+            masked[afterModifier] === "," ||
+            masked[afterModifier] === ";" ||
+            masked[afterModifier] === ")"
+          ) {
+            next = afterModifier;
+          }
+        }
+        if (masked[next] === ":") {
+          const typeEnd = skipTypeAt(masked, next + 1);
+          if (typeEnd === -1) break;
+          next = skipWhitespace(masked, typeEnd);
+        }
+        if (startsWithWord(masked, next, "of") || startsWithWord(masked, next, "in")) break;
+        if (masked[next] === "=" && masked[next + 1] !== ">" && masked[next + 1] !== "=") {
+          const sep = skipDeclaratorInitializer(masked, next + 1);
+          if (sep.kind === "comma") {
+            cursor = skipWhitespace(masked, sep.index + 1);
+            continue;
+          }
+          break;
+        }
+        if (masked[next] === ",") {
+          cursor = skipWhitespace(masked, next + 1);
+          continue;
+        }
+        break;
+      }
     }
   }
   // Function declarations/expressions: name binding and parameters.
