@@ -7934,6 +7934,162 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
 }
 
 /**
+ * Exact UTF-8 byte length of `JSON.stringify(text)` without materializing
+ * the escaped string. Mirrors well-formed `JSON.stringify` escaping:
+ * short escapes are 2 bytes, other C0 controls and lone surrogates become
+ * 6-byte `\uXXXX`, a surrogate pair is emitted raw as 4 UTF-8 bytes, and
+ * any other code unit is raw UTF-8 (1–3 bytes).
+ */
+function jsonStringByteLength(text: string): number {
+  let bytes = 2;
+  for (let index = 0; index < text.length; index += 1) {
+    const codeUnit = text.charCodeAt(index);
+    if (
+      codeUnit === 0x22 ||
+      codeUnit === 0x5c ||
+      codeUnit === 0x08 ||
+      codeUnit === 0x09 ||
+      codeUnit === 0x0a ||
+      codeUnit === 0x0c ||
+      codeUnit === 0x0d
+    ) {
+      bytes += 2;
+    } else if (codeUnit < 0x20) {
+      bytes += 6;
+    } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : -1;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      bytes += 6;
+    } else if (codeUnit < 0x80) {
+      bytes += 1;
+    } else if (codeUnit < 0x800) {
+      bytes += 2;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Exact byte length of the serialization {@link serializeJsonWithinLimit}
+ * would measure, computed formulaically with an iterative walk (#654):
+ * compact overhead per entry/element, or — for the pretty form — each
+ * newline + 2-space indent level per entry/element plus the closing
+ * newline + indent, and the trailing newline. No serialized string is
+ * materialized, so a deeply nested input cannot amplify into an
+ * O(depth²) pretty string before the size gate refuses it; work stays
+ * proportional to the input the caller already built. Strictness mirrors
+ * {@link assertJsonValue} (the walk re-reads properties, so a value that
+ * changed between the two walks still fails closed coded, never raw),
+ * and any raw throw is converted to the artifact's RunError code.
+ */
+function exactSerializedByteLength(
+  value: unknown,
+  code: RunErrorCode,
+  what: string,
+  pretty: boolean,
+): number {
+  const notSerializable = (detail: string): never =>
+    fail(code, `${what} is not JSON-serializable: ${detail}`);
+  try {
+    let total = pretty ? 1 : 0;
+    const ancestors = new Set<object>();
+    type SizeFrame =
+      | { kind: "enter"; value: unknown; depth: number }
+      | { kind: "exit"; value: object };
+    const stack: SizeFrame[] = [{ kind: "enter", value, depth: 0 }];
+    while (stack.length > 0) {
+      const frame = stack.pop() as SizeFrame;
+      if (frame.kind === "exit") {
+        ancestors.delete(frame.value);
+        continue;
+      }
+      const current = frame.value;
+      const depth = frame.depth;
+      if (current === null) {
+        total += 4;
+        continue;
+      }
+      if (typeof current === "string") {
+        total += jsonStringByteLength(current);
+        continue;
+      }
+      if (typeof current === "boolean") {
+        total += current ? 4 : 5;
+        continue;
+      }
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable("non-finite number");
+        total += JSON.stringify(current).length;
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(`unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable("cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable("symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable("array with non-index properties");
+          }
+        }
+        const count = current.length;
+        if (count === 0) {
+          total += 2;
+          continue;
+        }
+        total += pretty
+          ? 2 + (1 + 2 * depth) + count * (1 + 2 * (depth + 1)) + (count - 1)
+          : 2 + (count - 1);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = count - 1; index >= 0; index -= 1) {
+          stack.push({ kind: "enter", value: current[index], depth: depth + 1 });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        const keys = Object.keys(obj);
+        const count = keys.length;
+        if (count === 0) {
+          total += 2;
+          continue;
+        }
+        // Pretty per entry: newline + indent(depth+1) + key + ": " ;
+        // compact per entry: key + ":".
+        total += pretty
+          ? 2 + (1 + 2 * depth) + (count - 1) + count * (1 + 2 * (depth + 1) + 2)
+          : 2 + (count - 1) + count;
+        for (const key of keys) total += jsonStringByteLength(key);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = count - 1; index >= 0; index -= 1) {
+          stack.push({
+            kind: "enter",
+            value: (obj as Record<string, unknown>)[keys[index] as string],
+            depth: depth + 1,
+          });
+        }
+      }
+    }
+    return total;
+  } catch (error) {
+    if (isRunError(error)) throw error;
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+}
+
+/**
  * Serialize an artifact input under its byte cap (#153/#162). Runs the strict
  * JSON-value check BEFORE any property reads in the shape validators, so
  * non-object, BigInt, circular, and getter-throwing inputs fail closed with
@@ -7941,7 +8097,10 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
  * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
  * inclusive {@link MAX_PLAN_BYTES} maximum. `pretty` measures the WRITTEN
  * (2-space + trailing newline) serialization so validator acceptance
- * predicts write acceptance (#423).
+ * predicts write acceptance (#423). The exact byte length is computed
+ * BEFORE any stringify (#654) and over-cap inputs refuse with the same
+ * message as before, so a pretty string is only ever materialized when
+ * the exact length is already within the cap.
  */
 function serializeJsonWithinLimit(
   value: unknown,
@@ -7952,6 +8111,15 @@ function serializeJsonWithinLimit(
   pretty = false,
 ): void {
   assertJsonValue(value, code, what);
+  const exactBytes = exactSerializedByteLength(value, code, what, pretty);
+  if (exclusiveMax ? exactBytes >= maxBytes : exactBytes > maxBytes) {
+    fail(
+      code,
+      exclusiveMax
+        ? `${what} must be <64KB (written ${exactBytes} bytes)`
+        : `${what} must be at most ${maxBytes} bytes (serialized ${exactBytes} bytes)`,
+    );
+  }
   let serialized: string | undefined;
   try {
     serialized = pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
