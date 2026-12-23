@@ -10,13 +10,18 @@ import plugin from "../../src/plugin/index.ts";
  * in `runtime.test.ts` (installed `opencode` binary, bundled plugin) —
  * do not count this scaffold toward host e2e coverage (#223).
  *
- * #416 retarget: this scaffold asserts HOST-VISIBLE behavior only — the
+ * #416/#647 retarget: this scaffold asserts HOST-VISIBLE behavior only — the
  * tool inventory as a SET with teamwork namespace + codemode:false options,
- * the namespace declaration, ping execution, and the deny EFFECT of the
- * registered permission/before handlers when invoked. It no longer treats
- * registration ORDER or mere handler presence (internal cleanup.hooks
- * shape) as the contract; a legitimate reorder stays green, a dropped or
- * renamed tool or a non-denying handler fails.
+ * the namespace declaration, ping execution, hook registration on the real
+ * host registrar shapes under the canonical SHORT names
+ * (`permission.hook("evaluate")`, `tool.hook("execute.before")`), and the
+ * permission.evaluate deny EFFECT when invoked. It no longer treats
+ * registration ORDER or the internal cleanup.hooks test seam as the
+ * contract; a legitimate reorder stays green, a dropped or renamed tool or
+ * hook registration, or a non-denying permission handler fails.
+ * tool.execute.before is asserted registered/callable only: the host discards
+ * effect/denied there (GROUND_TRUTH §9), so its deny is not claimed as
+ * enforcement here.
  */
 describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () => {
   test("plugin loads with id/setup and core VERSION is present", () => {
@@ -26,13 +31,21 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(VERSION.length).toBeGreaterThan(0);
   });
 
-  test("setup registers all 19 tools (set + namespace/codemode), ping executes, handlers deny (#416)", async () => {
+  test("setup registers all 19 tools (set + namespace/codemode), ping executes, hooks register + permission denies (#416/#647)", async () => {
     const tools: Array<{
       name: string;
       options?: { namespace?: unknown; codemode?: unknown };
       execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
     }> = [];
     const namespaceCalls: Array<{ name?: unknown; description?: unknown }> = [];
+    type HookHandler = (event: Record<string, unknown>) => void;
+    // #647: mirror the real host ToolDomain/permission registrar shapes:
+    // `permission.hook("evaluate", handler)` and
+    // `tool.hook("execute.before", handler)`; there is no `tool.execute`.
+    const permissionHookNames: string[] = [];
+    const permissionHandlers: HookHandler[] = [];
+    const toolHookNames: string[] = [];
+    const toolHandlers: HookHandler[] = [];
     const ctx = {
       location: { directory: import.meta.dir },
       tool: {
@@ -41,11 +54,19 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
             namespace: (ns: never) => namespaceCalls.push(ns as never),
             add: (tool: never) => tools.push(tool as never),
           }),
-        execute: { before: () => {} },
+        hook: (name: string, handler: HookHandler) => {
+          toolHookNames.push(name);
+          toolHandlers.push(handler);
+        },
       },
-      permission: { hook: () => {} },
+      permission: {
+        hook: (name: string, handler: HookHandler) => {
+          permissionHookNames.push(name);
+          permissionHandlers.push(handler);
+        },
+      },
     };
-    const cleanup = plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
 
     expect(namespaceCalls).toEqual([{ name: "teamwork", description: expect.any(String) }]);
     const registeredNames = tools.map((tool) => tool.name);
@@ -83,13 +104,19 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
       content: [{ type: "text", text: "pong:scaffold" }],
     });
 
-    // Handler BEHAVIOR, not presence (#416): invoke the registered hooks
-    // from cleanup.hooks and assert their deny/allow effects.
-    type HookHandler = (event: Record<string, unknown>) => void;
-    const permission = cleanup.hooks["permission.evaluate"] as HookHandler | undefined;
-    const before = cleanup.hooks["tool.execute.before"] as HookHandler | undefined;
-    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+    // #647: host-visible hook registration happens under the canonical SHORT
+    // names on the real host registrar shapes (never the long aliases).
+    expect(permissionHookNames).toEqual(["evaluate"]);
+    expect(toolHookNames).toEqual(["execute.before"]);
+    expect(permissionHookNames).not.toContain("permission.evaluate");
+    expect(toolHookNames).not.toContain("tool.execute.before");
+    const permission = permissionHandlers[0];
+    const before = toolHandlers[0];
+    if (!permission || !before) throw new Error("expected registered permission.evaluate and tool.execute.before handlers");
 
+    // permission.evaluate is the host-enforced surface on v2.6.6 (GROUND_TRUTH
+    // §9): invoking the registered handler denies narrator shell and allows
+    // worker shell.
     const narratorShell: Record<string, unknown> = { agent: "narrator", action: "shell", effect: "allow" };
     permission(narratorShell);
     expect(narratorShell["effect"]).toBe("deny");
@@ -98,8 +125,13 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     permission(workerShell);
     expect(workerShell["effect"]).toBe("allow");
 
-    const gatedWrite: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
-    before(gatedWrite);
-    expect(gatedWrite["effect"]).toBe("deny");
+    // tool.execute.before: assert only host-visible registration (callable, no
+    // throw). The host discards `effect`/`denied` on tool.execute.before
+    // (GROUND_TRUTH §9 / src/plugin/index.ts comment above registerHooks);
+    // tool-body gates are the enforcement surface, so the handler's internal
+    // deny effect is NOT asserted as host enforcement here.
+    expect(() => {
+      before({ tool: "teamwork_view_write", agent: "alice", effect: "allow" });
+    }).not.toThrow();
   });
 });

@@ -2338,6 +2338,54 @@ describe("P2 #350: CLI lifecycle parity (kill exit codes, post/wake/add)", () =>
     }
   });
 
+  test("#642: add --role/--workspace/--model forward into the stored member record", async () => {
+    const { xdg, env, handle } = realHandle("cli350-add-flags");
+    try {
+      const added = captureIO({ env, projectDir: xdg });
+      expect(
+        await main(
+          [
+            "add",
+            handle.runId,
+            "beta",
+            "--role",
+            "monitor",
+            "--workspace",
+            "share",
+            "--model",
+            "prov/model#high",
+          ],
+          added.io,
+        ),
+      ).toBe(4);
+      expect(added.out[0]).toContain("added-unbound beta");
+      const member = getMember(handle.runDir, "beta", { xdgDataHome: xdg });
+      expect(member.role).toBe("monitor");
+      expect(member.workspace).toEqual({ mode: "share" });
+      expect(member.model).toEqual({ providerID: "prov", id: "model", variant: "high" });
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("#642: wake --text forwards the exact custom doorbell text to the board", async () => {
+    const { xdg, env, handle } = realHandle("cli350-wake-text");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const wake = captureIO({ env, projectDir: xdg });
+      expect(await main(["wake", handle.runId, "alpha", "--text", "custom doorbell text"], wake.io)).toBe(0);
+      expect(wake.out).toEqual(["#1 coordinator: custom doorbell text"]);
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out).toEqual(["#1 coordinator: custom doorbell text"]);
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => m.text)).toEqual([
+        "custom doorbell text",
+      ]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
   test("post/wake/add usage errors exit 2", async () => {
     const { xdg, env, handle } = realHandle("cli350-usage");
     try {

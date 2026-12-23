@@ -272,6 +272,9 @@ function fakeContext(options?: {
   const host = options?.hostControl ?? newHostControl();
   const ctx: PluginContext = {
     location: { directory: options?.projectDir ?? projectDir },
+    // #647: mirror the real host ToolDomain shape: hooks register through
+    // `tool.hook("execute.before", handler)`; the host has no `tool.execute`
+    // property (that fallback shape is covered by isolated tests only).
     tool: {
       transform: (fn) => {
         const editor = {
@@ -284,8 +287,9 @@ function fakeContext(options?: {
           fn(editor);
         }
       },
-      execute: {
-        before: (handler: HookHandler) => beforeHandlers.push(handler),
+      hook: (name: string, handler: HookHandler) => {
+        if (name !== "execute.before") throw new Error(`unexpected tool hook name: ${name}`);
+        beforeHandlers.push(handler);
       },
     },
     permission: {
