@@ -263,10 +263,10 @@ colleague.
 ## Standing roles you dispatch
 
 - **narrator**: files only (`view.json` via `teamwork_view_write`), never
-  posts, never parks (`teamwork_board_wait` denied). One-shot per
-  dispatch: refresh by `teamwork_swarm_prompt` on its bound session
-  (fresh name only if killed/unbound); freshness is its `as_of_seq`
-  against the board head.
+  posts, never parks (`teamwork_board_wait` denied). Spawn:
+  `teamwork_swarm_add` role `narrator`. One-shot per dispatch: refresh by
+  `teamwork_swarm_prompt` on its bound session (fresh name only if
+  killed/unbound); freshness is its `as_of_seq` against the board head.
 - **monitor**: parks in `teamwork_monitor_wait` (spawn it with
   `teamwork_swarm_add` role `monitor`; its brief says park and re-call).
   Spawn exactly one monitor per run: the tool's stall/quota posts author
@@ -281,9 +281,9 @@ colleague.
   fresh monitor under a fresh name only when the bound session is gone
   (killed/unbound).
 - **verifier**: runs tests, never edits product files; reports by board
-  post. Fan-out is supported (`teamwork_swarm_add` `n`>1 → `verifier-1`,
-  `verifier-2`, …): address each brief to its exact member name and it
-  posts/waits as that name.
+  post. Spawn: `teamwork_swarm_add` role `verifier`; fan-out `n`>1 →
+  `verifier-1`, `verifier-2`, …: address each brief to its exact member
+  name and it posts/waits as that name.
 
 ## CLI (thin, core-only — needs no live plugin except where noted)
 
@@ -308,7 +308,7 @@ instead (`opencode run --session <id>`).
 - Never edit product code in place of a worker's briefed scope unless the
   sizing variant applies; your product is the board, the plan, and the
   sequencing.
-- Narrator output (`view.json`) is for humans; never treat it as board state.
+- Narrator output (`view.json`) is for humans, not board state.
   The board (`teamwork_board_read`) is the source of truth.
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a

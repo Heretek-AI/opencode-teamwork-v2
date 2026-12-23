@@ -161,7 +161,6 @@ import {
   getMember,
   isValidRunId,
   listMembers,
-  listRuns,
   listRunsDetailed,
   loadMembers,
   loadRun,
@@ -1517,12 +1516,32 @@ function callerBoundMember(runDir: string, callCtx: unknown): MemberRecord | nul
 
 /**
  * Cross-process bound-member lookup (#325): scan every run registry
- * under `projectDir` for a member bound to `sessionID`. A corrupt
- * registry throws (callers decide: hooks fail closed, tool-body gates
- * propagate to the surrounding guard as ERROR content).
+ * under `projectDir` for a member bound to `sessionID`. Corrupt/missing
+ * `run.json` entries are not dropped silently: their registries are
+ * scanned directly, and a corrupt entry holding this binding (or whose
+ * registry cannot be scanned) fails closed with an Error naming the
+ * corrupt run (#596). A clean corrupt-entry miss continues to the valid
+ * runs; valid-run scan failures propagate. Callers decide: hooks fail
+ * closed, tool-body gates propagate to the surrounding guard as ERROR.
  */
 function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecord | null {
-  for (const run of listRuns(projectDir)) {
+  const listing = listRunsDetailed(projectDir);
+  for (const corrupt of listing.corrupt) {
+    let found: MemberRecord | null = null;
+    try {
+      found = memberBySession(corrupt.runDir, sessionID);
+    } catch (error) {
+      throw new Error(
+        `bound-member registry scan failed closed: corrupt run ${corrupt.runId} (${corrupt.code}): ${detailText(error)}`,
+      );
+    }
+    if (found !== null) {
+      throw new Error(
+        `bound-member registry scan failed closed: corrupt run ${corrupt.runId} (${corrupt.code}) contains bound session ${boundedEcho(sessionID)}`,
+      );
+    }
+  }
+  for (const run of listing.runs) {
     const found = memberBySession(run.runDir, sessionID);
     if (found !== null) return found;
   }
@@ -1726,21 +1745,57 @@ function optionalChannelFilter(input: Record<string, unknown>): string | undefin
   return name;
 }
 
-/** Fan-out count: `tasks`/`n` integer aliases in [1, 16]; both present must agree. */
-function parseFanoutCount(input: Record<string, unknown>): number {
+interface FanoutPlan {
+  count: number;
+  /** Per-worker task slices for string-array `tasks` (sharded group); null for integer `tasks`/`n`. */
+  slices: string[] | null;
+}
+
+/**
+ * Fan-out plan: integer `tasks`/`n` aliases in [1, 16] (both present must
+ * agree), or `tasks` as a 1..16 string-array of per-worker brief slices
+ * (#632; `n`, when both given, must equal the slice count).
+ */
+function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   let count = 1;
   let seen = false;
-  for (const field of ["tasks", "n"]) {
-    const value = input[field];
-    if (value === undefined) continue;
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 16) {
-      throw new InputError(`${field} must be an integer between 1 and 16: ${boundedEcho(value)}`);
+  let slices: string[] | null = null;
+  const rawTasks = input["tasks"];
+  if (rawTasks !== undefined) {
+    if (Array.isArray(rawTasks)) {
+      if (rawTasks.length < 1 || rawTasks.length > 16) {
+        throw new InputError(`tasks must contain between 1 and 16 slices (got ${rawTasks.length})`);
+      }
+      const parsed: string[] = [];
+      for (const entry of rawTasks) {
+        if (typeof entry !== "string" || entry.trim() === "") {
+          throw new InputError(`tasks slices must be non-empty strings: ${boundedEcho(entry)}`);
+        }
+        parsed.push(entry);
+      }
+      slices = parsed;
+      count = parsed.length;
+      seen = true;
+    } else {
+      if (typeof rawTasks !== "number" || !Number.isInteger(rawTasks) || rawTasks < 1 || rawTasks > 16) {
+        throw new InputError(
+          `tasks must be an integer between 1 and 16 or an array of 1..16 non-empty strings: ${boundedEcho(rawTasks)}`,
+        );
+      }
+      count = rawTasks;
+      seen = true;
     }
-    if (seen && value !== count) throw new InputError("tasks and n must agree when both are given");
-    count = value;
+  }
+  const rawN = input["n"];
+  if (rawN !== undefined) {
+    if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
+      throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
+    }
+    if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
+    count = rawN;
     seen = true;
   }
-  return count;
+  return { count, slices };
 }
 
 const ROLE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
@@ -1806,6 +1861,123 @@ function createdSessionID(raw: unknown): string | null {
   if (!isRecord(raw)) return null;
   const id = safeGet(raw, "id") ?? safeGet(raw, "sessionID");
   return typeof id === "string" && id.trim() !== "" ? id : null;
+}
+
+/** Fetch and cap a fork source's context tail into the prompt prefix (zero side effects on failure). */
+async function fetchForkPrefix(sourceSessionID: string | null, ctx: unknown): Promise<string> {
+  if (sourceSessionID === null || sourceSessionID.trim() === "") {
+    throw new InputError("swarm_add fork source unresolvable: no sessionID given and no caller/fork session available");
+  }
+  const contextFn = requireHostSessionFn(ctx, "context");
+  let rawContext: unknown;
+  try {
+    rawContext = await contextFn({ sessionID: sourceSessionID });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add fork source unresolvable (session ${boundedEcho(sourceSessionID)}): ${detailText(error)}`,
+    );
+  }
+  const tail = forkContextTail(rawContext);
+  if (tail.trim() === "") {
+    throw new InputError(`swarm_add fork source produced no context text (session ${boundedEcho(sourceSessionID)})`);
+  }
+  return `--- forked context (session ${boundedEcho(sourceSessionID)}) ---\n${tail}\n--- end forked context ---\n\n`;
+}
+
+/**
+ * Resolve `swarm_add` fork input (#428 object form, #632 roster-string form)
+ * to its prompt prefix BEFORE any member/workspace/session creation.
+ */
+async function resolveForkPrefix(
+  forkRaw: unknown,
+  runDir: string,
+  callCtx: unknown,
+  ctx: unknown,
+): Promise<string> {
+  if (typeof forkRaw === "string") {
+    const rosterName = forkRaw.trim();
+    if (rosterName === "") {
+      throw new InputError("swarm_add fork roster name is empty: pass coordinator or an existing bound member name");
+    }
+    if (rosterName === "coordinator") {
+      return await fetchForkPrefix(callSessionID(callCtx), ctx);
+    }
+    let sourceMember: MemberRecord | null = null;
+    try {
+      sourceMember = getMember(runDir, rosterName);
+    } catch (error) {
+      throw new InputError(
+        `swarm_add fork source member unresolvable: ${boundedEcho(rosterName)}: ${detailText(error)}`,
+      );
+    }
+    if (sourceMember.sessionID === null) {
+      throw new InputError(
+        `swarm_add fork source member unresolvable (member is unbound): ${boundedEcho(rosterName)}`,
+      );
+    }
+    return await fetchForkPrefix(sourceMember.sessionID, ctx);
+  }
+  if (!isRecord(forkRaw)) {
+    throw new InputError(
+      `fork must be a roster name string or an object {fromMember?, sessionID?}: ${boundedEcho(forkRaw)}`,
+    );
+  }
+  const fork = forkRaw;
+  assertAllowedKeys(fork, ["fromMember", "sessionID"]);
+  const fromMember = optionalString(fork, "fromMember");
+  const forkSessionID = optionalString(fork, "sessionID");
+  // #428: fallback to the caller is for OMITTED fields only. A
+  // present-but-empty/blank field is invalid input (schema
+  // minLength 1) and must fail loudly — never silently fork a
+  // different (the caller's) session than the caller named.
+  if (forkSessionID !== undefined && forkSessionID.trim() === "") {
+    throw new InputError(
+      "swarm_add fork sessionID is present but empty: omit sessionID to fall back, or pass a non-empty session id",
+    );
+  }
+  if (fromMember !== undefined && fromMember.trim() === "") {
+    throw new InputError(
+      "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
+    );
+  }
+  let sourceSessionID: string | null = null;
+  if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
+    // #377: an explicit fork source session must be the caller's
+    // own session or a session bound to a member of this run —
+    // never an arbitrary foreign session whose context tail would
+    // be copied into a member the caller controls.
+    const callerSessionID = callSessionID(callCtx);
+    let boundSource: MemberRecord | null = null;
+    if (forkSessionID !== callerSessionID) {
+      try {
+        boundSource = memberBySession(runDir, forkSessionID);
+      } catch (error) {
+        throw new InputError(
+          `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
+        );
+      }
+      if (boundSource === null) {
+        throw new InputError(
+          `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
+        );
+      }
+    }
+    sourceSessionID = forkSessionID;
+  } else if (fromMember !== undefined && fromMember.trim() !== "") {
+    let sourceMember: MemberRecord | null = null;
+    try {
+      sourceMember = getMember(runDir, fromMember);
+    } catch (error) {
+      throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
+    }
+    sourceSessionID = sourceMember.sessionID;
+    if (sourceSessionID === null) {
+      throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
+    }
+  } else {
+    sourceSessionID = callSessionID(callCtx);
+  }
+  return await fetchForkPrefix(sourceSessionID, ctx);
 }
 
 /** Time-set test for host `time.busy/idle` (timestamp number or boolean when present). */
@@ -5075,7 +5247,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "swarm_add",
     description:
-      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused. fork{fromMember|sessionID} prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or, when model is omitted, the caller/coordinator session's model, else ctx.model.default()) and is passed to session.create + the registry declaration. When model is omitted entirely the member inherits the caller/coordinator session's model at add-time (#330, via session.get/context; host default only when unresolvable). Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq,model?}]} where createdSeq is the brief post seq and model is the resolved model when one was determined.",
+      "Create swarm member(s) and their host sessions (Tier 3D1, §3.4): coordinator caller only (#377, tool-body gate — bound members, swarm-role agents, and any other identity are refused). Registers the member, creates its workspace, opens a bound session (declared binding), posts the `@name <brief>` board brief as coordinator, then prompts the session with the brief. Fan out with tasks/n (integer 1..16): names become name-1..name-n. A string-array tasks (1..16 slices) shards as name-1..name-L always, appending `\\n\\n<slice>` to each worker's brief; when both tasks and n are given they must agree. An existing unbound member resumes (retry after a workspace/session.create failure), and an identical retry of a partially failed fan-out resumes already-bound members in place (`resumed:true`, no duplicate brief/session) so the retry reaches the failed member (#388); a bound member under a different brief is still refused, while a bound member whose brief post never landed is recovered by posting the brief and prompting its session (#594). fork accepts a roster string naming `coordinator` (the caller session) or an existing bound member of this run, or {fromMember|sessionID}, and prepends the source session's recent context (last 20 messages) to the prompt. Optional effort (Tier 3E-A, #235) resolves to a model variant verified against the live ctx.model.list() roster for the explicit model (or, when model is omitted, the caller/coordinator session's model, else ctx.model.default()) and is passed to session.create + the registry declaration. When model is omitted entirely the member inherits the caller/coordinator session's model at add-time (#330, via session.get/context; host default only when unresolvable). Returns JSON {members:[{name,sessionID,workspace,workspaceMode,createdSeq,model?}]} where createdSeq is the brief post seq and model is the resolved model when one was determined.",
     input: {
       type: "object",
       properties: {
@@ -5090,16 +5262,35 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
         channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
-        tasks: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
+        tasks: {
+          description:
+            "Fan-out: integer count 1..16 (names name-1..name-n only when above 1), or a string array of 1..16 per-worker task slices (names name-1..name-L always; each shard brief gets a blank line plus its slice). When both tasks and n are given they must agree.",
+          anyOf: [
+            { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of n)." },
+            {
+              type: "array",
+              minItems: 1,
+              maxItems: 16,
+              items: { type: "string", minLength: 1 },
+              description: "Per-worker task slices; each shard brief appends a blank line plus its slice.",
+            },
+          ],
+        },
         n: { type: "integer", minimum: 1, maximum: 16, description: "Fan-out count (alias of tasks)." },
         fork: {
-          type: "object",
-          description: "Optional fork source {fromMember?, sessionID?}; omitted fields fall back to the caller in that order (fromMember member, else caller session). A present-but-empty field is an error, never a fallback (#428).",
-          properties: {
-            fromMember: memberSchema("Fork source member name."),
-            sessionID: { type: "string", minLength: 1, description: "Fork source host session id." },
-          },
-          additionalProperties: false,
+          description:
+            "Optional fork source: a roster string (`coordinator` = the caller session, or an existing bound member name of this run), or an object {fromMember?, sessionID?} whose omitted fields fall back to the caller in that order (fromMember member, else caller session). A present-but-empty field is an error, never a fallback (#428).",
+          anyOf: [
+            { type: "string", minLength: 1, description: "Roster name: `coordinator` (caller session) or an existing bound member of this run." },
+            {
+              type: "object",
+              properties: {
+                fromMember: memberSchema("Fork source member name."),
+                sessionID: { type: "string", minLength: 1, description: "Fork source host session id." },
+              },
+              additionalProperties: false,
+            },
+          ],
         },
       },
       required: ["runId", "name", "brief"],
@@ -5160,14 +5351,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #337 quota gate: caller-supplied remaining allowance only,
         // refused BEFORE fork resolution or any member/session creation.
         assertQuotaGate(optionalQuotaGate(record), "swarm_add");
-        const count = parseFanoutCount(record);
-        const memberNames: string[] = [];
-        for (let i = 1; i <= count; i += 1) {
-          const memberName = count > 1 ? `${baseName}-${i}` : baseName;
+        const fanout = parseFanoutPlan(record);
+        const memberPlans: Array<{ name: string; brief: string }> = [];
+        for (let i = 1; i <= fanout.count; i += 1) {
+          const slice = fanout.slices === null ? null : (fanout.slices[i - 1] ?? "");
+          // #632: a string-array tasks call is a sharded group — always
+          // suffixed name-1..name-L, each worker brief gets a blank line
+          // plus its slice. Integer tasks/n keeps the count>1 suffix rule.
+          const memberName = slice !== null || fanout.count > 1 ? `${baseName}-${i}` : baseName;
           if (!MEMBER_PATTERN.test(memberName)) {
             throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
           }
-          memberNames.push(memberName);
+          const memberBrief = slice === null ? brief : `${brief}\n\n${slice}`;
+          memberPlans.push({ name: memberName, brief: memberBrief });
         }
         // #400: the brief lands as a board post `@<member> <brief>` whose
         // UTF-8 byte length core caps at MAX_BOARD_TEXT_BYTES. Validate
@@ -5176,11 +5372,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // the board-append step, after the member/workspace/session were
         // already created and bound, burning the name with an unprompted
         // live session.
-        for (const memberName of memberNames) {
-          const briefPostBytes = new TextEncoder().encode(`@${memberName} ${brief}`).length;
+        for (const plan of memberPlans) {
+          const briefPostBytes = new TextEncoder().encode(`@${plan.name} ${plan.brief}`).length;
           if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
             throw new InputError(
-              `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
+              `brief for member ${plan.name} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
             );
           }
         }
@@ -5189,78 +5385,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // source fails with zero side effects.
         let forkPrefix = "";
         if (record["fork"] !== undefined) {
-          const fork = requireObjectField(record, "fork");
-          assertAllowedKeys(fork, ["fromMember", "sessionID"]);
-          const fromMember = optionalString(fork, "fromMember");
-          const forkSessionID = optionalString(fork, "sessionID");
-          // #428: fallback to the caller is for OMITTED fields only. A
-          // present-but-empty/blank field is invalid input (schema
-          // minLength 1) and must fail loudly — never silently fork a
-          // different (the caller's) session than the caller named.
-          if (forkSessionID !== undefined && forkSessionID.trim() === "") {
-            throw new InputError(
-              "swarm_add fork sessionID is present but empty: omit sessionID to fall back, or pass a non-empty session id",
-            );
-          }
-          if (fromMember !== undefined && fromMember.trim() === "") {
-            throw new InputError(
-              "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
-            );
-          }
-          let sourceSessionID: string | null = null;
-          if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
-            // #377: an explicit fork source session must be the caller's
-            // own session or a session bound to a member of this run —
-            // never an arbitrary foreign session whose context tail would
-            // be copied into a member the caller controls.
-            const callerSessionID = callSessionID(callCtx);
-            let boundSource: MemberRecord | null = null;
-            if (forkSessionID !== callerSessionID) {
-              try {
-                boundSource = memberBySession(runDir, forkSessionID);
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
-                );
-              }
-              if (boundSource === null) {
-                throw new InputError(
-                  `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
-                );
-              }
-            }
-            sourceSessionID = forkSessionID;
-          } else if (fromMember !== undefined && fromMember.trim() !== "") {
-            let sourceMember: MemberRecord | null = null;
-            try {
-              sourceMember = getMember(runDir, fromMember);
-            } catch (error) {
-              throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
-            }
-            sourceSessionID = sourceMember.sessionID;
-            if (sourceSessionID === null) {
-              throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
-            }
-          } else {
-            sourceSessionID = callSessionID(callCtx);
-          }
-          if (sourceSessionID === null || sourceSessionID.trim() === "") {
-            throw new InputError("swarm_add fork source unresolvable: no sessionID given and no caller/fork session available");
-          }
-          const contextFn = requireHostSessionFn(ctx, "context");
-          let rawContext: unknown;
-          try {
-            rawContext = await contextFn({ sessionID: sourceSessionID });
-          } catch (error) {
-            throw new InputError(
-              `swarm_add fork source unresolvable (session ${boundedEcho(sourceSessionID)}): ${detailText(error)}`,
-            );
-          }
-          const tail = forkContextTail(rawContext);
-          if (tail.trim() === "") {
-            throw new InputError(`swarm_add fork source produced no context text (session ${boundedEcho(sourceSessionID)})`);
-          }
-          forkPrefix = `--- forked context (session ${boundedEcho(sourceSessionID)}) ---\n${tail}\n--- end forked context ---\n\n`;
+          forkPrefix = await resolveForkPrefix(record["fork"], runDir, callCtx, ctx);
         }
         // Preflight the session functions before any member is created:
         // absence fails clean, while a mid-sequence create *failure*
@@ -5295,7 +5420,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const projectDir = resolveCwd(ctx);
         const activeWorkflow = currentWorkflowRecord();
         const membersOut: Array<Record<string, unknown>> = [];
-        for (const memberName of memberNames) {
+        for (const plan of memberPlans) {
+          const memberName = plan.name;
+          const memberBrief = plan.brief;
           const existing = registryMember(runDir, memberName);
           if (existing !== null && existing.state === "killed") {
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
@@ -5311,13 +5438,36 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // failure, prior process) are re-prompted once with the same
             // brief metadata. A different brief still refuses, preserving
             // the kill-before-replacement guard.
-            const briefPost = readBoard(runDir, 0).find(
-              (m) => m.from === "coordinator" && m.text === `@${memberName} ${brief}`,
+            const board = readBoard(runDir, 0);
+            let briefPost = board.find(
+              (m) => m.from === "coordinator" && m.text === `@${memberName} ${memberBrief}`,
             );
             if (briefPost === undefined) {
-              throw new InputError(
-                `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+              const addressed = board.some(
+                (m) =>
+                  m.from === "coordinator" &&
+                  (m.text === `@${memberName}` || m.text.startsWith(`@${memberName} `)),
               );
+              if (addressed) {
+                throw new InputError(
+                  `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+                );
+              }
+              // #594: the prior call bound the session but its board post
+              // failed before landing. Recover by posting the exact brief
+              // now and prompting the bound session once (the byte-cap
+              // preflight already covered this member's effective brief).
+              try {
+                briefPost = appendBoardMessage(runDir, {
+                  from: "coordinator",
+                  text: `@${memberName} ${memberBrief}`,
+                  channel: existing.channels[0] ?? "main",
+                });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add board post step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist): ${detailText(error)}`,
+                );
+              }
             }
             // #383: a re-declared allowance applies on the bound-resume
             // retry too — never silently ignored.
@@ -5335,7 +5485,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               const resumeMetadata =
                 `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
               try {
-                await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${brief}` });
+                await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${memberBrief}` });
               } catch (error) {
                 throw new InputError(
                   `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist, brief board seq ${briefPost.seq}): ${detailText(error)}`,
@@ -5453,7 +5603,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             workflowSlot = null;
           }
           try {
-            bindMemberSession(runDir, memberName, sessionID, roleAgent);
+            bindMemberSession(runDir, memberName, sessionID, roleAgent, { role: effectiveRole });
           } catch (error) {
             throw new InputError(
               `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
@@ -5471,7 +5621,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const briefChannel = memberChannels[0] ?? "main";
             briefMessage = appendBoardMessage(runDir, {
               from: "coordinator",
-              text: `@${memberName} ${brief}`,
+              text: `@${memberName} ${memberBrief}`,
               channel: briefChannel,
             });
           } catch (error) {
@@ -5484,7 +5634,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // only learns createdSeq from the result, the child never would.
           const briefMetadata = `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefMessage.seq}\n\n`;
           try {
-            await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${brief}` });
+            await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${memberBrief}` });
           } catch (error) {
             throw new InputError(
               `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
