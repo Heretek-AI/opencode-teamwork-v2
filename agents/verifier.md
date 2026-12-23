@@ -102,7 +102,8 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
 3. Report to the board as yourself (`from` = your exact `memberName:`)
    as a structured done post — `teamwork_board_post` with `kind:"done"`
    and text `[done] brief=#<N> verifier: PASS|FAIL <command> exit=<n>
-   evidence=#<completion-seq> author=@<worker>` — plus the failing output
+   evidence=#<completion-seq> author=<worker>` (no `@`; `@worker` would
+   doorbell and wake the author) — plus the failing output
    verbatim on FAIL — `#<N>` is the seq of YOUR brief addressed to your
    exact member name, as the coordinator's completion protocol requires. A FAIL names the smallest
    failing spec/command — the coordinator re-briefs the worker; you do
@@ -125,5 +126,6 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
   quoting its output. Unrun = "not verified", stated plainly.
 - Judge only against the brief's done-test (referenced by `#seq`): scope,
   must-not-touch areas, and stated done criteria.
-- Kill/land decisions are the coordinator's (§4.1: kill deletes workspace).
-  You report; you never kill.
+- Kill/land decisions are the coordinator's (§4.1: kill deletes workspace
+  only in `share`/`branch` modes; `inherit` kill deletes nothing). You
+  report; you never kill.
