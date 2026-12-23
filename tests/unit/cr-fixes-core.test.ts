@@ -2,15 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   MAX_REGISTRY_STRING_BYTES,
   RunError,
@@ -256,9 +258,44 @@ describe("CodeRabbit PR #488 #8: orphan restore failure preserves the moved dir"
     expect(error).toBeInstanceOf(RunError);
     expect(error?.code).toBe("io");
     if (trashPath === null) throw new Error("orphan rename hook did not run");
-    expect(existsSync(trashPath)).toBe(true);
-    expect(readFileSync(join(trashPath, "resumed.txt"), "utf8")).toBe("creator resumed\n");
-    expect(readFileSync(join(trashPath, "members.json"), "utf8")).toBe(membersBefore);
+    const projectStore = dirname(run.runDir);
+    // Locate the preserved moved dir by scanning the store (excluding the
+    // reoccupied runDir) for a directory holding our resumed marker.
+    const preserved = readdirSync(projectStore)
+      .map((name) => join(projectStore, name))
+      .filter((candidate) => {
+        if (candidate === run.runDir) return false;
+        try {
+          const stats = lstatSync(candidate);
+          return (
+            stats.isDirectory() &&
+            !stats.isSymbolicLink() &&
+            existsSync(join(candidate, "resumed.txt"))
+          );
+        } catch {
+          return false;
+        }
+      });
+    expect(preserved).toHaveLength(1);
+    const preservedDir = preserved[0];
+    if (preservedDir === undefined) throw new Error("preserved moved dir not found");
+    expect(preservedDir).toBe(trashPath);
+    expect(error?.message).toContain(preservedDir);
+    expect(existsSync(preservedDir)).toBe(true);
+    expect(readFileSync(join(preservedDir, "resumed.txt"), "utf8")).toBe("creator resumed\n");
+    expect(readFileSync(join(preservedDir, "members.json"), "utf8")).toBe(membersBefore);
+    expect(existsSync(join(run.runDir, "sentinel.txt"))).toBe(true);
+    expect(readFileSync(join(run.runDir, "sentinel.txt"), "utf8")).toBe("reoccupied\n");
+
+    // A later listing sweep must NOT auto-sweep the preserved `.orphan-`
+    // moved dir: it is operator evidence of the failed restore, not trash.
+    const listing = listRunsDetailed(project, opts);
+    expect(listing.runs).toEqual([]);
+    listRuns(project, opts);
+    expect(existsSync(preservedDir)).toBe(true);
+    expect(readdirSync(projectStore)).toContain(basename(preservedDir));
+    expect(readFileSync(join(preservedDir, "resumed.txt"), "utf8")).toBe("creator resumed\n");
+    expect(readFileSync(join(preservedDir, "members.json"), "utf8")).toBe(membersBefore);
     expect(existsSync(join(run.runDir, "sentinel.txt"))).toBe(true);
     expect(readFileSync(join(run.runDir, "sentinel.txt"), "utf8")).toBe("reoccupied\n");
   });
