@@ -8,8 +8,8 @@ post-release fixes #112/#113/#114 landed via PRs #117/#118/#121).
 One Teamwork run mirrors the `agy` 1.6.3 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
 **workers** via a shared board (`@name` doorbell semantics, `#seq`
-references), and workers report back with
-`@coordinator [done] brief=#<N> …`. Standing roles: **narrator** (writes
+references), and workers report back with a structured `teamwork_board_post` (`kind:"done"`)
+whose text starts `[done] brief=#<N> <summary>`. Standing roles: **narrator** (writes
 `view.json` only), **monitor** (stall detection), **verifier**
 (tests/regressions only, never edits product files).
 
@@ -59,8 +59,10 @@ second budgets). All schemas are strict (`additionalProperties: false`)
 and re-validated in `execute`; failures return `ERROR: …` content
 instead of throwing into the host.
 
-Identity gates (fail-closed, #113): `view_write` exact
-`narrator`/`coordinator`, `plan_write` exact `coordinator`; standing-role
+Identity gates (fail-closed, #113): `view_write` accepts exact
+`narrator`/`coordinator` and `narrator-N` fan-out shards (digits only, e.g.
+`narrator-1`; non-digit lookalikes like `narrator-x` are denied, #384),
+`plan_write` exact `coordinator`; standing-role
 sessions (`coordinator`/`narrator`/`monitor`/`verifier`) must post to the
 board as themselves — worker sessions post under their instance member
 name; the narrator's `board_post` is denied in the tool body.
@@ -78,8 +80,12 @@ narrator frontmatter means shell/board_post are never offered to the
 narrator model, so no attempt was observed; B1 forced the attempt.)
 
 **Completion protocol (#112):** briefs use exact member names (never a
-name that is a dash-prefix of a sibling's); workers bind reports with
-`@coordinator [done] brief=#<N>` where `#<N>` is the brief's `#seq`.
+name that is a dash-prefix of a sibling's); workers bind reports with a
+structured `teamwork_board_post` (`kind:"done"`) whose text starts
+`[done] brief=#<N> <summary>` where `#<N>` is the brief's `#seq`. Do not
+prefix `@coordinator`: the tool prepends `[done]` when absent and records
+`mentions:["coordinator"]`, so a leading `@coordinator` yields
+`[done] @coordinator [done] …` and breaks the `brief=#<N>` binding.
 `opencode-teamwork status` derives an **advisory** `incomplete=` list from
 board state (accepts legacy unbound `[done]` by sequence; unreadable
 boards report `incomplete=unknown`) — it is a hint, not verification:
@@ -88,10 +94,11 @@ the coordinator's board + artifact check is authoritative.
 Run artifacts live outside the target repo at
 `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/`
 (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`).
-Member workspaces (`inherit` = project dir, `share` = git worktree,
-`branch` = isolated clone) live inside the project at
-`.teamwork-workspaces/<runId>/<member>/` and are deleted on kill after
-landing.
+Member workspaces: `inherit` (default/readers) uses the project dir
+itself and kill deletes nothing; `share` (git worktree) and `branch`
+(isolated clone) live inside the project at
+`.teamwork-workspaces/<runId>/<member>/` and kill deletes only those,
+after landing.
 
 ## Honest limits (degraded / blocked)
 

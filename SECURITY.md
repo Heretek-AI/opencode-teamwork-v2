@@ -17,9 +17,10 @@ with exploit details.
 - **Fail-closed tool inputs.** Every `teamwork_*` tool validates its input
   (strict keys, runId shape, §8 artifact shapes) and returns `ERROR: …`
   content on violation instead of throwing into the host.
-- **Agent gating.** `view_write` requires exact `narrator`/`coordinator`
-  agent identity and `plan_write` exact `coordinator` (unknown agents
-  denied, #113). `board_post` refuses unknown/empty/non-string agent
+- **Agent gating.** `view_write` accepts exact `narrator`/`coordinator`
+  agent identity plus `narrator-<digits>` fan-out shards (e.g. `narrator-1`;
+  non-digit lookalikes like `narrator-x` denied, #384) and `plan_write`
+  requires exact `coordinator` (unknown agents denied, #113). `board_post` refuses unknown/empty/non-string agent
   identities outright (#168), and a `narrator` identity never posts
   (files-only). Exact standing roles are bound to their own member
   name — coordinator exact-only, verifier/monitor also as a

@@ -116,7 +116,8 @@ instead of asking for summaries.
 
 1. Stay inside the briefed scope and must-not-touch areas. Work in your
    workspace mode: `inherit` (default/readers), `share` (own copy), or
-   `branch` (isolated). Land work before any kill — kill deletes workspace.
+   `branch` (isolated). Kill deletes the workspace only in `share`/`branch`
+   modes; an `inherit` kill deletes nothing. Land work before any kill.
 2. Report completion as a structured done post: `teamwork_board_post` with
    `kind:"done"` and text `[done] brief=#<N> <summary>` — the structured
    kind records `mentions: ["coordinator"]` and prefixes `[done]` when

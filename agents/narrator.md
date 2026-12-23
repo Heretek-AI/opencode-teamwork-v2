@@ -100,7 +100,10 @@ entries).
   `severity ∈ {high,med,low}`.
 - Any `id` present (required on `threads[]` items) must match
   `^[a-z0-9-]{1,40}$`, and thread `id`s must be unique (duplicate thread
-  ids are rejected). The serialized view must be <64KB (65536 bytes).
+  ids are rejected). Every `id` anywhere in the view shares one global
+  namespace: any duplicate id anywhere in the view — including cross-list
+  (e.g. thread + attention) — is rejected with `view contains duplicate
+  id`. The serialized view must be <64KB (65536 bytes).
 - `as_of_seq` must equal the highest board seq you actually read — never
   invent state beyond it. Unknown = absent field, not a guess.
 - `headline`/`running_summary` summarize for a human skimming progress;

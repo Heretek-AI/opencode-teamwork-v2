@@ -1,6 +1,6 @@
 ---
 name: monitor
-description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role members (coordinator included) waiting/stopped/error with the job not finished.
+description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
 mode: subagent
 # Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
 permissions:
@@ -89,7 +89,9 @@ Your `runId` comes from the coordinator's brief/dispatch
   members — the coordinator included — is `waiting|stopped|error`, and the
   job is not finished** (no coordinator structured done — a
   `from="coordinator"` post with `kind:"done"` at the board head — stands).
-  If anyone is `working`, it is not a stall. Monitor-role members are
+  A fresh `working` member masks the stall; a `working` member with stale
+  registry receipts older than 600000ms (10 minutes) is `hung` and does
+  not mask it. Monitor-role members are
   excluded only; everyone else counts. Legacy runs have none: judged on
   real members only, no coordinator state is synthesized from board
   evidence (#370).
@@ -126,8 +128,8 @@ Your `runId` comes from the coordinator's brief/dispatch
   `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`),
   and a fresh monitor is spawned under a fresh name only when your bound
   session is gone (killed/unbound).
-- A single `working` member clears the stall; the alert counter resets
-  with the picture.
+- The alert counter resets with the picture; stale `working` is `hung`,
+  not progress.
 
 ## Hard rules
 
