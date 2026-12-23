@@ -1,9 +1,11 @@
 # @heretek-ai/opencode-teamwork-v2
 
-Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room
-(greenfield 0.1.0 — PR #111, released as
-[`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0);
-post-release fixes #112/#113/#114 landed via PRs #117/#118/#121).
+Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
+The package remains at `0.1.0` on `main`: the greenfield rebuild was
+released as [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
+(PR #111), and the later Tier 3 and audit-remediation work — including
+[PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
+merged 2026-12-23 — is on `main` without a newer release tag.
 
 One Teamwork run mirrors the `agy` 1.6.3 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -50,7 +52,7 @@ Verified against **OpenCode v2.6.7** (host runtime contract in
 `monitor_wait` (Tier 3E-A), `view_write`, `plan_write`, `swarm_add`,
 `swarm_status`, `swarm_kill`, `swarm_prompt`, `swarm_model`, `swarm_models`,
 `swarm_title`, `swarm_channel`, `workflow_run`, `workflow_status` —
-19 tools at full Tier-3 integration (17 before `monitor_wait`):
+19 tools at full Tier-3 integration:
 swarm lifecycle over the host session API (bound spawn + board brief,
 land-guarded interrupt kill, conversation-kept model switch), a blocking
 board park, a monitor park that runs deterministic stall detection, and
@@ -98,7 +100,11 @@ Member workspaces: `inherit` (default/readers) uses the project dir
 itself and kill deletes nothing; `share` (git worktree) and `branch`
 (isolated clone) live inside the project at
 `.teamwork-workspaces/<runId>/<member>/` and kill deletes only those,
-after landing.
+after landing. The CLI records landing with `opencode-teamwork land`
+for clean or dirty trees after a cherry-pick/unmerged commit (merged
+branches auto-land on refresh); dirty edits still veto a non-force
+kill. Worker sessions are not plugin/MCP-free: `swarm_add` does not
+strip plugins/MCP, and the surfaces follow host/project config.
 
 ## Honest limits (degraded / blocked)
 
@@ -108,7 +114,13 @@ after landing.
   numbers, not measured host quota.
 - **CLI `kill` is cooperative-only:** it sets the killed flag a parked
   `board_wait` polls; the host interrupt requires a live plugin session
-  (`swarm_kill` in-session does the real interrupt).
+  (`swarm_kill` in-session does the real interrupt). The first flag set
+  exits 4 because death is not confirmed; an already-killed member
+  exits 0. CLI `add` likewise registers an unbound member only (exit 4)
+  — bind it in-session with `teamwork_swarm_add`. `post` and `wake`
+  reach only members parked in `board_wait`; a stopped/busy session
+  still needs `teamwork_swarm_prompt`. `board` can filter by member or
+  channel (`--channel <name|*>`).
 - **Workflow from the bare CLI: blocked** (needs a live plugin session;
   drive it via a coordinator session, e.g. `opencode run --session`).
   Workflow background records are process-local.
@@ -136,18 +148,21 @@ install into this repo instead):
 ```sh
 TARGET=/path/to/your-project
 mkdir -p "$TARGET/.opencode/plugins" "$TARGET/.opencode/agents"
-bun build src/plugin/index.ts --target bun --outfile "$TARGET/.opencode/plugins/teamwork.js"
+bun install   # in this checkout: devDeps; `prepare` runs scripts/build.mjs
+bun run build # refresh dist/ if src/ changed since install
+cp dist/plugin/index.js "$TARGET/.opencode/plugins/teamwork.js"
 cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$TARGET/.opencode/agents/"
-bun install   # in this checkout: devDeps, and `prepare` builds dist/
-bun run build # refresh dist/ (the bin target) if src/ changed since install
 bun link      # put the `opencode-teamwork` bin on PATH (~/.bun/bin -> dist/cli/index.js)
 ```
 
-Verify the bin resolves before use: `which opencode-teamwork` and
-`opencode-teamwork doctor` (exit 0). This step is required: the
+`scripts/build.mjs` emits `dist/plugin/index.js` and `dist/cli/index.js`
+as bundled single-file entries, so the plugin file copied above loads
+alone in `.opencode/plugins/`. Verify the bin resolves before use:
+`which opencode-teamwork` and `opencode-teamwork doctor` (doctor always
+exits 0; problems are `WARN:` lines). This step is required: the
 coordinator agent invokes the bin bare (`opencode-teamwork
-status|monitor|kill|tiers`), and copying the plugin/agents alone does
-not install it.
+status|monitor|kill|land|post|wake|add|tiers`), and copying the
+plugin/agents alone does not install it.
 
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.
@@ -156,7 +171,7 @@ and brief workers.
 
 ```sh
 bun install
-bun run check      # typecheck + lint + unit tests
+bun run check      # typecheck + lint + unit tests + build
 bun run test:e2e   # real opencode runtime (needs global model config)
 bun run src/cli/index.ts doctor
 ```
@@ -173,4 +188,10 @@ failures are reported distinctly from drift.
 
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,
 `v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114
-(PRs #120/#121), #115 (PR #116) — all closed.
+(PRs #120/#121), #115 (PR #116) — all closed. Tier 3 (3A–3E), Tier 2
+remediation, Tier 1 hardening, and the merged #488 audit remediation
+through the 2026-12-23 landing commits (`86e4112`, `4988da6`,
+`da9ba65`, `a6c4ef4`) remain part of the unreleased `0.1.0` line on
+`main`; keep Sonar's open cognitive-complexity follow-up
+[#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
+in the quality-debt queue.
