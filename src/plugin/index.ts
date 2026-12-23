@@ -461,6 +461,17 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+/** Single-line render for legacy persisted strings with control chars (#613); clean text is unchanged. */
+function escapeControlChars(value: string): string {
+  if (!hasControlChars(value)) return value;
+  let out = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    out += code < 32 || code === 127 ? `\\x${code.toString(16).padStart(2, "0")}` : value.charAt(index);
+  }
+  return out;
+}
+
 /**
  * Member-name gate for NEW caller-supplied identities (#417): the plugin
  * runtime mirrors the declared memberSchema exactly (MEMBER_PATTERN,
@@ -2250,6 +2261,31 @@ class ToolDeniedError extends WorkflowError {
   }
 }
 
+/**
+ * Classify a `call_tool` failure message as a policy denial (#346/#600)
+ * rather than a generic crash. Only explicit denial shapes count:
+ * - tool-body gates: `board_post denied: ...`, `plan_write denied for ...`,
+ *   `swarm_channel create denied: ...`, `workflow_run spawn denied: ...`,
+ *   `subagent spawn denied: ...`;
+ * - explicit denial tokens such as `ERROR: denied-host`;
+ * - hook-style `permission shell denied ...`;
+ * - the host permission hook's capitalized `Permission denied: <tool>`.
+ * Generic lowercase OS/IO `permission denied` text (e.g. `EACCES:
+ * permission denied`, `cannot read board: ...`) stays a generic failure.
+ */
+function isPolicyDenialText(failureText: string): boolean {
+  const text = failureText.trim().replace(/^ERROR:\s*/i, "").trim();
+  if (/^Permission denied(?:\b|:)/.test(text)) return true;
+  if (/^denied(?:-|:|$)/i.test(text)) return true;
+  // Lowercase "permission denied" is the OS/IO phrase, not a policy denial;
+  // drop it before matching the explicit "<tool> denied:" / "denied for"
+  // and "permission <action> denied" gate shapes below.
+  const withoutOsPermissionDenied = text.replace(/\bpermission denied\b/g, "");
+  if (/\S\s+denied(?:\s+for\b|:)/.test(withoutOsPermissionDenied)) return true;
+  if (/\bpermission\s+[a-z0-9_-]+\s+denied\b/i.test(withoutOsPermissionDenied)) return true;
+  return false;
+}
+
 /** Script-visible budget breach thrown by `with_budget` (§3.4b). */
 class BudgetExceeded extends WorkflowError {
   constructor(message: string) {
@@ -2563,21 +2599,40 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
  * const, required, properties, patternProperties, propertyNames,
- * min/maxProperties, items (schema form), prefixItems / tuple-form items,
+ * min/maxProperties, items (schema/tuple-form), prefixItems,
  * additionalItems, contains (+min/maxContains), additionalProperties
- * (boolean or schema), min/maxItems, minimum/maximum,
+ * (boolean or schema), uniqueItems, min/maxItems, minimum/maximum,
  * exclusiveMinimum/exclusiveMaximum (numeric and draft-07 boolean forms),
- * multipleOf, min/maxLength, pattern (guarded RegExp), not, if/then/else,
- * allOf/anyOf/oneOf (#425). Assertion keywords outside the subset
- * ($ref, dependencies, dependentRequired, dependentSchemas,
- * unevaluatedItems, unevaluatedProperties) fail loudly instead of being
- * silently ignored; annotation keywords (title, format, ...) stay inert.
- * Returns violation messages (empty = valid).
+ * multipleOf, min/maxLength, pattern (invalid regex fails loudly), not,
+ * if/then/else, allOf/anyOf/oneOf (#425), and boolean subschemas
+ * (`true` accepts, `false` rejects) at every subschema position (#615).
+ * Assertion keywords outside the subset ($ref, dependencies,
+ * dependentRequired, dependentSchemas, unevaluatedItems,
+ * unevaluatedProperties) fail loudly instead of being silently ignored;
+ * malformed keyword values (non-object properties, non-boolean
+ * uniqueItems, etc.) fail loudly too (#601/#615); annotation keywords
+ * (title, format, ...) stay inert. Returns violation messages (empty =
+ * valid).
  */
 function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
   const errors: string[] = [];
   const failAt = (message: string): void => {
     errors.push(`${path}: ${message}`);
+  };
+  // #615: every subschema position goes through this helper: boolean
+  // schemas are valid (`true` accepts any value, `false` rejects every
+  // value), records recurse with their own errors, and any other value is
+  // a malformed schema that fails loudly instead of being ignored.
+  const validateSubschema = (
+    candidate: unknown,
+    subSchema: unknown,
+    subPath: string,
+    label: string,
+  ): string[] => {
+    if (subSchema === true) return [];
+    if (subSchema === false) return [`${subPath}: rejected by ${label} false schema`];
+    if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath);
+    return [`${subPath}: invalid ${label} schema`];
   };
   const typeOf = (candidate: unknown): string => {
     if (candidate === null) return "null";
@@ -2595,7 +2650,7 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     "unevaluatedItems",
     "unevaluatedProperties",
   ]) {
-    if (keyword in schema) failAt(`unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
+    if (Object.hasOwn(schema, keyword)) failAt(`unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
   }
   const expectedType = schema["type"];
   if (typeof expectedType === "string" || Array.isArray(expectedType)) {
@@ -2606,12 +2661,30 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     const matches = wanted.some((name) => name === actual || (name === "number" && actual === "integer"));
     if (wanted.length > 0 && !matches) failAt(`expected type ${wanted.join("|")}, got ${actual}`);
   }
-  if ("const" in schema && !jsonValueEqual(value, schema["const"])) {
+  if (Object.hasOwn(schema, "const") && !jsonValueEqual(value, schema["const"])) {
     failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
   }
   const enumValues = schema["enum"];
   if (Array.isArray(enumValues) && !enumValues.some((entry) => jsonValueEqual(entry, value))) {
     failAt("value is not in enum");
+  }
+  // #601: pattern syntax is validated whenever the keyword is present,
+  // regardless of the value type; an invalid regex is a malformed schema
+  // and fails the gate loudly instead of being silently ignored.
+  const rawPattern = schema["pattern"];
+  let patternRegex: RegExp | undefined;
+  let patternText: string | undefined;
+  if (rawPattern !== undefined) {
+    if (typeof rawPattern !== "string") {
+      failAt("pattern must be a string");
+    } else {
+      patternText = rawPattern;
+      try {
+        patternRegex = new RegExp(rawPattern);
+      } catch {
+        failAt(`invalid pattern ${boundedEcho(rawPattern)}`);
+      }
+    }
   }
   if (typeof value === "number") {
     const minimum = schema["minimum"];
@@ -2657,18 +2730,8 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof minLength === "number" && value.length < minLength) failAt(`shorter than minLength ${minLength}`);
     const maxLength = schema["maxLength"];
     if (typeof maxLength === "number" && value.length > maxLength) failAt(`longer than maxLength ${maxLength}`);
-    const pattern = schema["pattern"];
-    if (typeof pattern === "string") {
-      // An invalid pattern is an unsupported schema construct: ignored.
-      let patternValid = true;
-      try {
-        new RegExp(pattern);
-      } catch {
-        patternValid = false;
-      }
-      if (patternValid && !new RegExp(pattern).test(value)) {
-        failAt(`does not match pattern ${boundedEcho(pattern)}`);
-      }
+    if (patternRegex !== undefined && patternText !== undefined && !patternRegex.test(value)) {
+      failAt(`does not match pattern ${boundedEcho(patternText)}`);
     }
   }
   if (Array.isArray(value)) {
@@ -2678,8 +2741,12 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
     // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
     // leading positions; a record-form items then applies beyond the prefix.
-    const prefixSchemas = Array.isArray(schema["prefixItems"])
-      ? schema["prefixItems"]
+    const rawPrefixItems = schema["prefixItems"];
+    if (rawPrefixItems !== undefined && !Array.isArray(rawPrefixItems)) {
+      failAt("prefixItems must be an array of schemas");
+    }
+    const prefixSchemas = Array.isArray(rawPrefixItems)
+      ? rawPrefixItems
       : Array.isArray(schema["items"])
         ? schema["items"]
         : undefined;
@@ -2687,39 +2754,69 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     if (prefixSchemas !== undefined) {
       value.forEach((entry, index) => {
         const subSchema = prefixSchemas[index];
-        if (subSchema === false) failAt(`item at index ${index} is not allowed`);
-        else if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}[${index}]`));
+        if (subSchema !== undefined) {
+          errors.push(...validateSubschema(entry, subSchema, `${path}[${index}]`, `items[${index}]`));
+        }
       });
     }
     const itemsSchema = schema["items"];
-    if (itemsSchema === false) {
-      if (value.length > prefixLength) failAt("additional items are not allowed");
-    } else if (isRecord(itemsSchema)) {
-      value.forEach((entry, index) => {
-        if (index >= prefixLength) errors.push(...validateJsonSchema(entry, itemsSchema, `${path}[${index}]`));
-      });
+    if (!Array.isArray(itemsSchema) && itemsSchema !== undefined) {
+      if (itemsSchema !== true && itemsSchema !== false && !isRecord(itemsSchema)) {
+        failAt("items must be a schema or array of schemas");
+      } else {
+        value.forEach((entry, index) => {
+          if (index >= prefixLength) {
+            errors.push(...validateSubschema(entry, itemsSchema, `${path}[${index}]`, '"items"'));
+          }
+        });
+      }
     }
     const additionalItems = schema["additionalItems"];
     if (prefixSchemas !== undefined && additionalItems !== undefined) {
-      const beyond = value.slice(prefixLength);
-      if (additionalItems === false) {
-        if (beyond.length > 0) failAt("additional items are not allowed");
-      } else if (isRecord(additionalItems)) {
+      if (additionalItems !== true && additionalItems !== false && !isRecord(additionalItems)) {
+        failAt("additionalItems must be a boolean or schema");
+      } else if (additionalItems !== true) {
+        const beyond = value.slice(prefixLength);
         beyond.forEach((entry, offset) => {
-          errors.push(...validateJsonSchema(entry, additionalItems, `${path}[${prefixLength + offset}]`));
+          errors.push(
+            ...validateSubschema(entry, additionalItems, `${path}[${prefixLength + offset}]`, '"additionalItems"'),
+          );
         });
       }
     }
     const containsSchema = schema["contains"];
-    if (isRecord(containsSchema)) {
-      const matches = value.filter(
-        (entry) => validateJsonSchema(entry, containsSchema, path).length === 0,
-      ).length;
-      const minContains = typeof schema["minContains"] === "number" ? schema["minContains"] : 1;
-      if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
-      const maxContains = schema["maxContains"];
-      if (typeof maxContains === "number" && matches > maxContains) {
-        failAt(`more than maxContains ${maxContains} items match "contains"`);
+    if (containsSchema !== undefined) {
+      if (containsSchema !== true && containsSchema !== false && !isRecord(containsSchema)) {
+        failAt('invalid "contains" schema');
+      } else {
+        const matches = value.filter(
+          (entry) => validateSubschema(entry, containsSchema, path, '"contains"').length === 0,
+        ).length;
+        const minContains = typeof schema["minContains"] === "number" ? schema["minContains"] : 1;
+        if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
+        const maxContains = schema["maxContains"];
+        if (typeof maxContains === "number" && matches > maxContains) {
+          failAt(`more than maxContains ${maxContains} items match "contains"`);
+        }
+      }
+    }
+    const uniqueItems = schema["uniqueItems"];
+    if (uniqueItems !== undefined) {
+      if (typeof uniqueItems !== "boolean") {
+        failAt("uniqueItems must be a boolean");
+      } else if (uniqueItems) {
+        let duplicate: [number, number] | undefined;
+        for (let left = 0; left < value.length && duplicate === undefined; left += 1) {
+          for (let right = left + 1; right < value.length; right += 1) {
+            if (jsonValueEqual(value[left], value[right])) {
+              duplicate = [left, right];
+              break;
+            }
+          }
+        }
+        if (duplicate !== undefined) {
+          failAt(`duplicate items at indexes ${duplicate[0]} and ${duplicate[1]} (uniqueItems)`);
+        }
       }
     }
   }
@@ -2727,14 +2824,21 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     const required = schema["required"];
     if (Array.isArray(required)) {
       for (const key of required) {
-        if (typeof key === "string" && !(key in value)) failAt(`missing required property ${boundedEcho(key)}`);
+        if (typeof key === "string" && !Object.hasOwn(value, key)) {
+          failAt(`missing required property ${boundedEcho(key)}`);
+        }
       }
     }
-    const properties = isRecord(schema["properties"]) ? schema["properties"] : undefined;
+    const rawProperties = schema["properties"];
+    let properties: Record<string, unknown> | undefined;
+    if (rawProperties !== undefined) {
+      if (!isRecord(rawProperties)) failAt("properties must be an object of schemas");
+      else properties = rawProperties;
+    }
     if (properties !== undefined) {
       for (const [key, subSchema] of Object.entries(properties)) {
-        if (key in value && isRecord(subSchema)) {
-          errors.push(...validateJsonSchema(value[key], subSchema, `${path}.${key}`));
+        if (Object.hasOwn(value, key)) {
+          errors.push(...validateSubschema(value[key], subSchema, `${path}.${key}`, `properties.${key}`));
         }
       }
     }
@@ -2757,16 +2861,25 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
       }
     }
     const propertyNames = schema["propertyNames"];
-    if (isRecord(propertyNames)) {
-      for (const key of Object.keys(value)) {
-        if (validateJsonSchema(key, propertyNames, path).length > 0) {
-          failAt(`property name ${boundedEcho(key)} is invalid`);
+    if (propertyNames !== undefined) {
+      if (propertyNames !== true && propertyNames !== false && !isRecord(propertyNames)) {
+        failAt("propertyNames must be a schema");
+      } else {
+        for (const key of Object.keys(value)) {
+          if (validateSubschema(key, propertyNames, path, '"propertyNames"').length > 0) {
+            failAt(`property name ${boundedEcho(key)} is invalid`);
+          }
         }
       }
     }
     // #425: patternProperties — entries whose key matches a pattern are
     // validated by that subschema, and are not "additional" properties.
-    const patternProperties = isRecord(schema["patternProperties"]) ? schema["patternProperties"] : undefined;
+    const rawPatternProperties = schema["patternProperties"];
+    let patternProperties: Record<string, unknown> | undefined;
+    if (rawPatternProperties !== undefined) {
+      if (!isRecord(rawPatternProperties)) failAt("patternProperties must be an object of schemas");
+      else patternProperties = rawPatternProperties;
+    }
     const patternMatchers: Array<{ pattern: string; regex: RegExp | null }> = [];
     if (patternProperties !== undefined) {
       for (const pattern of Object.keys(patternProperties)) {
@@ -2782,16 +2895,20 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
         for (const { pattern, regex } of patternMatchers) {
           if (regex !== null && regex.test(key)) {
             const subSchema = patternProperties[pattern];
-            if (isRecord(subSchema)) errors.push(...validateJsonSchema(entry, subSchema, `${path}.${key}`));
+            errors.push(
+              ...validateSubschema(entry, subSchema, `${path}.${key}`, `patternProperties ${boundedEcho(pattern)}`),
+            );
           }
         }
       }
     }
     const isAdditionalKey = (key: string): boolean =>
-      (properties === undefined || !(key in properties)) &&
+      (properties === undefined || !Object.hasOwn(properties, key)) &&
       !patternMatchers.some(({ regex }) => regex !== null && regex.test(key));
     const additional = schema["additionalProperties"];
-    if (additional === false) {
+    if (additional !== undefined && additional !== true && additional !== false && !isRecord(additional)) {
+      failAt("additionalProperties must be a boolean or schema");
+    } else if (additional === false) {
       for (const key of Object.keys(value)) {
         if (isAdditionalKey(key)) {
           failAt(`additional property ${boundedEcho(key)} is not allowed`);
@@ -2800,7 +2917,7 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
     } else if (isRecord(additional)) {
       for (const [key, entry] of Object.entries(value)) {
         if (isAdditionalKey(key)) {
-          errors.push(...validateJsonSchema(entry, additional, `${path}.${key}`));
+          errors.push(...validateSubschema(entry, additional, `${path}.${key}`, "additionalProperties"));
         }
       }
     }
@@ -2808,40 +2925,44 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   const allOf = schema["allOf"];
   if (Array.isArray(allOf)) {
     for (const subSchema of allOf) {
-      if (isRecord(subSchema)) errors.push(...validateJsonSchema(value, subSchema, path));
+      errors.push(...validateSubschema(value, subSchema, path, "allOf"));
     }
   }
   const anyOf = schema["anyOf"];
   if (Array.isArray(anyOf) && anyOf.length > 0) {
     const anyValid = anyOf.some(
-      (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
+      (subSchema) => validateSubschema(value, subSchema, path, "anyOf").length === 0,
     );
     if (!anyValid) failAt("matches no anyOf schema");
   }
   const oneOf = schema["oneOf"];
   if (Array.isArray(oneOf) && oneOf.length > 0) {
     const validCount = oneOf.filter(
-      (subSchema) => isRecord(subSchema) && validateJsonSchema(value, subSchema, path).length === 0,
+      (subSchema) => validateSubschema(value, subSchema, path, "oneOf").length === 0,
     ).length;
     if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
   }
   // #425: `not` — the value must NOT validate against the subschema.
   const notSchema = schema["not"];
   if (notSchema !== undefined) {
-    if (isRecord(notSchema)) {
-      if (validateJsonSchema(value, notSchema, path).length === 0) failAt('matches schema in "not"');
-    } else if (notSchema === true) {
-      failAt('matches schema in "not"');
-    } else if (notSchema !== false) {
+    if (notSchema !== true && notSchema !== false && !isRecord(notSchema)) {
       failAt('invalid "not" schema');
+    } else if (validateSubschema(value, notSchema, path, '"not"').length === 0) {
+      failAt('matches schema in "not"');
     }
   }
   // #425: if/then/else — then applies when `if` matches, else when it does not.
   const ifSchema = schema["if"];
-  if (isRecord(ifSchema)) {
-    const branch = validateJsonSchema(value, ifSchema, path).length === 0 ? schema["then"] : schema["else"];
-    if (branch === false) failAt('rejected by "then"/"else" schema');
-    else if (isRecord(branch)) errors.push(...validateJsonSchema(value, branch, path));
+  if (ifSchema !== undefined) {
+    if (ifSchema !== true && ifSchema !== false && !isRecord(ifSchema)) {
+      failAt('invalid "if" schema');
+    } else {
+      const matches = validateSubschema(value, ifSchema, path, '"if"').length === 0;
+      const branch = matches ? schema["then"] : schema["else"];
+      if (branch !== undefined) {
+        errors.push(...validateSubschema(value, branch, path, matches ? '"then"' : '"else"'));
+      }
+    }
   }
   return errors;
 }
@@ -3501,7 +3622,9 @@ async function resolveTier(rt: WorkflowRuntime, model: unknown): Promise<MemberM
       if (error instanceof WorkflowError) throw error;
       throw new WorkflowError(`agent model tier ${boundedEcho(model)} failed loading run tiers: ${detailText(error)}`);
     }
-    const ref = tiers?.[model];
+    // #619: own-property lookup only — prototype members (`constructor`,
+    // `toString`, `__proto__`) are undeclared tiers and must fail loudly.
+    const ref = tiers !== undefined && Object.hasOwn(tiers, model) ? tiers[model] : undefined;
     if (ref === undefined) {
       throw new WorkflowError(
         `agent model tier ${boundedEcho(model)} is not declared in workflowTiers for run ${boundedEcho(rt.runId)}; remedy: declare workflowTiers.${model} in run.json (Tier 3E surface) or pass a model ref object {id,providerID}`,
@@ -4207,12 +4330,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // The registry path below is reached only when no usable host surface
     // exists at all. Host-path ERROR: text is a failure exactly like the
     // registry path (below), never a successful workflow value.
-    // #346 typed denial: teamwork tool bodies (and host permission
-    // errors) mark denials with "denied" text; anything else is a generic
-    // failure. Denied calls throw ToolDeniedError (denied:true).
+    // #346 typed denial: teamwork tool bodies and host permission hooks
+    // use explicit policy-denial shapes (#600: generic OS/IO "permission
+    // denied" text is NOT a denial); anything else is a generic failure.
+    // Denied calls throw ToolDeniedError (denied:true).
     const classifyToolFailure = (failureText: string): WorkflowError => {
       const detail = boundedEcho(failureText);
-      if (/denied/i.test(failureText)) {
+      if (isPolicyDenialText(failureText)) {
         return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`);
       }
       // #553: a nested workflow budget breach surfaced through tool ERROR
@@ -4247,9 +4371,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           ),
         );
       } catch (hostError) {
-        // #398 no re-execution + #346 typed denial on the failure text.
+        // #398 no re-execution + #346/#600 typed denial on explicit
+        // policy-denial failure shapes only (EACCES stays WorkflowError).
         const failureText = errorMessage(hostError);
-        throw /denied/i.test(failureText)
+        throw isPolicyDenialText(failureText)
           ? new ToolDeniedError(
               `call_tool ${boundedEcho(name)} denied via host tool.call (not re-executed): ${detailText(hostError)}`,
             )
@@ -6224,7 +6349,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const boardPath = join(runDir, "board.jsonl");
-        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? persistedTitle : "-"}`;
+        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? escapeControlChars(persistedTitle) : "-"}`;
         return textResult([header, ...lines].join("\n"));
       }),
   });
@@ -6869,10 +6994,27 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
+        // #613: control characters (CR/LF/DEL/C0) would forge lines in
+        // swarm_status, so refuse them before any mutation; core
+        // setRunTitle enforces the same invariant.
+        if (hasControlChars(title)) {
+          throw new InputError(`swarm_title title must not contain control characters: ${boundedEcho(title)}`);
+        }
+        // #591: validate the exact `[title] <title>` board post UTF-8 byte
+        // length BEFORE persisting the title — otherwise an oversized title
+        // was saved to run.json and only the board append failed, leaving a
+        // partial mutation. Boundary (prefix included) is inclusive.
+        const boardText = `[title] ${title}`;
+        const boardTextBytes = new TextEncoder().encode(boardText).length;
+        if (boardTextBytes > MAX_BOARD_TEXT_BYTES) {
+          throw new InputError(
+            `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} bytes incl. the "[title] " prefix)`,
+          );
+        }
         // #334: persist first (fails closed on a corrupt run) so the title
         // is queryable state; the [title] post remains for board readers.
         setRunTitle(runDir, title);
-        const message = appendBoardMessage(runDir, { from: "coordinator", text: `[title] ${title}` });
+        const message = appendBoardMessage(runDir, { from: "coordinator", text: boardText });
         return jsonResult({ seq: message.seq, title, open_board: join(runDir, "board.jsonl") });
       }),
   });
@@ -7161,7 +7303,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, not, if/then/else, and unsupported assertion keywords such as $ref fail loudly instead of being ignored, #425). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -7918,7 +8060,16 @@ const plugin = {
                     return false;
                   }
                   try {
-                    (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
+                    const addResult = (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
+                    // #598: a host `add` that returns false rejected the
+                    // definition — treat it like a throw (loud degraded
+                    // warning, workflow registry pruned, other tools keep
+                    // registering). undefined/true stay accepted.
+                    if (addResult === false) {
+                      localAddFailedNames.push(toolDef.name);
+                      fail(`editor.add(${toolDef.name}) failed: host editor rejected the definition (returned false)`);
+                      return false;
+                    }
                     return true;
                   } catch (error) {
                     localAddFailedNames.push(toolDef.name);
