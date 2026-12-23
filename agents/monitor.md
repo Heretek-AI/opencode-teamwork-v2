@@ -82,16 +82,16 @@ Your `runId` comes from the coordinator's brief/dispatch
   On a `timeout` **or `alerted`** outcome, re-call
   `teamwork_monitor_wait` to keep parking — the re-call loop is yours,
   never a busy `teamwork_board_read` poll. Do not
-  hand-classify members from board text: board records carry no liveness,
-  the member registry does, and the check over both is deterministic.
+  hand-classify members from board text: the member registry, not the
+  board, carries liveness.
 - **Stall definition (fixed): every live member except monitor-role
   members — the coordinator included — is `waiting|stopped|error`, and the
   job is not finished** (no coordinator structured done — a
   `from="coordinator"` post with `kind:"done"` at the board head — stands).
   If anyone is `working`, it is not a stall. Monitor-role members are
-  excluded from the watched set only; everyone else counts, coordinator
-  included when present. Legacy runs have none: judged on real members
-  only, no coordinator state is synthesized from board evidence (#370).
+  excluded only; everyone else counts. Legacy runs have none: judged on
+  real members only, no coordinator state is synthesized from board
+  evidence (#370).
 - Alert discipline is the tool's (above): never post a manual alert
   duplicating it — normal progress is silence, not alerts.
 - **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
@@ -109,9 +109,10 @@ Your `runId` comes from the coordinator's brief/dispatch
   to watch; needs every non-monitor member killed incl. the coordinator
   record when present — live in normal operation, `swarm_kill` refuses
   it — via CLI kill; legacy runs without one reach it at zero
-  members), or 5 quiet ticks with the board head
-  and member receipts unmoved (receipt churn resets the quiet count,
-  #371). Dormant is not failure. For `done`/`no-live-members`, report
+  members), or 5 quiet ticks only when nobody is `working` (#603: anyone
+  working keeps it ticking) with the board head and member receipts
+  unmoved (receipt churn resets the quiet count, #371). Dormant is not
+  failure. For `done`/`no-live-members`, report
   once if asked, then stop (terminal). For `quiet-ticks`, do
   not go blind: park in
   `teamwork_board_wait` with your exact member name as `member`,

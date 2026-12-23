@@ -6921,47 +6921,57 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(outcome.reason).toBe("no-live-members");
   });
 
-  test("dormant quiet-ticks: five non-stalled slices (working member) go dormant", async () => {
+  test("#603: a working member keeps the monitor active past 5 non-stalled slices (no quiet-ticks dormancy)", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "tier3ea-quiet" });
     addMember(handle.runDir, { name: "alice" });
     updateMember(handle.runDir, "alice", { state: "working" });
     const wait = toolByName(captured.tools, "monitor_wait").execute;
-    for (let i = 0; i < 4; i += 1) {
+    // Pre-fix: the fifth non-stalled slice returned {outcome:"dormant", reason:"quiet-ticks"}.
+    for (let i = 0; i < 6; i += 1) {
       const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
       expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
       expect(outcome.report?.stalled).toBe(false);
     }
-    const fifth = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
-    expect(fifth.outcome).toBe("dormant");
-    expect(fifth.reason).toBe("quiet-ticks");
   });
 
-  test("#371: receipt churn resets the quiet count — dormant only after 5 signature-stable slices", async () => {
+  test("#371/#603: receipt churn keeps an active working run from accumulating quiet ticks; later stall alerts", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "issue371" });
     addMember(handle.runDir, { name: "alice" });
     updateMember(handle.runDir, "alice", { state: "working" });
     const wait = toolByName(captured.tools, "monitor_wait").execute;
-    // Churn: a receipt-only updatedAt bump between every slice. Pre-fix,
-    // head-only pinning counted each churned slice as a quiet tick and
-    // dormanted at slice 5 on a still-active run.
+    // Churn: a receipt-only updatedAt bump between every slice. The full
+    // signature changes each slice and alice is working (#603): the active
+    // run stays parked and never goes dormant.
     for (let i = 0; i < 6; i += 1) {
       const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
       expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
       expect(outcome.report?.stalled).toBe(false);
       updateMember(handle.runDir, "alice", { state: "working", lastReadSeq: i + 1 });
       // Ensure the receipt bump lands on a new millisecond timestamp.
       await new Promise((resolve) => setTimeout(resolve, 3));
     }
-    // Stable now: 4 more quiet slices are timeouts, the 5th stable slice
-    // (counting the first post-churn slice as tick 1) goes dormant.
-    for (let i = 0; i < 4; i += 1) {
-      expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    // Stable working signature across 5 more slices also stays active:
+    // quiet ticks only count when nobody is working (#603).
+    for (let i = 0; i < 5; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
+      expect(outcome.report?.stalled).toBe(false);
     }
-    const dormant = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
-    expect(dormant.outcome).toBe("dormant");
-    expect(dormant.reason).toBe("quiet-ticks");
+    // Then the run actually stalls (alice waiting on an unanswered mention):
+    // the next tick still alerts.
+    updateMember(handle.runDir, "alice", { state: "waiting" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice status?" });
+    const alerted = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(alerted.outcome).toBe("alerted");
+    expect(alerted.report?.stalled).toBe(true);
+    expect(alerted.report?.cause).toBe("unanswered-mention");
+    expect(alerted.report?.waitingOn).toEqual(["alice"]);
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
   });
 
   test("#370: legacy run without a coordinator record gets no synthesized watcher (head post does not mask; no epoch receipts)", async () => {

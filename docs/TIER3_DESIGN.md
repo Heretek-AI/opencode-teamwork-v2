@@ -211,7 +211,8 @@ provider quota:
   `detectStall` after each slice/wake, posting at most one `[stall]` alert
   per rules (agy swarm_monitor SKILL: re-alert only on change or after 3
   ticks, stop after 3 alerts on the same stall; dormant when coordinator
-  posted `[done]`, no live members remain, or 5 quiet ticks). Coordinator
+  posted `[done]`, no live members remain, or 5 quiet ticks with nobody
+  `working` — a working member keeps the monitor ticking, #603). Coordinator
   `@monitor resume` after restart = `session.prompt` to the bound monitor
   session (Q5a) — the agy restart-resume rule ports directly.
 - Stall definition (agy-correct, fixes #187's inversion): stall ⇔ every live
@@ -478,7 +479,7 @@ Plugin/CLI surface:
   `detectStall` per slice; on `nextMonitorAlert.alert` posts exactly one
   `@<actor> [stall] <summary> #<seqs>` board message as `monitor`.
   Dormant outcomes return `{outcome:"dormant", reason}` (done posted / no
-  live non-monitor members / 5 quiet ticks).
+  live non-monitor members / 5 quiet ticks with nobody working).
 - `swarm_models` rendering + `[quota]` board warnings per §Q6; member model
   declaration via `swarm_add.model` / `swarm_update`-less `swarm_model`.
 - CLI additions (thin, core-only where the host API is unavailable):

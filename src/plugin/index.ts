@@ -57,12 +57,15 @@
  * misuse is `ERROR:` content. Workflow records live only in this
  * process — status is lost on plugin unload/host restart.
  *
- * Tier 3E-A monitor/quota/effort (§3.5/Q6/Q7, #187/#212/#213/#235/#245/#252):
+ * Tier 3E-A monitor/quota/effort (§3.5/Q6/Q7, #187/#212/#213/#235/#245/#252/
+ * #560/#603):
  * `monitor_wait` park-slice loop over core `detectStall` (posts at most one
  * `[stall]` alert per `nextMonitorAlert` rules, dormant on done/no-live/
- * quiet ticks; alert state is process-local per runId like workflow
- * records); declared-allowance `[quota]` warnings and `[error]` outcome
- * posts from the same slices (`MemberRecord.quotaRemaining` = operator-
+ * quiet ticks only while nobody is working (#603); alert state is
+ * process-local per runId like workflow records); declared-allowance
+ * `[quota]` warnings and `[error]` outcome posts from the same slices,
+ * whose per-member `session.get` scan is parallel and bounded by the
+ * remaining call budget (#560) (`MemberRecord.quotaRemaining` = operator-
  * declared TOTAL token budget, §Q6c host quota is unknown); `effort` on
  * `swarm_add`/`swarm_model` resolves to a verified model `variant` via the
  * live `ctx.model.list()` roster; `board_post{kind:"done"}` wires core's
@@ -965,13 +968,21 @@ function optionalTimeoutMs(input: Record<string, unknown>): number {
  * one `[error]` notice per member (labelled by what it is, not quota).
  * The seam-caution get/post failures here never fail the slice: they are
  * recorded locally and retried next slice (warned keys are only set after
- * a post lands).
+ * a post lands). The per-member `session.get` calls run in parallel and
+ * are bounded by the monitor_wait call budget (#560).
  */
 
 /** Park slice length inside one `monitor_wait` call (§3.5: ≤55s calls, 25s slices). */
 const MONITOR_SLICE_MS = 25_000;
-/** Quiet slices in a row (with no stall) before `monitor_wait` goes dormant. */
+/** Quiet slices in a row (no stall, nobody working) before `monitor_wait` goes dormant (#603). */
 const MONITOR_QUIET_TICKS = 5;
+/**
+ * #560: `timeoutMs=0` is one immediate slice whose deadline is already
+ * spent; the quota/error scan still runs so instant hosts post in one call,
+ * but a hung `session.get` is bounded to this short grace instead of the
+ * 30s default host timeout.
+ */
+const MONITOR_IMMEDIATE_SCAN_GRACE_MS = 100;
 
 interface MonitorRunState {
   ticksSinceAlert: number;
@@ -1047,6 +1058,13 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
  * core `appendBoardMessage` as `monitor`; the monitor's own posts are
  * excluded from `detectStall` evidence, so they never churn the stall
  * summary they report on.
+ *
+ * #560: per-member `session.get` calls run in parallel, each bounded by
+ * `scanBudgetMs` (the remaining `monitor_wait` call budget, or the short
+ * immediate-slice grace for `timeoutMs=0`) and the host-call timeout, so
+ * one hung member cannot multiply the call budget by N. Warnings are
+ * posted in member order after all gets settle; failures are collected and
+ * surfaced via `reportBestEffortFailures`.
  */
 async function monitorQuotaScan(
   ctx: unknown,
@@ -1054,26 +1072,56 @@ async function monitorQuotaScan(
   state: MonitorRunState,
   members: readonly MemberRecord[],
   headSeq: number,
+  scanBudgetMs: number,
 ): Promise<void> {
-  const getFn = hostFn(ctx, "session", "get");
+  const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
+  if (getTimeoutMs <= 0) return;
+  const getFn = hostFn(ctx, "session", "get", getTimeoutMs);
   if (getFn === undefined) return;
-  const failures: string[] = [];
+  interface ScanTarget {
+    member: MemberRecord;
+    sessionID: string;
+    declared: number | undefined;
+    quotaKey: string | null;
+    mustWarnQuota: boolean;
+    mustWarnError: boolean;
+  }
+  const targets: ScanTarget[] = [];
   for (const member of members) {
     if (member.sessionID === null || member.state === "killed") continue;
     const declared = member.quotaRemaining;
-    const needsTokens = declared !== undefined;
     const quotaKey = declared !== undefined ? `${member.name}:${declared}` : null;
     const errorKey = `error:${member.name}`;
-    const mustWarnQuota = needsTokens && quotaKey !== null && !state.warnedQuota.has(quotaKey);
+    const mustWarnQuota = declared !== undefined && quotaKey !== null && !state.warnedQuota.has(quotaKey);
     const mustWarnError = !state.warnedQuota.has(errorKey);
     if (!mustWarnQuota && !mustWarnError) continue;
-    let rawGet: unknown;
-    try {
-      rawGet = await getFn({ sessionID: member.sessionID });
-    } catch (error) {
-      failures.push(detailText(error));
+    targets.push({
+      member,
+      sessionID: member.sessionID,
+      declared,
+      quotaKey,
+      mustWarnQuota,
+      mustWarnError,
+    });
+  }
+  const failures: string[] = [];
+  const scanResults = await Promise.all(
+    targets.map(async (target) => {
+      try {
+        const rawGet: unknown = await getFn({ sessionID: target.sessionID });
+        return { target, rawGet, failure: null as string | null };
+      } catch (error) {
+        return { target, rawGet: undefined as unknown, failure: detailText(error) };
+      }
+    }),
+  );
+  for (const result of scanResults) {
+    if (result.failure !== null) {
+      failures.push(result.failure);
       continue;
     }
+    const { target, rawGet } = result;
+    const { member, declared, quotaKey, mustWarnQuota, mustWarnError } = target;
     if (mustWarnQuota && quotaKey !== null && declared !== undefined) {
       const spent = tokenSnapshotOf(isRecord(rawGet) ? safeGet(rawGet, "tokens") : undefined).total;
       if (spent >= declared) {
@@ -1107,7 +1155,7 @@ async function monitorQuotaScan(
           } catch (updateError) {
             failures.push(detailText(updateError));
           }
-          state.warnedQuota.add(errorKey);
+          state.warnedQuota.add(`error:${member.name}`);
         } catch (error) {
           failures.push(detailText(error));
         }
@@ -1384,14 +1432,17 @@ async function withHostTimeout<T>(
   }
 }
 
-function hostFn(ctx: unknown, ownerKey: string, name: string): HostFn | undefined {
+function hostFn(ctx: unknown, ownerKey: string, name: string, timeoutMs?: number): HostFn | undefined {
   const owner = safeGet(ctx, ownerKey);
   const fn = safeGet(owner, name);
   if (typeof fn !== "function") return undefined;
   const callable = fn as (arg?: unknown) => unknown;
   // #390: every call through this seam is deadline-bounded (see above).
+  // #560: an internal caller may pass a tighter bound (the monitor scan
+  // uses the remaining monitor_wait budget); omit it for the default.
+  const boundMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : hostCallTimeoutMs(name);
   return async (arg?: unknown) =>
-    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, hostCallTimeoutMs(name));
+    withHostTimeout(() => callable.call(owner, arg), `host ${ownerKey}.${name}`, boundMs);
 }
 
 /**
@@ -6273,7 +6324,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "monitor_wait",
     description:
-      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice. timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId+caller session (lost on plugin unload).",
+      "Monitor tick (Tier 3E-A, §3.5/Q7, #187/#212/#245/#560/#603): park-slice loop (25s slices, 250ms polls) re-running core detectStall + the declared-allowance quota scan per slice (parallel session.get bounded by the remaining call budget). timeoutMs is the per-call budget (default 25000, clamp [0,55000]; 0 = exactly one slice). Returns JSON: {outcome:\"alerted\", report, seq} after posting one `@coordinator [stall] … (waitingOn: …)` board alert as monitor (re-alerts only on change or after 3 ticks, cap 3 per stall episode); {outcome:\"dormant\", reason:\"done\"|\"no-live-members\"|\"quiet-ticks\"} (coordinator [done] at head / no live non-monitor members / 5 quiet slices only while nobody is working — a working member keeps it ticking #603); {outcome:\"timeout\", report} at the call deadline; {outcome:\"aborted\", report} on host abort. Monitor or coordinator agents only. Alert/quota state is process-local per runId+caller session (lost on plugin unload).",
     input: {
       type: "object",
       properties: {
@@ -6283,7 +6334,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           minimum: 0,
           maximum: BOARD_WAIT_MAX_TIMEOUT_MS,
           description:
-            "Per-call budget in ms (0..55000, default 25000). 0 evaluates exactly one slice and returns timeout/dormant/alerted immediately. timeoutMs is a call budget, not a slice length: slices are at most 25s and break early when the board head or a member state/updatedAt changes.",
+            "Per-call budget in ms (0..55000, default 25000). 0 evaluates exactly one slice and returns timeout/dormant/alerted immediately. timeoutMs is a call budget, not a slice length: slices are at most 25s and break early when the board head or a member state/updatedAt changes; the quota/error scan is bounded by the remaining call budget (a short grace for 0).",
         },
       },
       required: ["runId"],
@@ -6333,7 +6384,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
           }
-          await monitorQuotaScan(ctx, runDir, state, members, headSeq);
+          // #560: bound the quota/error scan by the remaining call budget
+          // (timeoutMs=0 is the one-slice form whose deadline is already
+          // spent; it gets a short immediate-slice grace so instant hosts
+          // still post, but a hung host cannot multiply the budget by N).
+          const scanBudgetMs =
+            timeoutMs === 0 ? MONITOR_IMMEDIATE_SCAN_GRACE_MS : callDeadline - Date.now();
+          if (scanBudgetMs > 0) {
+            await monitorQuotaScan(ctx, runDir, state, members, headSeq, scanBudgetMs);
+          }
           // The quota scan awaits host calls: re-check the call deadline
           // before any alert post so an expired budget never posts late.
           // (timeoutMs=0 is the one-slice form whose deadline is already
@@ -6342,28 +6401,40 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             return jsonResult({ outcome: "timeout", report });
           }
           if (!report.stalled) {
-            // #371: quiet ticks count only while the FULL input signature
-            // (board head + member states/updatedAt) is unmoved since the
-            // last slice. Any receipt/board churn — a new head, a state
-            // flip, or a receipt-only updatedAt bump that broke the
-            // previous slice early — starts a fresh quiet episode instead
-            // of counting the broken slice as a full quiet tick. A truly
-            // idle run (signature stable across slices) still goes
-            // dormant after MONITOR_QUIET_TICKS slices.
-            const signature = monitorSignature(members, headSeq);
-            if (state.quietSignature !== signature) {
-              state.quietSignature = signature;
-              state.quietStreak = 0;
-            }
-            state.quietStreak += 1;
             state.ticksSinceAlert += 1;
             state.alertsForStall = 0;
             state.lastSummary = "";
-            if (state.quietStreak >= MONITOR_QUIET_TICKS) {
-              // Consume the quiet episode so a later resume re-parks fresh.
+            // #603 (agy swarm_monitor): while anyone is working, keep
+            // ticking — quiet slices must never park the monitor dormant
+            // mid-task, or a later failed turn would have no watcher left.
+            // Only nobody-working quiet slices count toward dormancy.
+            const anyWorking = members.some(
+              (member) => member.state === "working" && member.role.trim().toLowerCase() !== "monitor",
+            );
+            if (anyWorking) {
               state.quietStreak = 0;
               state.quietSignature = null;
-              return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
+            } else {
+              // #371: quiet ticks count only while the FULL input signature
+              // (board head + member states/updatedAt) is unmoved since the
+              // last slice. Any receipt/board churn — a new head, a state
+              // flip, or a receipt-only updatedAt bump that broke the
+              // previous slice early — starts a fresh quiet episode instead
+              // of counting the broken slice as a full quiet tick. A truly
+              // idle run (signature stable across slices) still goes
+              // dormant after MONITOR_QUIET_TICKS slices.
+              const signature = monitorSignature(members, headSeq);
+              if (state.quietSignature !== signature) {
+                state.quietSignature = signature;
+                state.quietStreak = 0;
+              }
+              state.quietStreak += 1;
+              if (state.quietStreak >= MONITOR_QUIET_TICKS) {
+                // Consume the quiet episode so a later resume re-parks fresh.
+                state.quietStreak = 0;
+                state.quietSignature = null;
+                return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
+              }
             }
           } else {
             state.quietStreak = 0;
