@@ -12,7 +12,10 @@
 # (--version, --help, models, agent, agents, changelog, usage, help) take no
 # model and are recorded with lock_mode=meta-no-model.
 #
-# Artifacts per run in .audit-traces/<team-id>/<run-id>/:
+# Artifacts per run in <audited-repo-root>/.audit-traces/<team-id>/<run-id>/:
+# <audited-repo-root> is resolved from this script's own location (git
+# toplevel containing its bin dir, else two levels above bin), never from
+# --workspace, so a git workspace cannot redirect the bundle into itself.
 #   command.json stdout.log stderr.log stream.jsonl subprocesses.log
 #   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
 #   skipped-files.log (files newer than the start marker that were NOT
@@ -138,7 +141,24 @@ AGY_BIN="$(command -v agy || true)"
 }
 AGY_SHA256="$(sha256sum "$AGY_BIN" | awk '{print $1}')"
 
-REPO_ROOT="$(git -C "$WORKSPACE" rev-parse --show-toplevel 2>/dev/null || git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || echo "$WORKSPACE")"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+case "$SCRIPT_PATH" in
+/*) ;;
+*) SCRIPT_PATH="$PWD/$SCRIPT_PATH" ;;
+esac
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -P)" || SCRIPT_DIR=""
+REPO_ROOT=""
+if [ -n "$SCRIPT_DIR" ]; then
+  REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+fi
+if [ -z "$REPO_ROOT" ] && [ -n "$SCRIPT_DIR" ]; then
+  # Fallback: this script lives at <audited>/.audit-traces/bin/trace-agy.sh.
+  REPO_ROOT="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd -P)" || REPO_ROOT=""
+fi
+if [ -z "$REPO_ROOT" ]; then
+  echo "ERROR: cannot resolve audited repo root from trace-agy.sh location (SCRIPT_DIR='$SCRIPT_DIR')" >&2
+  exit 64
+fi
 AUDIT_ROOT="$REPO_ROOT/.audit-traces"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 BUNDLE="$AUDIT_ROOT/$TEAM_ID/$RUN_ID"
@@ -166,6 +186,11 @@ patterns = [
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")[^\"]*\"", r'\1\2[REDACTED]"'),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')[^']*'", r"\1\2[REDACTED]'"),
+    # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
+    # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
+    # the end of the key so max_tokens=, token_count=, password_policy= stay
+    # untouched. Keep this block identical in both pattern lists.
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -498,6 +523,11 @@ _redact_patterns = [
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")[^\"]*\"", r'\1\2[REDACTED]"'),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')[^']*'", r"\1\2[REDACTED]'"),
+    # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
+    # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
+    # the end of the key so max_tokens=, token_count=, password_policy= stay
+    # untouched. Keep this block identical in both pattern lists.
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"',}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -572,8 +602,11 @@ STATE_SNAPSHOT_DIRS=("$WORKSPACE")
 # conversations + the whole antigravity-cli root (covers daemon/, log/,
 # implicit/, annotations/, root *.pb/*.pbtxt, conversation_summaries.db*)
 # plus ~/.gemini/config (#470): size manifests only, never copied.
+# #631: these snapshot-only scopes are ALWAYS registered even when absent
+# before the run, so dirs created during the run are captured by the after
+# manifests and fs-diff (snapshot() records `# absent:` for the before side).
 for d in "$HOME/.gemini/antigravity-cli/conversations" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; do
-  [ -d "$d" ] && STATE_SNAPSHOT_DIRS+=("$d")
+  STATE_SNAPSHOT_DIRS+=("$d")
 done
 for d in "${STATE_DIRS[@]}"; do STATE_SNAPSHOT_DIRS+=("$d"); done
 i=0

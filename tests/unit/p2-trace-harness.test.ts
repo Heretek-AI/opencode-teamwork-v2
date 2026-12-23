@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -36,9 +37,11 @@ interface CommandJson {
 
 interface Fixture {
   root: string;
+  auditedRoot: string;
   workspace: string;
   home: string;
   binDir: string;
+  harness: string;
   markerPath: string;
 }
 
@@ -49,6 +52,7 @@ interface RunOptions {
 
 interface RunResult {
   root: string;
+  auditedRoot: string;
   workspace: string;
   status: number | null;
   stdout: string;
@@ -92,22 +96,30 @@ function stubSource(): string {
 
 function createFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), "p2-trace-harness-"));
-  const workspace = join(root, "ws");
+  const auditedRoot = join(root, "audited");
+  const workspace = join(root, "workspace");
   const home = join(root, "home");
   const binDir = join(root, "bin");
+  const scriptDir = join(auditedRoot, ".audit-traces", "bin");
+  mkdirSync(scriptDir, { recursive: true });
   mkdirSync(workspace, { recursive: true });
   mkdirSync(home, { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  const init = spawnSync("git", ["init", "-q"], { cwd: workspace, encoding: "utf8" });
-  if (init.status !== 0) {
-    rmSync(root, { recursive: true, force: true });
-    throw new Error(`git init -q failed: ${init.error?.message ?? init.stderr}`);
+  for (const dir of [auditedRoot, workspace]) {
+    const init = spawnSync("git", ["init", "-q"], { cwd: dir, encoding: "utf8" });
+    if (init.status !== 0) {
+      rmSync(root, { recursive: true, force: true });
+      throw new Error(`git init -q failed: ${init.error?.message ?? init.stderr}`);
+    }
   }
+  const harness = join(scriptDir, "trace-agy.sh");
+  copyFileSync(HARNESS, harness);
+  chmodSync(harness, 0o755);
   const stubPath = join(binDir, "agy");
   const markerPath = join(root, "agy-invoked.marker");
   writeFileSync(stubPath, stubSource());
   chmodSync(stubPath, 0o755);
-  return { root, workspace, home, binDir, markerPath };
+  return { root, auditedRoot, workspace, home, binDir, harness, markerPath };
 }
 
 function readIfExists(filePath: string): string {
@@ -142,7 +154,7 @@ function runHarness(args: string[], options: RunOptions = {}): RunResult {
     const res = spawnSync(
       "bash",
       [
-        HARNESS,
+        fixture.harness,
         TEAM_ID,
         "--workspace",
         fixture.workspace,
@@ -158,7 +170,7 @@ function runHarness(args: string[], options: RunOptions = {}): RunResult {
         timeout: options.timeoutMs ?? 20_000,
       },
     );
-    const teamDir = join(fixture.workspace, ".audit-traces", TEAM_ID);
+    const teamDir = join(fixture.auditedRoot, ".audit-traces", TEAM_ID);
     const runs = existsSync(teamDir) ? readdirSync(teamDir).sort() : [];
     const latest = runs.at(-1);
     const bundle = latest === undefined ? "" : join(teamDir, latest);
@@ -174,6 +186,7 @@ function runHarness(args: string[], options: RunOptions = {}): RunResult {
     const command = JSON.parse(readFileSync(commandPath, "utf8")) as CommandJson;
     return {
       root: fixture.root,
+      auditedRoot: fixture.auditedRoot,
       workspace: fixture.workspace,
       status: res.status,
       stdout: res.stdout,
@@ -410,7 +423,7 @@ describe("trace-agy P2 regressions (#628/#610/#629)", () => {
       (result) => {
         expect(result.status).toBe(0);
         expect(result.spawned).toBe(true);
-        expect(result.bundle.startsWith(result.workspace)).toBe(true);
+        expect(result.bundle.startsWith(result.auditedRoot)).toBe(true);
 
         const manifest = spawnSync("sha256sum", ["-c", "--strict", "MANIFEST.sha256"], {
           cwd: result.bundle,
