@@ -165,6 +165,34 @@ describe("shipped dist entries load standalone (#394)", () => {
     }
   }, 60_000);
 
+  test("dist/plugin/index.js copied alone executes the shipped ping tool (#637)", () => {
+    const nonce = "dist-ping-637";
+    const script = [
+      "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
+      "const p = mod.default;",
+      "const tools = [];",
+      "const editor = { namespace() {}, add(t) { tools.push(t); } };",
+      "let setupError = null;",
+      "try { p.setup({ tool: { transform(fn) { fn(editor); } } }); } catch (error) { setupError = String(error); }",
+      "if (setupError !== null) { console.log(JSON.stringify({ setupError })); process.exit(3); }",
+      "const ping = tools.find((t) => t.name === 'ping');",
+      "if (!ping) { console.log(JSON.stringify({ missing: 'ping' })); process.exit(4); }",
+      "const result = await ping.execute({ message: process.env.TEAMWORK_PING_NONCE });",
+      "console.log(JSON.stringify({ setupError, result }));",
+    ].join("\n");
+    const run = runCaptured(["bun", "-e", script], {
+      env: { TEAMWORK_DIST_PLUGIN: alonePlugin, TEAMWORK_PING_NONCE: nonce },
+    });
+    expectRunOk(run, "execute shipped dist ping copied alone");
+    const lines = run.stdout.trim().split("\n");
+    const summary = JSON.parse(lines[lines.length - 1] as string) as {
+      setupError: unknown;
+      result?: { content?: unknown };
+    };
+    expect(summary.setupError).toBeNull();
+    expect(summary.result?.content).toEqual([{ type: "text", text: `pong:${nonce}` }]);
+  }, 60_000);
+
   test("package.json exports.default + bin resolve to the shipped dist entries and execute (#406)", () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
       exports?: Record<string, Record<string, string>>;
