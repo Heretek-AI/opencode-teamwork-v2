@@ -51,8 +51,11 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   count is above 1, else just `name`),
   `fork` (`{fromMember?, sessionID?}`; context-injection fallback: source
   session's recent context is prepended to the prompt). It creates the
-  workspace/session, posts `@name <brief>`, and prompts the session
-  atomically — never pre-post the brief or predict its `#seq` (step 3).
+  workspace/session, posts `@name <brief>`, then prompts the session —
+  never pre-post the brief or predict its `#seq` (step 3). Partial
+  failure leaves member and session in place (they remain; no rollback):
+  retry `teamwork_swarm_add` with the same name/brief to resume,
+  including posting a missing brief for a bound member (#594).
 - `teamwork_swarm_status` — required `runId`; header counts plus one line
   per member: derived `state` (`killed` wins; a busy bound host session
   reads `working`; a registry `working` whose bound host session is
@@ -65,8 +68,9 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 - `teamwork_swarm_kill` — required `runId`, `name`; optional `force`.
   Land-before-kill refuses unlanded workspace commits (`commitsAhead > 0`
   and `landed !== true`) or a dirty workspace unless `force:true`; merged
-  HEAD auto-lands, `opencode-teamwork land <runId> <member>` marks
-  cherry-picked/unmerged commits (dirty vetoes). Protocol: mark killed →
+  HEAD auto-lands, `opencode-teamwork land <runId> <member>` records
+  landing for clean or dirty trees after cherry-pick/unmerged commit;
+  dirty edits still veto a non-force kill. Protocol: mark killed →
   interrupt, wait to settle → remove workspace and session → post
   `[killed] <name>`; repeat kills are idempotent. Killed names cannot be
   reused — add under a fresh name (`alpha-2`). Only you or the target's
@@ -228,7 +232,7 @@ board members (briefs, receipts, wake/kill, channels, table).
    `@name <follow-up>` to the board, then `teamwork_swarm_prompt` its
    bound session. Only when the bound session is gone (member unbound or
    killed) spawn a replacement under a fresh name. Preferred: a fresh
-   `teamwork_swarm_add` under that fresh name (atomic post + `[teamwork
+   `teamwork_swarm_add` under that fresh name (brief post + `[teamwork
    brief]` prompt, step 3). Manual path only (a session you spawn
    yourself): post the new brief (`@name …`), then spawn a fresh worker
    session told to deliver the brief to itself first — its first blocking
@@ -283,7 +287,7 @@ board members (briefs, receipts, wake/kill, channels, table).
 (`state/role/workspace/lastReadSeq`); exits 1 on corrupt runs/boards/members.
 `opencode-teamwork monitor <runId> [--project <dir>]` prints `stall: none` (exit 0) or stall (exit 3).
 `opencode-teamwork kill <runId> <member> [--force] [--project <dir>]` sets only the cooperative flag (host kill needs a live plugin session; use `teamwork_swarm_kill`).
-`opencode-teamwork land <runId> <member> [--project <dir>]` marks a workspace landed (dirty vetoes).
+`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force kill.
 `opencode-teamwork post <runId> <from> <text...> [--project <dir>]` appends board text (doorbell for parked `board_wait`).
 `opencode-teamwork wake <runId> <member> [--text <text>] [--project <dir>]` posts `@<member> wake` (parked members).
 `opencode-teamwork add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]` registers unbound member (exit 4; bind via `teamwork_swarm_add`).

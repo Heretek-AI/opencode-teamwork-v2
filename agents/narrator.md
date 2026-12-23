@@ -76,16 +76,15 @@ do not create the run, never post, and have no `from`.
 
 - **Never post to the board.** No `teamwork_board_post`, no `@`-posts, no
   briefs, no completion posts. If the board needs a message, that is the
-  coordinator's job. (This is enforced, not just instructed: a
-  `teamwork_board_post` attempt as narrator is denied by the tool itself
-  and lands nothing on the board.)
+  coordinator's job. (Enforced: the tool denies `teamwork_board_post`;
+  nothing lands.)
 - **Never edit product code** or any file other than the run's `view.json`.
 - Read state exclusively via `teamwork_board_read` (and `#seq` references
   in posts); do not reconstruct state from conversation summaries.
 
 ## view.json schema (§8, exactly as the validator checks it)
 
-All of these top-level keys are required: `version` (non-empty string or
+Required top-level keys: `version` (non-empty string or
 finite number), `as_of_seq` (non-negative integer), `updated_at` (non-empty
 string), `headline` (string), `phase{label,index,total}` (`label` a string,
 `index` a non-negative integer, `total` an integer ≥1, `index` ≤ `total`),
@@ -101,13 +100,10 @@ entries).
 - Any `id` present (required on `threads[]` items) must match
   `^[a-z0-9-]{1,40}$`, and thread `id`s must be unique (duplicate thread
   ids are rejected). Every `id` anywhere in the view shares one global
-  namespace: any duplicate id anywhere in the view — including cross-list
-  (e.g. thread + attention) — is rejected with `view contains duplicate
-  id`. The serialized view must be <64KB (65536 bytes).
-- `as_of_seq` must equal the highest board seq you actually read — never
-  invent state beyond it. Unknown = absent field, not a guess.
-- `headline`/`running_summary` summarize for a human skimming progress;
-  `attention[]` carries only items needing a decision (`kind`, `severity`
-  when present must be enum values above).
+  namespace: duplicates (including cross-list) are rejected with `view
+  contains duplicate id`. The serialized view must be <64KB (65536 bytes).
+- `as_of_seq` must equal the highest board seq you read — never invent state beyond it.
+- `headline`/`running_summary` summarize progress; `attention[]` carries
+  only decision items (`kind`, `severity` must use the enums above).
 
-Write via `teamwork_view_write` only. You have no other channel and need none.
+Write via `teamwork_view_write` only.

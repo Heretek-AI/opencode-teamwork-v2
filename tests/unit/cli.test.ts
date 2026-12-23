@@ -2374,12 +2374,12 @@ describe("P2 #350: CLI lifecycle parity (kill exit codes, post/wake/add)", () =>
       addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
       const wake = captureIO({ env, projectDir: xdg });
       expect(await main(["wake", handle.runId, "alpha", "--text", "custom doorbell text"], wake.io)).toBe(0);
-      expect(wake.out).toEqual(["#1 coordinator: custom doorbell text"]);
+      expect(wake.out).toEqual(["#1 coordinator: @alpha custom doorbell text"]);
       const board = captureIO({ env, projectDir: xdg });
       expect(await main(["board", handle.runId], board.io)).toBe(0);
-      expect(board.out).toEqual(["#1 coordinator: custom doorbell text"]);
+      expect(board.out).toEqual(["#1 coordinator: @alpha custom doorbell text"]);
       expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => m.text)).toEqual([
-        "custom doorbell text",
+        "@alpha custom doorbell text",
       ]);
     } finally {
       rmSync(xdg, { recursive: true, force: true });
