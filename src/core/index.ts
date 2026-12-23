@@ -6968,10 +6968,15 @@ function replaceMemberWorkspace(
  *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
  *
  * The member must exist and be live; `projectDir` is canonicalized with
- * {@link canonicalProjectDir} semantics (missing dir fails `not_found`).
- * Idempotence: a member already holding a workspace path returns it
- * unchanged when mode+path match this request, and fails `invalid_member`
- * otherwise. Git failures fail closed (`io`) with no record update and a
+ * {@link canonicalProjectDir} semantics (missing dir fails `not_found`)
+ * and must be the run's recorded project or a worktree of the same
+ * repository — a foreign-repo `projectDir` fails `invalid_member` before
+ * any git mutation (#663 P2, #534). Idempotence: a member already holding
+ * a workspace path returns it unchanged when mode+path match this
+ * request, and fails `invalid_member` otherwise; a path-present
+ * share/branch record without `baseHead` fails closed (`io`) instead of
+ * returning an uncountable workspace (#663 P2). Git failures fail closed
+ * (`io`) with no record update and a
  * best-effort cleanup of any partially created wsDir. A post-publication
  * failure after `members.json` lands (`RunError.published`, #7) propagates
  * WITHOUT cleanup so the published workspace checkout/branch survive.
@@ -7119,6 +7124,24 @@ function createMemberWorkspaceInner(
     return failInvalidMember(`cannot create a workspace for killed member: ${member.name}`);
   }
   const canonicalProject = canonicalProjectDir(projectDir);
+  // #663 (P2): the caller checkout must be the run's recorded project or a
+  // worktree of the same repository (#534 — the same validation
+  // refresh/remove apply via validatedWorkspaceRoot against the trusted
+  // run project). A foreign-repo projectDir fails invalid_member BEFORE
+  // any worktree/branch/exclude mutation; previously it persisted a
+  // foreign rootDir that refresh/remove then refused forever (a permanent
+  // cross-repo wedge). The run project itself skips the git listing so
+  // non-repo runs keep their existing behavior (share/branch fail io at
+  // the git legs, inherit needs no git).
+  const canonicalRunProject = canonicalProjectDir(loadRun(dir, options).projectDir);
+  if (canonicalProject !== canonicalRunProject) {
+    const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
+    if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalProject, root))) {
+      return failInvalidMember(
+        `member ${member.name} workspace projectDir escapes the run project's repository: ${boundedEcho(canonicalProject)}`,
+      );
+    }
+  }
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
   const expectedPath =
     mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
@@ -7132,6 +7155,16 @@ function createMemberWorkspaceInner(
     const existingExpected =
       mode === "inherit" ? existingRoot : join(existingRoot, ".teamwork-workspaces", runId, member.name);
     if (member.workspace.mode === mode && (existingPath === expectedPath || existingPath === existingExpected)) {
+      // #663 (P2): a path-present share/branch record without baseHead has
+      // an unknown ahead-count; returning it as-is would let refresh/land
+      // report commitsAhead=0 and launder sole-copy commits into a kill.
+      // Fail closed (io), mirroring refresh.
+      if (mode !== "inherit" && member.workspace.baseHead === undefined) {
+        return fail(
+          "io",
+          `cannot create workspace for member ${member.name}: existing workspace record has a path but no baseHead`,
+        );
+      }
       return { ...member.workspace };
     }
     return failInvalidMember(
@@ -7378,8 +7411,10 @@ function createMemberWorkspaceInner(
 /**
  * Refresh a share/branch workspace's `commitsAhead`, `dirty`, and
  * `landed` (§3.2): `git rev-list --count <baseHead>..HEAD` plus a
- * porcelain survey inside the workspace (an absent `baseHead` refreshes
- * the count to 0; a recorded-but-unreachable baseHead fails `io`). A
+ * porcelain survey inside the workspace (a path-present record with an
+ * absent `baseHead` fails closed `io` — the ahead-count is unknown and
+ * must never read as 0/landed, #663 P2 cf. #525; a
+ * recorded-but-unreachable baseHead fails `io`). A
  * clean workspace whose HEAD is already an ancestor of the project HEAD
  * auto-sets `landed` (#524). In branch mode the count is the union over
  * HEAD and the member branch tip (`teamwork/<runId>/<member>` inside the
@@ -7470,6 +7505,17 @@ function refreshMemberWorkspaceInner(
         commitsAhead = Number(unionText);
       }
     }
+  } else {
+    // #663 (P2): a path-present share/branch record without baseHead has
+    // an unknown ahead-count — without baseHead there is nothing to count
+    // from (the branch tip alone cannot count ahead). Fail closed (io)
+    // like #525's landedHead-missing precedent; never refresh the count
+    // to 0, which land/the kill guard would read as landed and destroy
+    // sole-copy branch commits.
+    return fail(
+      "io",
+      `cannot refresh workspace for member ${member.name}: workspace record has a path but no baseHead`,
+    );
   }
   // Uncommitted work is member work too (#332): survey porcelain state
   // alongside the commit count so land/kill guards can refuse to
