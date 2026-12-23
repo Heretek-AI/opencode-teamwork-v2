@@ -2713,10 +2713,12 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
       typeof land["commitsAhead"] === "number" && Number.isFinite(land["commitsAhead"])
         ? Math.trunc(land["commitsAhead"] as number)
         : 0;
-    const landed = land["landed"] === true || commitsAhead === 0;
+    // #552: landMemberWorkspace returns landed:false for a dirty tree even
+    // when commitsAhead is 0; only an explicit landed:true may proceed.
+    const landed = land["landed"] === true;
     if (!landed) {
       throw new Error(
-        `member ${member} has unlanded work (commitsAhead=${commitsAhead}): land its workspace first, or re-run with --force`,
+        `member ${member} has unlanded work (commitsAhead=${commitsAhead}${commitsAhead === 0 ? "; uncommitted/dirty workspace" : ""}): land its workspace first, or re-run with --force`,
       );
     }
   }
