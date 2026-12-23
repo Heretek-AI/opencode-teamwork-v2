@@ -1781,6 +1781,26 @@ function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecor
 }
 
 /**
+ * Effective bound member for a caller session (#655): the claimed run's
+ * registry first (`callerBoundMember`), then the project-wide scan
+ * (`boundMemberInAnyRun`) — mirrors the `assertSpawnAllowed` fallthrough
+ * so a session bound to a non-coordinator member in ANY run of this
+ * project is settled by its binding over a claimed `coordinator` agent
+ * name on the non-spawn coordinator gates. Null when unbound. Corrupt
+ * registries throw through to the surrounding guard (fail closed),
+ * exactly like the spawn path.
+ */
+function effectiveBoundMember(runDir: string, callCtx: unknown, projectDir: string): MemberRecord | null {
+  const caller = callerBoundMember(runDir, callCtx);
+  if (caller !== null) return caller;
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) return null;
+  const foreign = boundMemberInAnyRun(projectDir, sessionID);
+  if (foreign !== null) registerBoundSessionID(foreign.sessionID);
+  return foreign;
+}
+
+/**
  * Hook spawn-denial verdict for a session (#325): the process-local set
  * first, then the registry scan (a binding from another process must
  * deny in a fresh process too). A scan failure denies fail-closed for
@@ -5560,6 +5580,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
+        // #655: a session bound to a non-coordinator member (the binding
+        // is the authority, as in assertSpawnAllowed) must not post as
+        // coordinator on a claimed coordinator agent — that forges
+        // from:"coordinator" past the #113 anti-spoof binding. A bound
+        // coordinator record is not vetoed; posting as itself is untouched.
+        if (from.trim().replace(/^@+/, "").toLowerCase() === "coordinator" && isCoordinatorAgent(callCtx)) {
+          const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+          if (boundCaller !== null && boundCaller.name !== "coordinator") {
+            throw new InputError(
+              `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as coordinator; the binding is the authority, only the coordinator may post as coordinator`,
+            );
+          }
+        }
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
         // bind/verify against this execute session BEFORE the append —
         // a different live session or a killed member is a hard ERROR
@@ -5770,12 +5803,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         if (targetKey === "coordinator") {
-          const callerMember = callerBoundMember(runDir, callCtx);
-          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+          const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+          // #655: a bound non-coordinator member's binding vetoes its
+          // claimed coordinator agent (spawn doctrine, all gates).
+          const coordinatorClaimVetoed =
+            isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+          const coordinatorAuthorized =
+            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) || callerMember?.name === "coordinator";
           if (!coordinatorAuthorized) {
             const agent = agentOf(callCtx);
             throw new InputError(
-              `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+              coordinatorClaimVetoed && callerMember !== null
+                ? `board_wait denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not wait as member "coordinator"; the binding is the authority`
+                : `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
             );
           }
         }
@@ -5968,7 +6008,18 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `plan_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
           );
         }
-        writePlan(runDirFor(ctx, runId), plan);
+        const runDir = runDirFor(ctx, runId);
+        // #655: binding is the authority — a session bound to a
+        // non-coordinator member does not gain plan_write by claiming
+        // the coordinator agent (mirrors assertSpawnAllowed). A bound
+        // coordinator record is not vetoed.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          throw new InputError(
+            `plan_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write plan as coordinator; the binding is the authority, only the coordinator may write plan.json`,
+          );
+        }
+        writePlan(runDir, plan);
         return jsonResult({ ok: true, runId });
       }),
   });
@@ -6548,13 +6599,20 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (target.name === "coordinator") {
           throw new InputError("swarm_kill denied: the coordinator cannot be killed");
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        // #655: binding over claim — a bound non-coordinator member's
+        // claimed coordinator agent contributes no authority here; its
+        // parentMember authority below is unaffected.
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
         const authorized =
-          isCoordinatorAgent(callCtx) ||
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
           (callerMember !== null && target.parentMember === callerMember.name);
         if (!authorized) {
           throw new InputError(
-            `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+            coordinatorClaimVetoed && callerMember !== null
+              ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+              : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
           );
         }
         // #336 subtree: collect the target's parentMember descendants
@@ -6795,13 +6853,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt denied: member ${target.name} is unbound (no session to prompt); create/resume it with swarm_add first`,
           );
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        // #655: binding over claim (see swarm_kill) — parentMember
+        // authority is unaffected by the coordinator-claim veto.
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
         const authorized =
-          isCoordinatorAgent(callCtx) ||
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
           (callerMember !== null && target.parentMember === callerMember.name);
         if (!authorized) {
           throw new InputError(
-            `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
+            coordinatorClaimVetoed && callerMember !== null
+              ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not prompt ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+              : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
           );
         }
         const promptFn = requireHostSessionFn(ctx, "prompt");
@@ -6859,7 +6923,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           requireValidMemberName(nameOpt, "name");
         }
         const runDir = runDirFor(ctx, runId);
-        const callerMember = callerBoundMember(runDir, callCtx);
+        // #655: effective (project-wide) binding, so a bound
+        // non-coordinator member cannot reach the coordinator
+        // self-switch branch or the named-target gate by claiming the
+        // coordinator agent — see the named-target check below.
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
         const targetName = nameOpt ?? callerMember?.name;
         if (targetName === undefined) {
           if (!isCoordinatorAgent(callCtx)) {
@@ -6901,13 +6969,20 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // may re-model a member. This covers named self-switches and the
         // no-name path after it resolves to the caller-bound member, so a
         // bound worker can no longer re-price its own or others' model.
+        // #655: binding over claim — a bound non-coordinator member's
+        // claimed coordinator agent contributes no authority here; its
+        // coordinator-record / parentMember authority is unaffected.
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
         const modelAuthorized =
-          isCoordinatorAgent(callCtx) ||
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
           callerMember?.name === "coordinator" ||
           (callerMember !== null && target.parentMember === callerMember.name);
         if (!modelAuthorized) {
           throw new InputError(
-            `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+            coordinatorClaimVetoed && callerMember !== null
+              ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+              : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
           );
         }
         // Effort-only switch resolves against the target's declared model,
@@ -7071,6 +7146,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
+        // #655: binding is the authority — a claimed coordinator agent
+        // does not authorize a session bound to a non-coordinator
+        // member. A bound coordinator record is not vetoed.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          throw new InputError(
+            `swarm_title denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not set title as coordinator; the binding is the authority, only the coordinator may set the run title`,
+          );
+        }
         // #613: control characters (CR/LF/DEL/C0) would forge lines in
         // swarm_status, so refuse them before any mutation; core
         // setRunTitle enforces the same invariant.
