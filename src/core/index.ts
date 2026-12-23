@@ -5115,9 +5115,30 @@ function cleanupPartialWorkspace(
   }
 }
 
-/** Whether `refs/heads/<branch>` already resolves in the project repo (pre-attempt probe for D9 ownership). */
-function gitBranchExists(canonicalProject: string, branch: string): boolean {
-  return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
+/** Tri-state git ref probe: presence/absence are distinct from a probe failure. */
+type GitBranchProbe = { state: "present" | "absent" } | { state: "failed"; result: GitRunResult };
+
+/**
+ * `rev-parse --verify --quiet` exits 1 for a genuinely absent ref and 128
+ * for fatal errors (without --quiet a missing ref also exits 128). Only a
+ * clean exit 1 is "absent"; spawn errors, signals, timeouts, and other
+ * exits are probe failures that callers must fail closed on.
+ */
+function isGitRefAbsent(result: GitRunResult): boolean {
+  return result.spawnErrorCode === undefined && result.signal === null && result.status === 1;
+}
+
+/**
+ * Whether `refs/heads/<branch>` already resolves in the project repo
+ * (pre-attempt probe for D9 ownership). Tri-state so a probe failure is
+ * never collapsed to "branch absent" — callers must fail closed (`io`)
+ * before any creation/cleanup that could touch the ref.
+ */
+function probeGitBranch(canonicalProject: string, branch: string): GitBranchProbe {
+  const result = runGit(["-C", canonicalProject, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  if (gitOk(result)) return { state: "present" };
+  if (isGitRefAbsent(result)) return { state: "absent" };
+  return { state: "failed", result };
 }
 
 /** Current branch checked out in `dir`, or null when not on a branch / not a repo. */
@@ -5141,25 +5162,45 @@ function countCommitsAhead(wsDir: string, baseHead: string, memberName: string):
   return Number(text);
 }
 
-/** Tip sha of `refs/heads/<branch>` in the project repo, or null when absent/unreadable. */
-function shareBranchTipSha(canonicalProject: string, branch: string): string | null {
-  const result = runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
-  if (!gitOk(result)) return null;
+/** Tri-state tip probe: genuine absence vs an unreadable/probe-failed ref. */
+type ShareBranchTip =
+  | { state: "present"; sha: string }
+  | { state: "absent" }
+  | { state: "failed" };
+
+/**
+ * Tip sha of `refs/heads/<branch>` in the project repo, or a non-present
+ * state distinguishing genuine absence from a probe failure (fatal exit,
+ * spawn error, timeout/signal, or malformed sha output). Callers must
+ * preserve the branch on `failed`, never treat it as absent.
+ */
+function shareBranchTip(canonicalProject: string, branch: string): ShareBranchTip {
+  const result = runGit([
+    "-C",
+    canonicalProject,
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}^{commit}`,
+  ]);
+  if (!gitOk(result)) return { state: isGitRefAbsent(result) ? "absent" : "failed" };
   const sha = gitFirstLine(result).toLowerCase();
-  return GIT_SHA_PATTERN.test(sha) ? sha : null;
+  return GIT_SHA_PATTERN.test(sha) ? { state: "present", sha } : { state: "failed" };
 }
 
 /**
  * Whether a share branch may be deleted on workspace removal (#324
  * semantics, chosen deliberately): delete only when the step cannot
- * destroy the sole copy of member work — the branch is absent, its tip
- * is exactly the recorded baseHead (no commits were added), the
+ * destroy the sole copy of member work — the branch is genuinely absent,
+ * its tip is exactly the recorded baseHead (no commits were added), the
  * coordinator marked the workspace landed, or its tip is already an
- * ancestor of the project HEAD. Otherwise the branch is PRESERVED and
- * a later same-name create adopts it (see createMemberWorkspaceInner);
- * blindly `-D`-ing on remove would compound the dirty-work loss (#332).
- * This governs only ref retention after the worktree itself is removed;
- * it never decides the worktree's fate.
+ * ancestor of the project HEAD. A probe failure (fatal exit, spawn error,
+ * timeout/signal, malformed tip) leaves the tip unknown and PRESERVES the
+ * branch. Otherwise the branch is PRESERVED and a later same-name create
+ * adopts it (see createMemberWorkspaceInner); blindly `-D`-ing on remove
+ * would compound the dirty-work loss (#332). This governs only ref
+ * retention after the worktree itself is removed; it never decides the
+ * worktree's fate.
  */
 function shareBranchSafeToDelete(
   canonicalProject: string,
@@ -5167,10 +5208,13 @@ function shareBranchSafeToDelete(
   landed: boolean | undefined,
   baseHead: string | undefined,
 ): boolean {
-  const tip = shareBranchTipSha(canonicalProject, branch);
-  if (tip === null) return true;
+  const tip = shareBranchTip(canonicalProject, branch);
+  // Genuinely absent: nothing to preserve (the branch -D is a no-op).
+  if (tip.state === "absent") return true;
+  // Probe failure or malformed tip: branch state is unknown, so preserve it.
+  if (tip.state === "failed") return false;
   if (landed === true) return true;
-  if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip === baseHead.toLowerCase()) return true;
+  if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip.sha === baseHead.toLowerCase()) return true;
   const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
   return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
 }
@@ -5396,7 +5440,11 @@ function createMemberWorkspaceInner(
   let createdBranch: string | null = null;
   let adoptedExisting = false;
   if (mode === "share") {
-    const branchExistedBefore = gitBranchExists(canonicalProject, branch);
+    const branchProbe = probeGitBranch(canonicalProject, branch);
+    if (branchProbe.state === "failed") {
+      return failGitIo(`cannot probe existing share branch for member ${member.name}`, branchProbe.result);
+    }
+    const branchExistedBefore = branchProbe.state === "present";
     if (existedBefore && workspaceBranchOf(wsDir) === branch) {
       adoptedExisting = true;
     } else if (branchExistedBefore && !existedBefore) {
@@ -5649,7 +5697,14 @@ function removeMemberWorkspaceInner(
     const expectedWs = join(wsRootParent, member.name);
     const branch = `teamwork/${runId}/${member.name}`;
     const wsExists = pathExistsLstat(expectedWs);
-    const branchExists = member.workspace.mode === "share" && gitBranchExists(canonicalProject, branch);
+    let branchExists = false;
+    if (member.workspace.mode === "share") {
+      const branchProbe = probeGitBranch(canonicalProject, branch);
+      if (branchProbe.state === "failed") {
+        return failGitIo(`cannot probe preserved share branch for member ${member.name}`, branchProbe.result);
+      }
+      branchExists = branchProbe.state === "present";
+    }
     if (!wsExists && !branchExists) {
       failInvalidMember(`member ${member.name} has no workspace path to remove`);
     }
