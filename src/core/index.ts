@@ -864,6 +864,141 @@ export function projectKeyForProjectDir(projectDir: string): string {
 }
 
 /**
+ * Per-project persisted workflow spawn-depth provenance (#557): created
+ * workflow/swarm sessions mapped to their plugin-accounted depth. Stored
+ * under the canonical store as `<store>/<projectKey>/workflow-depths.json`
+ * so a fresh plugin process still refuses budget-busting spawns from a
+ * session whose workflow already settled. Missing file = empty map;
+ * symlinks, corrupt JSON, oversize or malformed entries fail closed with
+ * RunError — never a silent empty map.
+ */
+const MAX_WORKFLOW_DEPTHS_BYTES = 256 * 1024;
+const MAX_WORKFLOW_DEPTH_ENTRIES = 4096;
+const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
+const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
+
+function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): string {
+  const base = storeRootPath(options);
+  const key = projectKeyForProjectDir(projectDir);
+  return join(base, key, "workflow-depths.json");
+}
+
+function validateWorkflowDepthEntry(
+  sessionID: unknown,
+  depth: unknown,
+  filePath: string,
+  code: RunErrorCode,
+): { sessionID: string; depth: number } {
+  if (
+    typeof sessionID !== "string" ||
+    sessionID.trim() === "" ||
+    byteLength(sessionID) > MAX_WORKFLOW_DEPTH_KEY_BYTES ||
+    /[\u0000-\u001f\u007f]/.test(sessionID)
+  ) {
+    fail(code, `workflow depth session id is invalid in ${filePath}`);
+  }
+  if (
+    typeof depth !== "number" ||
+    !Number.isSafeInteger(depth) ||
+    depth < 0 ||
+    depth > MAX_WORKFLOW_DEPTH_VALUE
+  ) {
+    fail(code, `workflow depth value for ${boundedEcho(sessionID)} is invalid in ${filePath}`);
+  }
+  return { sessionID, depth };
+}
+
+/** Load persisted workflow session depths for a project; missing file = `{}`. */
+export function loadWorkflowSessionDepths(
+  projectDir: string,
+  options?: StoreOptions,
+): Record<string, number> {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  assertNoSymlinkComponents(base, filePath);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") {
+      return Object.create(null) as Record<string, number>;
+    }
+    throw error;
+  }
+  if (byteLength(content) > MAX_WORKFLOW_DEPTHS_BYTES) {
+    fail("invalid_json", `workflow-depths.json exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap: ${filePath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail("invalid_json", `workflow-depths.json must contain an object: ${filePath}`);
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length > MAX_WORKFLOW_DEPTH_ENTRIES) {
+    fail("invalid_json", `workflow-depths.json exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap: ${filePath}`);
+  }
+  const out = Object.create(null) as Record<string, number>;
+  for (const [sessionID, depth] of entries) {
+    const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_json");
+    out[validated.sessionID] = validated.depth;
+  }
+  return out;
+}
+
+function normalizeWorkflowDepthsForWrite(
+  depths: ReadonlyMap<string, number> | Record<string, number>,
+  filePath: string,
+): Record<string, number> {
+  const entries: Array<[string, number]> =
+    depths instanceof Map ? [...depths.entries()] : Object.entries(depths as Record<string, number>);
+  if (entries.length > MAX_WORKFLOW_DEPTH_ENTRIES) {
+    fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap`);
+  }
+  const out = Object.create(null) as Record<string, number>;
+  for (const [sessionID, depth] of entries) {
+    const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
+    out[validated.sessionID] = validated.depth;
+  }
+  return out;
+}
+
+/** Persist a complete workflow session-depth map for a project (atomic, owner-only). */
+export function saveWorkflowSessionDepths(
+  projectDir: string,
+  depths: ReadonlyMap<string, number> | Record<string, number>,
+  options?: StoreOptions,
+): void {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  const normalized = normalizeWorkflowDepthsForWrite(depths, filePath);
+  const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
+  if (byteLength(serialized) > MAX_WORKFLOW_DEPTHS_BYTES) {
+    fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap`);
+  }
+  writeJsonAtomic(filePath, normalized);
+}
+
+/** Record one created session's spawn depth (read-modify-write, fail-closed). */
+export function saveWorkflowSessionDepth(
+  projectDir: string,
+  sessionID: string,
+  depth: number,
+  options?: StoreOptions,
+): void {
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
+  const current = loadWorkflowSessionDepths(projectDir, options);
+  current[validated.sessionID] = validated.depth;
+  saveWorkflowSessionDepths(projectDir, current, options);
+}
+
+/**
  * All store keys for a project, write key (wide v3) first, then the legacy
  * v2 (git-parent, 31+8) and v1 (checkout-dir, 31+8) keys, de-duplicated.
  * Listing/resolve enumerate every entry; creation writes only to the first

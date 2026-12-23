@@ -136,7 +136,8 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -164,6 +165,7 @@ import {
   listRunsDetailed,
   loadMembers,
   loadRun,
+  loadWorkflowSessionDepths,
   markMemberKilled,
   memberBySession,
   mentionsFromText,
@@ -175,6 +177,7 @@ import {
   removeMemberWorkspace,
   resolveRunDir,
   RunError,
+  saveWorkflowSessionDepth,
   setRunTitle,
   subscribeMember,
   unsubscribeMember,
@@ -783,21 +786,119 @@ function bestEffortUpdateMember(
 const boundMemberSessionIDs = new Set<string>();
 
 /**
- * Host `subagent_depth` budget (v2.6.6 runtime default 2, GROUND_TRUTH §9)
- * and plugin-side spawn-depth accounting (#322): `session.create` is
+ * Host `subagent_depth` budget is config-gated (#558, GROUND_TRUTH §9):
+ * resolved per spawn call from global (`$XDG_CONFIG_HOME/opencode/
+ * opencode.json`, blank/relative fallback ~/.config) and project
+ * (`<project>/opencode.json`) config files, project-present overriding
+ * global-present and absent configs defaulting to the v2.6.6 runtime
+ * default 2.
+ *
+ * Plugin-side spawn-depth accounting (#322/#557): `session.create` is
  * parentless (no parentID field in the proven shape), so the host depth
  * walk never sees teamwork-created sessions. Each session this process
- * creates via `workflow_run`/`swarm_add` is recorded at caller-depth + 1;
- * a caller already at the budget may not spawn another session. Bound
- * swarm members are denied outright (see `assertSpawnAllowed`), so in
- * practice the depth map binds workflow-created children. Process-local
- * like the workflow records: lost on unload, never persisted.
+ * creates via `workflow_run`/`swarm_add` is recorded at caller-depth + 1
+ * in memory AND persisted per project via core (workflow-depths.json) so a
+ * fresh process still refuses budget-busting spawns from sessions whose
+ * workflow already settled. Bound swarm members are denied outright (see
+ * `assertSpawnAllowed`), so in practice the depth map binds workflow-created
+ * children. Persisted provenance is never deleted by settle/unload cleanup.
  */
-const HOST_SUBAGENT_DEPTH_BUDGET = 2;
+const DEFAULT_HOST_SUBAGENT_DEPTH = 2;
 const workflowSessionDepths = new Map<string, number>();
 
 function spawnDepthOfSession(sessionID: string | null): number {
   return sessionID === null ? 0 : (workflowSessionDepths.get(sessionID) ?? 0);
+}
+
+function configErrnoCode(error: unknown): string | undefined {
+  try {
+    if (typeof error === "object" && error !== null && "code" in error) {
+      const code = (error as { code?: unknown }).code;
+      return typeof code === "string" ? code : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function globalOpencodeConfigPath(): string {
+  // #328 parity with CLI: empty/blank or relative XDG_CONFIG_HOME falls
+  // back to ~/.config (never resolves against cwd).
+  const raw = process.env["XDG_CONFIG_HOME"];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const base = trimmed !== "" && isAbsolute(trimmed) ? trimmed : join(homedir(), ".config");
+  return join(base, "opencode", "opencode.json");
+}
+
+/**
+ * Read `experimental.subagent_depth` from one config file (#558): single
+ * O_NOFOLLOW|O_NONBLOCK open + fstat regular-file guard; absent path
+ * (ENOENT/ENOTDIR) returns undefined, corrupt/non-object/symlink/non-regular/
+ * read errors throw so callers fail closed. Returns undefined when present
+ * config omits the field (absent configs inherit/default).
+ */
+function readSubagentDepthFromConfig(filePath: string): number | undefined {
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = configErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    if (code === "ELOOP") throw new Error(`refusing symlinked config ${boundedEcho(filePath)}`);
+    throw new Error(`cannot open config ${boundedEcho(filePath)}: ${detailText(error)}`);
+  }
+  let content: string | undefined;
+  let failure: string | undefined;
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      failure = `config is not a regular file: ${boundedEcho(filePath)}`;
+    } else {
+      content = readFileSync(fd, "utf8");
+    }
+  } catch (error) {
+    failure = `cannot read config ${boundedEcho(filePath)}: ${detailText(error)}`;
+  }
+  try {
+    closeSync(fd);
+  } catch (error) {
+    if (failure === undefined) failure = `cannot close config ${boundedEcho(filePath)}: ${detailText(error)}`;
+  }
+  if (failure !== undefined) throw new Error(failure);
+  if (content === undefined) throw new Error(`config could not be read: ${boundedEcho(filePath)}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    throw new Error(`invalid JSON in config ${boundedEcho(filePath)}`);
+  }
+  if (!isRecord(parsed)) throw new Error(`config root is not an object: ${boundedEcho(filePath)}`);
+  const experimental = parsed["experimental"];
+  if (experimental === undefined) return undefined;
+  if (!isRecord(experimental)) {
+    throw new Error(`config experimental is not an object: ${boundedEcho(filePath)}`);
+  }
+  const depth = experimental["subagent_depth"];
+  if (depth === undefined) return undefined;
+  if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) {
+    throw new Error(
+      `config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(filePath)}`,
+    );
+  }
+  return depth;
+}
+
+/** Resolve the effective host spawn-depth budget for a project (#558). */
+function resolveSubagentDepthBudget(projectDir: string): number {
+  const globalDepth = readSubagentDepthFromConfig(globalOpencodeConfigPath());
+  const projectDepth = readSubagentDepthFromConfig(join(projectDir, "opencode.json"));
+  if (projectDepth !== undefined) return projectDepth;
+  if (globalDepth !== undefined) return globalDepth;
+  return DEFAULT_HOST_SUBAGENT_DEPTH;
 }
 
 /**
@@ -808,9 +909,9 @@ function spawnDepthOfSession(sessionID: string | null): number {
  * `wfCallTool` re-enters the nested `workflow_run` execute under an
  * AsyncLocalStorage scope of `rt.callerDepth + 1`; this workflow's own
  * execution likewise runs under its effective depth. `assertSpawnAllowed`
- * takes the max of session depth and this inherited depth, so recursion
- * is refused at the host `subagent_depth` budget exactly like a directly
- * spawned child would be.
+ * takes the max of session depth, persisted depth provenance, and this
+ * inherited depth, so recursion is refused at the config-gated host
+ * `subagent_depth` budget exactly like a directly spawned child would be.
  */
 const workflowNestingDepth = new AsyncLocalStorage<number>();
 
@@ -839,9 +940,10 @@ function registerBoundSessionID(sessionID: unknown): void {
 /**
  * Forget a session this process bound (#325): called on swarm_kill (every
  * killed member incl. descendants), so the bound set does not accumulate
- * dead session IDs across kills. (Workflow spawn-depth entries persist
- * for the life of this process by design — #322 in-process accounting;
- * the registry scan below remains the cross-process authority regardless.)
+ * dead session IDs across kills. (In-memory workflow spawn-depth entries
+ * are dropped too; per-project persisted provenance #557 stays on disk —
+ * settle cleanup never deletes it.) The registry scan below remains the
+ * cross-process binding authority regardless.
  */
 function unregisterBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") {
@@ -1590,17 +1692,19 @@ function isCoordinatorAgent(callCtx: unknown): boolean {
  *   without a runDir, this process's bound-session set is the fallback;
  * - an unbound swarm subagent-role caller (worker/narrator/monitor/
  *   verifier, deny-direction tokens like the hooks) is denied;
- * - a caller already at the host `subagent_depth` budget (plugin-accounted
- *   for workflow-created sessions) is denied.
+ * - a caller already at the config-gated host `subagent_depth` budget
+ *   (plugin-accounted in memory for workflow-created sessions, plus
+ *   per-project persisted provenance #557) is denied.
  * Returns the caller spawn depth (0 for a fresh primary/coordinator
- * session). A corrupt registry throws through `callerBoundMember` to the
- * surrounding guard (ERROR content) — fail closed, never coordinator.
+ * session). A corrupt registry or unreadable depth config/depth registry
+ * throws through to the surrounding guard (ERROR content) — fail closed,
+ * never coordinator.
  */
 function assertSpawnAllowed(
   runDir: string | undefined,
   callCtx: unknown,
   toolName: string,
-  projectDir?: string,
+  projectDir: string,
 ): number {
   const sessionID = callSessionID(callCtx);
   let runDirBindingMissed = true;
@@ -1624,7 +1728,7 @@ function assertSpawnAllowed(
         `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
       );
     }
-    if (sessionID !== null && projectDir !== undefined) {
+    if (sessionID !== null) {
       // #325/#550: scan this project's registries so a binding made by
       // another process (empty set in this process) still denies even when
       // the caller supplied a runId for a different run. Scan failures
@@ -1647,12 +1751,31 @@ function assertSpawnAllowed(
     );
   }
   // #329: the caller's effective depth is the max of its plugin-accounted
-  // session depth and any inherited workflow nesting (call_tool recursion
-  // reuses the caller session, so session depth alone reads 0 there).
-  const depth = Math.max(spawnDepthOfSession(sessionID), inheritedWorkflowDepth());
-  if (depth >= HOST_SUBAGENT_DEPTH_BUDGET) {
+  // session depth, any inherited workflow nesting (call_tool recursion
+  // reuses the caller session, so session depth alone reads 0 there), and
+  // its per-project persisted depth provenance (#557, fresh-process gate).
+  let persistedDepth = 0;
+  if (sessionID !== null) {
+    try {
+      persistedDepth = loadWorkflowSessionDepths(projectDir)[sessionID] ?? 0;
+    } catch (error) {
+      throw new InputError(
+        `${toolName} spawn denied: workflow depth registry unreadable for project: ${detailText(error)}`,
+      );
+    }
+  }
+  let depthBudget: number;
+  try {
+    depthBudget = resolveSubagentDepthBudget(projectDir);
+  } catch (error) {
     throw new InputError(
-      `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${HOST_SUBAGENT_DEPTH_BUDGET}); creating another session would exceed the depth budget`,
+      `${toolName} spawn denied: host subagent_depth config unreadable: ${detailText(error)}`,
+    );
+  }
+  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth, inheritedWorkflowDepth());
+  if (depth >= depthBudget) {
+    throw new InputError(
+      `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${depthBudget}); creating another session would exceed the depth budget`,
     );
   }
   return depth;
@@ -2080,14 +2203,28 @@ class BudgetExceeded extends WorkflowError {
  */
 interface BudgetScopeState {
   cancelled: boolean;
+  /** Active workflow sleepers woken when the deadline cancels this scope (#555). */
+  waiters: Set<() => void>;
 }
 
 const workflowBudgetScope = new AsyncLocalStorage<BudgetScopeState>();
 
+/** Non-throwing probe for an expired/cancelled budget scope (#556). */
+function budgetScopeCancelled(): boolean {
+  return workflowBudgetScope.getStore()?.cancelled === true;
+}
+
 function assertBudgetScopeActive(): void {
-  if (workflowBudgetScope.getStore()?.cancelled === true) {
+  if (budgetScopeCancelled()) {
     throw new BudgetExceeded("workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)");
   }
+}
+
+function notifyBudgetScopeCancelled(state: BudgetScopeState): void {
+  state.cancelled = true;
+  const waiters = [...state.waiters];
+  state.waiters.clear();
+  for (const wake of waiters) wake();
 }
 
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
@@ -2137,6 +2274,8 @@ interface WorkflowRecord {
   status: WorkflowStatusValue;
   /** Set by workflow_status cancel / plugin unload (#333): primitives refuse new work and settle keeps `cancelled`. */
   cancelled: boolean;
+  /** Set when the run promise enters settle/finally (#556): late creates must never commit/track. */
+  settled: boolean;
   /** Runtime captured at launch so cancel/unload can interrupt+clean up without the launching call (#333). */
   runtime?: WorkflowRuntime;
   /** Parent workflow record when launched via nested `call_tool` (#553). */
@@ -2154,6 +2293,14 @@ interface WorkflowRecord {
   ephemeralMembers: string[];
   sessions: Set<string>;
   createdSessions: Set<string>;
+  /** Cancellation wakeups for active workflow sleeps (#555). */
+  cancelWaiters: Set<() => void>;
+  /** Durable cleanup state (#559): initialized once from created/member lists, cleared item-by-item only on success. */
+  cleanupInitialized: boolean;
+  pendingSessionRemovals: Set<string>;
+  pendingEphemeralReaps: Set<string>;
+  pendingSwarmReaps: Map<string, { runDir: string; name: string }>;
+  cleanupInProgress?: Promise<void>;
   /** Synchronous agent-creation reservations held between the cap check and session creation (parallel calls cannot both pass). */
   reservedSessions: number;
   inFlight: Set<string>;
@@ -2229,11 +2376,59 @@ function setWorkflowSnapshot(record: WorkflowRecord, sessionID: string, snapshot
   for (const owner of workflowChain(record)) owner.snapshots.set(sessionID, snapshot);
 }
 
+function appendWorkflowLog(record: WorkflowRecord, message: string): void {
+  record.logs.push(boundedEcho(message));
+  while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+}
+
+/** Record a bounded workflow log line AND surface the failure loudly (#559). */
+function reportWorkflowFailure(hostCtx: unknown, record: WorkflowRecord, message: string): void {
+  appendWorkflowLog(record, message);
+  loudSignal(hostCtx, "warn", `[teamwork] WARN: ${message}`);
+}
+
+function wakeWorkflowSleepers(record: WorkflowRecord): void {
+  const waiters = [...record.cancelWaiters];
+  record.cancelWaiters.clear();
+  for (const wake of waiters) wake();
+}
+
 function markWorkflowCancelled(record: WorkflowRecord): void {
   if (record.status !== "running") return;
   record.cancelled = true;
   record.status = "cancelled";
   record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+  wakeWorkflowSleepers(record);
+}
+
+/** Idempotent best-effort removal for late/persist-failed sessions (#556/#557/#559). */
+async function discardWorkflowSession(
+  hostCtx: unknown,
+  record: WorkflowRecord | undefined,
+  sessionID: string,
+  label: string,
+): Promise<void> {
+  const removeFn = hostFn(hostCtx, "session", "remove");
+  const logFailure = (reason: string): void => {
+    if (record !== undefined) {
+      record.pendingSessionRemovals.add(sessionID);
+      appendWorkflowLog(record, `${label} remove ${sessionID} failed: ${reason}`);
+    }
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: ${label} remove ${boundedEcho(sessionID)} failed: ${reason}`,
+    );
+  };
+  if (removeFn === undefined) {
+    logFailure("host session.remove unavailable");
+    return;
+  }
+  try {
+    await removeFn({ sessionID });
+  } catch (error) {
+    logFailure(detailText(error));
+  }
 }
 /** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
 const toolExecuteRegistry = new Map<string, ToolDefinition["execute"]>();
@@ -2680,14 +2875,14 @@ async function interruptSessionsBestEffort(
       try {
         await interruptFn({ sessionID });
       } catch (error) {
-        record.logs.push(boundedEcho(`cleanup interrupt ${sessionID} failed: ${detailText(error)}`));
+        reportWorkflowFailure(rt.hostCtx, record, `cleanup interrupt ${sessionID} failed: ${detailText(error)}`);
       }
     }
     if (waitFn !== undefined) {
       try {
         await waitFn({ sessionID });
       } catch (error) {
-        record.logs.push(boundedEcho(`cleanup wait ${sessionID} failed: ${detailText(error)}`));
+        reportWorkflowFailure(rt.hostCtx, record, `cleanup wait ${sessionID} failed: ${detailText(error)}`);
       }
     }
   }
@@ -2703,24 +2898,121 @@ function assertNotCancelled(record: WorkflowRecord): void {
 }
 
 /**
+ * #554 reuse ownership: opts.sessionID may name only the caller's own
+ * session, a session created by this workflow chain (createdSessions on
+ * record/ancestors), or a member-bound session of the workflow's own run
+ * (runId/runDir registry via core memberBySession). No runId/runDir means
+ * bound-member lookup is unavailable and not allowed. Registry read errors
+ * fail closed visibly.
+ */
+function assertReusableSessionOwned(record: WorkflowRecord, rt: WorkflowRuntime, sessionID: string): void {
+  if (rt.callerSessionID !== null && sessionID === rt.callerSessionID) return;
+  for (const owner of workflowChain(record)) {
+    if (owner.createdSessions.has(sessionID)) return;
+  }
+  let runDir = rt.runDir;
+  if (runDir === undefined && rt.runId !== undefined) {
+    try {
+      runDir = wfRunDir(rt);
+    } catch (error) {
+      throw new WorkflowError(
+        `agent opts.sessionID ${boundedEcho(sessionID)} cannot resolve workflow run registry: ${detailText(error)}`,
+      );
+    }
+  }
+  if (runDir !== undefined) {
+    let bound: MemberRecord | null;
+    try {
+      bound = memberBySession(runDir, sessionID);
+    } catch (error) {
+      throw new WorkflowError(
+        `agent opts.sessionID ${boundedEcho(sessionID)} bound-member registry lookup failed: ${detailText(error)}`,
+      );
+    }
+    if (bound !== null) return;
+  }
+  throw new WorkflowError(
+    `agent opts.sessionID ${boundedEcho(sessionID)} is not owned by this workflow: it is neither the caller session nor a workflow-created session nor a member-bound session of the workflow run`,
+  );
+}
+
+/**
+ * Interruptible workflow sleep (#555): listens to the owning record's
+ * cancellation waiters and (when inside a budget scope) its deadline
+ * cancellation. Normal completion cleans up timer + waiters; cancellation
+ * wakes immediately with WorkflowError/BudgetExceeded so the run's finally
+ * cleanup removes sessions without waiting out long timers.
+ */
+function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  if (ms <= 0) return Promise.resolve();
+  const scope = workflowBudgetScope.getStore();
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      record.cancelWaiters.delete(onRecordCancel);
+      if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+    };
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      settle();
+    };
+    const onRecordCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow cancelled")));
+    };
+    const onScopeCancel = (): void => {
+      finish(() =>
+        reject(
+          new BudgetExceeded(
+            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+          ),
+        ),
+      );
+    };
+    record.cancelWaiters.add(onRecordCancel);
+    if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    const deadline = Date.now() + ms;
+    const tick = (): void => {
+      if (settled) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finish(resolve);
+        return;
+      }
+      timer = setTimeout(tick, Math.min(remaining, 60_000));
+    };
+    tick();
+  });
+}
+
+/**
  * Cancel a running workflow (#333): flag first (primitives refuse new
- * work, settle keeps `cancelled` instead of completed/failed), then
- * interrupt in-flight sessions so their waits settle; the run's own
- * finally-cleanup removes sessions and reaps ephemeral workspaces.
- * Returns false when the record had already settled.
+ * work, sleepers wake, settle keeps `cancelled` instead of completed/failed),
+ * then interrupt in-flight and workflow-created sessions so waits settle and
+ * tracked children are promptly interrupted; the run's own finally-cleanup
+ * removes sessions and reaps ephemeral workspaces. Cancellation cascades to
+ * nested workflow children (#553). Returns false when the record had
+ * already settled.
  */
 async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord): Promise<boolean> {
   if (record.status !== "running") return false;
-  record.cancelled = true;
-  record.status = "cancelled";
-  record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+  markWorkflowCancelled(record);
   // #553: cascade cancellation to nested workflow children and interrupt
-  // their in-flight sessions alongside this record's own.
+  // their in-flight/created sessions alongside this record's own.
   const descendants = workflowDescendants(record);
   for (const child of descendants) markWorkflowCancelled(child);
   const sessions = new Set<string>();
   for (const candidate of [record, ...descendants]) {
     for (const sessionID of candidate.inFlight) sessions.add(sessionID);
+    for (const sessionID of candidate.createdSessions) sessions.add(sessionID);
   }
   // Interrupt-only (no follow-up wait): the in-flight agent's own wait
   // settles from the interrupt on the host, and the run's finally-cleanup
@@ -2732,33 +3024,60 @@ async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord)
       try {
         await interruptFn({ sessionID });
       } catch (error) {
-        record.logs.push(boundedEcho(`cancel interrupt ${sessionID} failed: ${detailText(error)}`));
+        reportWorkflowFailure(rt.hostCtx, record, `cancel interrupt ${sessionID} failed: ${detailText(error)}`);
       }
     }
   }
   return true;
 }
 
+/** True when a non-running record still has cleanup work to retry (#559). */
+function workflowHasPendingCleanup(record: WorkflowRecord): boolean {
+  if (record.pendingSessionRemovals.size > 0) return true;
+  if (record.pendingEphemeralReaps.size > 0) return true;
+  if (record.pendingSwarmReaps.size > 0) return true;
+  if (!record.cleanupInitialized) {
+    return (
+      record.createdSessions.size > 0 ||
+      record.ephemeralMembers.length > 0 ||
+      record.swarmMembers.length > 0
+    );
+  }
+  return false;
+}
+
 /**
- * Plugin unload (#333): cancel every still-running workflow (interrupt
- * first, synchronously flagging each record cancelled — session removal
- * and workspace reaping follow in the run's finally-cleanup), then clear
- * ALL process-local state so nothing leaks for the process life. Bound
- * *swarm* member sessions are registry-backed (members.json) and survive
- * a reload by design (a fresh process re-derives the denial set on first
- * touch); ephemeral workflow members are reaped via cleanupWorkflow.
- * Cleanup is fire-and-forget async because the host cleanup signature is
- * synchronous (`(): string[]`); every host call is deadline-bounded.
+ * Plugin unload (#333/#559): cancel every still-running workflow (wake
+ * sleepers synchronously, interrupt sessions, pending creates cleaned on
+ * resolution), schedule retry cleanup for settled records with pending
+ * session/workspace/member work, then clear ALL process-local state so
+ * nothing leaks for the process life. Persisted depth provenance stays on
+ * disk (#557). Bound *swarm* member sessions are registry-backed
+ * (members.json) and survive a reload by design; ephemeral workflow members
+ * are reaped via cleanupWorkflow. Cleanup is fire-and-forget async because
+ * the host cleanup signature is synchronous (`(): string[]`); async errors
+ * are logged loudly, never swallowed.
  */
 function cancelWorkflowsForUnload(): number {
   let cancelled = 0;
   for (const record of workflowRecords.values()) {
-    if (record.status !== "running" || record.runtime === undefined) continue;
-    cancelled += 1;
     const rt = record.runtime;
-    void cancelWorkflowRecord(rt, record).catch((error: unknown) => {
-      record.logs.push(boundedEcho(`unload cancel failed: ${detailText(error)}`));
-    });
+    if (record.status === "running" && rt !== undefined) {
+      cancelled += 1;
+      void cancelWorkflowRecord(rt, record).catch((error: unknown) => {
+        const message = `unload cancel failed for workflow ${record.workflowId}: ${detailText(error)}`;
+        appendWorkflowLog(record, message);
+        loudSignal(rt.hostCtx, "warn", `[teamwork] WARN: ${message}`);
+      });
+      continue;
+    }
+    if (rt !== undefined && workflowHasPendingCleanup(record)) {
+      void cleanupWorkflow(rt, record).catch((error: unknown) => {
+        const message = `unload cleanup retry failed for workflow ${record.workflowId}: ${detailText(error)}`;
+        appendWorkflowLog(record, message);
+        loudSignal(rt.hostCtx, "warn", `[teamwork] WARN: ${message}`);
+      });
+    }
   }
   workflowRecords.clear();
   boundMemberSessionIDs.clear();
@@ -2769,15 +3088,42 @@ function cancelWorkflowsForUnload(): number {
 }
 
 /**
- * Workflow settle cleanup (§3.4b, #341): interrupt anything still in
- * flight, remove every tracked session best-effort (trajectories/results
- * were already extracted), then reap ephemeral share/branch workspaces
- * (agy deletes them when the agent exits): remove the workspace dir, mark
- * the ephemeral member killed, and drop its process-local bound/depth
- * registrations. Explicit-path and inherit workspaces are never touched;
- * the created paths stay in the result payload as history.
+ * Workflow settle cleanup (§3.4b, #341/#554/#559): interrupt anything still
+ * in flight, remove only workflow-CREATED sessions best-effort (reused
+ * caller/bound sessions stay alive and bound), then reap pending ephemeral
+ * share/branch workspaces and swarm members. Durable pending sets are
+ * initialized once from created/member lists and items are cleared only on
+ * success; failures stay pending with a bounded log line so a retry
+ * (workflow_status cancel:true or unload sweep) can retry without re-doing
+ * completed items or touching reused sessions. Explicit-path and inherit
+ * workspaces are never touched; created paths stay in result payload history.
  */
 async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  const existing = record.cleanupInProgress;
+  if (existing !== undefined) {
+    await existing;
+    return;
+  }
+  let started: Promise<void> | undefined;
+  started = cleanupWorkflowInner(rt, record).finally(() => {
+    if (record.cleanupInProgress === started) delete record.cleanupInProgress;
+  });
+  record.cleanupInProgress = started;
+  await started;
+}
+
+async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  if (!record.cleanupInitialized) {
+    record.cleanupInitialized = true;
+    for (const sessionID of record.createdSessions) record.pendingSessionRemovals.add(sessionID);
+    for (const memberName of record.ephemeralMembers) record.pendingEphemeralReaps.add(memberName);
+    for (const member of record.swarmMembers) {
+      record.pendingSwarmReaps.set(`${member.runDir}\u0000${member.name}`, {
+        runDir: member.runDir,
+        name: member.name,
+      });
+    }
+  }
   // #553: cancel any still-running nested workflow children first so they
   // cannot create more sessions after the outer settle.
   for (const child of workflowDescendants(record)) {
@@ -2785,29 +3131,34 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
     try {
       await cancelWorkflowRecord(child.runtime, child);
     } catch (error) {
-      record.logs.push(boundedEcho(`cleanup cancel nested ${child.workflowId} failed: ${detailText(error)}`));
+      reportWorkflowFailure(rt.hostCtx, record, `cleanup cancel nested ${child.workflowId} failed: ${detailText(error)}`);
     }
   }
   await interruptInFlight(rt, record);
-  const removeFn = hostFn(rt.hostCtx, "session", "remove");
-  if (removeFn !== undefined) {
-    for (const sessionID of [...record.sessions]) {
-      try {
-        await removeFn({ sessionID });
-      } catch (error) {
-        record.logs.push(boundedEcho(`cleanup remove ${sessionID} failed: ${detailText(error)}`));
+  if (record.pendingSessionRemovals.size > 0) {
+    const removeFn = hostFn(rt.hostCtx, "session", "remove");
+    if (removeFn === undefined) {
+      reportWorkflowFailure(rt.hostCtx, record, "cleanup remove failed: host session.remove unavailable");
+    } else {
+      for (const sessionID of [...record.pendingSessionRemovals]) {
+        try {
+          await removeFn({ sessionID });
+          record.pendingSessionRemovals.delete(sessionID);
+        } catch (error) {
+          reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
+        }
       }
     }
   }
-  if (record.ephemeralMembers.length > 0) {
+  if (record.pendingEphemeralReaps.size > 0) {
     let runDir: string | undefined;
     try {
       runDir = wfRunDir(rt);
     } catch (error) {
-      record.logs.push(boundedEcho(`cleanup ephemeral reaping skipped: ${detailText(error)}`));
+      reportWorkflowFailure(rt.hostCtx, record, `cleanup ephemeral reaping skipped: ${detailText(error)}`);
     }
     if (runDir !== undefined) {
-      for (const memberName of [...record.ephemeralMembers]) {
+      for (const memberName of [...record.pendingEphemeralReaps]) {
         try {
           const before = getMember(runDir, memberName);
           if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
@@ -2817,18 +3168,15 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
             boundMemberSessionIDs.delete(sid);
             workflowSessionDepths.delete(sid);
           }
+          record.pendingEphemeralReaps.delete(memberName);
         } catch (error) {
-          record.logs.push(boundedEcho(`cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`));
+          reportWorkflowFailure(rt.hostCtx, record, `cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`);
         }
       }
     }
   }
-  if (record.swarmMembers.length > 0) {
-    const reaped = new Set<string>();
-    for (const member of [...record.swarmMembers]) {
-      const key = `${member.runDir}\u0000${member.name}`;
-      if (reaped.has(key)) continue;
-      reaped.add(key);
+  if (record.pendingSwarmReaps.size > 0) {
+    for (const [key, member] of [...record.pendingSwarmReaps.entries()]) {
       try {
         const before = getMember(member.runDir, member.name);
         if (before.workspace.mode !== "inherit" && before.workspace.path !== undefined) {
@@ -2840,8 +3188,9 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
           unregisterBoundSessionID(sid);
           workflowSessionDepths.delete(sid);
         }
+        record.pendingSwarmReaps.delete(key);
       } catch (error) {
-        record.logs.push(boundedEcho(`cleanup reap swarm member ${member.name} failed: ${detailText(error)}`));
+        reportWorkflowFailure(rt.hostCtx, record, `cleanup reap swarm member ${member.name} failed: ${detailText(error)}`);
       }
     }
   }
@@ -3345,12 +3694,15 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     let sessionID: string;
     try {
     if (opts.sessionID !== undefined) {
-      // Reuse: skip create (and workspace/tier resolution); prompt/wait/
-      // context run on the existing session, keeping its conversation.
+      // Reuse: validate ownership (#554) BEFORE tracking/prompting/in-flight;
+      // skip create (and workspace/tier resolution).
+      assertReusableSessionOwned(record, rt, opts.sessionID);
       sessionID = opts.sessionID;
       trackWorkflowSession(record, sessionID, false);
     } else {
       const modelRef = await resolveTier(rt, opts.model);
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       const resolved = await resolveWorkspace(opts, agentName);
       assertBudgetScopeActive();
       assertNotCancelled(record);
@@ -3367,6 +3719,39 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       const createdID = createdSessionID(created);
       if (createdID === null) throw new WorkflowError("agent session.create returned no session id");
+      // #555/#556: a create resolving after cancel/settle/budget-deadline
+      // must never commit a slot, enter record.sessions/createdSessions, or
+      // prompt; remove the late session immediately (failed remove stays
+      // pending on the record for retry).
+      if (record.cancelled || record.settled || budgetScopeCancelled()) {
+        if (slotReservation !== null) {
+          releaseAgentSlot(slotReservation);
+          slotReservation = null;
+        }
+        await discardWorkflowSession(rt.hostCtx, record, createdID, "late create");
+        if (record.cancelled) throw new WorkflowError("workflow cancelled");
+        if (budgetScopeCancelled()) {
+          throw new BudgetExceeded(
+            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+          );
+        }
+        throw new WorkflowError("workflow settled before session creation completed");
+      }
+      // #557: persist per-project spawn-depth provenance before commit/prompt;
+      // a durable write failure is fail-closed (remove the created session).
+      const nextDepth = rt.callerDepth + 1;
+      try {
+        saveWorkflowSessionDepth(rt.setupLocationDir, createdID, nextDepth);
+      } catch (error) {
+        if (slotReservation !== null) {
+          releaseAgentSlot(slotReservation);
+          slotReservation = null;
+        }
+        await discardWorkflowSession(rt.hostCtx, record, createdID, "depth persistence failed cleanup");
+        throw new WorkflowError(
+          `workflow depth persistence failed for session ${boundedEcho(createdID)}: ${detailText(error)}`,
+        );
+      }
       sessionID = createdID;
       // Creation succeeded: the reservation converts to the creation
       // count on every ancestor — release it here so a live session is
@@ -3377,10 +3762,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } else {
         trackWorkflowSession(record, sessionID, true);
       }
-      assertNotCancelled(record);
       // #322: account this child's spawn depth so a depth-budget caller
       // session cannot reset depth by spawning parentless grandchildren.
-      workflowSessionDepths.set(sessionID, rt.callerDepth + 1);
+      workflowSessionDepths.set(sessionID, nextDepth);
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
         try {
@@ -3394,6 +3778,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
     }
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     } catch (error) {
       if (slotReservation !== null) {
         releaseAgentSlot(slotReservation);
@@ -3404,6 +3789,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
     markWorkflowSessionInFlight(record, sessionID);
     try {
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       const promptFn = wfSessionFn(rt, "prompt");
       const promptText =
         schema === undefined
@@ -3414,7 +3801,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch (error) {
         throw new WorkflowError(`agent prompt step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
       }
+      // #555: a cancel during prompt never issues wait/context.
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       const waitFn = wfSessionFn(rt, "wait");
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       try {
         await waitFn({ sessionID });
       } catch (error) {
@@ -3422,6 +3814,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       // #333: a cancel landing during the wait stops this agent here
       // instead of proceeding to context/budget-complete on a dead run.
+      assertBudgetScopeActive();
       assertNotCancelled(record);
       // Token snapshot + terminal outcome from the same `get` when present.
       let outcome: string | null = null;
@@ -3439,6 +3832,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           record.logs.push(boundedEcho(`agent tokens snapshot ${sessionID} failed: ${detailText(error)}`));
         }
       }
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       if (outcome === "interrupted" || outcome === "error") {
         throw new WorkflowError(
           `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome} before finishing (finish gate)`,
@@ -3451,6 +3846,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch (error) {
         throw new WorkflowError(`agent context step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
       }
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
       const text = extractLastAssistantText(rawContext);
       if (text.trim() === "") {
         throw new WorkflowError(
@@ -3590,7 +3987,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // The callback runs inside its budget scope (AsyncLocalStorage): when the deadline
     // fires below, scopeState.cancelled stays observable to the callback's
     // later primitive calls even after this budget leaves record.budgets.
-    const scopeState: BudgetScopeState = { cancelled: false };
+    const scopeState: BudgetScopeState = { cancelled: false, waiters: new Set() };
     let fnPromise: Promise<unknown>;
     if (typeof fnArg === "function") {
       const callable = fnArg as (scopeArg: unknown) => unknown;
@@ -3612,7 +4009,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       const deadlinePromise = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           fired = true;
-          scopeState.cancelled = true;
+          notifyBudgetScopeCancelled(scopeState);
           reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
         }, Math.max(0, budget.deadlineMs as number - Date.now()));
       });
@@ -3829,7 +4226,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         `sleep(ms) exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${msArg})`,
       );
     }
-    return sleepMs(msArg);
+    return sleepWorkflow(record, msArg);
   };
 
   return {
@@ -5596,6 +5993,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
             );
           }
+          // #557: persist spawn-depth provenance before committing/binding/
+          // prompting; a write failure is fail-closed (remove created session).
+          const persistedDepth = callerSpawnDepth + 1;
+          try {
+            saveWorkflowSessionDepth(projectDir, sessionID, persistedDepth);
+          } catch (error) {
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed");
+            throw new WorkflowError(
+              `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+            );
+          }
           // #553: commit the reservation to ancestor records now that a
           // host session exists (outer sessions/cleanup include it).
           if (workflowSlot !== null) {
@@ -5610,7 +6018,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             );
           }
           registerBoundSessionID(sessionID);
-          workflowSessionDepths.set(sessionID, callerSpawnDepth + 1);
+          workflowSessionDepths.set(sessionID, persistedDepth);
           let briefMessage;
           try {
             // #318: the brief lands in the member's first channel (its
@@ -6803,6 +7211,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           workflowId,
           status: "running",
           cancelled: false,
+          settled: false,
           parent: parentWorkflow,
           children: new Set(),
           swarmMembers: [],
@@ -6812,6 +7221,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           ephemeralMembers: [],
           sessions: new Set(),
           createdSessions: new Set(),
+          cancelWaiters: new Set(),
+          cleanupInitialized: false,
+          pendingSessionRemovals: new Set(),
+          pendingEphemeralReaps: new Set(),
+          pendingSwarmReaps: new Map(),
           reservedSessions: 0,
           inFlight: new Set(),
           snapshots: new Map(),
@@ -6880,10 +7294,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               };
             }
           } finally {
+            // #556: seal the record as settled before cleanup; late session
+            // creations resolving after this point must never commit/track.
+            record.settled = true;
             try {
               await cleanupWorkflow(rt, record);
             } catch (cleanupError) {
-              record.logs.push(boundedEcho(`cleanup failed: ${detailText(cleanupError)}`));
+              appendWorkflowLog(record, `cleanup failed: ${detailText(cleanupError)}`);
             }
           }
           }),
@@ -6941,7 +7358,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         if (cancel === true) {
-          const didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
+          let didCancel = false;
+          if (record.status === "running") {
+            didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
+          } else if (record.runtime !== undefined && (record.settled || workflowHasPendingCleanup(record))) {
+            // #559: retrying pending cleanup work on a settled/non-running
+            // record is the documented retry surface; cancelled:false.
+            await cleanupWorkflow(record.runtime, record);
+          }
           const payload = workflowStatusPayload(record);
           payload["cancelled"] = didCancel;
           return jsonResult(payload);
@@ -6996,6 +7420,38 @@ function verifierShellMutation(event: unknown): string | null {
   return null;
 }
 
+/**
+ * Fail-closed host-depth verdict for spawn hooks (#551/#557/#558): loads
+ * persisted provenance + config-gated budget for the host project dir.
+ * Read/config failures deny spawn loudly (loudSignal warn + returned
+ * denial reason) instead of silently loosening. Returns null to allow.
+ */
+function hookSpawnDepthDenial(hostCtx: unknown, sessionID: string | null, suffix: string): string | null {
+  const projectDir = resolveCwd(hostCtx);
+  let persistedDepth = 0;
+  try {
+    const depths = loadWorkflowSessionDepths(projectDir);
+    persistedDepth = sessionID === null ? 0 : (depths[sessionID] ?? 0);
+  } catch (error) {
+    const reason = `subagent spawn denied: workflow depth registry unreadable for project (${detailText(error)}) ${suffix}`;
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${reason}`);
+    return reason;
+  }
+  let budget: number;
+  try {
+    budget = resolveSubagentDepthBudget(projectDir);
+  } catch (error) {
+    const reason = `subagent spawn denied: host subagent_depth config unreadable (${detailText(error)}) ${suffix}`;
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${reason}`);
+    return reason;
+  }
+  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth);
+  if (depth >= budget) {
+    return `subagent spawn denied: session ${boundedEcho(sessionID ?? "<unknown>")} at workflow depth ${depth} reached host subagent_depth budget (${budget}) ${suffix}`;
+  }
+  return null;
+}
+
 function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
     try {
@@ -7041,14 +7497,11 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
             hostCtx,
             "permission.evaluate",
           );
-        } else if (spawnDepthOfSession(boundSessionID) >= HOST_SUBAGENT_DEPTH_BUDGET) {
-          markDenied(
-            event,
-            notes,
-            `subagent spawn denied: session ${boundedEcho(boundSessionID ?? "<unknown>")} at workflow depth ${spawnDepthOfSession(boundSessionID)} reached host subagent_depth budget ${HOST_SUBAGENT_DEPTH_BUDGET} (agent ${display})`,
-            hostCtx,
-            "permission.evaluate",
-          );
+        } else {
+          const depthDenied = hookSpawnDepthDenial(hostCtx, boundSessionID, `(agent ${display})`);
+          if (depthDenied !== null) {
+            markDenied(event, notes, depthDenied, hostCtx, "permission.evaluate");
+          }
         }
       }
     } catch (error) {
@@ -7111,14 +7564,11 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
             hostCtx,
             "tool.execute.before",
           );
-        } else if (spawnDepthOfSession(boundSessionID) >= HOST_SUBAGENT_DEPTH_BUDGET) {
-          markDenied(
-            event,
-            notes,
-            `subagent spawn denied: session ${boundedEcho(boundSessionID ?? "<unknown>")} at workflow depth ${spawnDepthOfSession(boundSessionID)} reached host subagent_depth budget ${HOST_SUBAGENT_DEPTH_BUDGET} (tool ${boundedEcho(toolName)})`,
-            hostCtx,
-            "tool.execute.before",
-          );
+        } else {
+          const depthDenied = hookSpawnDepthDenial(hostCtx, boundSessionID, `(tool ${boundedEcho(toolName)})`);
+          if (depthDenied !== null) {
+            markDenied(event, notes, depthDenied, hostCtx, "tool.execute.before");
+          }
         }
       }
     } catch (error) {
