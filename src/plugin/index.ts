@@ -8047,41 +8047,74 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   };
   // #292 first-success-wins per handler: skip later alias shapes once a
   // handler is registered; a throwing shape falls through to the next.
-  // #626: on the live v2.6.7 host registrars return Promises — a returned
-  // thenable claims the handler immediately (no duplicate alias
-  // registration) and settles its note asynchronously: rejection is caught
-  // and emitted loudly via the same failure note/WARN, never recorded as
-  // registered and never left as an unhandled rejection.
+  // #626/#653: on the live v2.6.7 host registrars return Promises — a
+  // returned thenable must NOT claim the handler at return time, or an
+  // async rejection would suppress every fallback alias. Settlement
+  // decides: fulfilment marks registered and stops that kind's chain;
+  // rejection records the failure loudly (same note/WARN) and advances
+  // the chain to the next shape for that kind. While a shape of a kind
+  // is pending no later alias for that kind is attempted (no duplicate
+  // registration), and a pending shape of one kind never blocks the
+  // other kind. Rejections are always handled, never unhandled, and
+  // never recorded as registered.
   let permissionRegistered = false;
   let toolRegistered = false;
   let executedAttempts = 0;
-  for (const attempt of attempts) {
-    if (attempt.kind === "permission" ? permissionRegistered : toolRegistered) continue;
-    executedAttempts += 1;
-    let result: unknown;
-    try {
-      result = attempt.run();
-    } catch (error) {
-      recordRegistrationFailure(attempt.label, error);
-      continue;
-    }
-    if (typeof safeGet(result, "then") === "function") {
-      if (attempt.kind === "permission") permissionRegistered = true;
-      else toolRegistered = true;
-      Promise.resolve(result).then(
-        () => {
-          notes.push(`registered: ${attempt.label}`);
-        },
-        (error: unknown) => {
+  const runKindAttempts = (
+    kindAttempts: typeof attempts,
+    markRegistered: () => void,
+    isRegistered: () => boolean,
+  ): void => {
+    let index = 0;
+    function step(): void {
+      while (index < kindAttempts.length) {
+        if (isRegistered()) return;
+        const attempt = kindAttempts[index];
+        if (attempt === undefined) return;
+        index += 1;
+        executedAttempts += 1;
+        let result: unknown;
+        try {
+          result = attempt.run();
+        } catch (error) {
           recordRegistrationFailure(attempt.label, error);
-        },
-      );
-      continue;
+          continue;
+        }
+        if (typeof safeGet(result, "then") === "function") {
+          Promise.resolve(result).then(
+            () => {
+              if (isRegistered()) return;
+              markRegistered();
+              notes.push(`registered: ${attempt.label}`);
+            },
+            (error: unknown) => {
+              recordRegistrationFailure(attempt.label, error);
+              step();
+            },
+          );
+          return;
+        }
+        markRegistered();
+        notes.push(`registered: ${attempt.label}`);
+        return;
+      }
     }
-    if (attempt.kind === "permission") permissionRegistered = true;
-    else toolRegistered = true;
-    notes.push(`registered: ${attempt.label}`);
-  }
+    step();
+  };
+  runKindAttempts(
+    attempts.filter((attempt) => attempt.kind === "permission"),
+    () => {
+      permissionRegistered = true;
+    },
+    () => permissionRegistered,
+  );
+  runKindAttempts(
+    attempts.filter((attempt) => attempt.kind === "tool"),
+    () => {
+      toolRegistered = true;
+    },
+    () => toolRegistered,
+  );
   if (executedAttempts === 0) {
     notes.push("hook registration degraded: no hook registrar available");
     loudSignal(
