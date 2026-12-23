@@ -1511,8 +1511,9 @@ const NON_METHOD_PAREN_WORDS = new Set([
 
 /**
  * Count every lexical binding occurrence of each identifier in `masked`:
- * variable declarations, function declaration/expression names, parameters
- * of functions/arrows/methods, catch parameters and destructuring patterns.
+ * variable declarations, function/class declaration/expression names,
+ * enum/namespace/module declarations, parameters of functions/arrows/
+ * methods, catch parameters and destructuring patterns.
  * Used to conservatively leave shadowed noop-handler names unjudged (#2).
  * @param {string} masked
  * @returns {Map<string, number>}
@@ -1559,6 +1560,35 @@ function collectBindingCounts(masked) {
     const close = findMatching(masked, i, "(", ")");
     if (close === -1) continue;
     collectParamBindings(masked, i + 1, close, add);
+  }
+  // Class declarations/named class expressions: `class Name ...`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("class", from);
+    if (at === -1) break;
+    from = at + "class".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "class".length]) || masked[at - 1] === ".") continue;
+    const i = skipWhitespace(masked, at + "class".length);
+    if (!isIdStart(masked[i])) continue;
+    let j = i + 1;
+    while (isIdChar(masked[j])) j += 1;
+    const name = masked.slice(i, j);
+    if (name !== "extends" && name !== "implements") add(name);
+  }
+  // TS enum/namespace/module declarations: `enum Name ...`, `namespace A.B ...`.
+  for (const kw of ["enum", "namespace", "module"]) {
+    from = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, from);
+      if (at === -1) break;
+      from = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      const i = skipWhitespace(masked, at + kw.length);
+      if (!isIdStart(masked[i])) continue;
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      add(masked.slice(i, j));
+    }
   }
   // Arrow functions: parenthesized or single identifier params.
   from = 0;
