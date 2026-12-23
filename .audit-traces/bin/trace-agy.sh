@@ -311,8 +311,35 @@ conversation_id_of() { # conversation_id_of <path>: file stem before the first d
 # swarm .json + transcripts copied into agent-traces/.
 capture_proc_tree() { # capture_proc_tree <rootpid> <logfile>
   python3 - "$1" >>"$2" 2>/dev/null <<'PYEOF' || true
-import os, shlex, sys
+import os, re, shlex, sys
 from collections import defaultdict
+# CR #488: redact each argv ELEMENT before shlex.join renders it.
+# shlex encodes an embedded apostrophe as '"'"', splitting the value so
+# the later whole-line redact() masks only the head and leaks the suffix
+# (e.g. --print=OPENAI_API_KEY=abc'def -> ...abc'"'"'def). The credential
+# patterns mirror redact()'s list (env-assignment + Authorization rules);
+# keep in sync with redact() above.
+_argv_patterns = [
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
+    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
+    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+]
+def _scrub_argv_element(part):
+    for _pat, _repl in _argv_patterns:
+        part = re.sub(_pat, _repl, part)
+    return part
 try:
     root = int(sys.argv[1])
 except ValueError:
@@ -349,7 +376,7 @@ for pid in sorted(order):
             raw = f.read()
     except OSError:
         continue
-    parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    parts = [_scrub_argv_element(p.decode("utf-8", "replace")) for p in raw.split(b"\0") if p]
     argv = shlex.join(parts) if parts else "(empty cmdline: kernel thread or zombie)"
     print("proc pid=%d ppid=%d argv=%s" % (pid, ppid_of.get(pid, -1), argv))
 PYEOF

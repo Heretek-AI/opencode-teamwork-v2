@@ -183,7 +183,20 @@ describe("core-store P2 regressions", () => {
         closeSync(fd);
         throw error;
       }
-
+      // CR #488: the seed descriptor stays open across writer execution
+      // (verification reads through it), so wrap everything after seeding
+      // in try/finally — a writer spawn/validation failure must not leak
+      // the descriptor until process exit. The verify block below closes
+      // it on the success path; this outer finally is the failure path
+      // (closeSync on an already-closed fd throws EBADF — guard via the
+      // flag so success doesn't double-close).
+      let fdClosed = false;
+      const closeFdOnce = (): void => {
+        if (fdClosed) return;
+        fdClosed = true;
+        closeSync(fd);
+      };
+      try {
       const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
       const scriptPath = join(root, "writer.ts");
       writeFileSync(
@@ -264,13 +277,16 @@ describe("core-store P2 regressions", () => {
         }
         content = Buffer.concat(chunks).toString("utf8");
       } finally {
-        closeSync(fd);
+        closeFdOnce();
       }
       let newlineCount = 0;
       for (let index = 0; index < content.length; index += 1) {
         if (content.charCodeAt(index) === 10) newlineCount += 1;
       }
       expect(newlineCount).toBe(seededLines + writerCount);
+      } finally {
+        closeFdOnce();
+      }
     },
     120_000,
   );

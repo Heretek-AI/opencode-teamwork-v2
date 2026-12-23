@@ -668,7 +668,29 @@ function collectReassignedNames(masked) {
       let kwStart = back;
       while (kwStart > 0 && isIdChar(masked[kwStart - 1])) kwStart -= 1;
       const kw = back >= 0 && isIdChar(masked[back]) ? masked.slice(kwStart, back + 1) : "";
-      if (kw !== "const" && kw !== "let" && kw !== "var") names.add(word);
+      if (kw !== "const" && kw !== "let" && kw !== "var") {
+        // CR #488: class-field initialisers (`class Box { h = 1; }`) DEFINE
+        // a field; they do not write an outer same-named binding. Skip a
+        // write whose nearest preceding `{` opens a class body. (Object-
+        // literal shorthand `{ h: 1 }` never reaches here — no `=` follows
+        // the name — and a method body `{ m() { h = 1; } }` has an inner
+        // `{` whose opener is a method, not a class: classifyBraceKind
+        // distinguishes. Function bodies likewise classify non-class.)
+        let isClassField = false;
+        let scan = back;
+        let scanGuard = 0;
+        while (scan >= 0 && scanGuard < 65536) {
+          scanGuard += 1;
+          const sc = masked[scan] ?? "";
+          if (sc === "{") {
+            isClassField = classifyBraceKind(masked, scan, 0) === "class";
+            break;
+          }
+          if (sc === ";" || sc === "}") break;
+          scan -= 1;
+        }
+        if (!isClassField) names.add(word);
+      }
     }
   }
   return names;
@@ -2848,8 +2870,18 @@ function hasExplicitAnyInMasked(masked) {
             while (bs > 0 && isIdChar(masked[bs - 1])) bs -= 1;
             const bw = masked.slice(bs, b + 1);
             if (bw === "type" || bw === "interface") {
-              foundTypeDecl = true;
-              break;
+              // CR #488: only a DECLARATION keyword counts — `item.type`
+              // (property access) and `{ type: ... }` keys are values.
+              // A declaration `type`/`interface` is preceded by start,
+              // `;`, `{`, `}`, or `export`/`declare` keywords — never by
+              // `.` (member) and the following token starts a name/`{`.
+              let nb = bs - 1;
+              while (nb >= 0 && isWhitespace(masked[nb])) nb -= 1;
+              const beforeKw = nb >= 0 ? (masked[nb] ?? "") : "";
+              if (beforeKw !== ".") {
+                foundTypeDecl = true;
+                break;
+              }
             }
             b = bs - 1;
             continue;
