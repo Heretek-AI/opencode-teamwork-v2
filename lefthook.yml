@@ -11,16 +11,24 @@
 #     Set LEFTHOOK_STRICT=0 only as an explicit local opt-out.
 #   * Reality check on CI coverage (no anti-bypass step exists in this repo):
 #     ci.yml runs `bun run check` (typecheck + lint + unit tests) plus the
-#     packaging guard; hygiene runs reusable-workflow checks; the
-#     code-quality and dead-code-and-deps callers are ADVISORY
-#     (`blocking: false`), so their findings do not fail merges unless a
-#     repo variable ratchets them. Lefthook-only checks (gitleaks, typos,
-#     rumdl, agnix, actionlint, zizmor, shellcheck fallback) have no
-#     equivalent step in this repo's workflows — skipping them locally via
-#     LEFTHOOK_STRICT=0 / AGNIX_BLOCKING=0 is not caught by any dedicated
-#     CI anti-bypass step.
+#     packaging guard; hygiene runs reusable-workflow checks
+#     (`audit_workflows: true`, `check_typos: true`): zizmor runs in the
+#     blocking high-severity `workflow-security` job, while typos runs in
+#     the advisory `source-typos` job (not blocking). The code-quality and
+#     dead-code-and-deps callers are ADVISORY (`blocking: false`), so their
+#     findings do not fail merges unless a repo variable ratchets them. The
+#     remaining Lefthook-only checks (gitleaks, rumdl, agnix, actionlint,
+#     shellcheck) have no equivalent step in this repo's workflows —
+#     skipping them locally via LEFTHOOK_STRICT=0 / AGNIX_BLOCKING=0 is
+#     not caught by any dedicated CI anti-bypass step. Locally, the
+#     workflow-audit job still runs actionlint and zizmor on staged
+#     workflow files.
 #   * An installed tool that fails always fails the job, except the checks explicitly
 #     documented below as advisory (fallow-health, fallow-dead-code and qlty-check on pre-push).
+#     Documented fail-closed exception (#282): qlty-check is a permanent no-op
+#     while this repo has no .qlty/qlty.toml — it prints WARN and exits 0 even
+#     under LEFTHOOK_STRICT (run `qlty init` to activate it). No other job is
+#     exempt: in particular shellcheck missing now fails closed like the rest.
 #     fallow-dead-code stays advisory unless FALLOW_BLOCKING=1 ratchets it to a hard gate.
 #     The agent-config-agnix job is blocking by default; AGNIX_BLOCKING=0 is an
 #     explicit local opt-out that really skips it (WARN only).
@@ -31,18 +39,32 @@ pre-commit:
   jobs:
     - name: no-local-paths
       run: |
-        PATTERN='file:///(home|Users|root)/|/(home|Users)/[^/[:space:]"'"'"'`<>]+/(Projects|Documents|Desktop|Downloads|\.gemini|\.claude|\.codex|\.cursor)(/|[^A-Za-z0-9_-]|$)'
+        # Any /home/<user> or /Users/<user> path (username >=2 chars and not a
+        # <placeholder>), with or without a trailing slash, and not only known
+        # subdirs like Projects/ or .local/ (#277 hole: .local/bin previously
+        # passed; #420; bare username-rooted paths #514). The leading boundary
+        # rejects prose like relative/home/...; leading-dot usernames of >=2
+        # chars (e.g. /.alice) still match, while single-char fixtures and
+        # `/Users/...` ellipses (needs an alnum/underscore after the first
+        # dot) do not match. Synthetic single-char fixtures such as
+        # /home/x/... stay allowed.
+        # Durable CI backstop: the LOCAL-PATHS leg in scripts/lint.mjs scans
+        # the shipped `files` set on every `bun run check` (#420).
+        PATTERN='(^|[^A-Za-z0-9._/-])file:///(home|Users|root)/|(^|[^A-Za-z0-9._/-])/(home|Users)/([A-Za-z0-9_][A-Za-z0-9._-]+|\.[A-Za-z0-9_][A-Za-z0-9._-]*)'
         # Scan the git index (--cached), not the working tree, so the staged bytes are what
         # gets checked even when the file on disk has been edited again since staging.
-        if git grep --cached -nIE "$PATTERN" -- {staged_files}; then
-          echo "ERROR: Machine-local paths found in staged files. Use repo-relative paths or owner/name."
-          exit 1
-        else
-          status=$?
-        fi
+        hits=$(git grep --cached -nIE "$PATTERN" -- {staged_files})
+        status=$?
         # grep exit 1 means "no match" (clean); anything above 1 is a real git grep failure.
         if [ "$status" -gt 1 ]; then
           echo "ERROR: git grep failed with exit code $status while scanning staged files."
+          exit 1
+        fi
+        # Synthetic single-char fixtures such as /home/x/... stay allowed by
+        # the pattern itself; every other match fails the commit.
+        if [ -n "$hits" ]; then
+          printf '%s\n' "$hits"
+          echo "ERROR: Machine-local paths found in staged files. Use repo-relative paths or owner/name."
           exit 1
         fi
 
@@ -137,8 +159,11 @@ pre-commit:
         if command -v shellcheck >/dev/null 2>&1; then
           shellcheck {staged_files}
         else
-          # `bash -n file1 file2` only parses the first file, so loop over all staged files.
+          # Fail closed like every other required tool (#282): the bash -n
+          # syntax-only fallback runs only under explicit LEFTHOOK_STRICT=0.
           echo "WARN: shellcheck not installed; falling back to bash -n (syntax only)."
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates)." >&2; exit 1; fi
+          # `bash -n file1 file2` only parses the first file, so loop over all staged files.
           for f in {staged_files}; do
             bash -n "$f" || exit 1
           done
@@ -217,8 +242,12 @@ pre-push:
           if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates)." >&2; exit 1; fi
           exit 0
         fi
+        # Documented fail-closed exception (#282, header): no .qlty/qlty.toml
+        # in this repo, so this is a permanent no-op until `qlty init` lands a
+        # config. WARN+exit 0 here is the documented advisory behaviour, not
+        # a silent skip of an installed-and-configured gate.
         if [ ! -f .qlty/qlty.toml ]; then
-          echo "WARN: .qlty/qlty.toml not found; skipping Qlty check (run qlty init)."
+          echo "WARN: .qlty/qlty.toml not found; skipping Qlty check (documented exception, #282; run qlty init)."
           exit 0
         fi
         qlty check --no-progress || echo "WARN: qlty reported lint findings (advisory)."

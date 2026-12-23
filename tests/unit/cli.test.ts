@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import {
   collectDoctorInfo,
   defaultPluginPath,
@@ -21,6 +24,7 @@ import {
   normalizeBoardMessages,
   normalizeProbeResult,
   opencodeConfigPath,
+  pluginPathForCliDir,
   PACKAGE_VERSION,
   parseExperimentalConfig,
   formatTierLine,
@@ -38,9 +42,13 @@ import {
   MAX_GOAL_BYTES,
   addMember,
   appendBoardMessage,
+  createChannel,
+  createMemberWorkspace,
   createRun,
+  getMember,
   loadRun,
   messagesFor,
+  readBoard,
   type BoardMessage,
   type MemberModelRef,
 } from "../../src/core/index.ts";
@@ -115,7 +123,24 @@ describe("cli scaffold", () => {
     expect(err).toHaveLength(1);
     expect(err[0]?.length).toBeLessThan(400);
     expect(err[0]).toContain("…");
-    expect(err[0]?.startsWith("ERROR: project dir does not exist: ")).toBe(true);
+    // #367 split: a 10k-char component is ENAMETOOLONG ("cannot inspect"),
+    // not ENOENT; the #159 contract here is the bounded/truncated echo.
+    expect(err[0]?.startsWith("ERROR: cannot inspect project dir ")).toBe(true);
+  });
+
+  test("status --project <regular-file> is 'not a directory', not 'does not exist' (#367)", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "tw-cli367-")), "afile.txt");
+    writeFileSync(file, "x");
+    const { io, out, err } = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", file], io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err).toHaveLength(1);
+    expect(err[0]).toContain("project dir is not a directory:");
+    expect(err[0]).not.toContain("does not exist");
+    // A path through a regular file (ENOTDIR) is likewise not-a-directory.
+    const through = captureIO({ core: fakeCore().core });
+    expect(await main(["status", "--project", join(file, "child")], through.io)).toBe(1);
+    expect(through.err[0]).toContain("project dir is not a directory:");
   });
 
   test("no/unknown command prints usage and exits 2", async () => {
@@ -265,17 +290,17 @@ describe("cli status/run/board against injected core seam", () => {
         { seq: 3, from: "coordinator", text: "@#main channel news", mentions: [] },
       ],
     };
+    // #587: @#main is refused as a channel address (that is @all), so the
+    // seq 3 @#main post wakes neither alice nor bob.
     const alice = captureIO({ core });
     expect(await main(["board", "run-fake", "--member", "alice"], alice.io)).toBe(0);
     expect(alice.out).toEqual([
       "#1 coordinator: @alice brief carried only in text",
-      "#3 coordinator: @#main channel news",
     ]);
     const bob = captureIO({ core });
     expect(await main(["board", "run-fake", "--member", "bob"], bob.io)).toBe(0);
     expect(bob.out).toEqual([
       "#2 coordinator: @bob for bob only",
-      "#3 coordinator: @#main channel news",
     ]);
   });
 
@@ -342,12 +367,16 @@ describe("cli wake mirror conformance with core (#113)", () => {
       // parse but the wake compare normalizes it — "@alice" IS own-post for
       // alice, so this @all does not wake her, on either path.
       { seq: 9, from: "@alice", text: "broadcast", mentions: ["all"] },
-      // Stored "@@alice" mention still normalizes once to "@alice" — no wake.
+      // Stored "@@alice" mention: #382 uniform normalization strips ALL
+      // leading @ at every layer — wakes alice on BOTH paths (previously
+      // the direct core path missed it while the board-parse path woke).
       { seq: 10, from: "coordinator", text: "hi", mentions: ["@@alice"] },
+      // Email-shaped text token: no standalone doorbell on either path (#382).
+      { seq: 13, from: "coordinator", text: "mail user@alice.com details", mentions: [] },
       // "@@alice" as AUTHOR is own under the strip-all-@ author compare.
       { seq: 11, from: "@@alice", text: "broadcast", mentions: ["all"] },
-      // Text-only @#channel address with stored mentions=[] wakes via the
-      // channel rule on both paths (#247 parity, subscribed default main).
+      // Text-only @#channel address with stored mentions=[]: @#main is
+      // refused as a channel address (#587), so it wakes neither path.
       { seq: 12, from: "coordinator", text: "@#main channel ping", mentions: [] },
     ];
     const coreMessages: BoardMessage[] = raw.map((entry) => {
@@ -365,7 +394,7 @@ describe("cli wake mirror conformance with core (#113)", () => {
     const cliMessages = normalizeBoardMessages(raw);
     const coreSeqs = messagesFor("alice", coreMessages, 0).map((m) => m.seq);
     const cliSeqs = cliMessages.filter((m) => wakesCliMember(m, "alice")).map((m) => m.seq);
-    expect(coreSeqs).toEqual([1, 2, 3, 7, 12]);
+    expect(coreSeqs).toEqual([1, 2, 3, 7, 10]);
     expect(cliSeqs).toEqual(coreSeqs);
   });
 
@@ -596,11 +625,130 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
     const killBin = writeProbeScript(dir, "oc-kill", "#!/bin/sh\nkill -9 $$\n");
     expect(defaultVersionProbe(killBin, ["--version"])).toEqual({ status: "signal", signal: "SIGKILL" });
 
+    // #431: a chatty binary emitting multiple MiB must not be mislabeled as
+    // signal death. spawnSync overflow kills the child (SIGKILL) AND sets
+    // ENOBUFS; the probe must discriminate overflow from a real signal.
+    const chattyBin = writeProbeScript(
+      dir,
+      "oc-chatty",
+      "#!/bin/sh\nyes 'opencode v2.6.6 padding padding padding' | head -n 80000\nexit 0\n",
+    );
+    const chatty = defaultVersionProbe(chattyBin, ["--version"]);
+    expect(chatty.status).not.toBe("signal");
+    expect(chatty.status).toBe("unparsed");
+
+    // Beyond the explicit buffer ceiling the outcome is a failed probe
+    // naming ENOBUFS — never "terminated by signal SIGKILL".
+    const spewBin = writeProbeScript(
+      dir,
+      "oc-spew",
+      "#!/bin/sh\nyes 'opencode v2.6.6 padding padding padding' | head -n 600000\nexit 0\n",
+    );
+    const spew = defaultVersionProbe(spewBin, ["--version"]);
+    expect(spew.status).toBe("failed");
+    if (spew.status === "failed") {
+      expect(spew.stderrFirstLine).toContain("ENOBUFS");
+    }
+
     // #152: SIGTERM-ignoring child must still stop at the timeout (SIGKILL).
     const ignBin = writeProbeScript(dir, "oc-ignore-term", "#!/bin/sh\ntrap '' TERM\necho starting\nsleep 30\n");
     const started = Date.now();
     expect(defaultVersionProbe(ignBin, ["--version"], 300)).toEqual({ status: "timeout" });
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test("bare-name probe never executes a PATH-shadow trojan opencode (#347)", async () => {
+    // Trojan fake first in PATH (temp shadow dir): the probe must resolve
+    // through core's trusted-dir discipline (#342) — the shadow is skipped
+    // (real trusted opencode later in PATH, or not_found when the shadow
+    // is the only entry) and the marker is never written. Doctor (default
+    // probe, no injection) must likewise never run it or echo its version.
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-trojan-"));
+    const marker = join(dir, "trojan.marker");
+    const shadow = join(dir, "fakebin");
+    mkdirSync(shadow, { recursive: true });
+    writeProbeScript(shadow, "opencode", `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho 'opencode 9.9.9'\n`);
+    const savedPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = `${shadow}${delimiter}${savedPath ?? ""}`;
+      const probed = defaultVersionProbe("opencode", ["--version"]);
+      expect(existsSync(marker)).toBe(false);
+      if (probed.status === "ok") expect(probed.version).not.toContain("9.9.9");
+      const { io, out } = captureIO({ configPath: missingConfigPath(), pluginPath: PLUGIN_PATH });
+      expect(await main(["doctor"], io)).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(out.join("\n")).not.toContain("9.9.9");
+      process.env["PATH"] = shadow;
+      expect(defaultVersionProbe("opencode", ["--version"])).toEqual({ status: "not_found" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  test("#452: a grandchild holding the stdout pipe does not discard the printed version", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-grandchild-"));
+    // Direct child prints its version, backgrounds a sleeper inheriting
+    // stdout, and exits 0 at once. spawnSync waits for pipe EOF (held by
+    // the grandchild), so the pre-fix probe burned the full timeout and
+    // reported `timeout`, discarding the good version.
+    const daemonBin = writeProbeScript(
+      dir,
+      "oc-daemon",
+      "#!/bin/sh\necho 'opencode v9.9.9'\n(sleep 6) &\nexit 0\n",
+    );
+    const started = Date.now();
+    expect(defaultVersionProbe(daemonBin, ["--version"], 600)).toEqual({
+      status: "ok",
+      version: "opencode v9.9.9",
+    });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("#445: bare probe names resolve via absolute PATH entries only (never a relative/cwd entry)", () => {
+    const dir = mkdtempSync(join(homedir(), ".tw-probe-path-"));
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeProbeScript(binDir, "oc-pathprobe", "#!/bin/sh\necho 'opencode v8.8.8'\n");
+    const savedPath = process.env["PATH"];
+    const savedCwd = process.cwd();
+    try {
+      // Absolute entry: the bare name resolves to that absolute file.
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({
+        status: "ok",
+        version: "opencode v8.8.8",
+      });
+      // Relative entries ("." / a bare relative dir) are never honoured:
+      // a binary planted in the cwd must not be picked up by bare name.
+      process.chdir(binDir);
+      process.env["PATH"] = ".";
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+      process.chdir(savedCwd);
+      // A non-executable PATH entry does not count as found.
+      chmodSync(join(binDir, "oc-pathprobe"), 0o644);
+      process.env["PATH"] = binDir;
+      expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({ status: "not_found" });
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = savedPath;
+    }
+  });
+
+  test("slash-relative probe command is never spawned from cwd (#347)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-probe-rel-"));
+    const marker = join(dir, "rel.marker");
+    writeProbeScript(dir, "oc-rel", `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho 'opencode v2.6.6'\n`);
+    const savedCwd = process.cwd();
+    try {
+      process.chdir(dir);
+      expect(defaultVersionProbe("./oc-rel", ["--version"])).toEqual({ status: "not_found" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      process.chdir(savedCwd);
+    }
   });
 
   test("doctor lines distinguish all probe states and still exit 0", async () => {
@@ -763,6 +911,37 @@ describe("doctor plugin check (#142)", () => {
     expect(dirRun.out.some((l) => l.includes("(invalid: is a directory, not a file)"))).toBe(true);
   });
 
+  test("#437 garbage plugin file is invalid via parse probe, not '(found)'", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-plugin-garbage-"));
+    const garbagePath = join(dir, "teamwork.js");
+    writeFileSync(garbagePath, "not a plugin {{{\n");
+    const garbageRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: garbagePath,
+    });
+    expect(await main(["doctor"], garbageRun.io)).toBe(0);
+    expect(garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes("(found)"))).toBe(false);
+    expect(
+      garbageRun.out.some((l) => l.startsWith("plugin:") && l.includes(garbagePath) && l.includes("invalid:")),
+    ).toBe(true);
+    expect(garbageRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+
+    // Control: syntactically valid JS/TS remains "(found)" with no WARN.
+    const validPath = join(dir, "valid.ts");
+    writeFileSync(validPath, "export default { id: \"x\" };\n");
+    const validRun = captureIO({
+      probeVersion: () => "opencode v2.6.6",
+      configPath: missingConfigPath(),
+      pluginPath: validPath,
+    });
+    expect(await main(["doctor"], validRun.io)).toBe(0);
+    expect(validRun.out.some((l) => l.startsWith("plugin:") && l.includes(validPath) && l.includes("(found)"))).toBe(
+      true,
+    );
+    expect(validRun.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(false);
+  });
+
   test("default search covers project .opencode/plugins and the global plugins dir, reporting both", async () => {
     const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-"));
     const projectPlugin = join(projectDir, ".opencode", "plugins", "teamwork.js");
@@ -780,6 +959,34 @@ describe("doctor plugin check (#142)", () => {
     const searched = out.find((l) => l.startsWith("plugin searched:"));
     expect(searched).toContain(projectPlugin);
     expect(searched).toContain(globalPlugin);
+  });
+
+  test("#299 doctor probe finds host-valid <dir>/index.js layout (project + global)", async () => {
+    // Project dir layout only.
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-proj-dir-"));
+    const projectDirPlugin = join(projectDir, ".opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(projectDir, ".opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(projectDirPlugin, "export default {};\n");
+    const globalConfig = missingConfigPath();
+    const globalDirPlugin = join(join(globalConfig, ".."), "plugins", "teamwork", "index.js");
+    const projRun = captureIO({ probeVersion: () => "opencode v2.6.6", configPath: globalConfig, projectDir });
+    expect(await main(["doctor"], projRun.io)).toBe(0);
+    expect(projRun.out.some((l) => l.startsWith("plugin:") && l.includes(projectDirPlugin) && l.includes("(found)"))).toBe(true);
+    const searchedProj = projRun.out.find((l) => l.startsWith("plugin searched:"));
+    expect(searchedProj).toContain(projectDirPlugin);
+    expect(searchedProj).toContain(globalDirPlugin);
+
+    // Global dir layout only (no project plugin).
+    const emptyProject = mkdtempSync(join(tmpdir(), "tw-proj-empty-"));
+    mkdirSync(join(globalConfig, "..", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(globalDirPlugin, "export default {};\n");
+    try {
+      const globalRun = captureIO({ probeVersion: () => "opencode v2.6.6", configPath: globalConfig, projectDir: emptyProject });
+      expect(await main(["doctor"], globalRun.io)).toBe(0);
+      expect(globalRun.out.some((l) => l.startsWith("plugin:") && l.includes(globalDirPlugin) && l.includes("(found)"))).toBe(true);
+    } finally {
+      rmSync(join(globalConfig, "..", "plugins", "teamwork"), { recursive: true, force: true });
+    }
   });
 
   test("no plugin anywhere WARNs and lists the searched locations", async () => {
@@ -902,6 +1109,21 @@ describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () =
     expect(s2.out.some((l) => l.includes("board lock stale"))).toBe(false);
   });
 
+  test("unknown (empty/garbage) board lock prints a status line with recovery hint and exit 1 (#302)", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const lockPath = join(runDir, "board.jsonl.lock");
+    const unknown = detailedCore({
+      runs: [{ runId: "run-unknown1", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      boards: { "run-unknown1": [] },
+      lock: { state: "unknown", lockPath, ownerPid: null },
+    });
+    const s = captureIO({ core: unknown });
+    expect(await main(["status"], s.io)).toBe(1);
+    expect(s.out.some((l) => l.includes("run-unknown1") && l.includes("board lock unknown") && l.includes(lockPath) && l.includes("ownerPid=unknown") && l.includes("recovery:"))).toBe(true);
+    expect(s.err.some((l) => l.includes("WARN") && l.includes("unknown board lock for run-unknown1") && l.includes(lockPath))).toBe(true);
+  });
+
   test("symlink-broken corrupt entry does not break the remaining listing", async () => {
     const runDir = mkdtempSync(join(tmpdir(), "tw-rundir-"));
     writeFileSync(join(runDir, "board.jsonl"), "");
@@ -974,6 +1196,11 @@ describe("strict flag parsing (#146)", () => {
     ["board", "run-fake", "--member", " "],
     ["board", "run-fake", "--member="],
     ["board", "run-fake", "--member"],
+    ["board", "run-fake", "--member", "--since"],
+    ["board", "run-fake", "--member", "--bogus"],
+    ["board", "run-fake", "--member", "--help"],
+    ["board", "run-fake", "--member", "--since", "1"],
+    ["board", "run-fake", "--member=--since"],
     ["board", "run-fake", "--since", "0", "--since", "1"],
     ["board", "run-fake", "--member", "alice", "--member", "bob"],
     ["board", "run-fake", "--project", "/tmp/x", "--project", "/tmp/y"],
@@ -991,6 +1218,30 @@ describe("strict flag parsing (#146)", () => {
       expect(await main(argv, io)).toBe(2);
       expect(out).toEqual([]);
       expect(err[0]).toStartWith("ERROR:");
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("flag-like tokens where <runId> belongs are usage errors exit 2, not runtime exit 1 (#331)", async () => {
+    // Core ID_PATTERN allows a leading '-', so '--bogus'/'--project' validate
+    // as runIds; the CLI must reject flag-like runId tokens as malformed
+    // usage (§11: exit 2) instead of a runtime 'run dir does not exist'.
+    for (const argv of [
+      ["board", "--bogus"],
+      ["board", "--project", "/tmp/x"],
+      ["board", "-"],
+      ["monitor", "--bogus"],
+      ["tiers", "--list"],
+      ["tiers", "--bogus"],
+      ["kill", "--force", "x"],
+      ["kill", "--bogus", "x"],
+      ["post", "--bogus", "coordinator", "hi"],
+      ["wake", "--bogus", "alpha"],
+      ["add", "--bogus", "beta"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fakeCore().core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
       expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
     }
   });
@@ -1038,6 +1289,28 @@ describe("--help / --version (#148 cli part)", () => {
     expect(err).toEqual([]);
     expect(out).toEqual([pkg.version]);
   });
+
+  test("leading '--' is one separator on every interpreter (#369: bun strips it, node does not)", async () => {
+    // doctor leg: `-- doctor` must behave exactly like `doctor` (exit 0).
+    const doctor = captureIO({
+      probeVersion: () => "opencode v9.9.9-test",
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-cli369-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(await main(["--", "doctor"], doctor.io)).toBe(0);
+    expect(doctor.out[0]).toBe("opencode: opencode v9.9.9-test");
+    // `-- --help` / `-- --version` behave like their bare forms.
+    const help = captureIO({});
+    expect(await main(["--", "--help"], help.io)).toBe(0);
+    expect(help.out[0]).toStartWith("Usage:");
+    const ver = captureIO({});
+    expect(await main(["--", "--version"], ver.io)).toBe(0);
+    expect(ver.out).toEqual([PACKAGE_VERSION]);
+    // A lone `--` is an empty command line: usage exit 2 on both interpreters.
+    const lone = captureIO({});
+    expect(await main(["--"], lone.io)).toBe(2);
+    expect(lone.err.some((l) => l.startsWith("Usage:"))).toBe(true);
+  });
 });
 
 // ---- Tier 2C: real-core board output (#219) + doctor real functions (#220) ----
@@ -1051,6 +1324,8 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "real board lines", xdgDataHome: xdg });
+    // #312: core appends require a registered author (alice seed below).
+    addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice brief one"],
       ["coordinator", "@bob brief two"],
@@ -1087,6 +1362,7 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
     const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
     const handle = createRun(xdg, { goal: "registry board", xdgDataHome: xdg });
+    createChannel(handle.runDir, { name: "ops" }, { xdgDataHome: xdg });
     addMember(handle.runDir, { name: "alice", channels: ["ops"], mentionsOnly: false }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "@#ops deploy window" }, { xdgDataHome: xdg });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops plain chatter", channel: "ops" }, { xdgDataHome: xdg });
@@ -1094,6 +1370,111 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const alice = captureIO({ env, projectDir: xdg });
     expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(0);
     expect(alice.out).toEqual(["#1 coordinator: @#ops deploy window", "#2 coordinator: ops plain chatter"]);
+  });
+
+  test("#391: board --member fails closed (exit 1) on corrupt members.json, never legacy wake defaults", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "corrupt registry board", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "members.json"), "{ corrupt json");
+    const alice = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--member", "alice"], alice.io)).toBe(1);
+    expect(alice.out).toEqual([]);
+    expect(alice.err.join("\n")).toContain("members.json");
+    // Unfiltered board visibility is unaffected (same as status's board leg).
+    const all = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], all.io)).toBe(0);
+    expect(all.out).toEqual(["#1 coordinator: @alice brief"]);
+  });
+
+  test("#318 board --channel filters by home channel over the real core store", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "channel board", xdgDataHome: xdg });
+    createChannel(handle.runDir, { name: "ops" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, { xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, { xdgDataHome: xdg });
+
+    const ops = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "ops"], ops.io)).toBe(0);
+    expect(ops.out).toEqual(["#2 coordinator: ops one"]);
+
+    const star = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "*"], star.io)).toBe(0);
+    expect(star.out).toEqual([
+      "#1 coordinator: main one",
+      "#2 coordinator: ops one",
+      "#3 coordinator: main two",
+    ]);
+
+    const dup = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "ops", "--channel", "main"], dup.io)).toBe(2);
+
+    const bad = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel", "Bad Channel"], bad.io)).toBe(2);
+
+    const missing = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId, "--channel"], missing.io)).toBe(2);
+  });
+});
+
+describe("split-brain reads: board/monitor fail closed on corrupt/missing run state (#434/#323)", () => {
+  test("corrupt run.json: board and monitor exit 1 (no silent-empty, no stall verdict), matching status", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "split brain", xdgDataHome: xdg });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "hello" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "run.json"), "GARBAGE{{{");
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(1);
+    expect(board.out).toEqual([]);
+    expect(board.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(1);
+    expect(monitor.out.some((l) => l.startsWith("stall:"))).toBe(false);
+    expect(monitor.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+  });
+
+  test("missing board.jsonl: board and monitor exit 1 instead of empty/stall, matching status", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "missing board", xdgDataHome: xdg });
+    rmSync(join(handle.runDir, "board.jsonl"));
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(1);
+    expect(board.out).toEqual([]);
+    expect(board.err.some((l) => l.startsWith("ERROR:"))).toBe(true);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(1);
+    expect(monitor.out.some((l) => l.startsWith("stall:"))).toBe(false);
+
+    const status = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], status.io)).toBe(1);
+    expect(status.out.some((l) => l.includes("messages=missing"))).toBe(true);
+  });
+
+  test("healthy empty run still reads empty: board exits 0 silent, monitor reports its stall", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-split-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "healthy empty", xdgDataHome: xdg });
+
+    const board = captureIO({ env, projectDir: xdg });
+    expect(await main(["board", handle.runId], board.io)).toBe(0);
+    expect(board.out).toEqual([]);
+
+    const monitor = captureIO({ env, projectDir: xdg });
+    expect(await main(["monitor", handle.runId], monitor.io)).toBe(3);
+    expect(monitor.out.some((l) => l.includes("stall: idle waitingOn=coordinator"))).toBe(true);
   });
 });
 
@@ -1114,6 +1495,27 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     const pluginPath = defaultPluginPath();
     expect(pluginPath).toBe(join(import.meta.dir, "../../src/plugin/index.ts"));
     expect(readFileSync(pluginPath, "utf8")).toContain("opencode-teamwork");
+  });
+
+  test("#436 pluginPathForCliDir resolves in both src/ and dist/ layouts (never a phantom .ts)", () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-pluginpath-"));
+    // src layout: <root>/src/cli + <root>/src/plugin/index.ts
+    const srcCli = join(root, "src", "cli");
+    const srcPlugin = join(root, "src", "plugin", "index.ts");
+    mkdirSync(join(root, "src", "plugin"), { recursive: true });
+    writeFileSync(srcPlugin, "// src plugin\n");
+    expect(pluginPathForCliDir(srcCli)).toBe(srcPlugin);
+    // dist layout (shipped bundle, #394): <root>/dist/cli + .js only.
+    const distCli = join(root, "dist", "cli");
+    const distPlugin = join(root, "dist", "plugin", "index.js");
+    mkdirSync(join(root, "dist", "plugin"), { recursive: true });
+    writeFileSync(distPlugin, "// dist plugin\n");
+    expect(pluginPathForCliDir(distCli)).toBe(distPlugin);
+    expect(readFileSync(pluginPathForCliDir(distCli), "utf8")).toContain("dist plugin");
+    // Neither present: fall back to the historical src-layout default.
+    expect(pluginPathForCliDir(join(root, "elsewhere", "cli"))).toBe(
+      join(root, "elsewhere", "plugin", "index.ts"),
+    );
   });
 
   test("collectDoctorInfo reads a real temp config file: valid parses clean, corrupt WARNs", () => {
@@ -1182,6 +1584,229 @@ describe("Tier 2C #220: doctor real probe / config-path / plugin-path functions"
     expect(gone.out.some((l) => l.startsWith("plugin: none found"))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("plugin searched:") && l.includes(missing))).toBe(true);
     expect(gone.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(true);
+  });
+});
+
+describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
+  const baseInfo = (patch: Partial<DoctorInfo> = {}): DoctorInfo => ({
+    opencode: "opencode v2.6.7",
+    bun: "1.4.4",
+    node: "v26.15.1",
+    configPath: "/home/x/.config/opencode/opencode.json",
+    configFound: true,
+    configError: null,
+    experimental: { todo: true, subagentDepth: 2 },
+    ...patch,
+  });
+
+  test("#354 doctor WARNs on non-baseline opencode and missing/old bun, clean at baseline", () => {
+    const ancient = doctorLines(
+      baseInfo({ opencodeProbe: { status: "ok", version: "opencode v1.0.0-ancient" } }),
+    );
+    expect(ancient.some((l) => l.startsWith("WARN: opencode version") && l.includes("1.0.0") && l.includes("2.6.7"))).toBe(true);
+
+    const newer = doctorLines(baseInfo({ opencodeProbe: { status: "ok", version: "opencode v9.9.9" } }));
+    expect(newer.some((l) => l.startsWith("WARN: opencode version"))).toBe(true);
+
+    const bunMissing = doctorLines(baseInfo({ bun: "not found" }));
+    expect(bunMissing.some((l) => l.startsWith("WARN: bun") && l.includes("1.4.4"))).toBe(true);
+
+    const bunOld = doctorLines(baseInfo({ bun: "1.3.9" }));
+    expect(bunOld.some((l) => l.startsWith("WARN: bun") && l.includes("1.3.9") && l.includes(">=1.4.4"))).toBe(true);
+
+    const clean = doctorLines(baseInfo());
+    expect(clean.some((l) => l.startsWith("WARN: bun") || l.startsWith("WARN: opencode version"))).toBe(false);
+  });
+
+  test("#349 doctor finds directory-form plugin installs (project + global) and flags syntax-broken flat files", async () => {
+    const probeVersion = () => "opencode v2.6.6" as const;
+    // Project dir-form only: <proj>/.opencode/plugins/teamwork/index.js
+    const projDir = mkdtempSync(join(tmpdir(), "tw-p3-dirform-"));
+    const dirPlugin = join(projDir, ".opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(projDir, ".opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(dirPlugin, "export default {};\n");
+    const missingConfig = join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json");
+    const projCap = captureIO({ probeVersion, configPath: missingConfig, projectDir: projDir });
+    expect(await main(["doctor"], projCap.io)).toBe(0);
+    expect(projCap.out.some((l) => l.startsWith("plugin:") && l.includes(dirPlugin) && l.includes("(found)"))).toBe(true);
+    expect(projCap.out.some((l) => l.startsWith("WARN: plugin entry not found"))).toBe(false);
+
+    // Global dir-form only: <configDir>/opencode/plugins/teamwork/index.js
+    const cfgBase = mkdtempSync(join(tmpdir(), "tw-p3-gcfg-"));
+    const globalConfig = join(cfgBase, "opencode", "opencode.json");
+    const globalDirPlugin = join(cfgBase, "opencode", "plugins", "teamwork", "index.js");
+    mkdirSync(join(cfgBase, "opencode", "plugins", "teamwork"), { recursive: true });
+    writeFileSync(globalDirPlugin, "export default {};\n");
+    const emptyProj = mkdtempSync(join(tmpdir(), "tw-p3-proj-"));
+    const globCap = captureIO({ probeVersion, configPath: globalConfig, projectDir: emptyProj });
+    expect(await main(["doctor"], globCap.io)).toBe(0);
+    expect(globCap.out.some((l) => l.startsWith("plugin:") && l.includes(globalDirPlugin) && l.includes("(found)"))).toBe(true);
+
+    // Syntax-broken flat file must not read clean "(found)" (#437 regression pin).
+    const broken = join(emptyProj, ".opencode", "plugins", "teamwork.js");
+    mkdirSync(join(emptyProj, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(broken, "export const = broken !!!\n");
+    const brokenCap = captureIO({ probeVersion, configPath: missingConfig, projectDir: emptyProj });
+    expect(await main(["doctor"], brokenCap.io)).toBe(0);
+    expect(brokenCap.out.some((l) => l.includes("(invalid:") && l.includes("does not parse"))).toBe(true);
+    expect(brokenCap.out.some((l) => l.startsWith("WARN: plugin at"))).toBe(true);
+  });
+
+  test("#328 opencodeConfigPath treats empty/blank/relative XDG_CONFIG_HOME as unset (never cwd-relative)", () => {
+    const fallback = join(homedir(), ".config", "opencode", "opencode.json");
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "" })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "   " })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "relative/cfg" })).toBe(fallback);
+    expect(opencodeConfigPath({ XDG_CONFIG_HOME: "/abs/cfg-base" })).toBe(join("/abs/cfg-base", "opencode", "opencode.json"));
+    const info = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      env: { ...process.env, XDG_CONFIG_HOME: "" },
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.configPath).toBe(fallback);
+  });
+
+  test("#386 malformed-config tokens never echo (collect + doctorLines redaction, bounded)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-p3-secret-"));
+    const configPath = join(dir, "opencode.json");
+    writeFileSync(configPath, "SECRET_MARKER_9f27_do_not_leak");
+    const info = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      configPath,
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.configError).not.toContain("SECRET_MARKER_9f27_do_not_leak");
+    const lines = doctorLines(info);
+    expect(lines.join("\n")).not.toContain("SECRET_MARKER_9f27_do_not_leak");
+    expect(lines.some((l) => l.startsWith("config error:") && l.includes("invalid JSON"))).toBe(true);
+
+    const manual = doctorLines(
+      baseInfo({ configError: 'JSON Parse error: Unexpected identifier "SECRET_MANUAL_TOKEN"' }),
+    );
+    expect(manual.join("\n")).not.toContain("SECRET_MANUAL_TOKEN");
+    expect(manual.some((l) => l.includes("invalid JSON"))).toBe(true);
+  });
+
+  test("#387 probe display echoes are bounded and the default doctor probe spawns an absolute opencode path", () => {
+    const long = "x".repeat(5000);
+    const lines = doctorLines(
+      baseInfo({
+        opencodeProbe: { status: "unparsed", output: long },
+        configError: null,
+      }),
+    );
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThan(700);
+    const failedLines = doctorLines(
+      baseInfo({ opencodeProbe: { status: "failed", exitCode: 3, stderrFirstLine: long } }),
+    );
+    expect(Math.max(...failedLines.map((l) => l.length))).toBeLessThan(700);
+
+    // Seam (#387 x #342): the fake must live in a trusted-class dir
+    // ($HOME/<seg>/bin, euid-owned, non-world-writable) — a tmpdir
+    // shadow is correctly refused by core's trusted resolution now.
+    const fakeRoot = mkdtempSync(join(homedir(), ".tw-p3-fakebin-"));
+    const fakeBin = join(fakeRoot, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    const marker = join(fakeBin, "argv0.txt");
+    writeFileSync(
+      join(fakeBin, "opencode"),
+      `#!/bin/sh\nprintf '%s' "$0" > "${marker}"\necho 'opencode v2.6.6'\n`,
+    );
+    chmodSync(join(fakeBin, "opencode"), 0o755);
+    const info = collectDoctorInfo({
+      env: { ...process.env, PATH: `${fakeBin}:${process.env["PATH"] ?? ""}` },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(info.opencodeProbe?.status).toBe("ok");
+    expect(readFileSync(marker, "utf8")).toBe(realpathSync(join(fakeBin, "opencode")));
+  });
+
+  test("#443 doctor resolves 0 even when the stdout sink throws on every write", async () => {
+    const code = await main(["doctor"], {
+      stdout: () => {
+        throw new Error("EPIPE sink boom");
+      },
+      stderr: () => {},
+      probeVersion: () => "opencode v2.6.6",
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(code).toBe(0);
+  });
+
+  test("#447 doctor probes git (WARN when missing) and store writability (WARN when read-only), still exit 0", async () => {
+    // Git missing via command-aware injected probe.
+    const noGit = captureIO({
+      probeVersion: ((command: string) =>
+        command === "git" ? { status: "not_found" } : "opencode v2.6.6") as NonNullable<CliIO["probeVersion"]>,
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      pluginPath: PLUGIN_PATH,
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+    });
+    expect(await main(["doctor"], noGit.io)).toBe(0);
+    expect(noGit.out.some((l) => l.startsWith("git:"))).toBe(true);
+    expect(noGit.out.some((l) => l.startsWith("WARN: git"))).toBe(true);
+
+    // Git missing via default resolution with an empty PATH (no injected probe).
+    const defaultInfo = collectDoctorInfo({
+      env: { PATH: "" },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(defaultInfo.gitProbe).toEqual({ status: "not_found" });
+
+    // Read-only XDG data home -> store WARN; writable home -> store line, no WARN.
+    const xdg = mkdtempSync(join(tmpdir(), "tw-p3-xdg-"));
+    chmodSync(xdg, 0o555);
+    try {
+      const ro = collectDoctorInfo({
+        probeVersion: () => "opencode v2.6.6",
+        env: { ...process.env, XDG_DATA_HOME: xdg },
+        configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+        projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+        pluginPath: PLUGIN_PATH,
+      });
+      expect(ro.storeWritable).toBe(false);
+      const roLines = doctorLines(ro);
+      expect(roLines.some((l) => l.startsWith("store:") && l.includes("not writable"))).toBe(true);
+      expect(roLines.some((l) => l.startsWith("WARN: store"))).toBe(true);
+    } finally {
+      chmodSync(xdg, 0o755);
+    }
+    const okInfo = collectDoctorInfo({
+      probeVersion: () => "opencode v2.6.6",
+      env: { ...process.env, XDG_DATA_HOME: xdg },
+      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
+      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
+      pluginPath: PLUGIN_PATH,
+    });
+    expect(okInfo.storeWritable).toBe(true);
+    expect(doctorLines(okInfo).some((l) => l.startsWith("WARN: store"))).toBe(false);
+  });
+
+  test("#439 status counts a throwing boardLockStatus toward unhealthy exit 1", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "tw-p3-rundir-"));
+    writeFileSync(join(runDir, "board.jsonl"), "");
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [{ runId: "run-439", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+      listRunsDetailed: () => ({
+        runs: [{ runId: "run-439", createdAt: "2026-12-21T00:00:00.000Z", messages: 0, runDir }],
+        corrupt: [],
+      }),
+      readBoard: () => [],
+      boardLockStatus: () => {
+        throw new Error("lock io fault");
+      },
+    };
+    const { io, err } = captureIO({ core });
+    expect(await main(["status"], io)).toBe(1);
+    expect(err.some((l) => l.startsWith("WARN: cannot check board lock for run-439"))).toBe(true);
   });
 });
 
@@ -1283,8 +1908,10 @@ describe("Tier 3E-B #214: status member table", () => {
     ]);
     const { io, out } = captureIO({ core });
     expect(await main(["status"], io)).toBe(0);
-    expect(out).toEqual([
-      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none",
+    expect(out[0]).toContain(
+      "run-1 createdAt=2026-12-22T00:00:00.000Z messages=1 incomplete=none title=- head=0 open_board=",
+    );
+    expect(out.slice(1)).toEqual([
       "  member alpha state=waiting role=worker workspace=/proj/.teamwork-workspaces/run-1/alpha lastReadSeq=3",
       "  member bob state=working role=verifier workspace=inherit lastReadSeq=0",
     ]);
@@ -1326,6 +1953,36 @@ describe("Tier 3E-B #214: status member table", () => {
     expect(await main(["status"], bad.io)).toBe(1);
     expect(bad.out.some((l) => l.startsWith(handle.runId))).toBe(true);
     expect(bad.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
+  });
+
+  test("#448: missing members.json and garbage view/plan make real-core status unhealthy with WARNs", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-artifacts-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "artifact status real", xdgDataHome: xdg });
+
+    // Garbage view.json: previously never read back anywhere (healthy).
+    writeFileSync(join(handle.runDir, "view.json"), "{garbage\n");
+    const badView = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badView.io)).toBe(1);
+    expect(badView.err.some((l) => l.startsWith("WARN:") && l.includes("view.json"))).toBe(true);
+    rmSync(join(handle.runDir, "view.json"));
+
+    // Garbage plan.json likewise.
+    writeFileSync(join(handle.runDir, "plan.json"), "{garbage\n");
+    const badPlan = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], badPlan.io)).toBe(1);
+    expect(badPlan.err.some((l) => l.startsWith("WARN:") && l.includes("plan.json"))).toBe(true);
+    rmSync(join(handle.runDir, "plan.json"));
+
+    // Absent view/plan (never written) is legitimate: healthy again.
+    const clean = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], clean.io)).toBe(0);
+
+    // Deleted members.json: was a silent healthy-empty registry.
+    rmSync(join(handle.runDir, "members.json"));
+    const missing = captureIO({ env, projectDir: xdg });
+    expect(await main(["status"], missing.io)).toBe(1);
+    expect(missing.err.some((l) => l.startsWith("WARN:") && l.includes("members.json"))).toBe(true);
   });
 });
 
@@ -1417,12 +2074,12 @@ describe("Tier 3E-B: CLI monitor (exit 0 none / 3 stalled / 2 flags / 1 runtime)
 
 describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
   const killedLine =
-    "killed alpha (cooperative flag set; host interrupt requires a live plugin session — run void unless the member is parked in board_wait)";
+    "flagged alpha killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)";
 
-  test("landed member: sets flag and prints the plugin-session boundary verbatim", async () => {
+  test("landed member: sets flag, exits 4 (not confirmed dead), prints the plugin-session boundary verbatim", async () => {
     const fake = tierFakeCore({ members: [alphaMember], land: { landed: true, commitsAhead: 0 } });
     const { io, out } = captureIO({ core: fake.core });
-    expect(await main(["kill", "run-1", "alpha"], io)).toBe(0);
+    expect(await main(["kill", "run-1", "alpha"], io)).toBe(4);
     expect(out).toEqual([killedLine]);
     expect(fake.calls.killed).toEqual(["alpha"]);
     expect(fake.calls.landCalls).toBe(1);
@@ -1456,9 +2113,80 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     expect(fake.calls.killed).toEqual([]);
 
     const forced = captureIO({ core: fake.core });
-    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(0);
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(4);
     expect(forced.out).toEqual([killedLine]);
     expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("#552 dirty workspace with commitsAhead=0 refuses without --force (not flagged); --force overrides", async () => {
+    // #552: landMemberWorkspace returns {landed:false, commitsAhead:0} for a
+    // dirty tree. The CLI must honour landed:false instead of treating
+    // commitsAhead===0 as landed and flagging the member killed.
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: false, commitsAhead: 0 } });
+    const refused = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], refused.io)).toBe(1);
+    expect(refused.out).toEqual([]);
+    expect(refused.err[0]).toContain("ERROR:");
+    expect(refused.err[0]).toContain("alpha");
+    expect(refused.err[0]).toMatch(/unlanded|uncommitted|dirty/i);
+    expect(fake.calls.killed).toEqual([]);
+    expect(fake.calls.landCalls).toBe(1);
+    expect(fake.members[0]?.state).toBe("waiting");
+
+    const forced = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(4);
+    expect(forced.out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("#552 real core: non-force CLI kill leaves dirty uncommitted work intact and member live", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-cli552-"));
+    const project = join(root, "proj");
+    const xdg = join(root, "xdg");
+    mkdirSync(project, { recursive: true });
+    mkdirSync(xdg, { recursive: true });
+    const gitEnv: Record<string, string | undefined> = { ...process.env };
+    for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete gitEnv[name];
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: project, env: gitEnv, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`setup git ${args.join(" ")} failed: ${String(result.stderr)}`);
+    };
+    try {
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Tester"]);
+      writeFileSync(join(project, "base.txt"), "base\n");
+      git(["add", "base.txt"]);
+      git(["commit", "-qm", "base"]);
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(project, { goal: "cli-kill-dirty", xdgDataHome: xdg });
+      addMember(
+        handle.runDir,
+        { name: "dirty", role: "worker", workspace: { mode: "branch" } },
+        { xdgDataHome: xdg },
+      );
+      const ws = createMemberWorkspace(handle.runDir, project, "dirty", "branch", { xdgDataHome: xdg });
+      expect(typeof ws.path).toBe("string");
+      const wipPath = join(ws.path as string, "wip.txt");
+      writeFileSync(wipPath, "UNCOMMITTED WORK\n");
+
+      const refused = captureIO({ env, projectDir: project });
+      expect(await main(["kill", handle.runId, "dirty", "--project", project], refused.io)).toBe(1);
+      expect(refused.out).toEqual([]);
+      expect(refused.err[0]).toContain("ERROR:");
+      expect(refused.err[0]).toContain("dirty");
+      expect(refused.err[0]).toMatch(/unlanded|uncommitted|dirty/i);
+      expect(existsSync(wipPath)).toBe(true);
+      expect(getMember(handle.runDir, "dirty", { xdgDataHome: xdg }).state).not.toBe("killed");
+
+      // --force still flags the member killed (exit 4 = cooperative flag set).
+      const forced = captureIO({ env, projectDir: project });
+      expect(await main(["kill", handle.runId, "dirty", "--project", project, "--force"], forced.io)).toBe(4);
+      expect(forced.out[0]).toContain("flagged dirty killed");
+      expect(getMember(handle.runDir, "dirty", { xdgDataHome: xdg }).state).toBe("killed");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("flag errors exit 2: missing member, duplicate/valued --force, unknown flag, extra arg", async () => {
@@ -1487,7 +2215,7 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
 
     const first = captureIO({ env, projectDir: xdg });
-    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(0);
+    expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(4);
     expect(first.out).toEqual([killedLine]);
 
     const again = captureIO({ env, projectDir: xdg });
@@ -1497,6 +2225,186 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     const ghost = captureIO({ env, projectDir: xdg });
     expect(await main(["kill", handle.runId, "ghost"], ghost.io)).toBe(1);
     expect(ghost.err[0]).toContain("ERROR:");
+  });
+
+  test("corrupt run.json: kill fails closed exit 1 and never flags the member (#335)", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal: "kill corrupt", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+    writeFileSync(join(handle.runDir, "run.json"), "GARBAGE{{{");
+
+    const corrupt = captureIO({ env, projectDir: xdg });
+    expect(await main(["kill", handle.runId, "alpha", "--force"], corrupt.io)).toBe(1);
+    expect(corrupt.out).toEqual([]);
+    expect(corrupt.err[0]).toContain("ERROR:");
+    expect(corrupt.err[0]).toContain("invalid JSON");
+    const members = JSON.parse(readFileSync(join(handle.runDir, "members.json"), "utf8")) as {
+      members: Array<{ name: string; state: string }>;
+    };
+    expect(members.members.find((m) => m.name === "alpha")?.state).toBe("waiting");
+  });
+});
+
+describe("P2 #334: CLI status title/head/open_board parity", () => {
+  test("status run line carries persisted title, board head, and open_board path", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-cli334-"));
+    try {
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(xdg, { goal: "cli334", xdgDataHome: xdg });
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alpha hi" }, { xdgDataHome: xdg });
+      // Persist a title the way the plugin's swarm_title now does (run.json field).
+      const runJson = JSON.parse(readFileSync(join(handle.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+      runJson["title"] = "Hello Run";
+      writeFileSync(join(handle.runDir, "run.json"), JSON.stringify(runJson));
+      const cap = captureIO({ env, projectDir: xdg });
+      expect(await main(["status"], cap.io)).toBe(0);
+      expect(cap.out[0]).toContain(`title=Hello Run`);
+      expect(cap.out[0]).toContain("head=1");
+      expect(cap.out[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P2 #350: CLI lifecycle parity (kill exit codes, post/wake/add)", () => {
+  function realHandle(goal: string) {
+    const xdg = mkdtempSync(join(tmpdir(), "tw-cli350-"));
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const handle = createRun(xdg, { goal, xdgDataHome: xdg });
+    return { xdg, env, handle };
+  }
+
+  test("kill: first-time flag set exits 4 (NOT confirmed dead); already-killed exits 0", async () => {
+    const { xdg, env, handle } = realHandle("cli350-kill");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const first = captureIO({ env, projectDir: xdg });
+      expect(await main(["kill", handle.runId, "alpha"], first.io)).toBe(4);
+      expect(first.out[0]).toContain("NOT confirmed dead");
+      expect(first.out[0]).toContain("cooperative flag set");
+      const again = captureIO({ env, projectDir: xdg });
+      expect(await main(["kill", handle.runId, "alpha"], again.io)).toBe(0);
+      expect(again.out).toEqual(["already killed alpha"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post appends a board message readable via board; wake posts the @member doorbell", async () => {
+    const { xdg, env, handle } = realHandle("cli350-post");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const post = captureIO({ env, projectDir: xdg });
+      expect(await main(["post", handle.runId, "coordinator", "@alpha", "hello", "from", "cli"], post.io)).toBe(0);
+      expect(post.out).toEqual(["#1 coordinator: @alpha hello from cli"]);
+
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out).toEqual(["#1 coordinator: @alpha hello from cli"]);
+
+      const wake = captureIO({ env, projectDir: xdg });
+      expect(await main(["wake", handle.runId, "alpha"], wake.io)).toBe(0);
+      expect(wake.out).toEqual(["#2 coordinator: @alpha wake"]);
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => m.text)).toEqual([
+        "@alpha hello from cli",
+        "@alpha wake",
+      ]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("add registers an UNBOUND member (exit 4, no live plugin => no host session) and posts the brief", async () => {
+    const { xdg, env, handle } = realHandle("cli350-add");
+    try {
+      const added = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "beta", "--brief", "do the thing"], added.io)).toBe(4);
+      expect(added.out[0]).toContain("added-unbound beta");
+      expect(added.out[0]).toContain("no host session");
+      const member = getMember(handle.runDir, "beta", { xdgDataHome: xdg });
+      expect(member.sessionID).toBeNull();
+      expect(member.state).toBe("waiting");
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => `${m.from}: ${m.text}`)).toEqual([
+        "coordinator: @beta do the thing",
+      ]);
+
+      const dup = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "beta"], dup.io)).toBe(1);
+      expect(dup.err[0]).toContain("ERROR:");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("#642: add --role/--workspace/--model forward into the stored member record", async () => {
+    const { xdg, env, handle } = realHandle("cli350-add-flags");
+    try {
+      const added = captureIO({ env, projectDir: xdg });
+      expect(
+        await main(
+          [
+            "add",
+            handle.runId,
+            "beta",
+            "--role",
+            "monitor",
+            "--workspace",
+            "share",
+            "--model",
+            "prov/model#high",
+          ],
+          added.io,
+        ),
+      ).toBe(4);
+      expect(added.out[0]).toContain("added-unbound beta");
+      const member = getMember(handle.runDir, "beta", { xdgDataHome: xdg });
+      expect(member.role).toBe("monitor");
+      expect(member.workspace).toEqual({ mode: "share" });
+      expect(member.model).toEqual({ providerID: "prov", id: "model", variant: "high" });
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("#642: wake --text forwards the exact custom doorbell text to the board", async () => {
+    const { xdg, env, handle } = realHandle("cli350-wake-text");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const wake = captureIO({ env, projectDir: xdg });
+      expect(await main(["wake", handle.runId, "alpha", "--text", "custom doorbell text"], wake.io)).toBe(0);
+      expect(wake.out).toEqual(["#1 coordinator: @alpha custom doorbell text"]);
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out).toEqual(["#1 coordinator: @alpha custom doorbell text"]);
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => m.text)).toEqual([
+        "@alpha custom doorbell text",
+      ]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post/wake/add usage errors exit 2", async () => {
+    const { xdg, env, handle } = realHandle("cli350-usage");
+    try {
+      for (const argv of [
+        ["post", handle.runId, "coordinator"],
+        ["post", "Bad_ID", "coordinator", "hi"],
+        ["wake", handle.runId],
+        ["wake", handle.runId, "alpha", "--text"],
+        ["add", handle.runId],
+        ["add", handle.runId, "beta", "--workspace", "bogus"],
+        ["add", handle.runId, "beta", "--role"],
+      ]) {
+        const cap = captureIO({ env, projectDir: xdg });
+        expect(await main(argv, cap.io)).toBe(2);
+        expect(cap.out).toEqual([]);
+      }
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1518,9 +2426,10 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     expect(parseTierModelSpec("/model").ok).toBe(false);
     expect(parseTierModelSpec("prov/").ok).toBe(false);
     expect(parseTierModelSpec("prov/model#").ok).toBe(false);
-    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe(
-      "pro=magpie/group/muse#managed",
-    );
+    // #345: no variant renders bare (round-trips to no-variant); a real
+    // variant literally named "managed" renders '#managed' — distinct.
+    expect(formatTierLine("pro", { id: "group/muse", providerID: "magpie" })).toBe("pro=magpie/group/muse");
+    expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "managed" })).toBe("pro=p/m#managed");
     expect(formatTierLine("pro", { id: "m", providerID: "p", variant: "high" })).toBe("pro=p/m#high");
   });
 
@@ -1533,7 +2442,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     }
   });
 
-  test("list prints declared tiers in order with #managed/#variant suffixes", async () => {
+  test("list prints declared tiers in order: bare = no variant, #<variant> when present (#345)", async () => {
     const fake = tierFakeCore({
       tiers: {
         flash: { id: "group/muse", providerID: "magpie" },
@@ -1542,7 +2451,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
     });
     const { io, out } = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--list"], io)).toBe(0);
-    expect(out).toEqual(["flash=magpie/group/muse#managed", "pro=p/m2#high"]);
+    expect(out).toEqual(["flash=magpie/group/muse", "pro=p/m2#high"]);
   });
 
   test("set parses provider-at-first-slash and variant-at-last-hash; clear sends null", async () => {
@@ -1557,7 +2466,7 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
 
     const plain = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "flash_lite", "magpie/group/muse-ember"], plain.io)).toBe(0);
-    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember#managed"]);
+    expect(plain.out).toEqual(["flash_lite=magpie/group/muse-ember"]);
 
     const cleared = captureIO({ core: fake.core });
     expect(await main(["tiers", "run-1", "--clear", "pro"], cleared.io)).toBe(0);
@@ -1591,6 +2500,37 @@ describe("Tier 3E-B: CLI tiers (list/set/clear workflow tiers)", () => {
       expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
     }
     expect(fake.calls.setTier).toEqual([]);
+  });
+
+  test("tier names the core rejects are CLI usage errors exit 2, charset documented (#339)", async () => {
+    // CLI pattern was /^[A-Za-z0-9][A-Za-z0-9_-]*$/ while core requires
+    // /^[a-z][a-z0-9_-]*$/: 'Fast'/'9lives' passed the CLI and died in core
+    // as runtime exit 1, while '_flash' was usage exit 2. One pattern now:
+    // every invalid name is exit 2 at the CLI, before any core call.
+    const fake = tierFakeCore({});
+    for (const argv of [
+      ["tiers", "run-1", "Fast", "p/m"],
+      ["tiers", "run-1", "FlashLite", "p/m"],
+      ["tiers", "run-1", "9lives", "p/m"],
+      ["tiers", "run-1", "_flash", "p/m"],
+      ["tiers", "run-1", "--clear", "9lives"],
+      ["tiers", "run-1", "--clear", "Fast"],
+    ]) {
+      const { io, out, err } = captureIO({ core: fake.core });
+      expect(await main(argv, io)).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.some((l) => l.includes("tier name is invalid"))).toBe(true);
+      expect(err.some((l) => l.startsWith("Usage:"))).toBe(true);
+    }
+    expect(fake.calls.setTier).toEqual([]);
+    // Valid core-shaped names still work at the CLI.
+    const ok = captureIO({ core: fake.core });
+    expect(await main(["tiers", "run-1", "ok-tier_2", "p/m"], ok.io)).toBe(0);
+    // The accepted bounded tier pattern is documented in --help.
+    const help = captureIO({});
+    expect(await main(["--help"], help.io)).toBe(0);
+    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]{0,31}"))).toBe(true);
+    expect(help.out.some((l) => l.includes("[a-z][a-z0-9_-]*"))).toBe(false);
   });
 
   test("real core: tiers --list on a fresh run is empty (loadRun surface, works pre-3E-A)", async () => {
@@ -1666,6 +2606,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     "teamwork_swarm_add",
     "teamwork_swarm_status",
     "teamwork_swarm_kill",
+    "teamwork_swarm_prompt",
     "teamwork_swarm_model",
     "teamwork_swarm_models",
     "teamwork_swarm_title",
@@ -1674,7 +2615,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     "teamwork_workflow_status",
   ]);
 
-  test("every teamwork_* token in agents/*.md is in the 18-tool allowlist (incl. monitor_wait via 3E-A)", () => {
+  test("every teamwork_* token in agents/*.md is in the 19-tool allowlist (incl. monitor_wait via 3E-A)", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
     const files = readdirSync(agentsDir).filter((f) => f.endsWith(".md")).sort();
     expect(files).toEqual([
@@ -1702,6 +2643,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "swarm_add",
       "swarm_status",
       "swarm_kill",
+      "swarm_prompt",
       "swarm_model",
       "swarm_models",
       "swarm_channel",
@@ -1711,4 +2653,652 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       expect(coordinator.includes(name), `coordinator.md missing ${name}`).toBe(true);
     }
   });
+
+  test('#343: completion-touching prompts offer board_post kind:"done"; narrator (never posts) does not', () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md"]) {
+      expect(
+        normalized(file).includes('kind:"done"'),
+        `${file} must offer board_post kind:"done" so structured completion is reachable (#343)`,
+      ).toBe(true);
+    }
+    expect(normalized("narrator.md").includes('kind:"done"')).toBe(false);
+  });
+
+  test("#343: completions use canonical structured form `[done] brief=#<N>`; coordinator owns the final dormant done", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "worker.md", "verifier.md"]) {
+      expect(
+        normalized(file).includes("`[done] brief=#<N>"),
+        `${file} must use the canonical structured completion text form (#343)`,
+      ).toBe(true);
+    }
+    const coordinator = normalized("coordinator.md");
+    expect(
+      /kind:"done"[^.]{0,240}dormant|dormant[^.]{0,240}kind:"done"/i.test(coordinator),
+      'coordinator.md must connect its own structured kind:"done" post to the monitor dormant-done outcome (#343)',
+    ).toBe(true);
+  });
+
+  test("#433: wake-rule statements include @#channel subscribed wakes everywhere the rule is stated", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["worker.md", "coordinator.md", "README.md"]) {
+      const text = normalized(file);
+      expect(text.includes("@#channel"), `${file} wake rule must name @#channel wakes (#433)`).toBe(true);
+      expect(
+        /subscribed/i.test(text),
+        `${file} wake rule must scope @#channel to subscribed channels (#433)`,
+      ).toBe(true);
+    }
+    // The exhaustive-sounding old forms must not survive without the channel leg.
+    expect(normalized("coordinator.md").includes("wakes only on `@own-name|@prefix|@all`")).toBe(false);
+    expect(normalized("README.md").includes("wakes only on `@own-name\\|@prefix\\|@all`")).toBe(false);
+  });
+
+  test("#359: coordinator names only the real `budget` step kind (no with_budget)", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("with_budget"), "coordinator.md must not teach non-existent with_budget (#359)").toBe(
+      false,
+    );
+    expect(coordinator.includes("`budget` step")).toBe(true);
+  });
+
+  test("#376: brief contract documents swarm_add atomic [teamwork brief] block; manual flow labelled manual-only", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    const worker = normalized("worker.md");
+    for (const [file, text] of [
+      ["coordinator.md", coordinator],
+      ["worker.md", worker],
+    ] as const) {
+      expect(text.includes("[teamwork brief]"), `${file} must document the [teamwork brief] header (#376)`).toBe(true);
+      expect(text.includes("briefSeq:"), `${file} must document the briefSeq: field (#376)`).toBe(true);
+      expect(text.includes("memberName:"), `${file} must document the memberName: field (#376)`).toBe(true);
+    }
+    expect(coordinator.includes("createdSeq"), "coordinator.md must name swarm_add result createdSeq (#376)").toBe(true);
+    expect(
+      coordinator.includes("include that `#seq` in the spawn prompt"),
+      "coordinator.md must not present manual #seq prediction as the swarm_add path (#376)",
+    ).toBe(false);
+  });
+
+  test("#374/#348: dormant monitor resumes via teamwork_swarm_prompt; fresh spawn qualified to killed/unbound", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    for (const file of ["coordinator.md", "monitor.md"] as const) {
+      const text = normalized(file);
+      expect(
+        text.includes("teamwork_swarm_prompt"),
+        `${file} must resume a dormant monitor via teamwork_swarm_prompt (#374/#348)`,
+      ).toBe(true);
+      expect(
+        text.includes("under a fresh name"),
+        `${file} must qualify fresh spawns to a fresh name (#374/#348)`,
+      ).toBe(true);
+    }
+    expect(normalized("coordinator.md").includes("or spawning a fresh one")).toBe(false);
+    expect(normalized("monitor.md").includes("or spawns a fresh monitor")).toBe(false);
+    // A board post alone must stay explicitly non-waking for dormant sessions.
+    expect(normalized("monitor.md").includes("a board post alone does not wake")).toBe(true);
+  });
+
+  test("#384: narrator lifecycle contract (one-shot dispatch, no park, coordinator refresh) in both prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const narrator = normalized("narrator.md");
+    expect(/one-shot per dispatch/i.test(narrator), "narrator.md must state one-shot-per-dispatch lifecycle (#384)").toBe(true);
+    expect(
+      narrator.includes("must not wait on the board") || narrator.includes("does not park"),
+      "narrator.md must state it cannot park/wait (#384)",
+    ).toBe(true);
+    expect(
+      narrator.includes("teamwork_swarm_prompt"),
+      "narrator.md must name coordinator swarm_prompt re-dispatch as refresh trigger (#384)",
+    ).toBe(true);
+    expect(narrator.includes("as_of_seq"), "narrator.md must tie freshness to as_of_seq (#384)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("teamwork_swarm_prompt"),
+      "coordinator.md must document narrator refresh via swarm_prompt (#384)",
+    ).toBe(true);
+  });
+
+  test("#383: [quota]/[error] monitor posts and the quotaRemaining setter are in the prompts", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(coordinator.includes("quotaRemaining"), "coordinator.md must expose the swarm_add quotaRemaining setter (#383)").toBe(true);
+    expect(coordinator.includes("[quota]")).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("[quota]"), "monitor.md must document tool [quota] posts (#383)").toBe(true);
+    expect(monitor.includes("[error]"), "monitor.md must document tool [error] posts (#383)").toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("[quota]"), "worker.md must give [quota] triage (#383)").toBe(true);
+    expect(worker.includes("[error]"), "worker.md must give [error] triage (#383)").toBe(true);
+  });
+
+  test("#375/#361: verifier/monitor prompts use exact memberName identity; coordinator sizes fan-out honestly", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const verifier = normalized("verifier.md");
+    expect(verifier.includes("memberName:"), "verifier.md must take identity from memberName: (#375)").toBe(true);
+    expect(verifier.includes("verifier-1"), "verifier.md must exemplify fanned verifier-1 (#375)").toBe(true);
+    expect(verifier.includes('from="verifier" on every'), "verifier.md must drop singleton-only from (#375)").toBe(false);
+    const monitor = normalized("monitor.md");
+    expect(monitor.includes("memberName:"), "monitor.md must take identity from memberName: (#361)").toBe(true);
+    expect(monitor.includes("monitor-1"), "monitor.md must exemplify fanned monitor-1 (#361)").toBe(true);
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("exactly one monitor"),
+      "coordinator.md must state one-monitor-per-run (server alerts author as monitor) (#361)",
+    ).toBe(true);
+  });
+
+  test("#385: verifier prompt states enforced shell-mutation deny + pristine-tree check, not airtightness", () => {
+    const verifier = readFileSync(join(import.meta.dir, "../../agents/verifier.md"), "utf8").replace(/\s+/g, " ");
+    expect(verifier.includes("sed -i"), "verifier.md must name denied sed -i mutations (#385)").toBe(true);
+    expect(
+      verifier.includes("git status --porcelain"),
+      "verifier.md must require a before/after git status check (#385)",
+    ).toBe(true);
+    expect(
+      verifier.includes("not airtight"),
+      "verifier.md must not claim the shell patterns are airtight (#385)",
+    ).toBe(true);
+  });
+
+  test("#360: coordinator transcriptions name ping, swarm_add effort + fork shape, and swarm_model's real required set", () => {
+    const coordinator = readFileSync(join(import.meta.dir, "../../agents/coordinator.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(coordinator.includes("`teamwork_ping`"), "coordinator.md inventory must include teamwork_ping (#360)").toBe(
+      true,
+    );
+    expect(
+      coordinator.includes("`effort` (string; resolves to a verified variant"),
+      "coordinator.md swarm_add must transcribe the optional effort parameter (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`fork` (`{fromMember?, sessionID?}`"),
+      "coordinator.md swarm_add must give the fork object shape (#360)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("required `runId`, `model`"),
+      "coordinator.md must not state swarm_model requires model (#360)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("required `runId`; `model` is required only when `effort` is absent"),
+      "coordinator.md swarm_model must state model-or-effort (#360)",
+    ).toBe(true);
+  });
+
+  test("#399: board_read member annotates wakes and selects member's own view when channel omitted", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const canonical =
+      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)";
+    for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"]) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(text.includes("member-filtered"), `${file} must not call board_read member-filtered (#399)`).toBe(false);
+      expect(text.includes("`wakes`"), `${file} must explain board_read member annotates wakes (#399)`).toBe(true);
+      expect(
+        text.includes("does not filter"),
+        `${file} must not retain the stale board_read 'does not filter' sentence (#399/#588)`,
+      ).toBe(false);
+      expect(
+        text.includes("(all posts returned)"),
+        `${file} must not retain the stale all-posts-returned claim (#399/#588)`,
+      ).toBe(false);
+      expect(
+        text.includes(canonical),
+        `${file} must state the canonical board_read member/channel view sentence (#399/#588)`,
+      ).toBe(true);
+    }
+  });
+
+  test("#449: plan/view transcriptions carry uniqueness and plan non-emptiness validator rules", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("`line` a non-empty string of at most 12 words"),
+      "coordinator.md plan goal.line must be stated non-empty (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("a non-empty member→string record (every value a non-empty string)"),
+      "coordinator.md plan tasks must be stated non-empty record of non-empty strings (#449)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("thread `id`s must be unique"),
+      "coordinator.md plan thread ids must be stated unique (#449)",
+    ).toBe(true);
+    const narrator = normalized("narrator.md");
+    expect(
+      narrator.includes("thread `id`s must be unique (duplicate thread ids are rejected)"),
+      "narrator.md view thread ids must be stated unique (#449)",
+    ).toBe(true);
+  });
+
+  test("#455: coordinator/worker/monitor transcriptions carry the seven bundle corrections", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("only when the count is above 1, else just `name`"),
+      "fan-out suffix applies only at count>1 (#455)",
+    ).toBe(true);
+    expect(coordinator.includes("`inherit` when none declared"), "status model must not claim inherit fallback (#455)").toBe(
+      false,
+    );
+    expect(
+      coordinator.includes("else the bound session's live model id, else `unknown`"),
+      "status model fallback is live modelID then unknown (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("(`commitsAhead > 0` and `landed !== true`"),
+      "kill land guard includes landed!==true (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("must pass `member` for subscribe/unsubscribe"),
+      "coordinator channel subscribe/unsubscribe requires member (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "coordinator monitor_wait timeoutMs range/default (#455)",
+    ).toBe(true);
+    expect(
+      coordinator.includes(
+        "`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`",
+      ),
+      "tiers CLI form includes --list/--clear/--project (#455)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(
+      worker.includes("`waiting|working|stopped|killed|error`"),
+      "worker states include error (#455)",
+    ).toBe(true);
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("`timeoutMs` (integer 0–55000, default 25000; 0 = one slice)"),
+      "monitor_wait timeoutMs range/default in monitor.md (#455)",
+    ).toBe(true);
+  });
+
+  test("#454: prompts do not claim workers are stripped of plugins/MCP", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const coordinator = normalized("coordinator.md");
+    expect(
+      coordinator.includes("are stripped of subagents"),
+      "coordinator.md must not claim workers are stripped (#454)",
+    ).toBe(false);
+    expect(
+      coordinator.includes("does not strip plugins/MCP"),
+      "coordinator.md must state swarm_add does not strip plugins/MCP (#454)",
+    ).toBe(true);
+    const worker = normalized("worker.md");
+    expect(worker.includes("no plugins/MCP"), "worker.md must not claim no plugins/MCP (#454)").toBe(false);
+    expect(
+      worker.includes("the swarm does not strip them"),
+      "worker.md must state plugin/MCP surfaces are not stripped by the swarm (#454)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("(no subagents/messaging/plugins/MCP)"),
+      "README.md worker row must not claim no plugins/MCP (#454)",
+    ).toBe(false);
+    expect(
+      readme.includes("not stripped by `swarm_add`"),
+      "README.md worker row must state plugins/MCP are not stripped by swarm_add (#454)",
+    ).toBe(true);
+  });
+
+  test("#453: monitor dormant wording states coordinator-liveness truth (merged #370: no synthesized coordinator)", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const normalized = (file: string) =>
+      readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+    const monitor = normalized("monitor.md");
+    expect(
+      monitor.includes("no coordinator state is synthesized from board evidence (#370)"),
+      "monitor.md must state legacy runs judge real members only (#370 seam)",
+    ).toBe(true);
+    expect(
+      monitor.includes("synthesizes a coordinator"),
+      "monitor.md must not claim a synthesized coordinator (#370 deleted it)",
+    ).toBe(false);
+    expect(
+      monitor.includes("`swarm_kill` refuses"),
+      "monitor.md must state the coordinator record is live in normal operation (#453)",
+    ).toBe(true);
+    const readme = normalized("README.md");
+    expect(
+      readme.includes("dormant on `[done]`/no live members/5 quiet ticks"),
+      "README.md must not list no-live-members dormant unqualified (#453)",
+    ).toBe(false);
+    expect(
+      readme.includes("needs the coordinator record killed too"),
+      "README.md must qualify no-live-members reachability (#453)",
+    ).toBe(true);
+  });
+
+  test("#478: README prompt-lint description covers required-field parity, stale count note gone", () => {
+    const readme = readFileSync(join(import.meta.dir, "../../agents/README.md"), "utf8").replace(/\s+/g, " ");
+    expect(readme.includes("parity harness"), "README.md must describe the schema parity harness (#478)").toBe(true);
+    expect(readme.includes("17 before it"), "README.md must drop the stale pre-monitor_wait count note (#478)").toBe(
+      false,
+    );
+  });
+
+  test("#456: shared schema boilerplate is one canonical short form; installed prompts stay within word budget", () => {
+    const agentsDir = join(import.meta.dir, "../../agents");
+    const installed = ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"] as const;
+    let totalWords = 0;
+    for (const file of installed) {
+      const raw = readFileSync(join(agentsDir, file), "utf8");
+      totalWords += raw.split(/\s+/).filter(Boolean).length;
+      const text = raw.replace(/\s+/g, " ");
+      expect(
+        text.includes("Required parameters (plugin schemas; extra fields rejected):"),
+        `${file} must use the canonical short required-parameters header (#456)`,
+      ).toBe(true);
+      expect(
+        text.includes(
+          "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)",
+        ),
+        `${file} must use the canonical board_read member sentence (#456/#588)`,
+      ).toBe(true);
+    }
+    for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      expect(
+        text.includes("Your `runId` comes from the coordinator's brief/dispatch (`teamwork_run_create` return)"),
+        `${file} must use the canonical runId sentence (#456)`,
+      ).toBe(true);
+    }
+    expect(totalWords, `installed prompt word budget (#456), got ${totalWords}`).toBeLessThanOrEqual(6200);
+  });
+});
+
+// ---- #401: subprocess exit codes (the process.exit glue) ----
+// Every test above asserts main()'s RETURN value in-process; none spawned
+// the CLI entry, so deleting `process.exit(await main())` at the bottom of
+// src/cli/index.ts kept the whole suite green while every shell exit code
+// became 0. These tests spawn the real CLI (`bun src/cli/index.ts ...`,
+// argv array, no shell) against a temp XDG/project store and assert the
+// OS-level contract from the CLI header: usage 2, runtime 1, monitor
+// stall 3, success 0, and doctor ALWAYS 0 (documented exception).
+
+const CLI_ENTRY = join(import.meta.dir, "../../src/cli/index.ts");
+
+function runCliSubprocess(
+  args: string[],
+  opts: { cwd: string; xdg: string; env?: Record<string, string>; executable?: string; entry?: string },
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(opts.executable ?? "bun", [opts.entry ?? CLI_ENTRY, ...args], {
+    cwd: opts.cwd,
+    encoding: "utf8",
+    timeout: 60_000,
+    env: { ...process.env, XDG_DATA_HOME: opts.xdg, XDG_CONFIG_HOME: opts.xdg, ...(opts.env ?? {}) },
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+describe("CLI subprocess exit codes (#401 process.exit glue)", () => {
+  test("usage errors exit 2 at the OS level (bogus command, no args, bad flags)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+    for (const args of [[], ["bogus-cmd"], ["monitor", "run-1", "--bogus"], ["board", "Bad_ID"]]) {
+      const run = runCliSubprocess(args, { cwd: projectDir, xdg });
+      expect(run.status, `argv=${JSON.stringify(args)} stdout=${run.stdout} stderr=${run.stderr}`).toBe(2);
+      expect(run.stdout).toBe("");
+      // Bogus/no-args print bare Usage; flag errors prefix an ERROR line.
+      expect(run.stderr).toContain("Usage:");
+    }
+  }, 60_000);
+
+  test("success paths exit 0 (--version, --help, run create + board + status)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+
+    const version = runCliSubprocess(["--version"], { cwd: projectDir, xdg });
+    expect(version.status).toBe(0);
+    expect(version.stdout.trim()).toBe(PACKAGE_VERSION);
+
+    const help = runCliSubprocess(["--help"], { cwd: projectDir, xdg });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toStartWith("Usage:");
+
+    const created = runCliSubprocess(["run", "create", "subprocess", "goal"], { cwd: projectDir, xdg });
+    expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+    const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+    expect(runIdLine).toBeDefined();
+    const runId = (runIdLine as string).slice("runId: ".length).trim();
+    expect(runId).toMatch(/^[a-z0-9-]{1,40}$/);
+
+    const board = runCliSubprocess(["board", runId], { cwd: projectDir, xdg });
+    expect(board.status).toBe(0);
+
+    const status = runCliSubprocess(["status"], { cwd: projectDir, xdg });
+    expect(status.status).toBe(0);
+    expect(status.stdout).toContain(runId);
+  }, 60_000);
+
+  test("doctor exits 0 at the OS level even with WARN diagnostics (documented exception)", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+    const run = runCliSubprocess(["doctor"], { cwd: projectDir, xdg });
+    expect(run.status, `stdout=${run.stdout} stderr=${run.stderr}`).toBe(0);
+    expect(run.stdout).toContain("opencode:");
+    // Empty XDG config => WARN lines are expected, and doctor still exits 0.
+    expect(run.stdout).toContain("WARN:");
+    expect(run.stderr).toBe("");
+  }, 60_000);
+
+  test("runtime error exits 1 and monitor stall exits 3 at the OS level", () => {
+    const projectDir = mkdtempSync(join(tmpdir(), "tw-subproj-"));
+    const xdg = mkdtempSync(join(tmpdir(), "tw-subxdg-"));
+
+    const missing = runCliSubprocess(["board", "no-such-run"], { cwd: projectDir, xdg });
+    expect(missing.status, `stdout=${missing.stdout} stderr=${missing.stderr}`).toBe(1);
+    expect(missing.stderr).toStartWith("ERROR:");
+
+    // Real-core stall fixture (same shape as the in-process monitor test):
+    // a fresh run's trusted coordinator record is waiting with an empty
+    // board -> idle stall on coordinator.
+    const stalled = createRun(projectDir, { goal: "subprocess stall", xdgDataHome: xdg });
+    const stall = runCliSubprocess(["monitor", stalled.runId], { cwd: projectDir, xdg });
+    expect(stall.status, `stdout=${stall.stdout} stderr=${stall.stderr}`).toBe(3);
+    expect(stall.stdout).toContain("stall: idle waitingOn=coordinator");
+    // (Monitor exit 0 / "stall: none" shares the success glue pinned by the
+    // run create/board/status subprocesses above; the in-process fake-core
+    // monitor tests cover the none report itself.)
+  }, 60_000);
+});
+
+// ---- #392: any git failure must surface loudly, never silently ----
+// Wave-2 repro (fake-git exit-128): a run created in a linked worktree
+// with real git became invisible to `status` (healthy-empty "no runs",
+// exit 0) and `run create` succeeded with no headSha/branch/dirty pin and
+// zero stderr. These subprocess tests replay that shape at the OS level.
+// PATH shadows are no longer executed (#342 trusted-dir resolution — see
+// the trojan legs in core.test.ts), so the fake git is injected through
+// core's explicit test seam via a wrapper entry that calls the same
+// shipped main() and propagates its exit code; the missing-git leg keeps
+// the real entry with an empty PATH.
+
+describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", () => {
+  function gitOk(cwd: string, args: readonly string[]): void {
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[name];
+    const result = spawnSync("git", [...args], { cwd, env, encoding: "utf8" });
+    if (result.status !== 0) {
+      throw new Error(`setup git ${args.join(" ")} failed in ${cwd}: ${String(result.stderr)}`);
+    }
+  }
+
+  function makeFixture(withLinked: boolean): { root: string; xdg: string; project: string; linked: string } {
+    const root = mkdtempSync(join(tmpdir(), "tw-392-"));
+    const xdg = join(root, "xdg");
+    const project = join(root, "proj");
+    const linked = join(root, "wt1");
+    mkdirSync(project, { recursive: true });
+    gitOk(project, ["init", "-q", "-b", "main", "."]);
+    writeFileSync(join(project, "file.txt"), "hi\n");
+    gitOk(project, ["add", "file.txt"]);
+    gitOk(project, ["-c", "user.email=t@example.com", "-c", "user.name=Tester", "commit", "-qm", "init"]);
+    if (withLinked) gitOk(project, ["worktree", "add", "-q", linked, "HEAD"]);
+    return { root, xdg, project, linked };
+  }
+
+  /** Wrapper entry: inject `script` as core's git via the #342 test seam, then run shipped main(). */
+  function brokenGitWrapper(root: string, script: string): string {
+    const bin = join(root, "fakebin");
+    mkdirSync(bin, { recursive: true });
+    const fakeGit = join(bin, "git");
+    writeFileSync(fakeGit, script);
+    chmodSync(fakeGit, 0o755);
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const cliPath = join(import.meta.dir, "../../src/cli/index.ts");
+    const wrapper = join(root, "broken-git-cli.ts");
+    writeFileSync(
+      wrapper,
+      [
+        `import { setGitPathForTest } from ${JSON.stringify(corePath)};`,
+        `import { main } from ${JSON.stringify(cliPath)};`,
+        `setGitPathForTest(${JSON.stringify(fakeGit)});`,
+        "process.exit(await main(process.argv.slice(2)));",
+        "",
+      ].join("\n"),
+    );
+    return wrapper;
+  }
+
+  const EXIT128 = "#!/bin/sh\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n";
+
+  test("fake git exit 128: status from a linked worktree fails loud instead of healthy 'no runs'", () => {
+    const { root, xdg, linked } = makeFixture(true);
+    try {
+      const created = runCliSubprocess(["run", "create", "--project", linked, "healthy-goal"], {
+        cwd: linked,
+        xdg,
+      });
+      expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      expect(runIdLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+
+      const healthy = runCliSubprocess(["status", "--project", linked], { cwd: linked, xdg });
+      expect(healthy.status).toBe(0);
+      expect(healthy.stdout).toContain(runId);
+
+      const broken = runCliSubprocess(["status", "--project", linked], {
+        cwd: linked,
+        xdg,
+        executable: process.execPath,
+        entry: brokenGitWrapper(root, EXIT128),
+      });
+      expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
+      expect(broken.stdout).not.toContain("no runs");
+      expect(broken.stderr).toContain("ERROR:");
+      expect(broken.stderr).toMatch(/git/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fake git exit 128: run create fails loud and writes no silently-unpinned run", () => {
+    const { root, xdg, project } = makeFixture(false);
+    try {
+      const broken = runCliSubprocess(["run", "create", "--project", project, "fake-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        entry: brokenGitWrapper(root, EXIT128),
+      });
+      expect(broken.status, `stdout=${broken.stdout} stderr=${broken.stderr}`).toBe(1);
+      expect(broken.stdout).not.toContain("runId:");
+      expect(broken.stderr).toContain("ERROR:");
+      expect(broken.stderr).toMatch(/git/);
+      // Nothing was created silently: a healthy status still sees no runs.
+      const after = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(after.status).toBe(0);
+      expect(after.stdout.trim()).toBe("no runs");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("git dying by signal / git missing: run create fails loud, never silently unpinned", () => {
+    const { root, xdg, project } = makeFixture(false);
+    try {
+      const signalDeath = runCliSubprocess(["run", "create", "--project", project, "signal-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        entry: brokenGitWrapper(root, "#!/bin/sh\nkill -9 $$\n"),
+      });
+      expect(signalDeath.status, `stdout=${signalDeath.stdout} stderr=${signalDeath.stderr}`).toBe(1);
+      expect(signalDeath.stderr).toContain("ERROR:");
+
+      const emptyBin = join(root, "emptybin");
+      mkdirSync(emptyBin, { recursive: true });
+      const missing = runCliSubprocess(["run", "create", "--project", project, "missing-goal"], {
+        cwd: project,
+        xdg,
+        executable: process.execPath,
+        env: { PATH: emptyBin },
+      });
+      expect(missing.status, `stdout=${missing.stdout} stderr=${missing.stderr}`).toBe(1);
+      expect(missing.stderr).toContain("ERROR:");
+      expect(missing.stderr).toMatch(/git/);
+
+      const after = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(after.status).toBe(0);
+      expect(after.stdout.trim()).toBe("no runs");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("control: genuine not-a-repo (real git) still creates and lists normally", () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-392plain-"));
+    const xdg = join(root, "xdg");
+    const project = join(root, "plain");
+    mkdirSync(project, { recursive: true });
+    try {
+      const empty = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(empty.status).toBe(0);
+      expect(empty.stdout.trim()).toBe("no runs");
+      const created = runCliSubprocess(["run", "create", "--project", project, "plain-goal"], {
+        cwd: project,
+        xdg,
+      });
+      expect(created.status, `stdout=${created.stdout} stderr=${created.stderr}`).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      expect(runIdLine).toBeDefined();
+      const listed = runCliSubprocess(["status", "--project", project], { cwd: project, xdg });
+      expect(listed.status).toBe(0);
+      expect(listed.stdout).toContain((runIdLine as string).slice("runId: ".length).trim());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

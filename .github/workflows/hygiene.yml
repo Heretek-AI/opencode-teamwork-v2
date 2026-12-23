@@ -1,5 +1,9 @@
 name: Hygiene
 
+concurrency:
+  group: hygiene-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main]
@@ -10,6 +14,11 @@ permissions:
 
 jobs:
   hygiene:
+    # No timeout-minutes here: GitHub/actionlint reject it on a
+    # reusable-workflow caller job (only name/uses/with/secrets/needs/if/
+    # permissions are allowed). Job timeouts live in the called fleet
+    # workflow (Heretek-AI/.github hygiene.yml) — fleet seam, #284 hygiene leg.
     uses: Heretek-AI/.github/.github/workflows/hygiene.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
     with:
       audit_workflows: true
+      check_typos: true

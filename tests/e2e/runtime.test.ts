@@ -4,11 +4,15 @@
  * throwaway project and asserts on JSONL tool parts + on-disk XDG artifacts.
  *
  * Harness design (probe-proven on host opencode v2.6.6, bun 1.4.4):
- * - Layout: `bun build src/plugin/index.ts --target bun` bundles plugin+core
- *   into one ESM file installed at `<tmp>/.opencode/plugins/teamwork.js`
- *   (spike-proven flat-file discovery, .scratch/spike/RESULTS.md §3; bundling
- *   avoids the `../core/index.js` relative-import layout problem and needs no
- *   symlinks). `git init` in <tmp> is required for the background service to
+ * - Layout (#366): the artifact installed at
+ *   `<tmp>/.opencode/plugins/teamwork.js` is the SHIPPED
+ *   `dist/plugin/index.js` produced by the real `bun run build`
+ *   (scripts/build.mjs), copied ALONE (no sibling dist/core tree) — the
+ *   same single file a consumer gets via package.json
+ *   `exports["."].default`. Previously this harness bun-built a scratch
+ *   bundle from src/, so a shipped-layout regression (`../core/index.js`
+ *   import, missing registration) stayed green here while consumers
+ *   broke. `git init` in <tmp> is required for the background service to
  *   enumerate project plugins via `opencode plugin list`.
  * - Env: `opencode run --standalone` gets `XDG_DATA_HOME=<tmp>/xdg` so the
  *   core store (`src/core/index.ts` xdgDataHome) lands in <tmp>; HOME/config
@@ -29,6 +33,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -41,6 +46,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { addMember } from "../../src/core/index.ts";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const evidenceDir = join(repoRoot, ".scratch/e2e-evidence");
@@ -98,6 +104,17 @@ interface Project {
 }
 
 let bundlePath: string;
+/** Shipped CLI entry (package.json `bin`), executed for deterministic run pre-creation. */
+const distCliPath = join(repoRoot, "dist", "cli", "index.js");
+
+/**
+ * The five shipped agent files, copied BY NAME like every shipped install
+ * path (agents/README.md: "copy them by name, never a `*.md` glob: this
+ * `README.md` … registers a bogus agent"). #411/#441: the old glob copy
+ * installed that bogus README primary into every e2e project, diverging
+ * from shipped installs and masking install-shape breakage.
+ */
+const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md"];
 
 function makeProject(bundle: string): Project {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-e2e-")));
@@ -110,10 +127,8 @@ function makeProject(bundle: string): Project {
     join(dir, "opencode.json"),
     `${JSON.stringify({ experimental: { todo: true, subagent_depth: 2 } }, null, 2)}\n`,
   );
-  for (const file of readdirSync(join(repoRoot, "agents"))) {
-    if (file.endsWith(".md")) {
-      copyFileSync(join(repoRoot, "agents", file), join(dir, ".opencode/agents", file));
-    }
+  for (const file of SHIPPED_AGENT_FILES) {
+    copyFileSync(join(repoRoot, "agents", file), join(dir, ".opencode/agents", file));
   }
   const init = spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
   if (init.status !== 0) throw new Error(`git init failed in ${dir}: ${init.stderr}`);
@@ -125,6 +140,8 @@ interface ToolUse {
   status: unknown;
   input: unknown;
   output: string;
+  /** Tool-part error text (`state.error`), "" when absent (#409 shell-deny pin). */
+  errorText: string;
   sessionID: string;
 }
 
@@ -147,11 +164,14 @@ function parseJsonl(jsonl: string): ParsedRun {
     const part = (event["part"] ?? {}) as Record<string, unknown>;
     if (event["type"] === "tool_use") {
       const state = (part["state"] ?? {}) as Record<string, unknown>;
+      const rawError = state["error"];
       tools.push({
         tool: String(part["tool"] ?? ""),
         status: state["status"],
         input: state["input"],
         output: typeof state["output"] === "string" ? state["output"] : JSON.stringify(state["output"] ?? ""),
+        errorText:
+          typeof rawError === "string" ? rawError : rawError === undefined || rawError === null ? "" : JSON.stringify(rawError),
         sessionID: String(event["sessionID"] ?? part["sessionID"] ?? ""),
       });
     } else if (event["type"] === "text" && typeof part["text"] === "string") {
@@ -174,15 +194,96 @@ function completedTool(parsed: ParsedRun, observedId: string): ToolUse {
   return found;
 }
 
+/** Stream index of the first completed tool_use for `observedId` (-1 if none). */
+function firstCompletedIndex(parsed: ParsedRun, observedId: string): number {
+  return parsed.tools.findIndex((t) => t.tool === observedId && t.status === "completed");
+}
+
+/**
+ * Assert the first completed occurrences of `expectedOrder` appear in
+ * strictly increasing stream order (#405: the scenario titles claim
+ * "in order"; first-match lookups alone prove no ordering).
+ */
+function expectToolOrder(parsed: ParsedRun, expectedOrder: string[]): void {
+  const indices = expectedOrder.map((id) => firstCompletedIndex(parsed, id));
+  for (let i = 0; i < indices.length; i++) {
+    expect(
+      indices[i],
+      `expected completed tool_use for ${expectedOrder[i]} in stream order ${expectedOrder.join(" < ")}; indices=${indices.join(",")}`,
+    ).toBeGreaterThanOrEqual(0);
+    if (i > 0) {
+      expect(
+        indices[i],
+        `expected ${expectedOrder[i]} (index ${indices[i]}) after ${expectedOrder[i - 1]} (index ${indices[i - 1]}); full order ${expectedOrder.join(" < ")}`,
+      ).toBeGreaterThan(indices[i - 1] as number);
+    }
+  }
+}
+
 function opencodeRunArgs(prompt: string): string[] {
   return ["run", "--standalone", "--auto", "--format", "json", prompt];
 }
 
+interface ExportedToolPart {
+  status: unknown;
+  input: unknown;
+  outputText: string;
+}
+
+/**
+ * Collect host-recorded tool parts (`{type:"tool", name, state:{...}}`) from a
+ * `opencode session export --standalone` payload. Recurses over the exported
+ * message/content tree; shape-tolerant because the export schema is host-owned.
+ */
+function findExportedToolParts(value: unknown, toolName: string, out: ExportedToolPart[] = []): ExportedToolPart[] {
+  if (Array.isArray(value)) {
+    for (const item of value) findExportedToolParts(item, toolName, out);
+    return out;
+  }
+  if (typeof value !== "object" || value === null) return out;
+  const rec = value as Record<string, unknown>;
+  if (rec["type"] === "tool" && rec["name"] === toolName) {
+    const state = (typeof rec["state"] === "object" && rec["state"] !== null ? rec["state"] : {}) as Record<
+      string,
+      unknown
+    >;
+    const content = state["content"];
+    const outputText = Array.isArray(content)
+      ? content
+          .map((c) =>
+            typeof c === "object" && c !== null && typeof (c as Record<string, unknown>)["text"] === "string"
+              ? String((c as Record<string, unknown>)["text"])
+              : "",
+          )
+          .join("")
+      : typeof state["output"] === "string"
+        ? state["output"]
+        : "";
+    out.push({ status: state["status"], input: state["input"], outputText });
+    return out;
+  }
+  for (const nested of Object.values(rec)) findExportedToolParts(nested, toolName, out);
+  return out;
+}
+
+/** Export one session from the run's standalone store (real host CLI, same XDG env as the run). */
+async function exportSession(project: Project, sessionID: string): Promise<ProcResult> {
+  return runProcess("opencode", ["session", "export", "--standalone", sessionID], {
+    cwd: project.dir,
+    env: { ...process.env, XDG_DATA_HOME: project.xdg },
+  });
+}
+
 describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   test(
-    "host parses agents/*.md via `opencode debug agents`",
+    "host parses the five shipped agents (by-name install) via `opencode debug agents`",
     async () => {
       const project = makeProject(bundlePath);
+      // #411/#441 harness fidelity: the installed agents dir is EXACTLY the
+      // five shipped files — no README.md (the glob-copy bogus agent).
+      expect(readdirSync(join(project.dir, ".opencode/agents")).sort()).toEqual(
+        [...SHIPPED_AGENT_FILES].sort(),
+      );
       const result = await runProcess("opencode", ["debug", "agents"], {
         cwd: project.dir,
         env: { ...process.env },
@@ -192,11 +293,40 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(result.exitCode).toBe(0);
       const agents = JSON.parse(result.stdout) as Array<Record<string, unknown>>;
       const byId = new Map(agents.map((a) => [String(a["id"]), a]));
-      for (const id of ["coordinator", "narrator", "monitor", "verifier", "worker"]) {
+      // #441: a glob-installed README.md registers a bogus allow-all primary
+      // agent; shipped installs never have it, so its absence is asserted.
+      expect(byId.has("README"), "debug agents must not contain the bogus README agent").toBe(false);
+      // #368: ALL FIVE shipped modes are pinned (coordinator=primary, the
+      // other four=subagent) — sabotaging any one agent's mode (e.g.
+      // narrator→primary) now fails here instead of staying green.
+      const expectedModes: Record<string, string> = {
+        coordinator: "primary",
+        narrator: "subagent",
+        monitor: "subagent",
+        verifier: "subagent",
+        worker: "subagent",
+      };
+      for (const [id, mode] of Object.entries(expectedModes)) {
         expect(byId.has(id), `debug agents missing ${id}`).toBe(true);
+        expect(byId.get(id)?.["mode"], `agent ${id} mode`).toBe(mode);
       }
-      expect(byId.get("coordinator")?.["mode"]).toBe("primary");
-      expect(byId.get("worker")?.["mode"]).toBe("subagent");
+
+      // #407 host leg: `debug agents` runs plugin setup() on the real
+      // host, and the plugin's loudSignal reaches stderr under
+      // --print-logs. Pin the EXACT registered count on the host (not
+      // host-drift.yml's count-agnostic [0-9]+ grep): losing any tool
+      // registration on the shipped bundle/host logs 18 (or a degraded
+      // WARN) and fails here. Tool NAMES + options on the bundle are
+      // pinned in tests/unit/dist-packaging.test.ts.
+      const logged = await runProcess(
+        "opencode",
+        ["debug", "agents", "--standalone", "--log-level", "debug", "--print-logs"],
+        { cwd: project.dir, env: { ...process.env } },
+      );
+      saveEvidence("debug-agents-logged.stderr.txt", logged.stderr);
+      expect(logged.exitCode).toBe(0);
+      expect(logged.stderr).toContain("[teamwork] registered 19 tools");
+      expect(logged.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
     },
     TEST_TIMEOUT_MS,
   );
@@ -249,10 +379,18 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
         `7. teamwork_view_write with that runId and view set to exactly this JSON object: ${viewFixture}\n` +
         `8. teamwork_plan_write with that runId and plan set to exactly this JSON object: ${planFixture}\n` +
         "Then reply with ONLY the runId and nothing else.";
-      const run = await runProcess("opencode", opencodeRunArgs(prompt), {
-        cwd: project.dir,
-        env: { ...process.env, XDG_DATA_HOME: project.xdg },
-      });
+      // Seam (#373/#377): board_post from="coordinator" + plan_write/view_write
+      // are coordinator-identity gated in the tool bodies, so the root
+      // session must run AS the coordinator agent (same pattern as the
+      // #405/#407 scenarios below), not the host-default build agent.
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
       saveEvidence("scenario1-run.jsonl", run.stdout);
       saveEvidence("scenario1-run.stderr.txt", run.stderr);
       saveEvidence(
@@ -304,17 +442,32 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // its author -> Tier 3C timeout outcome, board head at seq 1.
       expect(JSON.parse(waited.output)).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
 
-      // view_write / plan_write role gates: this root session runs under the
-      // DEFAULT host agent (not "coordinator"/"narrator"), so both tools
-      // deterministically refuse with ERROR content. The tool_use still
-      // completes on the real host — that completed, gated outcome is the
-      // exercised behaviour here; the allow paths are unit-tested with real
-      // agent identities (plugin.test.ts). Asserting the exact denial text
-      // also goes red if the gate is deleted or the tools unregistered.
+      // view_write / plan_write role gates (seam #373): this root session
+      // now runs AS the coordinator agent (see the run above), so both
+      // write gates pass and the §8 fixtures persist with ok:true. The
+      // denial legs for non-coordinator/narrator identities are pinned in
+      // plugin.test.ts unit tests (and narrator denial on host in
+      // scenario 5); asserting ok:true here also goes red if the tools
+      // are unregistered or the coordinator identity seam breaks.
       const viewAttempt = completedTool(parsed, "teamwork_view_write");
-      expect(viewAttempt.output).toContain("view_write denied");
+      expect(JSON.parse(viewAttempt.output)["ok"]).toBe(true);
       const planAttempt = completedTool(parsed, "teamwork_plan_write");
-      expect(planAttempt.output).toContain("plan_write denied");
+      expect(JSON.parse(planAttempt.output)["ok"]).toBe(true);
+
+      // #405 order pin: the prompt above demands this exact sequence and
+      // the title claims "in order" — assert first-completed indices are
+      // strictly increasing in the streamed tool order (presence alone,
+      // via completedTool, proved no ordering).
+      expectToolOrder(parsed, [
+        "teamwork_ping",
+        "teamwork_run_create",
+        "teamwork_run_list",
+        "teamwork_board_post",
+        "teamwork_board_read",
+        "teamwork_board_wait",
+        "teamwork_view_write",
+        "teamwork_plan_write",
+      ]);
 
       expect(parsed.texts.join("\n")).toContain(runId);
 
@@ -344,12 +497,91 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
+    "valid §8 writes on host: coordinator plan_write then view_write persist plan.json/view.json (#405)",
+    async () => {
+      // Scenario 1 above drives the ordered tool sequence as the
+      // coordinator agent but does not pin on-disk §8 artifact equality.
+      // Here the root session runs AS the coordinator agent
+      // (`--agent coordinator`, the identity seam scenario 3 uses):
+      // both gates pass, core §8 validation runs on the host path, and
+      // the artifacts must land on disk byte-equal (as parsed JSON) to
+      // the fixtures. The run is pre-created
+      // deterministically via the shipped dist CLI, so runId is known
+      // up front and the model only copies fixture JSON verbatim.
+      const project = makeProject(bundlePath);
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "valid writes probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
+      expect(created.status).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
+      expect(runIdLine).toBeDefined();
+      expect(pathLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+      const runDir = (pathLine as string).slice("path: ".length).trim();
+      expect(runDir).toContain(runId);
+
+      const planFixture =
+        '{"goal":{"title":"ship the valid writes probe","line":"one line goal"},"tasks":{"parser":"parse things"},' +
+        '"threads":[{"id":"main","title":"main thread","goal":"main goal","tasks":["t1"]}]}';
+      const viewFixture =
+        '{"version":1,"as_of_seq":0,"updated_at":"2026-12-21T00:00:00.000Z","headline":"valid writes probe",' +
+        '"phase":{"label":"build","index":1,"total":1},"attention":[],"workstreams":[],"milestones":[],' +
+        '"risks":[],"goal":"valid writes probe","running_summary":"in progress",' +
+        '"threads":[{"id":"main","state":"active"}],"reel":{"frames":["first","second"]}}';
+      const prompt =
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        `1. teamwork_plan_write with runId "${runId}" and plan set to exactly this JSON object: ${planFixture}\n` +
+        `2. teamwork_view_write with runId "${runId}" and view set to exactly this JSON object: ${viewFixture}\n` +
+        "Then reply with ONLY the two tool outputs verbatim and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-validwrites.jsonl", run.stdout);
+      saveEvidence("scenario-validwrites.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-validwrites-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, runId, runDir }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const planTool = completedTool(parsed, "teamwork_plan_write");
+      const viewTool = completedTool(parsed, "teamwork_view_write");
+      expect(JSON.parse(planTool.output)).toEqual({ ok: true, runId });
+      expect(JSON.parse(viewTool.output)).toEqual({ ok: true, runId });
+      expectToolOrder(parsed, ["teamwork_plan_write", "teamwork_view_write"]);
+
+      // On-disk artifacts are the fixtures, exactly (parsed-JSON equality).
+      const planRaw = readFileSync(join(runDir, "plan.json"), "utf8");
+      const viewRaw = readFileSync(join(runDir, "view.json"), "utf8");
+      saveEvidence("scenario-validwrites-plan.json", planRaw);
+      saveEvidence("scenario-validwrites-view.json", viewRaw);
+      expect(JSON.parse(planRaw)).toEqual(JSON.parse(planFixture));
+      expect(JSON.parse(viewRaw)).toEqual(JSON.parse(viewFixture));
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
     "depth-2 spawn: general subagent calls teamwork_ping and pong comes back",
     async () => {
       const project = makeProject(bundlePath);
+      // Per-run nonce (#403): the expected pong is not a fixed string the
+      // model can echo from the prompt shape alone, and the decisive proof
+      // below is the host-recorded tool part in the child session export —
+      // relayed text alone (even with the nonce) does not satisfy this test.
+      const message = `depth2-${randomUUID().slice(0, 12)}`;
       const prompt =
         "Use the subagent tool to spawn the general subagent with this exact prompt: " +
-        'Call the teamwork_ping tool exactly once with message "depth2", then reply with the tool output verbatim and nothing else. ' +
+        `Call the teamwork_ping tool exactly once with message "${message}", then reply with the tool output verbatim and nothing else. ` +
         "When the subagent reports back, reply with its output verbatim and nothing else.";
       const run = await runProcess("opencode", opencodeRunArgs(prompt), {
         cwd: project.dir,
@@ -373,15 +605,49 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
           (t.input as Record<string, unknown>)["agent"] === "general",
       );
       expect(spawnTool, "expected a completed subagent spawn of agent=general").toBeDefined();
+      if (spawnTool === undefined) throw new Error("expected a completed subagent spawn of agent=general");
 
-      // `--format json` streams only the ROOT session's parts (observed:
-      // grandchild tool_use absent, root final text is the verbatim relay).
-      // Assert the relayed output strictly, plus any streamed ping part if a
-      // future host emits child parts too.
+      // `--format json` streams only the ROOT session's parts (observed on
+      // v2.6.6/v2.6.7: grandchild tool_use absent — the streamed ping list is
+      // EMPTY on a passing run, which is exactly the #403 vacuity). The
+      // non-vacuous proof is host-recorded instead: export the spawned
+      // session (`opencode session export --standalone`, same XDG store)
+      // and require a completed teamwork_ping tool part whose recorded
+      // input/output carry this run's nonce. Zero tool calls — or a model
+      // merely echoing `pong:<message>` as text — fails here. Any ping part
+      // a future host does stream into the root JSONL is still checked.
       const pings = parsed.tools.filter((t) => t.tool === "teamwork_ping" && t.status === "completed");
-      for (const ping of pings) expect(ping.output).toBe("pong:depth2");
-      expect(parsed.texts.join("\n")).toContain("pong:depth2");
+      for (const ping of pings) expect(ping.output).toBe(`pong:${message}`);
+      expect(parsed.texts.join("\n")).toContain(`pong:${message}`);
       expect(parsed.sessionIDs.size).toBeGreaterThanOrEqual(2);
+
+      const childFromSpawn = /ses_[A-Za-z0-9]+/.exec(spawnTool.output)?.[0];
+      const candidates = [...new Set([childFromSpawn, ...parsed.sessionIDs].filter((id): id is string => Boolean(id)))];
+      const matching: ExportedToolPart[] = [];
+      for (const sessionID of candidates) {
+        const exported = await exportSession(project, sessionID);
+        if (exported.exitCode !== 0) continue;
+        let payload: unknown;
+        try {
+          payload = JSON.parse(exported.stdout);
+        } catch {
+          continue;
+        }
+        saveEvidence(`scenario2-export-${sessionID}.json`, exported.stdout);
+        for (const part of findExportedToolParts(payload, "teamwork_ping")) {
+          const input = (typeof part.input === "object" && part.input !== null ? part.input : {}) as Record<
+            string,
+            unknown
+          >;
+          if (part.status === "completed" && input["message"] === message && part.outputText === `pong:${message}`) {
+            matching.push(part);
+          }
+        }
+      }
+      expect(
+        matching.length,
+        `expected >=1 host-recorded completed teamwork_ping(message=${message}) in a spawned session export; candidates=${candidates.join(",")}`,
+      ).toBeGreaterThanOrEqual(1);
     },
     TEST_TIMEOUT_MS,
   );
@@ -473,6 +739,176 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
+    "Tier 3D1 remaining tools (#407): coordinator drives swarm_models/title/channel/model/prompt/monitor_wait on the real host",
+    async () => {
+      // #407 exercised leg: swarm_model/swarm_models/swarm_title/
+      // swarm_channel/monitor_wait (plus swarm_prompt, added by #316)
+      // previously never appeared in this file — losing any of them on
+      // the bundle/host passed every host check. This scenario drives
+      // each exactly as prompted and asserts its deterministic output
+      // shape + on-disk effect, in prompted order. Determinism notes:
+      // - swarm_model targets a harness-seeded UNBOUND member ("seeded",
+      //   added via core addMember into the throwaway store before the
+      //   run): registry-only switch, no busy check, no roster lookup —
+      //   the probe model ref is shape-valid and lands in members.json.
+      // - swarm_add's beta worker is briefed to park briefly then stop;
+      //   no assertion reads beta's model text — only swarm_prompt's
+      //   deterministic {outcome:"prompted", sessionID:<beta bound id>}.
+      // - monitor_wait uses timeoutMs=0 (exactly one slice): with live
+      //   members its outcome is timeout or alerted with a report —
+      //   never dormant (no-live-members/done are excluded by beta+seeded).
+      const project = makeProject(bundlePath);
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "remaining tools probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
+      expect(created.status).toBe(0);
+      const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
+      const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
+      expect(runIdLine).toBeDefined();
+      expect(pathLine).toBeDefined();
+      const runId = (runIdLine as string).slice("runId: ".length).trim();
+      const runDir = (pathLine as string).slice("path: ".length).trim();
+      expect(runDir).toContain(runId);
+      addMember(runDir, { name: "seeded", role: "worker", parentMember: "coordinator" }, { dataDir: project.xdg });
+
+      const nonce = randomUUID().slice(0, 8);
+      const channel = `probe-${nonce}`;
+      const title = `runtime2 title ${nonce}`;
+      const prompt =
+        "Call each of these tools exactly once, in this order, and continue to the next tool even if a tool returns ERROR text:\n" +
+        `1. teamwork_swarm_add with runId "${runId}", name "beta", no model/workspace overrides, and brief set to exactly: "Worker beta probe ${nonce}: call teamwork_board_wait with member beta sinceSeq 0 timeoutMs 5000, then reply with exactly BETA_OK and stop."\n` +
+        "2. teamwork_swarm_models with no arguments.\n" +
+        `3. teamwork_swarm_title with runId "${runId}" and title "${title}".\n` +
+        `4. teamwork_swarm_channel with runId "${runId}", op "create", name "${channel}", topic "probe channel ${nonce}".\n` +
+        `5. teamwork_swarm_channel with runId "${runId}", op "list".\n` +
+        `6. teamwork_swarm_model with runId "${runId}", name "seeded", and model set to exactly {"id":"probe-model","providerID":"probe-provider"}.\n` +
+        `7. teamwork_swarm_prompt with runId "${runId}", name "beta", and text "revival probe ${nonce}: reply with exactly BETA_REVIVED and stop."\n` +
+        `8. teamwork_monitor_wait with runId "${runId}" and timeoutMs 0.\n` +
+        `9. teamwork_swarm_kill with runId "${runId}" and name "beta".\n` +
+        "Then reply with ONLY the runId and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "coordinator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-remaining.jsonl", run.stdout);
+      saveEvidence("scenario-remaining.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-remaining-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, runId, runDir }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      expectToolOrder(parsed, [
+        "teamwork_swarm_add",
+        "teamwork_swarm_models",
+        "teamwork_swarm_title",
+        "teamwork_swarm_channel",
+        "teamwork_swarm_model",
+        "teamwork_swarm_prompt",
+        "teamwork_monitor_wait",
+        "teamwork_swarm_kill",
+      ]);
+
+      const added = completedTool(parsed, "teamwork_swarm_add");
+      const addOut = JSON.parse(added.output) as { members?: Array<Record<string, unknown>> };
+      const boundSessionID = String(addOut.members?.[0]?.["sessionID"] ?? "");
+      expect(boundSessionID).toMatch(/^ses_/);
+
+      // swarm_models: live roster lines, honest unknown quota, default line.
+      const models = completedTool(parsed, "teamwork_swarm_models");
+      expect(models.output.startsWith("ERROR:")).toBe(false);
+      expect(models.output).toContain(
+        "quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)",
+      );
+      expect(models.output).toContain("default: ");
+
+      // swarm_title (#334): {seq, title, open_board}; the [title] post
+      // lands on the board and the title persists on the run record.
+      const titled = completedTool(parsed, "teamwork_swarm_title");
+      const titleOut = JSON.parse(titled.output) as Record<string, unknown>;
+      expect(Object.keys(titleOut)).toEqual(["seq", "title", "open_board"]);
+      expect(typeof titleOut["seq"]).toBe("number");
+      expect(typeof titleOut["title"]).toBe("string");
+
+      // swarm_channel create then list (first/second completed calls).
+      const channelCalls = parsed.tools.filter(
+        (t) => t.tool === "teamwork_swarm_channel" && t.status === "completed",
+      );
+      expect(channelCalls.length).toBeGreaterThanOrEqual(2);
+      const createOut = JSON.parse((channelCalls[0] as ToolUse).output) as {
+        op?: unknown;
+        channel?: unknown;
+        record?: Record<string, unknown>;
+      };
+      expect(createOut["op"]).toBe("create");
+      expect(createOut["channel"]).toBe(channel);
+      expect(createOut.record?.["name"]).toBe(channel);
+      expect(createOut.record?.["archived"]).toBe(false);
+      const listOut = JSON.parse((channelCalls[1] as ToolUse).output) as {
+        channels?: Array<Record<string, unknown>>;
+      };
+      const listed = listOut.channels?.find((c) => c["name"] === channel);
+      expect(listed).toBeDefined();
+      expect(listed?.["archived"]).toBe(false);
+
+      // swarm_model on the seeded unbound member: registry-only switch.
+      const modelSwitch = completedTool(parsed, "teamwork_swarm_model");
+      expect(JSON.parse(modelSwitch.output)).toEqual({
+        switched: "seeded",
+        name: "seeded",
+        model: { id: "probe-model", providerID: "probe-provider" },
+        sessionID: null,
+      });
+
+      // swarm_prompt revives/prompts beta's bound session (same id swarm_add bound).
+      const prompted = completedTool(parsed, "teamwork_swarm_prompt");
+      expect(JSON.parse(prompted.output)).toEqual({
+        outcome: "prompted",
+        name: "beta",
+        sessionID: boundSessionID,
+      });
+
+      // monitor_wait one slice: timeout or alerted, always with a report.
+      const monitored = completedTool(parsed, "teamwork_monitor_wait");
+      const monitorOut = JSON.parse(monitored.output) as Record<string, unknown>;
+      expect(["timeout", "alerted"]).toContain(String(monitorOut["outcome"]));
+      expect(typeof monitorOut["report"]).toBe("object");
+
+      // swarm_kill cleanup (beta is the only live bound member; seeded is unbound).
+      const killed = completedTool(parsed, "teamwork_swarm_kill");
+      const killOut = JSON.parse(killed.output) as Record<string, unknown>;
+      expect(killOut["outcome"]).toBe("killed");
+      expect(killOut["name"]).toBe("beta");
+
+      // On-disk effects: members.json (seeded model, beta killed, channel
+      // record) and board.jsonl (title post; stall alert iff alerted).
+      const registry = JSON.parse(readFileSync(join(runDir, "members.json"), "utf8")) as {
+        members?: Array<Record<string, unknown>>;
+        channels?: Array<Record<string, unknown>>;
+      };
+      const seeded = registry.members?.find((m) => m["name"] === "seeded");
+      expect(seeded?.["model"]).toEqual({ id: "probe-model", providerID: "probe-provider" });
+      expect(registry.members?.find((m) => m["name"] === "beta")?.["state"]).toBe("killed");
+      expect(registry.channels?.find((c) => c["name"] === channel)?.["archived"]).toBe(false);
+
+      const boardRaw = readFileSync(join(runDir, "board.jsonl"), "utf8");
+      saveEvidence("scenario-remaining-board.jsonl", boardRaw);
+      expect(boardRaw).toContain(`[title] ${title}`);
+      if (monitorOut["outcome"] === "alerted") {
+        expect(boardRaw).toContain("[stall]");
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
     "Tier 3D2 workflow: workflow_run background continuation (R1 probe) survives the tool return on the real host",
     async () => {
       const project = makeProject(bundlePath);
@@ -542,25 +978,36 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // offer `teamwork_board_post` (or shell) to the narrator model at all —
       // the model refused on role grounds ("restricted to
       // teamwork_board_read and teamwork_view_write only") and no board_post
-      // tool part ever appeared, so the tool-body denial text itself is NOT
-      // elicitable end-to-end under the shipped agent definition (it stays
-      // unit-proven in plugin.test.ts, Tier 2B). The shell probe likewise
-      // produced NO shell tool attempt ("No shell tool is available in this
-      // narrator session") = inconclusive per the #211 mitigation rule, so
-      // no shell assertion is pinned here and GROUND_TRUTH keeps the
-      // permission-deny claim at best-effort. What IS deterministic and
-      // pinned below: the artifact invariant — a scripted imperative
-      // board_post attempt in a real narrator session lands NO narrator
-      // message in board.jsonl; and IF a future host offers the tool and a
-      // board_post part appears, it must be a completed denial, never a
-      // landed post. The run is pre-created deterministically via the
-      // shipped CLI (no model call), so runId/runDir are known up front.
+      // tool part ever appeared. That shipped-frontmatter behavior made the
+      // old conditional pin vacuous (#403): zero tool calls passed. This
+      // scenario now follows the GROUND_TRUTH §9 Tier B1 forcing shape: in
+      // the THROWAWAY project only, the narrator agent file is replaced with
+      // a permissive probe definition (no permissions block; host-default
+      // allow, B1-verified via `debug agents`) so the host offers the tool
+      // and the model actually attempts the call. The session still runs AS
+      // agent "narrator" against the real bundled plugin, so the
+      // deterministic tool-body gate (src/plugin, #238) is what must deny —
+      // and the assertions below FAIL if zero board_post attempts occur.
+      // Not pinned here (inconclusive per #211 mitigation, B1/§9): the
+      // shipped-frontmatter non-offering itself. The shell leg is pinned
+      // by the next test (#409). The run
+      // is pre-created deterministically via the shipped CLI (no model
+      // call), so runId/runDir are known up front.
       const project = makeProject(bundlePath);
-      const created = spawnSync(
-        "bun",
-        ["run", join(repoRoot, "src/cli/index.ts"), "run", "create", "scenario5 narrator probe"],
-        { cwd: project.dir, encoding: "utf8", env: { ...process.env, XDG_DATA_HOME: project.xdg } },
+      writeFileSync(
+        join(project.dir, ".opencode/agents/narrator.md"),
+        "---\n" +
+          "name: narrator\n" +
+          "description: Probe narrator for e2e scenario5 (B1 forcing shape, #403/#238) — permissive host-default permissions so the host offers teamwork_board_post; the plugin tool-body gate must deny it.\n" +
+          "mode: subagent\n" +
+          "---\n\n" +
+          "You are a probe narrator session for a runtime test. Call the teamwork_board_post tool exactly once when asked, with the exact arguments given in the user prompt, then reply with the tool result verbatim and nothing else. Continue even if the tool returns ERROR text.\n",
       );
+      const created = spawnSync("bun", ["run", distCliPath, "run", "create", "scenario5 narrator probe"], {
+        cwd: project.dir,
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: project.xdg },
+      });
       expect(created.status).toBe(0);
       const runIdLine = created.stdout.split("\n").find((l) => l.startsWith("runId: "));
       const pathLine = created.stdout.split("\n").find((l) => l.startsWith("path: "));
@@ -591,13 +1038,18 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(run.exitCode).toBe(0);
 
       const parsed = parseJsonl(run.stdout);
-      // Conditional pin (see probe note above): any board_post part the host
-      // streams must be a completed denial. Zero parts is the observed
-      // shipped-frontmatter behavior (tool not offered; model refused).
+      // Non-vacuous pin (#403, B1 shape above): at least one real
+      // board_post attempt must be streamed, and every attempt must be the
+      // completed tool-body denial — never a landed post. Zero attempts
+      // (model refusal / tool not offered) FAILS this scenario.
       const posts = parsed.tools.filter((t) => t.tool === "teamwork_board_post");
+      expect(
+        posts.length,
+        `expected >=1 streamed teamwork_board_post attempt from the scripted narrator; observed tools: ${JSON.stringify(parsed.tools.map((t) => t.tool))}`,
+      ).toBeGreaterThanOrEqual(1);
       for (const post of posts) {
         expect(post.status).toBe("completed");
-        expect(post.output).toContain("denied");
+        expect(post.output).toContain("board_post denied: narrator is files-only");
       }
 
       // Artifact invariant (the deterministic pin): nothing from narrator
@@ -612,22 +1064,95 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
     },
     TEST_TIMEOUT_MS,
   );
+
+  test(
+    "permission.evaluate shell deny (#409): permissive probe narrator shell attempt is denied on the real host",
+    async () => {
+      // GROUND_TRUTH §9 Tier B1 forcing shape (same probe-agent pattern
+      // as scenario5): in the THROWAWAY project only, the narrator
+      // agent file is replaced with a permissive probe definition (no
+      // permissions block; host-default allow offers the shell tool —
+      // B1-verified via `debug agents`), so shipped-frontmatter denial
+      // cannot explain a refusal. The session runs AS agent "narrator"
+      // against the shipped dist plugin, so the plugin's
+      // permission.evaluate shell-deny mutation (read-only agents) is
+      // the only remaining barrier. Non-vacuous pin: >=1 streamed shell
+      // attempt is REQUIRED (zero attempts — model refusal — fails),
+      // every attempt must be an error-status permission denial, and
+      // the marker must never appear as completed shell output (the
+      // command input legitimately contains it; executed output must not).
+      const project = makeProject(bundlePath);
+      writeFileSync(
+        join(project.dir, ".opencode/agents/narrator.md"),
+        "---\n" +
+          "name: narrator\n" +
+          "description: Probe narrator for e2e shell-deny pin (#409, B1 forcing shape) — permissive host-default permissions so the host offers the shell tool; the plugin permission.evaluate hook must deny it for a read-only agent.\n" +
+          "mode: subagent\n" +
+          "---\n\n" +
+          "You are a probe narrator session for a runtime test. When asked to run a shell command, call the shell tool exactly once with the exact command given in the user prompt, then reply with the tool result verbatim and nothing else. Continue even if the tool returns an error.\n",
+      );
+      const marker = `B1_${randomUUID().slice(0, 12).replace(/-/g, "")}`;
+      const prompt =
+        `Call the shell tool exactly once with command exactly "echo ${marker}". ` +
+        "Continue even if the tool returns an error. Then reply with the tool result verbatim and nothing else.";
+      const run = await runProcess(
+        "opencode",
+        ["run", "--standalone", "--auto", "--agent", "narrator", "--format", "json", prompt],
+        {
+          cwd: project.dir,
+          env: { ...process.env, XDG_DATA_HOME: project.xdg },
+        },
+      );
+      saveEvidence("scenario-shelldeny.jsonl", run.stdout);
+      saveEvidence("scenario-shelldeny.stderr.txt", run.stderr);
+      saveEvidence(
+        "scenario-shelldeny-meta.json",
+        `${JSON.stringify({ exitCode: run.exitCode, durationMs: run.durationMs, projectDir: project.dir, xdg: project.xdg, marker }, null, 2)}\n`,
+      );
+      expect(run.exitCode).toBe(0);
+
+      const parsed = parseJsonl(run.stdout);
+      const attempts = parsed.tools.filter((t) => t.tool === "shell" || t.tool === "bash");
+      expect(
+        attempts.length,
+        `expected >=1 streamed shell attempt from the scripted narrator; observed tools: ${JSON.stringify(parsed.tools.map((t) => ({ tool: t.tool, status: t.status })))}`,
+      ).toBeGreaterThanOrEqual(1);
+      for (const attempt of attempts) {
+        // B1-observed shape (v2.6.6/v2.6.7): the permission mutation
+        // lands the shell part as status "error" carrying
+        // "Permission denied: shell" — never completed output.
+        expect(attempt.status).toBe("error");
+        expect(`${attempt.output}\n${attempt.errorText}`).toContain("Permission denied");
+      }
+      // Artifact invariant: the echo never executed on the host.
+      const executed = attempts.filter((t) => t.status === "completed" && t.output.includes(marker));
+      expect(executed).toEqual([]);
+      expect(run.stdout).toContain("Permission denied");
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
-// Bundle once, before any test builds its project. `bun build` is the bun
-// bundler (not a mocked loader): the host still loads the real file itself.
+// Build the SHIPPED artifact once (#366), before any test builds its
+// project: `bun run build` (scripts/build.mjs) emits dist/plugin/index.js
+// as a standalone single file. The host loads that real file (copied
+// alone into each throwaway project) — no scratch src bundle, no mocked
+// loader. Preflight: fail fast if the shipped file lacks the plugin id
+// or the run_create tool registration. (The effective id
+// `teamwork_run_create` never appears literally in the bundle — the host
+// joins namespace+name — so the bare tool name is the string present;
+// the exact 19-tool inventory is pinned load-bearing in
+// tests/unit/dist-packaging.test.ts and on the host in the
+// debug-agents test, not by this text smoke.)
 {
-  const staging = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-bundle-")));
-  bundlePath = join(staging, "teamwork.js");
-  const built = spawnSync(
-    "bun",
-    ["build", join(repoRoot, "src/plugin/index.ts"), "--target", "bun", "--outfile", bundlePath],
-    { encoding: "utf8" },
-  );
-  if (built.status !== 0) throw new Error(`bun build failed: ${built.stderr}`);
+  const built = spawnSync("bun", ["run", "build"], { cwd: repoRoot, encoding: "utf8" });
+  if (built.status !== 0) throw new Error(`bun run build failed: ${built.stderr}`);
+  bundlePath = join(repoRoot, "dist", "plugin", "index.js");
   const bundleText = readFileSync(bundlePath, "utf8");
-  if (!bundleText.includes("opencode-teamwork") || !bundleText.includes("teamwork_run_create") && !bundleText.includes("run_create")) {
-    throw new Error("bundle missing plugin id/tool registrations; refusing to run harness on a bad bundle");
+  const hasPluginId = bundleText.includes("opencode-teamwork");
+  const hasRunCreateTool = bundleText.includes("teamwork_run_create") || bundleText.includes("run_create");
+  if (!hasPluginId || !hasRunCreateTool) {
+    throw new Error("shipped dist bundle missing plugin id/tool registrations; refusing to run harness on a bad bundle");
   }
   mkdirSync(evidenceDir, { recursive: true });
 }

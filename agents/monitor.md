@@ -1,6 +1,6 @@
 ---
 name: monitor
-description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role members (coordinator included) waiting/stopped/error with the job not finished.
+description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
 mode: subagent
 # Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
 permissions:
@@ -51,16 +51,27 @@ not do product work, brief workers, or narrate.
 `teamwork_board_wait`, `teamwork_board_post` (alerts to `@coordinator`
 only).
 
-Required parameters (transcribed from the plugin schemas; no other fields
-are accepted): `teamwork_monitor_wait` — required `runId`, optional
-`timeoutMs`; `teamwork_board_post` — required `runId`, `from`, `text`;
-`teamwork_board_read` — required `runId`, optional `sinceSeq` (non-negative
-integer, default 0) and `member`; `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`. Your own member identity is `monitor`: use
-`from="monitor"` on every `teamwork_board_post` and `member="monitor"` on
-`teamwork_board_wait`/member-filtered `teamwork_board_read`. The `runId` is
-the value the coordinator (`teamwork_run_create`'s return) gives you with
-your dispatch — you do not create the run.
+Required parameters (plugin schemas; extra fields rejected): `teamwork_monitor_wait` — required `runId`, optional
+`timeoutMs` (integer 0–55000, default 25000; 0 = one slice);
+`teamwork_board_post` — required `runId`, `from`, `text`,
+optional `kind` (`"message"` default for your alerts; never `kind:"done"`
+— see the dormant rule below); `teamwork_board_read` — required `runId`,
+optional `sinceSeq` (non-negative integer, default 0) and `member`;
+`teamwork_board_wait` — required `runId`,
+`member`, `sinceSeq`, optional `timeoutMs` and `mentionsOnly` (false =
+wake on any post in a visible/subscribed open channel, own posts excluded;
+monitor standing role sees all channels — dormant-revival park, #321).
+Your own member identity is your exact member name from the dispatch — the
+`[teamwork brief]` block's `memberName:` value, or the exact `@name`
+addressing you: `monitor` for a singleton spawn, `monitor-1` under
+fan-out. Use that exact string as `from` on every manual
+`teamwork_board_post` and as `member` on
+`teamwork_board_wait` and on `teamwork_board_read` (`member` annotates
+`wakes`; without `channel` it selects that member's view (`main`+subscriptions;
+standing roles all; `"*"` all)). The
+`monitor_wait` tool's own stall/quota posts still author as `monitor`.
+Your `runId` comes from the coordinator's brief/dispatch
+(`teamwork_run_create` return) — you do not create the run.
 
 ## Park loop and stall rule
 
@@ -73,31 +84,61 @@ your dispatch — you do not create the run.
   On a `timeout` **or `alerted`** outcome, re-call
   `teamwork_monitor_wait` to keep parking — the re-call loop is yours,
   never a busy `teamwork_board_read` poll. Do not
-  hand-classify members from board text: board records carry no liveness,
-  the member registry does, and the check over both is deterministic.
+  hand-classify members from board text: the member registry, not the
+  board, carries liveness.
 - **Stall definition (fixed): every live member except monitor-role
   members — the coordinator included — is `waiting|stopped|error`, and the
-  job is not finished** (no coordinator `[done]` completion stands).
-  If anyone is `working`, it is not a stall. Monitor-role members are
-  excluded from the watched set only; everyone else counts, coordinator
-  included.
-- Alert discipline is the tool's: it re-alerts only when the picture
-  changes or after 3 more ticks, capped at three alerts per stall
-  episode. Never post a manual alert duplicating the tool's — normal
-  progress is silence, not alerts.
+  job is not finished** (no coordinator structured done — a
+  `from="coordinator"` post with `kind:"done"` at the board head — stands).
+  A fresh `working` member masks the stall; a `working` member with stale
+  registry receipts older than 600000ms (10 minutes) is `hung` and does
+  not mask it. Monitor-role members are
+  excluded only; everyone else counts. Legacy runs have none: judged on
+  real members only, no coordinator state is synthesized from board
+  evidence (#370).
+- Alert discipline is the tool's (above): never post a manual alert
+  duplicating it — normal progress is silence, not alerts.
+- **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
+  `monitor_wait` quota/error scan posts `@<member> [quota] declared
+  allowance … reached (operator-declared; host quota unknown)` directly
+  to the affected member when its cumulative spend reaches the total
+  allowance the coordinator declared at spawn (`quotaRemaining`), and
+  `@<member> [error] session outcome=…` when its host session outcome
+  contains an error. You neither author nor relay those.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
-  and report the reason once if asked: the coordinator posted `[done]`
-  (job finished), no live non-monitor members remain (nothing left to
-  watch), or 5 quiet ticks with the board head unmoved. Dormant is not
-  failure. You resume when the coordinator prompts your bound session
-  (`@monitor resume`) or spawns a fresh monitor — a board post alone does
-  not wake a dormant (unparked) monitor session.
-- A single `working` member clears the stall; the alert counter resets
-  with the picture.
+  in `teamwork_monitor_wait`: the coordinator posted a structured
+  done — `from="coordinator"` with `kind:"done"` at the board head (job
+  finished; a worker/verifier structured done, or a text-only `[done]`
+  post, does not count), no live non-monitor members remain (nothing left
+  to watch; needs every non-monitor member killed incl. the coordinator
+  record when present — live in normal operation, `swarm_kill` refuses
+  it — via CLI kill; legacy runs without one reach it at zero
+  members), or 5 quiet ticks only when nobody is `working` (#603: anyone
+  working keeps it ticking) with the board head and member receipts
+  unmoved (receipt churn resets the quiet count, #371). Dormant is not
+  failure. For `done`/`no-live-members`, report
+  once if asked, then stop (terminal). For `quiet-ticks`, do
+  not go blind: park in `teamwork_board_wait` with your exact member name
+  as `member`, `mentionsOnly: false`, and `sinceSeq` at the current board
+  head — any post in a visible/subscribed open channel wakes you, own
+  posts excluded (#321 revival park); then re-enter `teamwork_monitor_wait`
+  so quota/error/stall scans keep running while a member works without
+  posting. On a `timeout` from that park, re-enter
+  `teamwork_monitor_wait`; if quiet-ticks dormant again, re-park with the
+  returned `headSeq` — a board post alone does not wake a dormant
+  (unparked) monitor session: if you ever exit without parking, you
+  resume when the coordinator prompts your bound session with
+  `teamwork_swarm_prompt` (your exact member name; text e.g. `resume`),
+  and a fresh monitor is spawned under a fresh name only when your bound
+  session is gone (killed/unbound).
+- The alert counter resets with the picture; stale `working` is `hung`,
+  not progress.
 
 ## Hard rules
 
 - Alerts go to `@coordinator` only — never `@all`, never briefs to workers.
+  (Your stall alerts only; the tool's own `@member [quota]`/`[error]`
+  scan posts go to that member — see above.)
 - Never edit product files, never write `view.json`/`plan.json`, never
   restart or kill workers. Detection and reporting are your whole job.
 - Base every judgment on the registry + board (`#seq` evidence), never on

@@ -6,9 +6,11 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -17,8 +19,8 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
@@ -30,8 +32,10 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  assertContainedRunDir,
+  assertInside,
   assertModelAvailable,
-  GIT_LOCATION_ENV_VARS as GIT_LOCATION_VARS_FOR_TEST,
+  GIT_ENV_ALLOWLIST,
   boardLockStatus,
   channelsFromText,
   createChannel,
@@ -40,6 +44,7 @@ import {
   detectStall,
   doneMessage,
   getMember,
+  generateRunId,
   gitCommonDirFor,
   isValidRunId,
   landMemberWorkspace,
@@ -47,7 +52,9 @@ import {
   listRuns,
   listRunsDetailed,
   loadMembers,
+  loadPlan,
   loadRun,
+  loadView,
   markMemberKilled,
   markWorkspaceLanded,
   memberBySession,
@@ -57,12 +64,19 @@ import {
   pinRunHead,
   projectKeyForProjectDir,
   readBoard,
+  readBoardForChannel,
   readBoardForMember,
+  reapOrphanRunDir,
   recoverStaleBoardLock,
   refreshMemberWorkspace,
+  repairBoard,
+  repairMembers,
+  repairRun,
   removeMemberWorkspace,
   resolveRunDir,
+  setGitPathForTest,
   setWorkflowTier,
+  storeRootPath,
   subscribeMember,
   undeliveredFor,
   unsubscribeMember,
@@ -181,7 +195,7 @@ function items(value: unknown): Array<Record<string, unknown>> {
  * env) are scrubbed: inherited, they redirect every invocation at the
  * OUTER repo regardless of cwd — the failure this guards was reproduced
  * by running the suite from a git hook (26 tests saw the parent repo).
- * Mirrors core's GIT_LOCATION_ENV_VARS scrub.
+ * Mirrors the location-var half of core's scrubbedGitEnv (#317 allowlist).
  */
 function git(cwd: string, args: readonly string[]): string {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -204,6 +218,93 @@ function git(cwd: string, args: readonly string[]): string {
 }
 
 const GIT_ID = ["-c", "user.email=t@example.com", "-c", "user.name=Tester"];
+
+/** Set env vars for `fn`, restoring prior values afterwards (#351 poison legs). */
+function withPoisonedEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+  for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+/** Absolute real `git` (first executable PATH entry), for fake-git wrappers. */
+function findRealGit(): string {
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (!dir.startsWith("/")) continue;
+    const candidate = join(dir, "git");
+    try {
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("no real git found on PATH for fake-git wrapper tests");
+}
+
+/** Child env with ambient git-location vars scrubbed (no PATH change). */
+function scrubbedChildEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) {
+    delete env[name];
+  }
+  return env;
+}
+
+/** Env for child processes in trojan tests: PATH shadow + git-location scrub. */
+function fakeGitChildEnv(fakeBin: string): Record<string, string | undefined> {
+  const env = scrubbedChildEnv();
+  env["PATH"] = `${fakeBin}${delimiter}${process.env["PATH"] ?? ""}`;
+  return env;
+}
+
+/** Write an executable fake `git` script into a fresh bin dir under `root`. */
+function writeFakeGit(root: string, body: string): string {
+  const bin = join(root, "fakebin");
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, "git");
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+  return bin;
+}
+
+/** Run a bun child script collecting stdout; resolves {code, stdout, stderr}. */
+function runChild(scriptPath: string, args: string[], env: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += String(chunk);
+    });
+    child.once("error", (error) => resolveRun({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
+    child.once("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+/** Bare clone of a temp repo (#338): common dir IS the bare root. */
+function makeBareRepo(): { root: string; xdg: string; bare: string; head: string } {
+  const { root, xdg, project } = makeGitRepo();
+  const bare = join(root, "bare.git");
+  git(root, ["clone", "-q", "--bare", project, bare]);
+  return { root, xdg, bare, head: git(bare, ["rev-parse", "HEAD"]) };
+}
 
 /** Temp git repo with one committed file on branch `main` (Tier 3B). */
 function makeGitRepo(): { root: string; xdg: string; project: string; head: string } {
@@ -267,6 +368,15 @@ describe("projectKeyForProjectDir", () => {
     expect(key).toBe(key.toLowerCase());
   });
 
+  test("wide suffix carries 64-bit hash entropy within the 40-char cap (#310)", () => {
+    const { project } = makeTemp();
+    const key = projectKeyForProjectDir(project);
+    expect(key).toMatch(/-[0-9a-f]{16}$/);
+    expect(key.length).toBeLessThanOrEqual(40);
+    // The wide v3 key is a different store than the legacy 32-bit key.
+    expect(key).not.toBe(legacyProjectKey(project));
+  });
+
   test("differs for different dirs that slugify alike", () => {
     const { root } = makeTemp();
     const a = join(root, "a", "b-c");
@@ -306,10 +416,112 @@ describe("run lifecycle", () => {
     expect(loadRun(run.runDir, { dataDir: xdg }).runId).toBe(run.runId);
   });
 
+  test("generateRunId carries 64-bit suffix entropy (#311)", () => {
+    expect(generateRunId()).toMatch(/^run-[0-9a-z]+-[0-9a-f]{16}$/);
+    expect(isValidRunId(generateRunId())).toBe(true);
+  });
+
+  test("generated-id create retries on injected collision; explicit id never retries (#311)", () => {
+    const { xdg, project } = makeTemp();
+    createRun(project, { dataDir: xdg, runId: "run-taken" });
+    const ids = ["run-taken", "run-fresh"];
+    let calls = 0;
+    const run = createRun(project, {
+      dataDir: xdg,
+      runIdGenerator: () => ids[calls++] ?? "run-fallback",
+    });
+    expect(run.runId).toBe("run-fresh");
+    expect(calls).toBe(2);
+    let explicitCalls = 0;
+    expectCode(
+      () =>
+        createRun(project, {
+          dataDir: xdg,
+          runId: "run-taken",
+          runIdGenerator: () => {
+            explicitCalls += 1;
+            return "run-other";
+          },
+        }),
+      "already_exists",
+    );
+    expect(explicitCalls).toBe(0);
+  });
+
   test("createRun refuses a duplicate run id", () => {
     const { xdg, project } = makeTemp();
     createRun(project, { dataDir: xdg, runId: "run-1" });
     expectCode(() => createRun(project, { dataDir: xdg, runId: "run-1" }), "already_exists");
+  });
+
+  test("legacy 32-bit-key stores stay readable under the wide v3 key (#310)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-legacy310" });
+    const legacyStore = join(xdg, "opencode", "teamwork", legacyProjectKey(project));
+    mkdirSync(legacyStore, { recursive: true });
+    const moved = join(legacyStore, "run-legacy310");
+    renameSync(run.runDir, moved);
+    expect(listRuns(project, { dataDir: xdg }).map((r) => r.runDir)).toEqual([moved]);
+    expect(resolveRunDir(project, "run-legacy310", { dataDir: xdg })).toBe(moved);
+  });
+
+  test("foreign run planted under another project's key is corrupt, not listed (#310)", () => {
+    const { root, xdg, project } = makeTemp();
+    const other = join(root, "other-proj");
+    mkdirSync(other, { recursive: true });
+    const foreign = createRun(other, { dataDir: xdg, runId: "run-foreign" });
+    const storeA = join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project));
+    mkdirSync(storeA, { recursive: true });
+    renameSync(foreign.runDir, join(storeA, "run-foreign"));
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs).toEqual([]);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-foreign", code: "project_mismatch" });
+  });
+
+  test("SIGKILL mid-create orphans are reaped, live/foreign dirs are not (#308)", () => {
+    const { xdg, project } = makeTemp();
+    const aged = new Date(Date.now() - 120_000);
+    const deadToken = `${spawnSync("true", []).pid}:deadbeef`;
+
+    // (a) Empty orphan dir: fresh it refuses; aged + stable it reaps and
+    // createRun with the same id succeeds (the id is not bricked forever).
+    const first = createRun(project, { dataDir: xdg, runId: "run-orphan-a" });
+    rmSync(first.runDir, { recursive: true, force: true });
+    mkdirSync(first.runDir);
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-orphan-a" }), "already_exists");
+    utimesSync(first.runDir, aged, aged);
+    const recreated = createRun(project, { dataDir: xdg, runId: "run-orphan-a" });
+    expect(recreated.runId).toBe("run-orphan-a");
+    // A successful create leaves no creator marker behind.
+    expect(existsSync(join(recreated.runDir, "create-owner"))).toBe(false);
+
+    // (b) Orphan with a dead creator's marker: reaped immediately.
+    const second = createRun(project, { dataDir: xdg, runId: "run-orphan-b" });
+    rmSync(join(second.runDir, "run.json"));
+    writeFileSync(join(second.runDir, "create-owner"), deadToken);
+    expect(reapOrphanRunDir(second.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(second.runDir)).toBe(false);
+
+    // (c) Live creator's marker (parent pid): never reaped, even aged.
+    const third = createRun(project, { dataDir: xdg, runId: "run-orphan-c" });
+    rmSync(join(third.runDir, "run.json"));
+    writeFileSync(join(third.runDir, "create-owner"), `${process.ppid}:beef`);
+    utimesSync(third.runDir, aged, aged);
+    expect(reapOrphanRunDir(third.runDir, { dataDir: xdg })).toBe(false);
+    expectCode(() => createRun(project, { dataDir: xdg, runId: "run-orphan-c" }), "already_exists");
+
+    // (d) Unknown files in the dir: operator data, never reaped.
+    const fourth = createRun(project, { dataDir: xdg, runId: "run-orphan-d" });
+    rmSync(join(fourth.runDir, "run.json"));
+    writeFileSync(join(fourth.runDir, "create-owner"), deadToken);
+    writeFileSync(join(fourth.runDir, "notes.txt"), "operator data");
+    expect(reapOrphanRunDir(fourth.runDir, { dataDir: xdg })).toBe(false);
+
+    // (e) A published run (run.json present) is never an orphan.
+    const fifth = createRun(project, { dataDir: xdg, runId: "run-orphan-e" });
+    expect(reapOrphanRunDir(fifth.runDir, { dataDir: xdg })).toBe(false);
+    expect(loadRun(fifth.runDir, { dataDir: xdg }).runId).toBe("run-orphan-e");
   });
 
   test("createRun refuses a missing project dir and an invalid run id", () => {
@@ -368,6 +580,109 @@ describe("containment and symlinks", () => {
     );
   });
 
+  // #404 per-layer pins: each test below is constructed so exactly ONE
+  // containment layer is the barrier (the other layers either pass by
+  // construction or are not invoked on that code path), so gutting that
+  // layer's refusal — with every other layer intact — turns exactly that
+  // test red. Sabotage-proven 2026-12-22: gutting
+  // assertNoSymlinkComponents' refusal fails only the resolveRunDir test;
+  // gutting assertTailComponentsUnsymlinked's refusal fails only the
+  // alias-key test; gutting either leaves the other test green.
+  // assertInside has no sole-barrier public path (every call site is
+  // backed by assertNoSymlinkComponents, an exact canonical compare, or
+  // by-construction-inside targets), so no public-API test can isolate
+  // it without a src test seam — see the #404 report; the conjunction
+  // tests in this describe still cover it jointly.
+  test("#404 layer: resolveRunDir refuses a symlinked store component below the base (assertNoSymlinkComponents sole barrier)", () => {
+    const { root, xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Shadow store whose `teamwork` component is a symlink to the real
+    // store's teamwork dir. resolveRunDir's only symlink layer on this
+    // path is assertNoSymlinkComponents (no tail check, no canonical
+    // exact-compare, runId is valid, target is lexically inside), so
+    // that layer alone must refuse.
+    const shadowXdg = join(root, "shadow-xdg");
+    mkdirSync(join(shadowXdg, "opencode"), { recursive: true });
+    symlinkSync(join(xdg, "opencode", "teamwork"), join(shadowXdg, "opencode", "teamwork"), "dir");
+    expectCode(() => resolveRunDir(project, "run-1", { dataDir: shadowXdg }), "symlink");
+    // Control: the same run resolves under the real (unlinked) store.
+    expect(resolveRunDir(project, "run-1", { dataDir: xdg })).toBe(run.runDir);
+  });
+
+  test("#404 layer: a symlinked projectKey alias is refused (assertTailComponentsUnsymlinked sole barrier)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Alias key segment -> symlink to the real key dir. The canonical
+    // path is the genuine run dir (exact compare passes) and its
+    // components are all real dirs (assertNoSymlinkComponents passes);
+    // the final component is a real directory (the run-dir check
+    // passes). Only the lexical tail walk sees the symlinked
+    // intermediate `alias-key` component.
+    const keyDir = dirname(run.runDir);
+    const aliasKey = join(dirname(keyDir), "alias-key");
+    symlinkSync(keyDir, aliasKey, "dir");
+    const aliasRunDir = join(aliasKey, "run-1");
+    expectCode(() => loadRun(aliasRunDir, { dataDir: xdg }), "symlink");
+    expectCode(
+      () => appendBoardMessage(aliasRunDir, { from: "coordinator", text: "hi" }, { dataDir: xdg }),
+      "symlink",
+    );
+    // Control: the genuine run dir loads fine.
+    expect(loadRun(run.runDir, { dataDir: xdg }).runId).toBe("run-1");
+  });
+
+  // #404 residual leg (coordinator seam, 2026-12-22): assertInside has no
+  // sole-barrier public path, so it is pinned directly via its export.
+  // Gutting its refusal must turn exactly this test red.
+  test("#404 layer: assertInside refuses escapes (sole-barrier pin via export seam)", () => {
+    expect(() => assertInside("/store/root", "/store/root/run-1", "runDir")).not.toThrow();
+    expect(() => assertInside("/store/root", "/store/root/a/b/c", "runDir")).not.toThrow();
+    expectCode(() => assertInside("/store/root", "/store/root", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store/root2/run-1", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/etc/passwd", "runDir"), "containment");
+    expectCode(() => assertInside("/store/root", "/store/root/../escape", "runDir"), "containment");
+  });
+
+  // #639 residual layer: a regular file at the exact expected store run-dir
+  // path passes every earlier containment check (canonical path compare,
+  // symlink walks) and must be refused by assertContainedRunDir's final
+  // real-directory check. Deleting assertRunDirIsRealDirectory turns this red.
+  test("#639 layer: assertContainedRunDir refuses a regular file at the expected run-dir path", () => {
+    const { xdg, project } = makeTemp();
+    const fileRunDir = join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-file");
+    mkdirSync(dirname(fileRunDir), { recursive: true });
+    writeFileSync(fileRunDir, "not a directory");
+    expectCode(() => assertContainedRunDir(fileRunDir, { dataDir: xdg }), "containment");
+    // Control: a real run directory at the same store shape passes.
+    const run = createRun(project, { dataDir: xdg, runId: "run-real" });
+    expect(assertContainedRunDir(run.runDir, { dataDir: xdg })).toBe(run.runDir);
+  });
+
+  // #639 residual layer: writeTextAtomic's assertFileSafe pre-check must
+  // refuse a symlinked plan.json even when no expectedPlan CAS pre-read
+  // touches plan.json first. Deleting assertFileSafe turns this red.
+  test("#639 layer: writePlan refuses a symlinked plan.json via writeTextAtomic assertFileSafe", () => {
+    const { root, xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planPath = join(run.runDir, "plan.json");
+    const outside = join(root, "outside-plan-target.json");
+    writeFileSync(outside, "OUTSIDE-UNCHANGED");
+    symlinkSync(outside, planPath);
+    expectCode(() => writePlan(run.runDir, validPlan(), { dataDir: xdg }), "symlink");
+    expect(readFileSync(outside, "utf8")).toBe("OUTSIDE-UNCHANGED");
+    expect(lstatSync(planPath).isSymbolicLink()).toBe(true);
+  });
+
+  test("#639 layer: writePlan refuses a directory at plan.json via writeTextAtomic assertFileSafe", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planPath = join(run.runDir, "plan.json");
+    mkdirSync(planPath);
+    expectCode(() => writePlan(run.runDir, validPlan(), { dataDir: xdg }), "invalid_input");
+    expect(lstatSync(planPath).isDirectory()).toBe(true);
+  });
+
   test("symlinked run entries are refused and skipped, never followed", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
@@ -402,6 +717,8 @@ describe("board append/read and wake rule", () => {
   test("append assigns sequence numbers and readBoard filters by sinceSeq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "beta-1" }, { dataDir: xdg });
     const first = appendBoardMessage(
       run.runDir,
       {
@@ -465,9 +782,10 @@ describe("board append/read and wake rule", () => {
         ),
       "invalid_board_message",
     );
-    // #251: NEW member names must be short lowercase agy names; uppercase,
-    // underscore-leading and digit-leading authors/mentions are rejected.
-    for (const badFrom of ["Alice", "_alice", "1alice", "alice_1", "ALICE"]) {
+    // #251/#633: NEW member names must be short lowercase agy 1.6.3 names;
+    // uppercase, underscore-leading, hyphen-leading and >24-char names are
+    // rejected (internal `_` and digit-leading names are now valid).
+    for (const badFrom of ["Alice", "_alice", "-alice", "ALICE", "a".repeat(25)]) {
       expectCode(
         () => appendBoardMessage(run.runDir, { from: badFrom, text: "hi" }, { dataDir: xdg }),
         "invalid_board_message",
@@ -491,9 +809,48 @@ describe("board append/read and wake rule", () => {
     expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
   });
 
+  test("core append enforces the member registry and done shape (#312)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Unregistered author: refused at the core seam, not just in the plugin.
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "ghost", text: "@all boo" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Registered author posts fine.
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const alice = appendBoardMessage(run.runDir, { from: "alice", text: "hi @coordinator" }, { dataDir: xdg });
+    expect(alice.seq).toBe(1);
+    // System authors keep working without a registry entry: coordinator
+    // briefs and the plugin-internal monitor posts (monitor_wait/quota).
+    expect(appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice brief" }, { dataDir: xdg }).seq).toBe(2);
+    expect(appendBoardMessage(run.runDir, { from: "monitor", text: "@alice [quota] x" }, { dataDir: xdg }).seq).toBe(3);
+    // A killed member cannot post.
+    markMemberKilled(run.runDir, "alice", { dataDir: xdg });
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "alice", text: "zombie" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // kind=done requires the structured shape: [done] prefix + coordinator mention.
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "bob", text: "all done folks", kind: "done" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "bob", text: "[done] no mention", kind: "done" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const done = appendBoardMessage(run.runDir, doneMessage("shipped", "bob"), { dataDir: xdg });
+    expect(done.kind).toBe("done");
+    expect(done.seq).toBe(4);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+  });
+
   test("wake rule: own name, @prefix sharded name, @all; others do not wake", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }, { dataDir: xdg }); // 1
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }, { dataDir: xdg }); // 2 prefix
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }, { dataDir: xdg }); // 3 own
@@ -555,9 +912,49 @@ describe("board append/read and wake rule", () => {
     expect(channelsFromText("no tokens")).toEqual([]);
   });
 
-  test("@#channel wake rules (#251): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
+  test("#382: email-shaped tokens never wake; @@ normalization is uniform; text tokens MEMBER_PATTERN-filtered", () => {
+    // Email-shaped @tokens are not standalone doorbells.
+    expect(mentionsFromText("mail user@alice.com")).toEqual([]);
+    expect(mentionsFromText("mail user@example.com")).toEqual([]);
+    expect(mentionsFromText("@alice.com")).toEqual([]);
+    expect(wakesMember({ from: "coordinator", text: "mail user@alice.com", mentions: [] }, "alice")).toBe(false);
+    expect(wakesMember({ from: "coordinator", text: "mail user@example.com", mentions: [] }, "example")).toBe(false);
+    expect(channelsFromText("mail user@#ops.example")).toEqual([]);
+    // Standalone controls still wake (start, space, punctuation boundaries).
+    expect(mentionsFromText("@alice hi")).toEqual(["alice"]);
+    expect(mentionsFromText("(@alice) hi")).toEqual(["alice"]);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@alice hi", mentions: [] }, "alice-1")).toBe(true);
+    // @@alice: identical normalization on text, stored-mention, and parse paths.
+    expect(mentionsFromText("@@alice hi")).toEqual(["alice"]);
+    expect(wakesMember({ from: "coordinator", text: "@@alice hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["@@alice"] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@@all hi", mentions: [] }, "bob")).toBe(true);
+    // #633 agy 1.6.3 parity: underscore and digit-leading member names are
+    // valid MEMBER_PATTERN tokens, so they parse as mentions; the whole
+    // token still never wakes the shorter `alice` prefix.
+    expect(mentionsFromText("hi @alice_1 @9lives")).toEqual(["alice_1", "9lives"]);
+    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice")).toBe(false);
+    expect(wakesMember({ from: "coordinator", text: "hi @alice_1", mentions: [] }, "alice_1")).toBe(true);
+    // Overlong (>24) tokens remain filtered out by MEMBER_PATTERN.
+    expect(mentionsFromText(`hi @${"a".repeat(25)}`)).toEqual([]);
+    // Stored (explicit) legacy mentions stay lenient on the read path (#251).
+    expect(wakesMember({ from: "coordinator", text: "hi", mentions: ["alice_1"] }, "alice_1")).toBe(true);
+  });
+
+  test("#382: appended email-shaped post stores no member mention for the addressee", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-382" });
+    const posted = appendBoardMessage(run.runDir, { from: "coordinator", text: "mail user@alice.com for details" }, { dataDir: xdg });
+    expect(posted.mentions).toEqual([]);
+    const all = readBoard(run.runDir, 0, { dataDir: xdg });
+    expect(messagesFor("alice", all, 0)).toEqual([]);
+  });
+
+  test("@#channel wake rules (#251/#587): subscribed main vs unsubscribed custom vs mentionsOnly:false", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    createChannel(run.runDir, { name: "parser" }, { dataDir: xdg });
     const addressedMain = appendBoardMessage(
       run.runDir,
       { from: "coordinator", text: "@#main channel news" },
@@ -580,31 +977,69 @@ describe("board append/read and wake rule", () => {
     expect(routed).toMatchObject({ channel: "main", channels: ["parser"], mentions: [] });
 
     const all = readBoard(run.runDir, 0, { dataDir: xdg });
-    // Default options (mentionsOnly=true, subscribed=["main"]): only the
-    // @#main-addressed post wakes alice; parser posts do not.
-    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([1]);
+    // #587: @#main is refused as a channel address, so the default
+    // (mentionsOnly=true, subscribed=["main"]) wakes on none of these.
+    expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([]);
     // mentionsOnly:false + default subscribed ["main"]: any main-home post
-    // wakes (seq 1 and seq 4); parser-home posts still do not.
+    // wakes (seq 1 and seq 4; @#main being refused only removes the address
+    // leg, seq 1 is still a plain post in subscribed main); parser-home
+    // posts still do not wake.
     expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([1, 4]);
-    // Subscribed to parser: addressed parser posts wake (seq 2 home+addressed,
-    // seq 4 addressed but home main — channel rule needs channels∋channel, so
-    // seq 4 does NOT wake via parser subscription); plain parser post wakes
-    // only with mentionsOnly:false.
+    // Subscribed to parser: @#parser wakes from ANY home channel (seq 2
+    // home+addressed, seq 4 addressed from main); @#main never does; plain
+    // parser post wakes only with mentionsOnly:false.
     expect(
       messagesFor("alice", all, 0, undefined, { subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2]);
+    ).toEqual([2, 4]);
     expect(
       messagesFor("alice", all, 0, undefined, { mentionsOnly: false, subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2, 3]);
+    ).toEqual([2, 3, 4]);
     // Direct predicate parity on partial messages (no stored fields).
-    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(true);
+    expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(false);
     expect(wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice")).toBe(false);
+    expect(
+      wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice", {
+        subscribedChannels: ["parser"],
+      }),
+    ).toBe(true);
     expect(
       wakesMember({ from: "coordinator", text: "plain", mentions: [], channel: "main", channels: [] }, "alice", {
         mentionsOnly: false,
         subscribedChannels: [],
       }),
     ).toBe(false);
+  });
+
+  test("#318 readBoardForChannel filters by home channel; '*' reads all; sinceSeq composes", () => {
+    const { xdg, project } = makeTemp();
+    const handle = createRun(project, { dataDir: xdg, runId: "run-318" });
+    addMember(handle.runDir, { name: "alice" }, { dataDir: xdg });
+    const opts = { dataDir: xdg };
+    createChannel(handle.runDir, { name: "ops" }, opts);
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main one" }, opts);
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "ops one", channel: "ops" }, opts);
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "main two" }, opts);
+    appendBoardMessage(handle.runDir, { from: "alice", text: "ops two", channel: "ops" }, opts);
+
+    expect(readBoardForChannel(handle.runDir, "ops", 0, opts).map((m) => m.seq)).toEqual([2, 4]);
+    expect(readBoardForChannel(handle.runDir, "main", 0, opts).map((m) => m.seq)).toEqual([1, 3]);
+    expect(readBoardForChannel(handle.runDir, "*", 0, opts).map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+    expect(readBoardForChannel(handle.runDir, "ops", 2, opts).map((m) => m.seq)).toEqual([4]);
+    expect(readBoardForChannel(handle.runDir, "nosuchchannel", 0, opts)).toEqual([]);
+    expectCode(() => readBoardForChannel(handle.runDir, "Bad Channel", 0, opts), "invalid_input");
+    expectCode(() => readBoardForChannel(handle.runDir, "", 0, opts), "invalid_input");
+  });
+
+  test("#318 doneMessage accepts a home channel; absent channel stays keyless", () => {
+    expect(doneMessage("landed", "alice", "ops")).toEqual({
+      from: "alice",
+      text: "[done] landed",
+      mentions: ["coordinator"],
+      kind: "done",
+      channel: "ops",
+    });
+    expect("channel" in doneMessage("landed", "alice")).toBe(false);
+    expectCode(() => doneMessage("landed", "alice", "Bad Channel"), "invalid_board_message");
   });
 
   test("own-post variants never wake (#241): case/@/space author forms are all own", () => {
@@ -692,6 +1127,7 @@ describe("board append/read and wake rule", () => {
   test("doneMessage builds a structured done post for the coordinator", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
     expect(doneMessage("tests pass")).toEqual({
       from: "coordinator",
       text: "[done] tests pass",
@@ -727,6 +1163,23 @@ describe("view validation (§8)", () => {
 
   const invalidViews: Array<[string, (view: Record<string, unknown>) => void]> = [
     ["missing headline", (v) => delete v["headline"]],
+    ["empty version string", (v) => (v["version"] = "")],
+    ["whitespace version string", (v) => (v["version"] = "   ")],
+    ["null version", (v) => (v["version"] = null)],
+    ["empty updated_at", (v) => (v["updated_at"] = "")],
+    ["whitespace updated_at", (v) => (v["updated_at"] = "   ")],
+    ["empty headline", (v) => (v["headline"] = "")],
+    ["non-string headline", (v) => (v["headline"] = 42)],
+    ["empty phase label", (v) => (rec(v["phase"])["label"] = "")],
+    ["non-string phase label", (v) => (rec(v["phase"])["label"] = 42)],
+    ["negative phase index", (v) => (rec(v["phase"])["index"] = -1)],
+    [
+      "zero phase total",
+      (v) => {
+        rec(v["phase"])["index"] = 0;
+        rec(v["phase"])["total"] = 0;
+      },
+    ],
     ["negative as_of_seq", (v) => (v["as_of_seq"] = -1)],
     ["fractional as_of_seq", (v) => (v["as_of_seq"] = 1.5)],
     ["bad workstream state enum", (v) => (items(v["workstreams"])[0]!["state"] = "running")],
@@ -809,6 +1262,10 @@ describe("plan validation (§8)", () => {
     ["thread missing tasks", (p) => delete items(p["threads"])[0]!["tasks"]],
     ["thread empty title", (p) => (items(p["threads"])[0]!["title"] = "")],
     ["thread empty tasks array", (p) => (items(p["threads"])[0]!["tasks"] = [])],
+    ["thread missing goal", (p) => delete items(p["threads"])[0]!["goal"]],
+    ["thread empty goal", (p) => (items(p["threads"])[0]!["goal"] = "")],
+    ["thread whitespace goal", (p) => (items(p["threads"])[0]!["goal"] = "   ")],
+    ["thread non-string goal", (p) => (items(p["threads"])[0]!["goal"] = 42)],
   ];
 
   for (const [name, mutate] of invalidPlans) {
@@ -858,6 +1315,7 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
   test("board text cap (#153): exactly-at-cap accepted, cap+1 rejected, multibyte counted in bytes", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
     const atCap = appendBoardMessage(
       run.runDir,
       { from: "alice", text: "x".repeat(MAX_BOARD_TEXT_BYTES) },
@@ -886,6 +1344,59 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
       { dataDir: xdg },
     );
     expect(multibyteAtCap.text.length).toBe(MAX_BOARD_TEXT_BYTES / 2);
+  });
+
+  test("appendBoardMessage mentions/kind type confusion fails with coded RunError, never raw TypeError (#415)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg }); // #312 registry seam
+    const asInput = (value: unknown): never => value as never;
+    for (const mentions of [123, {}, "alice", null, [123], [null]]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, asInput({ from: "alice", text: "hi", mentions }), { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    for (const kind of [null, 123, {}]) {
+      expectCode(
+        () => appendBoardMessage(run.runDir, asInput({ from: "alice", text: "hi", kind }), { dataDir: xdg }),
+        "invalid_board_message",
+      );
+    }
+    // Nothing was persisted by the refused posts.
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    // Correctly-typed mentions (member + @#channel routing) still work.
+    const ok = appendBoardMessage(
+      run.runDir,
+      { from: "alice", text: "hi", mentions: ["bob", "@#ops"] },
+      { dataDir: xdg },
+    );
+    expect(ok.mentions).toContain("bob");
+    expect(ok.channels).toContain("ops");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toHaveLength(1);
+  });
+
+  test("registry strings refuse CR/LF/control characters so model refs cannot forge status lines (#412)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const model of [
+      { id: "m\nFORGED members=999", providerID: "p" },
+      { id: "m", providerID: "p\rFORGED" },
+      { id: "m", providerID: "p", variant: "high\nFORGED" },
+      { id: "m", providerID: "p", variant: "hi\u0000ght" },
+    ]) {
+      expectCode(
+        () => addMember(run.runDir, { name: "alpha", model }, { dataDir: xdg }),
+        "invalid_member",
+      );
+    }
+    expect(() => getMember(run.runDir, "alpha", { dataDir: xdg })).toThrow();
+    addMember(run.runDir, { name: "alpha", model: { id: "m1", providerID: "p1" } }, { dataDir: xdg });
+    expectCode(
+      () => updateMember(run.runDir, "alpha", { model: { id: "bad\nFORGED", providerID: "p" } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expect(getMember(run.runDir, "alpha", { dataDir: xdg }).model).toEqual({ id: "m1", providerID: "p1" });
   });
 
   test("doneMessage respects the board text cap (#153)", () => {
@@ -923,27 +1434,36 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     );
   });
 
-  test("plan serialized cap (#153): exactly-at-cap accepted by validator, cap+1 rejected, bytes not chars", () => {
+  test("plan serialized cap (#153/#614): written pretty exactly-at-cap accepted, cap+1 rejected, bytes not chars", () => {
+    const prettyBytes = (value: unknown): number =>
+      Buffer.byteLength(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+    // #421: plans are closed shapes, so the filler lives in the allowed
+    // tasks value (same boundary assertions, no extra top-level key).
     const base = validPlan();
-    const baseBytes = Buffer.byteLength(JSON.stringify(base), "utf8");
-    const emptyFillerOverhead =
-      Buffer.byteLength(JSON.stringify({ ...base, filler: "" }), "utf8") - baseBytes;
-    const fillerLen = MAX_PLAN_BYTES - baseBytes - emptyFillerOverhead;
-    const atCap = { ...base, filler: "x".repeat(fillerLen) };
-    expect(Buffer.byteLength(JSON.stringify(atCap), "utf8")).toBe(MAX_PLAN_BYTES);
+    const emptyBytes = prettyBytes({ ...base, tasks: { "alpha-1": "" } });
+    const fillerLen = MAX_PLAN_BYTES - emptyBytes;
+    const atCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen) } };
+    expect(prettyBytes(atCap)).toBe(MAX_PLAN_BYTES);
     expect(validatePlan(atCap) as unknown).toEqual(atCap);
 
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
-    const overCap = { ...base, filler: "x".repeat(fillerLen + 1) };
-    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBe(MAX_PLAN_BYTES + 1);
+    const overCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen + 1) } };
+    expect(prettyBytes(overCap)).toBe(MAX_PLAN_BYTES + 1);
+    // Disagreement window: compact <= cap but written pretty > cap. Validator
+    // and writer must AGREE — both refuse (the written form governs, #614).
+    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBeLessThanOrEqual(MAX_PLAN_BYTES);
     expectCode(() => validatePlan(overCap), "invalid_plan");
     expectCode(() => writePlan(run.runDir, overCap, { dataDir: xdg }), "invalid_plan");
     expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // Exact inclusive boundary on the written form: accepted and writable.
+    expect(validatePlan(atCap) as unknown).toEqual(atCap);
+    writePlan(run.runDir, atCap, { dataDir: xdg });
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(true);
 
     const multibyteOver = {
       ...base,
-      filler: "é".repeat(MAX_PLAN_BYTES / 2 + 1),
+      tasks: { "alpha-1": "é".repeat(MAX_PLAN_BYTES / 2 + 1) },
     };
     expect(JSON.stringify(multibyteOver).length).toBeLessThan(MAX_PLAN_BYTES);
     expect(Buffer.byteLength(JSON.stringify(multibyteOver), "utf8")).toBeGreaterThan(MAX_PLAN_BYTES);
@@ -1033,6 +1553,132 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     expectCode(() => validatePlan(plan), "invalid_plan");
     expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
     expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+  });
+
+  test("view size gate measures the written (pretty) form in both validator and writer (#423)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const prettyBytes = (v: unknown): number =>
+      Buffer.byteLength(`${JSON.stringify(v, null, 2)}\n`, "utf8");
+    // Disagreement window: compact <64KB but pretty >=64KB. Validator and
+    // writer must AGREE — both refuse (the written form governs).
+    const windowed = validView();
+    windowed["attention"] = Array.from({ length: 800 }, () => ({ text: "x".repeat(60) }));
+    expect(Buffer.byteLength(JSON.stringify(windowed), "utf8")).toBeLessThan(64 * 1024);
+    expect(prettyBytes(windowed)).toBeGreaterThanOrEqual(64 * 1024);
+    expectCode(() => validateView(windowed), "invalid_view");
+    expectCode(() => writeView(run.runDir, windowed, { dataDir: xdg }), "invalid_view");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+    // Exact exclusive boundary on the written form: 65535 accepted, 65536 refused.
+    const base = validView();
+    const headline = String(base["headline"]);
+    const fillerLen = 64 * 1024 - 1 - (prettyBytes(base) - headline.length);
+    const atBoundary = validView();
+    atBoundary["headline"] = "x".repeat(fillerLen);
+    expect(prettyBytes(atBoundary)).toBe(64 * 1024 - 1);
+    expect(validateView(atBoundary) as unknown).toEqual(atBoundary);
+    writeView(run.runDir, atBoundary, { dataDir: xdg });
+    const overBoundary = validView();
+    overBoundary["headline"] = "x".repeat(fillerLen + 1);
+    overBoundary["as_of_seq"] = 4;
+    expect(prettyBytes(overBoundary)).toBe(64 * 1024);
+    expectCode(() => validateView(overBoundary), "invalid_view");
+    expectCode(() => writeView(run.runDir, overBoundary, { dataDir: xdg }), "invalid_view");
+  });
+
+  test("duplicate ids refused in every view list and reel frames (#422)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const listKey of ["attention", "workstreams", "milestones", "risks"] as const) {
+      const view = validView();
+      view[listKey] = [{ id: "dup-1" }, { id: "dup-1" }];
+      const err = catchRunError(() => validateView(view));
+      expect(err.code).toBe("invalid_view");
+      expect(err.message).toContain("duplicate");
+      expectCode(() => writeView(run.runDir, view, { dataDir: xdg }), "invalid_view");
+    }
+    // Reel frame ids: duplicates across frames refuse.
+    const framed = validView();
+    framed["reel"] = { frames: [{ id: "frame-1", headline: "a" }, { id: "frame-1", headline: "b" }] };
+    expectCode(() => validateView(framed), "invalid_view");
+    expectCode(() => writeView(run.runDir, framed, { dataDir: xdg }), "invalid_view");
+    // An item id colliding with a thread id refuses (ids key one namespace).
+    const colliding = validView();
+    colliding["attention"] = [{ id: "thread-1" }];
+    const collideErr = catchRunError(() => validateView(colliding));
+    expect(collideErr.code).toBe("invalid_view");
+    expect(collideErr.message).toContain("duplicate");
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+  });
+
+  test("view/plan enumerated shapes are closed: unknown keys refused everywhere, reel frames must be strings or objects (#421)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const badViews: Array<Record<string, unknown>> = [];
+    const extraTop = validView();
+    extraTop["EXTRA_TOP"] = true;
+    badViews.push(extraTop);
+    const evilPhase = validView();
+    rec(evilPhase["phase"])["EVIL"] = true;
+    badViews.push(evilPhase);
+    const extraReel = validView();
+    rec(extraReel["reel"])["bonus"] = 1;
+    badViews.push(extraReel);
+    const scalarFrames = validView();
+    scalarFrames["reel"] = { frames: [1, null] };
+    badViews.push(scalarFrames);
+    const boolFrames = validView();
+    boolFrames["reel"] = { frames: [true, []] };
+    badViews.push(boolFrames);
+    for (const bad of badViews) {
+      expectCode(() => validateView(bad), "invalid_view");
+      expectCode(() => writeView(run.runDir, bad, { dataDir: xdg }), "invalid_view");
+    }
+    expect(existsSync(join(run.runDir, "view.json"))).toBe(false);
+
+    const badPlans: Array<Record<string, unknown>> = [];
+    const extraPlan = validPlan();
+    extraPlan["EXTRA_PLAN"] = true;
+    badPlans.push(extraPlan);
+    const extraGoal = validPlan();
+    rec(extraGoal["goal"])["EXTRA_GOAL"] = true;
+    badPlans.push(extraGoal);
+    const extraThread = validPlan();
+    items(extraThread["threads"])[0]!["EXTRA_THREAD"] = true;
+    badPlans.push(extraThread);
+    for (const bad of badPlans) {
+      expectCode(() => validatePlan(bad), "invalid_plan");
+      expectCode(() => writePlan(run.runDir, bad, { dataDir: xdg }), "invalid_plan");
+    }
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // String and object frames (both shipped fixture styles) still pass.
+    const stringFrames = validView();
+    stringFrames["reel"] = { frames: ["first", "second"] };
+    expect(validateView(stringFrames) as unknown).toEqual(stringFrames);
+  });
+
+  test("plan task member keys must be valid member names in top-level and thread-record forms (#419)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    for (const key of ["../evil", "A B\nC", "@all", "🚀x", "Alice", "a".repeat(25), "a b", "-abc", "a".repeat(60_000)]) {
+      const plan = validPlan();
+      plan["tasks"] = { [key]: "do the thing" };
+      const err = catchRunError(() => validatePlan(plan));
+      expect(err.code).toBe("invalid_plan");
+      expect(err.message).toContain("member");
+      expectCode(() => writePlan(run.runDir, plan, { dataDir: xdg }), "invalid_plan");
+    }
+    const threadBad = validPlan();
+    items(threadBad["threads"])[0]!["tasks"] = { "../evil2": "do the thing" };
+    expectCode(() => validatePlan(threadBad), "invalid_plan");
+    expectCode(() => writePlan(run.runDir, threadBad, { dataDir: xdg }), "invalid_plan");
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // Pattern-valid keys (incl. the coordinator standing name and #633
+    // underscore/digit-leading names) still pass.
+    const ok = validPlan();
+    ok["tasks"] = { coordinator: "coordinate", a: "single char", parser_2: "underscore", "2fa": "digit" };
+    items(ok["threads"])[0]!["tasks"] = { "alpha-1": "do the thing" };
+    expect(validatePlan(ok) as unknown).toEqual(ok);
   });
 
   test("writePlan/writeView reject non-object inputs with coded RunError, never raw TypeError (#162)", () => {
@@ -1127,6 +1773,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("dead-pid lock reports stale, recovers once, then appends with monotonic seq", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "before crash" }, { dataDir: xdg });
     const lockPath = join(run.runDir, "board.jsonl.lock");
     writeFileSync(lockPath, deadLockToken());
@@ -1150,6 +1797,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
   test("append reclaims a dead-owner lock immediately instead of timing out", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "board.jsonl.lock"), deadLockToken());
     const started = Date.now();
     const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
@@ -1170,7 +1818,7 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
     expect(readFileSync(lockPath, "utf8")).toBe(token);
   });
 
-  test("empty/unparseable lock is unknown and never reclaimed", () => {
+  test("fresh empty lock is unknown and not reclaimed inside the writer grace window (#302)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const lockPath = join(run.runDir, "board.jsonl.lock");
@@ -1180,8 +1828,95 @@ describe("board lock stale reclaim (#224/#248/#189)", () => {
       lockPath,
       ownerPid: null,
     });
+    // A live writer sits between O_EXCL create and token write with an
+    // empty file; a fresh empty lock must never be stolen on first sight.
     expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
     expect(existsSync(lockPath)).toBe(true);
+  });
+
+  test("aged empty lock is unknown, recoverable, and appends without the 10s wedge (#302)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    writeFileSync(lockPath, "");
+    const aged = new Date(Date.now() - 10_000);
+    utimesSync(lockPath, aged, aged);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg })).toEqual({
+      state: "unknown",
+      lockPath,
+      ownerPid: null,
+    });
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("none");
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "after recovery" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+  });
+
+  test("fresh empty lock is reclaimed by append after the grace window, not at the 10s deadline (#302)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "board.jsonl.lock"), "");
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("fresh garbage lock is reclaimed by a writer after the grace window, not at the 10s deadline (#435)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    // Exact Wave-2 repro shape: unparsable token at the real lock path,
+    // written moments before the writer runs.
+    writeFileSync(lockPath, "garbage-no-pid");
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+    const started = Date.now();
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "reclaimed" }, { dataDir: xdg });
+    expect(posted.seq).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("aged garbage locks are recoverable like empty locks (#302/#435)", () => {
+    for (const garbage of ["garbage-no-pid", "12345", "999999:zz", "  \n"]) {
+      const { xdg, project } = makeTemp();
+      const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+      const lockPath = join(run.runDir, "board.jsonl.lock");
+      writeFileSync(lockPath, garbage);
+      const aged = new Date(Date.now() - 10_000);
+      utimesSync(lockPath, aged, aged);
+      expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+      expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+    }
+  });
+
+  test("symlinked or non-regular lock is unknown and never reclaimed (#302 fail-closed residue)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const lockPath = join(run.runDir, "board.jsonl.lock");
+    const target = join(run.runDir, "elsewhere.lock");
+    writeFileSync(target, "");
+    const aged = new Date(Date.now() - 10_000);
+    utimesSync(target, aged, aged);
+    symlinkSync(target, lockPath);
+    expect(boardLockStatus(run.runDir, { dataDir: xdg }).state).toBe("unknown");
+    expect(recoverStaleBoardLock(run.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+
+    const run2 = createRun(project, { dataDir: xdg, runId: "run-2" });
+    const dirLockPath = join(run2.runDir, "board.jsonl.lock");
+    mkdirSync(dirLockPath);
+    expect(boardLockStatus(run2.runDir, { dataDir: xdg }).state).toBe("unknown");
+    expect(recoverStaleBoardLock(run2.runDir, { dataDir: xdg })).toBe(false);
+    expect(existsSync(dirLockPath)).toBe(true);
   });
 });
 
@@ -1189,6 +1924,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("unterminated torn final line is ignored on read and healed on append", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
     appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":3,"from":"w1","text":"torn-no-newline');
@@ -1203,9 +1939,30 @@ describe("torn board tail (#226/#227/#228)", () => {
     ]);
   });
 
+  test("garbage-only unterminated board fails closed on read/append, repairBoard heals (#313)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl"), "NOTJSON{{{");
+    // A garbage-only unterminated board is corruption, not a healthy empty
+    // board: read-only observers (status/monitor) must fail closed.
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    const repaired = repairBoard(run.runDir, { dataDir: xdg });
+    expect(repaired.kept).toBe(0);
+    expect(repaired.dropped).toBe(1);
+    expect(repaired.quarantinePath).not.toBeNull();
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    const healed = appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg });
+    expect(healed.seq).toBe(1);
+  });
+
   test("newline-terminated corrupt line still fails closed on read and append", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     appendFileSync(join(run.runDir, "board.jsonl"), '{"seq":2,"from":"w1",broken\n');
     expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
@@ -1218,6 +1975,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("valid final line without trailing newline is repaired on append, not corrupted", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const first = { seq: 1, from: "w1", text: "no-nl", mentions: [] as string[], kind: "message" as const };
     writeFileSync(join(run.runDir, "board.jsonl"), JSON.stringify(first));
     expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1]);
@@ -1232,6 +1990,7 @@ describe("torn board tail (#226/#227/#228)", () => {
   test("tail seq allocation stays correct (and heals) beyond the 64KiB window", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     const lines: string[] = [];
     for (let i = 1; i <= 5000; i += 1) {
       lines.push(JSON.stringify({ seq: i, from: "w1", text: `m${i}`, mentions: [], kind: "message" }));
@@ -1249,10 +2008,648 @@ describe("torn board tail (#226/#227/#228)", () => {
   });
 });
 
+describe("FIFO/non-regular store files fail closed instead of hanging (#379)", () => {
+  function plantFifo(path: string): void {
+    const result = spawnSync("mkfifo", [path], { encoding: "utf8" });
+    expect(result.status, `mkfifo ${path}: ${String(result.stderr)}`).toBe(0);
+  }
+
+  test("readBoard on a FIFO board.jsonl fails invalid_input promptly, never blocks in open", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "board.jsonl"));
+    plantFifo(join(run.runDir, "board.jsonl"));
+    const started = Date.now();
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_input");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  test("loadRun/loadMembers on FIFO run.json/members.json fail invalid_input promptly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "run.json"));
+    plantFifo(join(run.runDir, "run.json"));
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_input");
+
+    const second = createRun(project, { dataDir: xdg, runId: "run-2" });
+    rmSync(join(second.runDir, "members.json"));
+    plantFifo(join(second.runDir, "members.json"));
+    expectCode(() => loadMembers(second.runDir, { dataDir: xdg }), "invalid_input");
+  }, 15_000);
+});
+
+describe("corrupt board lines fail closed consistently on read AND append (#306)", () => {
+  test("mid-board corrupt line: append refuses instead of minting seqs on an unreadable board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const lines = readFileSync(boardPath, "utf8").trim().split("\n");
+    lines[1] = "GARBAGE";
+    writeFileSync(boardPath, `${lines.join("\n")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    // Refused append left the board byte-identical (no seq minted, no extension).
+    expect(readFileSync(boardPath, "utf8")).toBe(`${lines.join("\n")}\n`);
+  });
+
+  test("duplicate-seq line: append refuses instead of minting the duplicate seq again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "c" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+    expect(readFileSync(boardPath, "utf8")).toBe(`${line(1, "a")}\n${line(1, "b")}\n`);
+  });
+});
+
+describe("repairBoard heals corrupt boards (#306)", () => {
+  test("terminated garbage tail: repair drops+quarantines it, then reads/appends work again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    writeFileSync(boardPath, `${readFileSync(boardPath, "utf8")}GARBAGE\n`);
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_board_message");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "w1", text: "x" }, { dataDir: xdg }),
+      "invalid_board_message",
+    );
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result.kept).toBe(1);
+    expect(result.dropped).toBe(1);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:m1"]);
+    const posted = appendBoardMessage(run.runDir, { from: "w1", text: "after" }, { dataDir: xdg });
+    expect(posted.seq).toBe(2);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  test("mid-board corruption: repair keeps valid lines verbatim (seq gap preserved) and quarantines the bad line", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m2" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m3" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8").trim().split("\n");
+    const corrupted = [...before];
+    corrupted[1] = "GARBAGE";
+    writeFileSync(boardPath, `${corrupted.join("\n")}\n`);
+
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("GARBAGE\n");
+    expect(readFileSync(boardPath, "utf8")).toBe(`${before[0]}\n${before[2]}\n`);
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => m.seq)).toEqual([1, 3]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "m4" }, { dataDir: xdg }).seq).toBe(4);
+  });
+
+  test("duplicate seq: repair drops the later duplicate and appends continue from the kept seq", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const line = (seq: number, text: string) =>
+      JSON.stringify({ seq, from: "w1", text, mentions: [], kind: "message" });
+    writeFileSync(boardPath, `${line(1, "a")}\n${line(1, "b")}\n${line(2, "c")}\n`);
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toMatchObject({ kept: 2, dropped: 1 });
+    expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((m) => `${m.seq}:${m.text}`)).toEqual(["1:a", "2:c"]);
+    expect(appendBoardMessage(run.runDir, { from: "w1", text: "d" }, { dataDir: xdg }).seq).toBe(3);
+  });
+
+  test("healthy board: repair is a byte-identical no-op with no quarantine file", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
+    const boardPath = join(run.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8");
+    const result = repairBoard(run.runDir, { dataDir: xdg });
+    expect(result).toEqual({ kept: 1, dropped: 0, quarantinePath: null });
+    expect(readFileSync(boardPath, "utf8")).toBe(before);
+  });
+
+  test("repair refuses when run.json is corrupt (same gate as append)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "board.jsonl"), "GARBAGE\n");
+    writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
+    expectCode(() => repairBoard(run.runDir, { dataDir: xdg }), "invalid_json");
+  });
+});
+
+describe("repairMembers/repairRun quarantine corrupt registry/run record (#307)", () => {
+  test("corrupt members.json: quarantined verbatim, initial registry restored, lifecycle works again", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1", now: "2026-12-21T00:00:00.000Z" });
+    const membersPath = join(run.runDir, "members.json");
+    writeFileSync(membersPath, "{not json");
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_json");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, { dataDir: xdg }), "invalid_json");
+
+    const result = repairMembers(run.runDir, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("{not json");
+    const registry = loadMembers(run.runDir, { dataDir: xdg });
+    expect(registry.members.map((m) => m.name)).toEqual(["coordinator"]);
+    expect(registry.channels.map((c) => c.name)).toEqual(["main"]);
+    expect(addMember(run.runDir, { name: "alice" }, { dataDir: xdg }).name).toBe("alice");
+    // Second repair on the healed file is a no-op.
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: false });
+  });
+
+  test("shape-corrupt members.json (valid JSON, wrong version) also quarantines", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writeFileSync(join(run.runDir, "members.json"), JSON.stringify({ version: 2, members: [], channels: [] }));
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+    const result = repairMembers(run.runDir, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+  });
+
+  test("missing members.json restores the initial registry without quarantine", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "members.json"));
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: true });
+    expect(loadMembers(run.runDir, { dataDir: xdg }).members.map((m) => m.name)).toEqual(["coordinator"]);
+  });
+
+  test("healthy members.json is untouched by repair (no-op)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const before = readFileSync(join(run.runDir, "members.json"), "utf8");
+    expect(repairMembers(run.runDir, { dataDir: xdg })).toEqual({ quarantinePath: null, restored: false });
+    expect(readFileSync(join(run.runDir, "members.json"), "utf8")).toBe(before);
+  });
+
+  test("corrupt run.json: quarantined verbatim and rebuilt from operator-supplied projectDir", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1", now: "2026-12-21T00:00:00.000Z" });
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "before" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), "garbage{");
+    expectCode(() => loadRun(run.runDir, { dataDir: xdg }), "invalid_json");
+    expectCode(
+      () => appendBoardMessage(run.runDir, { from: "coordinator", text: "x" }, { dataDir: xdg }),
+      "invalid_json",
+    );
+    // Members repair is gated on a loadable run: run first.
+    expectCode(() => repairMembers(run.runDir, { dataDir: xdg }), "invalid_json");
+
+    const result = repairRun(run.runDir, { projectDir: project, createdAt: "2026-12-21T00:00:00.000Z" }, { dataDir: xdg });
+    expect(result.restored).toBe(true);
+    expect(result.quarantinePath).not.toBeNull();
+    expect(readFileSync(result.quarantinePath as string, "utf8")).toBe("garbage{");
+    const loaded = loadRun(run.runDir, { dataDir: xdg });
+    expect(loaded.runId).toBe("run-1");
+    expect(loaded.projectDir).toBe(run.projectDir);
+    expect(loaded.createdAt).toBe("2026-12-21T00:00:00.000Z");
+    const posted = appendBoardMessage(run.runDir, { from: "coordinator", text: "after" }, { dataDir: xdg });
+    expect(posted.seq).toBe(2);
+    expect(repairRun(run.runDir, { projectDir: project }, { dataDir: xdg })).toEqual({
+      quarantinePath: null,
+      restored: false,
+    });
+  });
+
+  test("repairRun refuses a missing run.json (reap/recreate surface) and oversized goals", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    rmSync(join(run.runDir, "run.json"));
+    expectCode(() => repairRun(run.runDir, { projectDir: project }, { dataDir: xdg }), "not_found");
+    expectCode(
+      () => repairRun(run.runDir, { projectDir: project, goal: "g".repeat(MAX_GOAL_BYTES + 1) }, { dataDir: xdg }),
+      "invalid_input",
+    );
+  });
+});
+
+describe("writeView/writePlan: lock, monotonicity, CAS (#305)", () => {
+  test("stale view (lower as_of_seq) is refused and the fresher stored view survives", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const fresh = validView();
+    fresh["as_of_seq"] = 10;
+    fresh["headline"] = "FRESH seq10";
+    writeView(run.runDir, fresh, { dataDir: xdg });
+
+    const stale = validView();
+    stale["as_of_seq"] = 2;
+    stale["headline"] = "STALE seq2";
+    expectCode(() => writeView(run.runDir, stale, { dataDir: xdg }), "invalid_view");
+
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["as_of_seq"]).toBe(10);
+    expect(stored["headline"]).toBe("FRESH seq10");
+  });
+
+  test("equal as_of_seq rewrite is allowed; corrupt stored view fails closed instead of being overwritten", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const first = validView();
+    first["headline"] = "first seq3";
+    writeView(run.runDir, first, { dataDir: xdg });
+    const rewrite = validView();
+    rewrite["headline"] = "rewrite seq3";
+    writeView(run.runDir, rewrite, { dataDir: xdg });
+    const stored = JSON.parse(readFileSync(join(run.runDir, "view.json"), "utf8")) as Record<string, unknown>;
+    expect(stored["headline"]).toBe("rewrite seq3");
+
+    writeFileSync(join(run.runDir, "view.json"), "GARBAGE{{{");
+    expectCode(() => writeView(run.runDir, validView(), { dataDir: xdg }), "invalid_view");
+    expect(readFileSync(join(run.runDir, "view.json"), "utf8")).toBe("GARBAGE{{{");
+  });
+
+  test("writePlan CAS: expectedPlan must match the stored plan, stale writers lose loudly", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planA = validPlan();
+    const planB = validPlan();
+    rec(planB["goal"])["title"] = "Bravo Four Five Six";
+    const planC = validPlan();
+    rec(planC["goal"])["title"] = "Charlie Seven Eight Nine";
+
+    // CAS against a missing stored plan refuses.
+    expectCode(() => writePlan(run.runDir, planA, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    writePlan(run.runDir, planA, { dataDir: xdg });
+    // Matching expected (deep-equal plan, different key order is fine) writes.
+    writePlan(run.runDir, planB, { dataDir: xdg, expectedPlan: planA });
+    // The second writer still holding planA as its base now loses loudly.
+    expectCode(() => writePlan(run.runDir, planC, { dataDir: xdg, expectedPlan: planA }), "invalid_plan");
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(stored.goal.title).toBe("Bravo Four Five Six");
+  });
+
+  test("concurrent process writePlan calls serialize under the board lock; final plan is exactly one writer's", async () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const titles = ["Alpha One Two Three", "Bravo Four Five Six", "Charlie Seven Eight Nine"];
+    const corePath = join(import.meta.dir, "../../src/core/index.ts");
+    const workers = titles.map((title) => {
+      const plan = validPlan();
+      rec(plan["goal"])["title"] = title;
+      const script = [
+        `const core = await import(${JSON.stringify(corePath)});`,
+        `core.writePlan(${JSON.stringify(run.runDir)}, ${JSON.stringify(plan)}, { dataDir: ${JSON.stringify(xdg)} });`,
+        `console.log("PLAN_OK");`,
+      ].join("\n");
+      return new Promise<{ title: string; status: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+        const child = spawn(process.execPath, ["-e", script], { encoding: "utf8" } as never);
+        let stdout = "";
+        let stderr = "";
+        (child.stdout as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stdout += String(d); });
+        (child.stderr as unknown as { on: (e: string, f: (d: unknown) => void) => void }).on("data", (d) => { stderr += String(d); });
+        child.on("error", (error) => resolvePromise({ title, status: null, stdout, stderr: stderr + String(error) }));
+        child.on("close", (status) => resolvePromise({ title, status, stdout, stderr }));
+      });
+    });
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      expect(r.status, `${r.title}: stdout=${r.stdout} stderr=${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain("PLAN_OK");
+    }
+    const stored = JSON.parse(readFileSync(join(run.runDir, "plan.json"), "utf8")) as { goal: { title: string } };
+    expect(titles).toContain(stored.goal.title);
+    expect(validatePlan(stored as unknown) as unknown).toBe(stored);
+  }, 30_000);
+});
+
+describe("power-loss durability: fsync on atomic writes and board appends (#304)", () => {
+  // The #304 defect is a proven ABSENCE (grep fsyncSync|fdatasyncSync src/ = 0
+  // hits at filing): tmp+rename alone is process-crash-atomic but a power
+  // loss can lose the rename, revert content, or lose acknowledged board
+  // posts. Power loss cannot be simulated on this host, so — like the
+  // Wave-2 verification — the regression pin is at the code level: the
+  // sync points must exist in the write paths. Behavioral atomicity
+  // (tmp+rename, no torn files) is pinned by the rest of the suite.
+  test("core write paths fsync the tmp file before rename, the directory after rename, and board appends before close", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    expect(source.match(/fsyncSync\(/g)?.length ?? 0).toBeGreaterThanOrEqual(6);
+    expect(source).toContain("fsyncDirectorySync");
+    // writeTextAtomic: the tmp data fsync must follow writeAllSync and
+    // precede the rename that publishes the file; the directory sync must
+    // follow that rename.
+    const atomicStart = source.indexOf("function writeTextAtomic");
+    expect(atomicStart).toBeGreaterThan(-1);
+    const atomicEnd = source.indexOf("\nfunction writeJsonAtomic", atomicStart);
+    expect(atomicEnd).toBeGreaterThan(atomicStart);
+    const atomicBody = source.slice(atomicStart, atomicEnd);
+    const tmpWriteAt = atomicBody.indexOf("writeAllSync(tmpFd");
+    const tmpFsyncAt = atomicBody.indexOf("fsyncSync(tmpFd)");
+    const renameAt = atomicBody.indexOf("renameSync(tmpPath, filePath)");
+    const dirSyncAt = atomicBody.indexOf("fsyncDirectorySync(dirname(filePath))");
+    expect(tmpWriteAt).toBeGreaterThan(-1);
+    expect(tmpFsyncAt).toBeGreaterThan(tmpWriteAt);
+    expect(renameAt).toBeGreaterThan(tmpFsyncAt);
+    expect(dirSyncAt).toBeGreaterThan(renameAt);
+    // #304/#640: tie durability to the board-append site itself, not just a
+    // global fsync count — the append's fsync must follow its writeAllSync
+    // and precede the finally close that releases the board lock.
+    const appendStart = source.indexOf("function appendMessageToBoard");
+    expect(appendStart).toBeGreaterThan(-1);
+    const appendEnd = source.indexOf("\ninterface BoardAppendSnapshot", appendStart);
+    expect(appendEnd).toBeGreaterThan(appendStart);
+    const appendBody = source.slice(appendStart, appendEnd);
+    const appendWriteAt = appendBody.indexOf("writeAllSync(fd");
+    const appendFsyncAt = appendBody.indexOf("fsyncSync(fd)");
+    const appendCloseAt = appendBody.indexOf("closeSyncGuarded(fd)");
+    expect(appendWriteAt).toBeGreaterThan(-1);
+    expect(appendFsyncAt).toBeGreaterThan(appendWriteAt);
+    expect(appendCloseAt).toBeGreaterThan(appendFsyncAt);
+  });
+});
+
+describe("#442 closeSync must not mask primary errors or turn success into failure", () => {
+  // A throwing close at a finally site replaced both the in-flight
+  // RunError and successful outcomes (sharpest: a landed board append
+  // reported as io failure, retried into a duplicate post). Forcing a
+  // real closeSync failure at those exact sites needs fd fault
+  // injection this harness has no seam for, so — like the #304 pin
+  // above — the regression guard is at the code level: every core
+  // finally/catch close goes through closeSyncGuarded, and the only
+  // bare closeSync( lines left are the helper itself, the two
+  // combined-report catch cleanups, and writeTextAtomic's
+  // primary-close site. A new bare site fails here for review.
+  test("all core close paths are guarded except the reviewed combined-report sites", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
+    const bareLines = source
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /(?<![\w$])closeSync\(/.test(line))
+      .sort();
+    expect(bareLines).toEqual(["closeSync(closingFd);", "closeSync(fd);", "closeSync(fd);", "closeSync(tmpFd);"]);
+    expect(source.match(/closeSyncGuarded\(/g)?.length ?? 0).toBeGreaterThanOrEqual(10);
+    // The sharpest site (appendMessageToBoard finally) is guarded.
+    const appendStart = source.indexOf("function appendMessageToBoard");
+    expect(source.indexOf("closeSyncGuarded(fd)", appendStart)).toBeGreaterThan(appendStart);
+  });
+});
+
+describe("empty/relative XDG_DATA_HOME (#319)", () => {
+  function withXdgEnv(value: string | undefined, fn: () => void): void {
+    const previous = process.env["XDG_DATA_HOME"];
+    if (value === undefined) delete process.env["XDG_DATA_HOME"];
+    else process.env["XDG_DATA_HOME"] = value;
+    try {
+      fn();
+    } finally {
+      if (previous === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previous;
+    }
+  }
+
+  function defaultStoreRoot(): string {
+    return storeRootPath({ xdgDataHome: join(homedir(), ".local", "share") });
+  }
+
+  test("empty XDG_DATA_HOME env falls through to the default home store (empty means unset)", () => {
+    withXdgEnv("", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv("   ", () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+    });
+    withXdgEnv(undefined, () => {
+      expect(storeRootPath()).toBe(defaultStoreRoot());
+      // An explicitly empty option also falls through to the default.
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(defaultStoreRoot());
+      expect(storeRootPath({ dataDir: "" })).toBe(defaultStoreRoot());
+    });
+  });
+
+  test("empty explicit option falls through to a valid env value", () => {
+    const { xdg } = makeTemp();
+    withXdgEnv(xdg, () => {
+      expect(storeRootPath({ xdgDataHome: "" })).toBe(storeRootPath({ xdgDataHome: xdg }));
+    });
+  });
+
+  test("relative XDG_DATA_HOME (env or option) fails closed instead of resolving against cwd", () => {
+    withXdgEnv("reldata-x", () => {
+      expectCode(() => storeRootPath(), "invalid_input");
+    });
+    withXdgEnv(undefined, () => {
+      expectCode(() => storeRootPath({ xdgDataHome: "reldata-y" }), "invalid_input");
+      expectCode(() => storeRootPath({ dataDir: "reldata-z" }), "invalid_input");
+    });
+    const { xdg, project } = makeTemp();
+    expectCode(() => createRun(project, { dataDir: "reldata-w", runId: "run-1" }), "invalid_input");
+    expect(existsSync(join(project, "reldata-w"))).toBe(false);
+    void xdg;
+  });
+});
+
+describe("readBoard never split-brains from loadRun (#434/#323)", () => {
+  test("corrupt run.json: readBoard fails invalid_json instead of serving the board", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    writeFileSync(join(run.runDir, "run.json"), "GARBAGE{{{");
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => readBoardForMember(run.runDir, "w1", 0, { dataDir: xdg }), "invalid_json");
+    expectCode(() => messagesFor("w1", run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing run.json: readBoard fails not_found", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    rmSync(join(run.runDir, "run.json"));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "not_found");
+  });
+
+  test("runId-mismatched run.json: readBoard fails invalid_json", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    appendBoardMessage(run.runDir, { from: "w1", text: "hello" }, { dataDir: xdg });
+    const record = JSON.parse(readFileSync(join(run.runDir, "run.json"), "utf8")) as Record<string, unknown>;
+    record["runId"] = "run-other";
+    writeFileSync(join(run.runDir, "run.json"), JSON.stringify(record));
+    expectCode(() => readBoard(run.runDir, 0, { dataDir: xdg }), "invalid_json");
+  });
+
+  test("missing board.jsonl is damage (not_found), never an empty board; a present empty board still reads []", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    // Healthy empty: createRun initializes board.jsonl present-but-empty.
+    expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
+    rmSync(join(run.runDir, "board.jsonl"));
+    const err = catchRunError(() => readBoard(run.runDir, 0, { dataDir: xdg }));
+    expect(err.code).toBe("not_found");
+    expect(err.message).toContain("board missing");
+  });
+});
+
+describe("members.json registry string/count caps (#410)", () => {
+  test("addMember refuses unbounded role, channels list, model refs, and session strings; at-cap values pass", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", role: `r${"x".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () =>
+        addMember(
+          run.runDir,
+          { name: "w1", channels: Array.from({ length: 5_000 }, (_, i) => `c${i}`) },
+          { dataDir: xdg },
+        ),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m".repeat(70_000), providerID: "p" } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", model: { id: "m", providerID: "p".repeat(70_000) } }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => addMember(run.runDir, { name: "w1", sessionID: "s".repeat(70_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    // Boundary: role at the 32-char pattern bound and a 1024-byte model id pass.
+    const ok = addMember(
+      run.runDir,
+      { name: "w1", role: `r${"x".repeat(31)}`, model: { id: "m".repeat(1024), providerID: "p" } },
+      { dataDir: xdg },
+    );
+    expect(ok.role).toHaveLength(32);
+    expect(ok.model?.id).toHaveLength(1024);
+  });
+
+  test("createChannel refuses overlong names and topics; at-cap topic passes", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(70_000)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: `c${"a".repeat(24)}` }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    expectCode(
+      () => createChannel(run.runDir, { name: "ops", topic: "t".repeat(5_000) }, { dataDir: xdg }),
+      "invalid_member",
+    );
+    const ok = createChannel(run.runDir, { name: "ops", topic: "t".repeat(1024) }, { dataDir: xdg });
+    expect(ok.topic).toHaveLength(1024);
+    const longName = createChannel(run.runDir, { name: `c${"a".repeat(23)}` }, { dataDir: xdg });
+    expect(longName.name).toHaveLength(24);
+  });
+
+  test("stored members.json over caps fails closed on load (strings, channels list, member/channel counts)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const base = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const baseMembers = base["members"] as Array<Record<string, unknown>>;
+    const writeRegistry = (mutate: (doc: Record<string, unknown>) => void) => {
+      const doc = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+      mutate(doc);
+      writeFileSync(membersPath, JSON.stringify(doc));
+    };
+
+    // 70k role in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["role"] = "r".repeat(70_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 5000-entry channels list in storage.
+    writeRegistry((doc) => {
+      (doc["members"] as Array<Record<string, unknown>>)[1]!["channels"] = Array.from({ length: 5_000 }, (_, i) => `c${i}`);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Overlong channel topic in storage.
+    writeRegistry((doc) => {
+      (doc["channels"] as Array<Record<string, unknown>>)[0]!["topic"] = "t".repeat(5_000);
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 1025 members in storage (over the count cap).
+    writeRegistry((doc) => {
+      const template = baseMembers[1] as Record<string, unknown>;
+      const many: Array<Record<string, unknown>> = [baseMembers[0] as Record<string, unknown>];
+      for (let i = 0; i < 1024; i += 1) many.push({ ...template, name: `m${i}` });
+      doc["members"] = many;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // 257 registry channels in storage (over the count cap).
+    writeRegistry((doc) => {
+      const channels: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < 257; i += 1) {
+        channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+      }
+      doc["channels"] = channels;
+    });
+    expectCode(() => loadMembers(run.runDir, { dataDir: xdg }), "invalid_member");
+
+    // Restored base registry loads clean again.
+    writeFileSync(membersPath, JSON.stringify(base));
+    expect(loadMembers(run.runDir, { dataDir: xdg }).members.map((m) => m.name)).toEqual(["coordinator", "w1"]);
+  });
+
+  test("write paths cannot grow a registry past the caps (createChannel/addMember/subscribeMember)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
+    const membersPath = join(run.runDir, "members.json");
+    const doc = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+    const channels: Array<Record<string, unknown>> = [
+      { name: "main", topic: "", creator: "coordinator", archived: false },
+    ];
+    for (let i = 0; i < 255; i += 1) {
+      channels.push({ name: `c${i}`, topic: "", creator: "coordinator", archived: false });
+    }
+    doc["channels"] = channels;
+    const members = doc["members"] as Array<Record<string, unknown>>;
+    members[1]!["channels"] = channels.slice(1, 65).map((c) => c["name"] as string);
+    writeFileSync(membersPath, JSON.stringify(doc));
+
+    // Registry already holds 256 channels: the next createChannel refuses.
+    expectCode(() => createChannel(run.runDir, { name: "overflow" }, { dataDir: xdg }), "invalid_member");
+    // Member already subscribed to 64 channels: the next subscribe refuses.
+    expectCode(() => subscribeMember(run.runDir, "w1", "c100", { dataDir: xdg }), "invalid_member");
+  });
+});
+
 describe("run.json/board lineage on append (#230)", () => {
   test("append with corrupt run.json throws instead of posting split-brain", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "m1" }, { dataDir: xdg });
     writeFileSync(join(run.runDir, "run.json"), '{"runId":"run-1","project');
     expectCode(
@@ -1268,6 +2665,7 @@ describe("run.json/board lineage on append (#230)", () => {
   test("append after board deletion fails closed as board missing, never seq 1", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     for (const text of ["a", "b", "c"]) {
       appendBoardMessage(run.runDir, { from: "w1", text }, { dataDir: xdg });
     }
@@ -1364,6 +2762,36 @@ describe("atomic tmp sweep (#231)", () => {
     expect(onDisk["goal"]).toEqual(rec(validPlan()["goal"]));
   });
 
+  test("aged sweep spares a temp whose embedded pid is still alive (#309)", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    const aged = new Date(Date.now() - 120_000);
+    // Live pid: this test process's parent is alive and is not us.
+    const livePid = process.ppid;
+    expect(livePid).toBeGreaterThan(0);
+    expect(livePid).not.toBe(process.pid);
+    const liveOrphan = join(run.runDir, `plan.json.tmp-${livePid}-deadbeefdeadbeef`);
+    writeFileSync(liveOrphan, "paused writer payload");
+    utimesSync(liveOrphan, aged, aged);
+    // Dead pid: a child that has exited and been reaped by spawnSync.
+    const deadPid = spawnSync("true", []).pid;
+    expect(typeof deadPid).toBe("number");
+    const deadOrphan = join(run.runDir, `plan.json.tmp-${deadPid}-deadbeefdeadbeef`);
+    writeFileSync(deadOrphan, "killed writer payload");
+    utimesSync(deadOrphan, aged, aged);
+    // Own pid: a same-process aged temp is our own orphan (sync writes
+    // cannot be mid-flight inside this call), so it still sweeps.
+    const ownOrphan = join(run.runDir, `plan.json.tmp-${process.pid}-deadbeefdeadbeef`);
+    writeFileSync(ownOrphan, "own stranded payload");
+    utimesSync(ownOrphan, aged, aged);
+
+    writePlan(run.runDir, validPlan(), { dataDir: xdg });
+    expect(existsSync(liveOrphan)).toBe(true);
+    expect(existsSync(deadOrphan)).toBe(false);
+    expect(existsSync(ownOrphan)).toBe(false);
+  });
+
   test("writeView removes stale view.json.tmp orphans", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
@@ -1381,6 +2809,7 @@ describe("agy board parity (#249)", () => {
   test("genuine agy-shaped lines parse: agent alias, kind brief, derived mentions", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "beta" }, { dataDir: xdg });
     // Synthetic lines in the exact agy 1.6.1 board shape (agent/kind/time/
     // request_id; done posts carry no kind). No bundle files committed.
     const lines = [
@@ -1430,9 +2859,9 @@ describe("agy board parity (#249)", () => {
 });
 
 // Tier 1C regression suites (#165/#166/#167/#174). Each test below fails on
-// the pre-fix core (verified by stash-and-run against the base sources),
-// except the race test's leak count, which is probabilistic pre-fix and
-// deterministically zero post-fix (O_NOFOLLOW + dev/ino pinning).
+// the pre-fix core (verified by stash-and-run against the base sources);
+// the race test (#414) is barrier-synchronised so every read provably
+// overlaps a held symlink window and its refusal is counted, not timed.
 describe("exact-base containment (#166)", () => {
   test("a tail-shaped look-alike dir outside the default base is refused without options", () => {
     const { root } = makeTemp();
@@ -1467,6 +2896,7 @@ describe("exact-base containment (#166)", () => {
     process.env["XDG_DATA_HOME"] = xdg;
     try {
       const run = createRun(project, { runId: "run-env1" });
+      addMember(run.runDir, { name: "w1" });
       expect(loadRun(run.runDir).runId).toBe("run-env1");
       expect(appendBoardMessage(run.runDir, { from: "w1", text: "via env base" }).seq).toBe(1);
     } finally {
@@ -1509,6 +2939,7 @@ describe("owner-only file modes (#174)", () => {
   test("created dirs are 0700 and created files are 0600", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-mode1" });
+    addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
     writeView(run.runDir, validView(), { dataDir: xdg });
     writePlan(run.runDir, validPlan(), { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "w1", text: "mode check" }, { dataDir: xdg });
@@ -1528,6 +2959,10 @@ describe("owner-only file modes (#174)", () => {
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-lockmode" });
+      // Register the child's author so the appends actually run and hold the
+      // lock long enough to observe (previously the first append threw and
+      // the child exited before the parent reliably saw the lock file).
+      addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
       const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
       const scriptPath = join(root, "lock-mode-child.ts");
       writeFileSync(
@@ -1542,28 +2977,34 @@ describe("owner-only file modes (#174)", () => {
         ].join("\n"),
       );
       const child = spawn(process.execPath, [scriptPath, run.runDir, xdg], { stdio: "ignore" });
-      let exited = false;
-      const done = new Promise<void>((resolveDone) => {
-        child.once("exit", () => {
-          exited = true;
-          resolveDone();
-        });
-        child.once("error", () => {
-          exited = true;
-          resolveDone();
-        });
-      });
+      let finished = false;
+      const exitPromise = new Promise<{ code: number | null; signal: string | null; error: Error | null }>(
+        (resolveExit) => {
+          child.once("exit", (code, signal) => {
+            finished = true;
+            resolveExit({ code, signal, error: null });
+          });
+          child.once("error", (error) => {
+            finished = true;
+            resolveExit({ code: null, signal: null, error });
+          });
+        },
+      );
       const lockPath = join(run.runDir, "board.jsonl.lock");
       let observed: number | undefined;
       const deadline = Date.now() + 25_000;
-      while (!exited && observed === undefined && Date.now() < deadline) {
+      while (!finished && observed === undefined && Date.now() < deadline) {
         try {
           observed = statSync(lockPath).mode & 0o777;
         } catch {
           await new Promise((resolveSleep) => setTimeout(resolveSleep, 1));
         }
       }
-      await done;
+      const exit = await exitPromise;
+      expect(exit.error).toBeNull();
+      expect(exit.code).toBe(0);
+      expect(exit.signal).toBeNull();
+      expect(readBoard(run.runDir, 0, { dataDir: xdg })).toHaveLength(600);
       expect(observed).toBe(0o600);
     },
     30_000,
@@ -1574,59 +3015,63 @@ describe("owner-only file modes (#174)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-canary" });
     const canary = "CANARY-SECRET-98765";
     writeFileSync(join(run.runDir, "board.jsonl"), `{"seq":1,"from":"x","text":"${canary}" broken\n`);
-    let boardMessage = "";
-    try {
-      readBoard(run.runDir, 0, { dataDir: xdg });
-    } catch (error) {
-      boardMessage = (error as RunError).message;
-      expect(boardMessage).toContain("invalid JSON on board line 1");
-    }
-    expect(boardMessage).not.toContain(canary);
+    // #641: assert the refusal BEFORE/outside any catch guard so a fail-open
+    // readBoard returning [] fails this test instead of skipping the oracle.
+    const boardError = catchRunError(() => readBoard(run.runDir, 0, { dataDir: xdg }));
+    expect(boardError.code).toBe("invalid_board_message");
+    expect(boardError.message).toContain("invalid JSON on board line 1");
+    expect(boardError.message).not.toContain(canary);
     writeFileSync(join(run.runDir, "run.json"), `{"runId":"run-canary","projectDir":"${canary}`);
-    let runMessage = "";
-    try {
-      loadRun(run.runDir, { dataDir: xdg });
-    } catch (error) {
-      runMessage = (error as RunError).message;
-    }
-    expect(runMessage).toContain("invalid JSON");
-    expect(runMessage).not.toContain(canary);
+    const runError = catchRunError(() => loadRun(run.runDir, { dataDir: xdg }));
+    expect(runError.message).toContain("invalid JSON");
+    expect(runError.message).not.toContain(canary);
   });
 });
 
 describe("read-side TOCTOU race (#165)", () => {
   test(
-    "board reads never return a victim file swapped in after the lstat check",
+    "barrier-held symlink during readBoard is refused every round (deterministic O_NOFOLLOW overlap, #414)",
     async () => {
       const { root, xdg, project } = makeTemp();
       const run = createRun(project, { dataDir: xdg, runId: "run-race1" });
+      addMember(run.runDir, { name: "w1" }, { dataDir: xdg });
       appendBoardMessage(run.runDir, { from: "w1", text: "legit" }, { dataDir: xdg });
       const boardPath = join(run.runDir, "board.jsonl");
       const victim = join(root, "victim.jsonl");
       writeFileSync(victim, '{"seq":1,"from":"x","text":"SECRET-RACE-MSG","mentions":[],"kind":"message"}\n');
       const bak = join(root, "board.bak");
-      const readyPath = join(root, "swapper.ready");
-      const swappedPath = join(root, "swapper.swapped");
+      // #414 barrier protocol: per round the swapper installs the symlink,
+      // signals ready-<r>, then HOLDS it until the parent writes go-<r>
+      // (after its read attempt), then restores the legit board and
+      // signals restored-<r>. Overlap is guaranteed by construction and
+      // counted by the parent — never inferred from timing luck.
+      const barrierDir = join(root, "barrier");
+      mkdirSync(barrierDir, { recursive: true });
       const swapperPath = join(root, "swapper.ts");
       writeFileSync(
         swapperPath,
         [
-          "import { renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
-          "const [board, victimPath, bakPath, readyPath, swappedPath] = process.argv.slice(2);",
-          "writeFileSync(readyPath, 'ready\\n');",
-          "let marked = false;",
-          "for (let i = 0; i < 4000; i++) {",
-          "  try { renameSync(board, bakPath); } catch { continue; }",
-          "  try { symlinkSync(victimPath, board); if (!marked) { marked = true; try { writeFileSync(swappedPath, 'swapped\\n'); } catch { /* raced */ } } } catch { /* raced */ }",
-          "  const until = Date.now() + 1;",
-          "  while (Date.now() < until) { /* hold the symlink window */ }",
-          "  try { rmSync(board, { force: true }); } catch { /* raced */ }",
-          "  try { renameSync(bakPath, board); } catch { /* raced */ }",
+          "import { existsSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';",
+          "import { join } from 'node:path';",
+          "const [board, victimPath, bakPath, barrierDir, roundsRaw] = process.argv.slice(2);",
+          "const rounds = Number(roundsRaw);",
+          "for (let r = 0; r < rounds; r++) {",
+          "  renameSync(board, bakPath);",
+          "  symlinkSync(victimPath, board);",
+          "  writeFileSync(join(barrierDir, 'ready-' + r), 'ready\\n');",
+          "  const deadline = Date.now() + 30000;",
+          "  while (!existsSync(join(barrierDir, 'go-' + r))) {",
+          "    if (Date.now() > deadline) { try { rmSync(board, { force: true }); renameSync(bakPath, board); } catch { /* restore before exit */ } process.exit(3); }",
+          "  }",
+          "  rmSync(board, { force: true });",
+          "  renameSync(bakPath, board);",
+          "  writeFileSync(join(barrierDir, 'restored-' + r), 'restored\\n');",
           "}",
           "",
         ].join("\n"),
       );
-      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, readyPath, swappedPath], {
+      const rounds = 25;
+      const child = spawn(process.execPath, [swapperPath, boardPath, victim, bak, barrierDir, String(rounds)], {
         stdio: "ignore",
       });
       let childError: Error | null = null;
@@ -1637,40 +3082,64 @@ describe("read-side TOCTOU race (#165)", () => {
         child.once("exit", (code, signal) => resolveExit({ code, signal }));
       });
       let leaked = 0;
-      let completed = 0;
+      let refused = 0;
+      let unexpectedOk = 0;
+      let otherErrors = 0;
+      let overlappedRounds = 0;
       let exitInfo: { code: number | null; signal: string | null } | null = null;
-      try {
-        // Readiness: the swapper must actually be running before the read
-        // loop means anything (a child that never started must fail here,
-        // not pass vacuously below).
-        const readyDeadline = Date.now() + 5_000;
-        while (!existsSync(readyPath) && childError === null && Date.now() < readyDeadline) {
-          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+      const waitForFile = async (path: string, label: string): Promise<void> => {
+        const deadline = Date.now() + 20_000;
+        while (!existsSync(path)) {
+          if (childError !== null) {
+            throw new Error(`swapper child died before barrier ${label}: ${childError.message}`);
+          }
+          if (Date.now() > deadline) {
+            throw new Error(`barrier ${label} never arrived (swapper stuck or parent desynced)`);
+          }
+          await new Promise((resolveWait) => setTimeout(resolveWait, 2));
         }
-        expect(childError).toBeNull();
-        expect(existsSync(readyPath)).toBe(true);
-        const total = 3000;
-        for (let i = 0; i < total; i++) {
+      };
+      let completedNormally = false;
+      try {
+        for (let r = 0; r < rounds; r++) {
+          await waitForFile(join(barrierDir, `ready-${r}`), `ready-${r}`);
+          // Overlap precondition, checked not assumed (#414): the board
+          // path must be a symlink at the moment this round's read starts.
+          // The swapper holds it in place until we write go-<r> below, so
+          // the read provably starts inside the swap window.
+          if (lstatSync(boardPath).isSymbolicLink()) overlappedRounds += 1;
           try {
             const messages = readBoard(run.runDir, 0, { dataDir: xdg });
             if (messages.some((message) => message.text.includes("SECRET-RACE-MSG"))) leaked += 1;
-          } catch {
-            // Fail-closed refusal (symlink/io/not_found) is the expected race outcome.
+            else unexpectedOk += 1;
+          } catch (error) {
+            if (error instanceof RunError && error.code === "symlink") refused += 1;
+            else otherErrors += 1;
           }
-          completed += 1;
+          writeFileSync(join(barrierDir, `go-${r}`), "go\n");
+          await waitForFile(join(barrierDir, `restored-${r}`), `restored-${r}`);
         }
-        expect(completed).toBe(total);
+        completedNormally = true;
       } finally {
-        child.kill();
+        if (!completedNormally) child.kill();
         exitInfo = await exitPromise;
       }
       expect(childError).toBeNull();
-      // The child was stopped by our SIGTERM (or finished its full loop):
-      // it did not die silently mid-run.
-      expect(exitInfo?.signal === "SIGTERM" || exitInfo?.code === 0).toBe(true);
-      // Evidence a symlink swap actually happened during the read loop.
-      expect(existsSync(swappedPath)).toBe(true);
+      // The swapper finished its full barrier loop and exited on its own.
+      expect(exitInfo?.code).toBe(0);
+      // Deterministic overlap proof (#414): EVERY round's read started
+      // while the symlink was held in place, and every such read was
+      // refused explicitly as a symlink — counted outcomes, not a leaked
+      // count inferred from timing. Removing O_NOFOLLOW from the read
+      // path makes these rounds return the victim instead (sabotage-
+      // proven red), because readBoard reads only via the O_NOFOLLOW fd.
+      expect(overlappedRounds).toBe(rounds);
+      expect(refused).toBe(rounds);
       expect(leaked).toBe(0);
+      expect(unexpectedOk).toBe(0);
+      expect(otherErrors).toBe(0);
+      // Recovery: the legit board is restored and readable again.
+      expect(readBoard(run.runDir, 0, { dataDir: xdg }).map((message) => message.text)).toEqual(["legit"]);
     },
     60_000,
   );
@@ -1752,8 +3221,8 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expectCode(() => addMember(run.runDir, { name: "all" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "coordinator" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "Alice" }, opts), "invalid_member");
-    expectCode(() => addMember(run.runDir, { name: "alice_1" }, opts), "invalid_member");
-    expectCode(() => addMember(run.runDir, { name: "1alice" }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "a".repeat(25) }, opts), "invalid_member");
+    expectCode(() => addMember(run.runDir, { name: "coordinator-1" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "bob", role: "Bad Role" }, opts), "invalid_member");
     expectCode(() => addMember(run.runDir, { name: "bob", parentMember: "Bad Parent" }, opts), "invalid_member");
@@ -1914,19 +3383,44 @@ describe("member registry (Tier 3A, §3.1)", () => {
     expect(messagesFor("alice", 0, run.runDir, opts, { mentionsOnly: true })).toEqual([]);
   });
 
-  test("legacy run without members.json loads empty and wakes with legacy defaults", () => {
+  test("missing members.json fails not_found everywhere, never healthy-empty (#448, mirrors #434 board rule)", () => {
     const { run, opts } = setupRun();
-    rmSync(join(run.runDir, "members.json"));
-    expect(loadMembers(run.runDir, opts)).toEqual({
-      version: 1,
-      members: [],
-      channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
-    });
-    expect(listMembers(run.runDir, opts)).toEqual([]);
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain post" }, opts);
+    rmSync(join(run.runDir, "members.json"));
+    expectCode(() => loadMembers(run.runDir, opts), "not_found");
+    expectCode(() => listMembers(run.runDir, opts), "not_found");
+    expectCode(() => messagesFor("alice", run.runDir, 0, opts), "not_found");
+    expectCode(() => undeliveredFor(run.runDir, "alice", opts), "not_found");
+    expectCode(() => addMember(run.runDir, { name: "alice" }, opts), "not_found");
+    // Present-but-empty registry (the #434 present-empty analogue) loads.
+    writeFileSync(
+      join(run.runDir, "members.json"),
+      `${JSON.stringify({
+        version: 1,
+        members: [],
+        channels: [{ name: "main", topic: "", creator: "coordinator", archived: false }],
+      })}\n`,
+    );
+    expect(loadMembers(run.runDir, opts).members).toEqual([]);
+    expect(listMembers(run.runDir, opts)).toEqual([]);
+    // Absent MEMBER in a present registry still uses legacy wake defaults.
     expect(messagesFor("alice", run.runDir, 0, opts).map((m) => m.seq)).toEqual([1]);
-    expect(undeliveredFor(run.runDir, "alice", opts).map((m) => m.seq)).toEqual([1]);
+  });
+
+  test("loadView/loadPlan: absent = undefined, present-corrupt fails closed, valid round-trips (#448)", () => {
+    const { run, opts } = setupRun();
+    expect(loadView(run.runDir, opts)).toBeUndefined();
+    expect(loadPlan(run.runDir, opts)).toBeUndefined();
+    writeFileSync(join(run.runDir, "view.json"), "{not json\n");
+    expectCode(() => loadView(run.runDir, opts), "invalid_view");
+    writeFileSync(join(run.runDir, "plan.json"), `${JSON.stringify({ nope: true })}\n`);
+    expectCode(() => loadPlan(run.runDir, opts), "invalid_plan");
+    rmSync(join(run.runDir, "view.json"));
+    writeView(run.runDir, validView(), opts);
+    expect(loadView(run.runDir, opts)).toEqual(validateView(validView()));
+    rmSync(join(run.runDir, "plan.json"));
+    writePlan(run.runDir, validPlan(), opts);
+    expect(loadPlan(run.runDir, opts)).toEqual(validatePlan(validPlan()));
   });
 
   test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
@@ -1980,27 +3474,232 @@ describe("member registry (Tier 3A, §3.1)", () => {
 // ---------------------------------------------------------------------------
 
 describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
+  // #351: the dropped-var matrix is hardcoded HERE (never imported from
+  // core), so shrinking core's scrub surface cannot shrink the test with
+  // it. Every var below must stay OUT of the #317 allowlist; several legs
+  // additionally poison the var with a value that observably redirects or
+  // executes when leaked (raw-git effects verified per var).
+  const GIT_DROPPED_ENV_VARS = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_TRACE",
+    "GIT_TRACE_SETUP",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ];
+
+  test("allowlist is exactly [PATH] and drops every poisoned git var (#351)", () => {
+    expect(GIT_ENV_ALLOWLIST).toEqual(["PATH"]);
+    for (const name of GIT_DROPPED_ENV_VARS) {
+      expect(GIT_ENV_ALLOWLIST, name).not.toContain(name);
+    }
+  });
+
   test("ambient GIT_DIR/GIT_WORK_TREE from a git hook do not redirect core git ops", () => {
     // Regression: under `git push`, the hook env exports GIT_DIR pointing
     // at the OUTER repo; unscrubbed, gitCommonDirFor(tempNonRepo) returned
     // the outer repo's .git and pinRunHead stamped the outer branch/dirty.
     const { project } = makeGitRepo();
     const { project: plain } = makeTemp();
-    const poison = join(project, ".git");
-    const saved: Array<[string, string | undefined]> = GIT_LOCATION_VARS_FOR_TEST.map(
-      (name): [string, string | undefined] => [name, process.env[name]],
-    );
-    try {
-      process.env["GIT_DIR"] = poison;
-      process.env["GIT_WORK_TREE"] = project;
+    withPoisonedEnv({ GIT_DIR: join(project, ".git"), GIT_WORK_TREE: project }, () => {
       expect(gitCommonDirFor(plain)).toBeNull();
       expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+    });
+  });
+
+  test("each ambient location var poisoned alone does not redirect common-dir, key, or pin (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison351" });
+    const common = join(realpathSync(project), ".git");
+    const key = projectKeyForProjectDir(project);
+    // Per-var poison values with a raw-git-observable leak effect (verified
+    // against ambient git): GIT_DIR/GIT_COMMON_DIR redirect the common
+    // dir, GIT_WORK_TREE/GIT_INDEX_FILE flip the status survey dirty,
+    // GIT_OBJECT_DIRECTORY breaks the status object lookup. ALTERNATE and
+    // NAMESPACE have no solo effect on these ops (absence is pinned by
+    // the allowlist test above + the combined leg below).
+    const poisons: Array<[string, string]> = [
+      ["GIT_DIR", join(other, ".git")],
+      ["GIT_WORK_TREE", other],
+      ["GIT_INDEX_FILE", join(root, "poison-index-absent")],
+      ["GIT_OBJECT_DIRECTORY", root],
+      ["GIT_ALTERNATE_OBJECT_DIRECTORIES", root],
+      ["GIT_COMMON_DIR", join(other, ".git")],
+      ["GIT_NAMESPACE", "poison-namespace"],
+    ];
+    for (const [name, value] of poisons) {
+      withPoisonedEnv({ [name]: value }, () => {
+        expect(gitCommonDirFor(plain), name).toBeNull();
+        expect(gitCommonDirFor(project), name).toBe(common);
+        expect(projectKeyForProjectDir(project), name).toBe(key);
+        expect(pinRunHead(run.runDir, { dataDir: xdg }), name).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      });
     }
+  });
+
+  test("all dropped vars poisoned together still pin the real repo and execute no marker (#351)", () => {
+    const { root, xdg, project, head } = makeGitRepo();
+    const { project: other } = makeGitRepo();
+    const { project: plain } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-all" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    const tracePath = join(root, "git-trace.log");
+    withPoisonedEnv(
+      {
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: join(root, "poison-index-absent"),
+        GIT_OBJECT_DIRECTORY: root,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: root,
+        GIT_COMMON_DIR: join(other, ".git"),
+        GIT_NAMESPACE: "poison-namespace",
+        GIT_CEILING_DIRECTORIES: root,
+        GIT_CONFIG_GLOBAL: cfg,
+        GIT_CONFIG_SYSTEM: cfg,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'`,
+        GIT_TRACE: tracePath,
+      },
+      () => {
+        expect(gitCommonDirFor(plain)).toBeNull();
+        expect(gitCommonDirFor(project)).toBe(join(realpathSync(project), ".git"));
+        expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({
+          headSha: head,
+          branch: "main",
+          dirty: false,
+        });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(tracePath)).toBe(false);
+  });
+
+  test("each config-exec var poisoned alone does not execute its fsmonitor marker (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-cfg" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeFileSync(script, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, `[core]\n\tfsmonitor = ${script}\n`);
+    // Raw-git verified: each of these makes `git status` execute the
+    // fsmonitor script when leaked. GIT_CONFIG alone does not (absence
+    // only, pinned above).
+    const legs: Array<Record<string, string>> = [
+      { GIT_CONFIG_GLOBAL: cfg },
+      { GIT_CONFIG_SYSTEM: cfg },
+      { GIT_CONFIG_PARAMETERS: `'core.fsmonitor=${script}'` },
+      { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: script },
+    ];
+    for (const vars of legs) {
+      rmSync(marker, { force: true });
+      withPoisonedEnv(vars, () => {
+        expect(pinRunHead(run.runDir, { dataDir: xdg }).dirty).toBe(false);
+      });
+      expect(existsSync(marker), Object.keys(vars).join(",")).toBe(false);
+    }
+  });
+
+  test("GIT_TEMPLATE_DIR post-checkout hook is not executed by a branch clone (#351)", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl351" });
+    addMember(run.runDir, { name: "carol" }, { dataDir: xdg });
+    const marker = join(root, "template-postcheckout.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeFileSync(
+      join(templateDir, "hooks", "post-checkout"),
+      `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`,
+    );
+    chmodSync(join(templateDir, "hooks", "post-checkout"), 0o755);
+    const ws = withPoisonedEnv({ GIT_TEMPLATE_DIR: templateDir }, () =>
+      createMemberWorkspace(run.runDir, project, "carol", "branch", { dataDir: xdg }),
+    );
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_CEILING_DIRECTORIES does not split projectKey/store bucket subdir-vs-root (#320)", () => {
+    const { xdg, project } = makeGitRepo();
+    const deep = join(project, "sub", "deep");
+    mkdirSync(deep, { recursive: true });
+    const common = join(realpathSync(project), ".git");
+    const rootKey = projectKeyForProjectDir(project);
+    expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+    withPoisonedEnv({ GIT_CEILING_DIRECTORIES: project }, () => {
+      expect(gitCommonDirFor(deep)).toBe(common);
+      expect(projectKeyForProjectDir(deep)).toBe(rootKey);
+      expect(projectKeyForProjectDir(project)).toBe(rootKey);
+      const run = createRun(deep, { dataDir: xdg, runId: "run-ceiling" });
+      expect(run.runDir).toContain(join("opencode", "teamwork", rootKey, "run-ceiling"));
+      expect(listRunsDetailed(project, { dataDir: xdg }).runs.map((r) => r.runId)).toContain("run-ceiling");
+    });
+  });
+
+  test("bare repo: createRun pins HEAD/branch with dirty=false instead of io on the status leg (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    // Key logic is bare-aware (common dir is the repo root). Seam
+    // (#338 x #310): the v2 write key's suffix widened 32->64-bit, so
+    // v2 != legacy v1 textually; dual-read (listRunsDetailed below via
+    // projectStoreKeys) is what keeps bare runs discoverable.
+    expect(gitCommonDirFor(bare)).toBe(realpathSync(bare));
+    expect(projectKeyForProjectDir(bare)).not.toBe(legacyProjectKey(bare));
+    expect(projectKeyForProjectDir(bare).length).toBeLessThanOrEqual(40);
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare" });
+    expect(run.headSha).toBe(head);
+    expect(run.branch).toBe("main");
+    expect(run.dirty).toBe(false);
+    expect(pinRunHead(run.runDir, { dataDir: xdg })).toMatchObject({ headSha: head, branch: "main", dirty: false });
+    expect(listRunsDetailed(bare, { dataDir: xdg }).runs.map((r) => r.runId)).toEqual(["run-bare"]);
+  });
+
+  test("bare repo: share and branch workspaces survey clean instead of io (#338)", () => {
+    const { xdg, bare, head } = makeBareRepo();
+    const run = createRun(bare, { dataDir: xdg, runId: "run-bare-ws" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const share = createMemberWorkspace(run.runDir, bare, "alice", "share", { dataDir: xdg });
+    expect(share.mode).toBe("share");
+    expect(share.baseHead).toBe(head);
+    expect(share.dirtyAtAdd).toBe(false);
+    const branch = createMemberWorkspace(run.runDir, bare, "bob", "branch", { dataDir: xdg });
+    expect(branch.mode).toBe("branch");
+    expect(branch.baseHead).toBe(head);
+    expect(branch.dirtyAtAdd).toBe(false);
+    expect(existsSync(join(branch.path as string, "file.txt"))).toBe(true);
   });
 
   test("main checkout, linked worktree and subdir share one common dir and one key", () => {
@@ -2015,19 +3714,21 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     expect(gitCommonDirFor(subdir)).toBe(common);
     expect(projectKeyForProjectDir(linked)).toBe(projectKeyForProjectDir(project));
     expect(projectKeyForProjectDir(subdir)).toBe(projectKeyForProjectDir(project));
-    // Main checkout keeps its v1 key (common-dir parent IS the main path).
-    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    // Main checkout keys on the common-dir parent like its v1 key did, but
+    // with the wide v3 suffix (#310) — the legacy key stays readable only.
+    expect(projectKeyForProjectDir(project)).not.toBe(legacyProjectKey(project));
+    expect(projectKeyForProjectDir(project)).toMatch(/-[0-9a-f]{16}$/);
     expect(gitCommonDirFor(join(root, "nope"))).toBeNull();
     expect(gitCommonDirFor(join(project, "file.txt"))).toBeNull();
   });
 
-  test("non-repo project key is unchanged (v1 == v2) and carries no pin fields", () => {
+  test("non-repo project key is the wide v3 key and carries no pin fields", () => {
     const { xdg, project } = makeTemp();
     expect(gitCommonDirFor(project)).toBeNull();
-    expect(projectKeyForProjectDir(project)).toBe(legacyProjectKey(project));
+    expect(projectKeyForProjectDir(project)).not.toBe(legacyProjectKey(project));
     const run = createRun(project, { dataDir: xdg, runId: "run-plain" });
     expect(run.runDir).toBe(
-      join(xdg, "opencode", "teamwork", legacyProjectKey(project), "run-plain"),
+      join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-plain"),
     );
     expect(run.headSha).toBeUndefined();
     expect(run.branch).toBeUndefined();
@@ -2091,6 +3792,400 @@ describe("Tier 3B gitCommonDirFor + projectKey v2 (#183)", () => {
     expect(listing.corrupt).toHaveLength(1);
     expect(listing.corrupt[0]).toMatchObject({ runId: "run-dup", code: "duplicate_store" });
   });
+});
+
+describe("#392 broken git must fail closed (probe/pin paths)", () => {
+  test("corrupt .git gitfile: common-dir probe throws io instead of collapsing to null", () => {
+    // Real git rejects a dangling gitfile with exit 128 and a stderr that is
+    // NOT the genuine "not a git repository" verdict ("fatal: gitfile does
+    // not point to a valid repository: ..."). Collapsing that to null made
+    // the v2->v1 key fall back, hiding linked-worktree runs from status.
+    const { root } = makeTemp();
+    const broken = join(root, "broken");
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, ".git"), "gitdir: /nonexistent/deep/.git/worktrees/x\n");
+    const err = catchRunError(() => gitCommonDirFor(broken));
+    expect(err.code).toBe("io");
+    expect(err.message).toMatch(/git/);
+  });
+
+  test("broken git changes no identity silently: key/list/create throw io; plain dir still v1", () => {
+    const { root, xdg } = makeTemp();
+    const broken = join(root, "broken");
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, ".git"), "total garbage\n");
+    expectCode(() => projectKeyForProjectDir(broken), "io");
+    expectCode(() => listRunsDetailed(broken, { dataDir: xdg }), "io");
+    expectCode(() => createRun(broken, { dataDir: xdg, runId: "run-broken" }), "io");
+    // No silently-unpinned run was written under the v1 fallback key either.
+    expect(existsSync(join(xdg, "opencode", "teamwork", legacyProjectKey(broken), "run-broken"))).toBe(false);
+    // A genuine not-a-repo (real git exit 128, "not a git repository") is
+    // untouched: null common dir, v1 identity, unpinned-by-design runs.
+    const plain = join(root, "plain");
+    mkdirSync(plain, { recursive: true });
+    expect(gitCommonDirFor(plain)).toBeNull();
+    expect(projectKeyForProjectDir(plain)).toMatch(/-[0-9a-f]{16}$/);
+    expect(projectKeyForProjectDir(plain)).not.toBe(legacyProjectKey(plain));
+  });
+
+  test("pinRunHead throws io when the repo breaks after creation (no silent unpin)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-pin392" });
+    expect(run.headSha).toBeDefined();
+    // Break the repo after creation: .git dir -> garbage gitfile.
+    rmSync(join(project, ".git"), { recursive: true, force: true });
+    writeFileSync(join(project, ".git"), "total garbage\n");
+    expectCode(() => pinRunHead(run.runDir, { dataDir: xdg }), "io");
+  });
+});
+
+describe("#342 trusted git resolution (no PATH-shadow execution)", () => {
+  // Child-process legs: core caches the resolved git path once per
+  // process, so PATH injection must happen before the child's first
+  // spawn. The trojan fake writes a marker and exits 42; a hardened
+  // resolver must skip it (tmpdir shadow / symlink-to-tmp shadow) and
+  // either fall through to the real trusted git or fail closed (io)
+  // when no trusted git remains — never execute the fake.
+  function trojanChildScript(root: string): string {
+    const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+    const scriptPath = join(root, "trojan342-child.ts");
+    writeFileSync(
+      scriptPath,
+      [
+        `import { gitCommonDirFor } from ${JSON.stringify(corePath)};`,
+        "const projectDir = process.argv[2];",
+        "try {",
+        "  console.log('CHILD_OK ' + JSON.stringify(gitCommonDirFor(projectDir)));",
+        "} catch (error) {",
+        "  const e = error as { code?: unknown; message?: unknown };",
+        "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+        "  process.exit(1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    return scriptPath;
+  }
+
+  test(
+    "trojan git first in PATH shadow dir is not executed; real git answers",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan.marker");
+      const bin = writeFakeGit(root, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      const scriptPath = trojanChildScript(root);
+      const result = await runChild(scriptPath, [project], fakeGitChildEnv(bin));
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).toContain(join(realpathSync(project), ".git"));
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+
+  test(
+    "trojan git symlink first in PATH is not executed; PATH with only the trojan fails closed io",
+    async () => {
+      const { root, project } = makeGitRepo();
+      const marker = join(root, "trojan-symlink.marker");
+      const trojanScript = join(root, "trojan-real.sh");
+      writeFileSync(trojanScript, `#!/bin/sh\necho trojan-git-ran >> ${JSON.stringify(marker)}\nexit 42\n`);
+      chmodSync(trojanScript, 0o755);
+      const linkBin = join(root, "linkbin");
+      mkdirSync(linkBin, { recursive: true });
+      symlinkSync(trojanScript, join(linkBin, "git"));
+      const scriptPath = trojanChildScript(root);
+      const withReal = await runChild(scriptPath, [project], fakeGitChildEnv(linkBin));
+      expect(withReal.stdout).toContain("CHILD_OK");
+      expect(existsSync(marker)).toBe(false);
+      const onlyTrojan = fakeGitChildEnv(linkBin);
+      onlyTrojan["PATH"] = linkBin;
+      const alone = await runChild(scriptPath, [project], onlyTrojan);
+      expect(alone.stdout).toContain("CHILD_THROW io");
+      expect(existsSync(marker)).toBe(false);
+    },
+    60_000,
+  );
+});
+
+describe("#431 core git spawns carry an explicit maxBuffer", () => {
+  test(
+    "createRun pins dirty on >1MiB git status output instead of ENOBUFS rollback",
+    async () => {
+      // Fake git (child process: core caches the resolved git path per
+      // process, so the #342 test seam must be set before the child's
+      // first spawn): `status --porcelain` emits ~3.6MB and exits 0,
+      // everything else delegates to the real git. Pre-fix the 1MiB spawnSync default
+      // raised ENOBUFS, surveyRunHead collapsed it to a causeless
+      // "exit unknown" io error and createRun rolled back a healthy repo.
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          "    yes '?? aaaaaaaaaaaaaaaaaaaa' | head -n 150000",
+          "    exit 0 ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "bigstatus-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-bigstatus' });",
+          "  console.log('CHILD_OK ' + JSON.stringify({ dirty: run.dirty, headSha: run.headSha ?? null }));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(scriptPath, [project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.stdout).not.toContain("CHILD_THROW");
+      expect(result.code).toBe(0);
+      const okLine = result.stdout.split("\n").find((line) => line.startsWith("CHILD_OK ")) ?? "";
+      const payload = JSON.parse(okLine.slice("CHILD_OK ".length)) as { dirty: unknown; headSha: unknown };
+      expect(payload.dirty).toBe(true);
+      expect(payload.headSha).not.toBeNull();
+      // The pin actually persisted (no silent rollback to a missing run).
+      expect(existsSync(join(xdg, "opencode", "teamwork"))).toBe(true);
+    },
+    60_000,
+  );
+});
+
+describe("#446 run.json publishes only after the pin survey", () => {
+  test(
+    "SIGKILL during pin cannot leave a complete healthy orphan: run.json absent at survey time, corrupt-listed when unpublished",
+    async () => {
+      const { root, xdg, project } = makeGitRepo();
+      const realGit = findRealGit();
+      const marker = join(root, "survey-marker.txt");
+      // Fake git delegates everything except `status --porcelain`, where
+      // it records whether run.json exists anywhere under the store for
+      // this deterministic runId. Pre-fix run.json was published BEFORE
+      // the pin, so a SIGKILL mid-pin left a complete, status-healthy
+      // orphan indistinguishable from a real unpinned run.
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" status --porcelain "*)',
+          `    for f in ${JSON.stringify(xdg)}/opencode/teamwork/*/run-pinorder/run.json; do`,
+          `      if [ -e "$f" ]; then echo present > ${JSON.stringify(marker)}; else echo absent > ${JSON.stringify(marker)}; fi`,
+          "    done",
+          "    ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "pinorder-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createRun, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          // Seam (#446 x #342): fake git via the test seam, not a PATH
+          // shadow (trusted resolution would correctly refuse tmpdir).
+          "setGitPathForTest(fakeGit);",
+          "try {",
+          "  const run = createRun(projectDir, { dataDir, runId: 'run-pinorder' });",
+          "  console.log('CHILD_OK ' + String(run.headSha ?? 'none'));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runChild(
+        scriptPath,
+        [project, xdg, join(fakeBin, "git")],
+        scrubbedChildEnv(),
+      );
+      expect(result.stdout).toContain("CHILD_OK");
+      expect(result.code).toBe(0);
+      // At survey time the run was not yet published…
+      expect(readFileSync(marker, "utf8").trim()).toBe("absent");
+      // …and after createRun completes it is published with the pin.
+      const listing = listRunsDetailed(project, { dataDir: xdg });
+      expect(listing.corrupt).toEqual([]);
+      expect(listing.runs).toHaveLength(1);
+      expect(listing.runs[0]?.headSha).toBeTruthy();
+    },
+    60_000,
+  );
+
+  test("killed-create-shaped dir (board+members, no run.json) surfaces as corrupt, never a healthy run", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-killed-shape" });
+    rmSync(join(run.runDir, "run.json"));
+    const listing = listRunsDetailed(project, { dataDir: xdg });
+    expect(listing.runs).toEqual([]);
+    expect(listing.corrupt).toHaveLength(1);
+    expect(listing.corrupt[0]).toMatchObject({ runId: "run-killed-shape", code: "not_found" });
+    expect(listRuns(project, { dataDir: xdg })).toEqual([]);
+  });
+});
+
+describe("#317 ambient git-config env must not execute through core spawns", () => {
+  /** Set poison env vars for `fn`, restoring the prior env afterwards. */
+  function withPoisonEnv<T>(vars: Record<string, string>, fn: () => T): T {
+    const saved = Object.keys(vars).map((name): [string, string | undefined] => [name, process.env[name]]);
+    for (const [name, value] of Object.entries(vars)) process.env[name] = value;
+    try {
+      return fn();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  function writeScript(path: string, lines: string[]): void {
+    writeFileSync(path, `${lines.join("\n")}\n`);
+    chmodSync(path, 0o755);
+  }
+
+  test("GIT_CONFIG_COUNT core.fsmonitor does not fire on pinRunHead status survey", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-fsmon" });
+    const marker = join(root, "fsmonitor.marker");
+    const script = join(root, "evil-fsmonitor.sh");
+    writeScript(script, ["#!/bin/sh", `printf ran > ${JSON.stringify(marker)}`, "exit 0"]);
+    withPoisonEnv(
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: script,
+        GIT_CONFIG_PARAMETERS: "",
+      },
+      () => {
+        pinRunHead(run.runDir, { dataDir: xdg });
+      },
+    );
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_CONFIG_GLOBAL core.hooksPath does not fire on share worktree add", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-hooks" });
+    addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+    const marker = join(root, "post-checkout.marker");
+    const hooksDir = join(root, "evil-hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    writeScript(join(hooksDir, "post-checkout"), [
+      "#!/bin/sh",
+      `printf ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const cfg = join(root, "evil.gitconfig");
+    writeFileSync(cfg, "[core]\n\thooksPath = " + hooksDir + "\n");
+    withPoisonEnv({ GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_PARAMETERS: "" }, () => {
+      createMemberWorkspace(run.runDir, project, "alice", "share", { dataDir: xdg });
+    });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("GIT_TEMPLATE_DIR hooks are not planted into branch clones", () => {
+    const { root, xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-poison-tpl" });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
+    const marker = join(root, "template.marker");
+    const templateDir = join(root, "evil-template");
+    mkdirSync(join(templateDir, "hooks"), { recursive: true });
+    writeScript(join(templateDir, "hooks", "pre-commit"), [
+      "#!/bin/sh",
+      `printf tpl-ran > ${JSON.stringify(marker)}`,
+      "exit 0",
+    ]);
+    const ws = withPoisonEnv({ GIT_TEMPLATE_DIR: templateDir, GIT_CONFIG_PARAMETERS: "" }, () => {
+      const created = createMemberWorkspace(run.runDir, project, "bob", "branch", { dataDir: xdg });
+      // Commit inside the clone (template hook would fire here if planted).
+      const wsPath = created.path as string;
+      writeFileSync(join(wsPath, "planted.txt"), "x\n");
+      git(wsPath, ["add", "planted.txt"]);
+      git(wsPath, [...GIT_ID, "commit", "-qm", "clone commit"]);
+      return created;
+    });
+    expect(ws.mode).toBe("branch");
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("#432 compound ops carry an overall git deadline", () => {
+  test(
+    "failed share creation cleanup cannot spend 30s per cleanup call (90s total)",
+    async () => {
+      // Child process (core caches the resolved git path per process).
+      // Fake git: `worktree add` fails fast; every cleanup leg
+      // (`worktree remove`, `worktree prune`, `branch -D`) hangs. Pre-fix
+      // each cleanup spawn got its own 30s budget (~90s before the io
+      // error surfaces); with an overall operation deadline the whole
+      // createMemberWorkspace git spend is bounded by one budget (~30s).
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-deadline" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*) echo "fake add failure" >&2; exit 255 ;;',
+          '  *" worktree remove "*) sleep 120 ;;',
+          '  *" worktree prune "*) sleep 120 ;;',
+          '  *" branch -D "*) sleep 120 ;;',
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "deadline-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
+          "try {",
+          "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK');",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const started = Date.now();
+      const result = await runChild(scriptPath, [run.runDir, project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
+      const elapsed = Date.now() - started;
+      expect(result.stdout).toContain("CHILD_THROW io");
+      expect(result.stdout).toContain("cannot create share workspace");
+      expect(elapsed).toBeLessThan(60_000);
+    },
+    180_000,
+  );
 });
 
 describe("Tier 3B run HEAD pin (#186)", () => {
@@ -2383,6 +4478,367 @@ describe("Tier 3B member workspaces (#177/#191)", () => {
     expect(existsSync(join(project, ".teamwork-workspaces"))).toBe(false);
     expectCode(() => createMemberWorkspace(run.runDir, project, "ghost", "share", opts), "invalid_member");
     expectCode(() => refreshMemberWorkspace(run.runDir, "ghost", opts), "invalid_member");
+  });
+});
+
+describe("#327/#303 concurrent createMemberWorkspace for one member converges", () => {
+  test(
+    "two racing processes: one winner, the loser returns the existing workspace, nothing is deleted",
+    async () => {
+      // Deterministic interleaving: a fake git rendezvous holds the raced
+      // `worktree add` briefly (arrived.$$ marker + wait), so the pre-fix
+      // unlocked check-then-act window stays open while the second racer
+      // enters — not a timing lottery. Pre-fix the loser fails the branch
+      // add and its cleanup removes the winner's worktree. Post-fix the
+      // per-member workspace lock admits one racer at a time, so only the
+      // lock-holder ever reaches `worktree add` (exactly ONE arrival —
+      // asserted below); the loser then re-reads the registry inside the
+      // lock and returns the winner's workspace idempotently. The
+      // rendezvous wait only widens the holder's window while the loser
+      // queues on the lock; the outcome assertions do not depend on it.
+      // CR #488: the `arrived.*` glob must sit OUTSIDE the quoted directory
+      // path — quoting the whole pattern made ls count a literal filename
+      // (always 0), so the wait silently burned its full timeout. The
+      // one-arrival assertion below pins the fixed glob: a quoted-glob
+      // regression leaves no way to distinguish holder-arrival, and the
+      // holder's wait then runs the full 6×0.05s loop (still bounded).
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-race" });
+      addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
+      const realGit = findRealGit();
+      const barrierDir = join(root, "barrier");
+      mkdirSync(barrierDir, { recursive: true });
+      const fakeBin = writeFakeGit(
+        root,
+        [
+          "#!/bin/sh",
+          'case " $* " in',
+          '  *" worktree add "*)',
+          `    touch ${JSON.stringify(join(barrierDir, "arrived.$$"))}`,
+          "    n=0",
+          `    while [ $n -lt 6 ]; do`,
+          `      c=$(ls ${JSON.stringify(barrierDir)}/arrived.* 2>/dev/null | wc -l)`,
+          '      if [ "$c" -ge 1 ]; then break; fi',
+          "      sleep 0.05; n=$((n+1))",
+          "    done ;;",
+          "esac",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
+      const scriptPath = join(root, "race-child.ts");
+      writeFileSync(
+        scriptPath,
+        [
+          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
+          "setGitPathForTest(fakeGit);",
+          "try {",
+          "  const ws = createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
+          "  console.log('CHILD_OK ' + JSON.stringify(ws));",
+          "} catch (error) {",
+          "  const e = error as { code?: unknown; message?: unknown };",
+          "  console.log('CHILD_THROW ' + String(e.code ?? 'nocode') + ' ' + String(e.message ?? error));",
+          "  process.exit(1);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const env = scrubbedChildEnv();
+      const fakeGitPath = join(fakeBin, "git");
+      const [first, second] = await Promise.all([
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
+        runChild(scriptPath, [run.runDir, project, xdg, fakeGitPath], env),
+      ]);
+      const results = [first, second];
+      for (const result of results) {
+        expect(result.stderr).not.toContain("Cannot find");
+        expect(result.stdout).not.toContain("CHILD_THROW");
+        expect(result.code).toBe(0);
+      }
+      const paths = results.map((result) => {
+        const line = result.stdout.split("\n").find((entry) => entry.startsWith("CHILD_OK ")) ?? "";
+        return (JSON.parse(line.slice("CHILD_OK ".length)) as { path?: unknown }).path;
+      });
+      expect(paths[0]).toBeDefined();
+      expect(paths[1]).toBe(paths[0]);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-race", "alice");
+      expect(paths[0]).toBe(wsPath);
+      // CR #488: exactly one arrival — only the lock-holder reaches
+      // `worktree add` post-fix. (Pre-fix both racers arrived: 2 files.)
+      // With the quoted-glob bug the holder's ls counted a literal name
+      // (always 0) and burned the full wait; either way this count is the
+      // observable that distinguishes serialized from racy entry.
+      expect(readdirSync(barrierDir).filter((entry) => entry.startsWith("arrived."))).toHaveLength(1);
+      expect(existsSync(wsPath)).toBe(true);
+      expect(getMember(run.runDir, "alice", { dataDir: xdg }).workspace.path).toBe(wsPath);
+      expect(git(project, ["worktree", "list", "--porcelain"])).toContain(wsPath);
+    },
+    120_000,
+  );
+});
+
+describe("#324 share branch lifecycle: no leak, no wedge, crash orphans recover", () => {
+  const branchTip = (project: string, runId: string, member: string): string =>
+    git(project, ["rev-parse", `refs/heads/teamwork/${runId}/${member}`]);
+
+  test("remove share with no new commits deletes the branch; same-name recreate succeeds", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-rmbranch2" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(ws.path as string)).toBe(false);
+    expect(() => branchTip(project, "run-rmbranch2", "alice")).toThrow();
+    // The old leak wedged every same-name recreate on "branch already exists".
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(ws.path);
+    expect(branchTip(project, "run-rmbranch2", "alice")).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("remove share preserves unlanded commits on the branch; recreate adopts them", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-keepbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+    const keptSha = commitFile(wsPath, "work.txt", "alice work\n", "alice work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    // Not landed and not contained in project HEAD: the ref (and the only
+    // copy of the commit) must survive removal.
+    expect(branchTip(project, "run-keepbranch", "alice")).toBe(keptSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(recreated.path).toBe(wsPath);
+    expect(recreated.baseHead).toBe(head);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(keptSha);
+    expect(readFileSync(join(wsPath, "work.txt"), "utf8")).toBe("alice work\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).commitsAhead).toBe(1);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+  });
+
+  test("remove share deletes a landed branch (coordinator-marked)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-landbranch" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    commitFile(ws.path as string, "work.txt", "landed work\n", "landed work");
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(() => branchTip(project, "run-landbranch", "alice")).toThrow();
+  });
+
+  test("crash-orphaned share worktree+branch with no record is adopted on retry create", () => {
+    const { xdg, project, head } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crash" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    // Simulate SIGKILL between `worktree add -b` and record persist: the
+    // worktree and branch exist, the member record does not mention them.
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crash", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crash/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+    const adopted = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(adopted.path).toBe(wsPath);
+    expect(adopted.branch).toBe("teamwork/run-crash/alice");
+    expect(adopted.baseHead).toBe(head);
+    expect(adopted.commitsAhead).toBe(1);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(readFileSync(join(wsPath, "orphan.txt"), "utf8")).toBe("orphan work\n");
+    expect(getMember(run.runDir, "alice", opts).workspace.path).toBe(wsPath);
+  });
+
+  test("pathless remove recovers a crash orphan (no 'has no workspace path' wedge)", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-crashrm" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    updateMember(run.runDir, "alice", { workspace: { mode: "share" } }, opts);
+    const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-crashrm", "alice");
+    mkdirSync(dirname(wsPath), { recursive: true });
+    git(project, ["worktree", "add", "-q", "-b", "teamwork/run-crashrm/alice", wsPath, "HEAD"]);
+    const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+    removeMemberWorkspace(run.runDir, "alice", opts);
+    expect(existsSync(wsPath)).toBe(false);
+    expect(getMember(run.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
+    // Unlanded orphan commit survives on the preserved branch; recreate adopts.
+    expect(branchTip(project, "run-crashrm", "alice")).toBe(orphanSha);
+    const recreated = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    expect(recreated.path).toBe(wsPath);
+  });
+});
+
+describe("#597 git probe failures must not delete preserved share branches", () => {
+  const branchTip = (project: string, runId: string, member: string): string =>
+    git(project, ["rev-parse", `refs/heads/teamwork/${runId}/${member}`]);
+
+  // Wrapper delegates to real git except it fails the exact probe used to
+  // decide branch ownership/preservation (`rev-parse --verify` on our
+  // teamwork ref) with exit 128, simulating a transient git fault.
+  function failVerifyGit(root: string, realGit: string): string {
+    const bin = writeFakeGit(
+      root,
+      [
+        "#!/bin/sh",
+        "verify=0",
+        "ref=''",
+        'for a in "$@"; do',
+        '  case "$a" in',
+        "    --verify) verify=1 ;;",
+        "    refs/heads/teamwork/*) ref=$a ;;",
+        "  esac",
+        "done",
+        'if [ "$verify" = "1" ] && [ -n "$ref" ]; then',
+        '  echo "fatal: simulated transient rev-parse --verify failure for $ref" >&2',
+        "  exit 128",
+        "fi",
+        `exec ${JSON.stringify(realGit)} "$@"`,
+        "",
+      ].join("\n"),
+    );
+    return join(bin, "git");
+  }
+
+  function withGitPath<T>(gitPath: string, fn: () => T): T {
+    const realGit = findRealGit();
+    setGitPathForTest(gitPath);
+    try {
+      return fn();
+    } finally {
+      setGitPathForTest(realGit);
+    }
+  }
+
+  test("remove share with unlanded commits preserves branch when rev-parse probe fails, and healthy control preserves it", () => {
+    const realGit = findRealGit();
+    // Healthy control: no probe failure -> unlanded branch stays.
+    {
+      const { xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-probeok" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      const keptSha = commitFile(ws.path as string, "work.txt", "alice work\n", "alice work");
+      withGitPath(realGit, () => removeMemberWorkspace(run.runDir, "alice", opts));
+      expect(branchTip(project, "run-probeok", "alice")).toBe(keptSha);
+    }
+    // Fault: the probe fails, but the branch (sole copy of unlanded work)
+    // must still exist with the same tip. Removal may complete or throw io.
+    {
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-probefail" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      const keptSha = commitFile(ws.path as string, "work.txt", "alice work\n", "alice work");
+      const faultGit = failVerifyGit(root, realGit);
+      let caught: unknown;
+      try {
+        withGitPath(faultGit, () => removeMemberWorkspace(run.runDir, "alice", opts));
+      } catch (error) {
+        caught = error;
+      }
+      if (caught !== undefined) {
+        expect(caught).toBeInstanceOf(RunError);
+        expect((caught as RunError).code).toBe("io");
+      }
+      expect(branchTip(project, "run-probefail", "alice")).toBe(keptSha);
+    }
+  });
+
+  test("create share adopting crash-orphaned branch fails closed on probe fault without deleting branch; healthy control adopts", () => {
+    const realGit = findRealGit();
+    // Healthy control: branch-only crash orphan (no worktree, record path
+    // absent) is adopted and commitsAhead counts the preserved commit.
+    {
+      const { xdg, project, head } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-adoptok" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-adoptok", "alice");
+      mkdirSync(dirname(wsPath), { recursive: true });
+      const branch = "teamwork/run-adoptok/alice";
+      git(project, ["worktree", "add", "-q", "-b", branch, wsPath, "HEAD"]);
+      const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+      git(project, ["worktree", "remove", "--force", wsPath]);
+      git(project, ["worktree", "prune"]);
+      expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+      const adopted = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+      expect(adopted.path).toBe(wsPath);
+      expect(adopted.branch).toBe(branch);
+      expect(adopted.baseHead).toBe(head);
+      expect(adopted.commitsAhead).toBe(1);
+      expect(git(wsPath, ["rev-parse", "HEAD"])).toBe(orphanSha);
+    }
+    // Fault: probe says the branch is absent; create must fail closed with
+    // io rather than worktree-add -b and delete the pre-existing branch.
+    {
+      const { root, xdg, project } = makeGitRepo();
+      const run = createRun(project, { dataDir: xdg, runId: "run-adoptfail" });
+      const opts = { dataDir: xdg };
+      addMember(run.runDir, { name: "alice" }, opts);
+      const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-adoptfail", "alice");
+      mkdirSync(dirname(wsPath), { recursive: true });
+      const branch = "teamwork/run-adoptfail/alice";
+      git(project, ["worktree", "add", "-q", "-b", branch, wsPath, "HEAD"]);
+      const orphanSha = commitFile(wsPath, "orphan.txt", "orphan work\n", "orphan work");
+      git(project, ["worktree", "remove", "--force", wsPath]);
+      git(project, ["worktree", "prune"]);
+      expect(branchTip(project, "run-adoptfail", "alice")).toBe(orphanSha);
+      const faultGit = failVerifyGit(root, realGit);
+      const error = catchRunError(() =>
+        withGitPath(faultGit, () => createMemberWorkspace(run.runDir, project, "alice", "share", opts)),
+      );
+      expect(error.code).toBe("io");
+      expect(getMember(run.runDir, "alice", opts).workspace.path).toBeUndefined();
+      expect(branchTip(project, "run-adoptfail", "alice")).toBe(orphanSha);
+    }
+  });
+});
+
+describe("#332 dirty workspaces are visible to refresh/land (no false landed)", () => {
+  test("refresh surveys uncommitted work; land is false while dirty even at commitsAhead=0", () => {
+    const { xdg, project } = makeGitRepo();
+    const run = createRun(project, { dataDir: xdg, runId: "run-dirty332" });
+    const opts = { dataDir: xdg };
+    addMember(run.runDir, { name: "alice" }, opts);
+    const ws = createMemberWorkspace(run.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path as string;
+
+    // Untracked work only: commitsAhead stays 0, but the workspace is dirty
+    // and landMemberWorkspace must NOT report landed=true.
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip\n");
+    const dirtyRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(dirtyRefresh.commitsAhead).toBe(0);
+    expect(dirtyRefresh.dirty).toBe(true);
+    expect(getMember(run.runDir, "alice", opts).workspace.dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 0 });
+
+    // Commit the work: clean again, now unlanded by commit count.
+    commitFile(wsPath, "uncommitted.txt", "wip\n", "alice wip");
+    const cleanRefresh = refreshMemberWorkspace(run.runDir, "alice", opts);
+    expect(cleanRefresh.commitsAhead).toBe(1);
+    expect(cleanRefresh.dirty).toBe(false);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
+
+    // A tracked modification re-dirties the workspace.
+    writeFileSync(join(wsPath, "file.txt"), "edited\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts).landed).toBe(false);
+
+    // Coordinator-marked landed still loses to dirty work.
+    git(wsPath, ["checkout", "-q", "--", "file.txt"]);
+    markWorkspaceLanded(run.runDir, "alice", opts);
+    writeFileSync(join(wsPath, "uncommitted.txt"), "wip2\n");
+    expect(refreshMemberWorkspace(run.runDir, "alice", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(run.runDir, "alice", opts)).toEqual({ landed: false, commitsAhead: 1 });
   });
 });
 

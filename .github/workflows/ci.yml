@@ -1,5 +1,9 @@
 name: CI
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
   pull_request:
@@ -11,6 +15,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,7 +44,7 @@ jobs:
           // else. In particular agents/README.md must NOT ship (it would
           // register a bogus README agent); tests/, .scratch/ and
           // docs/NOTES.md must not ship either.
-          const expected = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.js", "dist/core/index.js", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].sort();
+          const expected = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.d.ts", "dist/cli/index.js", "dist/core/index.d.ts", "dist/core/index.js", "dist/plugin/index.d.ts", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].sort();
           const missing = expected.filter((n) => !paths.includes(n));
           const extra = paths.filter((n) => !expected.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));

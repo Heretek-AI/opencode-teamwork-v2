@@ -17,18 +17,43 @@ with exploit details.
 - **Fail-closed tool inputs.** Every `teamwork_*` tool validates its input
   (strict keys, runId shape, §8 artifact shapes) and returns `ERROR: …`
   content on violation instead of throwing into the host.
-- **Agent gating.** `view_write` requires exact `narrator`/`coordinator`
-  agent identity and `plan_write` exact `coordinator` (unknown agents
-  denied, #113). `board_post` binds exact standing-role sessions
-  (coordinator/narrator/monitor/verifier) to their own member name;
-  worker/unknown agents post under a declared member name — authorship
-  hygiene, not authentication (`board.jsonl` is FS-writable by the same
-  UID). The `permission.evaluate` hook
-  denies `shell` for narrator/monitor **best-effort**: host deny-mutation
-  on live OpenCode v2.6.6 is unverified (documented in `docs/NOTES.md`
-  audit F1) — do not rely on it as a security boundary.
-- **No shell interpolation.** The only subprocess use is `execFileSync`
-  with argv arrays (CLI version probes).
+- **Agent gating.** `view_write` accepts exact `narrator`/`coordinator`
+  agent identity plus `narrator-<digits>` fan-out shards (e.g. `narrator-1`;
+  non-digit lookalikes like `narrator-x` denied, #384) and `plan_write`
+  requires exact `coordinator` (unknown agents denied, #113). `board_post` refuses unknown/empty/non-string agent
+  identities outright (#168), and a `narrator` identity never posts
+  (files-only). Exact standing roles are bound to their own member
+  name — coordinator exact-only, verifier/monitor also as a
+  `<role>-<digits>` fan-out shard — and a standing-role author name in
+  `from` (exact or `<role>-<digits>` shard, after stripping ALL leading
+  `@` prefixes) may only be used by a same-role caller: exact coordinator
+  for coordinator, a same-role verifier/monitor role or shard for
+  verifier/monitor, and narrator/narrator-N authors are always refused
+  (#373/#609/#605; worker/general refused even on unbound records).
+  Other named identities (`worker`,
+  member names/shards) post under a declared member name. Authorship
+  hygiene, not authentication (`board.jsonl` is FS-writable by the
+  same UID). The `permission.evaluate` hook
+  denies `shell` for narrator/monitor: split-proven on live OpenCode
+  v2.6.6 (2026-12-22 Tier B1 probe, `docs/GROUND_TRUTH.md` §9) — the
+  `permission.evaluate` deny mutation is **enforced** on the surfaces it
+  fires on (shell/subagent/`ctx.permission.assert`), while the
+  `tool.execute.before` deny mutation does **not** block plain
+  custom-tool execution, so custom-tool gates still rest on frontmatter
+  plus the deterministic tool-body checks above — do not rely on the
+  `tool.execute.before` hook alone as a security boundary.
+- **No shell interpolation.** The complete subprocess inventory is five
+  argv-array sites with no shell (no `shell:true`, never a shell string):
+  the core account-home fallback (`src/core/index.ts:560`, `spawnSync`
+  for absolute `getent passwd`, `shell:false`, minimal fixed environment,
+  timeout/buffer caps) and core git operations (`src/core/index.ts:871`,
+  `spawnSync`, `shell:false`, scrubbed environment, timeout/buffer caps);
+  the CLI probe supervisor script (`src/cli/index.ts:613`, `spawn` inside
+  `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
+  `spawnSync` (`src/cli/index.ts:660`, `shell:false`, timeout/buffer
+  caps); and the direct CLI version-probe fallback
+  (`src/cli/index.ts:739`, `spawnSync`, timeout/buffer caps). There is no
+  `execFileSync` use in `src/`.
 
 ## Non-goals
 

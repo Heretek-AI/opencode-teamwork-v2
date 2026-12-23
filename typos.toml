@@ -24,6 +24,10 @@ skylos = "skylos"
 deptry = "deptry"
 lefthook = "lefthook"
 xdescribe = "xdescribe"
+ba = "ba"
 opencode = "opencode"
 sarif = "sarif"
 SARIF = "SARIF"
+
+[default.extend-identifiers]
+finalFroms = "finalFroms"

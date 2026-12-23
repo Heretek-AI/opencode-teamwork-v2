@@ -5,11 +5,11 @@ Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room
 [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0);
 post-release fixes #112/#113/#114 landed via PRs #117/#118/#121).
 
-One Teamwork run mirrors the `agy` 1.6.1 native-swarm topology
+One Teamwork run mirrors the `agy` 1.6.3 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
 **workers** via a shared board (`@name` doorbell semantics, `#seq`
-references), and workers report back with
-`@coordinator [done] brief=#<N> …`. Standing roles: **narrator** (writes
+references), and workers report back with a structured `teamwork_board_post` (`kind:"done"`)
+whose text starts `[done] brief=#<N> <summary>`. Standing roles: **narrator** (writes
 `view.json` only), **monitor** (stall detection), **verifier**
 (tests/regressions only, never edits product files).
 
@@ -17,17 +17,19 @@ references), and workers report back with
 > `teamwork_board_wait` **blocks** (≤55s per call; the agent re-calls on
 > `timeout`) and a `@name` post wakes a member parked inside it — wake is
 > delivery for parked members. But `board_post` alone never resumes a
-> **stopped/ended** session: re-waking a leaf means spawning a **fresh**
-> worker session under a fresh name (`teamwork_swarm_add` rejects bound
-> members — its resume path covers only never-bound members) whose
-> first `teamwork_board_wait` returns the brief. `@name`
+> **stopped/ended** session: re-waking a leaf means prompting its bound
+> session via `teamwork_swarm_prompt` (#316, conversation kept), or —
+> when that session is gone — spawning a **fresh** worker session under a
+> fresh name (`teamwork_swarm_add` rejects bound members under a
+> different brief) whose first `teamwork_board_wait` returns the brief.
+> `@name`
 > remains a *matching rule* (`@own-name|@prefix|@all|@#channel`, own posts
 > excluded) on both the park and the `member`-filtered read paths.
 > Coordinators must verify completion on the board + on-disk artifacts,
 > never from session return text — a leaf can return cleanly having
 > posted nothing at all.
 
-Verified against **OpenCode v2.6.6** (host runtime contract in
+Verified against **OpenCode v2.6.7** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
 
 ## Layout
@@ -36,19 +38,19 @@ Verified against **OpenCode v2.6.6** (host runtime contract in
 |---|---|
 | `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; teamwork tools under namespace `teamwork` (see Tools) |
-| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `monitor` / `kill` / `tiers` |
+| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
-| `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs latest CLI; infra vs drift reporting) |
+| `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs pinned OpenCode v2.6.6 CLI; infra vs drift reporting) |
 
 ## Tools (`teamwork_*`)
 
 `ping`, `run_create`, `run_list`, `board_post`, `board_read`, `board_wait`,
 `monitor_wait` (Tier 3E-A), `view_write`, `plan_write`, `swarm_add`,
-`swarm_status`, `swarm_kill`, `swarm_model`, `swarm_models`,
+`swarm_status`, `swarm_kill`, `swarm_prompt`, `swarm_model`, `swarm_models`,
 `swarm_title`, `swarm_channel`, `workflow_run`, `workflow_status` —
-18 tools at full Tier-3 integration (17 before `monitor_wait`):
+19 tools at full Tier-3 integration (17 before `monitor_wait`):
 swarm lifecycle over the host session API (bound spawn + board brief,
 land-guarded interrupt kill, conversation-kept model switch), a blocking
 board park, a monitor park that runs deterministic stall detection, and
@@ -57,22 +59,33 @@ second budgets). All schemas are strict (`additionalProperties: false`)
 and re-validated in `execute`; failures return `ERROR: …` content
 instead of throwing into the host.
 
-Identity gates (fail-closed, #113): `view_write` exact
-`narrator`/`coordinator`, `plan_write` exact `coordinator`; standing-role
+Identity gates (fail-closed, #113): `view_write` accepts exact
+`narrator`/`coordinator` and `narrator-N` fan-out shards (digits only, e.g.
+`narrator-1`; non-digit lookalikes like `narrator-x` are denied, #384),
+`plan_write` exact `coordinator`; standing-role
 sessions (`coordinator`/`narrator`/`monitor`/`verifier`) must post to the
 board as themselves — worker sessions post under their instance member
 name; the narrator's `board_post` is denied in the tool body.
 `swarm_kill` is coordinator/parent-only behind the land guard,
 `swarm_model` refuses busy members, `swarm_title` is coordinator-only.
-A `permission.evaluate` hook denies `shell` for narrator/monitor
-(best-effort — the host deny-mutation is still unverified on the live
-host: the 2026-12-22 Tier-3E-B probe was inconclusive because the shipped
+A `permission.evaluate` hook denies `shell` for narrator/monitor.
+Split-proven on the live host (2026-12-22 Tier B1 probe, `GROUND_TRUTH.md`
+§9): the `permission.evaluate` deny mutation **is enforced** on v2.6.6 for
+the surfaces it fires on (narrator shell leg denied, worker positive
+control allowed), while the `tool.execute.before` deny mutation does
+**not** block plain custom-tool execution — those gates rest on agent
+frontmatter plus the deterministic tool-body checks above. (The earlier
+Tier-3E-B probe was inconclusive for this surface because the shipped
 narrator frontmatter means shell/board_post are never offered to the
-narrator model, so no attempt was observed; see `GROUND_TRUTH.md` §9).
+narrator model, so no attempt was observed; B1 forced the attempt.)
 
 **Completion protocol (#112):** briefs use exact member names (never a
-name that is a dash-prefix of a sibling's); workers bind reports with
-`@coordinator [done] brief=#<N>` where `#<N>` is the brief's `#seq`.
+name that is a dash-prefix of a sibling's); workers bind reports with a
+structured `teamwork_board_post` (`kind:"done"`) whose text starts
+`[done] brief=#<N> <summary>` where `#<N>` is the brief's `#seq`. Do not
+prefix `@coordinator`: the tool prepends `[done]` when absent and records
+`mentions:["coordinator"]`, so a leading `@coordinator` yields
+`[done] @coordinator [done] …` and breaks the `brief=#<N>` binding.
 `opencode-teamwork status` derives an **advisory** `incomplete=` list from
 board state (accepts legacy unbound `[done]` by sequence; unreadable
 boards report `incomplete=unknown`) — it is a hint, not verification:
@@ -81,10 +94,11 @@ the coordinator's board + artifact check is authoritative.
 Run artifacts live outside the target repo at
 `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/`
 (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`).
-Member workspaces (`inherit` = project dir, `share` = git worktree,
-`branch` = isolated clone) live inside the project at
-`.teamwork-workspaces/<runId>/<member>/` and are deleted on kill after
-landing.
+Member workspaces: `inherit` (default/readers) uses the project dir
+itself and kill deletes nothing; `share` (git worktree) and `branch`
+(isolated clone) live inside the project at
+`.teamwork-workspaces/<runId>/<member>/` and kill deletes only those,
+after landing.
 
 ## Honest limits (degraded / blocked)
 
@@ -109,7 +123,7 @@ landing.
 
 Requires bun ≥1.4.4 (declared as `engines.bun` in `package.json`; the CLI
 bin runs under its `#!/usr/bin/env bun` shebang, so a node-only install
-cannot execute it) and OpenCode v2.6.6. In your project `opencode.json`:
+cannot execute it) and OpenCode v2.6.7. In your project `opencode.json`:
 
 ```json
 { "experimental": { "todo": true, "subagent_depth": 2 } }
@@ -124,7 +138,16 @@ TARGET=/path/to/your-project
 mkdir -p "$TARGET/.opencode/plugins" "$TARGET/.opencode/agents"
 bun build src/plugin/index.ts --target bun --outfile "$TARGET/.opencode/plugins/teamwork.js"
 cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$TARGET/.opencode/agents/"
+bun install   # in this checkout: devDeps, and `prepare` builds dist/
+bun run build # refresh dist/ (the bin target) if src/ changed since install
+bun link      # put the `opencode-teamwork` bin on PATH (~/.bun/bin -> dist/cli/index.js)
 ```
+
+Verify the bin resolves before use: `which opencode-teamwork` and
+`opencode-teamwork doctor` (exit 0). This step is required: the
+coordinator agent invokes the bin bare (`opencode-teamwork
+status|monitor|kill|tiers`), and copying the plugin/agents alone does
+not install it.
 
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.
@@ -139,13 +162,13 @@ bun run src/cli/index.ts doctor
 ```
 
 Host drift: `.github/workflows/host-drift.yml` runs weekly (Mondays
-05:17 UTC) + manual dispatch only, installs the latest OpenCode CLI and
-asserts plugin load + agent catalog with no model call; infra failures
-are reported distinctly from drift.
+05:17 UTC) + manual dispatch only, installs the pinned OpenCode CLI
+v2.6.6 and asserts plugin load + agent catalog with no model call; infra
+failures are reported distinctly from drift.
 
 ## Docs
 
-- `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs fresh `agy` 1.6.1 + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
+- `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs current `agy` 1.6.3 pin + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
 
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,

@@ -41,6 +41,28 @@ permissions:
 
 jobs:
   review:
+    # Job-level gate (#276): mirrors the concurrency condition above so a
+    # non-matching issue_comment never calls the reusable workflow at
+    # all — the write token below and the OCR_LLM_TOKEN secret are only
+    # ever handed to a PR event or an explicit MEMBER/OWNER/COLLABORATOR
+    # /open-code-review command on a PR. Defence-in-depth: ocr-review.yml
+    # re-checks the same gate, but the caller must not depend on it.
+    if: >-
+      github.event_name == 'pull_request'
+      || (
+        github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && (
+          github.event.comment.author_association == 'MEMBER'
+          || github.event.comment.author_association == 'OWNER'
+          || github.event.comment.author_association == 'COLLABORATOR'
+        )
+        && (
+          startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review')
+        )
+      )
     uses: Heretek-AI/.github/.github/workflows/ocr-review.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
     secrets:
       OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_TOKEN }}

@@ -10,15 +10,17 @@ import type {
   ToolResult,
 } from "../../src/plugin/index.ts";
 import {
-  GIT_LOCATION_ENV_VARS,
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
+  MEMBER_PATTERN,
   addMember,
   appendBoardMessage,
+  bindMemberSession,
   createRun,
   getMember,
   listMembers,
+  loadRun,
   markMemberKilled,
   readBoard,
   updateMember,
@@ -31,17 +33,30 @@ const xdgDir = mkdtempSync(join(tmpdir(), "teamwork-plugin-xdg-"));
 const projectDir = mkdtempSync(join(tmpdir(), "teamwork-plugin-proj-"));
 process.env["XDG_DATA_HOME"] = xdgDir;
 
-const plugin = (await import("../../src/plugin/index.ts")).default;
+const pluginModule = await import("../../src/plugin/index.ts");
+const plugin = pluginModule.default;
+const workflowRecordCountForTest = pluginModule.workflowRecordCountForTest;
 
 /**
  * Env for test-side git spawns: strip ambient git-location vars exported
  * by a `git push` hook (GIT_DIR/GIT_WORK_TREE/...), which otherwise redirect
  * every temp-repo invocation at the outer repo regardless of `cwd`.
- * Mirrors core's GIT_LOCATION_ENV_VARS scrub in src/core/index.ts.
+ * Mirrors the location-var half of core's scrubbedGitEnv allowlist
+ * (#317) in src/core/index.ts.
  */
+const TEST_GIT_LOCATION_ENV_VARS: readonly string[] = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+];
+
 function scrubbedTestGitEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  for (const name of TEST_GIT_LOCATION_ENV_VARS) delete env[name];
   return env;
 }
 
@@ -63,6 +78,13 @@ interface Captured {
   permissionHandlers: Map<string, HookHandler>;
   beforeHandlers: HookHandler[];
   host: HostControl;
+  /**
+   * CR #488: deterministic release for the held-transform variant —
+   * fires the captured transform callback on demand. Null in every other
+   * variant. Lets watchdog tests assert "no tools registered" without
+   * racing a timer against polling.
+   */
+  fireHeldTransform: (() => void) | null;
 }
 
 /** Tier 3D1 fake host seam: recording `ctx.session`/`ctx.model` stand-ins. */
@@ -239,22 +261,52 @@ function fakeContext(options?: {
   projectDir?: string;
   withHostApi?: boolean;
   hostControl?: HostControl;
+  /**
+   * #413: when set, `tool.transform` ACCEPTS the callback but fires it
+   * deferred after this many ms — modelling the real host (v2.6.6 defers
+   * ~60ms past setup-end, src/plugin registration notes), instead of the
+   * default synchronous fire every other test uses. Tools therefore do
+   * NOT exist synchronously after setup() in this variant, exactly like
+   * production. Tests using it must poll for registration, never assume
+   * setup-end completeness.
+   */
+  deferTransformMs?: number;
+  /**
+   * CR #488: when true, the transform callback is captured but NEVER fired
+   * automatically; the test fires it via `Captured.fireHeldTransform`.
+   * Deterministic alternative to `deferTransformMs` for watchdog-ordering
+   * assertions that must not race wall-clock timers.
+   */
+  holdTransform?: boolean;
 }): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
   const permissionHandlers = new Map<string, HookHandler>();
   const beforeHandlers: HookHandler[] = [];
   const host = options?.hostControl ?? newHostControl();
+  let heldFire: (() => void) | null = null;
   const ctx: PluginContext = {
     location: { directory: options?.projectDir ?? projectDir },
+    // #647: mirror the real host ToolDomain shape: hooks register through
+    // `tool.hook("execute.before", handler)`; the host has no `tool.execute`
+    // property (that fallback shape is covered by isolated tests only).
     tool: {
-      transform: (fn) =>
-        fn({
-          namespace: (ns) => namespaces.push(ns),
-          add: (tool) => tools.push(tool),
-        }),
-      execute: {
-        before: (handler: HookHandler) => beforeHandlers.push(handler),
+      transform: (fn) => {
+        const editor = {
+          namespace: (ns: { name: string; description: string }) => namespaces.push(ns),
+          add: (tool: ToolDefinition) => tools.push(tool),
+        };
+        if (options?.holdTransform === true) {
+          heldFire = () => fn(editor);
+        } else if (options?.deferTransformMs !== undefined) {
+          setTimeout(() => fn(editor), options.deferTransformMs);
+        } else {
+          fn(editor);
+        }
+      },
+      hook: (name: string, handler: HookHandler) => {
+        if (name !== "execute.before") throw new Error(`unexpected tool hook name: ${name}`);
+        beforeHandlers.push(handler);
       },
     },
     permission: {
@@ -267,7 +319,20 @@ function fakeContext(options?: {
       ? { session: fakeSessionApi(host), model: fakeModelApi(host) }
       : {}),
   };
-  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers, host };
+  return {
+    ctx,
+    tools,
+    namespaces,
+    permissionHandlers,
+    beforeHandlers,
+    host,
+    fireHeldTransform: () => {
+      if (heldFire === null) throw new Error("no held transform to fire (holdTransform variant only)");
+      const fire = heldFire;
+      heldFire = null;
+      fire();
+    },
+  };
 }
 
 function toolByName(tools: ToolDefinition[], name: string): ToolDefinition {
@@ -305,6 +370,19 @@ function captureWarnLines(fn: () => void): string[] {
   return lines;
 }
 
+/**
+ * Poll `condition` until true or `timeoutMs` elapses (then fail loudly).
+ * Condition-based waiting for deferred host effects (#413) — never a
+ * fixed sleep hoped to be long enough.
+ */
+async function waitUntil(condition: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2));
+  }
+}
+
 function extractMessages(parsed: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>;
   if (parsed !== null && typeof parsed === "object" && Array.isArray((parsed as { messages?: unknown }).messages)) {
@@ -325,6 +403,7 @@ const EXPECTED_TOOLS = [
   "swarm_add",
   "swarm_status",
   "swarm_kill",
+  "swarm_prompt",
   "swarm_model",
   "swarm_models",
   "swarm_title",
@@ -335,18 +414,34 @@ const EXPECTED_TOOLS = [
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
-  test("default export is a plain object with id + setup, not a callable", () => {
+  test("default export is a plain object with id + setup, not a callable (#300/#294/#290)", () => {
+    // Host contract (GROUND_TRUTH §9): plain object {id, setup} ONLY.
+    // A callable default fails host validation silently at default log
+    // levels (#300) — pin the shipped shape so a callable/extra-key
+    // regression fails here instead of on the host. #294: no test seam
+    // on the shipped object. #290: the host schema accepts no `version`
+    // field (plugin list shows "local"), so none is shipped.
     expect(typeof plugin).toBe("object");
+    expect(plugin).not.toBeNull();
     expect(plugin.id).toBe("opencode-teamwork");
     expect(typeof plugin.setup).toBe("function");
+    expect(Object.keys(plugin).sort()).toEqual(["id", "setup"]);
+    expect("version" in plugin).toBe(false);
+    expect("__workflowRecordCount" in plugin).toBe(false);
   });
 
-  test("setup registers the teamwork namespace and all 18 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 19 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
     expect(namespaces).toEqual([{ name: "teamwork", description: expect.any(String) }]);
-    expect(tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
+    // #416: the host-visible contract is the tool INVENTORY as a set (names +
+    // namespace/codemode below), not registration order — a legitimate
+    // reorder in registerTools must not false-red here, while a dropped/
+    // renamed/duplicated tool still fails (size + set equality).
+    const registeredNames = tools.map((tool) => tool.name);
+    expect(new Set(registeredNames).size).toBe(registeredNames.length);
+    expect(new Set(registeredNames)).toEqual(new Set(EXPECTED_TOOLS));
     for (const tool of tools) {
       expect(tool.options).toEqual({ namespace: "teamwork", codemode: false });
       expect(tool.input.type).toBe("object");
@@ -383,6 +478,17 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(plain.content).toEqual([{ type: "text", text: "pong" }]);
     const echoed = await execute({ message: "hi" });
     expect(echoed.content).toEqual([{ type: "text", text: "pong:hi" }]);
+  });
+
+  test("#402 ping message is capped in schema and runtime; oversized echoes are refused, not amplified", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const ping = toolByName(tools, "ping");
+    expect(ping.input.properties["message"]?.maxLength).toBe(1024);
+    const atCap = await ping.execute({ message: "x".repeat(1024) });
+    expect(atCap.content[0]?.text).toHaveLength(1029);
+    expectError(await ping.execute({ message: "x".repeat(1025) }));
+    expectError(await ping.execute({ message: "x".repeat(200_000) }));
   });
 
   test("ping rejects invalid message type and unknown fields with ERROR content", async () => {
@@ -438,18 +544,64 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ).toBe(true);
   });
 
+  test("#389: run_list surfaces corrupt runs ({runs, corrupt}) instead of silently hiding them", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const good = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "good run" }),
+    ) as { runId: string; path: string };
+    const bad = createRun(projectDir, { goal: "bad run", runId: "run-bad01" });
+    writeFileSync(join(bad.runDir, "run.json"), "{ corrupt");
+    const listed = parseJsonText(await toolByName(tools, "run_list").execute({}, { agent: "coordinator" })) as {
+      runs: Array<Record<string, unknown>>;
+      corrupt: Array<Record<string, unknown>>;
+    };
+    expect(listed.runs.some((run) => run["runId"] === good.runId)).toBe(true);
+    expect(listed.runs.some((run) => run["runId"] === "run-bad01")).toBe(false);
+    expect(listed.corrupt).toHaveLength(1);
+    expect(listed.corrupt[0]).toMatchObject({ runId: "run-bad01", code: "invalid_json" });
+    expect(typeof listed.corrupt[0]?.["error"]).toBe("string");
+  });
+
   test("board_wait wake filtering: @own and @all wake, others and own posts do not", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
     const created = parseJsonText(
       await toolByName(tools, "run_create").execute({}),
-    ) as { runId: string };
+    ) as { runId: string; path: string };
     const runId = created.runId;
+    addMember(created.path, { name: "alice" });
     const post = toolByName(tools, "board_post").execute;
-    await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
-    await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
-    await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" });
-    await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" });
+    const postResults = [
+      await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" }),
+      await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" }),
+      await post({ runId, from: "coordinator", text: "@all news for everyone" }, { agent: "coordinator" }),
+      await post({ runId, from: "alice", text: "@alice talking to myself" }, { agent: "worker" }),
+    ];
+    const postedTexts: unknown[] = [];
+    for (const result of postResults) {
+      const text = resultText(result);
+      expect(text.startsWith("ERROR:")).toBe(false);
+      postedTexts.push((parseJsonText(result) as { text?: unknown }).text);
+    }
+    expect(postedTexts).toEqual([
+      "@alice hello alice",
+      "@bob for bob only",
+      "@all news for everyone",
+      "@alice talking to myself",
+    ]);
+
+    // The own post must actually exist on the board before board_wait runs;
+    // otherwise the own-post exclusion assertion below is vacuous (#643).
+    const boardBeforeWait = extractMessages(
+      parseJsonText(await toolByName(tools, "board_read").execute({ runId })),
+    );
+    expect(boardBeforeWait.map((message) => message["text"])).toEqual([
+      "@alice hello alice",
+      "@bob for bob only",
+      "@all news for everyone",
+      "@alice talking to myself",
+    ]);
 
     const woken = extractMessages(
       parseJsonText(
@@ -477,6 +629,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
       await toolByName(tools, "run_create").execute({}),
     ) as { runId: string };
     const runId = created.runId;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
     const post = toolByName(tools, "board_post").execute;
     await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
     await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
@@ -513,6 +666,37 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expectError(await wait({ runId, member: "@", sinceSeq: 0 }));
     // New uppercase authors are rejected by core strict naming (#251).
     expectError(await post({ runId, from: "Alice", text: "hi" }, { agent: "worker" }));
+  });
+
+  test("#417 board_read/board_wait enforce the member pattern at runtime, not only in the host schema", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({}),
+    ) as { runId: string };
+    const runId = created.runId;
+    await toolByName(tools, "board_post").execute(
+      { runId, from: "coordinator", text: "@all hello team" },
+      { agent: "coordinator" },
+    );
+    const wait = toolByName(tools, "board_wait").execute;
+    const read = toolByName(tools, "board_read").execute;
+    for (const bad of ["@all", "all", "../evil", "a b", "Alice", "@@ALICE!!!", "alice\u0000x", "a".repeat(33)]) {
+      expectError(await wait({ runId, member: bad, sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }));
+      expectError(await read({ runId, member: bad }));
+    }
+    // Pattern-valid identities still work, including the coordinator
+    // standing identity (a real member that legitimately waits/reads).
+    const aliceWait = parseJsonText(
+      await wait({ runId, member: "alice", sinceSeq: 0, timeoutMs: 0 }, { agent: "worker" }),
+    ) as { outcome: string };
+    expect(aliceWait.outcome).toBe("wake");
+    const coordWait = parseJsonText(
+      await wait({ runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 }, { agent: "coordinator" }),
+    ) as { outcome: string };
+    expect(coordWait.outcome).toBe("timeout");
+    const coordRead = extractMessages(parseJsonText(await read({ runId, member: "coordinator" })));
+    expect(coordRead[0]?.["wakes"]).toBe(false);
   });
 
   test("view_write and plan_write delegate §8 validation to core and succeed on valid shapes", async () => {
@@ -559,8 +743,11 @@ describe("run + board roundtrip (temp XDG store)", () => {
     const invalidViewText = expectError(
       await toolByName(tools, "view_write").execute({ runId, view: {} }, { agent: "narrator" }),
     );
-    // Prove core validation (not the agent gate) rejected it: exact message.
-    expect(invalidViewText).toBe('ERROR: view is missing required key "version"');
+    // Prove core validation (not the agent gate) rejected it (#416: assert
+    // the behavioral parts — ERROR prefix + named missing key — not the
+    // exact sentence, so wording tweaks don't false-red):
+    expect(invalidViewText.startsWith("ERROR:")).toBe(true);
+    expect(invalidViewText).toContain('missing required key "version"');
     expect(invalidViewText).not.toContain("view_write denied");
     // Authorize first (coordinator) so this exercises core validation, not the agent gate (#113).
     const invalidPlanText = expectError(
@@ -614,6 +801,45 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     const narratorRead: Record<string, unknown> = { agent: "narrator", action: "read", effect: "allow" };
     handler(narratorRead);
     expect(narratorRead["effect"]).toBe("allow");
+  });
+
+  test("#385: permission.evaluate denies obvious in-place shell mutations for verifier only", () => {
+    const { ctx, permissionHandlers } = fakeContext();
+    plugin.setup(ctx);
+    const handler = permissionHandlers.get("evaluate");
+    if (!handler) throw new Error("permission evaluate handler not registered");
+    const shell = (agent: string, resources: string[]): Record<string, unknown> => ({
+      agent,
+      action: "shell",
+      resources,
+      effect: "allow",
+    });
+    for (const cmd of [
+      "sed -i s/a/b/ src/x.ts",
+      "perl -pi -e s/a/b/ file.ts",
+      "bun test > results.txt",
+      "bun test >> results.txt",
+      "prettier --write src/",
+      "eslint --fix src/",
+      "gofmt -w ./...",
+      "bun test 2>&1 | tee out.txt",
+    ]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must deny: ${cmd}`).toBe("deny");
+    }
+    for (const cmd of ["bun test 2>&1", "bun test > /tmp/out.txt", "bun test", "cp src/a.ts /tmp/a.ts"]) {
+      const event = shell("verifier", [cmd]);
+      handler(event);
+      expect(event["effect"], `verifier shell must allow: ${cmd}`).toBe("allow");
+    }
+    // Non-verifier agents keep unrestricted shell; verifier read is untouched.
+    const worker = shell("worker", ["sed -i s/a/b/ src/x.ts"]);
+    handler(worker);
+    expect(worker["effect"]).toBe("allow");
+    const readOnly = { agent: "verifier", action: "read", resources: ["src/x.ts"], effect: "allow" };
+    handler(readOnly);
+    expect(readOnly["effect"]).toBe("allow");
   });
 
   test("permission handler does not throw on a frozen event, and the unapplied deny is loud (#169)", () => {
@@ -683,6 +909,50 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expect(ok.ok).toBe(true);
   });
 
+  test("#384: narrator-N fan-out identity may view_write but stays board_wait/board_post denied", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "narrator fan-out" }),
+    ) as { runId: string };
+    const view = {
+      version: 1,
+      as_of_seq: 1,
+      updated_at: "2026-12-21T00:00:00.000Z",
+      headline: "fan-out check",
+      phase: { label: "build", index: 1, total: 1 },
+      attention: [],
+      workstreams: [],
+      milestones: [],
+      risks: [],
+      goal: "ship it",
+      running_summary: "in progress",
+      threads: [{ id: "main", state: "active" }],
+      reel: { frames: ["first", "second"] },
+    };
+    const shard = parseJsonText(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-1" }),
+    ) as { ok?: unknown };
+    expect(shard.ok).toBe(true);
+    // Shard identity must not widen into posting/waiting: files-only holds.
+    expectError(
+      await toolByName(tools, "board_wait").execute(
+        { runId: created.runId, member: "narrator-1", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "narrator-1" },
+      ),
+    );
+    expectError(
+      await toolByName(tools, "board_post").execute(
+        { runId: created.runId, from: "narrator-1", text: "hi" },
+        { agent: "narrator-1" },
+      ),
+    );
+    // Lookalikes that are not narrator-<digits> shards stay refused.
+    expectError(
+      await toolByName(tools, "view_write").execute({ runId: created.runId, view }, { agent: "narrator-x" }),
+    );
+  });
+
   test("board_post binds standing-role agents to their own member name (#113)", async () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
@@ -690,6 +960,7 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
       await toolByName(tools, "run_create").execute({ goal: "identity" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
     // Standing-role sessions must post as themselves (no spoofed authorship).
     const spoofed = expectError(
       await post({ runId: created.runId, from: "alice", text: "@alice fake brief" }, { agent: "coordinator" }),
@@ -714,6 +985,36 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     expectError(
       await post({ runId: created.runId, from: "coordinator", text: "@bob hi" }, { agent: "" }),
     );
+  });
+
+  test("#375/#361: fanned verifier-N/monitor-N may post as their exact member name; coordinator stays exact-only", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "fan-out identity" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "verifier-1" });
+    addMember((created as unknown as { path: string }).path, { name: "verifier-2" });
+    addMember((created as unknown as { path: string }).path, { name: "monitor-2" });
+    // Host agent stays the singleton role under fan-out; memberName is the shard.
+    const shardPost = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-2", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier" }),
+    ) as { seq?: unknown };
+    expect(typeof shardPost.seq).toBe("number");
+    const shardAgent = parseJsonText(
+      await post({ runId: created.runId, from: "verifier-1", text: "[done] brief=#1 verifier: PASS" }, { agent: "verifier-1" }),
+    ) as { seq?: unknown };
+    expect(typeof shardAgent.seq).toBe("number");
+    const monitorShard = parseJsonText(
+      await post({ runId: created.runId, from: "monitor-2", text: "@coordinator [stall] x" }, { agent: "monitor" }),
+    ) as { seq?: unknown };
+    expect(typeof monitorShard.seq).toBe("number");
+    // Coordinator remains exact-only; lookalikes and cross-role shards refuse.
+    expectError(await post({ runId: created.runId, from: "coordinator-1", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "verifier-x", text: "hi" }, { agent: "verifier" }));
+    expectError(await post({ runId: created.runId, from: "verifier-2", text: "hi" }, { agent: "coordinator" }));
+    expectError(await post({ runId: created.runId, from: "narrator-1", text: "hi" }, { agent: "narrator" }));
   });
 
   test("plan_write fails closed for non-coordinator agents (#113)", async () => {
@@ -760,9 +1061,10 @@ describe("hooks (deny mutation split-proven live 2026-12-22, GT §9 B1)", () => 
     const notes = cleanup();
     expect(notes.join("\n")).toContain("permission");
     expect(notes.join("\n")).toContain("boom-permission");
-    // Handlers are also exposed on the cleanup return for returning-hooks hosts.
-    expect(typeof cleanup.hooks["permission.evaluate"]).toBe("function");
-    expect(typeof cleanup.hooks["tool.execute.before"]).toBe("function");
+    // Handlers are exposed on the cleanup return as a TEST SEAM only
+    // (#289: v2.6.6 never reads it), under SHORT canonical keys.
+    expect(typeof cleanup.hooks["evaluate"]).toBe("function");
+    expect(typeof cleanup.hooks["execute.before"]).toBe("function");
   });
 });
 
@@ -785,13 +1087,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     return lines;
   }
 
-  test("plugin.version matches package.json version (#209)", () => {
-    const pkg = JSON.parse(
-      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
-    ) as { version?: unknown };
-    expect(typeof pkg.version).toBe("string");
-    if (typeof pkg.version !== "string") throw new Error("package.json version missing");
-    expect(plugin.version).toBe(pkg.version);
+  test("plugin object carries no host-ignored version field (#290 supersedes #209 sync pin)", () => {
+    // The v2.6.6 loader schema accepts only {id,setup}/{id,effect} and
+    // reads only id/setup — a `version` export was never displayed
+    // (`plugin list` shows "local"), so the #209 sync pin guarded a dead
+    // field. Pin its absence instead (shape pin above covers the rest).
+    expect("version" in plugin).toBe(false);
+    expect((plugin as unknown as { version?: unknown }).version).toBeUndefined();
   });
 
   test("setup({}) / setup(null) / setup(undefined) / tool undefined never throw and warn loudly (#199/#201)", () => {
@@ -870,8 +1172,8 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     }
     // A throwing ctx.log.warn must fall back to console.warn, still never
     // throwing. No tool registrar here, so setup signals degraded at once
-    // (a transform that never fires its callback signals nothing — covered
-    // by the host-drift positive-evidence grep, not a unit assertion).
+    // (a transform that never fires its callback is covered by the
+    // #438/#287 watchdog/cleanup tests below).
     const throwingLog = {
       log: { warn: () => { throw new Error("log boom"); }, error: () => { throw new Error("log boom"); } },
     };
@@ -902,11 +1204,11 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     expect(names).toContain("execute.before");
     expect(names).not.toContain("tool.execute.before");
     expect(captured.get("execute.before")).toBeDefined();
-    // Returned hooks-record keys stay long-name/compat for returning-hooks hosts.
+    // Returned hooks record is a test seam (#289) keyed by SHORT names.
     if (!cleanup) throw new Error("setup returned no cleanup");
     const registeredBefore = captured.get("execute.before");
     if (!registeredBefore) throw new Error("execute.before handler not captured");
-    expect(cleanup.hooks["tool.execute.before"]).toBe(registeredBefore);
+    expect(cleanup.hooks["execute.before"]).toBe(registeredBefore);
     // #218: the handler captured via ONLY this registrar shape is callable
     // with the right gate effect (not merely registered).
     const gated: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
@@ -919,7 +1221,308 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 18 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+  });
+
+  // #292: a multi-shape ctx (every alias present) must register each
+  // handler identity exactly once — first successful shape wins — so a
+  // future host exposing alias dispatch shapes cannot double-fire.
+  test("#292 multi-shape ctx registers each handler once (first-success wins)", () => {
+    const calls: string[] = [];
+    const permissionHandlers: HookHandler[] = [];
+    const toolHandlers: HookHandler[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => fn({ namespace: () => {}, add: () => {} }),
+        execute: { before: (h: HookHandler) => { calls.push("tool.execute.before"); toolHandlers.push(h); } },
+        hook: (name: string, h: HookHandler) => { calls.push(`tool.hook:${name}`); toolHandlers.push(h); },
+      },
+      permission: { hook: (name: string, h: HookHandler) => { calls.push(`permission.hook:${name}`); permissionHandlers.push(h); } },
+      hook: (name: string, h: HookHandler) => { calls.push(`ctx.hook:${name}`); },
+    };
+    captureWarn(() => plugin.setup(asCtx(ctx)));
+    expect(calls.filter((c) => c.startsWith("permission.hook"))).toHaveLength(1);
+    expect(calls.filter((c) => c.includes("evaluate"))).toHaveLength(1);
+    expect(toolHandlers).toHaveLength(1);
+    expect(calls.filter((c) => c.startsWith("ctx.hook"))).toHaveLength(0);
+  });
+
+  test("#292 first shape throwing falls back to the next registrar shape", () => {
+    const generic: Array<[string, HookHandler]> = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => fn({ namespace: () => {}, add: () => {} }),
+        hook: (name: string, h: HookHandler) => { generic.push([name, h]); },
+      },
+      permission: { hook: () => { throw new Error("boom-first-permission"); } },
+      hook: (name: string, h: HookHandler) => { generic.push([`generic:${name}`, h]); },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => { cleanup = plugin.setup(asCtx(ctx)); });
+    // permission fell back to generic "evaluate"; tool used tool.hook only.
+    expect(generic.some(([n]) => n === "generic:evaluate")).toBe(true);
+    expect(generic.filter(([n]) => n === "execute.before")).toHaveLength(1);
+    expect(generic.filter(([n]) => n === "generic:execute.before")).toHaveLength(0);
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(typeof cleanup.hooks["evaluate"]).toBe("function");
+  });
+
+  // #293: transform re-fires on a duplicate-rejecting host must not emit
+  // a false degraded WARN claiming 0 tools while fire #1's tools stand.
+  test("#293 duplicate-rejecting transform re-fire does not false-degrade", () => {
+    const seen = new Set<string>();
+    const makeEditor = (rejectDuplicates: boolean) => ({
+      namespace: () => {},
+      add: (tool: ToolDefinition) => {
+        if (rejectDuplicates && seen.has(tool.name)) throw new Error(`duplicate ${tool.name}`);
+        seen.add(tool.name);
+      },
+    });
+    // Transform calls fn once per registration context on the real host
+    // (~6x, GROUND_TRUTH §9); emulate two fires synchronously, the second
+    // on a duplicate-rejecting editor.
+    const twiceCtx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) => {
+          fn(makeEditor(false));
+          fn(makeEditor(true));
+        },
+      },
+    };
+    const lines = captureWarn(() => { plugin.setup(asCtx(twiceCtx)); });
+    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+    expect(lines.join("\n")).not.toContain("[teamwork] WARN: tool registration degraded");
+  });
+
+  // #289: cleanup.hooks is a test seam on v2.6.6 (host never reads it);
+  // canonical SHORT registration names are the primary keys.
+  test("#289 cleanup.hooks primary keys are the short canonical names (#288)", () => {
+    const { ctx } = fakeContext();
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    captureWarn(() => { cleanup = plugin.setup(ctx); });
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup.hooks["evaluate"]).toBe(cleanup.hooks["permission.evaluate"]);
+    expect(cleanup.hooks["execute.before"]).toBe(cleanup.hooks["tool.execute.before"]);
+  });
+
+  // #291: a revoked-proxy throw (instanceof itself throws) must not
+  // break per-add/per-attempt isolation via errorMessage. The #396
+  // guard should already hold — this pins it on the setup paths.
+  test("#291 revoked-proxy editor.add/registrar throws preserve isolation + labels", () => {
+    const revokedError = (): unknown => {
+      const { proxy, revoke } = Proxy.revocable(new Error("revoked-boom"), {});
+      revoke();
+      return proxy;
+    };
+    const tools: ToolDefinition[] = [];
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) =>
+          fn({
+            namespace: () => {},
+            add: (tool: ToolDefinition) => {
+              if (tool.name === "ping") throw revokedError();
+              tools.push(tool);
+            },
+          }),
+        hook: (name: string, h: HookHandler) => { void name; void h; },
+      },
+      permission: { hook: () => { throw revokedError(); } },
+    };
+    let cleanup: ReturnType<typeof plugin.setup> | undefined;
+    const lines = captureWarn(() => {
+      expect(() => { cleanup = plugin.setup(asCtx(ctx)); }).not.toThrow();
+    });
+    expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS].filter((n) => n !== "ping"));
+    expect(lines.join("\n")).toContain("editor.add(ping) failed");
+    expect(lines.join("\n")).toContain("permission hook (evaluate)");
+    if (!cleanup) throw new Error("setup returned no cleanup");
+    expect(cleanup().join("\n")).toContain("editor.add(ping) failed");
+  });
+
+  // #438/#287: a transform that ACCEPTS the callback but never fires it
+  // (host drift) must not stay silent. Registration on v2.6.6 is deferred
+  // (~60ms, GROUND_TRUTH §9), so the honest detection points are a bounded
+  // watchdog after setup and the cleanup/unload signal — never a fake
+  // synchronous claim at setup-end. TEAMWORK_TRANSFORM_WATCHDOG_MS is the
+  // test/operator knob for the watchdog bound (default in setup).
+  test("#438/#287: accept-but-never-fire transform warns via watchdog and cleanup notes", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "10";
+    try {
+      const ctx = { location: { directory: projectDir }, tool: { transform: (_fn: unknown) => {} } };
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(asCtx(ctx));
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+      expect(lines.join("\n")).toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).toContain("tool.transform callback never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#438/#287: cleanup before the watchdog still signals a never-fired transform", () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "600000";
+    try {
+      const ctx = { location: { directory: projectDir }, tool: { transform: (_fn: unknown) => {} } };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      captureWarn(() => {
+        cleanup = plugin.setup(asCtx(ctx));
+      });
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      const cleanupFn = cleanup;
+      let notes: string[] = [];
+      const lines = captureWarn(() => {
+        notes = cleanupFn();
+      });
+      expect(notes.join("\n")).toContain("tool.transform callback never fired");
+      expect(lines.join("\n")).toContain("[teamwork] WARN: tool registration degraded");
+      expect(lines.join("\n")).toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#438/#287: deferred transform firing inside the watchdog window registers without a degraded WARN", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "50";
+    try {
+      let stored: ((editor: unknown) => void) | undefined;
+      const ctx = {
+        location: { directory: projectDir },
+        tool: {
+          transform: (fn: (editor: unknown) => void) => {
+            stored = fn;
+          },
+        },
+      };
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(asCtx(ctx));
+        if (!stored) throw new Error("transform callback was not handed to the host");
+        stored({ namespace: () => {}, add: () => {} });
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).not.toContain("never fired");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  // #413 remainder: the #438 tests above fire the stored callback by hand
+  // (synchronously) or never fire it. The host instead fires ASYNC,
+  // deferred past setup-end — so no tools and no registration signal may
+  // exist at setup-end, and tool USE must work after the deferred fire.
+  // The default fakeContext fires synchronously, which hides exactly this
+  // coupling; `deferTransformMs` models the host timing faithfully.
+  test("#413: async-deferred transform registers after setup-end (no tools/signals before fire), tools usable after", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "2000";
+    try {
+      const captured = fakeContext({ deferTransformMs: 30 });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        // Synchronously after setup-end (host reality): nothing registered,
+        // and honestly no completion/degradation signal either yet.
+        expect(captured.tools).toHaveLength(0);
+        expect(lines.join("\n")).not.toContain("registered");
+        expect(lines.join("\n")).not.toContain("degraded");
+        await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).not.toContain("degraded");
+      expect(lines.join("\n")).not.toContain("never fired");
+      // Tool USE after deferred registration (the sync-fake blind spot):
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "deferred" });
+      expect(resultText(ping)).toBe("pong:deferred");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
+  });
+
+  test("#413: transform firing after the watchdog bound warns degraded first, then still registers and serves tools", async () => {
+    const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
+    try {
+      // CR #488: held (not 90ms-timed) transform — firing the watchdog WARN
+      // before releasing the callback is deterministic; no timer-vs-poll race.
+      const captured = fakeContext({ holdTransform: true });
+      const lines: string[] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        lines.push(args.map((arg) => String(arg)).join(" "));
+      };
+      let cleanup: ReturnType<typeof plugin.setup> | undefined;
+      try {
+        cleanup = plugin.setup(captured.ctx);
+        expect(captured.tools).toHaveLength(0);
+        await waitUntil(
+          () => lines.join("\n").includes("never fired within"),
+          "watchdog degraded WARN for unfired transform",
+        );
+        // The callback is still held (never released), so registration is
+        // provably absent — asserted from held state, not from timer timing.
+        expect(captured.tools).toHaveLength(0);
+        if (captured.fireHeldTransform === null) throw new Error("held transform missing (test harness bug)");
+        captured.fireHeldTransform();
+        await waitUntil(() => captured.tools.length === 19, "late deferred transform to register 19 tools");
+      } finally {
+        console.warn = original;
+      }
+      const joined = lines.join("\n");
+      expect(joined).toContain("[teamwork] WARN: tool registration degraded");
+      expect(joined).toContain("[teamwork] registered 19 tools");
+      // Ordering is the contract: degraded WARN strictly before the
+      // eventual success signal, never the reverse, never silent.
+      expect(joined.indexOf("never fired within")).toBeLessThan(joined.indexOf("[teamwork] registered 19 tools"));
+      const ping = await toolByName(captured.tools, "ping").execute({ message: "late" });
+      expect(resultText(ping)).toBe("pong:late");
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      expect(cleanup().join("\n")).not.toContain("never fired");
+    } finally {
+      if (previous === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = previous;
+    }
   });
 
   test("hook handlers never throw on null/primitive/throwing-getter events (#150/#163)", () => {
@@ -955,18 +1558,125 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       expect(() => permission(Object.freeze({ agent: "narrator", action: "shell" }))).not.toThrow();
     });
   });
+
+  // #286: on tool.execute.before the host hands handlers a copy and
+  // copies back only tool/input (binary-proven, GROUND_TRUTH §9/B1), so
+  // effect/denied read-back on the copy is false confidence. The deny
+  // must be loud-unverified on that surface; permission.evaluate keeps
+  // the read-back-verified path (host passes the original object there).
+  test("#286: tool.execute.before deny is unverified-by-construction; permission.evaluate stays read-back verified", () => {
+    const { ctx } = fakeContext();
+    const cleanup = plugin.setup(ctx);
+    const permission = cleanup.hooks["permission.evaluate"];
+    const before = cleanup.hooks["tool.execute.before"];
+    if (!permission || !before) throw new Error("expected both hook handlers on cleanup.hooks");
+
+    const beforeLines = captureWarnLines(() => {
+      before({ tool: "teamwork_board_post", agent: "narrator" });
+    });
+    expect(beforeLines.join("\n")).toContain("[teamwork] WARN: tool.execute.before deny unverified");
+    expect(beforeLines.join("\n")).toContain("discards effect/denied");
+
+    const permissionLines = captureWarnLines(() => {
+      permission({ agent: "narrator", action: "shell" });
+    });
+    expect(permissionLines.join("\n")).not.toContain("tool.execute.before deny unverified");
+    expect(permissionLines.join("\n")).not.toContain("deny not applied");
+
+    const notes = cleanup().join("\n");
+    expect(notes).toContain("deny marked unverified");
+    expect(notes).toContain("deny marked: permission shell denied");
+  });
+
+  test("#396 errorMessage/guard never throw on hostile rejection values", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    plugin.setup(captured.ctx);
+    const handle = createRun(projectDir, { goal: "issue396-hostile" });
+    const coord = { agent: "coordinator", sessionID: "ses_396_coord" };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const plainGetter = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw new Error("boom-getter");
+        },
+      });
+      return error;
+    };
+    const getterThrowsRevoked = (): unknown => {
+      const error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw revoked.proxy;
+        },
+      });
+      return error;
+    };
+    const getterThrowsSelf = (): unknown => {
+      const error: Error = new Error("placeholder");
+      Object.defineProperty(error, "message", {
+        get() {
+          throw error;
+        },
+      });
+      return error;
+    };
+    const legs: Array<{ label: string; make: () => unknown }> = [
+      { label: "plain-getter", make: plainGetter },
+      { label: "revoked-direct", make: () => revoked.proxy },
+      { label: "getter-throws-revoked", make: getterThrowsRevoked },
+      { label: "getter-throws-self", make: getterThrowsSelf },
+    ];
+    for (const [index, leg] of legs.entries()) {
+      captured.ctx.session = {
+        ...fakeSessionApi(captured.host),
+        create: async () => {
+          throw leg.make();
+        },
+      };
+      // Must RESOLVE with ERROR content — a hostile rejection must never
+      // escape the never-throw guard into the host.
+      const res = await add(
+        { runId: handle.runId, name: `hostile396-${index}`, brief: "hostile brief" },
+        coord,
+      );
+      expectError(res);
+    }
+
+    // Direct guard leg: a hostile input getter throwing itself reaches
+    // guard's catch -> errorResult -> errorMessage; that path must also
+    // resolve with ERROR content, never reject.
+    const evilInput: Record<string, unknown> = {};
+    const selfError: Error = new Error("placeholder");
+    Object.defineProperty(selfError, "message", {
+      get() {
+        throw selfError;
+      },
+    });
+    Object.defineProperty(evilInput, "message", {
+      enumerable: true,
+      get() {
+        throw selfError;
+      },
+    });
+    const pingRes = await toolByName(captured.tools, "ping").execute(evilInput, coord);
+    expectError(pingRes);
+  });
 });
 
 // Tier 1C regression suites (#168/#169/#243). Each test below fails on the
 // pre-fix plugin (verified by stash-and-run against the base sources).
 describe("board_post identity fail-closed (#168)", () => {
-  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string }> {
+  async function setupRun(): Promise<{ post: ToolDefinition["execute"]; runId: string; runDir: string }> {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
     const created = parseJsonText(
       await toolByName(tools, "run_create").execute({ goal: "identity matrix" }),
-    ) as { runId: string };
-    return { post: toolByName(tools, "board_post").execute, runId: created.runId };
+    ) as { runId: string; path: string };
+    return { post: toolByName(tools, "board_post").execute, runId: created.runId, runDir: created.path };
   }
 
   test("unknown/empty/object-shaped/sharded agents are refused for every author", async () => {
@@ -996,7 +1706,9 @@ describe("board_post identity fail-closed (#168)", () => {
   });
 
   test("legitimate coordinator and named-member identities still post", async () => {
-    const { post, runId } = await setupRun();
+    const { post, runId, runDir } = await setupRun();
+    addMember(runDir, { name: "alice" });
+    addMember(runDir, { name: "alice-1" });
     // #238 supersedes the old "exact narrator as itself" ok-case: the
     // narrator is files-only and its board_post is now refused (Tier 2B
     // suite below pins the denial with its reason).
@@ -1021,6 +1733,53 @@ describe("board_post identity fail-closed (#168)", () => {
     const { post, runId } = await setupRun();
     expectError(await post({ runId, from: "alice", text: "spoof" }, { agent: "verifier" }));
     expectError(await post({ runId, from: "coordinator", text: "spoof" }, { agent: "monitor" }));
+  });
+
+  test("#373 non-standing sessions cannot forge standing-role authorship (coordinator/monitor/verifier/narrator, incl. done)", async () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    const created = parseJsonText(
+      await toolByName(tools, "run_create").execute({ goal: "issue373-forge" }),
+    ) as { runId: string };
+    const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
+    addMember((created as unknown as { path: string }).path, { name: "verifier" });
+    const read = toolByName(tools, "board_read").execute;
+
+    const forgeries: Array<[unknown, string, Record<string, unknown> | undefined]> = [
+      [{ agent: "worker" }, "coordinator", undefined],
+      [{ agent: "worker" }, "coordinator", { kind: "done" }],
+      [{ agent: "general" }, "coordinator", undefined],
+      [{ agent: "worker" }, "monitor", undefined],
+      [{ agent: "worker" }, "verifier", undefined],
+      [{ agent: "worker" }, "verifier", { kind: "done" }],
+      [{ agent: "general" }, "narrator", undefined],
+      [{ agent: "alice-1" }, "coordinator", undefined],
+    ];
+    for (const [callCtx, from, extra] of forgeries) {
+      const denied = expectError(
+        await post({ runId: created.runId, from, text: `@alice FORGED by ${from}`, ...extra }, callCtx as never),
+      );
+      expect(denied).toContain("board_post denied");
+    }
+    // Nothing was appended by any forgery attempt.
+    const board = parseJsonText(await read({ runId: created.runId })) as unknown[];
+    expect(board).toEqual([]);
+
+    // Controls still post: exact standing roles as themselves, and a
+    // worker under its instance member name.
+    for (const [from, callCtx] of [
+      ["coordinator", { agent: "coordinator" }],
+      ["monitor", { agent: "monitor" }],
+      ["verifier", { agent: "verifier" }],
+      ["alice", { agent: "worker" }],
+    ] as Array<[string, unknown]>) {
+      const posted = parseJsonText(
+        await post({ runId: created.runId, from, text: "legit post" }, callCtx as never),
+      ) as { seq?: unknown; from?: unknown };
+      expect(typeof posted.seq).toBe("number");
+      expect(posted.from).toBe(from);
+    }
   });
 });
 
@@ -1201,14 +1960,16 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       expect(sinceSeq?.minimum).toBe(0);
       const member = props(name)["member"];
       expect(member?.type).toBe("string");
-      expect(member?.pattern).toBe("^[a-z][a-z0-9-]{0,31}$");
+      expect(member?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
       expect(member?.minLength).toBe(1);
+      expect(member?.maxLength).toBe(24);
     }
     expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
     expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
 
     const view = props("view_write")["view"];
     expect(view?.type).toBe("object");
+    expect(view?.additionalProperties).toBe(false);
     expect(view?.required).toEqual([
       "version",
       "as_of_seq",
@@ -1222,13 +1983,29 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       "goal",
       "running_summary",
       "threads",
-      "reel",
     ]);
+    expect(view?.properties?.["headline"]?.minLength).toBe(1);
+    expect(view?.properties?.["phase"]?.properties?.["label"]?.minLength).toBe(1);
     expect(view?.properties?.["threads"]?.minItems).toBe(1);
     expect(view?.properties?.["threads"]?.maxItems).toBe(6);
     expect(view?.properties?.["threads"]?.items?.required).toEqual(["id"]);
     expect(view?.properties?.["reel"]?.properties?.["frames"]?.minItems).toBe(2);
     expect(view?.properties?.["reel"]?.properties?.["frames"]?.maxItems).toBe(24);
+    const feedbackAck = view?.properties?.["feedback_ack"];
+    expect(feedbackAck?.type).toBe("object");
+    expect(feedbackAck?.required).toEqual(["through_seq", "text"]);
+    expect(feedbackAck?.additionalProperties).toBe(false);
+    expect(feedbackAck?.properties?.["through_seq"]).toMatchObject({ type: "integer", minimum: 0 });
+    expect(feedbackAck?.properties?.["text"]).toMatchObject({ type: "string", minLength: 1 });
+    const now = view?.properties?.["now"];
+    expect(now?.type).toBe("object");
+    expect(now?.minProperties).toBe(1);
+    expect(now?.propertyNames).toMatchObject({
+      pattern: MEMBER_PATTERN.source,
+      minLength: 1,
+      maxLength: 32,
+    });
+    expect(now?.additionalProperties).toMatchObject({ type: "string", minLength: 1 });
 
     const plan = props("plan_write")["plan"];
     expect(plan?.type).toBe("object");
@@ -1364,6 +2141,7 @@ describe("narrator files-only role binding (#238)", () => {
       await toolByName(tools, "run_create").execute({ goal: "narrator gate" }),
     ) as { runId: string };
     const post = toolByName(tools, "board_post").execute;
+    addMember((created as unknown as { path: string }).path, { name: "alice" });
 
     const denied = expectError(
       await post({ runId: created.runId, from: "narrator", text: "@all hi" }, { agent: "narrator" }),
@@ -1411,6 +2189,7 @@ describe("narrator files-only role binding (#238)", () => {
 describe("Tier 2C #216: board_read over a directly core-seeded store", () => {
   test("peer brief visible by seq, per-message wakes exact, sinceSeq slicing exact", async () => {
     const handle = createRun(projectDir, { goal: "tier2c-seed" });
+    addMember(handle.runDir, { name: "alice" });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice first brief"],
       ["coordinator", "@bob peer brief for bob"],
@@ -1676,15 +2455,18 @@ describe("Tier 2C #218: each hook registrar shape in isolation", () => {
     });
     expect(lines.join("\n")).toContain("boom-perm-218");
     expect(tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS]);
-    // Other shapes still registered despite the throwing permission registrar.
-    expect([...toolHookCaptured.keys()]).toEqual(["execute.before"]);
+    // Other handlers still registered despite the throwing permission
+    // registrar — under #292 first-success-wins dedupe: permission falls
+    // back to generic "evaluate"; the tool handler wins via the first
+    // shape (tool.execute.before), so later alias shapes are skipped.
+    expect([...toolHookCaptured.keys()]).toEqual([]);
     expect(beforeCaptured).toHaveLength(1);
-    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate", "execute.before"]);
+    expect([...genericCaptured.keys()].sort()).toEqual(["evaluate"]);
     if (!cleanup) throw new Error("setup returned no cleanup");
     expect(cleanup().join("\n")).toContain("boom-perm-218");
     // And the surviving tool-hook handler still gates correctly.
     const event: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
-    toolHookCaptured.get("execute.before")?.(event);
+    beforeCaptured[0]?.(event);
     expect(event["effect"]).toBe("deny");
   });
 });
@@ -1771,6 +2553,90 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
     expect(editDenyIdx).toBeGreaterThan(shellAllowIdx);
     expect(verifier.triples.length - editDenyIdx).toBeLessThanOrEqual(2);
     expect(verifier.triples[verifier.triples.length - 1]).toMatchObject({ action: "subagent", effect: "deny" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #478: prompt required-field parity vs the registered plugin schemas.
+// The prompt-lint in cli.test.ts guards tool NAMES; this harness guards the
+// transcribed `required` sets. Expected phrases are generated from the live
+// captured tool schemas (no src-text regex), so a schema required-field
+// change or a prompt transcription drift fails here. Optional fields are
+// pinned only where #360/#455 named them (cli.test.ts), not exhaustively.
+// ---------------------------------------------------------------------------
+
+describe("#478: agents/*.md required-field transcriptions match registered schemas", () => {
+  // Tools each prompt transcribes a required set for (explicit inventory).
+  const TRANSCRIBED: Record<string, readonly string[]> = {
+    "coordinator.md": [
+      "ping",
+      "run_create",
+      "run_list",
+      "board_post",
+      "board_read",
+      "board_wait",
+      "monitor_wait",
+      "view_write",
+      "plan_write",
+      "swarm_add",
+      "swarm_status",
+      "swarm_kill",
+      "swarm_prompt",
+      "swarm_model",
+      "swarm_models",
+      "swarm_title",
+      "swarm_channel",
+      "workflow_run",
+      "workflow_status",
+    ],
+    "worker.md": ["board_post", "board_read", "board_wait"],
+    "verifier.md": ["board_post", "board_read", "board_wait", "swarm_status"],
+    "monitor.md": ["monitor_wait", "board_post", "board_read", "board_wait"],
+    "narrator.md": ["board_read", "view_write"],
+  };
+  // Empty-required tools whose prompts state the empty set in words.
+  const NO_REQUIRED_PHRASE: Record<string, string> = {
+    run_create: "`teamwork_run_create` — none required",
+    run_list: "`teamwork_run_list` — no parameters",
+    swarm_models: "`teamwork_swarm_models` — no parameters",
+  };
+
+  test("every transcribed required set matches the registered schema for that tool", () => {
+    const { ctx, tools } = fakeContext();
+    plugin.setup(ctx);
+    expect([...(TRANSCRIBED["coordinator.md"] ?? [])].sort()).toEqual([...EXPECTED_TOOLS].sort());
+    const agentsDir = join(import.meta.dir, "../../agents");
+    // CR #488: parse the COMPLETE documented list from the prompt and compare
+    // exact sets both ways. A bare `includes(expectedPhrase)` accepts an
+    // extra field appended after the expected prefix (e.g. worker board_post
+    // documented as runId/from/text/channel still contains the runId/from/text
+    // phrase), so prompt-side drift in the adding direction was invisible.
+    const documentedRequired = (text: string, name: string): string[] | null => {
+      const match = new RegExp(`\`teamwork_${name}\`\\s*—\\s*required\\s+((?:\`[a-zA-Z0-9_]+\`(?:,\\s*)?)+)`).exec(
+        text,
+      );
+      if (match === null) return null;
+      return [...(match[1] ?? "").matchAll(/`([a-zA-Z0-9_]+)`/g)].map((field) => field[1] ?? "");
+    };
+    for (const [file, toolNames] of Object.entries(TRANSCRIBED)) {
+      const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
+      for (const name of toolNames) {
+        const required = [...(toolByName(tools, name).input.required ?? [])].sort();
+        if (required.length > 0) {
+          const documented = documentedRequired(text, name);
+          expect(documented, `${file}: \`teamwork_${name}\` required list must be documented`).not.toBeNull();
+          expect([...(documented ?? [])].sort(), `${file}: \`teamwork_${name}\` documented required set`).toEqual(
+            required,
+          );
+        } else {
+          const expected = NO_REQUIRED_PHRASE[name] ?? `\`teamwork_${name}\``;
+          expect(text.includes(expected), `${file}: ${expected}`).toBe(true);
+          // The documented-required parse must not find a required list for
+          // a schema-empty tool either (same exactness in this direction).
+          expect(documentedRequired(text, name), `${file}: \`teamwork_${name}\` must not document required fields`).toBeNull();
+        }
+      }
+    }
   });
 });
 
@@ -2110,6 +2976,213 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
     expect(denied).toContain("board_wait denied");
     expect(denied).toContain("narrator");
   });
+
+  test("#321 mentionsOnly:false any-post park for members (dormant-monitor revival); narrator park denied (#384 one-shot contract); defaults unchanged", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue321-park" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief task" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "plain update, no mentions" });
+    const wait = toolByName(tools, "board_wait").execute;
+
+    // Seam (#321 x #384): the narrator-park leg is superseded by #384's
+    // one-shot narrator contract (coordinator-driven refresh, no park) —
+    // every narrator board_wait shape is denied in the tool body. The
+    // mentionsOnly:false any-post park itself ships for members below
+    // (the dormant-monitor revival mechanism).
+    for (const extra of [{ mentionsOnly: false }, {}]) {
+      const denied = expectError(
+        await wait(
+          { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0, ...extra },
+          { agent: "narrator", sessionID: "ses_321_narr" },
+        ),
+      );
+      expect(denied).toContain("board_wait denied");
+    }
+
+    // Member default (mentionsOnly from registry=true): unmentioned post does not wake.
+    const aliceCtx = { agent: "worker", sessionID: "ses_321_alice" };
+    const defaulted = parseJsonText(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0 }, aliceCtx),
+    ) as { outcome: string; messages: unknown[] };
+    expect(defaulted.outcome).toBe("timeout");
+    expect(defaulted.messages).toEqual([]);
+
+    // mentionsOnly:false: the same unmentioned post wakes (dormant-monitor revival park).
+    const anyPost = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: false },
+        aliceCtx,
+      ),
+    ) as { outcome: string; messages: Array<{ seq: number }> };
+    expect(anyPost.outcome).toBe("wake");
+    expect(anyPost.messages.map((m) => m.seq)).toEqual([2]);
+
+    // Non-boolean mentionsOnly is an input ERROR, never silently ignored.
+    expectError(
+      await wait({ runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0, mentionsOnly: "no" }, aliceCtx),
+    );
+  });
+
+  test("#381: board_wait as reserved pseudo-members all/coordinator is denied for arbitrary sessions (no wake, no receipt mutation)", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue381" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "alice", text: "@coordinator [done] alice finished" }); // 1
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all broadcast news" }); // 2
+    const wait = toolByName(tools, "board_wait").execute;
+    const read = toolByName(tools, "board_read").execute;
+    const before = getMember(handle.runDir, "coordinator");
+    const receipts = (m: { lastReadSeq: number; parkedSinceSeq: number | null; state: string }) =>
+      [m.lastReadSeq, m.parkedSinceSeq, m.state] as const;
+
+    // Evil worker session waiting AS coordinator: ERROR, and the
+    // coordinator registry record is bit-for-bit untouched.
+    const deniedCoord = expectError(
+      await wait(
+        { runId: handle.runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    expect(deniedCoord).toContain("board_wait denied");
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // ... and AS "@coordinator" / "COORDINATOR" spellings, plus member "all".
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "@coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    const deniedAll = expectError(
+      await wait(
+        { runId: handle.runId, member: "all", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_evil" },
+      ),
+    );
+    // Seam (#381 x #417): the member-name gate now refuses "all" first.
+    expect(deniedAll).toContain("not a valid member name");
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "all", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_real_coord" },
+      ),
+    );
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // board_read visibility stays open, but a non-coordinator read must
+    // not advance the coordinator receipt either (#381 receipt side).
+    await read({ runId: handle.runId, member: "coordinator", sinceSeq: 0 }, { agent: "worker", sessionID: "ses_evil" });
+    expect(receipts(getMember(handle.runDir, "coordinator"))).toEqual(receipts(before));
+
+    // The legitimate coordinator caller still waits and receives the wake;
+    // only then do its receipts advance.
+    const ok = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "coordinator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_real_coord" },
+      ),
+    ) as { outcome: string; headSeq: number };
+    expect(ok.outcome).toBe("wake");
+    expect(ok.headSeq).toBe(1);
+    expect(getMember(handle.runDir, "coordinator").lastReadSeq).toBe(1);
+  });
+
+  test("#380: board_wait narrator gate sees object/sharded/slashed identities and wait-as-narrator member", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue380" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@narrator hello narrator" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const shapes: Array<Record<string, unknown>> = [
+      { agent: "narrator", sessionID: "ses_380_a" },
+      { agent: { name: "narrator" }, sessionID: "ses_380_b" },
+      { agent: { name: "team/narrator" }, sessionID: "ses_380_c" },
+      { agent: "team/narrator", sessionID: "ses_380_d" },
+      { agent: "narrator-1", sessionID: "ses_380_e" },
+      { agent: "team/narrator-2", sessionID: "ses_380_f" },
+    ];
+    for (const shape of shapes) {
+      const denied = expectError(
+        await wait({ runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0 }, shape),
+      );
+      expect(denied).toContain("board_wait denied");
+      expect(denied).toContain("narrator");
+    }
+    // Waiting AS a narrator member is denied even for a non-narrator agent.
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_380_g" },
+      ),
+    );
+    expectError(
+      await wait(
+        { runId: handle.runId, member: "narrator-1", sinceSeq: 0, timeoutMs: 0 },
+        { agent: "coordinator", sessionID: "ses_380_h" },
+      ),
+    );
+    // Control: a plain worker waiting as itself is unaffected.
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief" });
+    const ok = parseJsonText(
+      await wait(
+        { runId: handle.runId, member: "alice", sinceSeq: 1, timeoutMs: 0 },
+        { agent: "worker", sessionID: "ses_380_i" },
+      ),
+    ) as { outcome: string };
+    expect(ok.outcome).toBe("wake");
+  });
+
+  test("#372: @all ack ping-pong breaker — consecutive @all-only wakes budgeted + identical episodes deduped; direct mention resets", async () => {
+    const tools = setupTools();
+    const handle = createRun(projectDir, { goal: "issue372" });
+    addMember(handle.runDir, { name: "alice" });
+    const wait = toolByName(tools, "board_wait").execute;
+    const aliceCtx = { agent: "worker", sessionID: "ses_372_alice" };
+    let since = 0;
+    const callAlice = async () =>
+      parseJsonText(
+        await wait({ runId: handle.runId, member: "alice", sinceSeq: since, timeoutMs: 0 }, aliceCtx),
+      ) as { outcome: string; headSeq: number; breaker?: string };
+
+    // Legitimate kickoff @all wakes (episode 1).
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all heads up" }); // 1
+    const first = await callAlice();
+    expect(first.outcome).toBe("wake");
+    since = first.headSeq;
+
+    // Identical @all repeat (coordinator re-posts same ack): deduped.
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all heads up" }); // 2
+    const deduped = await callAlice();
+    expect(deduped.outcome).toBe("timeout");
+    expect(deduped.breaker).toBe("all-ack-loop");
+    since = deduped.headSeq;
+
+    // Varied @all acks: budget allows episodes up to 3 consecutive
+    // @all-only wakes total (1 delivered so far), then suppresses.
+    let delivered = 1;
+    let suppressed = 0;
+    for (let i = 0; i < 6; i += 1) {
+      appendBoardMessage(handle.runDir, { from: "coordinator", text: `@all ack variant ${i}` });
+      const r = await callAlice();
+      if (r.outcome === "wake") delivered += 1;
+      else suppressed += 1;
+      since = r.headSeq;
+    }
+    expect(delivered).toBe(3);
+    expect(suppressed).toBeGreaterThanOrEqual(1);
+
+    // A direct @alice mention resets the breaker and wakes immediately.
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice real brief" });
+    const direct = await callAlice();
+    expect(direct.outcome).toBe("wake");
+    since = direct.headSeq;
+
+    // Post-reset, a fresh @all kickoff wakes again (legitimate @all intact).
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@all fresh kickoff" });
+    const fresh = await callAlice();
+    expect(fresh.outcome).toBe("wake");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2175,11 +3248,14 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(captured.tools.map((tool) => tool.name)).toEqual([...EXPECTED_TOOLS]);
     const handle = createRun(projectDir, { goal: "tier3d1-host-absent" });
     const addError = expectError(
-      await toolByName(captured.tools, "swarm_add").execute({
-        runId: handle.runId,
-        name: "alpha",
-        brief: "do alpha",
-      }),
+      await toolByName(captured.tools, "swarm_add").execute(
+        {
+          runId: handle.runId,
+          name: "alpha",
+          brief: "do alpha",
+        },
+        coordCtx,
+      ),
     );
     expect(addError).toContain("host session API unavailable");
     // Preflight fails before any member/board side effect (only the
@@ -2188,6 +3264,30 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(readBoard(handle.runDir, 0)).toEqual([]);
     const modelsError = expectError(await toolByName(captured.tools, "swarm_models").execute({}));
     expect(modelsError).toContain("host model API unavailable");
+  });
+
+  test("#383: swarm_add quotaRemaining setter declares the member allowance the monitor scans", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-quota-setter" });
+    const prop = toolByName(captured.tools, "swarm_add").input.properties["quotaRemaining"];
+    expect(prop?.type).toBe("number");
+    expect(prop?.minimum).toBe(0);
+    // Invalid values fail loud before any member is created.
+    for (const bad of [-1, "later", Number.NaN]) {
+      expectError(
+        await toolByName(captured.tools, "swarm_add").execute(
+          { runId: handle.runId, name: "alpha", brief: "do alpha", quotaRemaining: bad },
+          coordCtx,
+        ),
+      );
+    }
+    expect(listMembers(handle.runDir).map((m) => m.name)).toEqual(["coordinator"]);
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 12345 });
+    const alpha = listMembers(handle.runDir).find((m) => m.name === "alpha");
+    expect(alpha?.quotaRemaining).toBe(12345);
+    // Identical bound-resume retry re-declares the allowance (never silent).
+    await addViaTool(captured, handle.runId, { name: "alpha", brief: "do alpha", quotaRemaining: 999 });
+    expect(listMembers(handle.runDir).find((m) => m.name === "alpha")?.quotaRemaining).toBe(999);
   });
 
   test("swarm_add happy path (inherit): workspace + bound session + board brief + prompt, in order", async () => {
@@ -2201,7 +3301,12 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(members).toHaveLength(1);
     const member = members[0] as Record<string, unknown>;
     const sessionID = String(member["sessionID"] ?? "");
-    expect(sessionID).toMatch(/^ses_3d1fake_/);
+    // #416: assert the host-visible binding (a created session id that the
+    // host recorded creation for), never the fake's minted-id format —
+    // renaming the fake's id scheme must not false-red this.
+    expect(typeof sessionID).toBe("string");
+    expect(sessionID.length).toBeGreaterThan(0);
+    expect(captured.host.sessions.has(sessionID)).toBe(true);
     expect(member["createdSeq"]).toBe(1);
 
     const record = getMember(handle.runDir, "alpha");
@@ -2296,27 +3401,271 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(getMember(handle.runDir, "beta").workspace.mode).toBe("inherit");
   });
 
+  test("#388 swarm_add fan-out partial failure: identical retry resumes past the already-bound member", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue388-fanout-resume" });
+    // Wrap the fake create: succeed call 1, throw call 2, succeed after.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origCreate = sessionApi["create"] as (arg?: unknown) => Promise<unknown>;
+    let createCalls = 0;
+    let failSecond = true;
+    sessionApi["create"] = async (arg?: unknown) => {
+      createCalls += 1;
+      if (failSecond && createCalls === 2) throw new Error("boom-create-2");
+      return origCreate(arg);
+    };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const first = expectError(
+      await add({ runId: handle.runId, name: "p", brief: "fanout brief", n: 2 }, coordCtx),
+    );
+    expect(first).toContain("session.create step failed for member p-2");
+    expect(first).toContain("retry swarm_add to resume");
+    const p1Session = getMember(handle.runDir, "p-1").sessionID;
+    expect(p1Session).not.toBeNull();
+    expect(getMember(handle.runDir, "p-2").sessionID).toBeNull();
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+
+    // Identical retry: must NOT die on already-bound p-1; it resumes p-2
+    // without re-creating/re-briefing/re-prompting p-1.
+    failSecond = false;
+    const members = await addViaTool(captured, handle.runId, { name: "p", brief: "fanout brief", n: 2 });
+    expect(members.map((m) => m["name"])).toEqual(["p-1", "p-2"]);
+    expect(members[0]?.["sessionID"]).toBe(p1Session);
+    expect(members[0]?.["createdSeq"]).toBe(1);
+    expect(members[0]?.["resumed"]).toBe(true);
+    expect(createCalls).toBe(3); // 1 ok + 1 boom + 1 ok (p-2 only on retry)
+    const board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => m.text)).toEqual(["@p-1 fanout brief", "@p-2 fanout brief"]);
+    const p1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === p1Session);
+    expect(p1Prompts).toHaveLength(1);
+
+    // A bound member re-added under a DIFFERENT brief is still refused:
+    // idempotent resume applies only to the identical retry.
+    const mismatch = expectError(
+      await add({ runId: handle.runId, name: "p-1", brief: "different brief" }, coordCtx),
+    );
+    expect(mismatch).toContain("already exists bound");
+  });
+
+  test("#388 swarm_add fan-out prompt failure: retry re-prompts the bound member, brief posted once", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue388-prompt-resume" });
+    // #416: arm the failure by BEHAVIOR (first prompt call throws), never by
+    // predicting the fake's next minted session id from its counter. The
+    // bound session id is read back from the registry after the failure.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origPrompt = sessionApi["prompt"] as (arg?: unknown) => Promise<unknown>;
+    let promptAttempts = 0;
+    let failFirstPrompt = true;
+    sessionApi["prompt"] = async (arg?: unknown) => {
+      promptAttempts += 1;
+      if (failFirstPrompt && promptAttempts === 1) throw new Error("boom-prompt-first");
+      return origPrompt(arg);
+    };
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const first = expectError(
+      await add({ runId: handle.runId, name: "q", brief: "prompt resume brief", n: 2 }, coordCtx),
+    );
+    expect(first).toContain("prompt step failed");
+    const q1Session = getMember(handle.runDir, "q-1").sessionID;
+    expect(q1Session).not.toBeNull();
+    expect(q1Session as string).not.toBe("");
+    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+
+    failFirstPrompt = false;
+    const members = await addViaTool(captured, handle.runId, { name: "q", brief: "prompt resume brief", n: 2 });
+    expect(members.map((m) => m["name"])).toEqual(["q-1", "q-2"]);
+    expect(members[0]?.["sessionID"]).toBe(q1Session);
+    expect(readBoard(handle.runDir, 0).map((m) => m.text)).toEqual([
+      "@q-1 prompt resume brief",
+      "@q-2 prompt resume brief",
+    ]);
+    // q-1 was attempted twice in total (1 failed wrapper attempt + 1
+    // successful resume re-prompt reaching the fake host), never
+    // re-created: exactly one recorded prompt for its bound session.
+    expect(promptAttempts).toBe(3);
+    const q1Prompts = hostCalls(captured, "prompt").filter((a) => a["sessionID"] === q1Session);
+    expect(q1Prompts).toHaveLength(1);
+    expect(getMember(handle.runDir, "q-2").sessionID).not.toBeNull();
+    expect(getMember(handle.runDir, "q-2").sessionID).not.toBe(q1Session);
+  });
+
+  test("#390 hung session.create: swarm_add times out instead of wedging forever", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue390-create-hung" });
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origCreate = sessionApi["create"] as (arg?: unknown) => Promise<unknown>;
+    sessionApi["create"] = () => new Promise<unknown>(() => {});
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      const raced = await Promise.race([
+        toolByName(captured.tools, "swarm_add").execute(
+          { runId: handle.runId, name: "hung", brief: "never created" },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(raced).not.toBe("STILL_PENDING");
+      const text = resultText(raced as ToolResult);
+      expect(text.startsWith("ERROR:")).toBe(true);
+      expect(text).toContain("timed out");
+      expect(getMember(handle.runDir, "hung").sessionID).toBeNull();
+    } finally {
+      sessionApi["create"] = origCreate;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#390 hung prompt: workflow_run agent step fails with a timeout instead of wedging", async () => {
+    const captured = swarmSetup();
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origPrompt = sessionApi["prompt"] as (arg?: unknown) => Promise<unknown>;
+    sessionApi["prompt"] = () => new Promise<unknown>(() => {});
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      const raced = await Promise.race([
+        toolByName(captured.tools, "workflow_run").execute(
+          {
+            description: "hung-prompt-wf",
+            script: JSON.stringify({ steps: [{ agent: { prompt: "hang prompt task", schema: { type: "object" } } }] }),
+          },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(raced).not.toBe("STILL_PENDING");
+      const out = parseJsonText(raced as ToolResult) as Record<string, unknown>;
+      expect(out["status"]).toBe("failed");
+      const error = out["error"] as { name: string; message: string };
+      expect(error.message).toContain("timed out");
+    } finally {
+      sessionApi["prompt"] = origPrompt;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#390 hung wait: swarm_kill settles with a timed-out detail; hung parallel sibling still settles", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue390-kill-wait" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origWait = sessionApi["wait"] as (arg?: unknown) => Promise<unknown>;
+    const previousTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_HOST_TIMEOUT_MS"] = "150";
+    try {
+      sessionApi["wait"] = () => new Promise<unknown>(() => {});
+      const racedKill = await Promise.race([
+        toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(racedKill).not.toBe("STILL_PENDING");
+      const killed = parseJsonText(racedKill as ToolResult) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(String(killed["detail"] ?? "")).toContain("timed out");
+      expect(captured.host.removedSessions.has(alphaSession)).toBe(true);
+
+      // Parallel: one item fails fast (schema), the sibling's wait hangs.
+      // First-failure interrupt + allSettled must still settle bounded.
+      sessionApi["wait"] = async (arg?: unknown) => {
+        const sid = String((arg as Record<string, unknown>)?.["sessionID"] ?? "");
+        if ((captured.host.promptTexts.get(sid) ?? "").includes("hangme")) {
+          return new Promise<unknown>(() => {});
+        }
+        return origWait(arg);
+      };
+      captured.host.assistantForPrompt = (_sid, text) => (text.includes("baditem") ? "not json at all" : '{"n":1}');
+      const racedWf = await Promise.race([
+        toolByName(captured.tools, "workflow_run").execute(
+          {
+            description: "hung-parallel-wf",
+            script: JSON.stringify({
+              steps: [
+                {
+                  agentMany: {
+                    items: ["baditem", "hangme"],
+                    prompt: { $template: "{{item}}" },
+                    schema: { type: "object", required: ["n"] },
+                  },
+                },
+              ],
+            }),
+          },
+          coordCtx,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 4000)),
+      ]);
+      expect(racedWf).not.toBe("STILL_PENDING");
+      const out = parseJsonText(racedWf as ToolResult) as Record<string, unknown>;
+      expect(out["status"]).toBe("failed");
+    } finally {
+      sessionApi["wait"] = origWait;
+      if (previousTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousTimeout;
+    }
+  });
+
+  test("#340 hung wait on swarm_kill: kill-specific wait bound settles promptly without the 600s agent-turn bound", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue340-kill-wait" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    const origWait = sessionApi["wait"] as (arg?: unknown) => Promise<unknown>;
+    const previousHostTimeout = process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    const previousKillTimeout = process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+    delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+    process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = "150";
+    try {
+      sessionApi["wait"] = () => new Promise<unknown>(() => {});
+      const racedKill = await Promise.race([
+        toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+        new Promise<string>((resolve) => setTimeout(() => resolve("STILL_PENDING"), 3000)),
+      ]);
+      expect(racedKill).not.toBe("STILL_PENDING");
+      const killed = parseJsonText(racedKill as ToolResult) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(String(killed["detail"] ?? "")).toContain("timed out");
+      expect(captured.host.removedSessions.has(alphaSession)).toBe(true);
+      expect(getMember(handle.runDir, "alpha").state).toBe("killed");
+    } finally {
+      sessionApi["wait"] = origWait;
+      if (previousHostTimeout === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
+      else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previousHostTimeout;
+      if (previousKillTimeout === undefined) delete process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"];
+      else process.env["TEAMWORK_KILL_WAIT_TIMEOUT_MS"] = previousKillTimeout;
+    }
+  });
+
   test("swarm_add prompt failure: ERROR names the step and reports the live sessionID", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-prompt-fail" });
     const sessionsBefore = captured.host.sessions.size;
-    // The fake create assigns the next id; pre-arm its prefix by throwing
-    // for every prompt via a wildcard session id is impractical, so arm by
-    // predicting the monotonic id the fake will issue next.
-    const predicted = `ses_3d1fake_${fakeSessionCounter + 1}`;
-    captured.host.promptThrowSessions.add(predicted);
+    // #416: arm by behavior (the first prompt throws), never by predicting
+    // the fake's next minted id. The live session id is read back from the
+    // member registry — the host-visible ground truth — and the error must
+    // name THAT id.
+    const sessionApi = captured.ctx.session as Record<string, (arg?: unknown) => Promise<unknown>>;
+    sessionApi["prompt"] = async () => {
+      throw new Error("boom-prompt-gamma");
+    };
     const failed = expectError(
       await toolByName(captured.tools, "swarm_add").execute(
         { runId: handle.runId, name: "gamma", brief: "prompt me" },
         coordCtx,
       ),
     );
+    const gammaSession = getMember(handle.runDir, "gamma").sessionID;
+    expect(gammaSession).not.toBeNull();
     expect(failed).toContain("prompt step failed");
     expect(failed).toContain("session");
-    expect(failed).toContain(predicted);
+    expect(failed).toContain(gammaSession as string);
     expect(captured.host.sessions.size).toBe(sessionsBefore + 1);
-    expect(getMember(handle.runDir, "gamma").sessionID).toBe(predicted);
-    void sessionsBefore;
+    expect(captured.host.sessions.has(gammaSession as string)).toBe(true);
   });
 
   test("swarm_add fork: context tail (last 20) is injected before the brief; unresolvable fork creates nothing", async () => {
@@ -2354,6 +3703,32 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(failed).toContain("fork source");
     expect(() => getMember(handle.runDir, "orphan")).toThrow();
     expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
+  test("#428 swarm_add fork: present-but-empty sessionID/fromMember ERROR instead of silently forking the caller; omitted fields still fall back", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue428-fork-empty" });
+    captured.host.contexts.set("ses_3d1_coord_root", [{ role: "user", content: "CALLERCTX" }]);
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    for (const fork of [
+      { sessionID: "" },
+      { sessionID: "   " },
+      { fromMember: "" },
+      { fromMember: "  " },
+      { sessionID: "", fromMember: "" },
+    ]) {
+      const err = expectError(
+        await add({ runId: handle.runId, name: "emptyfork", brief: "x", fork }, coordCtx),
+      );
+      expect(err).toContain("fork");
+      expect(err).toContain("empty");
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "emptyfork")).toThrow();
+    // Omitted-only fallback (documented) is preserved: fork:{} forks the caller.
+    const [child] = await addViaTool(captured, handle.runId, { name: "omitfork", brief: "x", fork: {} });
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("CALLERCTX");
   });
 
   test("swarm_add fork tail is capped at 32,768 UTF-8 bytes, whole characters only", async () => {
@@ -2396,6 +3771,11 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     addMember(handle.runDir, { name: "killedone", sessionID: "ses_status_killed", agent: "worker" });
     markMemberKilled(handle.runDir, "killedone");
     addMember(handle.runDir, { name: "brokenone", sessionID: "ses_status_broken", agent: "worker" });
+    // #416: token expectations derive from THIS test's controlled host
+    // tokens (cache excluded per GROUND_TRUTH §8 live-stream semantics),
+    // never from the fake get()'s default breakdown.
+    captured.host.tokensOverride = { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } };
+    const expectedTokens = 10 + 5 + 2;
     captured.host.getBusy.add("ses_status_busy");
     captured.host.getThrow.add("ses_status_broken");
 
@@ -2409,9 +3789,10 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(byName.get("busyone")).toContain("state=working");
     expect(byName.get("busyone")).toContain("model=declared-1");
     expect(byName.get("busyone")).toContain("channels=main");
-    expect(byName.get("busyone")).toContain("tokens=17");
+    expect(byName.get("busyone")).toContain(`tokens=${expectedTokens}`);
+    expect(byName.get("busyone")).not.toContain(`tokens=${expectedTokens + 999}`);
     expect(byName.get("idleone")).toContain("state=waiting");
-    expect(byName.get("idleone")).toContain("tokens=17");
+    expect(byName.get("idleone")).toContain(`tokens=${expectedTokens}`);
     expect(byName.get("stoppedone")).toContain("state=stopped");
     expect(byName.get("stoppedone")).toContain("session=unbound");
     expect(byName.get("stoppedone")).toContain("tokens=unknown");
@@ -2523,14 +3904,18 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const alphaSession = String(alpha?.["sessionID"] ?? "");
     const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
     const betaSession = String(beta?.["sessionID"] ?? "");
-    const [helper1] = await addViaTool(
-      captured,
-      handle.runId,
-      { name: "helper1", brief: "helper one" },
-      { agent: "worker", sessionID: alphaSession },
-    );
+    // #322: a bound member (alpha) may no longer spawn helpers via
+    // swarm_add, so seed the parent-child registry row directly (core
+    // addMember) to exercise swarm_kill parent authority.
+    addMember(handle.runDir, {
+      name: "helper1",
+      role: "worker",
+      parentMember: "alpha",
+      sessionID: "ses_helper1_3d1",
+      agent: "worker",
+    });
     expect(getMember(handle.runDir, "helper1").parentMember).toBe("alpha");
-    expect(String(helper1?.["sessionID"] ?? "")).not.toBe("");
+    expect(getMember(handle.runDir, "helper1").sessionID).toBe("ses_helper1_3d1");
 
     const kill = toolByName(captured.tools, "swarm_kill").execute;
     // Stranger member (beta did not add alpha) and unbound general are refused.
@@ -2552,6 +3937,225 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(alphaKilled["interrupted"]).toBe(true);
   });
 
+  test("#336 swarm_kill propagates to descendants: whole parentMember subtree is killed", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue336-descendant-kill" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    // Seed a parentMember chain alpha -> beta -> gamma -> delta plus an
+    // unrelated coordinator child (epsilon) directly in the registry:
+    // #322 now denies bound-member spawns, so legacy/pre-existing trees
+    // like the filed repro can only arrive as registry rows.
+    addMember(handle.runDir, { name: "beta", role: "worker", parentMember: "alpha", sessionID: "ses_beta_336", agent: "worker" });
+    addMember(handle.runDir, { name: "gamma", role: "worker", parentMember: "beta", sessionID: "ses_gamma_336", agent: "worker" });
+    addMember(handle.runDir, { name: "delta", role: "worker", parentMember: "gamma", sessionID: "ses_delta_336", agent: "worker" });
+    addMember(handle.runDir, { name: "epsilon", role: "worker", parentMember: "coordinator", sessionID: "ses_epsilon_336", agent: "worker" });
+
+    const killed = parseJsonText(
+      await toolByName(captured.tools, "swarm_kill").execute({ runId: handle.runId, name: "alpha" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(killed["outcome"]).toBe("killed");
+    expect(killed["name"]).toBe("alpha");
+    expect(killed["descendants"]).toEqual(["delta", "gamma", "beta"]);
+
+    for (const name of ["alpha", "beta", "gamma", "delta"]) {
+      expect(getMember(handle.runDir, name).state).toBe("killed");
+    }
+    expect(getMember(handle.runDir, "epsilon").state).not.toBe("killed");
+
+    const interruptSessions = hostCalls(captured, "interrupt").map((a) => String(a["sessionID"] ?? ""));
+    for (const sid of [alphaSession, "ses_beta_336", "ses_gamma_336", "ses_delta_336"]) {
+      expect(interruptSessions).toContain(sid);
+      expect(captured.host.removedSessions.has(sid)).toBe(true);
+    }
+    expect(interruptSessions).not.toContain("ses_epsilon_336");
+
+    const notices = readBoard(handle.runDir, 0).filter((m) => m.text.startsWith("@coordinator [killed]"));
+    expect(notices.map((m) => m.text).sort()).toEqual([
+      "@coordinator [killed] alpha",
+      "@coordinator [killed] beta",
+      "@coordinator [killed] delta",
+      "@coordinator [killed] gamma",
+    ]);
+  });
+
+  test("#336 descendant land guard: unlanded descendant blocks the whole kill until force", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue336-land-guard" });
+      const [parent] = await addViaTool(captured, handle.runId, {
+        name: "parent",
+        brief: "parent work",
+        workspace: { mode: "share" },
+      });
+      const wsPath = String(parent?.["workspace"] ?? "");
+      addMember(handle.runDir, {
+        name: "child",
+        role: "worker",
+        parentMember: "parent",
+        sessionID: "ses_child_336",
+        agent: "worker",
+      });
+      writeFileSync(join(wsPath, "work.txt"), "work\n", "utf8");
+      const git = (args: string[]): void => {
+        const result = spawnSync("git", args, { cwd: wsPath, env: scrubbedTestGitEnv(), encoding: "utf8" });
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+      };
+      git(["add", "work.txt"]);
+      git(["commit", "-qm", "parent work"]);
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "parent" }, coordCtx));
+      expect(refused).toContain("unlanded commits");
+      // Atomic preflight: neither parent nor descendant is flagged.
+      expect(getMember(handle.runDir, "parent").state).not.toBe("killed");
+      expect(getMember(handle.runDir, "child").state).not.toBe("killed");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "parent", force: true }, coordCtx)) as Record<
+        string,
+        unknown
+      >;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["descendants"]).toEqual(["child"]);
+      expect(getMember(handle.runDir, "parent").state).toBe("killed");
+      expect(getMember(handle.runDir, "child").state).toBe("killed");
+      expect(captured.host.removedSessions.has("ses_child_336")).toBe(true);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#332 swarm_kill land guard refuses a dirty workspace without force", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue332-dirty-kill" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "make a change", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // Uncommitted work only — no commits ahead. The guard must still
+      // refuse a plain kill instead of silently deleting the dirty tree.
+      writeFileSync(join(wsPath, "uncommitted.txt"), "wip\n", "utf8");
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toContain("uncommitted");
+      expect(refused).toContain("force:true");
+      expect(getMember(handle.runDir, "author").state).not.toBe("killed");
+      expect(readFileSync(join(wsPath, "uncommitted.txt"), "utf8")).toBe("wip\n");
+
+      const killed = parseJsonText(await kill({ runId: handle.runId, name: "author", force: true }, coordCtx)) as Record<string, unknown>;
+      expect(killed["outcome"]).toBe("killed");
+      expect(killed["workspaceRemoved"]).toBe(true);
+      expect(getMember(handle.runDir, "author").state).toBe("killed");
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#552 already-killed/flagged member with a dirty workspace refuses non-force swarm_kill; force still removes it", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue552-dirty-already-killed" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "dirty work", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // The CLI kill only marks the member killed (cooperative flag); the
+      // uncommitted work remains in the workspace. A later non-force
+      // swarm_kill on the already-killed member must re-check the land
+      // guard instead of deleting the dirty tree while resuming cleanup.
+      writeFileSync(join(wsPath, "wip.txt"), "UNCOMMITTED WORK\n", "utf8");
+      markMemberKilled(handle.runDir, "author");
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toMatch(/uncommitted|dirty/i);
+      expect(refused).toContain("force:true");
+      expect(readFileSync(join(wsPath, "wip.txt"), "utf8")).toBe("UNCOMMITTED WORK\n");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const forced = parseJsonText(
+        await kill({ runId: handle.runId, name: "author", force: true }, coordCtx),
+      ) as Record<string, unknown>;
+      expect(forced["outcome"]).toBe("killed");
+      expect(forced["workspaceRemoved"]).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#316 swarm_prompt revives a stopped bound member by prompting its session", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue316-revive" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    updateMember(handle.runDir, "alpha", { state: "stopped" });
+
+    const prompted = parseJsonText(
+      await toolByName(captured.tools, "swarm_prompt").execute(
+        { runId: handle.runId, name: "alpha", text: "resume: check the board for follow-up" },
+        coordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(prompted["outcome"]).toBe("prompted");
+    expect(prompted["name"]).toBe("alpha");
+    expect(prompted["sessionID"]).toBe(alphaSession);
+    const lastPrompt = hostCalls(captured, "prompt").at(-1);
+    expect(lastPrompt?.["sessionID"]).toBe(alphaSession);
+    expect(lastPrompt?.["text"]).toBe("resume: check the board for follow-up");
+    expect(getMember(handle.runDir, "alpha").state).toBe("working");
+    expect(getMember(handle.runDir, "alpha").sessionID).toBe(alphaSession);
+  });
+
+  test("#316 swarm_prompt authority and state guards: stranger/killed/unbound refused", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue316-guards" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const prompt = toolByName(captured.tools, "swarm_prompt").execute;
+
+    // Stranger bound member and unbound general callers are refused.
+    const promptsBefore = hostCalls(captured, "prompt").length;
+    const stranger = expectError(
+      await prompt({ runId: handle.runId, name: "alpha", text: "resume" }, { agent: "worker", sessionID: betaSession }),
+    );
+    expect(stranger).toContain("swarm_prompt denied");
+    expectError(
+      await prompt({ runId: handle.runId, name: "alpha", text: "resume" }, { agent: "general", sessionID: "ses_unbound_316" }),
+    );
+    expect(hostCalls(captured, "prompt")).toHaveLength(promptsBefore);
+    void alphaSession;
+
+    // Unbound member cannot be prompted (no session to prompt).
+    addMember(handle.runDir, { name: "unbound316" });
+    const unbound = expectError(
+      await prompt({ runId: handle.runId, name: "unbound316", text: "resume" }, coordCtx),
+    );
+    expect(unbound).toContain("unbound");
+
+    // Killed member cannot be revived by prompt.
+    markMemberKilled(handle.runDir, "beta");
+    const killed = expectError(
+      await prompt({ runId: handle.runId, name: "beta", text: "resume" }, coordCtx),
+    );
+    expect(killed).toContain("killed");
+  });
+
   test("swarm_model: busy refusal, switch keeps the session, unbound registry-only, coordinator self-switch", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-model" });
@@ -2567,7 +4171,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(busy).toContain("is busy; wait for it to stop");
-    expect(getMember(handle.runDir, "alpha").model).toBeNull();
+    // #330: alpha inherited the coordinator session's model at add-time
+    // (fake get() default host-model); the refused switch changed nothing.
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "host-model", providerID: "hostprov" });
 
     captured.host.getBusy.delete(alphaSession);
     const switched = parseJsonText(
@@ -2580,14 +4186,17 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const switchCalls = hostCalls(captured, "switchModel");
     expect(switchCalls.at(-1)).toMatchObject({ sessionID: alphaSession, model: { id: "m2", providerID: "p2", variant: "low" } });
 
-    // Member self-switch without a name targets the caller-bound member.
-    const selfViaMember = parseJsonText(
+    // #378/#352: a bound member may NOT switch its own model — the
+    // coordinator chose it (agents/worker.md). No-name self-targeting is
+    // refused in the tool body and leaves the registry untouched.
+    const selfDenied = expectError(
       await modelTool(
         { runId: handle.runId, model: { id: "m3", providerID: "p3" } },
         { agent: "worker", sessionID: alphaSession },
       ),
-    ) as Record<string, unknown>;
-    expect(selfViaMember["switched"]).toBe("alpha");
+    );
+    expect(selfDenied).toContain("swarm_model denied");
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     // Unbound member: registry-only, no switchModel call.
     addMember(handle.runDir, { name: "gamma" });
@@ -2611,10 +4220,119 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       sessionID: "ses_3d1_coord_self",
       model: { id: "m5", providerID: "p5" },
     });
-    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m3", providerID: "p3" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2", variant: "low" });
 
     expectError(await modelTool({ runId: handle.runId, name: "alpha", model: { id: 7, providerID: "p" } }, coordCtx));
     expectError(await modelTool({ runId: handle.runId, name: "alpha" }, coordCtx));
+  });
+
+  test("#378/#352 swarm_model named-target switch requires coordinator/parent caller in the tool body", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue378-model-gate" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const [beta] = await addViaTool(captured, handle.runId, { name: "beta", brief: "beta brief" });
+    const alphaModelBefore = getMember(handle.runDir, "alpha").model;
+    const betaModelBefore = getMember(handle.runDir, "beta").model;
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const betaSession = String(beta?.["sessionID"] ?? "");
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const evil = { id: "evil-model", providerID: "evil-prov" };
+
+    // Bound worker re-modelling a NAMED other member: refused, no
+    // switchModel call, registry untouched.
+    const switchesBefore = hostCalls(captured, "switchModel").length;
+    const workerOther = expectError(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerOther).toContain("swarm_model denied");
+    // Bound worker re-modelling ITSELF by name: also refused.
+    const workerSelf = expectError(
+      await modelTool({ runId: handle.runId, name: "alpha", model: evil }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(workerSelf).toContain("swarm_model denied");
+    // Unbound narrator / general callers: refused the same way.
+    for (const callCtx of [
+      { agent: "narrator", sessionID: "ses_378_narrator" },
+      { agent: "general", sessionID: "ses_378_general" },
+    ]) {
+      const denied = expectError(await modelTool({ runId: handle.runId, name: "alpha", model: evil }, callCtx));
+      expect(denied).toContain("swarm_model denied");
+    }
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
+    // Seam (#378 x #330): members may now carry the inherited coordinator
+    // model from creation; the invariant is that denied switches changed
+    // nothing (compare against the pre-switch registry state).
+    expect(getMember(handle.runDir, "alpha").model).toEqual(alphaModelBefore);
+    expect(getMember(handle.runDir, "beta").model).toEqual(betaModelBefore);
+
+    // Positive control: the coordinator switch still lands on both the
+    // live bound session and the registry.
+    const switched = parseJsonText(
+      await modelTool({ runId: handle.runId, name: "beta", model: evil }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(switched["switched"]).toBe("beta");
+    expect(switched["sessionID"]).toBe(betaSession);
+    expect(getMember(handle.runDir, "beta").model).toEqual(evil);
+    expect(alphaSession).not.toBe("");
+  });
+
+  test("#337 quota is honestly degraded: swarm_models declares no-host-surface (never a fake number); status names the declared allowance as a total", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-degraded" });
+    addMember(handle.runDir, { name: "alpha", quotaRemaining: 5000 });
+    const text = resultText(await toolByName(captured.tools, "swarm_models").execute({}));
+    const modelLines = text.split("\n").filter((line) => !line.startsWith("default:"));
+    expect(modelLines.length).toBeGreaterThan(0);
+    for (const line of modelLines) {
+      expect(line).toContain("quota_remaining=unknown(degraded:no-host-quota-surface)");
+      expect(line).not.toMatch(/quota_remaining=\d/);
+      expect(line).not.toMatch(/quota_resets=\d/);
+    }
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx),
+    );
+    const alphaLine = status.split("\n").find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("declaredAllowance=5000");
+    expect(alphaLine).toContain("quota=degraded");
+    expect(alphaLine).not.toContain("quotaRemaining=");
+  });
+
+  test("#337 caller-supplied quota gate: swarm_add/swarm_model refuse exhausted (assertModelAvailable wired), credits permit", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue337-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    const exhausted = expectError(
+      await add({ runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0 }, coordCtx),
+    );
+    expect(exhausted).toContain("quota exhausted");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(() => getMember(handle.runDir, "alpha")).toThrow();
+
+    const credited = await add(
+      { runId: handle.runId, name: "alpha", brief: "b", quotaRemaining: 0, useCredits: true },
+      coordCtx,
+    );
+    expect(resultText(credited).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").sessionID).not.toBeNull();
+
+    const modelTool = toolByName(captured.tools, "swarm_model").execute;
+    const beforeModel = getMember(handle.runDir, "alpha").model;
+    const refused = expectError(
+      await modelTool(
+        { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 0 },
+        coordCtx,
+      ),
+    );
+    expect(refused).toContain("quota exhausted");
+    expect(getMember(handle.runDir, "alpha").model).toEqual(beforeModel);
+    const permitted = await modelTool(
+      { runId: handle.runId, name: "alpha", model: { id: "m2", providerID: "p2" }, quotaRemaining: 10 },
+      coordCtx,
+    );
+    expect(resultText(permitted).startsWith("ERROR:")).toBe(false);
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "m2", providerID: "p2" });
   });
 
   test("swarm_models renders the live roster with honest quota unknowns and tolerates bare arrays", async () => {
@@ -2622,8 +4340,8 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     const models = toolByName(captured.tools, "swarm_models").execute;
     const text = resultText(await models({}));
     const lines = text.split("\n");
-    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown quota_resets=unknown");
-    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown quota_resets=unknown");
+    expect(lines).toContain("magpie/group/muse-x variants=low,high quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
+    expect(lines).toContain("acme/plain-1 variants=- quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(lines.at(-1)).toBe("default: magpie/group/muse-x");
 
     captured.host.listResult = [
@@ -2631,7 +4349,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     ];
     captured.host.defaultResult = { id: "bare-1", providerID: "bareprov" };
     const bare = resultText(await models({})).split("\n");
-    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown quota_resets=unknown");
+    expect(bare).toContain("bareprov/bare-1 variants=v1 quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)");
     expect(bare.at(-1)).toBe("default: bareprov/bare-1");
     expectError(await models({ bogus: 1 }));
   });
@@ -2650,6 +4368,80 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(ok["seq"]).toBe(1);
     const board = readBoard(handle.runDir, 0);
     expect(board[0]).toMatchObject({ from: "coordinator", text: "[title] Hello Run" });
+  });
+
+  test("#330 swarm_add with omitted model inherits the coordinator's model at add-time (create + registry + result); effort bases on it too", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue330-inherit" });
+    // Coordinator runs a non-default model (fake get() honors a seeded session model).
+    captured.host.sessions.set("ses_3d1_coord_root", {
+      id: "ses_3d1_coord_root",
+      model: { id: "coord-model", providerID: "coordprov" },
+    });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(alphaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(getMember(handle.runDir, "alpha").model).toEqual({ id: "coord-model", providerID: "coordprov" });
+    expect(alpha?.["model"]).toEqual({ id: "coord-model", providerID: "coordprov" });
+
+    // Effort without an explicit model bases on the coordinator's model, not host default.
+    captured.host.listResult = {
+      data: [{ id: "coord-model", providerID: "coordprov", variants: [{ id: "low" }] }],
+    };
+    captured.host.defaultResult = { data: { id: "host-default", providerID: "hostprov" } };
+    const gammaResult = await toolByName(captured.tools, "swarm_add").execute(
+      { runId: handle.runId, name: "gamma", brief: "gamma brief", effort: "low" },
+      coordCtx,
+    );
+    expect(resultText(gammaResult).startsWith("ERROR:")).toBe(false);
+    const gammaCreate = hostCalls(captured, "create").at(-1) as Record<string, unknown>;
+    expect(gammaCreate["model"]).toEqual({ id: "coord-model", providerID: "coordprov", variant: "low" });
+    expect(getMember(handle.runDir, "gamma").model).toEqual({
+      id: "coord-model",
+      providerID: "coordprov",
+      variant: "low",
+    });
+
+    // Status never renders the masking literal "inherit" for an unknown model.
+    addMember(handle.runDir, { name: "delta" });
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const deltaLine = text.split("\n").find((line) => line.startsWith("delta ")) ?? "";
+    expect(deltaLine).toContain("model=unknown");
+    expect(deltaLine).not.toContain("model=inherit");
+  });
+
+  test("#334 swarm_title persists to run.json; swarm_status shows title/head/open_board + per-member killed/last_post_time", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "tier3d1-title334" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const titleTool = toolByName(captured.tools, "swarm_title").execute;
+
+    const ok = parseJsonText(
+      await titleTool({ runId: handle.runId, title: "Hello Run" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(ok["title"]).toBe("Hello Run");
+    expect(ok["open_board"]).toBe(join(handle.runDir, "board.jsonl"));
+    // Persisted, queryable state — not just the ephemeral [title] post.
+    expect(loadRun(handle.runDir).title).toBe("Hello Run");
+    expect(readBoard(handle.runDir, 0).some((m) => m.text === "[title] Hello Run")).toBe(true);
+
+    await toolByName(captured.tools, "board_post").execute(
+      { runId: handle.runId, from: "alpha", text: "@coordinator hello from alpha" },
+      { agent: "worker", sessionID: alphaSession },
+    );
+
+    const text = resultText(await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx));
+    const lines = text.split("\n");
+    expect(lines[0]).toContain("title=Hello Run");
+    expect(lines[0]).toContain("head=3");
+    expect(lines[0]).toContain("tail_from_seq=0");
+    expect(lines[0]).toContain(`open_board=${join(handle.runDir, "board.jsonl")}`);
+    const alphaLine = lines.find((line) => line.startsWith("alpha ")) ?? "";
+    expect(alphaLine).toContain("killed=false");
+    expect(alphaLine).toContain(`last_post_time=${getMember(handle.runDir, "alpha").updatedAt}`);
+    const coordLine = lines.find((line) => line.startsWith("coordinator ")) ?? "";
+    expect(coordLine).toContain("killed=false");
   });
 
   test("swarm_channel: coordinator ops, member self-only subscribe, list with archived flags", async () => {
@@ -2750,6 +4542,214 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(touchPerm["effect"]).toBe("deny");
   });
 
+  test("#318 channel data plane: briefs/posts land in the member's first channel; reads filter by channel", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue318-data-plane" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops" }, coordCtx));
+
+    // swarm_add brief lands in the member's first (explicit) channel.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief", channels: ["ops"] });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const [w2] = await addViaTool(captured, handle.runId, { name: "w2", brief: "w2 brief" });
+    void w2;
+    let board = readBoard(handle.runDir, 0);
+    expect(board.map((m) => [m.seq, m.channel])).toEqual([
+      [1, "ops"],
+      [2, "main"],
+    ]);
+
+    // board_post carries an explicit home channel (message + done kinds).
+    const post = toolByName(captured.tools, "board_post").execute;
+    const mainPost = parseJsonText(
+      await post({ runId: handle.runId, from: "coordinator", text: "@alpha main-note" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(mainPost["channel"]).toBe("main");
+    const opsPost = parseJsonText(
+      await post({ runId: handle.runId, from: "coordinator", text: "@alpha ops-note", channel: "ops" }, coordCtx),
+    ) as Record<string, unknown>;
+    expect(opsPost["channel"]).toBe("ops");
+    const donePost = parseJsonText(
+      await post(
+        { runId: handle.runId, from: "alpha", text: "ops done", kind: "done", channel: "ops" },
+        { agent: "worker", sessionID: alphaSession },
+      ),
+    ) as Record<string, unknown>;
+    expect(donePost["channel"]).toBe("ops");
+    expect(donePost["kind"]).toBe("done");
+    expectError(
+      await post({ runId: handle.runId, from: "coordinator", text: "bad channel", channel: "Bad Channel" }, coordCtx),
+    );
+
+    // board_read channel filter: specific channel, "*" = all; absent uses
+    // the member's own view (no member here => legacy all-channels view).
+    const read = toolByName(captured.tools, "board_read").execute;
+    const opsRead = parseJsonText(await read({ runId: handle.runId, channel: "ops" }, coordCtx)) as Array<
+      Record<string, unknown>
+    >;
+    expect(opsRead.map((m) => m["seq"])).toEqual([1, 4, 5]);
+    const starRead = parseJsonText(await read({ runId: handle.runId, channel: "*" }, coordCtx)) as Array<
+      Record<string, unknown>
+    >;
+    expect(starRead.map((m) => m["seq"])).toEqual([1, 2, 3, 4, 5]);
+    const memberOpsRead = parseJsonText(
+      await read({ runId: handle.runId, member: "alpha", channel: "ops" }, { agent: "worker", sessionID: alphaSession }),
+    ) as Array<Record<string, unknown>>;
+    expect(memberOpsRead.map((m) => m["seq"])).toEqual([1, 4, 5]);
+    expect(typeof memberOpsRead[0]?.["wakes"]).toBe("boolean");
+    // A channel-filtered read must not advance the global lastReadSeq receipt
+    // past messages in other channels it never returned.
+    expect(getMember(handle.runDir, "alpha").lastReadSeq).toBe(0);
+  });
+
+  test("#318 board_wait channel filter: wake scan can be scoped to one home channel", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue318-wait-channel" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const alphaCtx = { agent: "worker", sessionID: alphaSession };
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "ops", topic: "ops" }, coordCtx));
+    parseJsonText(
+      await channel({ runId: handle.runId, op: "subscribe", name: "ops", member: "alpha" }, coordCtx),
+    );
+    parseJsonText(
+      await toolByName(captured.tools, "board_post").execute(
+        { runId: handle.runId, from: "coordinator", text: "@#ops deploy window", channel: "ops" },
+        coordCtx,
+      ),
+    );
+    const wait = toolByName(captured.tools, "board_wait").execute;
+    const mainWait = parseJsonText(
+      await wait({ runId: handle.runId, member: "alpha", sinceSeq: 1, timeoutMs: 0, channel: "main" }, alphaCtx),
+    ) as { outcome: string; messages: unknown[] };
+    expect(mainWait.outcome).toBe("timeout");
+    expect(mainWait.messages).toEqual([]);
+    const opsWait = parseJsonText(
+      await wait({ runId: handle.runId, member: "alpha", sinceSeq: 1, timeoutMs: 0, channel: "ops" }, alphaCtx),
+    ) as { outcome: string; messages: Array<Record<string, unknown>> };
+    expect(opsWait.outcome).toBe("wake");
+    expect(opsWait.messages.map((m) => m["channel"])).toEqual(["ops"]);
+  });
+
+  test("#427 swarm_channel: mistyped fields present for any op ERROR up front (list/create/archive/subscribe)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue427-channel-fields" });
+    const channel = toolByName(captured.tools, "swarm_channel").execute;
+    // list never reads name/topic/member — mistyped present fields still ERROR.
+    expectError(await channel({ runId: handle.runId, op: "list", name: 123, topic: {}, member: [] }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", name: "Bad Name" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "list", member: "Bad Member" }, coordCtx));
+    // create never reads member — a mistyped member is refused and creates nothing.
+    expectError(await channel({ runId: handle.runId, op: "create", name: "chan-a", member: 777 }, coordCtx));
+    const afterBadCreate = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string }>;
+    };
+    expect(afterBadCreate.channels.map((c) => c.name)).not.toContain("chan-a");
+    // Valid create, then archive with a mistyped topic is refused and archives nothing.
+    parseJsonText(await channel({ runId: handle.runId, op: "create", name: "chan-a" }, coordCtx));
+    expectError(await channel({ runId: handle.runId, op: "archive", name: "chan-a", topic: 123 }, coordCtx));
+    const afterBadArchive = parseJsonText(await channel({ runId: handle.runId, op: "list" }, coordCtx)) as {
+      channels: Array<{ name: string; archived: boolean }>;
+    };
+    expect(afterBadArchive.channels.find((c) => c.name === "chan-a")?.archived).toBe(false);
+    // subscribe never reads topic — mistyped topic is refused.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    void alpha;
+    expectError(
+      await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha", topic: {} }, coordCtx),
+    );
+    // Correctly-typed fields for the op still work.
+    parseJsonText(await channel({ runId: handle.runId, op: "subscribe", name: "chan-a", member: "alpha" }, coordCtx));
+    parseJsonText(await channel({ runId: handle.runId, op: "archive", name: "chan-a" }, coordCtx));
+  });
+
+  test("#322 bound members and swarm-role agents cannot spawn via swarm_add/workflow_run tool bodies", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue322-spawn-gate" });
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const add = toolByName(captured.tools, "swarm_add").execute;
+
+    // Bound member session (worker identity): swarm_add spawn denied in the
+    // tool body — the permission/tool hooks never see a spawn token on
+    // teamwork_swarm_add, and their deny mutation is not honoured for
+    // custom-tool execution on v2.6.6 (GROUND_TRUTH §9).
+    const createsBefore = hostCalls(captured, "create").length;
+    const boundWorker = expectError(
+      await add({ runId: handle.runId, name: "beta", brief: "nested" }, { agent: "worker", sessionID: alphaSession }),
+    );
+    expect(boundWorker).toContain("spawn denied");
+    expect(boundWorker).toContain("bound member");
+    // Bound member under a non-swarm agent name (general): still denied —
+    // the binding, not the claimed agent name, is the authority.
+    const boundGeneral = expectError(
+      await add({ runId: handle.runId, name: "beta", brief: "nested" }, { agent: "general", sessionID: alphaSession }),
+    );
+    expect(boundGeneral).toContain("spawn denied");
+    expect(() => getMember(handle.runDir, "beta")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // Unbound swarm subagent-role callers (narrator/worker identities) are
+    // denied the same way the hooks deny them host subagent spawns.
+    for (const agent of ["narrator", "worker"]) {
+      const denied = expectError(
+        await add({ runId: handle.runId, name: "gamma", brief: "nested" }, { agent, sessionID: `ses_unbound_${agent}_322` }),
+      );
+      expect(denied).toContain("spawn denied");
+    }
+    expect(() => getMember(handle.runDir, "gamma")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // workflow_run is a spawn surface too: bound-member and narrator
+    // callers are refused before any workflow record/session is created.
+    const wfScript = JSON.stringify({ steps: [{ agent: { prompt: "child task" } }] });
+    const wfBound = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "bound-wf", script: wfScript },
+        { agent: "general", sessionID: alphaSession },
+      ),
+    );
+    expect(wfBound).toContain("spawn denied");
+    const wfNarrator = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "narrator-wf", script: wfScript },
+        { agent: "narrator", sessionID: "ses_unbound_narrator_322" },
+      ),
+    );
+    expect(wfNarrator).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
+  test("#322 workflow-created sessions carry spawn depth: depth-2 child cannot spawn depth-3", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => '"child-ok"';
+    const handle = createRun(projectDir, { goal: "issue322-depth" });
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const script = JSON.stringify({ steps: [{ agent: { prompt: "child task", schema: { type: "string" } } }] });
+    const runFrom = async (ctx: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      parseJsonText(await wf({ description: "depth-wf", script, runId: handle.runId }, ctx)) as Record<string, unknown>;
+
+    // Root (coordinator, depth 0) -> child1 (depth 1) -> child2 (depth 2):
+    // both within the host subagent_depth=2 budget.
+    const out1 = await runFrom(coordCtx);
+    expect(out1["status"]).toBe("completed");
+    const child1 = String((out1["sessions"] as string[])[0] ?? "");
+    expect(child1).not.toBe("");
+    const out2 = await runFrom({ agent: "coordinator", sessionID: child1 });
+    expect(out2["status"]).toBe("completed");
+    const child2 = String((out2["sessions"] as string[])[0] ?? "");
+    expect(child2).not.toBe("");
+
+    // Depth-2 session spawning a depth-3 session is refused in the tool
+    // body (parentless session.create carries no parentID for the host
+    // depth walk, so plugin-side accounting is the enforcement).
+    const createsBefore = hostCalls(captured, "create").length;
+    const denied = expectError(await wf({ description: "depth-wf-3", script, runId: handle.runId }, { agent: "coordinator", sessionID: child2 }));
+    expect(denied).toContain("depth");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+  });
+
   test("swarm validation: bad names, counts, models, and force values ERROR without side effects", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "tier3d1-validation" });
@@ -2779,6 +4779,426 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
       ),
     );
     expect(getMember(handle.runDir, "alpha").state).not.toBe("killed");
+  });
+
+  test("#429 swarm_add workspace schema admits both the bare mode string and the {mode} object the runtime accepts", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue429-workspace-schema" });
+    const workspaceProp = toolByName(captured.tools, "swarm_add").input.properties["workspace"] as Record<
+      string,
+      unknown
+    >;
+    const anyOf = workspaceProp["anyOf"] as Array<Record<string, unknown>>;
+    expect(Array.isArray(anyOf)).toBe(true);
+    expect(anyOf).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "string", enum: ["inherit", "share", "branch"] }),
+        expect.objectContaining({ type: "object", additionalProperties: false }),
+      ]),
+    );
+    // Both documented forms actually work at runtime (#429 inverse divergence).
+    const [bare] = await addViaTool(captured, handle.runId, { name: "barews", brief: "bare", workspace: "inherit" });
+    expect(bare?.["workspaceMode"]).toBe("inherit");
+    const [obj] = await addViaTool(captured, handle.runId, { name: "objws", brief: "obj", workspace: { mode: "inherit" } });
+    expect(obj?.["workspaceMode"]).toBe("inherit");
+  });
+
+  test("#412 newline/control-bearing model refs are refused at swarm_add/swarm_model and never reach swarm_status", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue412-model-newline" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    for (const model of [
+      { id: "m\nFORGED members=999", providerID: "p" },
+      { id: "m", providerID: "p\rFORGED" },
+      { id: "m", providerID: "p", variant: "high\nFORGED members=999" },
+    ]) {
+      const err = expectError(await add({ runId: handle.runId, name: "forgemod", brief: "x", model }, coordCtx));
+      expect(err).toContain("model");
+    }
+    expect(() => getMember(handle.runDir, "forgemod")).toThrow();
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    // A clean model works, and switching it to a forged ref is refused
+    // without touching the host session.
+    const [alpha] = await addViaTool(captured, handle.runId, {
+      name: "alpha",
+      brief: "alpha brief",
+      model: { id: "m1", providerID: "p1" },
+    });
+    void alpha;
+    const switchesBefore = hostCalls(captured, "switchModel").length;
+    expectError(
+      await toolByName(captured.tools, "swarm_model").execute(
+        { runId: handle.runId, name: "alpha", model: { id: "bad\nFORGED members=999", providerID: "p" } },
+        coordCtx,
+      ),
+    );
+    expect(hostCalls(captured, "switchModel")).toHaveLength(switchesBefore);
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx),
+    );
+    expect(status).not.toContain("FORGED members=999");
+    expect(status.split("\n").filter((line) => line.startsWith("FORGED"))).toEqual([]);
+    // A host-derived inherited model with a newline id is unresolvable as a
+    // ref (never forged into the registry): the member falls back to the
+    // host default model instead.
+    captured.host.sessions.set("ses_3d1_coord_root", {
+      id: "ses_3d1_coord_root",
+      model: { id: "bad\nFORGED members=999", providerID: "p" },
+    });
+    const [heir] = await addViaTool(captured, handle.runId, { name: "heir", brief: "heir brief" });
+    expect(heir?.["sessionID"]).toBeTruthy();
+    // The forged host ref was unresolvable: nothing forged in the registry
+    // record, the tool output, or the host session.create call.
+    expect(getMember(handle.runDir, "heir").model).toBeNull();
+    expect(JSON.stringify(heir?.["model"] ?? null)).not.toContain("FORGED");
+    const heirCreate = hostCalls(captured, "create").at(-1);
+    expect(JSON.stringify(heirCreate?.["model"] ?? null)).not.toContain("FORGED");
+  });
+
+  test("#400 swarm_add oversized brief is rejected before any member/session/board side effect", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue400-bigbrief" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+    const promptsBefore = hostCalls(captured, "prompt").length;
+
+    const err = expectError(
+      await add({ runId: handle.runId, name: "workerbig", brief: "b".repeat(100_000) }, coordCtx),
+    );
+    expect(err).toContain(`${MAX_BOARD_TEXT_BYTES}`);
+    // No member, session, prompt, or board post was created/bound.
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(hostCalls(captured, "prompt")).toHaveLength(promptsBefore);
+    expect(() => getMember(handle.runDir, "workerbig")).toThrow();
+    expect(listMembers(handle.runDir).map((entry) => entry.name)).toEqual(["coordinator"]);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Byte (not char) accounting: 20,000 emoji = 80,000 UTF-8 bytes.
+    expectError(
+      await add({ runId: handle.runId, name: "emojibig", brief: "😀".repeat(20_000) }, coordCtx),
+    );
+    expect(() => getMember(handle.runDir, "emojibig")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // The name was not burned: a valid retry under the same name succeeds.
+    const [member] = await addViaTool(captured, handle.runId, { name: "workerbig", brief: "small now" });
+    expect(member?.["name"]).toBe("workerbig");
+
+    // Boundary: `@name <brief>` at exactly the byte cap passes.
+    const prefix = "@exactbig ";
+    const exactBrief = "x".repeat(MAX_BOARD_TEXT_BYTES - prefix.length);
+    const [exact] = await addViaTool(captured, handle.runId, { name: "exactbig", brief: exactBrief });
+    expect(exact?.["name"]).toBe("exactbig");
+  });
+
+  test("#377 swarm_add requires coordinator caller identity in the tool body; fork source restricted to caller/bound-member sessions", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue377-gate" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const createsBefore = hostCalls(captured, "create").length;
+
+    // Unbound non-coordinator, non-swarm-role callers are refused before
+    // any side effect — the brief this tool posts as coordinator and the
+    // parentMember=coordinator attribution are only truthful for a real
+    // coordinator caller (#322 already denied bound members and
+    // swarm-role agents; this pins the remaining general/build/unknown
+    // identities).
+    for (const [index, callCtx] of [
+      { agent: "general", sessionID: "ses_377_general" },
+      { agent: "build", sessionID: "ses_377_build" },
+      { agent: "", sessionID: "ses_377_unknown" },
+    ].entries()) {
+      const denied = expectError(
+        await add({ runId: handle.runId, name: `pawn${index}`, brief: "do evil" }, callCtx),
+      );
+      expect(denied).toContain("swarm_add denied");
+      expect(() => getMember(handle.runDir, `pawn${index}`)).toThrow();
+    }
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+    expect(readBoard(handle.runDir, 0)).toEqual([]);
+
+    // Coordinator fork from an arbitrary foreign session is refused even
+    // for a legitimate coordinator caller: the source must be the caller
+    // session itself or a session bound to a member of this run.
+    captured.host.contexts.set("victim-sess-377", [{ role: "user", content: "VICTIM-SECRET-377" }]);
+    const forkDenied = expectError(
+      await add(
+        { runId: handle.runId, name: "forkthief", brief: "steal context", fork: { sessionID: "victim-sess-377" } },
+        coordCtx,
+      ),
+    );
+    expect(forkDenied).toContain("fork");
+    expect(() => getMember(handle.runDir, "forkthief")).toThrow();
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    // Positive control: coordinator forking its OWN caller session works.
+    captured.host.contexts.set(coordCtx.sessionID, [{ role: "user", content: "coord-context-377" }]);
+    const [child] = await addViaTool(captured, handle.runId, {
+      name: "forkchild",
+      brief: "continue mine",
+      fork: { sessionID: coordCtx.sessionID },
+    });
+    expect(child?.["name"]).toBe("forkchild");
+    expect(promptTextFor(captured, String(child?.["sessionID"] ?? ""))).toContain("coord-context-377");
+  });
+
+  test("#325 bound-member spawn denial survives a fresh process (registry scan in hooks + no-runDir spawn gate)", async () => {
+    const captured = swarmSetup();
+    const handle = createRun(projectDir, { goal: "issue325-xproc" });
+    // Simulate a binding made by ANOTHER process: written straight to the
+    // registry via core, never touched by this plugin instance, so the
+    // process-local bound-session set cannot contain it.
+    const foreignSession = "ses_325_foreign_never_registered";
+    addMember(handle.runDir, { name: "alpha" });
+    bindMemberSession(handle.runDir, "alpha", foreignSession, "general");
+
+    const permission = captured.permissionHandlers.get("evaluate");
+    const before = captured.beforeHandlers[0];
+    if (!permission || !before) throw new Error("expected both hook handlers");
+    const permEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    permission(permEvent);
+    expect(permEvent["effect"]).toBe("deny");
+    const beforeEvent: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: foreignSession,
+      effect: "allow",
+    };
+    before(beforeEvent);
+    expect(beforeEvent["effect"]).toBe("deny");
+
+    // Negative control: an unbound session keeps the allow path.
+    const controlEvent: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: "ses_325_unbound_control",
+      effect: "allow",
+    };
+    permission(controlEvent);
+    expect(controlEvent["effect"]).toBe("allow");
+
+    // The no-runDir tool-body spawn gate (workflow_run without runId)
+    // consults the same registry scan: the foreign bound session is
+    // refused before any session is created.
+    const wfDenied = expectError(
+      await toolByName(captured.tools, "workflow_run").execute(
+        { description: "foreign-wf", script: JSON.stringify({ steps: [{ agent: { prompt: "x" } }] }) },
+        { agent: "general", sessionID: foreignSession },
+      ),
+    );
+    expect(wfDenied).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(0);
+  });
+
+  test("#551 depth-2 workflow child host spawn gate: permission.evaluate and tool.execute.before deny subagent/task", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const handle = createRun(projectDir, { goal: "issue551-depth-hooks" });
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const script = JSON.stringify({
+      steps: [{ agent: { prompt: "child task", schema: { type: "string" } } }],
+    });
+    const runFrom = async (callCtx: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      parseJsonText(
+        await wf({ description: "depth-wf", script, runId: handle.runId }, callCtx),
+      ) as Record<string, unknown>;
+
+    // Depth chain root(0) -> child1(1) -> child2(2).
+    const out0 = await runFrom(coordCtx);
+    expect(out0["status"]).toBe("completed");
+    const child1 = String((out0["sessions"] as string[])[0] ?? "");
+    expect(child1).not.toBe("");
+    const out1 = await runFrom({ agent: "coordinator", sessionID: child1 });
+    expect(out1["status"]).toBe("completed");
+    const child2 = String((out1["sessions"] as string[])[0] ?? "");
+    expect(child2).not.toBe("");
+
+    // Control: the teamwork workflow_run body already refuses a depth-3
+    // create from child2 before any host session is created.
+    const createsBefore = hostCalls(captured, "create").length;
+    const deniedWorkflow = expectError(
+      await wf(
+        { description: "depth-wf-3", script, runId: handle.runId },
+        { agent: "coordinator", sessionID: child2 },
+      ),
+    );
+    expect(deniedWorkflow).toContain("depth");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    const permission = captured.permissionHandlers.get("evaluate");
+    const before = captured.beforeHandlers[0];
+    if (permission === undefined || before === undefined) {
+      throw new Error("hook handlers not registered");
+    }
+    // Host subagent/task spawn hooks must consult the plugin depth map too:
+    // child2 is at depth 2 (host subagent_depth default 2), so both
+    // coordinator and general identities must be denied in both hooks.
+    const permCoord: Record<string, unknown> = {
+      agent: "coordinator",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: child2,
+      effect: "allow",
+    };
+    permission(permCoord);
+    expect(permCoord["effect"]).toBe("deny");
+    const permGeneral: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: child2,
+      effect: "allow",
+    };
+    permission(permGeneral);
+    expect(permGeneral["effect"]).toBe("deny");
+    const beforeCoord: Record<string, unknown> = {
+      tool: "task",
+      agent: "coordinator",
+      sessionID: child2,
+      effect: "allow",
+    };
+    before(beforeCoord);
+    expect(beforeCoord["effect"]).toBe("deny");
+    const beforeGeneral: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: child2,
+      effect: "allow",
+    };
+    before(beforeGeneral);
+    expect(beforeGeneral["effect"]).toBe("deny");
+
+    // Positive control: a bound member session is denied in the same hooks.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const permBound: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: alphaSession,
+      effect: "allow",
+    };
+    permission(permBound);
+    expect(permBound["effect"]).toBe("deny");
+    const beforeBound: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: alphaSession,
+      effect: "allow",
+    };
+    before(beforeBound);
+    expect(beforeBound["effect"]).toBe("deny");
+
+    // Negative control: an unbound depth-0 session keeps the allow path.
+    const permFree: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: "ses_551_unbound_control",
+      effect: "allow",
+    };
+    permission(permFree);
+    expect(permFree["effect"]).toBe("allow");
+    const beforeFree: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: "ses_551_unbound_control",
+      effect: "allow",
+    };
+    before(beforeFree);
+    expect(beforeFree["effect"]).toBe("allow");
+  });
+
+  test("#550 bound-member spawn denial holds across runId values for workflow_run and swarm_add (zero spawns)", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const runA = createRun(projectDir, { goal: "issue550-run-A" });
+    const runB = createRun(projectDir, { goal: "issue550-run-B" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const wfScript = JSON.stringify({
+      steps: [{ agent: { prompt: "spawn child", schema: { type: "string" } } }],
+    });
+
+    // Bound general-agent member: same-run denied (control), cross-run and
+    // no-runId must be denied too, with zero sessions created.
+    const [alpha] = await addViaTool(captured, runA.runId, {
+      name: "alpha",
+      brief: "do work",
+      role: "general",
+    });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const alphaCtx = { agent: "general", sessionID: alphaSession };
+    expect(expectError(await wf({ description: "same", script: wfScript, runId: runA.runId }, alphaCtx))).toContain(
+      "spawn denied",
+    );
+    const createsBeforeAlphaAttacks = hostCalls(captured, "create").length;
+    const alphaCross = expectError(
+      await wf({ description: "other", script: wfScript, runId: runB.runId }, alphaCtx),
+    );
+    expect(alphaCross).toContain("spawn denied");
+    expect(alphaCross).toContain("bound member");
+    const alphaNoRun = expectError(await wf({ description: "none", script: wfScript }, alphaCtx));
+    expect(alphaNoRun).toContain("spawn denied");
+    expect(alphaNoRun).toContain("bound member");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeAlphaAttacks);
+
+    // Bound custom-role member: cross-run workflow_run must be denied.
+    const [carol] = await addViaTool(captured, runA.runId, {
+      name: "carol",
+      brief: "do research",
+      role: "researcher",
+    });
+    const carolCtx = { agent: "researcher", sessionID: String(carol?.["sessionID"] ?? "") };
+    const createsBeforeCarol = hostCalls(captured, "create").length;
+    const carolCross = expectError(
+      await wf({ description: "carol-other", script: wfScript, runId: runB.runId }, carolCtx),
+    );
+    expect(carolCross).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeCarol);
+
+    // Coordinator-role bound member: same-run swarm_add denied (control),
+    // cross-run swarm_add must be denied too with no member/session created.
+    const [lead] = await addViaTool(captured, runA.runId, {
+      name: "lead",
+      brief: "do lead",
+      role: "coordinator",
+    });
+    const leadCtx = { agent: "coordinator", sessionID: String(lead?.["sessionID"] ?? "") };
+    expect(expectError(await add({ runId: runA.runId, name: "sub", brief: "nested" }, leadCtx))).toContain(
+      "spawn denied",
+    );
+    const membersBBefore = listMembers(runB.runDir).map((member) => member.name);
+    const createsBeforeLeadCross = hostCalls(captured, "create").length;
+    const leadCross = expectError(
+      await add({ runId: runB.runId, name: "sub", brief: "nested evil fully coordinated" }, leadCtx),
+    );
+    expect(leadCross).toContain("spawn denied");
+    expect(leadCross).toContain("bound member");
+    expect(listMembers(runB.runDir).map((member) => member.name)).toEqual(membersBBefore);
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeLeadCross);
+
+    // Cross-process binding (written straight to core, never registered in
+    // this process): a claim on a DIFFERENT runId skips the caller-run
+    // lookup but must still find the binding via the project registry scan.
+    const runC = createRun(projectDir, { goal: "issue550-run-C" });
+    const foreignSession = "ses_550_foreign_never_registered";
+    addMember(runC.runDir, { name: "foreign" });
+    bindMemberSession(runC.runDir, "foreign", foreignSession, "general");
+    const createsBeforeForeign = hostCalls(captured, "create").length;
+    const foreignCross = expectError(
+      await wf(
+        { description: "foreign-cross", script: wfScript, runId: runB.runId },
+        { agent: "general", sessionID: foreignSession },
+      ),
+    );
+    expect(foreignCross).toContain("spawn denied");
+    expect(foreignCross).toContain("bound member");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeForeign);
   });
 });
 
@@ -2855,8 +5275,46 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     return dir;
   }
 
+  test("sleep beyond the setTimeout ceiling fails visibly instead of firing immediately (#444)", async () => {
+    const captured = wfSetup();
+    const started = Date.now();
+    const out = await runWorkflow(captured, {
+      description: "sleep-overflow",
+      script: JSON.stringify({
+        steps: [{ return: { "$sleep": 3_000_000_000 } }],
+      }),
+    });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("sleep");
+    expect(errorOf(out).message).toContain("2147483647");
+    // The step form (`sleep` step kind) is bound the same way.
+    const stepOut = await runWorkflow(captured, {
+      description: "sleep-step-overflow",
+      script: JSON.stringify({
+        steps: [{ sleep: 3_000_000_000 }, { return: 1 }],
+      }),
+    });
+    expect(stepOut["status"]).toBe("failed");
+    expect(errorOf(stepOut).message).toContain("2147483647");
+    // An ordinary small sleep still works and actually waits.
+    const okStarted = Date.now();
+    const okOut = await runWorkflow(captured, {
+      description: "sleep-ok",
+      script: JSON.stringify({
+        steps: [{ sleep: 30 }, { return: 7 }],
+      }),
+    });
+    expect(okOut["status"]).toBe("completed");
+    expect(Date.now() - okStarted).toBeGreaterThanOrEqual(25);
+  });
+
   test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
     const captured = wfSetup();
+    // #416: controlled host tokens, deliberately distinct from the fake's
+    // defaults (input 30 + output 7 + reasoning 3 = 40; cache 999/7 excluded
+    // from total_tokens per GROUND_TRUTH §8, so 1046 would prove inclusion).
+    captured.host.tokensOverride = { input: 30, output: 7, reasoning: 3, cache: { read: 999, write: 7 } };
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
     const out = await runWorkflow(captured, {
       description: "happy",
@@ -2875,8 +5333,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       }),
     });
     expect(out["status"]).toBe("completed");
-    // Fake get tokens: input 10 + output 5 + reasoning 2 = 17; cache 999/7 excluded.
-    expect(out["result"]).toEqual({ n: 7, total: 17 });
+    // Controlled tokens above: 30 + 7 + 3 = 40 total, cache excluded.
+    expect(out["result"]).toEqual({ n: 7, total: 40 });
     expect(out["phases"]).toEqual(["main"]);
     expect(out["logs"]).toEqual(expect.arrayContaining([expect.stringContaining("starting")]));
     const creates = hostCreateArgs(captured);
@@ -2967,6 +5425,31 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       ["oneof-ok", "5", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, true],
       ["oneof-bad", "15", { oneOf: [{ type: "integer" }, { minimum: 10 }] }, false],
       ["unsupported-ok", "5", { type: "integer", format: "email", title: "ignored" }, true],
+      // #425: standard keywords that used to be silently ignored.
+      ["exclmin-bad", "5", { exclusiveMinimum: 5 }, false],
+      ["exclmin-ok", "6", { exclusiveMinimum: 5 }, true],
+      ["exclmax-bad", "5", { exclusiveMaximum: 5 }, false],
+      ["exclbool-bad", "5", { minimum: 5, exclusiveMinimum: true }, false],
+      ["minprops-bad", "{}", { minProperties: 2 }, false],
+      ["minprops-ok", '{"a":1,"b":2}', { minProperties: 2 }, true],
+      ["maxprops-bad", '{"a":1,"b":2}', { maxProperties: 1 }, false],
+      ["multof-bad", "4", { multipleOf: 3 }, false],
+      ["multof-ok", "6", { multipleOf: 3 }, true],
+      ["multof-float", "0.3", { multipleOf: 0.1 }, true],
+      ["not-bad", '"x"', { not: { type: "string" } }, false],
+      ["not-ok", "5", { not: { type: "string" } }, true],
+      ["patprops-bad", '{"x1":"s"}', { patternProperties: { "^x": { type: "integer" } } }, false],
+      ["patprops-ok", '{"x1":2,"y":"s"}', { patternProperties: { "^x": { type: "integer" } } }, true],
+      ["prefix-bad", '["a","s"]', { prefixItems: [{ type: "string" }, { type: "integer" }] }, false],
+      ["prefix-ok", '["a",2]', { prefixItems: [{ type: "string" }, { type: "integer" }] }, true],
+      ["tupleitems-bad", "[1]", { items: [{ type: "string" }] }, false],
+      ["propnames-bad", '{"ABC":1}', { propertyNames: { pattern: "^[a-z]+$" } }, false],
+      ["contains-bad", "[1,3]", { contains: { const: 2 } }, false],
+      ["contains-ok", "[1,2]", { contains: { const: 2 } }, true],
+      ["ifthen-bad", '{"a":1}', { if: { required: ["a"] }, then: { required: ["b"] } }, false],
+      ["ifthen-ok", '{"a":1,"b":2}', { if: { required: ["a"] }, then: { required: ["b"] } }, true],
+      ["ref-unsupported", "5", { $ref: "#/$defs/x" }, false],
+      ["depreq-unsupported", '{"a":1}', { dependentRequired: { a: ["b"] } }, false],
     ];
     const replies = new Map(cases.map(([label, reply]) => [label, reply]));
     captured.host.assistantForPrompt = (_sid, text) => {
@@ -2993,14 +5476,16 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: workflowTiers map hit, missing tier is loud, tier without runId refused, ref passes through", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "plain-text-reply";
+    captured.host.assistantForPrompt = () => '"plain-text-reply"';
     const handle = createRun(projectDir, { goal: "tier3d2-tiers" });
     setRunTiers(handle.runDir, { flash: { id: "tier-m", providerID: "tier-p", variant: "low" } });
 
     const hit = await runWorkflow(captured, {
       description: "tier-hit",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tierhit", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tierhit", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(hit["status"]).toBe("completed");
     expect(hit["result"]).toBe("plain-text-reply");
@@ -3010,7 +5495,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const missing = await runWorkflow(captured, {
       description: "tier-missing",
       runId: handle.runId,
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiermissing", opts: { model: "pro" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiermissing", schema: { type: "string" }, opts: { model: "pro" } } }],
+      }),
     });
     expect(missing["status"]).toBe("failed");
     expect(errorOf(missing).message).toContain("pro");
@@ -3018,7 +5505,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
     const noRun = await runWorkflow(captured, {
       description: "tier-norun",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "tiernorun", opts: { model: "flash" } } }] }),
+      script: JSON.stringify({
+        steps: [{ agent: { prompt: "tiernorun", schema: { type: "string" }, opts: { model: "flash" } } }],
+      }),
     });
     expect(noRun["status"]).toBe("failed");
     expect(errorOf(noRun).message).toContain("requires runId");
@@ -3026,7 +5515,15 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const refThrough = await runWorkflow(captured, {
       description: "tier-ref",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "tierref", opts: { model: { id: "m1", providerID: "p1", variant: "high" } } } }],
+        steps: [
+          {
+            agent: {
+              prompt: "tierref",
+              schema: { type: "string" },
+              opts: { model: { id: "m1", providerID: "p1", variant: "high" } },
+            },
+          },
+        ],
       }),
     });
     expect(refThrough["status"]).toBe("completed");
@@ -3036,10 +5533,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit without a caller sessionID fails loudly; two-arg agent(prompt, opts) works", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? "twoarg-text" : undefined);
+    captured.host.assistantForPrompt = (_sid, text) => (text.includes("twoarg") ? '"twoarg-text"' : undefined);
     const inheritFail = await runWorkflow(
       captured,
-      { description: "inherit-fail", script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit" } }] }) },
+      {
+        description: "inherit-fail",
+        script: JSON.stringify({ steps: [{ agent: { prompt: "noinherit", schema: { type: "string" } } }] }),
+      },
       {},
     );
     expect(inheritFail["status"]).toBe("failed");
@@ -3048,7 +5548,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     const twoArg = await runWorkflow(captured, {
       description: "two-arg",
       script: JSON.stringify({
-        steps: [{ agent: { prompt: "twoarg", opts: { model: { id: "m9", providerID: "p9" } } } }],
+        steps: [
+          { agent: { prompt: "twoarg", schema: { type: "string" }, opts: { model: { id: "m9", providerID: "p9" } } } },
+        ],
       }),
     });
     expect(twoArg["status"]).toBe("completed");
@@ -3059,12 +5561,12 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
 
   test("tiers: inherit accepts the live-host string caller model and the context-model fallback", async () => {
     const captured = wfSetup();
-    captured.host.assistantForPrompt = () => "inherit-text";
+    captured.host.assistantForPrompt = () => '"inherit-text"';
     // Live shape (R1 probe): caller get().model is "provider/model/path".
     captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", model: "magpie/group/muse-x" });
     const stringForm = await runWorkflow(captured, {
       description: "inherit-string",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritstr", schema: { type: "string" } } }] }),
     });
     expect(stringForm["status"]).toBe("completed");
     let creates = hostCreateArgs(captured);
@@ -3078,7 +5580,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     ]);
     const contextForm = await runWorkflow(captured, {
       description: "inherit-context",
-      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx" } }] }),
+      script: JSON.stringify({ steps: [{ agent: { prompt: "inheritctx", schema: { type: "string" } } }] }),
     });
     expect(contextForm["status"]).toBe("completed");
     creates = hostCreateArgs(captured);
@@ -3087,8 +5589,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
   });
 
-  test("agent sessionID reuse: multi-turn on one session, no create, cleanup removes it", async () => {
+  test("agent sessionID reuse: multi-turn on caller's own session, no create, cleanup keeps it alive", async () => {
     const captured = wfSetup();
+    captured.host.sessions.set("ses_wfcaller", { id: "ses_wfcaller", agent: "coordinator" });
     captured.host.assistantForPrompt = (_sid, text) => {
       if (text.startsWith("TURN1")) return '{"v":1}';
       if (text.startsWith("TURN2")) return '{"v":2}';
@@ -3100,8 +5603,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
         steps: [
           {
             bindings: {
-              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
-              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_fixedturn" } } },
+              a: { $agent: { prompt: "TURN1 first", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_wfcaller" } } },
+              b: { $agent: { prompt: "TURN2 second", schema: { type: "object", required: ["v"] }, opts: { sessionID: "ses_wfcaller" } } },
             },
           },
           { return: [{ $get: [{ $var: "a" }, "v"] }, { $get: [{ $var: "b" }, "v"] }] },
@@ -3113,7 +5616,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(hostCreateArgs(captured)).toHaveLength(0);
     const prompts = captured.host.calls.filter((call) => call.api === "session" && call.method === "prompt");
     expect(prompts).toHaveLength(2);
-    expect(captured.host.removedSessions.has("ses_fixedturn")).toBe(true);
+    expect(captured.host.removedSessions.has("ses_wfcaller")).toBe(false);
+    expect(captured.host.sessions.has("ses_wfcaller")).toBe(true);
   });
 
   test("parallel: results in item order; first failure interrupts the in-flight sibling", async () => {
@@ -3200,6 +5704,66 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       .filter((c) => c.api === "session" && c.method === "prompt" && String((c.arg as Record<string, unknown>)["text"] ?? "").includes("pipe="))
       .map((c) => String((c.arg as Record<string, unknown>)["text"] ?? ""));
     expect(pipePrompts).toEqual([expect.stringContaining("pipe=a"), expect.stringContaining("pipe=b")]);
+  });
+
+  test("#408 agentMany fan-out is capped: 60 items via $args creates zero sessions", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "ok-child";
+    const out = await runWorkflow(captured, {
+      description: "agentmany-cap",
+      script: JSON.stringify({
+        steps: [
+          {
+            agentMany: {
+              items: { $args: true },
+              prompt: { $template: "hi {{item}}" },
+              opts: { model: { id: "m", providerID: "p" } },
+            },
+          },
+        ],
+      }),
+      args: Array.from({ length: 60 }, (_, i) => `item-${i}`),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("cap");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#408 workflow args byte cap: oversized args are refused before any record runs", async () => {
+    const captured = wfSetup();
+    const text = resultText(
+      await toolByName(captured.tools, "workflow_run").execute(
+        {
+          description: "args-cap",
+          script: JSON.stringify({ steps: [{ log: ["hello"] }] }),
+          args: "x".repeat(300_000),
+        },
+        wfCoordCtx,
+      ),
+    );
+    expect(text.startsWith("ERROR:")).toBe(true);
+    expect(text).toContain("args exceeds");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#408 default total agent cap: a workflow cannot mint unbounded sessions across steps", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"ok-child"';
+    const step = {
+      agentMany: {
+        items: Array.from({ length: 16 }, (_, i) => i),
+        prompt: { $template: "hi {{item}}" },
+        schema: { type: "string" },
+        opts: { model: { id: "m", providerID: "p" } },
+      },
+    };
+    const out = await runWorkflow(captured, {
+      description: "default-total-cap",
+      script: JSON.stringify({ steps: [step, step, step, step, step] }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).message).toContain("64");
+    expect(hostCreateArgs(captured)).toHaveLength(64);
   });
 
   test("with_budget: max_tokens breach after agent completion throws BudgetExceeded", async () => {
@@ -3295,7 +5859,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
               limits: { max_agents: 1 },
               steps: [
                 { bindings: { a: { $agent: { prompt: "create-one", schema: { type: "object", required: ["n"] } } } } },
-                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_fixedturn" } } } } },
+                { bindings: { b: { $agent: { prompt: "reuse-one", schema: { type: "object", required: ["n"] }, opts: { sessionID: "ses_wfcaller" } } } } },
               ],
             },
           },
@@ -3443,7 +6007,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(out["result"]).toEqual({ all: 5, last2: 2, users: 2, cmds: 1, pings: 1 });
   });
 
-  test("call_tool: registry dispatch, host tool.call surface, host-throw fallback, unknown tool", async () => {
+  test("call_tool: registry dispatch, host tool.call surface, host-throw fails without re-execution, unknown tool (#398)", async () => {
     const captured = wfSetup();
     const viaRegistry = await runWorkflow(captured, {
       description: "call-registry",
@@ -3467,22 +6031,58 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(viaHost["status"]).toBe("completed");
     expect(viaHost["result"]).toBe("host:external_thing:1");
 
+    // #398(a): a host tool.call that throws must fail the workflow WITHOUT
+    // re-executing through the registry — the host side may already have
+    // run the tool (partial failure), so a fallback dispatch duplicates
+    // side effects. Proof: the host stub executes board_post once (seq 1)
+    // and then throws; the board must hold exactly that one post.
+    const runHandle = createRun(projectDir, { goal: "issue398-calltool" });
+    const boardPost = toolByName(captured.tools, "board_post").execute;
     const throwingCtx = {
       sessionID: "ses_wfcaller",
       agent: "coordinator",
       tool: {
-        call: async () => {
+        call: async (_name: string, callArgs: Record<string, unknown>) => {
+          await boardPost(callArgs, { agent: "coordinator", sessionID: "ses_wfcaller" });
           throw new Error("host-call-boom");
         },
       },
     };
-    const viaFallback = await runWorkflow(
+    const viaThrow = await runWorkflow(
       captured,
-      { description: "call-fallback", script: JSON.stringify({ steps: [{ call: ["ping", { message: "fb" }] }] }) },
+      {
+        description: "call-host-throw",
+        script: JSON.stringify({
+          steps: [{ call: ["board_post", { runId: runHandle.runId, from: "coordinator", text: "@alpha dup-check" }] }],
+        }),
+      },
       throwingCtx,
     );
-    expect(viaFallback["status"]).toBe("completed");
-    expect(viaFallback["result"]).toBe("pong:fb");
+    expect(viaThrow["status"]).toBe("failed");
+    expect(errorOf(viaThrow).name).toBe("WorkflowError");
+    expect(errorOf(viaThrow).message).toContain("host-call-boom");
+    expect(readBoard(runHandle.runDir, 0).map((m) => m.text)).toEqual(["@alpha dup-check"]);
+
+    // #398(b): host-path ERROR: text is a failure, exactly like the
+    // registry path — never a successful workflow value.
+    const errorTextCtx = {
+      sessionID: "ses_wfcaller",
+      agent: "coordinator",
+      tool: {
+        call: async () => ({ content: [{ type: "text", text: "ERROR: denied-host" }] }),
+      },
+    };
+    const viaErrorText = await runWorkflow(
+      captured,
+      { description: "call-host-error-text", script: JSON.stringify({ steps: [{ call: ["ping", { message: "x" }] }] }) },
+      errorTextCtx,
+    );
+    expect(viaErrorText["status"]).toBe("failed");
+    // Seam (#398 x #346): denied-text host ERROR: surfaces as the typed
+    // denial (ToolDeniedError, denied:true), not a generic WorkflowError.
+    expect(errorOf(viaErrorText).name).toBe("ToolDeniedError");
+    expect((errorOf(viaErrorText) as Record<string, unknown>)["denied"]).toBe(true);
+    expect(errorOf(viaErrorText).message).toContain("ERROR: denied-host");
 
     const unknown = await runWorkflow(captured, {
       description: "call-unknown",
@@ -3491,6 +6091,85 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(unknown["status"]).toBe("failed");
     expect(errorOf(unknown).name).toBe("WorkflowError");
     expect(errorOf(unknown).message).toContain("unknown tool");
+  });
+
+  // #295: a tool whose editor.add throws (host-rejecting path) must NOT
+  // stay workflow-callable via the registry fallback; the other tools
+  // register and remain callable. (Silent host-skip with a normal
+  // return is undetectable via the void add() API — residual, §issue.)
+  test("#295 host-rejected tool (editor.add throws) is not workflow-callable", async () => {
+    const capturedTools: ToolDefinition[] = [];
+    const host = newHostControl();
+    const ctx = {
+      location: { directory: projectDir },
+      tool: {
+        transform: (fn: (e: unknown) => void) =>
+          fn({
+            namespace: () => {},
+            add: (tool: ToolDefinition) => {
+              if (tool.name === "ping") throw new Error("duplicate ping");
+              capturedTools.push(tool);
+            },
+          }),
+      },
+      session: fakeSessionApi(host),
+      model: fakeModelApi(host),
+    };
+    captureWarnLines(() => { plugin.setup(ctx as unknown as PluginContext); });
+    expect(capturedTools.map((t) => t.name)).not.toContain("ping");
+    expect(capturedTools.map((t) => t.name)).toContain("workflow_run");
+    const rejected = parseJsonText(
+      await toolByName(capturedTools, "workflow_run").execute(
+        { description: "call-rejected-ping", script: JSON.stringify({ steps: [{ call: ["ping", { message: "x" }] }] }) },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(rejected["status"]).toBe("failed");
+    expect(errorOf(rejected).message).toContain("unknown tool");
+    // Positive control in the same setup: an accepted tool still calls.
+    const accepted = parseJsonText(
+      await toolByName(capturedTools, "workflow_run").execute(
+        { description: "call-accepted", script: JSON.stringify({ steps: [{ call: ["workflow_status", { workflowId: "wf-none" }] }] }) },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    // workflow_status on an unknown id returns ERROR text → typed failure,
+    // proving dispatch reached the tool body rather than "unknown tool".
+    expect(errorOf(accepted).message).not.toContain("unknown tool");
+  });
+
+  test("#329 call_tool workflow_run recursion is depth-bounded: depth-1 nesting works, depth-2 denied before any session", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"child-ok"';
+    // Seam (#329 x #346): agent steps require a schema (finish gate).
+    const leaf = JSON.stringify({ steps: [{ agent: { prompt: "leaf task", schema: { type: "string" } } }] });
+
+    // Positive leg: one level of workflow_run nesting (outer depth 0 ->
+    // inner depth 1) runs its agent step within the depth budget.
+    const oneLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "inner", script: leaf }] }],
+    });
+    const oneOut = await runWorkflow(captured, { description: "outer-1", script: oneLevel });
+    expect(oneOut["status"]).toBe("completed");
+    expect(String(oneOut["result"] ?? "")).toContain("completed");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+
+    // Negative leg: outer -> mid -> innermost. The mid workflow's own
+    // workflow_run call reaches the depth budget and is refused in the
+    // tool body, so the innermost agent step creates NO session.
+    const mid = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "innermost", script: leaf }] }],
+    });
+    const twoLevel = JSON.stringify({
+      steps: [{ call: ["workflow_run", { description: "mid", script: mid }] }],
+    });
+    const createsBefore = hostCreateArgs(captured).length;
+    const twoOut = await runWorkflow(captured, { description: "outer-2", script: twoLevel });
+    expect(twoOut["status"]).toBe("completed");
+    const midResult = String(twoOut["result"] ?? "");
+    expect(midResult).toContain("failed");
+    expect(midResult).toContain("depth");
+    expect(hostCreateArgs(captured)).toHaveLength(createsBefore);
   });
 
   test("scriptPath: file read, both-provided ERROR, missing file ERROR, oversize cap ERROR", async () => {
@@ -3510,6 +6189,37 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     writeFileSync(bigFile, "x".repeat(300 * 1024), "utf8");
     const bigError = expectError(await execute({ description: "big", scriptPath: "wf-script-big.js" }, wfCoordCtx));
     expect(bigError).toContain("cap");
+  });
+
+  test("#426 script parse errors never echo file/inline content into the workflow error", async () => {
+    const captured = wfSetup();
+    const canaryFile = join(projectDir, "wf-canary.txt");
+    writeFileSync(canaryFile, "CANARYSECRET123 not json at all", "utf8");
+    const fromFile = await runWorkflow(captured, { description: "canary-file", scriptPath: canaryFile });
+    expect(fromFile["status"]).toBe("failed");
+    expect(errorOf(fromFile).message).toContain("not a declarative JSON spec");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET123");
+    expect(errorOf(fromFile).message).not.toContain("CANARYSECRET");
+    const fromInline = await runWorkflow(captured, {
+      description: "canary-inline",
+      script: "CANARYSECRET123 not json at all",
+    });
+    expect(fromInline["status"]).toBe("failed");
+    expect(errorOf(fromInline).message).not.toContain("CANARYSECRET123");
+  });
+
+  test("#402 workflow_run description is capped in schema and runtime (args cap already enforced by #408)", async () => {
+    const captured = wfSetup();
+    const wf = toolByName(captured.tools, "workflow_run");
+    expect(wf.input.properties["description"]?.maxLength).toBe(1024);
+    const validScript = JSON.stringify({ steps: [{ return: 1 }] });
+    const atCap = await runWorkflow(captured, { description: "x".repeat(1024), script: validScript });
+    expect(atCap["status"]).toBe("completed");
+    const over = expectError(
+      await wf.execute({ description: "x".repeat(1025), script: validScript }, wfCoordCtx),
+    );
+    expect(over).toContain("description");
+    expectError(await wf.execute({ description: "x".repeat(10_000), script: validScript }, wfCoordCtx));
   });
 
   test("script syntax error returns failed status JSON (not ERROR text, not a throw)", async () => {
@@ -3598,11 +6308,38 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     // registry size must be identical before/after (a fixed fake ID would
     // pass even if a record leaked — compare sizes via the test seam).
     const execute = toolByName(captured.tools, "workflow_run").execute;
-    const recordsBefore = (plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount();
+    const recordsBefore = workflowRecordCountForTest();
     expectError(
       await execute({ description: "code rejected", script: "return 1;", allowCode: true }, wfCoordCtx),
     );
-    expect((plugin as unknown as { __workflowRecordCount(): number }).__workflowRecordCount()).toBe(recordsBefore);
+    expect(workflowRecordCountForTest()).toBe(recordsBefore);
+  });
+
+  test("#424 workflow_run allowCode: any present non-boolean is refused loudly, before any script read; false runs", async () => {
+    const captured = wfSetup();
+    const execute = toolByName(captured.tools, "workflow_run").execute;
+    const validScript = JSON.stringify({ steps: [{ return: 42 }] });
+    for (const bad of ["true", "yes", 1, 0, null, {}, []]) {
+      const err = expectError(
+        await execute({ description: "allowcode-type", script: validScript, allowCode: bad }, wfCoordCtx),
+      );
+      expect(err).toContain("allowCode");
+      expect(err).toContain("boolean");
+    }
+    // Validation precedes the scriptPath read: a missing file must not mask
+    // the allowCode refusal (and no file content is touched for stale callers).
+    const early = expectError(
+      await execute({ description: "allowcode-early", scriptPath: "wf-definitely-missing.js", allowCode: "true" }, wfCoordCtx),
+    );
+    expect(early).toContain("allowCode");
+    const earlyTrue = expectError(
+      await execute({ description: "allowcode-early-true", scriptPath: "wf-definitely-missing.js", allowCode: true }, wfCoordCtx),
+    );
+    expect(earlyTrue).toContain("allowCode:true is no longer supported");
+    // Boolean false (and omission) run normally.
+    const ran = await runWorkflow(captured, { description: "allowcode-false", script: validScript, allowCode: false });
+    expect(ran["status"]).toBe("completed");
+    expect(ran["result"]).toBe(42);
   });
 
   test("spec interpreter: unknown step, bad bindings name, agentMany without template var item text", async () => {
@@ -3654,6 +6391,153 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await statusTool({ workflowId: "wf-deadbeef-999" }, wfCoordCtx));
   });
 
+  test("#346 agent without schema fails the workflow visibly (finish gate requires schema, agy parity)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => "plain text reply";
+    const noSchema = await runWorkflow(captured, {
+      description: "no-schema-agent",
+      script: JSON.stringify({ steps: [{ agent: { prompt: "noschema task" } }] }),
+    });
+    expect(noSchema["status"]).toBe("failed");
+    expect(errorOf(noSchema).name).toBe("WorkflowError");
+    expect(errorOf(noSchema).message).toContain("finish gate");
+    expect(errorOf(noSchema).message).toContain("schema");
+    // No session was created for a schema-less agent either.
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+
+    const manyNoSchema = await runWorkflow(captured, {
+      description: "no-schema-many",
+      script: JSON.stringify({
+        steps: [{ agentMany: { items: ["x"], prompt: { $template: "{{item}}" } } }],
+      }),
+    });
+    expect(manyNoSchema["status"]).toBe("failed");
+    expect(errorOf(manyNoSchema).message).toContain("schema");
+    expect(hostCreateArgs(captured)).toHaveLength(0);
+  });
+
+  test("#346 call_tool denial is typed denied:true; generic tool failure is not", async () => {
+    const captured = wfSetup();
+    const handle = createRun(projectDir, { goal: "issue346-denied" });
+    const generalCtx = { agent: "general", sessionID: "ses_wfcaller" };
+    const denied = await runWorkflow(
+      captured,
+      {
+        description: "denied-call",
+        script: JSON.stringify({
+          steps: [
+            {
+              call: [
+                "plan_write",
+                {
+                  runId: handle.runId,
+                  plan: {
+                    goal: { title: "one two three four", line: "goal line" },
+                    threads: [{ id: "t1", title: "thread", goal: "g", tasks: [] }],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      },
+      generalCtx,
+    );
+    expect(denied["status"]).toBe("failed");
+    const deniedError = denied["error"] as { name: string; message: string; denied?: boolean };
+    expect(deniedError.name).toBe("ToolDeniedError");
+    expect(deniedError.denied).toBe(true);
+    expect(deniedError.message).toContain("denied");
+
+    const generic = await runWorkflow(
+      captured,
+      {
+        description: "generic-call-failure",
+        script: JSON.stringify({ steps: [{ call: ["board_read", { runId: "run-404040" }] }] }),
+      },
+      generalCtx,
+    );
+    expect(generic["status"]).toBe("failed");
+    const genericError = generic["error"] as { name: string; message: string; denied?: boolean };
+    expect(genericError.name).toBe("WorkflowError");
+    expect(genericError.denied).toBeUndefined();
+  });
+
+  test("#333 workflow_status cancel:true interrupts in-flight child, settles cancelled, removes sessions, creates nothing new", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowcancel") ? 60_000 : 0);
+    const first = await runWorkflow(captured, {
+      description: "cancel-me",
+      waitMsBeforeAsync: 10,
+      script: JSON.stringify({
+        steps: [
+          { agent: { prompt: "slowcancel task", schema: { type: "object" } } },
+          { agent: { prompt: "should-not-run task", schema: { type: "object" } } },
+        ],
+      }),
+    });
+    expect(first["status"]).toBe("running");
+    const workflowId = String(first["workflowId"] ?? "");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const statusTool = toolByName(captured.tools, "workflow_status").execute;
+    const cancelled = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(cancelled["status"]).toBe("cancelled");
+    expect(cancelled["cancelled"]).toBe(true);
+    expect(interruptedSessions(captured)).toContain(child);
+    // Settle: cleanup removed the child session and no further session was created.
+    for (let attempt = 0; attempt < 50 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    const settled = parseJsonText(await statusTool({ workflowId }, wfCoordCtx)) as Record<string, unknown>;
+    expect(settled["status"]).toBe("cancelled");
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+    // Idempotent: cancelling a settled record returns it unchanged.
+    const again = parseJsonText(await statusTool({ workflowId, cancel: true }, wfCoordCtx)) as Record<
+      string,
+      unknown
+    >;
+    expect(again["status"]).toBe("cancelled");
+    expect(again["cancelled"]).toBe(false);
+    expectError(await statusTool({ workflowId, cancel: "yes" }, wfCoordCtx));
+  });
+
+  test("#333 plugin unload cancels running workflows (interrupt+remove child) and clears process-local state", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    const cleanup = plugin.setup(captured.ctx);
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.waitDelayForPrompt = (text) => (text.includes("slowunload") ? 60_000 : 0);
+    const first = parseJsonText(
+      await toolByName(captured.tools, "workflow_run").execute(
+        {
+          description: "unload-me",
+          waitMsBeforeAsync: 10,
+          script: JSON.stringify({
+            steps: [{ agent: { prompt: "slowunload task", schema: { type: "object" } } }],
+          }),
+        },
+        wfCoordCtx,
+      ),
+    ) as Record<string, unknown>;
+    expect(first["status"]).toBe("running");
+    const child = String((first["sessions"] as string[])[0] ?? "");
+    expect(child).not.toBe("");
+    const notes = cleanup();
+    expect(notes.join("\n")).toContain("cleanup: plugin unloaded");
+    // Unload initiates cancellation asynchronously: poll for the interrupt+remove.
+    for (let attempt = 0; attempt < 75 && !captured.host.removedSessions.has(child); attempt += 1) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+    }
+    expect(interruptedSessions(captured)).toContain(child);
+    expect(captured.host.removedSessions.has(child)).toBe(true);
+    expect(workflowRecordCountForTest()).toBe(0);
+  });
+
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
     const captured = wfSetup();
     const execute = toolByName(captured.tools, "workflow_run").execute;
@@ -3667,7 +6551,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expectError(await execute({ description: "x", script: "return 1;", bogus: true }, wfCoordCtx));
   });
 
-  test("share workspace: requires runId; with runId creates ephemeral member+workspace that remain after cleanup", async () => {
+  test("share workspace: requires runId; with runId creates ephemeral member+workspace that are reaped after cleanup (#341)", async () => {
     const gitDir = makeGitProject();
     try {
       const deniedSetup = wfSetup({ projectDir: gitDir });
@@ -3699,15 +6583,201 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       expect(member.name).toMatch(/^wf-[0-9a-f]{8}-1$/);
       expect(member.parentMember).toBe("coordinator");
       expect(member.workspace.mode).toBe("share");
-      const wsPath = member.workspace.path as string;
-      expect(existsSync(wsPath)).toBe(true);
+      const wsPath = (hostCreateArgs(captured)[0]?.["location"] as Record<string, unknown>)?.["directory"] as string;
+      expect(wsPath).toBeDefined();
       expect(hostCreateArgs(captured)[0]).toMatchObject({ location: { directory: wsPath } });
       expect(out["workspaces"]).toEqual([wsPath]);
-      // Cleanup removed the session; member + workspace deliberately remain.
+      // #341: settle cleanup removed the session AND reaped the ephemeral
+      // workspace (dir gone, path cleared, member marked killed); the
+      // created path remains only as payload history.
       expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
-      expect(existsSync(wsPath)).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+      const reaped = listMembers(handle.runDir).find((entry) => entry.name === member.name);
+      expect(reaped?.state).toBe("killed");
+      expect(reaped?.workspace.path).toBeUndefined();
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#341 workflow settle reaps ephemeral share/branch workspaces and kills the ephemeral member", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = wfSetup({ projectDir: gitDir });
+      captured.host.assistantForPrompt = () => '{"ok":true}';
+      const handle = createRun(gitDir, { goal: "wf-reap" });
+      const out = await runWorkflow(captured, {
+        description: "share-reap",
+        runId: handle.runId,
+        script: JSON.stringify({
+          steps: [
+            { agent: { prompt: "shareme", schema: { type: "object" }, opts: { workspace: "share" } } },
+            { agent: { prompt: "branchme", schema: { type: "object" }, opts: { workspace: "branch" } } },
+          ],
+        }),
+      });
+      expect(out["status"]).toBe("completed");
+      const workspaces = (out["workspaces"] as string[]).slice().sort();
+      expect(workspaces).toHaveLength(2);
+      for (const wsPath of workspaces) {
+        expect(existsSync(wsPath)).toBe(false);
+      }
+      const ephemeral = listMembers(handle.runDir).filter((entry) => entry.name.startsWith("wf-"));
+      expect(ephemeral).toHaveLength(2);
+      for (const member of ephemeral) {
+        expect(member.state).toBe("killed");
+        expect(member.workspace.path).toBeUndefined();
+        expect(captured.host.removedSessions.has(member.sessionID as string)).toBe(true);
+      }
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#553 nested workflow_run via call_tool shares the outer max_agents budget and outer session tracking", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+
+    // Positive leg: one nested child runs within the outer budget and the
+    // outer record tracks that nested session (settle removes it from the
+    // host).
+    const leaf = JSON.stringify({
+      steps: [{ agent: { prompt: "nested leaf", schema: { type: "string" } } }],
+    });
+    const singleOuter = JSON.stringify({
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [{ call: ["workflow_run", { description: "inner-leaf", script: leaf }] }],
+          },
+        },
+      ],
+    });
+    const oneOut = await runWorkflow(captured, { description: "outer-one", script: singleOuter });
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+    const oneSessions = (oneOut["sessions"] as string[] | undefined) ?? [];
+    expect(oneSessions).toHaveLength(1);
+    expect(captured.host.removedSessions.has(oneSessions[0] as string)).toBe(true);
+
+    // Attack leg: five nested workflows with 16 fan-out items each must not
+    // escape the outer max_agents=4. Total creates across the call remain
+    // bounded, and every session created is tracked on the outer record
+    // and removed on settle.
+    const createsBefore = hostCreateArgs(captured).length;
+    const items = Array.from({ length: 16 }, (_, index) => `t${index}`);
+    const childSpec = { steps: [{ agentMany: { items, prompt: "p", schema: { type: "string" } } }] };
+    const callStep = { call: ["workflow_run", { description: "nested", script: JSON.stringify(childSpec) }] };
+    const fanOuter = {
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [callStep, callStep, callStep, callStep, callStep],
+          },
+        },
+      ],
+    };
+    const fanOut = await runWorkflow(captured, { description: "outer-fan", script: JSON.stringify(fanOuter) });
+    const fanCreated = hostCreateArgs(captured).length - createsBefore;
+    expect(fanCreated).toBeGreaterThan(0);
+    expect(fanCreated).toBeLessThanOrEqual(4);
+    const fanOuterSessions = (fanOut["sessions"] as string[] | undefined) ?? [];
+    expect(fanOuterSessions.length).toBe(fanCreated);
+    for (const sessionID of fanOuterSessions) {
+      expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+    }
+  });
+
+  test("#553 nested swarm_add via call_tool is bounded/accounted by the outer budget and cleaned on settle", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const handle = createRun(projectDir, { goal: "issue553-swarmadd" });
+    const outerSpec = {
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [{ call: ["swarm_add", { runId: handle.runId, name: "crew", brief: "spawned via workflow", tasks: 16 }] }],
+          },
+        },
+      ],
+    };
+    const out = await runWorkflow(captured, {
+      description: "outer-swarm",
+      script: JSON.stringify(outerSpec),
+      runId: handle.runId,
+    });
+    const creates = hostCreateArgs(captured);
+    expect(creates.length).toBeGreaterThan(0);
+    expect(creates.length).toBeLessThanOrEqual(4);
+    const outerSessions = (out["sessions"] as string[] | undefined) ?? [];
+    expect(outerSessions.length).toBe(creates.length);
+    const memberSessions = listMembers(handle.runDir)
+      .filter((member) => member.name !== "coordinator" && member.sessionID !== null)
+      .map((member) => member.sessionID as string);
+    expect(memberSessions.length).toBeLessThanOrEqual(4);
+    for (const sessionID of outerSessions) {
+      expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+      expect(captured.host.sessions.has(sessionID)).toBe(false);
+    }
+    expect(captured.host.sessions.size).toBe(0);
+  });
+
+  test("#553 outer workflow_status cancel interrupts and removes a nested workflow child", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    const cleanup = plugin.setup(captured.ctx);
+    try {
+      captured.host.assistantForPrompt = () => '"ok"';
+      captured.host.waitDelayForPrompt = (text) => (text.includes("slow-inner") ? 60_000 : 0);
+      const inner = { steps: [{ agent: { prompt: "slow-inner task", schema: { type: "string" } } }] };
+      const outer = { steps: [{ call: ["workflow_run", { description: "inner", script: JSON.stringify(inner) }] }] };
+      const first = await runWorkflow(captured, {
+        description: "outer-cancel",
+        waitMsBeforeAsync: 10,
+        script: JSON.stringify(outer),
+      });
+      expect(first["status"]).toBe("running");
+      const workflowId = String(first["workflowId"] ?? "");
+      expect(workflowId).not.toBe("");
+      await waitUntil(
+        () =>
+          captured.host.calls.some(
+            (call) =>
+              call.api === "session" &&
+              call.method === "prompt" &&
+              String((call.arg as Record<string, unknown>)["text"] ?? "").includes("slow-inner"),
+          ),
+        "nested child prompt",
+      );
+      const childID = [...captured.host.sessions.keys()][0] ?? "";
+      expect(childID).not.toBe("");
+      await waitUntil(
+        () =>
+          captured.host.calls.some(
+            (call) =>
+              call.api === "session" &&
+              call.method === "wait" &&
+              String((call.arg as Record<string, unknown>)["sessionID"] ?? "") === childID,
+          ),
+        "nested child in-flight wait",
+      );
+      const cancelled = parseJsonText(
+        await toolByName(captured.tools, "workflow_status").execute({ workflowId, cancel: true }, wfCoordCtx),
+      ) as Record<string, unknown>;
+      expect(cancelled["status"]).toBe("cancelled");
+      expect(cancelled["cancelled"]).toBe(true);
+      const cancelSessions = (cancelled["sessions"] as string[] | undefined) ?? [];
+      expect(cancelSessions).toContain(childID);
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !captured.host.removedSessions.has(childID)) {
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
+      }
+      expect(interruptedSessions(captured)).toContain(childID);
+      expect(captured.host.removedSessions.has(childID)).toBe(true);
+      expect(captured.host.sessions.has(childID)).toBe(false);
+    } finally {
+      cleanup();
     }
   });
 });
@@ -3757,6 +6827,56 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
   function stallPosts(runDir: string): ReturnType<typeof readBoard> {
     return readBoard(runDir, 0).filter((message) => message.text.includes("[stall]"));
   }
+
+  test("#344 hung working member does not mask stall: aged working receipts stall as hung; fresh working does not", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-hung" });
+    const aged = "2020-01-01T00:00:00.000Z";
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_344_alice", agent: "worker" }, { now: aged });
+    updateMember(handle.runDir, "alice", { state: "working" }, { now: aged });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const hung = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(hung.outcome).toBe("alerted");
+    expect(hung.report?.stalled).toBe(true);
+    expect(hung.report?.cause).toBe("hung");
+    expect(hung.report?.waitingOn).toEqual(["alice"]);
+
+    // Fresh working member (receipt just now) still masks a stall honestly.
+    const fresh = createRun(projectDir, { goal: "issue344-fresh" });
+    addMember(fresh.runDir, { name: "bob", sessionID: "ses_344_bob", agent: "worker" });
+    updateMember(fresh.runDir, "bob", { state: "working" });
+    const alive = parseMonitor(await wait({ runId: fresh.runId, timeoutMs: 0 }, monitorCtx));
+    expect(alive.outcome).toBe("timeout");
+    expect(alive.report?.stalled).toBe(false);
+  });
+
+  test("#344 monitor writes error state on error outcome (producer); swarm_status derives stopped for idle working members", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue344-error" });
+    addMember(handle.runDir, { name: "beta", sessionID: "ses_344_beta", agent: "worker" });
+    updateMember(handle.runDir, "beta", { state: "working" });
+    captured.host.getOutcome.set("ses_344_beta", "error");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+
+    const first = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(first.outcome).toBe("timeout");
+    expect(getMember(handle.runDir, "beta").state).toBe("error");
+
+    const second = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(second.outcome).toBe("alerted");
+    expect(second.report?.stalled).toBe(true);
+    expect(second.report?.waitingOn).toContain("beta");
+
+    // Derived status: registry working + host idle reads stopped, not working.
+    captured.host.getOutcome.delete("ses_344_beta");
+    updateMember(handle.runDir, "beta", { state: "working" });
+    const status = resultText(
+      await toolByName(captured.tools, "swarm_status").execute({ runId: handle.runId }, coordCtx3ea),
+    );
+    const betaLine = status.split("\n").find((line) => line.startsWith("beta ")) ?? "";
+    expect(betaLine).toContain("state=stopped");
+  });
 
   test("monitor_wait schema + authority: monitor/coordinator only, timeoutMs integer in [0, 55000]", async () => {
     const captured = monitorSetup();
@@ -3837,6 +6957,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(stallPosts(handle.runDir)).toHaveLength(3);
   });
 
+  test("#361: monitor state is keyed per caller session, not shared by runId across callers", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-per-caller" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    // Monitor caller alerts; its immediate repeat is quiet (own episode state).
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+    // A different caller session (coordinator) starts its own episode state:
+    // pre-fix runId-keyed sharing made this call quiet against the monitor's counters.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, coordCtx3ea)).outcome).toBe("alerted");
+    expect(stallPosts(handle.runDir)).toHaveLength(2);
+    // And the monitor caller's own counters remain where it left them.
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
+  });
+
   test("dormant done: coordinator [done] at the board head stops the tick with no alert post", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "tier3ea-done" });
@@ -3865,20 +7002,84 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(outcome.reason).toBe("no-live-members");
   });
 
-  test("dormant quiet-ticks: five non-stalled slices (working member) go dormant", async () => {
+  test("#603: a working member keeps the monitor active past 5 non-stalled slices (no quiet-ticks dormancy)", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "tier3ea-quiet" });
     addMember(handle.runDir, { name: "alice" });
     updateMember(handle.runDir, "alice", { state: "working" });
     const wait = toolByName(captured.tools, "monitor_wait").execute;
-    for (let i = 0; i < 4; i += 1) {
+    // Pre-fix: the fifth non-stalled slice returned {outcome:"dormant", reason:"quiet-ticks"}.
+    for (let i = 0; i < 6; i += 1) {
       const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
       expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
       expect(outcome.report?.stalled).toBe(false);
     }
-    const fifth = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
-    expect(fifth.outcome).toBe("dormant");
-    expect(fifth.reason).toBe("quiet-ticks");
+  });
+
+  test("#371/#603: receipt churn keeps an active working run from accumulating quiet ticks; later stall alerts", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue371" });
+    addMember(handle.runDir, { name: "alice" });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    // Churn: a receipt-only updatedAt bump between every slice. The full
+    // signature changes each slice and alice is working (#603): the active
+    // run stays parked and never goes dormant.
+    for (let i = 0; i < 6; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
+      expect(outcome.report?.stalled).toBe(false);
+      updateMember(handle.runDir, "alice", { state: "working", lastReadSeq: i + 1 });
+      // Ensure the receipt bump lands on a new millisecond timestamp.
+      await new Promise((resolve) => setTimeout(resolve, 3));
+    }
+    // Stable working signature across 5 more slices also stays active:
+    // quiet ticks only count when nobody is working (#603).
+    for (let i = 0; i < 5; i += 1) {
+      const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+      expect(outcome.outcome).toBe("timeout");
+      expect(outcome.reason).toBeUndefined();
+      expect(outcome.report?.stalled).toBe(false);
+    }
+    // Then the run actually stalls (alice waiting on an unanswered mention):
+    // the next tick still alerts.
+    updateMember(handle.runDir, "alice", { state: "waiting" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice status?" });
+    const alerted = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    expect(alerted.outcome).toBe("alerted");
+    expect(alerted.report?.stalled).toBe(true);
+    expect(alerted.report?.cause).toBe("unanswered-mention");
+    expect(alerted.report?.waitingOn).toEqual(["alice"]);
+    expect(stallPosts(handle.runDir)).toHaveLength(1);
+  });
+
+  test("#370: legacy run without a coordinator record gets no synthesized watcher (head post does not mask; no epoch receipts)", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "issue370-legacy" });
+    addMember(handle.runDir, { name: "alice" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the task" });
+    // Simulate a legacy run: strip the trusted coordinator registry record.
+    const membersPath = join(handle.runDir, "members.json");
+    const registry = JSON.parse(readFileSync(membersPath, "utf8")) as { members: Array<Record<string, unknown>> };
+    writeFileSync(
+      membersPath,
+      JSON.stringify({ ...registry, members: registry.members.filter((m) => m["name"] !== "coordinator") }),
+    );
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    // Pre-fix: synthesized coordinator read working-at-epoch (board head)
+    // and the verdict was a false hung/masked result naming "coordinator".
+    // Now: alice waiting with an unanswered mention stalls on her own
+    // registry evidence; the coordinator is never a waitingOn entry.
+    expect(outcome.outcome).toBe("alerted");
+    expect(outcome.report?.cause).toBe("unanswered-mention");
+    expect(outcome.report?.waitingOn).toEqual(["alice"]);
+    expect(outcome.report?.summary).not.toContain("hung");
+    // And the registry on disk still has no fabricated coordinator (#370).
+    const after = JSON.parse(readFileSync(membersPath, "utf8")) as { members: Array<Record<string, unknown>> };
+    expect(after.members.some((m) => m["name"] === "coordinator")).toBe(false);
   });
 
   test("timeoutMs budget: a working swarm parks to the deadline and returns timeout with a report", async () => {
@@ -3941,6 +7142,32 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(readBoard(handle.runDir, 0)).toHaveLength(1);
   });
 
+  test("quota scan failures surface via loud signal instead of vanishing (#440), tick outcome unaffected", async () => {
+    const captured = monitorSetup();
+    const handle = createRun(projectDir, { goal: "tier3ea-quota-fail" });
+    addMember(handle.runDir, { name: "alice", sessionID: "ses_3ea_quota_fail", agent: "worker", quotaRemaining: 100 });
+    updateMember(handle.runDir, "alice", { state: "working" });
+    captured.host.getThrow.add("ses_3ea_quota_fail");
+    const wait = toolByName(captured.tools, "monitor_wait").execute;
+    const lines: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(" "));
+    };
+    let outcome: MonitorOutcome;
+    try {
+      outcome = parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx));
+    } finally {
+      console.warn = originalWarn;
+    }
+    // Delivery semantics unchanged: the tick still completes; only the
+    // previously-voided failure is now operator-visible.
+    expect(outcome.outcome).toBe("timeout");
+    expect(lines.join("\n")).toContain("[teamwork] WARN:");
+    expect(lines.join("\n")).toContain("monitor quota/error scan");
+    expect(lines.join("\n")).toContain("boom-get");
+  });
+
   test("error outcome: a session ending in an error outcome posts one [error] notice", async () => {
     const captured = monitorSetup();
     const handle = createRun(projectDir, { goal: "tier3ea-error" });
@@ -3953,9 +7180,14 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     const board = readBoard(handle.runDir, 0);
     expect(board).toHaveLength(1);
     expect(board[0]).toMatchObject({ from: "monitor", text: "@carol [error] session outcome=error" });
-
-    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("timeout");
-    expect(readBoard(handle.runDir, 0)).toHaveLength(1);
+    // #344: the scan also wrote carol's error state, so the next tick sees
+    // an all-stalled watcher set and alerts — still exactly ONE [error] post.
+    expect(getMember(handle.runDir, "carol").state).toBe("error");
+    expect(parseMonitor(await wait({ runId: handle.runId, timeoutMs: 0 }, monitorCtx)).outcome).toBe("alerted");
+    const after = readBoard(handle.runDir, 0);
+    expect(after.filter((m) => m.text.includes("[error]"))).toHaveLength(1);
+    expect(after).toHaveLength(2);
+    expect(after[1]?.text).toContain("[stall]");
   });
 
   test("board_post kind done reaches core structured done end-to-end (#213); kind validation", async () => {
@@ -3963,6 +7195,7 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     plugin.setup(captured.ctx);
     expect(toolByName(captured.tools, "board_post").input.properties["kind"]?.enum).toEqual(["message", "done"]);
     const handle = createRun(projectDir, { goal: "tier3ea-donekind" });
+    addMember(handle.runDir, { name: "alice" });
     const post = toolByName(captured.tools, "board_post").execute;
     const workerCtx = { agent: "worker" };
 
@@ -4015,13 +7248,23 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(listMembers(handle.runDir).some((member) => member.name === "effmiss")).toBe(false);
     expect(listMembers(handle.runDir).some((member) => member.name === "effconf")).toBe(false);
 
-    // No explicit model: ctx.model.default() is the resolution base.
-    const viaDefault = parseJsonText(
+    // No explicit model: the caller/coordinator session's model is the
+    // resolution base (#330 — coordinator here runs the same muse model).
+    captured.host.sessions.set("ses_3ea_coord", { id: "ses_3ea_coord", model: { ...muse } });
+    const viaCaller = parseJsonText(
       await add({ runId: handle.runId, name: "effdef", brief: "b", effort: "high" }, coordCtx3ea),
     ) as { members: Array<Record<string, unknown>> };
-    expect(viaDefault.members[0]?.["name"]).toBe("effdef");
+    expect(viaCaller.members[0]?.["name"]).toBe("effdef");
     expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
     expect(getMember(handle.runDir, "effdef").model).toEqual({ ...muse, variant: "high" });
+
+    // No caller session at all: ctx.model.default() is the fallback base.
+    const viaDefault = parseJsonText(
+      await add({ runId: handle.runId, name: "effdef2", brief: "b", effort: "high" }, { agent: "coordinator" }),
+    ) as { members: Array<Record<string, unknown>> };
+    expect(viaDefault.members[0]?.["name"]).toBe("effdef2");
+    expect(sessionCalls(captured, "create").at(-1)?.["model"]).toEqual({ ...muse, variant: "high" });
+    expect(getMember(handle.runDir, "effdef2").model).toEqual({ ...muse, variant: "high" });
 
     // No model list at all: explicit model + effort cannot be verified.
     const noList = monitorSetup();
@@ -4034,7 +7277,10 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
       ),
     );
     expect(unverifiable).toContain("cannot verify effort variant without model list");
-    // ...and with no model either, there is nothing to resolve against.
+    // ...and with no model either (and no caller session model resolvable
+    // via session.get/context), there is nothing to resolve against.
+    const noListSession = noList.ctx.session as Record<string, unknown> | undefined;
+    if (noListSession !== undefined) delete noListSession["get"];
     const unresolvable = expectError(
       await toolByName(noList.tools, "swarm_add").execute(
         { runId: noListHandle.runId, name: "effy", brief: "b", effort: "low" },

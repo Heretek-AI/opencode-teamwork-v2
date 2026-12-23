@@ -12,15 +12,65 @@
 # (--version, --help, models, agent, agents, changelog, usage, help) take no
 # model and are recorded with lock_mode=meta-no-model.
 #
-# Artifacts per run in .audit-traces/<team-id>/<run-id>/:
+# Artifacts per run in <audited-repo-root>/.audit-traces/<team-id>/<run-id>/:
+# <audited-repo-root> is resolved from this script's own location (git
+# toplevel containing its bin dir, else two levels above bin), never from
+# --workspace, so a git workspace cannot redirect the bundle into itself.
 #   command.json stdout.log stderr.log stream.jsonl subprocesses.log
 #   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
-#   skipped-files.log (brain/conversations files newer than the start marker
-#   that were NOT copied, with path + reason: size/filter — so an incomplete
-#   capture is self-evident from the bundle instead of hidden by MANIFEST)
-# Logs are redacted (tokens/keys JWTs) before they enter the bundle; raw
-# captures live only in a mktemp dir that is shredded on exit.
+#   skipped-files.log (files newer than the start marker that were NOT
+#   copied, with path + reason: size/filter/binary/copy-missing/
+#   unattributed/snapshot-only — workspace/<path> entries use
+#   reason=size|binary|copy-missing; a final completeness pass records
+#   copy/redact failures and late arrivals as copy-missing before the
+#   MANIFEST is written (#355), so an incomplete capture is
+#   self-evident from the bundle instead of hidden by MANIFEST)
+# Logs and text workspace traces are redacted (tokens/keys/JWTs) before
+# they enter the bundle; oversized/binary workspace files are omitted and
+# logged, and raw captures live only in a mktemp dir that is shredded on
+# exit.
+#
+# STATE MUTATION — BY DESIGN, BOUNDED (#470):
+# Running this harness is NOT read-only w.r.t. ~/.gemini. It spawns `agy`
+# (plus a pre-trace `agy --version` probe), and `agy` by design
+# creates/modifies ~/.gemini/antigravity-cli/{conversations,brain,log,
+# daemon,implicit,annotations,...} and the root summary stores. The
+# harness itself writes only the bundle under .audit-traces/<team>/<run>/
+# and its mktemp raw dir (removed on exit). If read-only live-state
+# evidence is required, do NOT run this harness — use static/disk
+# inspection instead.
+# Capture scope (#470): copies (newer than marker, <10M) attributed
+# conversations/brain (#474) plus root *.pb/*.pbtxt, implicit/*.pb|
+# *.pbtxt, annotations/*.pb|*.pbtxt. Snapshot-only (size manifest in
+# state-snapshot/, never copied): conversation_summaries.db* (live db;
+# torn-copy risk), daemon/, log/, and ~/.gemini/config/. Newer
+# snapshot-only files are listed in skipped-files.log
+# (reason=snapshot-only), so the bound is visible in every bundle.
+# Workspace copies newer than the marker (plus briefing/dispatch/handoff/
+# progress artifacts) are uniformly size-capped (<10M), binary-screened
+# (NUL/non-UTF-8 omitted) and text-redacted before entering the bundle —
+# including *.db/*.sqlite*/*.pb (no extension exemption); omissions are
+# logged workspace/<path> reason=size|binary (#629). ~/.gemini
+# conversation DBs and root/implicit/annotations *.pb stay local-only
+# byte-for-byte copies under their own <10M cap.
+#
+# ATTRIBUTION (#474): conversations/brain files are copied ONLY when
+# their conversation id was observed in this run — `conversation_id`
+# values in stdout/stderr, bare conversation-id argv tokens, and the
+# swarm registries (*\/.system_generated\/swarm\/*.json) under
+# already-attributed brain dirs (closure, so named workers are
+# included). Concurrent foreign conversations on the shared
+# ~/.gemini are logged reason=unattributed, never bundled. A run that
+# exposes no conversation id (e.g. plain text output, meta commands)
+# therefore copies no conversations/brain — incomplete by design and
+# visible via skipped-files.log, never silently over-capturing.
+# stream.jsonl (#476) holds the NDJSON stdout iff the pre-prompt
+# --output-format flag (separated or attached form) requested
+# stream-json; --input-format stream-json alone does not qualify.
 set -u
+# Evidence fields fed to write_command_json via env (#474/#476) are
+# computed by this harness per run; never inherit caller values.
+unset TRACE_OUTPUT_FORMAT TRACE_ATTRIBUTED_IDS_CSV
 
 LOCKED_MODEL="gemini-helium-medium"
 QUIESCE_SECS="${QUIESCE_SECS:-10}"
@@ -91,7 +141,24 @@ AGY_BIN="$(command -v agy || true)"
 }
 AGY_SHA256="$(sha256sum "$AGY_BIN" | awk '{print $1}')"
 
-REPO_ROOT="$(git -C "$WORKSPACE" rev-parse --show-toplevel 2>/dev/null || git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || echo "$WORKSPACE")"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+case "$SCRIPT_PATH" in
+/*) ;;
+*) SCRIPT_PATH="$PWD/$SCRIPT_PATH" ;;
+esac
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -P)" || SCRIPT_DIR=""
+REPO_ROOT=""
+if [ -n "$SCRIPT_DIR" ]; then
+  REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+fi
+if [ -z "$REPO_ROOT" ] && [ -n "$SCRIPT_DIR" ]; then
+  # Fallback: this script lives at <audited>/.audit-traces/bin/trace-agy.sh.
+  REPO_ROOT="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd -P)" || REPO_ROOT=""
+fi
+if [ -z "$REPO_ROOT" ]; then
+  echo "ERROR: cannot resolve audited repo root from trace-agy.sh location (SCRIPT_DIR='$SCRIPT_DIR')" >&2
+  exit 64
+fi
 AUDIT_ROOT="$REPO_ROOT/.audit-traces"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 BUNDLE="$AUDIT_ROOT/$TEAM_ID/$RUN_ID"
@@ -111,12 +178,19 @@ src, dst = sys.argv[1], sys.argv[2]
 # consume them (e.g. leave a Bearer token behind). Keep this list in
 # sync with the copy in write_command_json below.
 patterns = [
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
+    # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
+    # the end of the key so max_tokens=, token_count=, password_policy= stay
+    # untouched. Keep this block identical in both pattern lists.
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -126,7 +200,9 @@ patterns = [
 ]
 try:
     text = open(src, "rb").read().decode("utf-8", "replace")
-except FileNotFoundError:
+except OSError:
+    # Vanished/unreadable source: empty payload (the #355 final pass
+    # then records it copy-missing) instead of a traceback.
     text = ""
 for pat, repl in patterns:
     text = re.sub(pat, repl, text)
@@ -201,6 +277,31 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
   echo "# quiesce: hard cap ${QUIESCE_HARD_CAP_SECS}s reached; brain may still be changing (capture may be incomplete; see skipped-files.log)" >>"$log"
 }
 
+extract_conversation_ids() { # extract_conversation_ids <file...>: print conversation_id values found
+  python3 - "$@" <<'PYEOF' || true
+import re, sys
+pat = re.compile(r'"conversation_id"\s*:\s*"([^"\s]+)"')
+uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+for path in sys.argv[1:]:
+    try:
+        text = open(path, "rb").read().decode("utf-8", "replace")
+    except OSError:
+        continue
+    for m in pat.finditer(text):
+        if uuid_pat.fullmatch(m.group(1)):
+            print(m.group(1))
+PYEOF
+}
+
+is_attributed() { # is_attributed <id>: true iff <id> was observed in this run (#474)
+  [ -n "$1" ] && [ -f "$OBSERVED_IDS_FILE" ] && grep -Fxq -- "$1" "$OBSERVED_IDS_FILE"
+}
+
+conversation_id_of() { # conversation_id_of <path>: file stem before the first dot (uuid ids carry no dots)
+  local base="${1##*/}"
+  printf '%s' "${base%%.*}"
+}
+
 # /proc cmdline capture for a pid tree. pstree -a truncates and merges argv
 # ("--dangerously-skip-permissions--print=You are th"); reading the
 # NUL-separated /proc/<pid>/cmdline and joining with spaces (shlex-quoted)
@@ -210,8 +311,35 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
 # swarm .json + transcripts copied into agent-traces/.
 capture_proc_tree() { # capture_proc_tree <rootpid> <logfile>
   python3 - "$1" >>"$2" 2>/dev/null <<'PYEOF' || true
-import os, shlex, sys
+import os, re, shlex, sys
 from collections import defaultdict
+# CR #488: redact each argv ELEMENT before shlex.join renders it.
+# shlex encodes an embedded apostrophe as '"'"', splitting the value so
+# the later whole-line redact() masks only the head and leaks the suffix
+# (e.g. --print=OPENAI_API_KEY=abc'def -> ...abc'"'"'def). The credential
+# patterns mirror redact()'s list (env-assignment + Authorization rules);
+# keep in sync with redact() above.
+_argv_patterns = [
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
+    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
+    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+]
+def _scrub_argv_element(part):
+    for _pat, _repl in _argv_patterns:
+        part = re.sub(_pat, _repl, part)
+    return part
 try:
     root = int(sys.argv[1])
 except ValueError:
@@ -248,20 +376,23 @@ for pid in sorted(order):
             raw = f.read()
     except OSError:
         continue
-    parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    parts = [_scrub_argv_element(p.decode("utf-8", "replace")) for p in raw.split(b"\0") if p]
     argv = shlex.join(parts) if parts else "(empty cmdline: kernel thread or zombie)"
     print("proc pid=%d ppid=%d argv=%s" % (pid, ppid_of.get(pid, -1), argv))
 PYEOF
 }
 
 # --- model lock ------------------------------------------------------------
-# Parse ONLY the pre-prompt flag region of argv: stop at the --print=...
-# token or at the first non-flag (positional/subcommand/prompt) argument, so
-# a --model token in prompt position cannot spoof the lock decision.
-# The separated `--print <prompt>` form is rejected outright: agy consumes
-# the next token as the prompt and ignores the real prompt (exit 2), so the
-# harness mandates the attached --print='...' form. Duplicate --model in the
-# flag region rejects (agy precedence unverified; never last-wins).
+# Parse the flag region of argv up to a separated --print/-p form or the
+# first non-flag (subcommand/positional prompt) argument, so a --model token
+# in positional prompt text cannot spoof the lock decision. Known agy 1.6.3
+# separated-value flags consume their value. An attached --print=... (or
+# -p...) does NOT end the scan: agy parses trailing flags, so any token
+# after an attached prompt flag rejects fail-closed (#610). The separated
+# `--print <prompt>` form is rejected outright: agy consumes the next token
+# as the prompt and ignores the real prompt (exit 2), so the harness
+# mandates the attached --print='...' form. Duplicate --model in the flag
+# region rejects (agy precedence unverified; never last-wins).
 # Env tier: a set AGY_MODEL (or ANTIGRAVITY_MODEL/GEMINI_MODEL) must exactly
 # equal the argv-resolved model; any other gemini-helium-* tier rejects even
 # with --allow-helium-tier, unless argv itself resolves to that tier and env
@@ -274,7 +405,7 @@ LOCK_DECISION="accept"
 LOCK_REASON=""
 
 evaluate_model_lock() {
-  local first="" a="" i=0 v="" val="" required=""
+  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0
   MODEL=""
   MODEL_COUNT=0
   SEPARATED_PRINT=0
@@ -283,6 +414,9 @@ evaluate_model_lock() {
   LOCK_REASON=""
   while [ "$i" -lt "${#AGY_ARGS[@]}" ]; do
     a="${AGY_ARGS[$i]}"
+    if [ "$attached_print" = "1" ]; then
+      trailing_after_print=1
+    fi
     case "$a" in
     --)
       break
@@ -292,7 +426,10 @@ evaluate_model_lock() {
       break
       ;;
     --print=*)
-      break
+      # Attached prompt: keep scanning so trailing flags/models cannot
+      # reach agy unvalidated (#610); any token after it rejects below.
+      attached_print=1
+      i=$((i + 1))
       ;;
     --model)
       MODEL_COUNT=$((MODEL_COUNT + 1))
@@ -309,7 +446,7 @@ evaluate_model_lock() {
       MODEL="${a#--model=}"
       i=$((i + 1))
       ;;
-    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port)
+    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
       # Known flags taking a separated value: consume the value so it is
       # neither mistaken for a prompt nor scanned as a flag.
       i=$((i + 2))
@@ -319,7 +456,8 @@ evaluate_model_lock() {
       break
       ;;
     -p*)
-      break
+      attached_print=1
+      i=$((i + 1))
       ;;
     --*)
       # Boolean flag or --flag=value: still in the flag region.
@@ -344,6 +482,10 @@ evaluate_model_lock() {
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
     LOCK_REASON="separated --print/-p form rejected; use attached --print='...' form (agy consumes the next token as the prompt and ignores the real prompt, exit 2)"
+  elif [ "$trailing_after_print" = "1" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="token(s) after attached --print=... form rejected fail-closed (agy parses trailing flags; model lock cannot verify the trailing region)"
   elif [ "$MODEL_COUNT" -gt 1 ]; then
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
@@ -402,12 +544,19 @@ argv = sys.argv[15:]
 # serialization, on both accepted and rejected paths — the same patterns
 # as redact() above; keep in sync.
 _redact_patterns = [
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")[^\"]*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')[^']*'", r"'\1'\2[REDACTED]'"),
+    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:bearer\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
+    # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
+    # the end of the key so max_tokens=, token_count=, password_policy= stay
+    # untouched. Keep this block identical in both pattern lists.
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -435,6 +584,13 @@ doc = {
                  "decision": decision, "reason": reason},
   "env_var_names_redacted_values": env_names,
   "harness": "trace-agy.sh", "note": note,
+  # #474/#476 evidence: which conversation ids this run exposed (the only
+  # ids eligible for agent-traces capture) and which output format the
+  # pre-prompt --output-format flag requested (stream.jsonl labels
+  # against this). Env-fed so the positional argv contract above is
+  # unchanged; empty on the rejected-before-spawn path.
+  "attributed_conversation_ids": [_redact_text(v) for v in os.environ.get("TRACE_ATTRIBUTED_IDS_CSV", "").split(",") if v],
+  "output_format_requested": os.environ.get("TRACE_OUTPUT_FORMAT", "") or None,
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2, sort_keys=True)
@@ -452,7 +608,7 @@ if [ "$LOCK_DECISION" = "reject" ]; then
   echo "TRACE-AGY REJECTED (model lock): $LOCK_REASON" | tee "$RAW_DIR/stderr.raw" >&2
   redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
   : >"$BUNDLE/stdout.log"
-  : >"$BUNDLE/stream.jsonl"
+  echo "# rejected before spawn (#476): no stream was produced; see stderr.log/command.json" >"$BUNDLE/stream.jsonl"
   : >"$BUNDLE/subprocesses.log"
   echo "# rejected before spawn; no agy process ran" >"$BUNDLE/fs-diff.patch"
   echo "# rejected before spawn; no copy attempted (no files considered, none skipped)" >"$BUNDLE/skipped-files.log"
@@ -472,8 +628,14 @@ touch "$MARKER"
 
 # --- snapshots (before) -----------------------------------------------------
 STATE_SNAPSHOT_DIRS=("$WORKSPACE")
-for d in "$HOME/.gemini/antigravity-cli/conversations" "$HOME/.gemini/antigravity-cli"; do
-  [ -d "$d" ] && STATE_SNAPSHOT_DIRS+=("$d")
+# conversations + the whole antigravity-cli root (covers daemon/, log/,
+# implicit/, annotations/, root *.pb/*.pbtxt, conversation_summaries.db*)
+# plus ~/.gemini/config (#470): size manifests only, never copied.
+# #631: these snapshot-only scopes are ALWAYS registered even when absent
+# before the run, so dirs created during the run are captured by the after
+# manifests and fs-diff (snapshot() records `# absent:` for the before side).
+for d in "$HOME/.gemini/antigravity-cli/conversations" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; do
+  STATE_SNAPSHOT_DIRS+=("$d")
 done
 for d in "${STATE_DIRS[@]}"; do STATE_SNAPSHOT_DIRS+=("$d"); done
 i=0
@@ -537,12 +699,58 @@ END_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # --- artifacts --------------------------------------------------------------
 redact "$RAW_DIR/stdout.raw" "$BUNDLE/stdout.log"
 redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
+# Stream detection (#476): parse ONLY the pre-prompt --output-format flag
+# (same boundary rules as the model lock: stop at --print*/-p*/-- or the
+# first non-flag token; all known agy 1.6.3 separated-value flags consume
+# their value, including --settings/--add-dir/--agent/--conversation/
+# --log-file/--project). Both `--output-format stream-json` and
+# `--output-format=stream-json` count; `--input-format stream-json` alone
+# does NOT (its value is consumed as the input-format value, never mistaken
+# for the output format), and a `stream-json` token inside the prompt text
+# cannot qualify the run.
 WANT_STREAM=0
-for a in "${AGY_ARGS[@]}"; do [ "$a" = "stream-json" ] && WANT_STREAM=1; done
+OUTPUT_FORMAT_REQUESTED=""
+STREAM_I=0
+while [ "$STREAM_I" -lt "${#AGY_ARGS[@]}" ]; do
+  STREAM_A="${AGY_ARGS[$STREAM_I]}"
+  case "$STREAM_A" in
+  -- | --print | --print=* | -p | -p*)
+    break
+    ;;
+  --output-format)
+    if [ $((STREAM_I + 1)) -lt "${#AGY_ARGS[@]}" ]; then
+      OUTPUT_FORMAT_REQUESTED="${AGY_ARGS[$((STREAM_I + 1))]}"
+    else
+      OUTPUT_FORMAT_REQUESTED=""
+    fi
+    [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
+    STREAM_I=$((STREAM_I + 2))
+    ;;
+  --output-format=*)
+    OUTPUT_FORMAT_REQUESTED="${STREAM_A#--output-format=}"
+    [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
+    STREAM_I=$((STREAM_I + 1))
+    ;;
+  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
+    STREAM_I=$((STREAM_I + 2))
+    ;;
+  --* | -*)
+    STREAM_I=$((STREAM_I + 1))
+    ;;
+  *)
+    break
+    ;;
+  esac
+done
+[ "$WANT_STREAM" = "1" ] && OUTPUT_FORMAT_REQUESTED="stream-json"
+TRACE_OUTPUT_FORMAT="$OUTPUT_FORMAT_REQUESTED"
+export TRACE_OUTPUT_FORMAT
 if [ "$WANT_STREAM" = "1" ]; then
   redact "$RAW_DIR/stdout.raw" "$BUNDLE/stream.jsonl"
+elif [ -n "$OUTPUT_FORMAT_REQUESTED" ]; then
+  echo "# stream-json not requested (actual --output-format: $OUTPUT_FORMAT_REQUESTED); stdout.log holds the captured $OUTPUT_FORMAT_REQUESTED stdout" >"$BUNDLE/stream.jsonl"
 else
-  echo "# stream-json not requested (--output-format stream-json absent); see stdout.log" >"$BUNDLE/stream.jsonl"
+  echo "# stream-json not requested (actual --output-format: absent); see stdout.log" >"$BUNDLE/stream.jsonl"
 fi
 redact "$RAW_DIR/subproc.log" "$BUNDLE/subprocesses.log"
 
@@ -572,53 +780,216 @@ git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-after.txt" 2>/dev/nu
 
 # agent-traces: changed workspace files + briefing/handoff artifacts + transcripts
 mkdir -p "$BUNDLE/agent-traces"
+# Workspace traces (all extensions, including .db/.sqlite*/.pb) get uniform
+# capture rules (#629): >=10M omitted+logged size, NUL/non-UTF-8 omitted+
+# logged binary, text redacted before entering the bundle.
+WORKSPACE_SKIPPED_TMP="$RAW_DIR/workspace-skipped.tmp"
+: >"$WORKSPACE_SKIPPED_TMP"
+ws_skip_log() { # ws_skip_log <rel> <reason detail>
+  local rel="$1" detail="$2" line
+  line="$(printf 'workspace/%s\t%s' "$rel" "$detail")"
+  if ! grep -Fqx -- "$line" "$WORKSPACE_SKIPPED_TMP" 2>/dev/null; then
+    printf '%s\n' "$line" >>"$WORKSPACE_SKIPPED_TMP"
+  fi
+}
+is_text_trace() { # is_text_trace <file>: 0=UTF-8 text, 1=binary (NUL/non-UTF-8), 2=unreadable
+  python3 - "$1" 2>/dev/null <<'PYEOF'
+import sys
+try:
+    data = open(sys.argv[1], "rb").read()
+except OSError:
+    sys.exit(2)
+if b"\x00" in data:
+    sys.exit(1)
+try:
+    data.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+PYEOF
+}
+capture_workspace_trace() { # capture_workspace_trace <src> <rel>
+  local src="$1" rel="$2" dst="$BUNDLE/agent-traces/$2" fsize text_rc
+  fsize="$(stat -c %s "$src" 2>/dev/null || echo 0)"
+  if [ "$fsize" -ge 10485760 ]; then
+    ws_skip_log "$rel" "size (oversized >=10M; omitted unredacted)"
+    return 0
+  fi
+  is_text_trace "$src"
+  text_rc=$?
+  if [ "$text_rc" -eq 1 ]; then
+    ws_skip_log "$rel" "binary (omitted; not safely text-redactable)"
+    return 0
+  fi
+  if [ "$text_rc" -ne 0 ]; then
+    # Unreadable/vanished source: leave copy to the final completeness pass
+    # (copy-missing), not mislabeled as binary.
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  redact "$src" "$dst"
+}
 (cd "$WORKSPACE" && find . -type f -newer "$MARKER" \
   ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' \
   -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
-    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+    rel="${f#./}"
+    capture_workspace_trace "$WORKSPACE/$rel" "$rel"
   done)
 (cd "$WORKSPACE" && find . -path './.audit-traces' -prune -o -type f \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \
   ! -path './.git/*' ! -path './node_modules/*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    mkdir -p "$BUNDLE/agent-traces/$(dirname "$f")"
-    cp "$f" "$BUNDLE/agent-traces/$f" 2>/dev/null || true
+    rel="${f#./}"
+    capture_workspace_trace "$WORKSPACE/$rel" "$rel"
   done)
 GEM_CONV="$HOME/.gemini/antigravity-cli/conversations"
 GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
+GEM_ROOT="$HOME/.gemini/antigravity-cli"
+GEM_CONFIG="$HOME/.gemini/config"
+# Attribution (#474): ids observed in THIS run only — conversation_id
+# values in raw stdout/stderr, bare conversation-id argv tokens, then
+# closure over swarm registries under already-attributed brain dirs
+# (members.json names every worker conversation_id). Foreign concurrent
+# conversations on the shared ~/.gemini are never copied; the skipped
+# pass below logs them reason=unattributed.
+OBSERVED_IDS_FILE="$RAW_DIR/observed-conversation-ids.txt"
+: >"$OBSERVED_IDS_FILE"
+extract_conversation_ids "$RAW_DIR/stdout.raw" "$RAW_DIR/stderr.raw" >>"$OBSERVED_IDS_FILE" || true
+printf '%s\n' "${AGY_ARGS[@]}" | python3 -c '
+import re, sys
+uuid_pat = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+for tok in sys.stdin.read().splitlines():
+    tok = tok.strip()
+    m = re.search(r"\"conversation_id\"\s*:\s*\"([^\"]+)\"", tok)
+    if m:
+        if re.fullmatch(uuid_pat, m.group(1)):
+            print(m.group(1))
+    elif re.fullmatch(uuid_pat, tok):
+        print(tok)
+' >>"$OBSERVED_IDS_FILE" || true
+sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || true
+if [ -d "$GEM_BRAIN" ]; then
+  python3 - "$GEM_BRAIN" "$MARKER" "$OBSERVED_IDS_FILE" <<'PYEOF' || true
+import os, re, sys
+brain, marker, ids_path = sys.argv[1:4]
+try:
+    marker_mtime = os.stat(marker).st_mtime
+except OSError:
+    marker_mtime = 0
+observed = set()
+try:
+    with open(ids_path, encoding="utf-8") as f:
+        observed = {line.strip() for line in f if line.strip()}
+except OSError:
+    pass
+pat = re.compile(r'"conversation_id"\s*:\s*"([^"\s]+)"')
+uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+for _ in range(5):
+    grew = False
+    for root, _dirs, files in os.walk(brain):
+        parts = os.path.relpath(root, brain).split(os.sep)
+        if len(parts) < 3 or parts[1] != ".system_generated" or parts[2] != "swarm":
+            continue
+        if parts[0] not in observed:
+            continue
+        for fn in files:
+            if not fn.endswith(".json"):
+                continue
+            p = os.path.join(root, fn)
+            try:
+                if os.path.getmtime(p) <= marker_mtime:
+                    continue
+                with open(p, "rb") as fh:
+                    text = fh.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            for m in pat.finditer(text):
+                if not uuid_pat.fullmatch(m.group(1)):
+                    continue
+                if m.group(1) not in observed:
+                    observed.add(m.group(1))
+                    grew = True
+    if not grew:
+        break
+with open(ids_path, "w", encoding="utf-8") as f:
+    for v in sorted(observed):
+        f.write(v + "\n")
+PYEOF
+fi
+sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || true
+TRACE_ATTRIBUTED_IDS_CSV="$(paste -sd, "$OBSERVED_IDS_FILE" 2>/dev/null || true)"
+export TRACE_ATTRIBUTED_IDS_CSV
 if [ -d "$GEM_CONV" ]; then
   mkdir -p "$BUNDLE/agent-traces/gemini-conversations"
   # *.json added alongside the text types; *.db (conversation databases) up
   # to the same -size -10M cap. DBs are copied byte-for-byte: text-mode
   # redaction would corrupt the sqlite file (bundle stays local-only).
+  # Relative paths are preserved (not flattened by basename, #474) so
+  # same-named files in different subdirs cannot silently overwrite.
   find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M \
     -print0 2>/dev/null | while IFS= read -r -d '' f; do
-      base="$(basename "$f")"
-      case "$base" in
-      *.db) cp "$f" "$BUNDLE/agent-traces/gemini-conversations/$base" 2>/dev/null || true ;;
-      *) redact "$f" "$BUNDLE/agent-traces/gemini-conversations/$base" ;;
+      is_attributed "$(conversation_id_of "$f")" || continue
+      rel="${f#"$GEM_CONV"/}"
+      dst="$BUNDLE/agent-traces/gemini-conversations/$rel"
+      mkdir -p "$(dirname "$dst")"
+      case "$rel" in
+      *.db) cp "$f" "$dst" 2>/dev/null || true ;;
+      *) redact "$f" "$dst" ;;
       esac
     done
 fi
 if [ -d "$GEM_BRAIN" ]; then
   # *.json included under brain (covers .system_generated/swarm state:
   # members.json, swarm.json, subagents/*.json, messages/*.json) subject to
-  # the same -size -10M cap as the other copied types.
+  # the same -size -10M cap as the other copied types. Attribution (#474):
+  # only files under an observed conversation's brain dir are copied.
   find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M \
     -print0 2>/dev/null | while IFS= read -r -d '' f; do
-      rel="gemini-brain/${f#"$GEM_BRAIN"/}"
+      brain_rel="${f#"$GEM_BRAIN"/}"
+      case "$brain_rel" in
+      */*) is_attributed "${brain_rel%%/*}" || continue ;;
+      *) continue ;;
+      esac
+      rel="gemini-brain/$brain_rel"
       mkdir -p "$BUNDLE/agent-traces/$(dirname "$rel")"
       redact "$f" "$BUNDLE/agent-traces/$rel"
     done
 fi
-# skipped-files.log: every file newer than the start marker under brain/ or
-# conversations/ that was NOT copied, with path + reason (size/filter), so
-# the bundle itself proves when the capture is incomplete. This file is
+# Root summary/annotation stores (#470): *.pb copied byte-for-byte
+# (protobuf; text redaction would corrupt them — local-only bundle,
+# same rule as *.db), *.pbtxt redacted like other text traces.
+if [ -d "$GEM_ROOT" ]; then
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M \
+    -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      base="$(basename "$f")"
+      dst="$BUNDLE/agent-traces/gemini-root/$base"
+      mkdir -p "$BUNDLE/agent-traces/gemini-root"
+      case "$base" in
+      *.pb) cp "$f" "$dst" 2>/dev/null || true ;;
+      *) redact "$f" "$dst" ;;
+      esac
+    done
+  for scope in implicit annotations; do
+    [ -d "$GEM_ROOT/$scope" ] || continue
+    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M \
+      -print0 2>/dev/null | while IFS= read -r -d '' f; do
+        rel="${f#"$GEM_ROOT/$scope"/}"
+        dst="$BUNDLE/agent-traces/gemini-$scope/$rel"
+        mkdir -p "$(dirname "$dst")"
+        case "$rel" in
+        *.pb) cp "$f" "$dst" 2>/dev/null || true ;;
+        *) redact "$f" "$dst" ;;
+        esac
+      done
+  done
+fi
+# skipped-files.log: every file newer than the start marker (or briefing/
+# handoff artifact) in a copy or snapshot scope that was NOT copied, with
+# path + reason (size/binary/filter/unattributed/snapshot-only/copy-missing),
+# so the bundle itself proves when the capture is incomplete. This file is
 # covered by MANIFEST.sha256 (written after it), unlike a silently
 # incomplete agent-traces/ whose MANIFEST would merely verify as all-OK.
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
-  echo "# scope: files newer than the start marker under brain/ and conversations/ that were not copied into agent-traces/"
-  echo "# format: <path><TAB><reason>  reason=size (exceeds the existing -size -10M copy cap) | filter (extension not in copy allowlist); workspace/<path> entries appended by the workspace redaction pass below use reason=size|binary"
+  echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
+  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | copy-missing; gemini-scope entries use reason=size (exceeds the -size -10M copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
@@ -638,33 +1009,158 @@ if [ -d "$GEM_CONV" ]; then
     printf 'conversations/%s\tfilter\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
   done
 fi
+# Unattributed allowlisted files (#474): newer than marker and inside
+# the size cap but their conversation id was not observed in this run —
+# concurrent foreign conversations on the shared ~/.gemini. Logged,
+# never copied; the final completeness pass must not re-log them.
+if [ -d "$GEM_BRAIN" ]; then
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    brain_rel="${f#"$GEM_BRAIN"/}"
+    case "$brain_rel" in
+    */*) is_attributed "${brain_rel%%/*}" && continue ;;
+    esac
+    printf 'brain/%s\tunattributed\n' "$brain_rel" >>"$SKIP_TMP"
+  done
+fi
+if [ -d "$GEM_CONV" ]; then
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    is_attributed "$(conversation_id_of "$f")" && continue
+    printf 'conversations/%s\tunattributed\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
+  done
+fi
+# #470 copy scopes: oversize / filtered root+implicit+annotations files.
+if [ -d "$GEM_ROOT" ]; then
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" ! -size -10M \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'root/%s\tsize\n' "$(basename "$f")" >>"$SKIP_TMP"
+  done
+fi
+for scope in implicit annotations; do
+  [ -d "$GEM_ROOT/$scope" ] || continue
+  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf '%s/%s\tsize\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
+  done
+  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -size -10M ! \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf '%s/%s\tfilter\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
+  done
+done
+# #470 snapshot-only scopes: size-manifested in state-snapshot/ (fs-diff
+# proves they changed) but never copied — live conversation_summaries
+# db (torn-copy risk), churning daemon/log state, and ~/.gemini/config
+# (may hold credential-shaped config; paths+sizes only, no content).
+for dbpat in conversation_summaries.db conversation_summaries.db-shm conversation_summaries.db-wal; do
+  [ -f "$GEM_ROOT/$dbpat" ] || continue
+  [ "$GEM_ROOT/$dbpat" -nt "$MARKER" ] || continue
+  printf 'root/%s\tsnapshot-only\n' "$dbpat" >>"$SKIP_TMP"
+done
+for scope in daemon log; do
+  [ -d "$GEM_ROOT/$scope" ] || continue
+  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf '%s/%s\tsnapshot-only\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
+  done
+done
+if [ -d "$GEM_CONFIG" ]; then
+  find "$GEM_CONFIG" -type f -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'config/%s\tsnapshot-only\n' "${f#"$GEM_CONFIG"/}" >>"$SKIP_TMP"
+  done
+fi
 sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
 echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
-# Redact copied workspace traces in place (they may contain pasted tokens).
-# Binary conversation DBs (*.db/*.sqlite*) stay byte-for-byte: text
-# redaction would corrupt them (bundle is local-only, see above).
-# Oversized (>=10M) and binary copies are OMITTED and recorded in
-# skipped-files.log — never left in the bundle unredacted, and binaries
-# never pass through text decoding (which would alter their bytes).
-find "$BUNDLE/agent-traces" -type f ! -name '*.db' ! -name '*.sqlite' ! -name '*.sqlite3' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-  fsize="$(stat -c %s "$f" 2>/dev/null || echo 0)"
-  rel="/${f#"$BUNDLE"/agent-traces/}"
-  if [ "$fsize" -ge 10485760 ]; then
-    printf 'workspace%s\tsize (oversized >=10M; omitted unredacted)\n' "$rel" >>"$BUNDLE/skipped-files.log"
-    rm -f "$f"
-    continue
-  fi
-  if ! python3 -c 'import sys; data = open(sys.argv[1], "rb").read(); data.decode("utf-8"); sys.exit(1 if b"\x00" in data[:8192] else 0)' "$f" 2>/dev/null; then
-    printf 'workspace%s\tbinary (omitted; not safely text-redactable)\n' "$rel" >>"$BUNDLE/skipped-files.log"
-    rm -f "$f"
-    continue
-  fi
-  redact "$f" "$RAW_DIR/tmp-copy"
-  cat "$RAW_DIR/tmp-copy" >"$f" 2>/dev/null || true
-done
-echo "# workspace skipped count: $(grep -c '^workspace/' "$BUNDLE/skipped-files.log" 2>/dev/null || echo 0)" >>"$BUNDLE/skipped-files.log"
+# Workspace traces were size-capped, binary-screened and redacted at copy
+# time for ALL extensions (including *.db/*.sqlite*/*.pb, #629); append
+# their size/binary skip entries (deduped by ws_skip_log) and record the
+# exact workspace skipped count.
+sort -u "$WORKSPACE_SKIPPED_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' "$BUNDLE/skipped-files.log")" >>"$BUNDLE/skipped-files.log"
 
-write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE"
+# Final completeness pass (#355): re-scan for allowlisted <10M files
+# newer than the marker whose bundle counterpart is MISSING (copy/redact
+# failures above are swallowed by `|| true`, and files landing after
+# the copy scan would otherwise vanish) or EMPTY while the source is
+# non-empty (redact() turns a vanished source into an empty payload).
+# Every such file is recorded in skipped-files.log as copy-missing
+# BEFORE finish_manifest, so a MANIFEST-valid bundle can no longer
+# silently omit payloads the snapshot proves existed (Run-1 team-09
+# bundles omitted members.json/swarm.json this way). Workspace entries
+# already logged at copy time (size/binary) are not repeated.
+# Scope note (#474/#470/#629): only files owed a copy are checked here —
+# attributed brain/conversations plus root/implicit/annotations stores,
+# plus workspace newer-than-marker files (<10M). Unattributed files are
+# logged reason=unattributed above, snapshot-only scopes
+# reason=snapshot-only; neither is owed a copy.
+FINAL_TMP="$RAW_DIR/final-missing.tmp"
+: >"$FINAL_TMP"
+# Unattributed files (#474) are excluded here: already logged
+# reason=unattributed above, never owed a bundle copy. Snapshot-only
+# scopes (#470) are likewise not owed copies.
+if [ -d "$GEM_BRAIN" ]; then
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    brain_rel="${f#"$GEM_BRAIN"/}"
+    case "$brain_rel" in
+    */*) is_attributed "${brain_rel%%/*}" || continue ;;
+    *) continue ;;
+    esac
+    dst="$BUNDLE/agent-traces/gemini-brain/$brain_rel"
+    if [ ! -f "$dst" ]; then
+      printf 'brain/%s\tcopy-missing\n' "$brain_rel" >>"$FINAL_TMP"
+    elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+      rm -f "$dst"
+      printf 'brain/%s\tcopy-missing\n' "$brain_rel" >>"$FINAL_TMP"
+    fi
+  done
+fi
+if [ -d "$GEM_CONV" ]; then
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    is_attributed "$(conversation_id_of "$f")" || continue
+    dst="$BUNDLE/agent-traces/gemini-conversations/${f#"$GEM_CONV"/}"
+    if [ ! -f "$dst" ]; then
+      printf 'conversations/%s\tcopy-missing\n' "${f#"$GEM_CONV"/}" >>"$FINAL_TMP"
+    elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+      rm -f "$dst"
+      printf 'conversations/%s\tcopy-missing\n' "${f#"$GEM_CONV"/}" >>"$FINAL_TMP"
+    fi
+  done
+fi
+# #470 copy scopes owe copies exactly like brain/conversations above.
+if [ -d "$GEM_ROOT" ]; then
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    dst="$BUNDLE/agent-traces/gemini-root/$(basename "$f")"
+    if [ ! -f "$dst" ]; then
+      printf 'root/%s\tcopy-missing\n' "$(basename "$f")" >>"$FINAL_TMP"
+    elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+      rm -f "$dst"
+      printf 'root/%s\tcopy-missing\n' "$(basename "$f")" >>"$FINAL_TMP"
+    fi
+  done
+  for scope in implicit annotations; do
+    [ -d "$GEM_ROOT/$scope" ] || continue
+    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      rel="${f#"$GEM_ROOT/$scope"/}"
+      dst="$BUNDLE/agent-traces/gemini-$scope/$rel"
+      if [ ! -f "$dst" ]; then
+        printf '%s/%s\tcopy-missing\n' "$scope" "$rel" >>"$FINAL_TMP"
+      elif [ -s "$f" ] && [ ! -s "$dst" ]; then
+        rm -f "$dst"
+        printf '%s/%s\tcopy-missing\n' "$scope" "$rel" >>"$FINAL_TMP"
+      fi
+    done
+  done
+fi
+(cd "$WORKSPACE" && find . -type f -newer "$MARKER" ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' -size -10485760c -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+  dst="$BUNDLE/agent-traces/$f"
+  rel="${f#./}"
+  if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
+    continue
+  fi
+  if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
+    continue
+  fi
+  [ -f "$dst" ] && rm -f "$dst"
+  printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
+done
+sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
+
+write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE; output_format_requested=${OUTPUT_FORMAT_REQUESTED:-absent}"
 finish_manifest
 echo "bundle: $BUNDLE"
 echo "agy exit: $EXIT_CODE"

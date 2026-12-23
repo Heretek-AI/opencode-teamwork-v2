@@ -12,15 +12,19 @@
  * projectKey rule: canonicalize the project dir with `realpathSync.native`
  * when it exists (lexical `resolve` otherwise); lowercase it; collapse every
  * run of characters outside `[a-z0-9]` to a single `-`; trim leading/trailing
- * `-` (falling back to `project`); truncate to 31 chars; append `-` plus the
- * first 8 hex chars of the SHA-256 of the canonical path. The suffix keeps
- * distinct paths that slugify alike (e.g. `a/b` vs `a-b`) apart. The result
- * always matches `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git
- * checkout the same slug+hash rule is applied to the canonical git common
- * dir's parent (the main checkout path), so main checkouts and linked
- * worktrees share one store key; non-repos keep the canonical-dir (v1)
- * rule above. Listing/resolve dual-read the legacy v1 store (see
- * {@link listRunsDetailed}). Runs also pin HEAD/branch/dirty into
+ * `-` (falling back to `project`); truncate the slug to 23 chars; append `-`
+ * plus the first 16 hex chars (64-bit) of the SHA-256 of the canonical path
+ * (#310: the legacy 32-bit suffix collided under birthday search, sharing
+ * one store between distinct projects). The suffix keeps distinct paths
+ * that slugify alike (e.g. `a/b` vs `a-b`) apart. The result always matches
+ * `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git checkout the same
+ * slug+hash rule is applied to the canonical git common dir's parent (the
+ * main checkout path), so main checkouts and linked worktrees share one
+ * store key; non-repos keep the canonical-dir rule. Listing/resolve
+ * dual-read the legacy stores (v1 checkout-dir and v2 git-parent keys, both
+ * with the old 31-char slug + 8-hex suffix) while new writes use the wide
+ * key; {@link listRunsDetailed} also flags a run whose record `projectDir`
+ * does not key back to the store segment it was found under. Runs also pin HEAD/branch/dirty into
  * `run.json` at creation and on {@link pinRunHead} (#186).
  *
  * Containment: a run dir must be exactly
@@ -58,11 +62,13 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fsyncSync,
   fstatSync,
   ftruncateSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -71,10 +77,9 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const VERSION = "0.1.0";
@@ -85,15 +90,45 @@ export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 /**
  * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
  * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
- * <64KB, exactly as before); the other three are INCLUSIVE maxima on UTF-8
- * byte length (board `text`, `run_create` goal) or compact serialized bytes
- * (plan), so exactly-at-cap is accepted and cap+1 is refused. Core
- * enforcement is the invariant; plugin/CLI schemas only mirror them.
+ * <64KB) and measures the WRITTEN pretty serialization in both
+ * validateView and writeView (#423); `MAX_PLAN_BYTES` is an INCLUSIVE
+ * maximum on the same WRITTEN pretty serialization in both validatePlan
+ * and writePlan (#614), and the other two are INCLUSIVE maxima on UTF-8
+ * byte length (board `text`, `run_create` goal). Exactly-at-cap is
+ * accepted and cap+1 is refused. Core enforcement is the invariant;
+ * plugin/CLI schemas only mirror them.
  */
 export const VIEW_MAX_BYTES = 64 * 1024;
 export const MAX_PLAN_BYTES = 64 * 1024;
 export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
 export const MAX_GOAL_BYTES = 64 * 1024;
+
+/**
+ * Board-message collection ceilings (#623): the #153 text byte cap bounds
+ * only `text`, while the persisted board line also serializes `mentions`
+ * and `channels` arrays. Explicit `mentions` and derived mention/channel
+ * lists are capped by count (same fail-closed style as the #410 registry
+ * caps; 64 mirrors MAX_MEMBER_CHANNELS) so a single post cannot bypass the
+ * 64KB payload ceiling via an oversized array. INCLUSIVE maxima: exactly
+ * at cap is accepted, cap+1 is refused with `invalid_board_message`.
+ */
+export const MAX_BOARD_MENTIONS = 64;
+export const MAX_BOARD_CHANNELS = 64;
+
+/**
+ * Member-registry ceilings (#410), same fail-closed style as the #153
+ * payload caps above: every other persisted payload is byte-capped, so
+ * `members.json` fields are too — they are re-parsed on hot paths
+ * (wake derivation, status) for the run's whole lifetime. String caps
+ * are INCLUSIVE maxima on UTF-8 byte length; name patterns carry their
+ * own length bounds (24 chars, the MEMBER_PATTERN / CHANNEL_PATTERN
+ * agy 1.6.3 parity bound).
+ */
+export const MAX_REGISTRY_STRING_BYTES = 1024;
+export const MAX_CHANNEL_TOPIC_BYTES = 1024;
+export const MAX_MEMBER_CHANNELS = 64;
+export const MAX_REGISTRY_MEMBERS = 1024;
+export const MAX_REGISTRY_CHANNELS = 256;
 
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && ID_PATTERN.test(id);
@@ -150,8 +185,15 @@ function capRunErrorMessage(message: string): string {
 /** Typed fail-closed error for every validation/containment refusal. */
 export class RunError extends Error {
   readonly code: RunErrorCode;
+  /**
+   * True when the failing write had ALREADY published its target (for
+   * example a post-rename directory fsync failure): callers may surface the
+   * durability error without rolling back the published state. Defaults to
+   * false for every pre-publication failure.
+   */
+  readonly published: boolean;
 
-  constructor(code: RunErrorCode, message: string) {
+  constructor(code: RunErrorCode, message: string, published = false) {
     // Belt-and-braces bound (#159): fragment sites use {@link boundedEcho},
     // and this cap guarantees no RunError message — including interpolated
     // paths — can flood a caller with unbounded user input. Messages at or
@@ -159,6 +201,7 @@ export class RunError extends Error {
     super(capRunErrorMessage(message));
     this.name = "RunError";
     this.code = code;
+    this.published = published;
   }
 }
 
@@ -166,8 +209,44 @@ function fail(code: RunErrorCode, message: string): never {
   throw new RunError(code, message);
 }
 
+/** A post-publication failure: the target write already landed before this error. */
+function failPublished(code: RunErrorCode, message: string): never {
+  throw new RunError(code, message, true);
+}
+
+/**
+ * Safe `RunError` classification (#595): `instanceof` invokes a thrown
+ * value's Proxy `getPrototypeOf` trap and throws on a revoked Proxy (or a
+ * trap throwing anything), so classification itself must never throw.
+ * Returns false when the check fails, treating that value as a non-RunError
+ * caught error for the caller's coded fail-closed path.
+ */
+function isRunError(error: unknown): error is RunError {
+  try {
+    return error instanceof RunError;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Never throws, for any caught/thrown value (#595). `instanceof` itself
+ * throws on a revoked Proxy, a hostile `message` getter can throw anything,
+ * and `String(...)` throws on null-prototype objects — any of those would
+ * escape the `assertJsonValue` catch and break the coded RunError contract.
+ * Normal Error messages and strings pass through; every failure degrades to
+ * the fixed "unknown error" placeholder.
+ */
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    if (error instanceof Error) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
+    return typeof error === "string" ? error : String(error);
+  } catch {
+    return "unknown error";
+  }
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -193,15 +272,31 @@ export interface StoreOptions {
 }
 
 function xdgDataHome(options?: StoreOptions): string {
-  const raw =
-    options?.dataDir ??
-    options?.xdgDataHome ??
-    process.env["XDG_DATA_HOME"] ??
-    join(homedir(), ".local", "share");
-  if (typeof raw !== "string" || raw.trim() === "") {
-    fail("invalid_input", "XDG data home must be a non-empty path");
+  // #319: an empty/blank value at ANY layer (explicit option, env) means
+  // "unset" and falls through to the next source, ending at the default
+  // `~/.local/share` — `XDG_DATA_HOME=` must not hard-break commands the
+  // unset form serves fine. A relative value fails closed instead of
+  // resolving against cwd (the same command from another cwd must never
+  // silently address a different store). Non-string options are a caller
+  // bug and fail exactly as before.
+  const candidates: readonly unknown[] = [
+    options?.dataDir,
+    options?.xdgDataHome,
+    process.env["XDG_DATA_HOME"],
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    if (typeof candidate !== "string") {
+      fail("invalid_input", "XDG data home must be a non-empty path");
+    }
+    const value = candidate.trim();
+    if (value === "") continue;
+    if (!isAbsolute(value)) {
+      fail("invalid_input", `XDG data home must be an absolute path: ${boundedEcho(value)}`);
+    }
+    return resolve(value);
   }
-  return resolve(raw);
+  return resolve(join(homedir(), ".local", "share"));
 }
 
 /**
@@ -260,15 +355,22 @@ function trimHyphensEnd(value: string): string {
 
 /**
  * Sanitized slug of a canonical path (rule in the module header): slugified
- * canonical path, truncated, plus an 8-hex-char SHA-256 suffix of that path.
+ * canonical path, truncated, plus a hex-char SHA-256 suffix of that path.
+ * Defaults are the legacy v1/v2 shape (31-char slug, 8-hex suffix); the wide
+ * v3 write key passes (23, 16) so the total stays within the 40-char cap.
  */
-function projectKeyFromCanonical(canonical: string): string {
+function projectKeyFromCanonical(canonical: string, slugChars = 31, suffixChars = 8): string {
   const slugRaw = trimHyphensEnd(
     trimHyphensStart(canonical.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
   );
-  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, 31));
-  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+  const slug = trimHyphensEnd((slugRaw === "" ? "project" : slugRaw).slice(0, slugChars));
+  const suffix = createHash("sha256").update(canonical).digest("hex").slice(0, suffixChars);
   return `${slug}-${suffix}`;
+}
+
+/** Wide v3 key material (#310): 23-char slug + 16-hex (64-bit) suffix. */
+function wideProjectKeyFromCanonical(canonical: string): string {
+  return projectKeyFromCanonical(canonical, 23, 16);
 }
 
 /**
@@ -290,6 +392,45 @@ function legacyProjectKeyForProjectDir(projectDir: string): string {
 /** Hard budget for every git invocation spawned by core (CLI-probe discipline). */
 const GIT_TIMEOUT_MS = 30_000;
 
+/**
+ * Upper bound on buffered git output per spawn (#431). The largest
+ * legitimate core output is `git status --porcelain` on a dirty tree: at
+ * ~20 bytes per entry the spawnSync default (1MiB) breaks at ~50k dirty
+ * paths, collapsing `createRun` into a causeless io rollback (issue
+ * evidence: a 3MiB status failed the pin). 16MiB covers on the order of
+ * 800k dirty entries while keeping the in-memory buffer bounded; output
+ * past the cap still fails closed as `io` (ENOBUFS), never truncated
+ * silently.
+ */
+const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Overall git-time budget for one compound core operation (#432). The
+ * budget equals the existing per-call ceiling (30s): a healthy
+ * `createRun` issues 6 fast probes (3 of them the identical common-dir
+ * probe), so no operation is newly cut off on a call that would have
+ * succeeded within one per-call budget — what disappears is only the
+ * unbounded sum across repeated probes and best-effort cleanup legs,
+ * each of which formerly restarted a fresh 30s clock (issue evidence:
+ * 3 identical probes = 90s under a hanging git). All core operations
+ * are synchronous, so a module-level deadline stack is safe: nested
+ * operations take the earlier deadline and restore the outer one.
+ */
+const GIT_OPERATION_DEADLINE_MS = 30_000;
+
+let activeGitDeadlineMs: number | null = null;
+
+function withGitDeadline<T>(fn: () => T): T {
+  const deadlineMs = Date.now() + GIT_OPERATION_DEADLINE_MS;
+  const previous = activeGitDeadlineMs;
+  activeGitDeadlineMs = previous === null ? deadlineMs : Math.min(previous, deadlineMs);
+  try {
+    return fn();
+  } finally {
+    activeGitDeadlineMs = previous;
+  }
+}
+
 interface GitRunResult {
   status: number | null;
   stdout: string;
@@ -301,82 +442,437 @@ interface GitRunResult {
 
 let cachedGitPath: string | null | undefined;
 
-/**
- * Resolve `git` to an absolute, verified-executable path ONCE (S4036):
- * never spawn by PATH name, where a writable PATH entry could substitute
- * a trojan binary. Searches `PATH` entries in order but only accepts a
- * regular non-symlink file with an execute bit; the search itself is by
- * explicit path joins. `null` (unavailable) is cached too — a git binary
- * appearing mid-process is not picked up (documented).
- */
-function resolveGitPath(): string | null {
-  if (cachedGitPath !== undefined) return cachedGitPath;
-  cachedGitPath = findGitOnPath();
-  return cachedGitPath;
+function currentUid(): number {
+  return typeof process.geteuid === "function" ? process.geteuid() : -1;
 }
 
-function findGitOnPath(): string | null {
-  const pathEnv = process.env["PATH"];
-  if (pathEnv === undefined || pathEnv === "") return null;
-  for (const dir of pathEnv.split(delimiter)) {
-    // Absolute entries only: a relative entry (or ".") would resolve
-    // against the caller's cwd — attacker-controllable here.
-    if (dir === "" || !isAbsolute(dir)) continue;
-    const candidate = join(dir, "git");
+function currentGid(): number {
+  return typeof process.getgid === "function" ? process.getgid() : -1;
+}
+
+function isWorldWritable(mode: number): boolean {
+  return (mode & 0o002) !== 0;
+}
+
+function canonicalTmpRoot(): string | null {
+  try {
+    return realpathSync.native(tmpdir());
+  } catch {
+    const t = tmpdir();
+    return t === "" ? null : t;
+  }
+}
+
+function isAtOrUnderDir(dir: string, root: string): boolean {
+  return dir === root || dir.startsWith(root + sep);
+}
+
+/**
+ * Every component from `/` down to `dir` (already canonical) is owned by
+ * root or the current euid and none is world-writable. A shadow dir in a
+ * world-writable ancestor (e.g. under the sticky system temp dir) fails
+ * here even when the shadow dir itself is owner-only.
+ */
+function pathComponentsClean(dir: string): boolean {
+  const uid = currentUid();
+  const clean = (p: string): boolean => {
     try {
-      // Canonicalize through symlinks (a PATH git reached via symlink —
-      // e.g. /usr/local/bin/git -> ../Cellar/... — is a working install,
-      // not a trojan signal), then verify the RESOLVED target is a
-      // regular executable file. The returned path is absolute+canonical,
-      // still never a bare PATH name at spawn time.
-      const resolved = realpathSync.native(candidate);
-      const stats = lstatSync(resolved);
-      if (!stats.isFile() || stats.isSymbolicLink()) continue;
-      if ((stats.mode & 0o111) === 0) continue;
-      return resolved;
+      const s = statSync(p);
+      if (uid >= 0 && s.uid !== 0 && s.uid !== uid) return false;
+      return !isWorldWritable(s.mode);
+    } catch {
+      return false;
+    }
+  };
+  if (!clean(sep)) return false;
+  let cur: string = sep;
+  for (const part of dir.split(sep)) {
+    if (part === "") continue;
+    cur = join(cur, part);
+    if (!clean(cur)) return false;
+  }
+  return true;
+}
+
+/** Well-known system bin dirs that need no ownership-shape inference. */
+const SYSTEM_BIN_DIRS: ReadonlySet<string> = new Set([
+  "/bin",
+  "/sbin",
+  "/usr/bin",
+  "/usr/sbin",
+  "/usr/local/bin",
+  "/usr/local/sbin",
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+  "/opt/local/bin",
+  "/opt/.linuxbrew/bin",
+]);
+
+const LINUXBREW_BIN_RE = /^\/(?:home|Users)\/[^/]+\/\.linuxbrew\/(?:bin|sbin)$/;
+
+let cachedAccountHome: string | null | undefined;
+
+function passwdHomeForUid(line: string, uid: number): string | null {
+  const fields = line.split(":");
+  if (fields.length < 7) return null;
+  if (fields[2] !== String(uid)) return null;
+  const home = fields[5];
+  if (home === undefined || home === "" || !isAbsolute(home)) return null;
+  return home;
+}
+
+/**
+ * Parse the real account home for `uid` from `/etc/passwd` (#531). Never
+ * consults HOME or `os.userInfo().homedir` (Bun 1.4.4 honors ambient HOME),
+ * so an attacker-controlled HOME cannot relocate the user-home trust class.
+ */
+function accountHomeFromPasswd(uid: number): string | null {
+  let content: string;
+  try {
+    content = readFileSync("/etc/passwd", "utf8");
+  } catch {
+    return null;
+  }
+  for (const line of content.split("\n")) {
+    if (line === "" || line.startsWith("#")) continue;
+    const home = passwdHomeForUid(line, uid);
+    if (home !== null) return home;
+  }
+  return null;
+}
+
+const GETENT_CANDIDATES: readonly string[] = ["/usr/bin/getent", "/bin/getent"];
+
+/**
+ * Fallback account-home lookup via absolute `getent` (#531): argv only,
+ * minimal fixed environment (no ambient HOME/PATH), fixed timeout.
+ */
+function accountHomeFromGetent(uid: number): string | null {
+  for (const candidate of GETENT_CANDIDATES) {
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+      return null;
+    }
+    if (!stats.isFile() || (stats.mode & 0o111) === 0) continue;
+    const result = spawnSync(candidate, ["passwd", String(uid)], {
+      env: { LC_ALL: "C", LANG: "C" },
+      encoding: "utf8",
+      timeout: 5000,
+      maxBuffer: 64 * 1024,
+      shell: false,
+    });
+    if (result.error !== undefined || result.status !== 0) continue;
+    const line = String(result.stdout ?? "").split("\n")[0] ?? "";
+    const home = passwdHomeForUid(line, uid);
+    if (home !== null) return home;
+  }
+  return null;
+}
+
+function resolveAccountHomeCanonical(): string | null {
+  const uid = currentUid();
+  if (uid < 0) return null;
+  const raw = accountHomeFromPasswd(uid) ?? accountHomeFromGetent(uid);
+  if (raw === null) return null;
+  try {
+    return realpathSync.native(raw);
+  } catch {
+    return null;
+  }
+}
+
+function accountHomeCanonical(): string | null {
+  if (cachedAccountHome !== undefined) return cachedAccountHome;
+  cachedAccountHome = resolveAccountHomeCanonical();
+  return cachedAccountHome;
+}
+
+/**
+ * A PATH directory earns trust (per-#342) only when ALL hold: canonical
+ * dir owned by root/current user, not world-writable (group-writable
+ * only by the user's own group), no world-writable/foreign-owned
+ * ancestor, never inside the system temp dir — AND it matches a trust
+ * class: root-owned system dirs, the well-known system/Homebrew bins,
+ * Linuxbrew homes (`/home/<user>/.linuxbrew/bin`), or user bin dirs
+ * directly under the REAL account home (`<seg>/bin|sbin|shims`,
+ * `.local/share/<seg>/shims`, #531 — anchored on /etc/passwd/getent, not
+ * ambient HOME). A trojan shadow dir (temp dir, project checkout,
+ * world/foreign-writable dir) matches no class and is skipped. If the
+ * real account home cannot be determined, user-home classes are disabled
+ * (fail closed) while root/system classes stay trusted.
+ */
+function trustedBinDir(canonicalDir: string): boolean {
+  let stats;
+  try {
+    stats = statSync(canonicalDir);
+  } catch {
+    return false;
+  }
+  if (!stats.isDirectory()) return false;
+  const uid = currentUid();
+  if (uid >= 0 && stats.uid !== 0 && stats.uid !== uid) return false;
+  if (isWorldWritable(stats.mode)) return false;
+  const gid = currentGid();
+  if ((stats.mode & 0o020) !== 0 && gid >= 0 && stats.gid !== gid) return false;
+  const tmpRoot = canonicalTmpRoot();
+  if (tmpRoot !== null && isAtOrUnderDir(canonicalDir, tmpRoot)) return false;
+  if (!pathComponentsClean(canonicalDir)) return false;
+  if (stats.uid === 0 && (stats.mode & 0o022) === 0) return true;
+  if (SYSTEM_BIN_DIRS.has(canonicalDir)) return true;
+  if (LINUXBREW_BIN_RE.test(canonicalDir)) return true;
+  const homeCanon = accountHomeCanonical();
+  if (homeCanon !== null) {
+    const rel = relative(homeCanon, canonicalDir);
+    if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      if (/^[^/]+\/(?:bin|sbin|shims)$/.test(rel)) return true;
+      if (/^\.local\/share\/[^/]+\/shims$/.test(rel)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A `bin/<name>` symlink may legitimately resolve inside the same install
+ * prefix (Homebrew `../Cellar/<pkg>/<ver>/bin`, npm-global `lib/.../bin`):
+ * allow the resolved dir when it sits under that prefix with clean
+ * components and outside the temp root. A symlink into an unrelated
+ * location (e.g. a temp-dir trojan) is rejected.
+ */
+function underInstallPrefix(resolvedDir: string, binDir: string): boolean {
+  const base = basename(binDir);
+  const prefix = base === "bin" || base === "sbin" ? dirname(binDir) : binDir;
+  if (!(resolvedDir === prefix || resolvedDir.startsWith(prefix + sep))) return false;
+  const tmpRoot = canonicalTmpRoot();
+  if (tmpRoot !== null && isAtOrUnderDir(resolvedDir, tmpRoot)) return false;
+  return pathComponentsClean(resolvedDir);
+}
+
+/**
+ * Resolve a bare executable name to an absolute, canonical path in a
+ * TRUSTED PATH directory (#342; shared by core git and the CLI version
+ * probe, #347). Absolute PATH entries only (a relative entry resolves
+ * against the caller's cwd — attacker-controllable); the candidate dir
+ * must pass {@link trustedBinDir}; the resolved file must be a regular
+ * executable owned by root/current user and not writable by group/world
+ * (beyond the user's own group). Symlinked candidates are accepted only
+ * when the resolved dir is itself trusted or stays inside the same
+ * install prefix — the old "non-symlink accepted" claim was dead code
+ * post-realpath and is replaced by this enforced rule. Entries failing
+ * any leg are skipped in PATH order; `null` when none qualify (callers
+ * fail closed — never spawn by bare name, never fall back to PATH trust).
+ * Residual: installs in custom prefixes outside the trust classes are
+ * not found (fail-closed ENOENT, not silent misrouting).
+ */
+export function resolveTrustedExecutable(
+  name: string,
+  pathEnv: string | undefined = process.env["PATH"],
+): string | null {
+  if (
+    typeof name !== "string" ||
+    name === "" ||
+    name === "." ||
+    name === ".." ||
+    name.includes(sep) ||
+    basename(name) !== name
+  ) {
+    return null;
+  }
+  if (pathEnv === undefined || pathEnv === "") return null;
+  const uid = currentUid();
+  const gid = currentGid();
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    let resolved: string;
+    let canonicalDir: string;
+    try {
+      resolved = realpathSync.native(join(dir, name));
+      canonicalDir = realpathSync.native(dir);
     } catch {
       continue;
     }
+    let stats;
+    try {
+      stats = lstatSync(resolved);
+    } catch {
+      continue;
+    }
+    if (!stats.isFile() || stats.isSymbolicLink()) continue;
+    if ((stats.mode & 0o111) === 0) continue;
+    if (uid >= 0 && stats.uid !== 0 && stats.uid !== uid) continue;
+    if (isWorldWritable(stats.mode)) continue;
+    if ((stats.mode & 0o020) !== 0 && gid >= 0 && stats.gid !== gid) continue;
+    if (!trustedBinDir(canonicalDir)) continue;
+    const resolvedDir = dirname(resolved);
+    if (resolvedDir !== canonicalDir && !trustedBinDir(resolvedDir) && !underInstallPrefix(resolvedDir, canonicalDir)) {
+      continue;
+    }
+    return resolved;
   }
   return null;
 }
 
 /**
- * Ambient git-location variables that, when inherited, silently redirect
- * every git invocation at the CALLER's repository regardless of `cwd`
- * (observed live: `git push` hook env exports GIT_DIR/GIT_WORK_TREE for
- * the pushing repo, which once made this module's own test-suite temp
- * repos resolve to the outer checkout). Stripped from every core git
- * spawn; callers pass explicit `-C`/cwd instead. Not stripped:
- * GIT_CONFIG_* / GIT_AUTHOR_* etc. (identity/config still inherit).
+ * Resolve `git` to an absolute, verified-executable path ONCE (S4036 as
+ * hardened by #342): never spawn by PATH name. `null` (unavailable) is
+ * cached too — a git binary appearing mid-process is not picked up
+ * (documented).
  */
-export const GIT_LOCATION_ENV_VARS: readonly string[] = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_NAMESPACE",
-];
+function resolveGitPath(): string | null {
+  if (cachedGitPath !== undefined) return cachedGitPath;
+  cachedGitPath = resolveTrustedExecutable("git");
+  return cachedGitPath;
+}
+
+/**
+ * Test seam (#342): override the cached git executable with an explicit
+ * absolute path (fake-git wrappers in child-process tests, which PATH
+ * shadows can no longer reach). Reachable only from in-process code —
+ * never from ambient env or project files. Pass `null` to force
+ * "git unavailable"; pass a path before the first core git spawn.
+ */
+export function setGitPathForTest(path: string | null): void {
+  cachedGitPath = path;
+}
+
+/**
+ * Env allowlist for core git spawns (#317): a core spawn inherits ONLY
+ * the variables git needs to locate its subcommands/helpers. Everything
+ * else is dropped, so ambient host env can neither redirect a core
+ * invocation at another repository nor supply config that executes code
+ * through a routine pin/survey/workspace op. Dropped families include:
+ * the location vars this list replaced (GIT_DIR/GIT_WORK_TREE/
+ * GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES/
+ * GIT_COMMON_DIR/GIT_NAMESPACE — observed live via `git push` hook env
+ * redirecting git at the OUTER repo regardless of cwd); the config-exec
+ * family (GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_COUNT with
+ * per-key GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n pairs, GIT_CONFIG_PARAMETERS) which can
+ * set core.hooksPath/core.fsmonitor to ambient scripts; GIT_TEMPLATE_DIR
+ * (planted hooks copied into clones); GIT_EXEC_PATH, the GIT_CEILING_
+ * and GIT_TRACE families, and loader variables such as LD_PRELOAD.
+ * Identity vars (the GIT_AUTHOR and GIT_COMMITTER families) are
+ * intentionally NOT inherited: no core
+ * spawn creates commits, so identity never affects a core outcome.
+ * HOME/XDG_CONFIG_HOME likewise stay out, so no ambient global config
+ * file is consulted — callers pass explicit `-C`/cwd instead.
+ *
+ * PATH is forwarded only through {@link trustedGitPathEnv} (#529): the
+ * allowlist NAME stays ["PATH"] (#351 pins the list), but the inherited
+ * value is filtered to absolute entries whose canonical directory passes
+ * {@link trustedBinDir}, so a repo-configured filter/helper (e.g.
+ * filter.lfs.process = git-lfs filter-process) cannot be shadowed by a
+ * writable/temp PATH entry ahead of the real helper.
+ */
+export const GIT_ENV_ALLOWLIST: readonly string[] = ["PATH"];
+
+/**
+ * Filter the inherited PATH for core git spawns (#529): keep absolute
+ * entries whose canonical directory passes {@link trustedBinDir}, dropping
+ * duplicates and preserving PATH order. A temp/evil shadow dir is skipped;
+ * when no entry survives the variable is omitted (fail closed).
+ */
+function trustedGitPathEnv(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const entry of raw.split(delimiter)) {
+    if (entry === "" || !isAbsolute(entry)) continue;
+    let canonical: string;
+    try {
+      canonical = realpathSync.native(entry);
+    } catch {
+      continue;
+    }
+    if (!trustedBinDir(canonical)) continue;
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    kept.push(canonical);
+  }
+  return kept.length === 0 ? undefined : kept.join(delimiter);
+}
 
 function scrubbedGitEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of GIT_LOCATION_ENV_VARS) delete env[name];
+  const env: Record<string, string | undefined> = {};
+  for (const name of GIT_ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value === undefined) continue;
+    if (name === "PATH") {
+      const filtered = trustedGitPathEnv(value);
+      if (filtered !== undefined) env[name] = filtered;
+      continue;
+    }
+    env[name] = value;
+  }
+  // Deterministic (English) git diagnostics: the not-a-repo verdict in
+  // gitCommonDirFor is matched on stderr text (#392), so a localized git
+  // must not turn a genuine non-repo into a spurious io failure.
+  env["LC_ALL"] = "C";
+  env["LANGUAGE"] = "C";
   return env;
 }
 
-function runGit(args: readonly string[], cwd?: string): GitRunResult {
+/**
+ * Config hardening prepended to EVERY core git spawn (#528): repo-local
+ * `.git/config` can otherwise point core.hooksPath/core.fsmonitor at
+ * scripts executed by routine pin/survey/workspace ops. `-c` overrides
+ * repo/global config for this process only. Deliberately no
+ * `protocol.allow=never`: local clone/worktree flows need the `file`
+ * transport (#527).
+ */
+const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+];
+
+function runGit(
+  args: readonly string[],
+  cwd?: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): GitRunResult {
   const gitPath = resolveGitPath();
   if (gitPath === null) {
     return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
   }
+  const env = scrubbedGitEnv();
+  // Internal-only extra env (#526 temp seed index): callers may pass the
+  // single literal GIT_INDEX_FILE with an absolute path; any other key is
+  // rejected fail-closed so this seam never widens ambient env trust.
+  if (extraEnv !== undefined) {
+    for (const key of Object.keys(extraEnv)) {
+      if (key !== "GIT_INDEX_FILE") {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
+      }
+    }
+    const indexFile = extraEnv["GIT_INDEX_FILE"];
+    if (indexFile !== undefined) {
+      if (!isAbsolute(indexFile)) {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
+      }
+      env["GIT_INDEX_FILE"] = indexFile;
+    }
+  }
+  // Overall operation deadline (#432): once the compound budget is
+  // spent, later calls (including best-effort cleanup legs) fail closed
+  // as ETIMEDOUT without spawning at all.
+  let timeoutMs = GIT_TIMEOUT_MS;
+  if (activeGitDeadlineMs !== null) {
+    const remainingMs = activeGitDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+    }
+    timeoutMs = Math.min(timeoutMs, remainingMs);
+  }
   let result: ReturnType<typeof spawnSync>;
   try {
-    result = spawnSync(gitPath, [...args], {
+    result = spawnSync(gitPath, [...GIT_SAFETY_CONFIG_ARGS, ...args], {
       cwd,
-      env: scrubbedGitEnv(),
-      timeout: GIT_TIMEOUT_MS,
+      env,
+      timeout: timeoutMs,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
       shell: false,
@@ -409,16 +905,80 @@ function gitFirstLine(result: GitRunResult): string {
   return result.stdout.split("\n")[0]?.trim() ?? "";
 }
 
+/** True when git's stderr is its genuine not-a-repo verdict (LC_ALL=C, above). */
+function isNotAGitRepository(stderr: string): boolean {
+  return stderr.toLowerCase().includes("not a git repository");
+}
+
+/**
+ * #536: git 2.56.1 emits the SAME "not a git repository" stderr for a
+ * genuine non-repo and for a `.git` directory it cannot read (chmod 000)
+ * or a corrupt repo marker. Before treating that verdict as a non-repo,
+ * lstat every ancestor (including the target) for a `.git` entry or a
+ * bare-repository marker triple (HEAD + objects + refs). A marker that
+ * exists while git failed to discover it means the probe is broken, not
+ * that the directory is a plain non-repo: fail closed with
+ * RunError("io") instead of flipping project identity. An EACCES/IO error
+ * inspecting a marker is likewise fail-closed io.
+ */
+function assertNoRepositoryMarkerOnNotARepoVerdict(startDir: string): void {
+  let current = startDir;
+  for (;;) {
+    const gitEntry = join(current, ".git");
+    try {
+      lstatSync(gitEntry);
+      fail(
+        "io",
+        `git reported not a git repository but ${boundedEcho(gitEntry)} exists (unreadable or corrupt repository metadata)`,
+      );
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        fail("io", `cannot inspect repository marker ${boundedEcho(gitEntry)}: ${errorMessage(error)}`);
+      }
+    }
+    const bareEntries = [join(current, "HEAD"), join(current, "objects"), join(current, "refs")];
+    let barePresent = 0;
+    for (const marker of bareEntries) {
+      try {
+        lstatSync(marker);
+        barePresent += 1;
+      } catch (error) {
+        const code = errorCode(error);
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          fail("io", `cannot inspect repository marker ${boundedEcho(marker)}: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (barePresent === bareEntries.length) {
+      fail(
+        "io",
+        `git reported not a git repository but ${boundedEcho(current)} has bare-repository markers (unreadable or corrupt repository metadata)`,
+      );
+    }
+    const parent = dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
 /**
  * Canonical git common dir for `projectDir` (Tier 3B, §Q4d/#183): runs
  * `git -C <dir> rev-parse --git-common-dir` as an argv array, resolves a
  * relative answer against `dir`, and canonicalizes with
  * `realpathSync.native`. Main checkouts answer `.git`, linked worktrees the
  * main checkout's absolute `.git`, and subdirectories a path like `../.git`
- * — all canonicalize to the one common dir. Returns `null` when the dir is
- * missing/not a directory, git is absent (`ENOENT`), git exits non-zero
- * (not a repo), times out, or answers empty: callers that *need* git fail
- * later at their own operation, never here.
+ * — all canonicalize to the one common dir. Returns `null` ONLY when the
+ * dir is missing/not a directory or git itself delivers the genuine
+ * not-a-repo verdict (non-zero exit whose stderr says so). Every other git
+ * outcome — missing binary (`ENOENT`), spawn error, timeout, death by
+ * signal, any other non-zero exit (e.g. safe.directory / corrupt `.git`),
+ * an empty answer, or an answer that does not resolve to a real path —
+ * is a broken identity probe and fails closed with `RunError("io")`
+ * (#392): collapsing it to `null` silently flipped linked-worktree runs
+ * to the v1 store key (invisible to status) and dropped HEAD pins.
+ * Hygiene-only callers (workspace exclude) catch and degrade on their own.
  */
 export function gitCommonDirFor(projectDir: string): string | null {
   if (typeof projectDir !== "string" || projectDir.trim() === "") return null;
@@ -433,48 +993,216 @@ export function gitCommonDirFor(projectDir: string): string | null {
   if (!stats.isDirectory()) return null;
   const result = runGit(["-C", resolved, "rev-parse", "--git-common-dir"]);
   if (result.spawnErrorCode !== undefined || result.signal !== null || result.status !== 0) {
-    return null;
+    if (
+      result.spawnErrorCode === undefined &&
+      result.signal === null &&
+      result.status !== 0 &&
+      isNotAGitRepository(result.stderr)
+    ) {
+      const markerStart = canonicalIfExists(resolved);
+      assertNoRepositoryMarkerOnNotARepoVerdict(markerStart);
+      return null;
+    }
+    return failGitIo(`git rev-parse --git-common-dir failed in ${boundedEcho(resolved)}`, result);
   }
   const answer = result.stdout.trim();
-  if (answer === "") return null;
+  if (answer === "") {
+    return fail("io", `git rev-parse --git-common-dir returned no path in ${boundedEcho(resolved)}`);
+  }
   const target = isAbsolute(answer) ? answer : resolve(resolved, answer);
   try {
     return realpathSync.native(target);
   } catch {
-    // A rev-parse answer that does not resolve to a real path is not a
-    // usable common dir (corrupt `.git` pointer); treat as not-a-repo.
-    return null;
+    // A rev-parse answer that does not resolve to a real path is a broken
+    // repo (corrupt `.git` pointer), not a genuine not-a-repo.
+    return fail(
+      "io",
+      `git common dir does not resolve to a real path in ${boundedEcho(resolved)}: ${boundedEcho(answer)}`,
+    );
   }
 }
 
 /**
- * Project key v2 (#183, design §Q4d): when `projectDir` is inside a git
- * checkout, the slug rule is applied to the canonical git common dir's
- * parent — the main checkout path for a standard `.git` dir (the common
- * dir itself for a bare repo, whose common dir *is* the repo root). Main
- * checkouts therefore keep their v1 key, and every linked worktree of the
- * same repo collides to that one key. Non-repo dirs (and a missing git
- * binary) fall back to the v1 canonical-checkout-dir rule. The result
- * always stays same-shaped as v1: `^[a-z0-9-]{1,40}$`.
+ * Key material path for a project (#183, design §Q4d): when `projectDir` is
+ * inside a git checkout, the canonical git common dir's parent — the main
+ * checkout path for a standard `.git` dir (the common dir itself for a bare
+ * repo, whose common dir *is* the repo root) — so every linked worktree of
+ * the same repo keys alike. Genuine non-repo dirs key on themselves; a
+ * broken git probe (incl. a missing git binary) throws `io` instead of
+ * silently changing identity (#392).
  */
-export function projectKeyForProjectDir(projectDir: string): string {
+function projectKeyInputFor(projectDir: string): string {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
     fail("invalid_project_dir", "projectDir must be a non-empty string");
   }
   const canonical = canonicalIfExists(projectDir);
   const commonDir = gitCommonDirFor(canonical);
   if (commonDir !== null) {
-    const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
-    return projectKeyFromCanonical(keyInput);
+    return basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
   }
-  return projectKeyFromCanonical(canonical);
+  return canonical;
 }
 
-/** Both store keys for a project, v2 first; a single entry when v1 === v2. */
+/**
+ * Project key (wide v3, #310): the v2 key-input rule above with a 64-bit
+ * SHA-256 suffix (23-char slug + 16 hex), replacing the legacy 32-bit
+ * suffix that birthday-collided distinct projects into one shared store.
+ * The result always stays `^[a-z0-9-]{1,40}$`. New writes use this key;
+ * listing/resolve dual-read the legacy keys (see {@link projectStoreKeys}).
+ */
+export function projectKeyForProjectDir(projectDir: string): string {
+  return wideProjectKeyFromCanonical(projectKeyInputFor(projectDir));
+}
+
+/**
+ * Per-project persisted workflow spawn-depth provenance (#557): created
+ * workflow/swarm sessions mapped to their plugin-accounted depth. Stored
+ * under the canonical store as `<store>/<projectKey>/workflow-depths.json`
+ * so a fresh plugin process still refuses budget-busting spawns from a
+ * session whose workflow already settled. Missing file = empty map;
+ * symlinks, corrupt JSON, oversize or malformed entries fail closed with
+ * RunError — never a silent empty map.
+ */
+const MAX_WORKFLOW_DEPTHS_BYTES = 256 * 1024;
+const MAX_WORKFLOW_DEPTH_ENTRIES = 4096;
+const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
+const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
+
+function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): string {
+  const base = storeRootPath(options);
+  const key = projectKeyForProjectDir(projectDir);
+  return join(base, key, "workflow-depths.json");
+}
+
+function validateWorkflowDepthEntry(
+  sessionID: unknown,
+  depth: unknown,
+  filePath: string,
+  code: RunErrorCode,
+): { sessionID: string; depth: number } {
+  if (
+    typeof sessionID !== "string" ||
+    sessionID.trim() === "" ||
+    byteLength(sessionID) > MAX_WORKFLOW_DEPTH_KEY_BYTES ||
+    /[\u0000-\u001f\u007f]/.test(sessionID)
+  ) {
+    fail(code, `workflow depth session id is invalid in ${filePath}`);
+  }
+  if (
+    typeof depth !== "number" ||
+    !Number.isSafeInteger(depth) ||
+    depth < 0 ||
+    depth > MAX_WORKFLOW_DEPTH_VALUE
+  ) {
+    fail(code, `workflow depth value for ${boundedEcho(sessionID)} is invalid in ${filePath}`);
+  }
+  return { sessionID, depth };
+}
+
+/** Load persisted workflow session depths for a project; missing file = `{}`. */
+export function loadWorkflowSessionDepths(
+  projectDir: string,
+  options?: StoreOptions,
+): Record<string, number> {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  assertNoSymlinkComponents(base, filePath);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") {
+      return Object.create(null) as Record<string, number>;
+    }
+    throw error;
+  }
+  if (byteLength(content) > MAX_WORKFLOW_DEPTHS_BYTES) {
+    fail("invalid_json", `workflow-depths.json exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap: ${filePath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail("invalid_json", `workflow-depths.json must contain an object: ${filePath}`);
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length > MAX_WORKFLOW_DEPTH_ENTRIES) {
+    fail("invalid_json", `workflow-depths.json exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap: ${filePath}`);
+  }
+  const out = Object.create(null) as Record<string, number>;
+  for (const [sessionID, depth] of entries) {
+    const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_json");
+    out[validated.sessionID] = validated.depth;
+  }
+  return out;
+}
+
+function normalizeWorkflowDepthsForWrite(
+  depths: ReadonlyMap<string, number> | Record<string, number>,
+  filePath: string,
+): Record<string, number> {
+  const entries: Array<[string, number]> =
+    depths instanceof Map ? [...depths.entries()] : Object.entries(depths as Record<string, number>);
+  if (entries.length > MAX_WORKFLOW_DEPTH_ENTRIES) {
+    fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap`);
+  }
+  const out = Object.create(null) as Record<string, number>;
+  for (const [sessionID, depth] of entries) {
+    const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
+    out[validated.sessionID] = validated.depth;
+  }
+  return out;
+}
+
+/** Persist a complete workflow session-depth map for a project (atomic, owner-only). */
+export function saveWorkflowSessionDepths(
+  projectDir: string,
+  depths: ReadonlyMap<string, number> | Record<string, number>,
+  options?: StoreOptions,
+): void {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  const normalized = normalizeWorkflowDepthsForWrite(depths, filePath);
+  const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
+  if (byteLength(serialized) > MAX_WORKFLOW_DEPTHS_BYTES) {
+    fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap`);
+  }
+  writeJsonAtomic(filePath, normalized);
+}
+
+/** Record one created session's spawn depth (read-modify-write, fail-closed). */
+export function saveWorkflowSessionDepth(
+  projectDir: string,
+  sessionID: string,
+  depth: number,
+  options?: StoreOptions,
+): void {
+  const filePath = workflowDepthsFilePath(projectDir, options);
+  const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
+  const current = loadWorkflowSessionDepths(projectDir, options);
+  current[validated.sessionID] = validated.depth;
+  saveWorkflowSessionDepths(projectDir, current, options);
+}
+
+/**
+ * All store keys for a project, write key (wide v3) first, then the legacy
+ * v2 (git-parent, 31+8) and v1 (checkout-dir, 31+8) keys, de-duplicated.
+ * Listing/resolve enumerate every entry; creation writes only to the first
+ * and refuses runIds already present under any key.
+ */
 function projectStoreKeys(projectDir: string): string[] {
-  const v2 = projectKeyForProjectDir(projectDir);
-  const v1 = legacyProjectKeyForProjectDir(projectDir);
-  return v1 === v2 ? [v2] : [v2, v1];
+  const keyInput = projectKeyInputFor(projectDir);
+  const keys = [
+    wideProjectKeyFromCanonical(keyInput),
+    projectKeyFromCanonical(keyInput),
+    legacyProjectKeyForProjectDir(projectDir),
+  ];
+  return [...new Set(keys)];
 }
 
 /** Existence probe for store paths: ENOENT/ENOTDIR are "absent", not errors. */
@@ -489,7 +1217,8 @@ function pathExistsLstat(path: string): boolean {
   }
 }
 
-function assertInside(parent: string, target: string, what: string): void {
+/** Exported for the #404 per-layer containment pin (sole-barrier test seam). */
+export function assertInside(parent: string, target: string, what: string): void {
   const rel = relative(parent, target);
   if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     fail("containment", `${what} escapes its root: ${target}`);
@@ -589,9 +1318,13 @@ function canonicalProjectDir(projectDir: string): string {
   return canonical;
 }
 
-/** Generated run id: `run-<base36 time>-<6 hex>`; always §8-valid. */
+/**
+ * Generated run id: `run-<base36 time>-<16 hex>`; always §8-valid. The
+ * suffix carries 64-bit entropy (#311: the legacy 24-bit suffix collided
+ * under same-millisecond bursts, and creation never retried).
+ */
 export function generateRunId(): string {
-  const id = `run-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+  const id = `run-${Date.now().toString(36)}-${randomBytes(8).toString("hex")}`;
   if (!isValidRunId(id)) fail("io", `generated invalid run id: ${id}`);
   return id;
 }
@@ -730,6 +1463,26 @@ function assertFileSafe(filePath: string): void {
 }
 
 /**
+ * Close `fd` without ever throwing (#442): a close failure must never
+ * mask the primary error in flight at a `finally` site, nor turn a
+ * completed read/write/ownership check into a reported failure (the
+ * sharp case: a board append that landed but whose `closeSync` threw,
+ * reported as io failure and retried into a duplicate post). Callers
+ * whose outcome is already determined by the primary work discard the
+ * result; callers that must surface a failed close fold the returned
+ * message into their primary error report. Returns the failure
+ * message, or undefined when the close succeeded.
+ */
+function closeSyncGuarded(fd: number): string | undefined {
+  try {
+    closeSync(fd);
+    return undefined;
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
+/**
  * Open a regular file for reading without following symlinks (#165
  * read-side TOCTOU): a SINGLE `openSync` with `O_NOFOLLOW` (a symlink at
  * the path is refused at open time, ELOOP → `symlink`) followed by
@@ -738,11 +1491,19 @@ function assertFileSafe(filePath: string): void {
  * window for a swapped-in link or file to exploit. The caller owns the
  * fd and reads from it (never re-opens by pathname); a missing file
  * fails `not_found`, matching the historical read-path codes/messages.
+ * `O_NONBLOCK` is load-bearing (#379): a plain blocking `O_RDONLY` open
+ * of a FIFO waits forever for a writer, so the `fstat` regular-file
+ * guard would never execute — the nonblocking open returns at once and
+ * the guard refuses the FIFO as `invalid_input`. Regular files are
+ * unaffected by the flag.
  */
 function openRegularFileNoFollow(filePath: string): number {
   let fd: number;
   try {
-    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${filePath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
@@ -777,7 +1538,26 @@ function readTextNoFollow(filePath: string): string {
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
     return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
   } finally {
-    closeSync(fd);
+    // #442: the read outcome (content or primary error) is already
+    // determined; a close failure must not mask either.
+    closeSyncGuarded(fd);
+  }
+}
+
+/**
+ * Read a whole file as raw bytes through an `O_NOFOLLOW` fd (#576):
+ * quarantine paths must preserve corrupt bytes verbatim without a UTF-8
+ * decode/encode round trip.
+ */
+function readBytesNoFollow(filePath: string): Buffer {
+  const fd = openRegularFileNoFollow(filePath);
+  try {
+    return readFileSync(fd);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
+    return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
+  } finally {
+    closeSyncGuarded(fd);
   }
 }
 
@@ -785,24 +1565,62 @@ function readTextNoFollow(filePath: string): string {
 // Atomic writes (tmp file in the same dir + rename)
 // ---------------------------------------------------------------------------
 
-/** Age after which an atomic-write tmp sibling is provably orphaned (no live writer holds it that long). */
+/**
+ * Age after which an atomic-write tmp sibling becomes sweepable when its
+ * writer cannot be proven alive (#309): since #309 the embedded writer
+ * pid is checked first, so age alone never deletes a paused live
+ * writer's temp.
+ */
 const ATOMIC_TMP_STALE_MS = 60_000;
 
 /**
  * Remove orphaned `<target>.tmp-*` siblings left by a SIGKILL mid atomic
  * write (#231), except `liveTmpPath` (the temp this call is about to
  * rename) and any sibling younger than {@link ATOMIC_TMP_STALE_MS}: a
- * fresh sibling may belong to ANOTHER process mid-write (writeView/
- * writePlan hold no cross-process lock), and deleting it would fail that
- * writer's chmod/rename. Age is the proven-inactive proxy — a writer
- * killed after the sweep window still has its orphan reclaimed by a later
- * sweep once it ages out. Symlinks are unlinked, never followed;
- * directories are left alone.
+ * fresh sibling may belong to ANOTHER process mid-write (atomic writes
+ * that do not take the board lock — e.g. run initialization — still
+ * race each other here), and deleting it would fail that writer's
+ * chmod/rename. #309: a sibling whose name embeds another process's pid
+ * is spared at ANY age unless that pid is proven dead (`kill(pid, 0)`
+ * ESRCH, the same proof as stale-lock reclaim) — a writer SIGSTOPed or
+ * GC-paused past the age gate is still live and its temp is not orphaned.
+ * Same-pid siblings are this process's own stranded temps (writes are
+ * synchronous, so none can be mid-flight during this call) and sweep by
+ * age as before; unparsable-pid siblings also sweep by age only.
+ * Symlinks are unlinked, never followed; directories are left alone.
  */
 function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   const dir = dirname(filePath);
-  const prefix = `${basename(filePath)}.tmp-`;
   const liveName = basename(liveTmpPath);
+  // #577: quarantine writes target a fresh random sibling
+  // `<artifact>.quarantine-<pid>-<hex>.log`, so a SIGKILL between tmp create
+  // and rename leaves `<artifact>.quarantine-<pid>-<hex>.log.tmp-...`.
+  // Match those siblings against the artifact basename as well as the
+  // exact filePath basename so a later artifact/quarantine write sweeps them.
+  const fileBase = basename(filePath);
+  const baseNames = new Set<string>([fileBase]);
+  const quarantineTarget = /^(.+)\.quarantine-[0-9]+-[0-9a-f]+\.log$/.exec(fileBase);
+  if (quarantineTarget?.[1] !== undefined) baseNames.add(quarantineTarget[1]);
+  const embeddedWriterPid = (name: string): number | null => {
+    for (const base of baseNames) {
+      const tmpPrefix = `${base}.tmp-`;
+      if (name.startsWith(tmpPrefix)) {
+        const pidMatch = /^([0-9]+)-/.exec(name.slice(tmpPrefix.length));
+        if (pidMatch?.[1] === undefined) return null;
+        const pid = Number(pidMatch[1]);
+        return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+      }
+      if (name.startsWith(`${base}.quarantine-`)) {
+        const match = /^[0-9]+-[0-9a-f]+\.log\.tmp-([0-9]+)-[0-9a-f]+$/.exec(
+          name.slice(base.length + ".quarantine-".length),
+        );
+        if (match?.[1] === undefined) return null;
+        const pid = Number(match[1]);
+        return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+      }
+    }
+    return null;
+  };
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -812,7 +1630,27 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
   const staleBefore = Date.now() - ATOMIC_TMP_STALE_MS;
   for (const entry of entries) {
-    if (!entry.name.startsWith(prefix) || entry.name === liveName) continue;
+    if (entry.name === liveName) continue;
+    let matches = false;
+    for (const base of baseNames) {
+      if (
+        entry.name.startsWith(`${base}.tmp-`) ||
+        (entry.name.startsWith(`${base}.quarantine-`) &&
+          /^[0-9]+-[0-9a-f]+\.log\.tmp-[0-9]+-[0-9a-f]+$/.test(
+            entry.name.slice(base.length + ".quarantine-".length),
+          ))
+      ) {
+        matches = true;
+        break;
+      }
+    }
+    if (!matches) continue;
+    // #309: spare a temp whose embedded writer pid is another process
+    // that cannot be proven dead — age alone does not orphan it.
+    const writerPid = embeddedWriterPid(entry.name);
+    if (writerPid !== null && writerPid !== process.pid && !isPidProvenDead(writerPid)) {
+      continue;
+    }
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     const stalePath = join(dir, entry.name);
     let mtimeMs: number;
@@ -831,13 +1669,95 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
 }
 
+/** In-process-only test hook: force {@link fsyncDirectorySync} to fail for a dir. */
+let directoryFsyncFailureHookForTest: ((dirPath: string) => boolean) | null = null;
+
+/**
+ * Test seam: deterministically inject a directory-fsync failure for a chosen
+ * path (returning true from `hook` throws the same `io` error a real fsync
+ * failure produces). In-process only — never reachable from ambient env or
+ * project files. Pass `null` to reset; tests must restore it in `finally`.
+ */
+export function setDirectoryFsyncFailureHookForTest(
+  hook: ((dirPath: string) => boolean) | null,
+): void {
+  directoryFsyncFailureHookForTest = hook;
+}
+
+/**
+ * fsync a directory so a rename inside it is power-loss durable (#304):
+ * without this the rename itself can vanish on OS crash even though the
+ * renamed file's bytes were synced. Fails closed (`io`) when the sync
+ * cannot be proven — durability is part of the write contract. Every
+ * call site invokes this AFTER the atomic rename/link has published the
+ * target, so all failures here are marked `published: true` (#7): callers
+ * must surface the durability error without rolling back the published
+ * state.
+ */
+function fsyncDirectorySync(dirPath: string): void {
+  if (directoryFsyncFailureHookForTest?.(dirPath) === true) {
+    failPublished("io", `cannot fsync directory ${dirPath}: injected directory fsync failure`);
+  }
+  let fd: number;
+  try {
+    fd = openSync(dirPath, fsConstants.O_RDONLY);
+  } catch (error) {
+    return failPublished("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    return failPublished("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
 function writeTextAtomic(filePath: string, content: string): void {
+  writeBytesAtomic(filePath, Buffer.from(content, "utf8"));
+}
+
+function writeBytesAtomic(filePath: string, content: Buffer): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let tmpFd: number | undefined;
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: FILE_MODE });
-    chmodSync(tmpPath, FILE_MODE);
+    tmpFd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      FILE_MODE,
+    );
+    writeAllSync(tmpFd, content);
+    fchmodSync(tmpFd, FILE_MODE);
+    // #304: the tmp file's bytes must be durable BEFORE the rename
+    // publishes them — tmp+rename alone is only process-crash atomic.
+    fsyncSync(tmpFd);
+    // #442: hand ownership to the close BEFORE attempting it, so a
+    // throwing close is reported once (as the primary write error by
+    // the catch below) instead of a masking second close attempt on
+    // the same fd. The tmp file is not yet renamed/published, so
+    // reporting the failure (and cleaning up) is correct here.
+    const closingFd = tmpFd;
+    tmpFd = undefined;
+    closeSync(closingFd);
   } catch (error) {
+    if (tmpFd !== undefined) {
+      try {
+        closeSync(tmpFd);
+      } catch (closeError) {
+        // Best-effort fd cleanup: the write error below stays authoritative,
+        // but a failed close is reported alongside it, never swallowed.
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch (cleanupError) {
+          fail(
+            "io",
+            `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}; cleanup failed: ${errorMessage(cleanupError)}`,
+          );
+        }
+        fail("io", `cannot write ${filePath} (${errorMessage(error)}); close failed: ${errorMessage(closeError)}`);
+      }
+    }
     try {
       rmSync(tmpPath, { force: true });
     } catch (cleanupError) {
@@ -877,6 +1797,92 @@ function writeTextAtomic(filePath: string, content: string): void {
     }
     fail("io", `cannot rename ${tmpPath} to ${filePath}: ${errorMessage(error)}`);
   }
+  // #304: sync the directory so the rename itself survives a power loss.
+  // (If this fails the file is already published; the error is marked
+  // published=true and still surfaces rather than claiming a durability
+  // the write cannot prove, #7.)
+  fsyncDirectorySync(dirname(filePath));
+}
+
+/**
+ * #580: exclusive atomic publish for create-time artifacts (board, members,
+ * run.json). Writes+fsyncs a tmp sibling, then publishes via hard link
+ * (which fails EEXIST rather than replacing an existing target) and unlinks
+ * the temp. A successor's published files are never overwritten, and
+ * run.json stays atomic so SIGKILL mid-create still leaves no published
+ * record (#446).
+ */
+function writeBytesAtomicExclusive(filePath: string, content: Buffer): void {
+  assertFileSafe(filePath);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let tmpFd: number | undefined;
+  try {
+    tmpFd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      FILE_MODE,
+    );
+    writeAllSync(tmpFd, content);
+    fchmodSync(tmpFd, FILE_MODE);
+    fsyncSync(tmpFd);
+    const closingFd = tmpFd;
+    tmpFd = undefined;
+    const closeFailure = closeSyncGuarded(closingFd);
+    if (closeFailure !== undefined) {
+      throw new Error(`close failed: ${closeFailure}`);
+    }
+  } catch (error) {
+    if (tmpFd !== undefined) closeSyncGuarded(tmpFd);
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
+  }
+  try {
+    sweepStaleAtomicTemps(filePath, tmpPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot write ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    if (error instanceof RunError) throw error;
+    fail("io", `cannot write ${filePath}: ${errorMessage(error)}`);
+  }
+  try {
+    linkSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      fail(
+        "io",
+        `cannot publish ${filePath} (${errorMessage(error)}); cleanup failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    if (errorCode(error) === "EEXIST") {
+      fail("already_exists", `refusing to overwrite existing ${filePath}`);
+    }
+    fail("io", `cannot publish ${filePath}: ${errorMessage(error)}`);
+  }
+  try {
+    rmSync(tmpPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove published temp ${tmpPath}: ${errorMessage(error)}`);
+  }
+  fsyncDirectorySync(dirname(filePath));
+}
+
+function writeJsonAtomicExclusive(filePath: string, value: unknown): void {
+  writeBytesAtomicExclusive(filePath, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
@@ -897,11 +1903,13 @@ export interface RunRecord {
   projectDir: string;
   createdAt: string;
   goal?: string;
+  /** Coordinator-set run title (#334, agy swarm title property); absent until `swarm_title`/`setRunTitle` sets it. */
+  title?: string;
   /** Pinned `HEAD` sha at pin time (#186, Tier 3B); absent outside a repo or on an unborn HEAD. */
   headSha?: string;
   /** Pinned current branch at pin time (#186); absent when detached/unborn-unnamed. */
   branch?: string;
-  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty). */
+  /** Working-tree dirty flag at pin time (#186, `status --porcelain` non-empty; `false` for bare repos, which have no work tree, #338). */
   dirty?: boolean;
   /**
    * Operator-declared workflow model tiers (Tier 3D2, §3.4/R6): tier name
@@ -928,6 +1936,12 @@ export interface CreateRunOptions extends StoreOptions {
   runId?: string;
   goal?: string;
   now?: Date | string;
+  /**
+   * Generated-id source when `runId` is absent (test seam, same pattern as
+   * `now`): supplies each candidate id, including collision retries.
+   * Ignored when an explicit `runId` is given (explicit ids never retry).
+   */
+  runIdGenerator?: () => string;
 }
 
 function parseRunRecord(raw: unknown, runDir: string): RunRecord {
@@ -947,13 +1961,18 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
     fail("invalid_json", `run.json projectDir is invalid in ${runDir}`);
   }
-  if (typeof createdAt !== "string" || createdAt.trim() === "") {
-    fail("invalid_json", `run.json createdAt is invalid in ${runDir}`);
-  }
-  const out: RunRecord = { runId, projectDir, createdAt };
+  const createdAtFailure = registryStringFailure(createdAt, "run.json createdAt");
+  if (createdAtFailure !== null) fail("invalid_json", `${createdAtFailure} in ${runDir}`);
+  const out: RunRecord = { runId, projectDir, createdAt: createdAt as string };
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
+  }
+  // #334 run title: absent is fine; present must be a string.
+  const title = record["title"];
+  if (title !== undefined) {
+    if (typeof title !== "string") fail("invalid_json", `run.json title is invalid in ${runDir}`);
+    out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
   // invalid_json, consistent with every other run.json field.
@@ -973,8 +1992,12 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     out.dirty = dirty;
   }
   // Tier 3D2 workflow tiers (§3.4): absent is fine; present must be a
-  // record of model refs (string id/providerID, string variant when
-  // present) — anything else is invalid_json like every other field.
+  // record of model refs under the SAME shape rules setWorkflowTier
+  // enforces (#566): tier keys match WORKFLOW_TIER_PATTERN and
+  // id/providerID/variant pass the shared registry-string bounds, so a
+  // tampered/corrupt run.json cannot smuggle newline/control chars, empty
+  // variants, or arbitrary tier names into tier resolution or
+  // `tiers --list`. Failures stay invalid_json like every other field.
   const workflowTiers = record["workflowTiers"];
   if (workflowTiers !== undefined) {
     if (typeof workflowTiers !== "object" || workflowTiers === null || Array.isArray(workflowTiers)) {
@@ -982,22 +2005,26 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     }
     const tiers: Record<string, MemberModelRef> = {};
     for (const [tier, ref] of Object.entries(workflowTiers as Record<string, unknown>)) {
+      if (!WORKFLOW_TIER_PATTERN.test(tier)) {
+        fail("invalid_json", `run.json workflowTiers tier name is invalid: ${boundedEcho(tier)} in ${runDir}`);
+      }
       if (typeof ref !== "object" || ref === null || Array.isArray(ref)) {
         fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
       }
       const refRecord = ref as Record<string, unknown>;
-      const id = refRecord["id"];
-      const providerID = refRecord["providerID"];
-      if (typeof id !== "string" || id.trim() === "" || typeof providerID !== "string" || providerID.trim() === "") {
-        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
-      }
-      const parsedRef: MemberModelRef = { id, providerID };
+      const idFailure = registryStringFailure(refRecord["id"], "workflowTiers.id");
+      if (idFailure !== null) fail("invalid_json", `run.json ${idFailure} in ${runDir}`);
+      const providerFailure = registryStringFailure(refRecord["providerID"], "workflowTiers.providerID");
+      if (providerFailure !== null) fail("invalid_json", `run.json ${providerFailure} in ${runDir}`);
+      const parsedRef: MemberModelRef = {
+        id: refRecord["id"] as string,
+        providerID: refRecord["providerID"] as string,
+      };
       const variant = refRecord["variant"];
       if (variant !== undefined) {
-        if (typeof variant !== "string") {
-          fail("invalid_json", `run.json workflowTiers.${tier}.variant is invalid in ${runDir}`);
-        }
-        parsedRef.variant = variant;
+        const variantFailure = registryStringFailure(variant, "workflowTiers.variant");
+        if (variantFailure !== null) fail("invalid_json", `run.json ${variantFailure} in ${runDir}`);
+        parsedRef.variant = variant as string;
       }
       tiers[tier] = parsedRef;
     }
@@ -1018,7 +2045,7 @@ function readJsonFile(filePath: string): unknown {
 }
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
-  const runId = options?.runId ?? generateRunId();
+  const runId = options?.runId ?? options?.runIdGenerator?.() ?? generateRunId();
   if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   return runId;
 }
@@ -1043,6 +2070,11 @@ function resolveCreatedAt(options?: CreateRunOptions): string {
   if (typeof createdAt !== "string" || createdAt.trim() === "") {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
+  // #10: clocks persist verbatim into run.json/members.json, so validate
+  // them with the same registry-string rules as every other persisted
+  // string (non-empty, single-line, bounded) before anything is written.
+  const failure = registryStringFailure(createdAt, "now");
+  if (failure !== null) fail("invalid_input", failure);
   return createdAt;
 }
 
@@ -1068,75 +2100,556 @@ function refuseExistingRunDir(runDir: string): never {
   return fail("already_exists", `run already exists: ${runDir}`);
 }
 
+/**
+ * Creator marker for mid-create orphans (#308): written into the fresh
+ * run dir immediately after mkdir and removed once `run.json` publishes
+ * (the run is then discoverable and no longer an orphan). A SIGKILLed
+ * creator leaves `{pid}:{hex}` behind, letting a later reap prove the
+ * creator dead instead of guessing from age alone.
+ */
+const CREATE_OWNER_FILE = "create-owner";
+const CREATE_ORPHAN_GRACE_MS = 60_000;
+const CREATE_ORPHAN_RECHECK_MS = 100;
+/** #578: rename-aside orphan trash sibling name (`<runId>.orphan-<pid>-<12hex>`). */
+const ORPHAN_TRASH_NAME_PATTERN = /^([a-z0-9-]{1,40})\.orphan-([0-9]+)-([0-9a-f]{12})$/;
+
+function writeCreateOwnerMarker(runDir: string): string {
+  const markerPath = join(runDir, CREATE_OWNER_FILE);
+  const token = boardLockToken();
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      markerPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    writeAllSync(fd, Buffer.from(token, "utf8"));
+    fsyncSync(fd);
+  } catch (error) {
+    if (fd !== undefined) closeSyncGuarded(fd);
+    fail("io", `cannot write create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  closeSyncGuarded(fd);
+  return token;
+}
+
+interface OrphanSnapshot {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  entries: string[];
+  marker: string | null;
+}
+
+/**
+ * Identity+content snapshot of a candidate orphan dir, or null when it
+ * is missing, symlinked, not a directory, unreadable, or its marker is
+ * present-but-unreadable/symlinked — all never-reapable states.
+ */
+function orphanSnapshot(runDir: string): OrphanSnapshot | null {
+  let stats;
+  try {
+    stats = lstatSync(runDir);
+  } catch {
+    return null;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return null;
+  let entries: string[];
+  try {
+    entries = readdirSync(runDir).sort();
+  } catch {
+    return null;
+  }
+  let marker: string | null = null;
+  if (entries.includes(CREATE_OWNER_FILE)) {
+    try {
+      marker = readTextNoFollow(join(runDir, CREATE_OWNER_FILE));
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") marker = null;
+      else return null;
+    }
+  }
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker };
+}
+
+/**
+ * An orphan holds only createRun's own initialization files and never a
+ * published `run.json`; anything else (operator files, a live run) is
+ * not reapable. Allowlisted names are necessary, never sufficient: the
+ * caller still requires proven orphanhood (a valid dead creator marker,
+ * or an empty marker-less dir) so a published run missing `run.json`
+ * with board/members history is preserved (#573).
+ */
+function orphanEntriesReapable(entries: readonly string[]): boolean {
+  return entries.every(
+    (name) =>
+      name !== "run.json" &&
+      (name === "board.jsonl" ||
+        name === "members.json" ||
+        name === CREATE_OWNER_FILE ||
+        name === "board.jsonl.lock" ||
+        name.startsWith("board.jsonl.quarantine-") ||
+        /\.tmp-[0-9]+-[0-9a-f]+$/.test(name)),
+  );
+}
+
+/** In-process-only test hook fired after rename-aside and before re-verification. */
+let orphanReapAfterRenameHookForTest: ((runDir: string, trashPath: string) => void) | null = null;
+
+/**
+ * Test seam: invoked immediately after {@link tryReapOrphanRunDir} renames a
+ * candidate orphan aside (`renameSync(runDir, trashPath)`) and before the
+ * moved snapshot is re-verified. In-process only — never reachable from
+ * ambient env or project files. Pass `null` to reset; tests must restore it
+ * in `finally`.
+ */
+export function setOrphanReapAfterRenameHookForTest(
+  hook: ((runDir: string, trashPath: string) => void) | null,
+): void {
+  orphanReapAfterRenameHookForTest = hook;
+}
+
+/**
+ * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
+ * no `run.json`, only initialization files (or nothing), AND either:
+ * - a present creator marker parses as a complete `<pid>:<hex>` token
+ *   whose pid is proven dead (`kill(pid, 0)` ESRCH — our own pid, a live
+ *   pid, EPERM, or a malformed/ambiguous marker is never reaped), or
+ * - no marker exists at all AND the dir is empty, aged past
+ *   {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck (the only
+ *   window is a kill between mkdir and the marker write).
+ * A marker-less or malformed-marker dir holding board/members history is
+ * NOT an orphan (#573): it could be a published run whose `run.json` went
+ * missing, so age alone never destroys it. Race-safe like stale-lock
+ * reclaim (#224): the dir is renamed aside and re-verified before
+ * deletion; on mismatch it is renamed back, and when the path was
+ * reoccupied meanwhile the moved copy is preserved (never recursively
+ * deleted, #8), marked `.preserve` (or renamed to `.preserved-`) so
+ * listing sweeps keep it, and the reap fails closed (`io`) naming it —
+ * never split-brain: unpublished dirs hold no posts, creator files stay.
+ * Caller must have containment-verified `runDir` already (no symlinked
+ * components); new callers must run `assertNoSymlinkComponents` first.
+ */
+function tryReapOrphanRunDir(runDir: string): boolean {
+  const snap1 = orphanSnapshot(runDir);
+  if (snap1 === null || !orphanEntriesReapable(snap1.entries)) return false;
+  const markerPresent = snap1.entries.includes(CREATE_OWNER_FILE);
+  let markerToken: string | null = null;
+  if (markerPresent) {
+    if (snap1.marker === null) return false;
+    const markerPid = parseLockTokenPid(snap1.marker);
+    // Malformed marker: ambiguous, fail closed (#573).
+    if (markerPid === null) return false;
+    if (markerPid === process.pid) return false;
+    if (!isPidProvenDead(markerPid)) {
+      // A live creator owns this dir — age never overrides pid proof.
+      return false;
+    }
+    markerToken = snap1.marker;
+  } else {
+    // Only an empty marker-less dir proves a kill between mkdir and the
+    // marker write; any board/members file could be published history
+    // whose run.json went missing (#573), so fail closed preserving it.
+    if (snap1.entries.length > 0) return false;
+    if (Date.now() - snap1.mtimeMs < CREATE_ORPHAN_GRACE_MS) return false;
+    spinBoardLockWait(CREATE_ORPHAN_RECHECK_MS);
+    const snap2 = orphanSnapshot(runDir);
+    if (
+      snap2 === null ||
+      snap2.dev !== snap1.dev ||
+      snap2.ino !== snap1.ino ||
+      snap2.mtimeMs !== snap1.mtimeMs ||
+      snap2.entries.length !== 0 ||
+      snap2.entries.join("\n") !== snap1.entries.join("\n") ||
+      snap2.marker !== snap1.marker
+    ) {
+      return false;
+    }
+  }
+  const trashPath = `${runDir}.orphan-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(runDir, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reap orphan run dir ${runDir}: ${errorMessage(error)}`);
+  }
+  orphanReapAfterRenameHookForTest?.(runDir, trashPath);
+  const moved = orphanSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    orphanEntriesReapable(moved.entries) &&
+    moved.entries.join("\n") === snap1.entries.join("\n") &&
+    (markerToken === null || moved.marker === markerToken);
+  if (matches) {
+    try {
+      rmSync(trashPath, { recursive: true, force: true });
+    } catch (error) {
+      fail("io", `cannot remove reaped orphan run dir ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // Contents changed under us (a creator resumed): restore the pathname
+  // when free. If a fresh dir already reoccupies it, NEVER recursively
+  // delete the mismatched moved dir (#8): preserve it intact and fail
+  // loudly with its path so an operator can reconcile the two trees.
+  try {
+    renameSync(trashPath, runDir);
+  } catch (restoreError) {
+    preserveMismatchedOrphanDir(runDir, trashPath, restoreError);
+  }
+  return false;
+}
+
+/**
+ * Reap a proven mid-create orphan for a contained run dir (#308):
+ * returns true iff an orphan (no `run.json`, initialization files only,
+ * either a valid dead creator marker or an empty marker-less dir aged +
+ * stable) was removed. Published runs (including one whose `run.json`
+ * went missing but still holds board history/members, #573), live or
+ * malformed markers, symlinks, and dirs holding unknown files return
+ * false untouched. After a reap, `createRun` with the same id succeeds
+ * instead of failing `already_exists` forever.
+ */
+export function reapOrphanRunDir(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return tryReapOrphanRunDir(dir);
+}
+
 function mkdirRunDir(runDir: string): void {
   try {
     mkdirSync(runDir, { mode: DIR_MODE });
     chmodDirOwnerOnly(runDir);
   } catch (error) {
     if (error instanceof RunError) throw error;
-    if (errorCode(error) === "EEXIST") refuseExistingRunDir(runDir);
+    if (errorCode(error) === "EEXIST") {
+      // #308: a proven mid-create orphan does not brick the runId —
+      // reap it and retry the mkdir once; anything else refuses as before.
+      if (tryReapOrphanRunDir(runDir)) {
+        try {
+          mkdirSync(runDir, { mode: DIR_MODE });
+          chmodDirOwnerOnly(runDir);
+          return;
+        } catch (retryError) {
+          if (retryError instanceof RunError) throw retryError;
+          if (errorCode(retryError) === "EEXIST") refuseExistingRunDir(runDir);
+          fail("io", `cannot create run dir ${runDir}: ${errorMessage(retryError)}`);
+        }
+      }
+      refuseExistingRunDir(runDir);
+    }
     fail("io", `cannot create run dir ${runDir}: ${errorMessage(error)}`);
   }
 }
 
-function rollbackFailedCreate(runDir: string, error: unknown): never {
-  try {
-    rmSync(runDir, { recursive: true, force: true });
-  } catch (cleanupError) {
-    fail(
-      "io",
-      `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
-    );
-  }
-  if (error instanceof RunError) throw error;
-  return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
+interface CreateDirOwnership {
+  dev: number;
+  ino: number;
+  markerToken: string | null;
 }
 
-function initializeRunDir(runDir: string, base: string, record: RunRecord): void {
+/**
+ * #580: verify the run dir we just mkdir'd is still the fresh empty
+ * directory we created (a paused creator resuming after its dir was reaped
+ * and replaced by a published successor must fail closed, never write into
+ * or delete the successor). Captures dev+ino ownership identity.
+ */
+function claimFreshRunDir(runDir: string): CreateDirOwnership {
+  let stats;
   try {
-    assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
-    // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
-    // run.json exists the run is discoverable/loadable, and a concurrent
-    // post must never be erased by creator board initialization.
-    writeTextAtomic(join(runDir, "board.jsonl"), "");
-    // Tier 3A: the fresh dir gets its member registry (main channel plus
-    // the trusted coordinator record, so stall detection can see the
-    // actual coordinator) before run.json publishes it; no board lock is
-    // needed on a fresh dir.
-    writeJsonAtomic(join(runDir, "members.json"), initialMembersFile(record.createdAt));
-    writeJsonAtomic(join(runDir, "run.json"), record);
+    stats = lstatSync(runDir);
   } catch (error) {
-    rollbackFailedCreate(runDir, error);
+    fail("io", `cannot inspect run dir ${runDir} after mkdir: ${errorMessage(error)}`);
   }
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked run dir: ${runDir}`);
+  if (!stats.isDirectory()) fail("containment", `run dir is not a directory: ${runDir}`);
+  let entries: string[];
+  try {
+    entries = readdirSync(runDir);
+  } catch (error) {
+    fail("io", `cannot inspect run dir ${runDir} after mkdir: ${errorMessage(error)}`);
+  }
+  if (entries.length > 0) {
+    fail("already_exists", `run dir ${runDir} was replaced by another creator during creation`);
+  }
+  return { dev: stats.dev, ino: stats.ino, markerToken: null };
+}
+
+function runDirIdentityMatches(runDir: string, ownership: CreateDirOwnership): boolean {
+  let stats;
+  try {
+    stats = lstatSync(runDir);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return false;
+    fail("io", `cannot inspect run dir ${runDir}: ${errorMessage(error)}`);
+  }
+  return (
+    !stats.isSymbolicLink() &&
+    stats.isDirectory() &&
+    stats.dev === ownership.dev &&
+    stats.ino === ownership.ino
+  );
+}
+
+/** #580: fail closed when the runDir dev+ino is no longer the one we created. */
+function assertRunDirIdentity(
+  runDir: string,
+  ownership: CreateDirOwnership,
+  stage: string,
+): void {
+  if (!runDirIdentityMatches(runDir, ownership)) {
+    fail("already_exists", `run dir ${runDir} changed ownership ${stage} during creation`);
+  }
+}
+
+/** #580 defense in depth: the create window must hold only our expected entries. */
+function assertRunDirOnlyEntries(
+  runDir: string,
+  allowed: readonly string[],
+  stage: string,
+): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(runDir);
+  } catch (error) {
+    fail("io", `cannot inspect run dir ${runDir} ${stage}: ${errorMessage(error)}`);
+  }
+  for (const entry of entries) {
+    if (!allowed.includes(entry)) {
+      fail(
+        "already_exists",
+        `run dir ${runDir} contains foreign entry ${boundedEcho(entry)} ${stage} during creation`,
+      );
+    }
+  }
+}
+
+/**
+ * #580: remove ONLY the create-owner marker file when its content matches
+ * our token (never a directory, never following a symlink). Used to clean
+ * up a marker that raced into a successor's directory without touching
+ * any of the successor's state.
+ */
+function removeOwnedMarkerIfToken(runDir: string, token: string): boolean {
+  let dirStats;
+  try {
+    dirStats = lstatSync(runDir);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return false;
+    fail("io", `cannot inspect run dir ${runDir}: ${errorMessage(error)}`);
+  }
+  if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) return false;
+  const markerPath = join(runDir, CREATE_OWNER_FILE);
+  let markerStats;
+  try {
+    markerStats = lstatSync(markerPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return false;
+    fail("io", `cannot inspect create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  if (markerStats.isSymbolicLink() || !markerStats.isFile()) return false;
+  let content: string;
+  try {
+    content = readTextNoFollow(markerPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return false;
+    fail("io", `cannot read create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  if (content !== token) return false;
+  try {
+    rmSync(markerPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove create-owner marker ${markerPath}: ${errorMessage(error)}`);
+  }
+  return true;
+}
+
+/**
+ * #580: re-verify dev+ino ownership, our create-owner marker token, and
+ * that no run.json has appeared before publishing this creator's record.
+ */
+function assertRunDirOwnedForPublish(runDir: string, ownership: CreateDirOwnership): void {
+  assertRunDirIdentity(runDir, ownership, "before publishing");
+  const token = ownership.markerToken;
+  if (token === null) fail("io", `create-owner marker missing during creation of ${runDir}`);
+  let marker: string;
+  try {
+    marker = readTextNoFollow(join(runDir, CREATE_OWNER_FILE));
+  } catch (error) {
+    fail("io", `create-owner marker lost during creation of ${runDir}: ${errorMessage(error)}`);
+  }
+  if (marker !== token) {
+    fail("already_exists", `create-owner marker changed during creation of ${runDir}`);
+  }
+  let published = false;
+  try {
+    lstatSync(join(runDir, "run.json"));
+    published = true;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") {
+      fail("io", `cannot inspect run.json during creation of ${runDir}: ${errorMessage(error)}`);
+    }
+  }
+  if (published) {
+    fail("already_exists", `run dir ${runDir} was published by another creator during creation`);
+  }
+}
+
+/**
+ * #580: failure cleanup removes the run dir only when dev+ino identity
+ * matches AND our marker token matches (or the pre-marker fresh state).
+ * If identity differs but our token-verified marker landed in the foreign
+ * dir, remove only that marker file; never touch the successor's dir or
+ * files.
+ */
+function removeOwnedCreateDir(
+  runDir: string,
+  ownership: CreateDirOwnership,
+  originalError: unknown,
+): boolean {
+  if (runDirIdentityMatches(runDir, ownership)) {
+    let ours = true;
+    if (ownership.markerToken !== null) {
+      try {
+        ours =
+          readTextNoFollow(join(runDir, CREATE_OWNER_FILE)) === ownership.markerToken;
+      } catch {
+        ours = false;
+      }
+    }
+    if (ours) {
+      let entries: string[];
+      try {
+        entries = readdirSync(runDir);
+      } catch {
+        entries = [];
+        ours = false;
+      }
+      // Never delete a directory holding a published run.json or any
+      // entry outside the create-time artifacts/tmp names (#580).
+      const createArtifacts = new Set([CREATE_OWNER_FILE, "board.jsonl", "members.json"]);
+      if (
+        entries.some(
+          (name) =>
+            !createArtifacts.has(name) &&
+            !/\.tmp-[0-9]+-[0-9a-f]+$/.test(name),
+        ) ||
+        entries.includes("run.json")
+      ) {
+        ours = false;
+      }
+      if (ownership.markerToken === null && entries.some((name) => name !== CREATE_OWNER_FILE)) {
+        ours = false;
+      }
+    }
+    if (ours) {
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+        return true;
+      } catch (cleanupError) {
+        fail(
+          "io",
+          `createRun failed (${errorMessage(originalError)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
+        );
+      }
+    }
+  }
+  if (ownership.markerToken !== null) {
+    removeOwnedMarkerIfToken(runDir, ownership.markerToken);
+  }
+  return false;
+}
+
+/**
+ * Initialize the unpublished run dir: board + member registry only.
+ * `run.json` is the publish marker and is written LAST by
+ * {@link createRunInner} (#446) — after the HEAD pin survey — so a
+ * SIGKILL anywhere during creation leaves a dir with no `run.json`,
+ * which `listRunsDetailed` surfaces as a corrupt `not_found` entry
+ * instead of a complete, healthy-looking orphan run. Creation is
+ * exclusive (#580): existing successor board/members files fail closed
+ * instead of being replaced. Failures propagate to `createRunAttempt`'s
+ * ownership-guarded cleanup.
+ */
+function initializeRunDir(runDir: string, base: string, createdAt: string): void {
+  assertInside(canonicalIfExists(join(base, "opencode", "teamwork")), canonicalIfExists(runDir), "runDir");
+  // Initialize the board BEFORE publishing run.json (CodeRabbit #111): once
+  // run.json exists the run is discoverable/loadable, and a concurrent
+  // post must never be erased by creator board initialization.
+  writeBytesAtomicExclusive(join(runDir, "board.jsonl"), Buffer.alloc(0));
+  // Tier 3A: the fresh dir gets its member registry (main channel plus
+  // the trusted coordinator record, so stall detection can see the
+  // actual coordinator) before run.json publishes it; no board lock is
+  // needed on a fresh dir.
+  writeJsonAtomicExclusive(join(runDir, "members.json"), initialMembersFile(createdAt));
 }
 
 /**
  * Create a run under the store: writes `run.json`
  * (`{runId, projectDir, createdAt, goal?, headSha?, branch?, dirty?}` — the
- * pin fields come from the best-effort Tier 3B pin after initialization)
- * and an empty `board.jsonl`. Refuses an existing run id and any symlinked
- * store component.
+ * pin fields come from the best-effort Tier 3B survey, taken BEFORE the
+ * atomic publish so a killed create never leaves a healthy-looking
+ * orphan, #446) and an empty `board.jsonl`. Refuses an existing run id
+ * and any symlinked store component.
  */
 export function createRun(projectDir: string, options?: CreateRunOptions): RunHandle {
+  return withGitDeadline(() => createRunInner(projectDir, options));
+}
+
+/** Bounded generated-id attempts (#311): a collision retries with a fresh id. */
+const GENERATED_RUN_ID_ATTEMPTS = 5;
+
+function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
-  const runId = resolveCreateRunId(options);
   validateGoalOption(options);
   const createdAt = resolveCreatedAt(options);
+  // #311: only GENERATED ids retry — an explicit caller-chosen runId that
+  // collides must surface already_exists unchanged (never silently mint a
+  // different run than the caller asked for).
+  const attempts = options?.runId !== undefined ? 1 : GENERATED_RUN_ID_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const runId = resolveCreateRunId(options);
+    try {
+      return createRunAttempt(canonicalProject, runId, createdAt, options);
+    } catch (error) {
+      if (
+        attempt + 1 < attempts &&
+        error instanceof RunError &&
+        error.code === "already_exists"
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return fail("io", "createRun exhausted generated run id attempts");
+}
 
+function createRunAttempt(
+  canonicalProject: string,
+  runId: string,
+  createdAt: string,
+  options?: CreateRunOptions,
+): RunHandle {
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(canonicalProject);
   const projectStore = join(base, "opencode", "teamwork", key);
   const runDir = join(projectStore, runId);
   assertInside(base, runDir, "runDir");
   ensureDirectoryWithin(base, projectStore);
-  // Dual-key existence (#183 stores): a runId already present under the
-  // legacy v1 key (linked checkout created it before the v2 key existed)
-  // must refuse as already_exists instead of shadowing it with a fresh v2
-  // run. The v2 dir itself keeps the mkdir EEXIST path below.
+  // Dual-key existence (#183 stores): a runId already present under a
+  // legacy key must refuse as already_exists instead of shadowing it with
+  // a fresh write-key run — unless that dir is a proven mid-create
+  // orphan (#308), which is reaped first. The write-key dir itself keeps
+  // the mkdir EEXIST path below. Containment (#574): symlinked dual-key
+  // store components are refused BEFORE any existence probe or orphan
+  // reap follows them out of the store.
   for (const storeKey of projectStoreKeys(canonicalProject)) {
     const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
-    if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
-      refuseExistingRunDir(dualKeyDir);
+    if (dualKeyDir !== runDir) {
+      assertNoSymlinkComponents(base, dualKeyDir);
+      if (pathExistsLstat(dualKeyDir)) {
+        if (!tryReapOrphanRunDir(dualKeyDir)) refuseExistingRunDir(dualKeyDir);
+      }
     }
   }
 
@@ -1145,34 +2658,60 @@ export function createRun(projectDir: string, options?: CreateRunOptions): RunHa
   // and rethrow the original error, so a caught failure never strands an
   // orphan consuming the runId. A pre-existing dir (mkdir EEXIST) is never
   // touched: it was not created by us. (A SIGKILL cannot run cleanup at
-  // all; such orphans surface as corrupt entries via listRunsDetailed.)
-  let createdByUs = false;
+  // all; #446: run.json publishes LAST, after the pin survey, so a killed
+  // create leaves an unpublished dir that surfaces as a corrupt
+  // `not_found` entry via listRunsDetailed — never a healthy run. Such
+  // orphans carry the create-owner marker (#308) and are reaped by
+  // reapOrphanRunDir / a later createRun once proven dead; until then
+  // they surface as corrupt entries via listRunsDetailed.)
+  let ownership: CreateDirOwnership | null = null;
   try {
     mkdirRunDir(runDir);
-    createdByUs = true;
-    initializeRunDir(runDir, base, record);
-    // Tier 3B (#186): pin HEAD/branch/dirty best-effort. pinRunHead itself
-    // swallows the not-a-repo / unborn-HEAD cases (returns {} and writes
-    // nothing), so creation in a plain temp dir never fails on git; a
-    // store io failure while persisting the pin (or a git status io
-    // failure inside a real repo) still fails creation and rolls back.
-    const pinned = pinRunHead(runDir, options);
-    delete record.headSha;
-    delete record.branch;
-    delete record.dirty;
-    if (pinned.headSha !== undefined) record.headSha = pinned.headSha;
-    if (pinned.branch !== undefined) record.branch = pinned.branch;
-    if (pinned.dirty !== undefined) record.dirty = pinned.dirty;
+    // #580: a creator paused inside/after mkdir may resume after its dir
+    // was reaped and replaced by a published successor. Claim ownership
+    // only when the dir is still fresh+empty; non-empty fails closed
+    // before any marker/init write and before cleanup ownership exists.
+    ownership = claimFreshRunDir(runDir);
+    // #580: re-verify ownership immediately before writing the marker and
+    // again before initializing artifacts; a paused creator resuming into
+    // a successor's dir fails closed and cleanup removes only a
+    // token-verified marker if one raced into the foreign dir.
+    assertRunDirIdentity(runDir, ownership, "before writing create-owner marker");
+    assertRunDirOnlyEntries(runDir, [], "before writing create-owner marker");
+    // #308+#446 combined: owner marker first (orphan reaping evidence),
+    // board/members init WITHOUT run.json, survey, then the single
+    // atomic publish last; the marker drops only after publish.
+    ownership.markerToken = writeCreateOwnerMarker(runDir);
+    assertRunDirIdentity(runDir, ownership, "before initializing run dir");
+    assertRunDirOnlyEntries(
+      runDir,
+      [CREATE_OWNER_FILE],
+      "before initializing run dir",
+    );
+    initializeRunDir(runDir, base, record.createdAt);
+    // Tier 3B (#186): survey HEAD/branch/dirty BEFORE publishing run.json.
+    // surveyRunHead itself swallows the not-a-repo case (returns null:
+    // pin nothing) and the unborn-HEAD case (fields absent), so creation
+    // in a plain temp dir never fails on git; a git status io failure
+    // inside a real repo still fails creation and rolls back. The pin
+    // fields ride along in the single atomic run.json publish below —
+    // no second read-modify-write after the run is already discoverable.
+    const survey = surveyRunHead(canonicalProject);
+    if (survey !== null) {
+      if (survey.headSha !== undefined) record.headSha = survey.headSha;
+      if (survey.branch !== undefined) record.branch = survey.branch;
+      if (survey.dirty !== undefined) record.dirty = survey.dirty;
+    }
+    // #580: re-verify dev+ino ownership, our marker token, and that no
+    // run.json appeared before publishing.
+    assertRunDirOwnedForPublish(runDir, ownership);
+    writeJsonAtomicExclusive(join(runDir, "run.json"), record);
+    // run.json is published: no longer an orphan, drop the marker only if
+    // it is still our token (never delete a foreign marker).
+    removeOwnedMarkerIfToken(runDir, ownership.markerToken);
   } catch (error) {
-    if (createdByUs) {
-      try {
-        rmSync(runDir, { recursive: true, force: true });
-      } catch (cleanupError) {
-        fail(
-          "io",
-          `createRun failed (${errorMessage(error)}); cleanup of ${runDir} failed: ${errorMessage(cleanupError)}`,
-        );
-      }
+    if (ownership !== null) {
+      removeOwnedCreateDir(runDir, ownership, error);
     }
     if (error instanceof RunError) throw error;
     return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
@@ -1191,20 +2730,38 @@ export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 /**
- * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
- * `null` for a non-repo (incl. missing git binary / missing dir): the
- * caller treats that as "pin nothing". Inside a repo, an unborn HEAD
- * (`rev-parse HEAD` failing) and a detached HEAD (empty
- * `branch --show-current`) simply leave those fields absent; a failing
- * `status --porcelain` is an io error (fail-closed), as is a spawn
- * timeout/signal on any survey leg.
+ * True when `dir` is a bare repository (#338): `git status` cannot run
+ * there ("must be run in a work tree"), but HEAD/branch survey and
+ * worktree/clone sources are valid from a bare root. Probe failures
+ * fail closed with the caller's action context.
  */
+function isBareRepository(dir: string, action: string): boolean {
+  const result = runGit(["-C", dir, "rev-parse", "--is-bare-repository"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return gitFirstLine(result) === "true";
+}
+
+/**
+ * Survey HEAD/branch/dirty in `projectDir` via git argv (#186). Returns
+ * `null` only for a genuine non-repo / missing dir: the caller treats
+ * that as "pin nothing". A broken git probe throws `io` from
+ * `gitCommonDirFor` (#392) — never a silent unpin. Inside a repo, an
+ * unborn HEAD (`rev-parse HEAD` failing) and a detached HEAD (empty
+ * `branch --show-current`) simply leave those fields absent; a failing
+ * `status --porcelain` is an io error (fail-closed), as is any spawn
+ * error/timeout/signal on any survey leg. Bare repos (#338) skip the
+ * status leg (no work tree exists to survey) and pin `dirty: false`.
+ */
+/** Survey under the shared overall git deadline (#432). */
 function surveyRunHead(projectDir: string): RunHeadPin | null {
+  return withGitDeadline(() => surveyRunHeadInner(projectDir));
+}
+
+function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   const target = resolve(projectDir);
   if (gitCommonDirFor(target) === null) return null;
   const pin: RunHeadPin = {};
   const head = runGit(["-C", target, "rev-parse", "HEAD"]);
-  if (head.spawnErrorCode === "ENOENT") return null;
   if (head.spawnErrorCode !== undefined || head.signal !== null) {
     fail("io", `git rev-parse HEAD failed in ${boundedEcho(target)}: ${boundedEcho(head.stderr.trim())}`);
   }
@@ -1213,7 +2770,6 @@ function surveyRunHead(projectDir: string): RunHeadPin | null {
     if (GIT_SHA_PATTERN.test(sha)) pin.headSha = sha;
   }
   const branchResult = runGit(["-C", target, "branch", "--show-current"]);
-  if (branchResult.spawnErrorCode === "ENOENT") return null;
   if (branchResult.spawnErrorCode !== undefined || branchResult.signal !== null) {
     fail("io", `git branch --show-current failed in ${boundedEcho(target)}: ${boundedEcho(branchResult.stderr.trim())}`);
   }
@@ -1221,11 +2777,15 @@ function surveyRunHead(projectDir: string): RunHeadPin | null {
     const branch = gitFirstLine(branchResult);
     if (branch !== "") pin.branch = branch;
   }
-  const statusResult = runGit(["-C", target, "status", "--porcelain"]);
+  if (isBareRepository(target, `git rev-parse --is-bare-repository failed in ${boundedEcho(target)}`)) {
+    pin.dirty = false;
+    return pin;
+  }
+  const statusResult = runGit(["-C", target, "status", "--porcelain", "--untracked-files=all"]);
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
-      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}): ${boundedEcho(statusResult.stderr.trim())}`,
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}${statusResult.spawnErrorCode !== undefined ? `, ${statusResult.spawnErrorCode}` : ""}): ${boundedEcho(statusResult.stderr.trim())}`,
     );
   }
   pin.dirty = statusResult.stdout.trim() !== "";
@@ -1298,6 +2858,67 @@ export interface RunListing {
 }
 
 /**
+ * #578: sweep crash-leftover `<runId>.orphan-<pid>-<12hex>` rename-aside
+ * trash dirs in a project store. Only dead-owner (ESRCH) or own-pid trash
+ * is removed; live other-pid trash is skipped so a concurrent reaper is
+ * never disturbed. Symlinked/non-directory/unreadable entries are never
+ * followed or deleted (corrupt entries instead). #8: a sibling `.preserve`
+ * marker means operator evidence — never swept; probe io errors stay corrupt.
+ */
+function sweepOrphanTrashDir(projectStore: string, name: string): CorruptRun | null {
+  const match = ORPHAN_TRASH_NAME_PATTERN.exec(name);
+  if (match === null) return null;
+  const baseRunId = match[1];
+  const pidText = match[2];
+  if (baseRunId === undefined || !isValidRunId(baseRunId) || pidText === undefined) return null;
+  const pid = Number(pidText);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (pid !== process.pid && !isPidProvenDead(pid)) return null;
+  const trashPath = join(projectStore, name);
+  const preserved = orphanTrashPreserveCheck(trashPath, baseRunId);
+  if (preserved !== null) return preserved === "skip" ? null : preserved;
+  let stats;
+  try {
+    stats = lstatSync(trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return null;
+    return {
+      runDir: trashPath,
+      runId: baseRunId,
+      code: "io",
+      error: `cannot inspect orphan trash entry ${trashPath}: ${errorMessage(error)}`,
+    };
+  }
+  if (stats.isSymbolicLink()) {
+    return {
+      runDir: trashPath,
+      runId: baseRunId,
+      code: "symlink",
+      error: `refusing symlinked orphan trash entry: ${trashPath}`,
+    };
+  }
+  if (!stats.isDirectory()) {
+    return {
+      runDir: trashPath,
+      runId: baseRunId,
+      code: "invalid_trash",
+      error: `orphan trash entry is not a directory: ${trashPath}`,
+    };
+  }
+  try {
+    rmSync(trashPath, { recursive: true, force: true });
+  } catch (error) {
+    return {
+      runDir: trashPath,
+      runId: baseRunId,
+      code: "io",
+      error: `cannot remove orphan trash entry ${trashPath}: ${errorMessage(error)}`,
+    };
+  }
+  return null;
+}
+
+/**
  * All runs for a project plus the corrupt entries among them (#154),
  * runs sorted by `createdAt` then `runId` (same as {@link listRuns}),
  * corrupt entries sorted by `runId`. A run whose `run.json` is missing or
@@ -1311,18 +2932,63 @@ export interface RunListing {
  * store dir is refused.
  */
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
+  // #599: the whole listing (including project-key git common-dir probes)
+  // shares the #432 overall git deadline so repeated probes cannot stack
+  // unbounded per-call budgets.
+  return withGitDeadline(() => listRunsDetailedInner(projectDir, options));
+}
+
+function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  // Tier 3B dual-read (#183): enumerate the v2 store first, then the legacy
-  // v1 store when its key differs (identical keys are enumerated once).
-  // Collision rule (deterministic): when the same runId exists in both
-  // stores, the v2 entry wins and the v1 copy surfaces as a corrupt entry
-  // with code "duplicate_store" — never silently dropped, never double-
-  // listed as a run.
+  // Dual-read (#183, widened #310): enumerate the wide write-key store
+  // first, then the legacy v2/v1 stores (identical keys enumerated once).
+  // Collision rule (deterministic): when the same runId exists in several
+  // stores, the write-key entry wins and later copies surface as corrupt
+  // entries with code "duplicate_store" — never silently dropped, never
+  // double-listed as a run. A loaded record whose projectDir does not key
+  // back to its store segment surfaces as "project_mismatch" (#310).
   const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
   const corrupt: CorruptRun[] = [];
   const seenRunIds = new Set<string>();
+  // #310 defense in depth: a loaded record whose `projectDir` does not key
+  // back to the store segment it was found under is a foreign/planted run
+  // sharing this store — surface it as corrupt instead of listing it as
+  // this project's. Key computation for the record's project is cached;
+  // a record project whose git probe now fails (broken repo) or that no
+  // longer exists (removed linked checkout, #9) skips the check (null)
+  // rather than hiding an otherwise-loadable run.
+  // #599: seed the cache with the canonical project's keys so a normal run
+  // (record projectDir === canonical project) needs no second git probe.
+  const recordKeyCache = new Map<string, string[] | null>([[canonicalProject, keys]]);
+  const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
+    const cached = recordKeyCache.get(recordProjectDir);
+    if (cached !== undefined) return cached;
+    // #9: a recorded projectDir that no longer exists (for example a
+    // removed linked checkout) has no observable repository identity —
+    // treat it as unknown and skip the mismatch check rather than keying
+    // it as a foreign path and misclassifying the run. Present dirs
+    // (including plain dirs) still go through the real key computation.
+    try {
+      lstatSync(recordProjectDir);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        recordKeyCache.set(recordProjectDir, null);
+        return null;
+      }
+    }
+    let computed: string[] | null;
+    try {
+      computed = projectStoreKeys(recordProjectDir);
+    } catch (error) {
+      if (error instanceof RunError) computed = null;
+      else throw error;
+    }
+    recordKeyCache.set(recordProjectDir, computed);
+    return computed;
+  };
   for (let storeIndex = 0; storeIndex < keys.length; storeIndex += 1) {
     const key = keys[storeIndex] as string;
     const projectStore = join(base, "opencode", "teamwork", key);
@@ -1335,6 +3001,11 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
       fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
     }
     for (const entry of entries) {
+      const trashIssue = sweepOrphanTrashDir(projectStore, entry.name);
+      if (trashIssue !== null) {
+        corrupt.push(trashIssue);
+        continue;
+      }
       if (!isValidRunId(entry.name)) continue;
       const candidate = join(projectStore, entry.name);
       if (storeIndex > 0 && seenRunIds.has(entry.name)) {
@@ -1342,7 +3013,7 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
           runDir: candidate,
           runId: entry.name,
           code: "duplicate_store",
-          error: `duplicate runId in legacy v1 store (${boundedEcho(candidate)}); v2 entry wins`,
+          error: `duplicate runId in legacy store (${boundedEcho(candidate)}); write-key entry wins`,
         });
         continue;
       }
@@ -1358,7 +3029,18 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
       }
       if (!entry.isDirectory()) continue;
       try {
-        runs.push(loadRun(candidate, options));
+        const handle = loadRun(candidate, options);
+        const recordKeys = storeKeysForRecord(handle.projectDir);
+        if (recordKeys !== null && !recordKeys.includes(key)) {
+          corrupt.push({
+            runDir: candidate,
+            runId: entry.name,
+            code: "project_mismatch",
+            error: `run record projectDir does not match its store key (${boundedEcho(candidate)})`,
+          });
+          continue;
+        }
+        runs.push(handle);
       } catch (error) {
         // Per-entry isolation (#172): any RunError loading this one run
         // (invalid_json, not_found, symlink run.json, containment, io)
@@ -1426,18 +3108,27 @@ export interface BoardMessageInput {
 export interface WakesMemberOptions {
   mentionsOnly?: boolean;
   subscribedChannels?: readonly string[];
+  /** Standing-role all-channel view (#587): @#channel wakes on any active channel. */
+  allChannels?: boolean;
+  /** Registry channel records (#587/#634) for addressed-channel existence/archive checks. */
+  channels?: readonly { name: string; archived?: boolean }[];
 }
 
-// New member names are short lowercase agy names (#251): a leading lowercase
-// letter, then lowercase letters/digits/hyphens, at most 32 chars total.
+// New member names are short lowercase agy 1.6.3 names (#251/#633): a leading
+// lowercase letter or digit, then lowercase letters/digits/hyphens/underscores,
+// at most 24 chars total. Channel names start with a lowercase letter and use
+// only lowercase letters/digits/hyphens, at most 24 chars total.
 // Enforced on NEW validated inputs (write path) via requireMemberName; the
 // read/parse path is legacy-tolerant (see parseBoardMessage) and wake
 // comparisons normalize case/@ instead of re-validating stored names.
-export const MEMBER_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const MEMBER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+export const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
 
 function normalizeMemberName(raw: string): string {
-  return raw.trim().replace(/^@/, "");
+  // #382: strip ALL leading `@` (not one) so `@@alice` normalizes to
+  // `alice` identically at every layer — write path, stored-mention
+  // parse, and wakesMember candidates — matching normalizeWakeIdentity.
+  return raw.trim().replace(/^@+/, "");
 }
 
 /**
@@ -1491,13 +3182,25 @@ function normalizeChannelForCompare(raw: string): string {
  * Member `@mentions` found in free text, normalized lowercase, de-duplicated
  * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
  * are NOT member mentions (see {@link channelsFromText}).
+ *
+ * #382 boundary rule (§4.1 doorbell = standalone `@name` tokens only): the
+ * `@` run must not be preceded by an email-local-part character
+ * (`[A-Za-z0-9._%+\-@]`) and the token must not be followed by `.`+letter
+ * (domain-shaped). `user@alice.com`, `user@example.com`, and `@alice.com`
+ * therefore produce NO mention (previously they false-woke `alice` /
+ * `example`), while `@@alice` still parses as `alice` (all leading `@`
+ * stripped, one normalization at every layer). Only tokens matching
+ * {@link MEMBER_PATTERN} survive — the same filter the write path applies
+ * in `collectMentionsAndChannels` — so agy-valid `parser_2` / `2fa`
+ * handles become wake candidates while overlong / invalid tokens never do.
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
+    if (!MEMBER_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
@@ -1506,13 +3209,16 @@ export function mentionsFromText(text: string): string[] {
 /**
  * `@#channel` targets found in free text, normalized lowercase,
  * de-duplicated in first-seen order. Member `@mentions` are excluded.
+ * Same standalone-token boundary as {@link mentionsFromText} (#382), and
+ * only {@link CHANNEL_PATTERN} tokens survive.
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/@#([A-Za-z0-9][A-Za-z0-9_-]*)/g)) {
+  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+#([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
+    if (!CHANNEL_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
@@ -1541,8 +3247,8 @@ function parseBoardMessage(
   previousSeq: number,
 ): BoardMessage {
   const seq = record["seq"];
-  if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= previousSeq) {
-    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing seq`);
+  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= previousSeq) {
+    fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing or unsafe seq`);
   }
   // Genuine agy 1.6.1 boards (#249) name the author `agent`, not `from`,
   // and carry `kind: "brief"` briefs plus `time`/`request_id` fields this
@@ -1631,6 +3337,11 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   // #226/#228: an unlocked reader can observe a partially written append.
   // Ignore ONLY an invalid unterminated final line (the torn tail); any
   // newline-terminated invalid line still fails closed exactly as before.
+  // #313: that tolerance needs at least one valid message before the tail —
+  // a garbage-only unterminated board is corruption, not a healthy empty
+  // board, and read-only observers (status/monitor) must fail closed on it
+  // instead of reporting messages=0. Writers heal it via repairBoard (#306),
+  // which quarantines the dropped line.
   const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
@@ -1644,6 +3355,7 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
     } catch (error) {
       if (
         isUnterminatedFinalLine &&
+        messages.length > 0 &&
         error instanceof RunError &&
         error.code === "invalid_board_message"
       ) {
@@ -1656,8 +3368,8 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
 }
 
 function validateSinceSeq(sinceSeq: number): number {
-  if (typeof sinceSeq !== "number" || !Number.isInteger(sinceSeq) || sinceSeq < 0) {
-    fail("invalid_input", `sinceSeq must be a non-negative integer: ${boundedEcho(sinceSeq)}`);
+  if (typeof sinceSeq !== "number" || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+    fail("invalid_input", `sinceSeq must be a non-negative safe integer: ${boundedEcho(sinceSeq)}`);
   }
   return sinceSeq;
 }
@@ -1667,7 +3379,7 @@ function validateSinceSeq(sinceSeq: number): number {
  * `{ kind: "done", mentions: ["coordinator"], text: "[done] <text>" }`.
  * Defaults the author to `coordinator`; pass a worker name for its own post.
  */
-export function doneMessage(text: string, from = "coordinator"): BoardMessageInput {
+export function doneMessage(text: string, from = "coordinator", channel?: string): BoardMessageInput {
   if (typeof text !== "string" || text.trim() === "") {
     fail("invalid_board_message", "done message text must be a non-empty string");
   }
@@ -1681,7 +3393,16 @@ export function doneMessage(text: string, from = "coordinator"): BoardMessageInp
       `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${bodyBytes})`,
     );
   }
-  return { from: author, text: body, mentions: ["coordinator"], kind: "done" };
+  // #318: an explicit home channel rides along (validated like any write);
+  // absent keeps the historical keyless shape (home defaults to "main").
+  const homeChannel = channel === undefined ? undefined : requireChannelName(channel, "done message channel");
+  return {
+    from: author,
+    text: body,
+    mentions: ["coordinator"],
+    kind: "done",
+    ...(homeChannel !== undefined ? { channel: homeChannel } : {}),
+  };
 }
 
 interface ValidatedBoardInput {
@@ -1689,7 +3410,7 @@ interface ValidatedBoardInput {
   text: string;
   kind: BoardMessageKind;
   mentions: string[];
-  channel: string;
+  channel?: string;
   channels: string[];
 }
 
@@ -1708,18 +3429,64 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   const mentions: string[] = [];
   const channels: string[] = [];
   const addChannel = (channel: string): void => {
-    if (!channels.includes(channel)) channels.push(channel);
+    if (channels.includes(channel)) return;
+    // #623: bound the collected channel list (explicit @# routing plus
+    // @#tokens in text share this count) before persisting the array.
+    if (channels.length >= MAX_BOARD_CHANNELS) {
+      fail(
+        "invalid_board_message",
+        `message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries`,
+      );
+    }
+    channels.push(channel);
   };
-  for (const raw of input.mentions ?? []) {
+  // #415: a present non-array mentions (number/object/string/null from a
+  // JS caller) fails closed with a coded RunError — never a raw TypeError
+  // from iterating it, and a string must not persist per-character.
+  const explicitMentions = input.mentions;
+  if (explicitMentions !== undefined) {
+    if (!Array.isArray(explicitMentions)) {
+      fail(
+        "invalid_board_message",
+        `mentions must be an array of member names: ${boundedEcho(explicitMentions)}`,
+      );
+    }
+    // #623: refuse an over-cap explicit array in O(1) BEFORE the
+    // de-duplication loop below (which uses `includes`, i.e. O(n²)) and
+    // before any board write, so a huge mentions list cannot persist an
+    // oversized board line past the 64KB payload ceiling.
+    if (explicitMentions.length > MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} entries (got ${explicitMentions.length})`,
+      );
+    }
+  }
+  for (const raw of explicitMentions ?? []) {
     if (typeof raw === "string" && raw.trim().startsWith("@#")) {
       addChannel(requireChannelName(raw, "mention channel"));
       continue;
     }
     const name = requireMemberName(raw, "mention");
-    if (!mentions.includes(name)) mentions.push(name);
+    if (mentions.includes(name)) continue;
+    if (mentions.length >= MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+      );
+    }
+    mentions.push(name);
   }
   for (const mention of mentionsFromText(input.text)) {
-    if (MEMBER_PATTERN.test(mention) && !mentions.includes(mention)) mentions.push(mention);
+    if (!MEMBER_PATTERN.test(mention) || mentions.includes(mention)) continue;
+    // #623: derived mentions share the same ceiling as explicit ones.
+    if (mentions.length >= MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+      );
+    }
+    mentions.push(mention);
   }
   for (const channel of channelsFromText(input.text)) {
     if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
@@ -1743,14 +3510,37 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
       `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
     );
   }
-  const kind = input.kind ?? "message";
+  // #415: only an ABSENT kind defaults; null/non-string kinds fail closed
+  // like channel:null already did, instead of silently posting "message".
+  const kind = input.kind === undefined ? "message" : input.kind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
   }
   const channel =
-    input.channel === undefined ? "main" : requireChannelName(input.channel, "message channel");
+    input.channel === undefined ? undefined : requireChannelName(input.channel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
-  return { from, text: input.text, kind, mentions, channel, channels };
+  // #312: kind "done" is a structured completion signal, not a free-form
+  // label — core refuses shapeless done posts so direct core callers
+  // cannot forge the [done] completion shape stall/monitor logic trusts.
+  // doneMessage() always produces this shape; hand-built done inputs must
+  // carry the "[done]" text prefix and a coordinator mention (explicit
+  // or @coordinator in text, already collected above).
+  if (kind === "done") {
+    if (!input.text.startsWith("[done]")) {
+      fail("invalid_board_message", "done message text must start with [done]");
+    }
+    if (!mentions.includes("coordinator")) {
+      fail("invalid_board_message", "done message must mention coordinator");
+    }
+  }
+  return {
+    from,
+    text: input.text,
+    kind,
+    mentions,
+    ...(channel !== undefined ? { channel } : {}),
+    channels,
+  };
 }
 
 // Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
@@ -1775,6 +3565,17 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
 // re-check shrinks that window to the check-to-write gap but cannot
 // eliminate it. A paused-but-alive owner is never reclaimed (pid proof,
 // not lock age).
+//
+// Malformed locks (#302/#435): an empty/garbage lock file carries no pid
+// to prove dead, so it is reclaimable only when aged (mtime at least
+// MALFORMED_LOCK_GRACE_MS old — a live writer sits between O_EXCL create
+// and token write with an empty file, and future mtimes fail closed) and
+// stable across a recheck delay (identical dev/ino/size/mtime/ctime/
+// content), then moved aside and re-verified like a stale lock above.
+// Honest bound: a writer suspended >1s between create and token-write is
+// indistinguishable from a crashed one; reclaiming it can cause at worst
+// a spurious `io` via assertBoardLockOwned, never split-brain (the
+// token+inode re-check before append still guards seq allocation).
 // Ownership token written into our lock file; release verifies it before
 // unlinking so we never delete another process's fresh lock.
 interface BoardLock {
@@ -1838,8 +3639,80 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
     // Unreadable lock contents: unknown, never proven stale.
     return null;
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
+}
+
+const MALFORMED_LOCK_GRACE_MS = 1000;
+const MALFORMED_LOCK_RECHECK_MS = 100;
+
+interface MalformedLockSnapshot {
+  content: Buffer;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+/**
+ * Snapshot of a malformed lock file (empty/garbage, no complete
+ * `pid:hex` token), or null when missing, symlinked, non-regular,
+ * unreadable, oversized, or carrying a valid token. The `lstat` pre-open
+ * check refuses non-regular files before any open that could block
+ * (e.g. a FIFO). A non-null snapshot is necessary (never sufficient) for
+ * malformed-lock reclaim.
+ */
+function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | null {
+  let pathStats;
+  try {
+    pathStats = lstatSync(lockPath);
+  } catch {
+    // Missing/unreadable lock: unknown, never reclaimed as malformed.
+    return null;
+  }
+  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/malformed/symlinked lock: unknown, never reclaimed.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return null;
+    if (stats.size > 4096) return null;
+    const content = readFileSync(fd);
+    if (parseLockTokenPid(content.toString("utf8")) !== null) return null;
+    return {
+      content,
+      dev: stats.dev,
+      ino: stats.ino,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+      ctimeMs: stats.ctimeMs,
+    };
+  } catch {
+    // Unreadable lock contents: unknown, never reclaimed.
+    return null;
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+function malformedLockSnapshotsEqual(
+  a: MalformedLockSnapshot,
+  b: MalformedLockSnapshot,
+): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.content.equals(b.content)
+  );
 }
 
 function lockStatusByPath(lockPath: string): BoardLockStatus {
@@ -1881,6 +3754,69 @@ export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLo
 }
 
 /**
+ * Race-safe malformed-lock reclaim by path (#302): an empty/garbage lock
+ * is removed only when aged past the writer grace window (mtime only;
+ * future mtimes fail closed) and stable across the recheck delay, then
+ * moved aside and re-verified against the second snapshot before unlink.
+ * On mismatch (a fresh lock was grabbed) link the file back to the lock
+ * path, or unlink our copy when the path is already reoccupied.
+ */
+function reclaimMalformedLockByPath(lockPath: string): boolean {
+  const snap1 = readMalformedLockSnapshot(lockPath);
+  if (snap1 === null) return false;
+  if (Date.now() - snap1.mtimeMs < MALFORMED_LOCK_GRACE_MS) return false;
+  spinBoardLockWait(MALFORMED_LOCK_RECHECK_MS);
+  const snap2 = readMalformedLockSnapshot(lockPath);
+  if (snap2 === null || !malformedLockSnapshotsEqual(snap1, snap2)) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readMalformedLockSnapshot(trashPath);
+  // rename itself bumps ctimeMs, so the moved-file check compares every
+  // field except ctime (dev+ino+size+mtime+content still pin identity);
+  // the snap1/snap2 stability check above does include ctimeMs.
+  const matches =
+    moved !== null &&
+    moved.dev === snap2.dev &&
+    moved.ino === snap2.ino &&
+    moved.size === snap2.size &&
+    moved.mtimeMs === snap2.mtimeMs &&
+    moved.content.equals(snap2.content);
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return false;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+  return false;
+}
+
+/**
  * Race-safe stale-lock reclaim by path (#224): rename the lock to a unique
  * sibling trash name, verify the moved file's token+inode match the dead
  * token captured, and only then unlink the trash. On mismatch (a fresh
@@ -1890,7 +3826,7 @@ export function boardLockStatus(runDir: string, options?: StoreOptions): BoardLo
  */
 function reclaimStaleLockByPath(lockPath: string): boolean {
   const captured = readLockSnapshot(lockPath);
-  if (captured === null) return false;
+  if (captured === null) return reclaimMalformedLockByPath(lockPath);
   if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
@@ -1936,9 +3872,9 @@ function reclaimStaleLockByPath(lockPath: string): boolean {
 }
 
 /**
- * Reclaim a proven-stale board lock for a contained run dir (#224/#248).
- * Returns true iff a stale lock (dead-owner proof, see
- * {@link reclaimStaleLockByPath}) was removed.
+ * Reclaim a proven-stale board lock for a contained run dir (#224/#248),
+ * or an aged+stable malformed (empty/garbage) lock (#302). Returns true
+ * iff such a lock was removed (see {@link reclaimStaleLockByPath}).
  */
 export function recoverStaleBoardLock(runDir: string, options?: StoreOptions): boolean {
   const dir = assertContainedRunDir(runDir, options);
@@ -1951,15 +3887,15 @@ function boardLockToken(): string {
 
 const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 
-function spinBoardLockWait(): void {
-  // Yield ~10ms without busy-spinning (CodeRabbit #111). Atomics.wait is
+function spinBoardLockWait(ms = 10): void {
+  // Yield briefly without busy-spinning (CodeRabbit #111). Atomics.wait is
   // unavailable on some host threads (e.g. Bun main thread restrictions);
   // fall back to a short bounded spin there. Either way the acquire
   // deadline bounds total wait.
   try {
-    Atomics.wait(LOCK_WAIT_CELL, 0, 0, 10);
+    Atomics.wait(LOCK_WAIT_CELL, 0, 0, ms);
   } catch {
-    const spinUntil = Date.now() + 10;
+    const spinUntil = Date.now() + ms;
     while (Date.now() < spinUntil) {
       // Intentionally empty spin body; deadline bounds the loop.
     }
@@ -1973,23 +3909,78 @@ function handleBoardLockContention(lockPath: string, lockDeadline: number): void
   spinBoardLockWait();
 }
 
+/**
+ * #578: sweep crash-leftover `<lockPath>.stale-<pid>-<12hex>` rename-aside
+ * trash files beside a lock path. Only dead-owner (ESRCH) or own-pid trash
+ * is removed; live other-pid trash is skipped. Symlinked/non-regular or
+ * unreadable trash fails closed and is never followed.
+ */
+function sweepStaleLockTrash(lockPath: string): void {
+  const dir = dirname(lockPath);
+  const prefix = `${basename(lockPath)}.stale-`;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return;
+    fail("io", `cannot sweep stale lock trash in ${dir}: ${errorMessage(error)}`);
+  }
+  for (const entry of entries) {
+    if (!entry.name.startsWith(prefix)) continue;
+    const rest = entry.name.slice(prefix.length);
+    const match = /^([0-9]+)-([0-9a-f]{12})$/.exec(rest);
+    if (match?.[1] === undefined) continue;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    if (pid !== process.pid && !isPidProvenDead(pid)) continue;
+    const trashPath = join(dir, entry.name);
+    let stats;
+    try {
+      stats = lstatSync(trashPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+      fail("io", `cannot inspect stale lock trash ${trashPath}: ${errorMessage(error)}`);
+    }
+    if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked stale lock trash: ${trashPath}`);
+    if (!stats.isFile()) fail("invalid_input", `stale lock trash is not a regular file: ${trashPath}`);
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove stale lock trash ${trashPath}: ${errorMessage(error)}`);
+    }
+  }
+}
+
 function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
+  sweepStaleLockTrash(lockPath);
   const lockDeadline = Date.now() + 10_000;
   for (;;) {
     const token = boardLockToken();
     try {
       const fd = openSync(
         lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          noFollow |
+          (fsConstants.O_NONBLOCK ?? 0),
         FILE_MODE,
       );
       try {
         fchmodSync(fd, FILE_MODE);
-        writeFileSync(fd, token);
+        writeAllSync(fd, Buffer.from(token, "utf8"));
+        // #304: a power loss must not leave an empty lock token behind a
+        // supposedly-held lock; sync the token before publishing it.
+        fsyncSync(fd);
       } catch (writeError) {
-        closeSync(fd);
+        // #442: a failing close must not mask the write error (nor skip
+        // the lock-file cleanup) — fold it into the primary report.
+        const closeFailure = closeSyncGuarded(fd);
         rmSync(lockPath, { force: true });
-        fail("io", `cannot write board lock ${lockPath}: ${errorMessage(writeError)}`);
+        fail(
+          "io",
+          `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeFailure !== undefined ? `; close failed: ${closeFailure}` : ""}`,
+        );
       }
       return { fd, token };
     } catch (error) {
@@ -2039,7 +4030,9 @@ function assertBoardLockOwned(lock: BoardLock, lockPath: string): void {
       fail("io", `board lock ownership lost before append: ${lockPath}`);
     }
   } finally {
-    closeSync(opened);
+    // #442: the ownership verdict (success or the fail above) is the
+    // reported outcome; closing the probe fd must not mask it.
+    closeSyncGuarded(opened);
   }
 }
 
@@ -2057,7 +4050,9 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     fdDev = undefined;
     fdIno = undefined;
   }
-  closeSync(lock.fd);
+  // #442: release must never throw into a caller's finally and mask the
+  // append/mutation outcome it is releasing after (see catch below).
+  closeSyncGuarded(lock.fd);
   // Unlink only if the pathname still names our inode carrying our token;
   // never delete a successor's fresh lock.
   try {
@@ -2080,6 +4075,25 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   }
 }
 
+/**
+ * Run `operation` under the board lock for a contained run dir (#305):
+ * the same lock serialization domain as board appends and registry
+ * mutations, so artifact writers (view/plan) never race an append or a
+ * registry write mid-publish. The operation must not call another
+ * locking op (it would deadlock against our own lock file).
+ */
+function withBoardLock<T>(dir: string, operation: (lock: BoardLock, lockPath: string) => T): T {
+  const boardPath = join(dir, "board.jsonl");
+  const lockPath = `${boardPath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation(lock, lockPath);
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
 function writeAllSync(fd: number, encoded: Buffer): void {
   // Complete-write loop (CodeRabbit #111): writeSync may return short
   // counts without throwing; success requires every byte written.
@@ -2095,6 +4109,9 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   if (fd === undefined || originalSize === undefined) return false;
   try {
     ftruncateSync(fd, originalSize);
+    // #304: the truncation itself must be durable, or a power loss can
+    // resurrect the rolled-back partial append.
+    fsyncSync(fd);
     return true;
   } catch {
     // Best-effort rollback failed; the io error reported by the caller
@@ -2104,7 +4121,15 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   }
 }
 
-interface BoardTail {
+interface BoardFileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+interface BoardTail extends BoardFileIdentity {
   seq: number;
   needsSeparator: boolean;
   truncateTo?: number;
@@ -2167,8 +4192,11 @@ function parseTailSegment(
  * needs a `\n` separator before the next append (#226); an unterminated
  * final line that is invalid JSON is a torn partial append to truncate
  * under lock, with seq from the previous line. A newline-terminated
- * invalid final line fails closed. Whole-board validation remains
- * {@link readBoard}'s job; appends no longer re-parse O(n) under lock.
+ * invalid final line fails closed. Whole-board validation also gates
+ * every append (#306) but runs OUTSIDE the board lock via
+ * `validateBoardForAppend` (#572); under lock the append verifies this
+ * file identity/tail and any valid extension, so the lock is never held
+ * across an O(n) whole-board parse.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
@@ -2177,7 +4205,9 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // there is no stat-by-path -> read-by-path window to swap into.
   let fd: number;
   try {
-    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow);
+    // O_NONBLOCK (#379): a FIFO board must fail the fstat guard below at
+    // once, never block this open waiting for a writer.
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
     if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
@@ -2186,8 +4216,15 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   try {
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    const identity: BoardFileIdentity = {
+      dev: fdStats.dev,
+      ino: fdStats.ino,
+      size: fdStats.size,
+      mtimeMs: fdStats.mtimeMs,
+      ctimeMs: fdStats.ctimeMs,
+    };
     const size = fdStats.size;
-    if (size === 0) return { seq: 0, needsSeparator: false };
+    if (size === 0) return { seq: 0, needsSeparator: false, ...identity };
     let windowBytes = 64 * 1024;
     let segments: BoardTailSegment[] = [];
     for (;;) {
@@ -2231,13 +4268,13 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       if (start === 0 || segments.length >= 2) break;
       windowBytes *= 2;
     }
-    if (segments.length === 0) return { seq: 0, needsSeparator: false };
+    if (segments.length === 0) return { seq: 0, needsSeparator: false, ...identity };
     const last = segments.at(-1);
     const prev = segments.at(-2);
-    if (last === undefined) return { seq: 0, needsSeparator: false };
+    if (last === undefined) return { seq: 0, needsSeparator: false, ...identity };
     if (last.terminated) {
       const message = parseTailSegment(fd, boardPath, last, 0);
-      return { seq: message.seq, needsSeparator: false };
+      return { seq: message.seq, needsSeparator: false, ...identity };
     }
     // Unterminated final line.
     let rawLast: unknown;
@@ -2248,7 +4285,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       // allocating from the previous line's seq.
       let prevSeq = 0;
       if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
-      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart };
+      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart, ...identity };
     }
     let prevSeq = 0;
     if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
@@ -2268,9 +4305,9 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       }
       throw error;
     }
-    return { seq: message.seq, needsSeparator: true };
+    return { seq: message.seq, needsSeparator: true, ...identity };
   } finally {
-    closeSync(fd);
+    closeSyncGuarded(fd);
   }
 }
 
@@ -2286,7 +4323,13 @@ function appendMessageToBoard(
     // No O_CREAT (#230): createRun initializes board.jsonl, so a missing
     // board at append time is corruption to fail closed on, never a
     // silent restart of seq at 1.
-    fd = openSync(boardPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+    // O_NONBLOCK (#379): a FIFO planted at the board path fails fast
+    // (ENXIO with no reader, or the fstat guard with one) instead of
+    // blocking the append open forever.
+    fd = openSync(
+      boardPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow | (fsConstants.O_NONBLOCK ?? 0),
+    );
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
     rollbackSize = fdStats.size;
@@ -2296,6 +4339,11 @@ function appendMessageToBoard(
     }
     const prefix = tail.needsSeparator ? "\n" : "";
     writeAllSync(fd, Buffer.from(`${prefix}${JSON.stringify(message)}\n`, "utf8"));
+    // #304: an acknowledged post (its seq may already be observed by
+    // readers) must be durable before the lock releases — otherwise a
+    // power loss loses it and the torn-tail heal reuses its seq for a
+    // different message.
+    fsyncSync(fd);
   } catch (error) {
     // Roll back a partial append under the lock so the board never keeps
     // a torn record (later reads fail closed on invalid JSON).
@@ -2306,28 +4354,340 @@ function appendMessageToBoard(
     }
     fail("io", `cannot append to board ${boardPath}: ${errorMessage(error)}`);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    // #442 (sharpest case): the write+fsync above already landed (or
+    // the primary error is in flight) — a throwing close must neither
+    // turn a successful append into a reported failure (retry would
+    // duplicate the post at the next seq) nor mask the primary error.
+    if (fd !== undefined) closeSyncGuarded(fd);
+  }
+}
+
+interface BoardAppendSnapshot extends BoardFileIdentity {
+  lastSeq: number;
+  newlineCount: number;
+  endsWithNewline: boolean;
+  reusable: boolean;
+}
+
+/**
+ * Validate the whole board content outside the board lock (#572) using
+ * the same line parser and fail-closed/torn-tail rules as
+ * `parseBoardContent`, without retaining the parsed messages. Returns
+ * the final seq, newline count for accurate line numbers on appended
+ * extensions, whether the content ended at a newline/line boundary, and
+ * whether an invalid unterminated torn tail was ignored (such a snapshot
+ * is only usable if the file identity is unchanged when locked).
+ */
+function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendSnapshot, keyof BoardFileIdentity> {
+  const endsWithNewline = content === "" || content.endsWith("\n");
+  let lastSeq = 0;
+  let newlineCount = 0;
+  let reusable = true;
+  let lineIndex = 0;
+  let chunkStart = 0;
+  for (;;) {
+    const nl = content.indexOf("\n", chunkStart);
+    const line = nl === -1 ? content.slice(chunkStart) : content.slice(chunkStart, nl);
+    const isUnterminatedFinalLine = nl === -1 && !endsWithNewline;
+    if (line.trim() !== "") {
+      try {
+        const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
+        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
+        lastSeq = message.seq;
+      } catch (error) {
+        if (
+          isUnterminatedFinalLine &&
+          lastSeq > 0 &&
+          error instanceof RunError &&
+          error.code === "invalid_board_message"
+        ) {
+          reusable = false;
+        } else {
+          throw error;
+        }
+      }
+    }
+    if (nl === -1) break;
+    lineIndex += 1;
+    newlineCount += 1;
+    chunkStart = nl + 1;
+  }
+  return { lastSeq, newlineCount, endsWithNewline, reusable };
+}
+
+/** Read + whole-board-validate the board OUTSIDE the board lock (#572). */
+function readBoardSnapshot(boardPath: string, noFollow: number): BoardAppendSnapshot {
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    let content: string;
+    let identity: BoardFileIdentity;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+      const buffer = readFileSync(fd);
+      const after = fstatSync(fd);
+      identity = {
+        dev: after.dev,
+        ino: after.ino,
+        size: buffer.length,
+        mtimeMs: after.mtimeMs,
+        ctimeMs: after.ctimeMs,
+      };
+      content = buffer.toString("utf8");
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    }
+    return { ...identity, ...scanBoardContent(content, boardPath) };
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/**
+ * Whole-board validation before taking the board lock (#572). The
+ * unlocked read may observe another writer mid-append (most visibly the
+ * first line on an empty board); a live lock owner means wait for its
+ * write to settle and re-validate. Otherwise confirm once (a lock may
+ * have just released) and fail closed with the parser's error.
+ */
+function validateBoardForAppend(
+  boardPath: string,
+  lockPath: string,
+  noFollow: number,
+): BoardAppendSnapshot {
+  const deadline = Date.now() + 10_000;
+  let confirmations = 0;
+  for (;;) {
+    try {
+      return readBoardSnapshot(boardPath, noFollow);
+    } catch (error) {
+      if (!(error instanceof RunError && error.code === "invalid_board_message")) throw error;
+      const status = lockStatusByPath(lockPath);
+      if (status.state === "live" && Date.now() < deadline) {
+        spinBoardLockWait(10);
+        continue;
+      }
+      if (confirmations < 1) {
+        confirmations += 1;
+        spinBoardLockWait(1);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/** Read a validated board extension range through O_NOFOLLOW, or null if the file identity changed. */
+function readBoardExtension(
+  boardPath: string,
+  start: number,
+  length: number,
+  expected: BoardFileIdentity,
+  noFollow: number,
+): string | null {
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    let buffer: Buffer;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+      if (stats.dev !== expected.dev || stats.ino !== expected.ino || stats.size !== expected.size) {
+        return null;
+      }
+      buffer = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const n = readSync(fd, buffer, read, length - read, start + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      if (read !== length) return null;
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    }
+    return buffer.toString("utf8");
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/** Validate lines appended after a reusable snapshot; any corruption fails closed. */
+function validateBoardExtension(
+  boardPath: string,
+  snapshot: BoardAppendSnapshot,
+  delta: string,
+  expectedSeq: number,
+): void {
+  let text = delta;
+  let lineIndex = snapshot.newlineCount;
+  if (!snapshot.endsWithNewline) {
+    if (!text.startsWith("\n")) {
+      fail("invalid_board_message", `invalid board extension at board line ${lineIndex + 1} of ${boardPath}`);
+    }
+    text = text.slice(1);
+    lineIndex += 1;
+  }
+  if (!text.endsWith("\n")) {
+    fail("invalid_board_message", `unterminated board extension at board line ${lineIndex + 1} of ${boardPath}`);
+  }
+  let previousSeq = snapshot.lastSeq;
+  let start = 0;
+  for (;;) {
+    const nl = text.indexOf("\n", start);
+    if (nl === -1) break;
+    const line = text.slice(start, nl);
+    if (line.trim() !== "") {
+      const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
+      const message = parseBoardMessage(record, lineIndex, boardPath, previousSeq);
+      previousSeq = message.seq;
+    }
+    lineIndex += 1;
+    start = nl + 1;
+  }
+  if (previousSeq !== expectedSeq) {
+    fail("invalid_board_message", `board tail seq mismatch in ${boardPath}`);
+  }
+}
+
+/**
+ * Verify the validated snapshot still covers the board now that we hold
+ * the exclusive lock: exact identity match (including a same-content torn
+ * tail), or same inode cleanly extended by valid appended lines. Any
+ * other change returns false so the caller releases the lock and
+ * re-validates outside it; corrupt extensions throw invalid_board_message.
+ */
+function boardMatchesSnapshot(
+  boardPath: string,
+  snapshot: BoardAppendSnapshot,
+  tail: BoardTail,
+  noFollow: number,
+): boolean {
+  if (
+    tail.dev === snapshot.dev &&
+    tail.ino === snapshot.ino &&
+    tail.size === snapshot.size &&
+    tail.mtimeMs === snapshot.mtimeMs &&
+    tail.ctimeMs === snapshot.ctimeMs
+  ) {
+    return true;
+  }
+  if (
+    !snapshot.reusable ||
+    tail.dev !== snapshot.dev ||
+    tail.ino !== snapshot.ino ||
+    tail.size <= snapshot.size
+  ) {
+    return false;
+  }
+  const delta = readBoardExtension(boardPath, snapshot.size, tail.size - snapshot.size, tail, noFollow);
+  if (delta === null) return false;
+  validateBoardExtension(boardPath, snapshot, delta, tail.seq);
+  return true;
+}
+
+/**
+ * System board authors exempt from the registry check (#312): the
+ * plugin-internal posts that must land even when no member record exists
+ * for the name — coordinator briefs/notices (also a registered record)
+ * and `monitor` alert/quota posts from `monitor_wait` (the monitor
+ * member may be registered under a shard name, or not at all on legacy
+ * runs). Name-based trust, like coordinator posts always were; every
+ * other author must be a live registered member. The plugin's
+ * identity/standing-role gates still govern WHO may use these names
+ * through the tool surface.
+ */
+const SYSTEM_BOARD_AUTHORS: ReadonlySet<string> = new Set(["coordinator", "monitor"]);
+
+/**
+ * #634: a home channel on a post must exist in the registry and not be
+ * archived ("no more posts there"). `"main"` is always present and never
+ * archivable. Callers hold the board lock (append path) or the registry
+ * mutator lock (add/update member).
+ */
+function assertOpenBoardChannel(registry: MembersFile, channel: string): void {
+  if (channel === "main") return;
+  const record = registry.channels.find((entry) => entry.name === channel);
+  if (record === undefined) {
+    fail("invalid_board_message", `unknown channel: ${channel}`);
+  }
+  if (record.archived) {
+    fail("invalid_board_message", `channel is archived: ${channel}`);
   }
 }
 
 function appendUnderLock(
   boardPath: string,
   validated: ValidatedBoardInput,
+  snapshot: BoardAppendSnapshot,
   lock: BoardLock,
   lockPath: string,
   noFollow: number,
-): BoardMessage {
+): BoardMessage | null {
   // Re-verify ownership immediately before allocating the seq and writing:
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
   assertBoardLockOwned(lock, lockPath);
+  // #312: registry enforcement at the core seam, under the same lock as
+  // registry mutations (so a kill cannot race the check). Unregistered
+  // authors and killed members never mint board records through core;
+  // a corrupt members.json fails closed via the loader (repairMembers
+  // is the recovery surface, #307). System authors pass by name (above).
+  const registry = loadMembersUnlocked(dirname(boardPath));
+  const authorRecord = registry.members.find((member) => member.name === validated.from);
+  if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
+    if (authorRecord === undefined) {
+      fail("invalid_board_message", `unregistered board author: ${validated.from}`);
+    }
+    if (authorRecord.state === "killed") {
+      fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
+    }
+  }
+  // #588: absent home channel defaults to the author member's first/home
+  // channel (member.channels[0], else "main"). #634: the resolved home
+  // channel must exist in the registry and not be archived — checked under
+  // the lock before allocating a seq or writing the board.
+  const effectiveChannel =
+    validated.channel ??
+    (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
+  assertOpenBoardChannel(registry, effectiveChannel);
+  // #306 + #572: appendable must imply readable, but the whole-board
+  // validation (same parser/fail-closed semantics as readBoard; torn
+  // unterminated tail after valid lines still heals below, garbage-only
+  // fails closed per #313 and is healed only via repairBoard) already ran
+  // OUTSIDE this lock in validateBoardForAppend. Under lock we only do the
+  // O(1)/tail work: read the tail and verify the board is either the exact
+  // validated snapshot (including an intentionally torn tail) or a clean
+  // append-extension of it. A stale snapshot returns null so the caller
+  // releases the lock and re-validates outside it; a corrupt extension
+  // throws invalid_board_message here before any write.
   const tail = readBoardTail(boardPath, noFollow);
+  if (!boardMatchesSnapshot(boardPath, snapshot, tail, noFollow)) return null;
+  const nextSeq = tail.seq + 1;
+  if (!Number.isSafeInteger(nextSeq) || nextSeq <= tail.seq) {
+    fail("invalid_board_message", `board seq exhausted at ${tail.seq} in ${boardPath}`);
+  }
   const message: BoardMessage = {
-    seq: tail.seq + 1,
+    seq: nextSeq,
     from: validated.from,
     text: validated.text,
     mentions: validated.mentions,
-    channel: validated.channel,
+    channel: effectiveChannel,
     channels: validated.channels,
     kind: validated.kind,
   };
@@ -2349,7 +4709,11 @@ function appendUnderLock(
  * deliberately no `O_CREAT` — {@link createRun} initializes `board.jsonl`,
  * so a missing board fails closed instead of silently restarting seq at
  * 1) and validates `run.json` via {@link loadRun} first (#230): board
- * appends only ever land in a real, published run.
+ * appends only ever land in a real, published run. Core also enforces
+ * the member registry (#312): the author must be a live registered
+ * member (system authors `coordinator`/`monitor` excepted), a corrupt
+ * `members.json` fails closed, and `kind: "done"` requires the `[done]`
+ * shape (see `validateBoardInput`).
  */
 export function appendBoardMessage(
   runDir: string,
@@ -2372,29 +4736,257 @@ export function appendBoardMessage(
   }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lockPath = `${boardPath}.lock`;
-  const lock = acquireBoardLock(lockPath, noFollow);
-  try {
-    return appendUnderLock(boardPath, validated, lock, lockPath, noFollow);
-  } finally {
-    releaseBoardLock(lock, lockPath);
+  let snapshot = validateBoardForAppend(boardPath, lockPath, noFollow);
+  for (let attempt = 0; ; attempt += 1) {
+    const lock = acquireBoardLock(lockPath, noFollow);
+    let outcome: BoardMessage | null;
+    try {
+      outcome = appendUnderLock(boardPath, validated, snapshot, lock, lockPath, noFollow);
+    } finally {
+      releaseBoardLock(lock, lockPath);
+    }
+    if (outcome !== null) return outcome;
+    if (attempt >= 7) {
+      fail("io", `board changed during append validation: ${boardPath}`);
+    }
+    // The snapshot went stale while waiting for the lock (e.g. a torn
+    // tail was healed or the board was atomically replaced): re-validate
+    // outside the lock and retry. Normal concurrent appends extend the
+    // snapshot and are handled under lock without a full re-read.
+    snapshot = validateBoardForAppend(boardPath, lockPath, noFollow);
   }
 }
 
-/** Messages with `seq > sinceSeq` (default 0 = all), in board order. */
+/**
+ * Messages with `seq > sinceSeq` (default 0 = all), in board order.
+ * Fail-closed lineage (#434/#323): the run gate ({@link loadRun}) runs
+ * first, exactly as appends have always required — a corrupt, missing,
+ * or runId-mismatched `run.json` refuses the read instead of serving
+ * board content for a run `status` calls corrupt. A missing
+ * `board.jsonl` is store damage (`not_found`), never an empty board:
+ * {@link createRun} initializes the file before publishing `run.json`,
+ * so only a present-but-empty board reads as `[]`.
+ */
 export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions): BoardMessage[] {
   const since = validateSinceSeq(sinceSeq);
   const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
   const boardPath = join(dir, "board.jsonl");
   let content: string;
   try {
     content = readTextNoFollow(boardPath);
   } catch (error) {
-    // A missing board reads as empty (historical contract); a symlinked or
-    // swapped board fails closed through the O_NOFOLLOW fd read (#165).
-    if (error instanceof RunError && error.code === "not_found") return [];
+    // A symlinked or swapped board fails closed through the O_NOFOLLOW
+    // fd read (#165); a missing board is damage, not an empty board (#160).
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `board missing: ${boardPath}`);
+    }
     throw error;
   }
   return parseBoardContent(content, boardPath).filter((message) => message.seq > since);
+}
+
+/** Outcome of {@link repairBoard}: lines kept verbatim, lines dropped, and where the dropped lines were quarantined. */
+export interface BoardRepairResult {
+  kept: number;
+  dropped: number;
+  /** Path of the quarantine file holding the dropped lines, or null when nothing was dropped. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt board (#306): under the board lock (after the same
+ * {@link loadRun} gate as appends), rewrite `board.jsonl` keeping only
+ * the lines that parse as strictly-increasing board messages — in their
+ * original bytes and order, seq gaps preserved — and quarantine every
+ * dropped line (invalid JSON, non-object, non-increasing seq, invalid
+ * fields, torn tail) verbatim into a sibling
+ * `board.jsonl.quarantine-<pid>-<rand>.log` written atomically BEFORE the
+ * board rewrite. A healthy board is left byte-identical (no rewrite, no
+ * quarantine file). Readers and appends fail closed on corruption until
+ * this runs; after it, the board reads and appends normally, with seq
+ * allocation continuing from the last kept seq. This is the ONLY heal
+ * path — appends never silently drop lines.
+ */
+export function repairBoard(runDir: string, options?: StoreOptions): BoardRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  const boardPath = join(dir, "board.jsonl");
+  assertFileSafe(boardPath);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lockPath = `${boardPath}.lock`;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    assertBoardLockOwned(lock, lockPath);
+    let content: Buffer;
+    try {
+      content = readBytesNoFollow(boardPath);
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail("not_found", `board missing: ${boardPath}`);
+      }
+      throw error;
+    }
+    interface RawBoardLine {
+      bytes: Buffer;
+      terminated: boolean;
+      index: number;
+    }
+    const rawLines: RawBoardLine[] = [];
+    let lineStart = 0;
+    let lineIndex = 0;
+    for (let offset = 0; offset < content.length; offset += 1) {
+      if (content[offset] !== 0x0a) continue;
+      rawLines.push({
+        bytes: content.subarray(lineStart, offset),
+        terminated: true,
+        index: lineIndex,
+      });
+      lineIndex += 1;
+      lineStart = offset + 1;
+    }
+    if (lineStart < content.length) {
+      rawLines.push({
+        bytes: content.subarray(lineStart),
+        terminated: false,
+        index: lineIndex,
+      });
+    }
+    const keptLines: RawBoardLine[] = [];
+    const droppedLines: RawBoardLine[] = [];
+    let previousSeq = 0;
+    for (const rawLine of rawLines) {
+      const line = rawLine.bytes.toString("utf8");
+      if (line.trim() === "") continue;
+      try {
+        const record = boardLineRecord(
+          parseBoardLine(line, rawLine.index, boardPath),
+          rawLine.index,
+          boardPath,
+        );
+        const message = parseBoardMessage(record, rawLine.index, boardPath, previousSeq);
+        previousSeq = message.seq;
+        keptLines.push(rawLine);
+      } catch (error) {
+        if (error instanceof RunError && error.code === "invalid_board_message") {
+          droppedLines.push(rawLine);
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (droppedLines.length === 0) {
+      return { kept: keptLines.length, dropped: 0, quarantinePath: null };
+    }
+    // #576: preserve each dropped line's original bytes and terminator
+    // verbatim (a terminated line keeps its `\n`, an unterminated final
+    // line gains none, invalid UTF-8 never passes through U+FFFD).
+    const quarantineChunks: Buffer[] = [];
+    for (const dropped of droppedLines) {
+      quarantineChunks.push(dropped.bytes);
+      if (dropped.terminated) quarantineChunks.push(Buffer.from([0x0a]));
+    }
+    const quarantinePath = `${boardPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeBytesAtomic(quarantinePath, Buffer.concat(quarantineChunks));
+    assertBoardLockOwned(lock, lockPath);
+    // Kept lines stay byte-verbatim; rewritten with the historical
+    // newline-terminated join behavior.
+    const keptChunks: Buffer[] = [];
+    for (const kept of keptLines) {
+      keptChunks.push(kept.bytes, Buffer.from([0x0a]));
+    }
+    writeBytesAtomic(boardPath, Buffer.concat(keptChunks));
+    return { kept: keptLines.length, dropped: droppedLines.length, quarantinePath };
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+/** Operator-supplied replacement fields for {@link repairRun} (#307). */
+export interface RunRepairInput {
+  /** The project the run belongs to (record `projectDir`, canonicalized on write). */
+  projectDir: string;
+  /** Replacement `createdAt` (Date or ISO string); defaults to now. */
+  createdAt?: Date | string;
+  /** Replacement `goal?` (capped like `createRun`'s). */
+  goal?: string;
+}
+
+/** Outcome of {@link repairRun}: whether a record was rebuilt, and where the corrupt bytes were quarantined. */
+export interface RunRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `run.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt `run.json` (#307, the repairBoard-pattern surface for the
+ * run record): under the board lock, quarantine the corrupt bytes
+ * verbatim to a sibling `run.json.quarantine-<pid>-<rand>.log` written
+ * atomically BEFORE the replacement, then publish a rebuilt record
+ * (`runId` from the directory segment, `projectDir`/`createdAt`/`goal`
+ * from the operator input — the original values are unrecoverable from
+ * corrupt bytes, which is exactly why they are quarantined, not edited).
+ * A healthy record is left untouched (`restored: false`). A MISSING
+ * `run.json` fails `not_found`: only an unpublished mid-create orphan
+ * (initialization files with a proven dead creator marker, or an empty
+ * dir, #308) is adopted by {@link reapOrphanRunDir} + `createRun`; a
+ * published run with board/members history is NOT reapable (#573) and
+ * its `run.json` must be restored cautiously, never by inventing a
+ * record here or routing it into the destructive reap path.
+ * Symlink/io corruption fails closed without quarantining.
+ * Repair the run before {@link repairMembers} (which gates on loadRun).
+ */
+export function repairRun(
+  runDir: string,
+  input: RunRepairInput,
+  options?: StoreOptions,
+): RunRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  if (typeof input !== "object" || input === null) {
+    fail("invalid_input", "repairRun input must be an object with a projectDir");
+  }
+  if (typeof input.projectDir !== "string" || input.projectDir.trim() === "") {
+    fail("invalid_input", "repairRun projectDir must be a non-empty string");
+  }
+  const canonicalProject = canonicalProjectDir(input.projectDir);
+  const storeKey = basename(dirname(dir));
+  if (!projectStoreKeys(canonicalProject).includes(storeKey)) {
+    fail(
+      "invalid_input",
+      `repairRun projectDir ${boundedEcho(canonicalProject)} does not own store segment ${boundedEcho(storeKey)} of ${dir}`,
+    );
+  }
+  if (input.goal !== undefined) validateGoalOption({ goal: input.goal });
+  const createdAt =
+    input.createdAt === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: input.createdAt });
+  const runPath = join(dir, "run.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    try {
+      parseRunRecord(readJsonFile(runPath), dir);
+      return { restored: false, quarantinePath: null };
+    } catch (error) {
+      if (error instanceof RunError && error.code === "not_found") {
+        fail(
+          "not_found",
+          `run.json missing in ${dir}; restore it if this is a published run (reapOrphanRunDir will refuse history-bearing dirs, #573); only proven mid-create orphans are adopted via reapOrphanRunDir/createRun (#308)`,
+        );
+      }
+      if (!(error instanceof RunError && error.code === "invalid_json")) throw error;
+    }
+    const raw = readBytesNoFollow(runPath);
+    const quarantinePath = `${runPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+    writeBytesAtomic(quarantinePath, raw);
+    assertBoardLockOwned(lock, lockPath);
+    const rebuilt: RunRecord = {
+      runId: resolve(dir).split(sep).at(-1) as string,
+      projectDir: canonicalProject,
+      createdAt,
+    };
+    if (input.goal !== undefined) rebuilt.goal = input.goal;
+    writeJsonAtomic(runPath, rebuilt);
+    return { restored: true, quarantinePath };
+  });
 }
 
 /**
@@ -2410,21 +5002,27 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
  * - Wake on a member mention: normalized mentions include `"all"` or the
  *   normalized member (exact, or a `@prefix` of a sharded `<prefix>-<n>`
  *   member name). Mentions come from the stored list and `@tokens` in text.
- * - Wake on a channel address: `message.channels` includes
- *   `message.channel` AND `subscribedChannels` includes `message.channel`.
- * - Wake on any post in a subscribed channel when
- *   `mentionsOnly === false` and `subscribedChannels` includes
- *   `message.channel`.
+ * - Wake on a channel address (#587): `@#channel` wakes every member
+ *   subscribed to that channel from ANY home channel, and standing-role
+ *   members with `allChannels` wake on any active channel address; `@#main`
+ *   is refused as a channel address (that is `@all`), and an unknown or
+ *   archived addressed channel wakes nobody. Channel existence/archive
+ *   state comes from `options.channels` when the caller supplies the
+ *   registry; direct callers without it keep the subscribed-channel match.
+ * - Wake on any post in a subscribed/visible channel when
+ *   `mentionsOnly === false` (own posts and archived/unknown home channels
+ *   still never wake).
  * Defaults: `mentionsOnly=true`, `subscribedChannels=["main"]`. An
  * empty/blank member fails `invalid_input` (never wake-on-everything).
  *
- * Residual ping-pong (#242, core part only): own-exclusion stops an agent
- * waking on its OWN `@all`, but "coordinator posts `@all ack`" legitimately
- * wakes the completed member and that member's `@all` reply legitimately
- * wakes the coordinator — an agent-to-agent `@all` ack loop is a
- * prompt/discipline + Tier-3 wake-dedupe problem. The predicate cannot
- * distinguish a kickoff `@all` from an ack `@all` without inventing
- * loop-counter hacks, so none are added here.
+ * Residual ping-pong (#242/#372): own-exclusion stops an agent waking on
+ * its OWN `@all`, but "coordinator posts `@all ack`" legitimately wakes
+ * the completed member and that member's `@all` reply legitimately wakes
+ * the coordinator. The predicate cannot distinguish a kickoff `@all`
+ * from an ack `@all` (and stays a pure, counter-free predicate here);
+ * the Tier-3 circuit breaker lives in the plugin's `board_wait` layer
+ * (#372: consecutive-@all-only wake budget + identical-episode dedupe,
+ * suppressed episodes flagged `breaker:"all-ack-loop"` on timeout).
  */
 export function wakesMember(
   message: Pick<BoardMessage, "text"> & {
@@ -2450,7 +5048,10 @@ export function wakesMember(
       if (channel !== "") addressedChannels.add(channel);
       continue;
     }
-    candidates.add(normalizeMemberName(mention).toLowerCase());
+    // #382: stored candidates normalize exactly like wake identities
+    // (trim, strip ALL leading `@`, lowercase) so a raw stored `@@alice`
+    // wakes `alice` on the direct-API path too, not only via board parse.
+    candidates.add(normalizeWakeIdentity(mention));
   }
   for (const mention of mentionsFromText(message.text)) {
     candidates.add(mention);
@@ -2472,9 +5073,26 @@ export function wakesMember(
     const normalized = normalizeChannelForCompare(channel);
     if (normalized !== "") subscribed.add(normalized);
   }
-  if (addressedChannels.has(messageChannel) && subscribed.has(messageChannel)) return true;
+  const channelKnownOpen = (channel: string): boolean => {
+    if (channel === "main") return true;
+    if (options?.channels === undefined) return true;
+    const record = options.channels.find((entry) => normalizeChannelForCompare(entry.name) === channel);
+    return record !== undefined && record.archived !== true;
+  };
+  const allChannels = options?.allChannels === true;
+  for (const addressed of addressedChannels) {
+    if (addressed === "main") continue;
+    if (!channelKnownOpen(addressed)) continue;
+    if (subscribed.has(addressed) || allChannels) return true;
+  }
   const mentionsOnly = options?.mentionsOnly ?? true;
-  if (mentionsOnly === false && subscribed.has(messageChannel)) return true;
+  if (
+    mentionsOnly === false &&
+    (subscribed.has(messageChannel) || allChannels) &&
+    channelKnownOpen(messageChannel)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -2486,8 +5104,9 @@ export function wakesMember(
  * `messagesFor(member, sinceSeq, runDir)`, or `messagesFor(member, runDir,
  * sinceSeq?)`; the optional fifth argument carries wake options. In the
  * runDir forms with no explicit wake options, wake options are derived
- * from the Tier 3A member registry (legacy defaults when members.json is
- * missing or the member is absent; corrupt members.json fails closed).
+ * from the Tier 3A member registry (legacy defaults when the member is
+ * absent from a present registry; missing/corrupt members.json fails
+ * closed — `not_found`/`invalid_json`/`invalid_member`, #448).
  */
 export function messagesFor(
   member: string,
@@ -2527,11 +5146,11 @@ export function messagesFor(
   }
   validateSinceSeq(sinceSeq);
   // Tier 3A registry derivation (runDir forms only): with no explicit wake
-  // options, derive them from members.json when it exists (missing file or
-  // absent member = legacy defaults mentionsOnly=true/["main"]); a corrupt
-  // members.json fails closed here via loadMembers. An explicit wakeOptions
-  // argument wins and the registry is not consulted. The array form never
-  // touches the registry.
+  // options, derive them from members.json (absent member in a present
+  // registry = legacy defaults mentionsOnly=true/["main"]); a missing
+  // (#448 not_found) or corrupt members.json fails closed here via
+  // loadMembers. An explicit wakeOptions argument wins and the registry
+  // is not consulted. The array form never touches the registry.
   let effectiveWakeOptions = wakeOptions;
   if (effectiveWakeOptions === undefined && runDirForRegistry !== undefined) {
     const registry = loadMembers(runDirForRegistry, options);
@@ -2539,6 +5158,8 @@ export function messagesFor(
     effectiveWakeOptions = {
       mentionsOnly: derived.mentionsOnly,
       subscribedChannels: derived.subscribedChannels,
+      allChannels: derived.allChannels,
+      channels: derived.channels,
     };
   }
   // wakesMember performs the normalized own-post exclusion (#241), so this
@@ -2566,6 +5187,38 @@ export function readBoardForMember(
   return readBoard(runDir, validateSinceSeq(sinceSeq), options);
 }
 
+/**
+ * Channel-scoped visibility read (#318): messages with `seq > sinceSeq`
+ * whose HOME channel (`message.channel`, default `"main"`) equals
+ * `channel`. The wildcard `"*"` reads every channel (the agy
+ * `read_board{channel:"*"}` form). The channel argument is normalized for
+ * comparison (trim, `@#`/`@`/`#` strip, lowercase — same leniency as the
+ * wake path) and must then be a valid channel name; blank/invalid values
+ * fail `invalid_input`. This is a visibility filter over the single
+ * global-seq board: seqs stay global, so callers must not advance a
+ * global `lastReadSeq` receipt from a channel-filtered max seq (plugin
+ * `board_read` honours that by not receipting filtered reads).
+ */
+export function readBoardForChannel(
+  runDir: string,
+  channel: string,
+  sinceSeq = 0,
+  options?: StoreOptions,
+): BoardMessage[] {
+  if (typeof channel !== "string" || channel.trim() === "") {
+    fail("invalid_input", "channel must be a non-empty channel name or \"*\"");
+  }
+  const since = validateSinceSeq(sinceSeq);
+  const messages = readBoard(runDir, since, options);
+  const trimmed = channel.trim();
+  if (trimmed === "*") return messages;
+  const wanted = normalizeChannelForCompare(trimmed);
+  if (wanted === "" || !CHANNEL_PATTERN.test(wanted)) {
+    fail("invalid_input", `channel is not a valid channel name: ${boundedEcho(channel)}`);
+  }
+  return messages.filter((message) => normalizeChannelForCompare(message.channel ?? "main") === wanted);
+}
+
 // ---------------------------------------------------------------------------
 // Member registry: members.json + channels + delivery receipts (Tier 3A, §3.1)
 // ---------------------------------------------------------------------------
@@ -2576,9 +5229,12 @@ export function readBoardForMember(
 // unknown/duplicate/killed member, reserved or malformed name, invalid
 // patch field/value, unknown or archived channel, refusal to rebind or
 // to reuse a killed name — fails `invalid_member`. Containment/symlink/
-// io failures keep their existing codes. A MISSING members.json is the
-// one non-error absence: it loads as the empty registry (legacy compat).
-// A present-but-corrupt file is never silently treated as empty.
+// io failures keep their existing codes. A MISSING members.json fails
+// `not_found` (#448, mirroring the #434 board rule): createRun always
+// writes the registry before publishing run.json, so absence is store
+// damage, never a healthy-empty registry. A present file with an empty
+// members list loads fine; a present-but-corrupt file is never silently
+// treated as empty.
 //
 // Serialization: every mutating op load-modify-writes under the SAME board
 // lock core already uses for appends (`<boardPath>.lock`, derived from the
@@ -2606,8 +5262,26 @@ export interface MemberWorkspace {
   branch?: string;
   baseHead?: string;
   dirtyAtAdd?: boolean;
+  /**
+   * Last refreshed uncommitted-work state (tracked modifications or
+   * untracked files) surveyed by `refreshMemberWorkspace` (#332). Absent
+   * on inherit/legacy records = unknown. A dirty workspace is never
+   * landed: `landMemberWorkspace` reports `landed=false` while dirty
+   * even at `commitsAhead=0`, and the plugin kill guard refuses a
+   * non-force kill of a dirty workspace.
+   */
+  dirty?: boolean;
   commitsAhead?: number;
   landed?: boolean;
+  /**
+   * Workspace HEAD commit sha recorded when `markWorkspaceLanded` marked
+   * the workspace landed (#525). Refresh revalidates `landed` against the
+   * live workspace HEAD and remove revalidates the share branch tip
+   * against this marker, so later unmerged commits reopen the land guard
+   * instead of staying sticky-landed. Absent on legacy records (fails
+   * closed: landed:true alone is not trusted).
+   */
+  landedHead?: string;
   /**
    * Owning checkout root the workspace was created under (canonical
    * project dir at creation). Runs resolve across linked worktrees, so
@@ -2668,6 +5342,11 @@ export interface MembersOptions extends StoreOptions {
   now?: Date | string;
 }
 
+/** `bindMemberSession` options: the clock plus an optional role update (#586). */
+export interface BindMemberSessionOptions extends MembersOptions {
+  role?: string;
+}
+
 export interface AddMemberInput {
   name: string;
   role?: string;
@@ -2704,10 +5383,41 @@ export interface CreateChannelInput {
   creator?: string;
 }
 
-const ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
+/** Role shape, shared with the CLI `add --role` gate (#544): lowercase-led `[a-z0-9-]`, max 32 chars. */
+export const ROLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MEMBER_STATES: readonly MemberState[] = ["waiting", "working", "stopped", "killed", "error"];
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["inherit", "share", "branch"];
 const RESERVED_MEMBER_NAMES: ReadonlySet<string> = new Set(["all", "coordinator"]);
+const RESERVED_CHANNEL_NAMES: ReadonlySet<string> = new Set(["main", "all", "here"]);
+
+/** #633: registration-reserved member names (`all`, `coordinator`, `coordinator-*`). */
+export function isReservedMemberName(name: string): boolean {
+  return RESERVED_MEMBER_NAMES.has(name) || name.startsWith("coordinator-");
+}
+
+/** #633: creation-reserved channel names (`main`, `all`, `here`). */
+export function isReservedChannelName(name: string): boolean {
+  return RESERVED_CHANNEL_NAMES.has(name);
+}
+
+/**
+ * #587: standing roles with all-channel visibility/wakes: coordinator,
+ * narrator and monitor (by role or standing name form, including fan-out
+ * `narrator-N` / `monitor-N` shards).
+ */
+export function isAllChannelMember(member: Pick<MemberRecord, "name" | "role">): boolean {
+  const role = member.role.trim().toLowerCase();
+  if (role === "coordinator" || role === "narrator" || role === "monitor") return true;
+  const name = member.name.trim().toLowerCase();
+  return (
+    name === "coordinator" ||
+    name === "narrator" ||
+    name === "monitor" ||
+    /^narrator-\d+$/.test(name) ||
+    /^monitor-\d+$/.test(name)
+  );
+}
+
 const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
   "state",
   "model",
@@ -2726,10 +5436,6 @@ function failInvalidMember(message: string): never {
 
 function mainChannelRecord(): ChannelRecord {
   return { name: "main", topic: "", creator: "coordinator", archived: false };
-}
-
-function emptyMembersFile(): MembersFile {
-  return { version: 1, members: [], channels: [mainChannelRecord()] };
 }
 
 /**
@@ -2764,7 +5470,14 @@ function coordinatorMemberRecord(createdAt: string): MemberRecord {
 }
 
 function initialMembersFile(createdAt: string): MembersFile {
-  return { version: 1, members: [coordinatorMemberRecord(createdAt)], channels: [mainChannelRecord()] };
+  // #10 defense in depth: a bad clock must never be persisted into
+  // members.json even if a future caller bypasses resolveCreatedAt/loadRun.
+  const validatedCreatedAt = requireRegistryString(createdAt, "createdAt");
+  return {
+    version: 1,
+    members: [coordinatorMemberRecord(validatedCreatedAt)],
+    channels: [mainChannelRecord()],
+  };
 }
 
 function membersFilePath(dir: string): string {
@@ -2797,11 +5510,44 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
   return requireNonNegativeInt(raw, what);
 }
 
-function requireRegistryString(raw: unknown, what: string): string {
-  if (typeof raw !== "string" || raw.trim() === "") {
-    return failInvalidMember(`${what} must be a non-empty string`);
+/** C0 controls + DEL: never valid inside a persisted registry string (#412). */
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
   }
-  return raw;
+  return false;
+}
+
+/**
+ * Shared registry/model-ref string rules (#412/#410/#566): non-empty after
+ * trim, single-line (no C0/DEL control chars), and at most
+ * {@link MAX_REGISTRY_STRING_BYTES} UTF-8 bytes. Returns the failure
+ * message or null when valid, so the member-registry write path
+ * (`invalid_member`) and the `run.json` read path (`invalid_json`) enforce
+ * the exact same shape under their own failure code.
+ */
+function registryStringFailure(raw: unknown, what: string): string | null {
+  if (typeof raw !== "string" || raw.trim() === "") return `${what} must be a non-empty string`;
+  // #412: CR/LF/control characters would forge lines in line-oriented
+  // renderings (swarm_status) and leak into host session calls — refused
+  // here so every registry string (model refs included) is single-line.
+  if (hasControlChars(raw)) {
+    return `${what} must not contain control characters: ${boundedEcho(raw)}`;
+  }
+  // #410: registry strings persist in members.json and are re-parsed on
+  // hot paths — cap them like every other persisted payload.
+  const bytes = byteLength(raw);
+  if (bytes > MAX_REGISTRY_STRING_BYTES) {
+    return `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
+  }
+  return null;
+}
+
+function requireRegistryString(raw: unknown, what: string): string {
+  const failure = registryStringFailure(raw, what);
+  if (failure !== null) return failInvalidMember(failure);
+  return raw as string;
 }
 
 function parseModelRef(raw: unknown, what: string): MemberModelRef | null {
@@ -2832,12 +5578,19 @@ function parseWorkspacePresentFields(
     if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
     out.dirtyAtAdd = raw["dirtyAtAdd"];
   }
+  if (raw["dirty"] !== undefined) {
+    if (typeof raw["dirty"] !== "boolean") return failInvalidMember(`${what}.dirty must be a boolean`);
+    out.dirty = raw["dirty"];
+  }
   if (raw["commitsAhead"] !== undefined) {
     out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
   }
   if (raw["landed"] !== undefined) {
     if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
     out.landed = raw["landed"];
+  }
+  if (raw["landedHead"] !== undefined) {
+    out.landedHead = requireRegistryString(raw["landedHead"], `${what}.landedHead`);
   }
   if (raw["rootDir"] !== undefined) out.rootDir = requireRegistryString(raw["rootDir"], `${what}.rootDir`);
   return out;
@@ -2858,12 +5611,34 @@ function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
 
 function parseChannelList(raw: unknown, what: string): string[] {
   if (!Array.isArray(raw)) return failInvalidMember(`${what} must be an array of channel names`);
+  if (raw.length > MAX_MEMBER_CHANNELS) {
+    return failInvalidMember(`${what} must contain at most ${MAX_MEMBER_CHANNELS} channels (got ${raw.length})`);
+  }
   const out: string[] = [];
   for (const entry of raw) {
     const name = requireRegistryChannelName(entry, what);
     if (!out.includes(name)) out.push(name);
   }
   return out;
+}
+
+/**
+ * #634: every channel a member is added/updated with must exist in the
+ * registry and not be archived (`"main"` always exists and is allowed).
+ * Called inside the registry mutator so a refusal leaves no partial record
+ * or change.
+ */
+function assertMemberChannelsRegistered(registry: MembersFile, channels: readonly string[]): void {
+  for (const channel of channels) {
+    if (channel === "main") continue;
+    const record = registry.channels.find((entry) => entry.name === channel);
+    if (record === undefined) {
+      return failInvalidMember(`unknown channel: ${channel}`);
+    }
+    if (record.archived) {
+      return failInvalidMember(`channel is archived: ${channel}`);
+    }
+  }
 }
 
 function parseQuotaRemaining(raw: unknown, what: string): number {
@@ -2892,7 +5667,7 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   // coordinator/role-coordinator pair. Public addMember still refuses the
   // reserved names forever (validateAddMemberInput).
   const trustedCoordinator = name === "coordinator" && roleRaw === "coordinator";
-  if (RESERVED_MEMBER_NAMES.has(name) && !trustedCoordinator) {
+  if (isReservedMemberName(name) && !trustedCoordinator) {
     return failInvalidMember(`${what}.name "${name}" is reserved`);
   }
   if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
@@ -2944,6 +5719,12 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(raw["name"], `${what}.name`);
   if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  const topicBytes = byteLength(raw["topic"]);
+  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+    return failInvalidMember(
+      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+    );
+  }
   const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
   if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
   return { name, topic: raw["topic"], creator, archived: raw["archived"] };
@@ -2956,13 +5737,34 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   }
   if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
   if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  if (raw["members"].length > MAX_REGISTRY_MEMBERS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_MEMBERS} members in ${path} (got ${raw["members"].length})`,
+    );
+  }
+  if (raw["channels"].length > MAX_REGISTRY_CHANNELS) {
+    return failInvalidMember(
+      `members.json must contain at most ${MAX_REGISTRY_CHANNELS} channels in ${path} (got ${raw["channels"].length})`,
+    );
+  }
   const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
   const seenMembers = new Set<string>();
+  const seenLiveSessions = new Set<string>();
   for (const member of members) {
     if (seenMembers.has(member.name)) {
       return failInvalidMember(`members.json contains duplicate member "${member.name}" in ${path}`);
     }
     seenMembers.add(member.name);
+    // #583: match addMember/bindMemberSession — a sessionID may be bound to
+    // at most one LIVE member (killed tombstones may share it).
+    if (member.state !== "killed" && member.sessionID !== null) {
+      if (seenLiveSessions.has(member.sessionID)) {
+        return failInvalidMember(
+          `members.json contains duplicate live sessionID binding "${member.sessionID}" in ${path}`,
+        );
+      }
+      seenLiveSessions.add(member.sessionID);
+    }
   }
   const channels = raw["channels"].map((entry, index) => parseStoredChannel(entry, index, path));
   const seenChannels = new Set<string>();
@@ -2975,14 +5777,21 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
   return { version: 1, members, channels };
 }
 
-/** Unlocked load: missing file = empty registry; corrupt file fails closed. Caller holds containment (and the lock, for writers). */
+/**
+ * Unlocked load: missing file fails `not_found` (#448 — createRun always
+ * writes the registry, so absence is damage, mirroring the #434 board
+ * rule); corrupt file fails closed. Caller holds containment (and the
+ * lock, for writers).
+ */
 function loadMembersUnlocked(dir: string): MembersFile {
   const path = membersFilePath(dir);
   let content: string;
   try {
     content = readTextNoFollow(path);
   } catch (error) {
-    if (error instanceof RunError && error.code === "not_found") return emptyMembersFile();
+    if (error instanceof RunError && error.code === "not_found") {
+      fail("not_found", `members.json missing: ${path}`);
+    }
     throw error;
   }
   let raw: unknown;
@@ -3035,38 +5844,125 @@ function requireMemberIndex(registry: MembersFile, rawName: unknown): number {
 }
 
 /**
- * Registry wake derivation: a found member contributes its `mentionsOnly`
- * and `unique(["main", ...channels])` (stored channels are explicit only;
- * "main" is implicit, never required in the stored list). A missing file
- * or absent member yields the legacy defaults with `lastReadSeq` 0 — loud
- * compat for pre-registry members; Tier 3C binding registers before use.
+ * Registry wake derivation: a found member contributes its `mentionsOnly`,
+ * `unique(["main", ...channels])` (stored channels are explicit only;
+ * "main" is implicit, never required in the stored list), standing-role
+ * all-channel visibility (#587), and the registry channel records so
+ * unknown/archived @#channel addresses call nobody. An absent member
+ * yields the legacy defaults with `lastReadSeq` 0 — compat for
+ * unregistered authors; Tier 3C binding registers before use. (A missing
+ * FILE never reaches here: loadMembers fails `not_found`, #448.)
  */
 function registryWakeFor(
   registry: MembersFile,
   memberRaw: string,
-): { mentionsOnly: boolean; subscribedChannels: string[]; lastReadSeq: number } {
+): {
+  mentionsOnly: boolean;
+  subscribedChannels: string[];
+  lastReadSeq: number;
+  allChannels: boolean;
+  channels: Array<{ name: string; archived: boolean }>;
+} {
+  const channels = registry.channels.map((channel) => ({
+    name: channel.name,
+    archived: channel.archived,
+  }));
   const key = normalizeWakeIdentity(memberRaw);
   const member = registry.members.find((entry) => entry.name === key);
   if (member === undefined) {
-    return { mentionsOnly: true, subscribedChannels: ["main"], lastReadSeq: 0 };
+    return {
+      mentionsOnly: true,
+      subscribedChannels: ["main"],
+      lastReadSeq: 0,
+      allChannels: false,
+      channels,
+    };
   }
   const subscribedChannels = ["main", ...member.channels.filter((channel) => channel !== "main")];
   return {
     mentionsOnly: member.mentionsOnly,
     subscribedChannels,
     lastReadSeq: member.lastReadSeq,
+    allChannels: isAllChannelMember(member),
+    channels,
   };
 }
 
 /**
  * Load and validate `members.json` from a contained run dir. A missing
- * file loads as the empty registry `{version:1, members:[], channels:[main]}`
- * (legacy compat); corrupt JSON fails `invalid_json`, wrong shape/version
- * or invalid records fail `invalid_member` — never a silent empty.
+ * file fails `not_found` (#448: createRun always writes the registry
+ * before publishing run.json, so absence is store damage — the #434
+ * board rule); a present registry with no members loads normally.
+ * Corrupt JSON fails `invalid_json`, wrong shape/version or invalid
+ * records fail `invalid_member` — never a silent empty.
  */
 export function loadMembers(runDir: string, options?: MembersOptions): MembersFile {
   const dir = assertContainedRunDir(runDir, options);
   return loadMembersUnlocked(dir);
+}
+
+/** Outcome of {@link repairMembers}: whether the registry was restored, and where corrupt bytes were quarantined. */
+export interface MembersRepairResult {
+  restored: boolean;
+  /** Path of the quarantine file holding the corrupt `members.json` verbatim, or null when nothing was quarantined. */
+  quarantinePath: string | null;
+}
+
+/**
+ * Heal a corrupt or missing `members.json` (#307, the repairBoard-pattern
+ * surface for the registry): under the board lock (same serialization as
+ * every registry mutation), quarantine corrupt bytes verbatim to a
+ * sibling `members.json.quarantine-<pid>-<rand>.log` written atomically
+ * BEFORE the replacement, then publish the initial registry
+ * (coordinator + `main` channel, as `createRun` writes) so member
+ * lifecycle works again without blind `rm` silently downgrading to an
+ * empty registry. Quarantined bindings can be merged back by hand from
+ * the quarantine file. A missing file restores the initial registry
+ * with no quarantine; a healthy file is left untouched
+ * (`restored: false`). Symlink/io corruption fails closed. Gates on
+ * {@link loadRun} first — repair a corrupt `run.json` via
+ * {@link repairRun} before repairing members.
+ */
+export function repairMembers(runDir: string, options?: MembersOptions): MembersRepairResult {
+  const dir = assertContainedRunDir(runDir, options);
+  const record = loadRun(dir, options);
+  const membersPath = membersFilePath(dir);
+  return withBoardLock(dir, (lock, lockPath) => {
+    // Missing is indistinguishable from healthy-empty via the loader
+    // (legacy compat), so probe existence explicitly: a missing file
+    // restores the initial registry below with no quarantine.
+    let present = true;
+    try {
+      lstatSync(membersPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") present = false;
+      else fail("io", `cannot inspect ${membersPath}: ${errorMessage(error)}`);
+    }
+    let raw: Buffer | null = null;
+    if (present) {
+      try {
+        loadMembersUnlocked(dir);
+        return { restored: false, quarantinePath: null };
+      } catch (error) {
+        if (
+          error instanceof RunError &&
+          (error.code === "invalid_json" || error.code === "invalid_member")
+        ) {
+          raw = readBytesNoFollow(membersPath);
+        } else {
+          throw error;
+        }
+      }
+    }
+    let quarantinePath: string | null = null;
+    if (raw !== null) {
+      quarantinePath = `${membersPath}.quarantine-${process.pid}-${randomBytes(6).toString("hex")}.log`;
+      writeBytesAtomic(quarantinePath, raw);
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(membersPath, initialMembersFile(record.createdAt));
+    return { restored: true, quarantinePath };
+  });
 }
 
 /** Members in file (insertion) order. */
@@ -3112,7 +6008,7 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
     return failInvalidMember("member input must be an object");
   }
   const name = requireRegistryMemberName(input.name, "member name");
-  if (RESERVED_MEMBER_NAMES.has(name)) {
+  if (isReservedMemberName(name)) {
     return failInvalidMember(`member name "${name}" is reserved`);
   }
   let role = "worker";
@@ -3183,6 +6079,10 @@ export function addMember(
     ) {
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
+    if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_MEMBERS} members`);
+    }
+    assertMemberChannelsRegistered(registry, validated.channels);
     const record: MemberRecord = {
       name: validated.name,
       role: validated.role,
@@ -3209,21 +6109,30 @@ export function addMember(
 
 /**
  * Bind a member to a host session (first-touch or coordinator-declared).
- * Idempotent for the same sessionID; a live member bound to a different
- * sessionID refuses rebind, as does a killed member.
+ * Idempotent for the same sessionID (and any same agent/role options); a
+ * live member bound to a different sessionID refuses rebind, as does a
+ * killed member. An optional `options.role` updates the registry role in
+ * the same atomic write (#586), validated against the role pattern.
  */
 export function bindMemberSession(
   runDir: string,
   name: string,
   sessionID: string,
   agent?: string | null,
-  options?: MembersOptions,
+  options?: BindMemberSessionOptions,
 ): MemberRecord {
   const dir = assertContainedRunDir(runDir, options);
   const boundSessionID = requireRegistryString(sessionID, "sessionID");
   let boundAgent: string | null | undefined;
   if (agent !== undefined) {
     boundAgent = agent === null ? null : requireRegistryString(agent, "agent");
+  }
+  let boundRole: string | undefined;
+  if (options?.role !== undefined) {
+    if (typeof options.role !== "string" || !ROLE_PATTERN.test(options.role)) {
+      return failInvalidMember(`role is not a valid role: ${boundedEcho(options.role)}`);
+    }
+    boundRole = options.role;
   }
   const now = resolveCreatedAt(options);
   return mutateMembers(dir, (registry) => {
@@ -3243,11 +6152,16 @@ export function bindMemberSession(
     ) {
       return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
     }
-    if (member.sessionID === boundSessionID && (boundAgent === undefined || boundAgent === member.agent)) {
+    if (
+      member.sessionID === boundSessionID &&
+      (boundAgent === undefined || boundAgent === member.agent) &&
+      (boundRole === undefined || boundRole === member.role)
+    ) {
       return { value: cloneMember(member), changed: false };
     }
     member.sessionID = boundSessionID;
     if (boundAgent !== undefined) member.agent = boundAgent;
+    if (boundRole !== undefined) member.role = boundRole;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
   });
@@ -3335,6 +6249,9 @@ export function updateMember(
     if (member.state === "killed") {
       return failInvalidMember(`cannot update a killed member: ${member.name}`);
     }
+    if (validated.channels !== undefined) {
+      assertMemberChannelsRegistered(registry, validated.channels);
+    }
     if (validated.state !== undefined) member.state = validated.state;
     if (validated.model !== undefined) member.model = validated.model;
     if (validated.channels !== undefined) member.channels = validated.channels;
@@ -3389,13 +6306,25 @@ export function createChannel(
   const name = requireRegistryChannelName(input.name, "channel name");
   const topic = input.topic === undefined ? "" : (() => {
     if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    const topicBytes = byteLength(input.topic);
+    if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+      return failInvalidMember(
+        `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+      );
+    }
     return input.topic;
   })();
   const creator =
     input.creator === undefined ? "coordinator" : requireRegistryChannelName(input.creator, "channel creator");
   return mutateMembers(dir, (registry) => {
-    if (name === "main" || registry.channels.some((channel) => channel.name === name)) {
+    if (registry.channels.some((channel) => channel.name === name)) {
       return failInvalidMember(`channel already exists: ${name}`);
+    }
+    if (isReservedChannelName(name)) {
+      return failInvalidMember(`channel name "${name}" is reserved`);
+    }
+    if (registry.channels.length >= MAX_REGISTRY_CHANNELS) {
+      return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_CHANNELS} channels`);
     }
     const record: ChannelRecord = { name, topic, creator, archived: false };
     registry.channels.push(record);
@@ -3441,6 +6370,11 @@ export function subscribeMember(
       if (record.archived) return failInvalidMember(`channel is archived: ${channelName}`);
     }
     if (member.channels.includes(channelName)) return { value: cloneMember(member), changed: false };
+    if (member.channels.length >= MAX_MEMBER_CHANNELS) {
+      return failInvalidMember(
+        `member ${member.name} already subscribes to the maximum of ${MAX_MEMBER_CHANNELS} channels`,
+      );
+    }
     member.channels.push(channelName);
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
@@ -3481,9 +6415,9 @@ export function unsubscribeMember(
 /**
  * Undelivered wake set for a member (#184 receipts): messages waking the
  * member (registry-derived wake options) with `seq > member.lastReadSeq`.
- * Missing members.json or an absent member uses legacy defaults
- * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); corrupt
- * members.json fails closed.
+ * An absent member in a present registry uses legacy defaults
+ * (`mentionsOnly=true`, `["main"]`, `lastReadSeq=0`); a missing (#448
+ * `not_found`) or corrupt members.json fails closed.
  */
 export function undeliveredFor(
   runDir: string,
@@ -3498,6 +6432,8 @@ export function undeliveredFor(
   return messagesFor(name, all, derived.lastReadSeq, undefined, {
     mentionsOnly: derived.mentionsOnly,
     subscribedChannels: derived.subscribedChannels,
+    allChannels: derived.allChannels,
+    channels: derived.channels,
   });
 }
 
@@ -3534,16 +6470,47 @@ function failGitIo(action: string, result: GitRunResult): never {
       ? "git binary not found (ENOENT)"
       : result.spawnErrorCode === "ETIMEDOUT"
         ? "git timed out"
-        : result.spawnErrorCode !== undefined
-          ? `git spawn failed (${result.spawnErrorCode})`
-          : result.signal !== null
-            ? `git terminated by signal ${result.signal}`
-            : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+        : result.spawnErrorCode === "ENOBUFS"
+          ? "git output exceeded buffer limit (ENOBUFS)"
+          : result.spawnErrorCode !== undefined
+            ? `git spawn failed (${result.spawnErrorCode})`
+            : result.signal !== null
+              ? `git terminated by signal ${result.signal}`
+              : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
   return fail("io", `${action}: ${detail}`);
 }
 
 function gitOk(result: GitRunResult): boolean {
   return result.spawnErrorCode === undefined && result.signal === null && result.status === 0;
+}
+
+/**
+ * Per-member workspace lifecycle lock (#327/#303): serializes the whole
+ * check→git→register sequence of create/refresh/remove for one member
+ * across processes. Without it, concurrent duplicate creates raced on
+ * unlocked snapshots (`getMember`, `existedBefore`, branch probes):
+ * every racer saw "absent", losers failed the branch add, and the
+ * stale-snapshot cleanup deleted the winner's just-created worktree
+ * (and branch), leaving the persisted member record dangling. Under
+ * the lock a duplicate create re-reads the registry and returns the
+ * winner's workspace idempotently. Reuses the board-lock primitive
+ * (dead-owner stale reclaim included) on a dedicated per-member path
+ * inside the run dir — the board lock itself is non-reentrant and is
+ * only ever held briefly by the nested `updateMember` calls, so it
+ * cannot span the git work. Cross-cluster seam: the lock primitive
+ * lives in the core lock/store region (owned by another squad); this
+ * helper only calls it on a new path.
+ */
+function withMemberWorkspaceLock<T>(dir: string, memberName: string, fn: () => T): T {
+  const suffix = createHash("sha256").update(memberName).digest("hex").slice(0, 32);
+  const lockPath = join(dir, `workspace-${suffix}.lock`);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return fn();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
 }
 
 /**
@@ -3589,7 +6556,7 @@ function ensureWorkspaceExclude(canonicalProject: string): boolean {
     try {
       writeAllSync(fd, Buffer.from(`${prefix}${WORKSPACE_EXCLUDE_LINE}\n`, "utf8"));
     } finally {
-      closeSync(fd);
+      closeSyncGuarded(fd);
     }
     return true;
   } catch {
@@ -3645,6 +6612,12 @@ function removeWorkspaceDirIfContained(
  * Best-effort cleanup of a wsDir a failed git op partially created (only
  * when the dir did not exist before the op). The original git failure is
  * what propagates; cleanup success/failure never masks it.
+ *
+ * #535: when wsDir pre-existed, NEVER remove/alter it, but a branch THIS
+ * attempt created (`worktree add -b` can create the ref before failing on
+ * the occupied path) must still be deleted so the failure leaks no ref and
+ * a retry is coherent. A pre-existing branch is never touched
+ * (`createdBranch` stays null).
  */
 function cleanupPartialWorkspace(
   canonicalProject: string,
@@ -3655,29 +6628,156 @@ function cleanupPartialWorkspace(
   existedBefore: boolean,
   createdBranch: string | null,
 ): boolean {
-  if (existedBefore) return false;
+  let cleaned = false;
   try {
-    if (mode === "share") {
-      runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
-      removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
-      runGit(["-C", canonicalProject, "worktree", "prune"]);
-      // A branch THIS attempt created (`worktree add -b`) survives the
-      // worktree removal; delete it so a same-name retry can succeed.
-      // A pre-existing branch is never touched (createdBranch stays null).
-      if (createdBranch !== null) {
-        runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+    if (!existedBefore) {
+      if (mode === "share") {
+        runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
+        removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+        runGit(["-C", canonicalProject, "worktree", "prune"]);
+      } else {
+        cleaned = removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
       }
-      return true;
     }
-    return removeWorkspaceDirIfContained(wsDir, expectedParent, memberName);
+    if (mode === "share" && createdBranch !== null) {
+      // A branch THIS attempt created (`worktree add -b`) survives worktree
+      // removal (or was created before the worktree add failed on an
+      // occupied wsDir); delete it with -D (best effort) so same-name
+      // retries succeed.
+      const deleteResult = runGit(["-C", canonicalProject, "branch", "-D", createdBranch]);
+      if (gitOk(deleteResult)) cleaned = true;
+    }
+    if (!existedBefore && mode === "share") cleaned = true;
+    return cleaned;
   } catch {
     return false;
   }
 }
 
-/** Whether `refs/heads/<branch>` already resolves in the project repo (pre-attempt probe for D9 ownership). */
-function gitBranchExists(canonicalProject: string, branch: string): boolean {
-  return gitOk(runGit(["-C", canonicalProject, "rev-parse", "--verify", `refs/heads/${branch}`]));
+/** Tri-state git ref probe: presence/absence are distinct from a probe failure. */
+type GitBranchProbe = { state: "present" | "absent" } | { state: "failed"; result: GitRunResult };
+
+/**
+ * `rev-parse --verify --quiet` exits 1 for a genuinely absent ref and 128
+ * for fatal errors (without --quiet a missing ref also exits 128). Only a
+ * clean exit 1 is "absent"; spawn errors, signals, timeouts, and other
+ * exits are probe failures that callers must fail closed on.
+ */
+function isGitRefAbsent(result: GitRunResult): boolean {
+  return result.spawnErrorCode === undefined && result.signal === null && result.status === 1;
+}
+
+/**
+ * Whether `refs/heads/<branch>` already resolves in the project repo
+ * (pre-attempt probe for D9 ownership). Tri-state so a probe failure is
+ * never collapsed to "branch absent" — callers must fail closed (`io`)
+ * before any creation/cleanup that could touch the ref.
+ */
+function probeGitBranch(canonicalProject: string, branch: string): GitBranchProbe {
+  const result = runGit(["-C", canonicalProject, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  if (gitOk(result)) return { state: "present" };
+  if (isGitRefAbsent(result)) return { state: "absent" };
+  return { state: "failed", result };
+}
+
+/** Current branch checked out in `dir`, or null when not on a branch / not a repo. */
+function workspaceBranchOf(dir: string): string | null {
+  const result = runGit(["-C", dir, "branch", "--show-current"]);
+  if (!gitOk(result)) return null;
+  const branch = gitFirstLine(result);
+  return branch === "" ? null : branch;
+}
+
+/** `git rev-list --count <baseHead>..HEAD` in `wsDir` (adopt-time counting, #324). */
+function countCommitsAhead(wsDir: string, baseHead: string, memberName: string): number {
+  const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot count adopted commits for member ${memberName}`, result);
+  }
+  const text = gitFirstLine(result);
+  if (!/^[0-9]+$/.test(text)) {
+    return fail("io", `cannot count adopted commits for member ${memberName}: invalid rev-list count: ${boundedEcho(text)}`);
+  }
+  return Number(text);
+}
+
+/** Tri-state tip probe: genuine absence vs an unreadable/probe-failed ref. */
+type ShareBranchTip =
+  | { state: "present"; sha: string }
+  | { state: "absent" }
+  | { state: "failed" };
+
+/**
+ * Tip sha of `refs/heads/<branch>` in the project repo, or a non-present
+ * state distinguishing genuine absence from a probe failure (fatal exit,
+ * spawn error, timeout/signal, or malformed sha output). Callers must
+ * preserve the branch on `failed`, never treat it as absent.
+ */
+function shareBranchTip(canonicalProject: string, branch: string): ShareBranchTip {
+  const result = runGit([
+    "-C",
+    canonicalProject,
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}^{commit}`,
+  ]);
+  if (!gitOk(result)) return { state: isGitRefAbsent(result) ? "absent" : "failed" };
+  const sha = gitFirstLine(result).toLowerCase();
+  return GIT_SHA_PATTERN.test(sha) ? { state: "present", sha } : { state: "failed" };
+}
+
+/**
+ * Whether a share branch may be deleted on workspace removal (#324
+ * semantics, chosen deliberately): delete only when the step cannot
+ * destroy the sole copy of member work — the branch is genuinely absent,
+ * its tip is exactly the recorded baseHead (no commits were added), the
+ * coordinator marked the workspace landed, or its tip is already an
+ * ancestor of the project HEAD. A probe failure (fatal exit, spawn error,
+ * timeout/signal, malformed tip) leaves the tip unknown and PRESERVES the
+ * branch. Otherwise the branch is PRESERVED and a later same-name create
+ * adopts it (see createMemberWorkspaceInner); blindly `-D`-ing on remove
+ * would compound the dirty-work loss (#332). This governs only ref
+ * retention after the worktree itself is removed; it never decides the
+ * worktree's fate.
+ */
+function shareBranchSafeToDelete(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  landedHead: string | undefined,
+  baseHead: string | undefined,
+): boolean {
+  const tip = shareBranchTip(canonicalProject, branch);
+  // Genuinely absent: nothing to preserve (the branch -D is a no-op).
+  if (tip.state === "absent") return true;
+  // Probe failure or malformed tip: branch state is unknown, so preserve it.
+  if (tip.state === "failed") return false;
+  // #525: landed alone is never trusted. Only when the recorded landed
+  // tip marker still equals the live branch tip is the branch known to
+  // hold only already-landed work; otherwise fall through to the
+  // baseHead/ancestor checks so new unmerged commits preserve the branch.
+  if (landed === true && landedHead !== undefined && tip.sha === landedHead.toLowerCase()) return true;
+  if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip.sha === baseHead.toLowerCase()) return true;
+  const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
+  return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
+}
+
+/**
+ * Delete the share branch when {@link shareBranchSafeToDelete} allows.
+ * Best-effort like other cleanup legs: a failed delete preserves the
+ * branch, and recreate-adopt (#324) recovers from the preserved ref —
+ * a spurious leak is recoverable, destroyed commits are not.
+ */
+function deleteShareBranchIfSafe(
+  canonicalProject: string,
+  branch: string,
+  landed: boolean | undefined,
+  landedHead: string | undefined,
+  baseHead: string | undefined,
+): void {
+  if (!shareBranchSafeToDelete(canonicalProject, branch, landed, landedHead, baseHead)) return;
+  runGit(["-C", canonicalProject, "branch", "-D", branch]);
 }
 
 function runIdFromRunDir(dir: string): string {
@@ -3689,13 +6789,66 @@ function runIdFromRunDir(dir: string): string {
 }
 
 /**
- * Verify a stored workspace path against the exact
- * `<project>/.teamwork-workspaces/<runId>/<member>` shape (segment-exact
- * after canonicalization). Refreshed/removed workspaces must satisfy this
- * before any git op or deletion runs against the path — a tampered
- * `members.json` path outside the root fails `invalid_member`.
+ * Canonical worktree roots known to the trusted run repository (#534):
+ * the canonical run projectDir plus every path listed by
+ * `git worktree list --porcelain` run in that trusted projectDir (never in
+ * the untrusted persisted rootDir).
  */
-function storedWorkspacePath(member: MemberRecord, runId: string): string {
+function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string): string[] {
+  const result = runGit(["-C", canonicalRunProject, "worktree", "list", "--porcelain"]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot list project worktrees to validate workspace root for member ${memberName}`, result);
+  }
+  const roots = new Set<string>([canonicalRunProject]);
+  for (const rawLine of result.stdout.split("\n")) {
+    if (!rawLine.startsWith("worktree ")) continue;
+    const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
+    if (listed === "" || !isAbsolute(listed)) continue;
+    roots.add(canonicalIfExists(listed));
+  }
+  return [...roots];
+}
+
+/**
+ * Resolve and validate the member's persisted workspace root against the
+ * run's trusted repository (#534). Absent rootDir = canonical run
+ * projectDir (legacy records). A present rootDir must be absolute and
+ * equal to or inside a checkout/worktree of the same repository (e.g. a
+ * linked worktree rootDir allowed); anything else fails `invalid_member`
+ * before any git op or deletion. The validated canonical root is used for
+ * both stored-path validation and pathless crash-orphan recovery.
+ */
+function validatedWorkspaceRoot(member: MemberRecord, canonicalRunProject: string): string {
+  const rawRoot = member.workspace.rootDir;
+  if (rawRoot === undefined) return canonicalRunProject;
+  if (!isAbsolute(rawRoot)) {
+    return failInvalidMember(
+      `member ${member.name} workspace rootDir is not absolute: ${boundedEcho(rawRoot)}`,
+    );
+  }
+  const canonicalRoot = canonicalIfExists(rawRoot);
+  const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
+  if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalRoot, root))) {
+    return failInvalidMember(
+      `member ${member.name} workspace rootDir escapes the run project's repository: ${boundedEcho(rawRoot)}`,
+    );
+  }
+  return canonicalRoot;
+}
+
+/**
+ * Verify a stored workspace path against the exact
+ * `<validatedRoot>/.teamwork-workspaces/<runId>/<member>` shape.
+ * Refreshed/removed workspaces must satisfy this before any git op or
+ * deletion runs against the path — a tampered `members.json` path outside
+ * the validated root fails `invalid_member`. The expected path is built
+ * lexically under the already-canonical validated root and never
+ * canonicalized itself: a leaf or ancestor symlink at the expected path
+ * must be rejected instead of resolving both sides to the same foreign
+ * target. The stored path must both normalize lexically to expected (no
+ * alias/`..` paths) and canonicalize (following symlinks) to expected.
+ */
+function storedWorkspacePath(member: MemberRecord, runId: string, validatedRoot: string): string {
   const stored = member.workspace.path;
   if (stored === undefined) {
     return failInvalidMember(`member ${member.name} has no workspace path`);
@@ -3705,18 +6858,27 @@ function storedWorkspacePath(member: MemberRecord, runId: string): string {
       `member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`,
     );
   }
-  const canonical = canonicalIfExists(stored);
-  const parts = canonical.split(sep).filter((part) => part !== "");
-  if (parts.at(-1) !== member.name || parts.at(-2) !== runId || parts.at(-3) !== ".teamwork-workspaces") {
+  const expected = join(validatedRoot, ".teamwork-workspaces", runId, member.name);
+  if (resolve(stored) !== expected) {
     return failInvalidMember(
       `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
     );
   }
-  return canonical;
+  if (canonicalIfExists(stored) !== expected) {
+    return failInvalidMember(
+      `member ${member.name} workspace path is symlinked or escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
+    );
+  }
+  return expected;
 }
 
 function porcelainDirty(cwd: string, action: string): boolean {
-  const result = runGit(["-C", cwd, "status", "--porcelain"]);
+  // Bare project (#338): no work tree exists to be dirty, and worktree
+  // add / isolated clone from a bare root remain valid sources.
+  if (isBareRepository(cwd, action)) return false;
+  // #530: override repo-local status.showUntrackedFiles=no so untracked
+  // WIP cannot be hidden from the #332 dirty-work land/kill guards.
+  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all"]);
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";
 }
@@ -3729,6 +6891,33 @@ function gitHeadSha(cwd: string, action: string): string {
     return fail("io", `${action}: unexpected HEAD output: ${boundedEcho(gitFirstLine(result))}`);
   }
   return sha;
+}
+
+/**
+ * Whether the workspace HEAD commit is already contained in the project
+ * HEAD (#524). Used by refresh to auto-detect a merged branch as landed.
+ * A non-zero `merge-base --is-ancestor` exit (unmerged branch, including
+ * exit 128 when an isolated branch clone's object is absent from the
+ * project) is conservatively false — not an error. Spawn/signal/timeout
+ * failures fail closed (io), never collapse to landed.
+ */
+function workspaceHeadContainedInProject(
+  runDir: string,
+  wsDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): boolean {
+  const wsHead = gitHeadSha(
+    wsDir,
+    `cannot read workspace HEAD to check land state for member ${memberName}`,
+  );
+  const handle = loadRun(runDir, options);
+  const projectDir = canonicalProjectDir(handle.projectDir);
+  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", wsHead, "HEAD"]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null) {
+    return failGitIo(`cannot check land state for member ${memberName}`, result);
+  }
+  return result.status === 0;
 }
 
 /**
@@ -3758,9 +6947,13 @@ function replaceMemberWorkspace(
  * Create (or idempotently return) a member's workspace (§3.2):
  * - `inherit`: no git; records `{mode, path: <canonical project>}`.
  * - `share`: `git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD`
- *   in the project; `baseHead` is the new worktree's HEAD and `dirtyAtAdd`
- *   the project's porcelain state surveyed BEFORE the add.
- * - `branch`: `git clone --shared <project> <wsDir>`, then
+ *   in the project, seeded from the project's current working tree
+ *   (uncommitted/staged/untracked files via a temp index, #526; bare
+ *   sources skip seeding and crash-orphan adoption keeps the preserved
+ *   checkout); `baseHead` is the new worktree's HEAD and `dirtyAtAdd` the
+ *   project's porcelain state surveyed BEFORE the add.
+ * - `branch`: `git clone --no-local --no-hardlinks <project> <wsDir>`
+ *   (fully isolated object store, no alternates, #527), then
  *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
  *
  * The member must exist and be live; `projectDir` is canonicalized with
@@ -3768,9 +6961,137 @@ function replaceMemberWorkspace(
  * Idempotence: a member already holding a workspace path returns it
  * unchanged when mode+path match this request, and fails `invalid_member`
  * otherwise. Git failures fail closed (`io`) with no record update and a
- * best-effort cleanup of any partially created wsDir.
+ * best-effort cleanup of any partially created wsDir. A post-publication
+ * failure after `members.json` lands (`RunError.published`, #7) propagates
+ * WITHOUT cleanup so the published workspace checkout/branch survive.
+ * A crash-orphaned
+ * checkout/branch with no record is adopted instead of wedging (#324):
+ * `baseHead` is then the project HEAD surveyed now and `commitsAhead`
+ * counts the preserved commits.
  */
 export function createMemberWorkspace(
+  runDir: string,
+  projectDir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  // Serialize per member across processes (#327/#303): lock first (the
+  // deadline starts only once this call actually runs), canonical
+  // member name from the registry record so aliases serialize together.
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => createMemberWorkspaceInner(runDir, projectDir, memberName, mode, options)),
+  );
+}
+
+/**
+ * #581 + #11: verify a pre-existing branch-mode wsDir is a crash-orphaned
+ * isolated clone of the project — a git work tree rooted at wsDir whose
+ * origin points at canonicalProject AND whose git common dir is its own
+ * `.git` inside wsDir (never the project's common dir as a linked
+ * worktree would be, and never any other foreign common dir), never
+ * arbitrary user data or a share worktree. Probe faults fail closed as
+ * `io`; non-clone directories return false so the caller refuses.
+ */
+function isCrashOrphanBranchClone(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const inside = runGit(["-C", wsDir, "rev-parse", "--is-inside-work-tree"]);
+  if (inside.spawnErrorCode !== undefined || inside.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, inside);
+  }
+  if (!gitOk(inside) || gitFirstLine(inside) !== "true") return false;
+  const top = runGit(["-C", wsDir, "rev-parse", "--show-toplevel"]);
+  if (top.spawnErrorCode !== undefined || top.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, top);
+  }
+  if (!gitOk(top)) return false;
+  let canonicalTop: string;
+  try {
+    canonicalTop = canonicalIfExists(gitFirstLine(top));
+  } catch (error) {
+    if (error instanceof RunError) return false;
+    throw error;
+  }
+  if (canonicalTop !== wsDir) return false;
+  const origin = runGit(["-C", wsDir, "config", "--get", "remote.origin.url"]);
+  if (origin.spawnErrorCode !== undefined || origin.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, origin);
+  }
+  if (!gitOk(origin)) return false;
+  const originUrl = gitFirstLine(origin);
+  if (originUrl === "") return false;
+  if (originUrl !== canonicalProject) {
+    if (!isAbsolute(originUrl)) return false;
+    try {
+      if (canonicalIfExists(originUrl) !== canonicalProject) return false;
+    } catch (error) {
+      if (error instanceof RunError) return false;
+      throw error;
+    }
+  }
+  // #11: kind check — an isolated clone's common dir is its own `.git`
+  // inside wsDir, distinct from the canonical project's common dir. A
+  // linked (share) worktree shares the project's common dir and fails.
+  const wsCommonDir = gitCommonDirFor(wsDir);
+  const projectCommonDir = gitCommonDirFor(canonicalProject);
+  if (wsCommonDir === null || projectCommonDir === null) return false;
+  if (wsCommonDir === projectCommonDir) return false;
+  let ownGitDir: string;
+  try {
+    ownGitDir = canonicalIfExists(join(wsDir, ".git"));
+  } catch (error) {
+    if (error instanceof RunError) return false;
+    throw error;
+  }
+  return wsCommonDir === ownGitDir;
+}
+
+/**
+ * #11: verify a pre-existing share-mode wsDir is a genuine linked worktree
+ * of the canonical project before adopting it — a checkout on the member
+ * branch alone is not proof (a foreign repo or an isolated branch clone
+ * can sit on that branch). Requires an inside-work-tree probe, a
+ * top-level that canonicalizes exactly to wsDir (plain dirs inside the
+ * project also resolve the project common dir, so this check is
+ * essential), and a non-null git common dir equal to the canonical
+ * project's. Probe faults fail closed as `io`; verified non-matches
+ * return false so the caller refuses the dir untouched.
+ */
+function isProjectLinkedWorktree(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const inside = runGit(["-C", wsDir, "rev-parse", "--is-inside-work-tree"]);
+  if (inside.spawnErrorCode !== undefined || inside.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, inside);
+  }
+  if (!gitOk(inside) || gitFirstLine(inside) !== "true") return false;
+  const top = runGit(["-C", wsDir, "rev-parse", "--show-toplevel"]);
+  if (top.spawnErrorCode !== undefined || top.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, top);
+  }
+  if (!gitOk(top)) return false;
+  let canonicalTop: string;
+  try {
+    canonicalTop = canonicalIfExists(gitFirstLine(top));
+  } catch (error) {
+    if (error instanceof RunError) return false;
+    throw error;
+  }
+  if (canonicalTop !== wsDir) return false;
+  const wsCommonDir = gitCommonDirFor(wsDir);
+  const projectCommonDir = gitCommonDirFor(canonicalProject);
+  if (wsCommonDir === null || projectCommonDir === null) return false;
+  return wsCommonDir === projectCommonDir;
+}
+
+function createMemberWorkspaceInner(
   runDir: string,
   projectDir: string,
   memberName: string,
@@ -3848,25 +7169,136 @@ export function createMemberWorkspace(
   // attempt created may be deleted. For share, probe existence before the
   // `worktree add -b` so a failed add that nevertheless created the branch
   // cleans up, while a pre-existing branch is always preserved.
+  //
+  // Crash-orphan adoption (#324): a kill between the git work and the
+  // record persist (or a prior remove that preserved an unlanded branch)
+  // leaves wsDir/branch behind with no record. Retrying create must
+  // recover, not wedge forever on "branch already exists": when wsDir
+  // already is a checkout of our branch, adopt it in place; when only
+  // the branch survives, add the worktree on the EXISTING branch
+  // (createdBranch stays null so failure cleanup preserves the ref and
+  // its commits). An adopted workspace bases `baseHead` on the project
+  // HEAD surveyed now, so commitsAhead honestly counts the preserved
+  // commits as ahead instead of falsely reporting them landed.
   let createdBranch: string | null = null;
+  let adoptedExisting = false;
+  let seededFromParent = false;
   if (mode === "share") {
-    const branchExistedBefore = gitBranchExists(canonicalProject, branch);
-    const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
-    if (!gitOk(result)) {
-      cleanupPartialWorkspace(
-        canonicalProject,
-        wsDir,
-        wsRootParent,
-        member.name,
-        mode,
-        existedBefore,
-        branchExistedBefore ? null : branch,
-      );
-      return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+    const branchProbe = probeGitBranch(canonicalProject, branch);
+    if (branchProbe.state === "failed") {
+      return failGitIo(`cannot probe existing share branch for member ${member.name}`, branchProbe.result);
     }
-    createdBranch = branch;
+    const branchExistedBefore = branchProbe.state === "present";
+    if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+      // #11: a checkout on our branch is not enough — adopt only a genuine
+      // linked worktree of this project; any clone/foreign/plain dir is
+      // refused untouched (`invalid_input`) before adoption or removal.
+      if (!isProjectLinkedWorktree(canonicalProject, wsDir, member.name)) {
+        return fail(
+          "invalid_input",
+          `workspace path already exists and is not a linked worktree of this project for member ${member.name}: ${boundedEcho(wsDir)}`,
+        );
+      }
+      adoptedExisting = true;
+    } else if (branchExistedBefore && !existedBefore) {
+      const result = runGit(["-C", canonicalProject, "worktree", "add", wsDir, branch]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
+        return failGitIo(`cannot adopt share branch for member ${member.name}`, result);
+      }
+      adoptedExisting = true;
+    } else {
+      // #526: agy parity — a fresh share worktree starts from the project's
+      // current files including uncommitted/staged/untracked WIP. Snapshot
+      // the working tree through a temp index OUTSIDE the project so the
+      // project's own index is untouched, then seed the new worktree after
+      // `worktree add` (bare sources have no work tree to snapshot).
+      let seedTree: string | null = null;
+      if (!isBareRepository(canonicalProject, `cannot survey project repository type before creating workspace for member ${member.name}`)) {
+        let seedTempDir: string | null = null;
+        try {
+          seedTempDir = mkdtempSync(join(tmpdir(), "teamwork-seed-"));
+          const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") };
+          const addResult = runGit(["-C", canonicalProject, "add", "-A"], undefined, seedEnv);
+          if (!gitOk(addResult)) {
+            return failGitIo(`cannot snapshot project working tree for member ${member.name}`, addResult);
+          }
+          const treeResult = runGit(["-C", canonicalProject, "write-tree"], undefined, seedEnv);
+          if (!gitOk(treeResult)) {
+            return failGitIo(`cannot snapshot project working tree for member ${member.name}`, treeResult);
+          }
+          const tree = gitFirstLine(treeResult).toLowerCase();
+          if (!GIT_SHA_PATTERN.test(tree)) {
+            return fail(
+              "io",
+              `cannot snapshot project working tree for member ${member.name}: invalid tree sha: ${boundedEcho(gitFirstLine(treeResult))}`,
+            );
+          }
+          seedTree = tree;
+        } finally {
+          if (seedTempDir !== null) rmSync(seedTempDir, { recursive: true, force: true });
+        }
+      }
+      const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+      if (!gitOk(result)) {
+        cleanupPartialWorkspace(
+          canonicalProject,
+          wsDir,
+          wsRootParent,
+          member.name,
+          mode,
+          existedBefore,
+          branchExistedBefore ? null : branch,
+        );
+        return failGitIo(`cannot create share workspace for member ${member.name}`, result);
+      }
+      createdBranch = branch;
+      if (seedTree !== null) {
+        const readResult = runGit(["-C", wsDir, "read-tree", "-u", "--reset", seedTree]);
+        if (!gitOk(readResult)) {
+          cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+          return failGitIo(`cannot seed share workspace for member ${member.name}`, readResult);
+        }
+        const resetResult = runGit(["-C", wsDir, "reset", "-q"]);
+        if (!gitOk(resetResult)) {
+          cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+          return failGitIo(`cannot seed share workspace for member ${member.name}`, resetResult);
+        }
+        seededFromParent = true;
+      }
+    }
+  } else if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+    // Branch-mode crash orphan: clone+checkout landed, record did not.
+    // #11: adopt only a verified isolated clone of this project; a
+    // share-style worktree or foreign repo on the same branch is refused
+    // untouched before any checkout or removal.
+    if (!isCrashOrphanBranchClone(canonicalProject, wsDir, member.name)) {
+      return fail(
+        "invalid_input",
+        `workspace path already exists and is not a crash-orphaned clone for member ${member.name}: ${boundedEcho(wsDir)}`,
+      );
+    }
+    adoptedExisting = true;
+  } else if (existedBefore) {
+    // #581: branch-mode crash orphan killed after clone landed on the
+    // default/another branch but before `checkout -b` / record persist.
+    // Adopt only a verified clone of this project; arbitrary user data
+    // fails closed untouched.
+    if (!isCrashOrphanBranchClone(canonicalProject, wsDir, member.name)) {
+      return fail(
+        "invalid_input",
+        `workspace path already exists and is not a crash-orphaned clone for member ${member.name}: ${boundedEcho(wsDir)}`,
+      );
+    }
+    const adoptResult = runGit(["-C", wsDir, "checkout", "-b", branch]);
+    if (!gitOk(adoptResult)) {
+      return failGitIo(`cannot adopt orphaned branch workspace for member ${member.name}`, adoptResult);
+    }
+    adoptedExisting = true;
   } else {
-    const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
+    // #527: full isolated local clone (no alternates, no hardlinks) so the
+    // workspace object store survives source reset/reflog-expire/gc.
+    const cloneResult = runGit(["clone", "--no-local", "--no-hardlinks", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
       cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
       return failGitIo(`cannot clone branch workspace for member ${member.name}`, cloneResult);
@@ -3881,8 +7313,18 @@ export function createMemberWorkspace(
   }
 
   let baseHead: string;
+  let initialCommitsAhead = 0;
+  let initialDirty = false;
   try {
-    baseHead = gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    baseHead = adoptedExisting
+      ? gitHeadSha(canonicalProject, `cannot read project HEAD to adopt orphaned workspace for member ${member.name}`)
+      : gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
+    if (adoptedExisting) {
+      initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
+      initialDirty = porcelainDirty(wsDir, `cannot survey adopted workspace status for member ${member.name}`);
+    } else if (seededFromParent) {
+      initialDirty = porcelainDirty(wsDir, `cannot survey seeded workspace status for member ${member.name}`);
+    }
   } catch (error) {
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
     throw error;
@@ -3901,7 +7343,8 @@ export function createMemberWorkspace(
           branch,
           baseHead,
           dirtyAtAdd,
-          commitsAhead: 0,
+          dirty: initialDirty,
+          commitsAhead: initialCommitsAhead,
           landed: false,
           rootDir: canonicalProject,
         },
@@ -3910,6 +7353,10 @@ export function createMemberWorkspace(
     );
     return { ...updated.workspace };
   } catch (error) {
+    // #7: a post-publication failure (e.g. post-rename directory fsync)
+    // means members.json already references this workspace checkout/branch
+    // — never clean up published state; propagate the durability error.
+    if (error instanceof RunError && error.published) throw error;
     // The workspace exists on disk but must not half-register: clean it up
     // best-effort and propagate the persistence failure unchanged.
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
@@ -3918,12 +7365,15 @@ export function createMemberWorkspace(
 }
 
 /**
- * Refresh a share/branch workspace's `commitsAhead` (§3.2):
- * `git rev-list --count <baseHead>..HEAD` inside the workspace (an absent
- * `baseHead` refreshes to 0; a recorded-but-unreachable baseHead fails
- * `io`). Persists via `updateMember` and returns the workspace record.
- * `inherit` returns the record unchanged. The stored path is shape-checked
- * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
+ * Refresh a share/branch workspace's `commitsAhead`, `dirty`, and
+ * `landed` (§3.2): `git rev-list --count <baseHead>..HEAD` plus a
+ * porcelain survey inside the workspace (an absent `baseHead` refreshes
+ * the count to 0; a recorded-but-unreachable baseHead fails `io`). A
+ * clean workspace whose HEAD is already an ancestor of the project HEAD
+ * auto-sets `landed` (#524). Persists via `updateMember` and returns the
+ * workspace record. `inherit` returns the record unchanged. The stored path
+ * is shape-checked against the exact `.teamwork-workspaces/<runId>/<member>`
+ * root first.
  */
 export function refreshMemberWorkspace(
   runDir: string,
@@ -3932,8 +7382,29 @@ export function refreshMemberWorkspace(
 ): MemberWorkspace {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
+  return withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => refreshMemberWorkspaceInner(runDir, memberName, options)),
+  );
+}
+
+function refreshMemberWorkspaceInner(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return { ...member.workspace };
-  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir));
+  // #533: a pathless share/branch record is legitimate before workspace
+  // creation (e.g. CLI `add --workspace share|branch`). There is no
+  // workspace to survey/refresh: treat it as a no-op like inherit. This
+  // also keeps landMemberWorkspace at {landed:true, commitsAhead:0} so
+  // CLI non-force kill agrees with the plugin pathless kill behavior.
+  if (member.workspace.path === undefined) return { ...member.workspace };
+  const handle = loadRun(dir, options);
+  const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+  const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
+  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
   let commitsAhead = 0;
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
@@ -3952,21 +7423,51 @@ export function refreshMemberWorkspace(
     }
     commitsAhead = Number(text);
   }
+  // Uncommitted work is member work too (#332): survey porcelain state
+  // alongside the commit count so land/kill guards can refuse to
+  // destroy dirty trees. Fails closed (io) like the rev-list leg.
+  const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
+  // #524/#525: a clean workspace whose HEAD commit is already contained in
+  // the project HEAD (e.g. its branch was merged) counts as landed without
+  // an explicit mark. An explicit landed:true is revalidated against the
+  // persisted landedHead tip marker: marker missing (legacy) or mismatch
+  // (new unmerged commits after marking) reopens landed=false, after which
+  // the ancestry check above may still auto-land clean contained work.
+  let landed = false;
+  if (member.workspace.landed === true && member.workspace.landedHead !== undefined) {
+    const headSha = gitHeadSha(
+      wsDir,
+      `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
+    );
+    landed = headSha === member.workspace.landedHead.toLowerCase();
+  }
+  if (!dirty && !landed && commitsAhead > 0) {
+    landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
+  }
+  // #552: killed members refuse registry patches (updateMember), but a
+  // leftover workspace still needs an accurate land-guard refresh before a
+  // non-force kill may remove it — return the fresh survey read-only.
+  if (member.state === "killed") {
+    return { ...member.workspace, commitsAhead, dirty, landed };
+  }
   const updated = updateMember(
     dir,
     member.name,
-    { workspace: { ...member.workspace, commitsAhead } },
+    { workspace: { ...member.workspace, commitsAhead, dirty, landed } },
     options,
   );
   return { ...updated.workspace };
 }
 
 /**
- * Land check (§3.2): refreshes `commitsAhead`, then
- * `landed := (workspace.landed === true) || commitsAhead === 0`. Persists
- * only the refreshed `commitsAhead` (never the landed flag — explicit
- * landing is {@link markWorkspaceLanded}, asserted by the coordinator
- * after cherry-pick/merge back).
+ * Land check (§3.2): refreshes `commitsAhead`, `dirty`, and `landed`, then
+ * `landed := !dirty && ((workspace.landed === true) || commitsAhead === 0)`.
+ * `refreshMemberWorkspace` auto-sets `landed` when a clean workspace HEAD
+ * is already contained in project HEAD (#524) and persists it alongside
+ * the counters; explicit landing after cherry-pick/unmerged commits is
+ * {@link markWorkspaceLanded} (CLI `land`). Dirty work vetoes landed even
+ * when the coordinator previously marked it: uncommitted edits are not
+ * captured by any cherry-pick/merge of commits (#332).
  */
 export function landMemberWorkspace(
   runDir: string,
@@ -3975,12 +7476,15 @@ export function landMemberWorkspace(
 ): { landed: boolean; commitsAhead: number } {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
   const commitsAhead = refreshed.commitsAhead ?? 0;
-  return { landed: refreshed.landed === true || commitsAhead === 0, commitsAhead };
+  const dirty = refreshed.dirty === true;
+  return { landed: !dirty && (refreshed.landed === true || commitsAhead === 0), commitsAhead };
 }
 
 /**
- * Mark a workspace landed (coordinator asserts this after cherry-pick /
- * merge back) and refresh `commitsAhead`. Returns the workspace record.
+ * Mark a workspace landed and refresh `commitsAhead`/`dirty` (#524; CLI
+ * `land` surface). Needed after cherry-pick or for an unmerged branch whose
+ * commits are not ancestors of project HEAD; merged branches are already
+ * auto-landed by refresh. Returns the workspace record.
  */
 export function markWorkspaceLanded(
   runDir: string,
@@ -3988,10 +7492,27 @@ export function markWorkspaceLanded(
   options?: WorkspaceOptions,
 ): MemberWorkspace {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
+  // #525: bind landed:true to the workspace HEAD sha at marking time so a
+  // later unmerged commit reopens the land guard on refresh/remove. Inherit
+  // and pathless records have no workspace branch to pin; mark them without
+  // a marker (refresh returns them unchanged).
+  let landedHead: string | undefined;
+  if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
+    landedHead = gitHeadSha(
+      refreshed.path,
+      `cannot read workspace HEAD to mark landed for member ${memberName}`,
+    );
+  }
+  const workspacePatch: MemberWorkspace = { ...refreshed, landed: true };
+  if (landedHead !== undefined) {
+    workspacePatch.landedHead = landedHead;
+  } else {
+    delete workspacePatch.landedHead;
+  }
   const updated = updateMember(
     runDir,
     memberName,
-    { workspace: { ...refreshed, landed: true } },
+    { workspace: workspacePatch },
     options,
   );
   return { ...updated.workspace };
@@ -4011,6 +7532,17 @@ export function markWorkspaceLanded(
  * {@link replaceMemberWorkspace}) AFTER removal is verified (directory
  * absent via lstat); on failure the path is retained and a coded `io`
  * error propagates so cleanup can be retried.
+ *
+ * Share-branch lifecycle (#324): after a verified share removal the
+ * `teamwork/<runId>/<member>` branch is deleted only when safe (tip ==
+ * baseHead, marked landed, or already an ancestor of project HEAD —
+ * see {@link shareBranchSafeToDelete}); an unlanded branch is preserved
+ * so its commits survive, and a later create adopts it. A pathless
+ * record (crash between git work and persist, or post-remove state)
+ * recovers instead of wedging on "has no workspace path": an orphan at
+ * the expected path is removed with the same verified legs, and the
+ * branch rule above applies; only a record with neither path, orphan
+ * dir, nor branch fails `invalid_member`.
  */
 export function removeMemberWorkspace(
   runDir: string,
@@ -4019,29 +7551,77 @@ export function removeMemberWorkspace(
 ): void {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
+  withMemberWorkspaceLock(dir, member.name, () =>
+    withGitDeadline(() => removeMemberWorkspaceInner(runDir, memberName, options)),
+  );
+}
+
+function removeMemberWorkspaceInner(
+  runDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const member = getMember(dir, memberName, options);
   if (member.workspace.mode === "inherit") return;
   const stored = member.workspace.path;
-  if (stored === undefined) {
-    failInvalidMember(`member ${member.name} has no workspace path to remove`);
-  }
-  if (!isAbsolute(stored)) {
-    failInvalidMember(`member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`);
-  }
   const runId = runIdFromRunDir(dir);
   const handle = loadRun(dir, options);
-  // Owning checkout: the persisted rootDir when present (creation may have
-  // run under a linked checkout of the same repo), else the run.json root.
-  const canonicalProject =
-    member.workspace.rootDir !== undefined
-      ? canonicalProjectDir(member.workspace.rootDir)
-      : canonicalProjectDir(handle.projectDir);
+  // #534: owning checkout must be the run's canonical project root or a
+  // checkout/worktree of the same repository (validated against the trusted
+  // run project's `git worktree list`, never by running git in the
+  // untrusted persisted rootDir). A tampered/foreign rootDir fails
+  // invalid_member before any git op or deletion.
+  const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+  const canonicalProject = validatedWorkspaceRoot(member, canonicalRunProject);
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
-  const canonicalStored = canonicalIfExists(stored);
-  if (dirname(canonicalStored) !== wsRootParent || basename(canonicalStored) !== member.name) {
-    failInvalidMember(
-      `member ${member.name} workspace path escapes its .teamwork-workspaces root: ${boundedEcho(stored)}`,
-    );
+  if (stored === undefined) {
+    // Pathless recovery (#324): crash-orphaned dir/branch at the exact
+    // expected path, or a preserved unlanded branch from a prior remove.
+    // Recover with the same verified legs instead of wedging forever.
+    const expectedWs = join(wsRootParent, member.name);
+    const branch = `teamwork/${runId}/${member.name}`;
+    const wsExists = pathExistsLstat(expectedWs);
+    let branchExists = false;
+    if (member.workspace.mode === "share") {
+      const branchProbe = probeGitBranch(canonicalProject, branch);
+      if (branchProbe.state === "failed") {
+        return failGitIo(`cannot probe preserved share branch for member ${member.name}`, branchProbe.result);
+      }
+      branchExists = branchProbe.state === "present";
+    }
+    if (!wsExists && !branchExists) {
+      failInvalidMember(`member ${member.name} has no workspace path to remove`);
+    }
+    assertNoSymlinkComponents(canonicalProject, expectedWs);
+    if (wsExists) {
+      if (member.workspace.mode === "share") {
+        runGit(["-C", canonicalProject, "worktree", "remove", "--force", expectedWs]);
+        removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        runGit(["-C", canonicalProject, "worktree", "prune"]);
+        if (pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`);
+        }
+      } else {
+        const containedRemoved = removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
+        if (!containedRemoved || pathExistsLstat(expectedWs)) {
+          fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
+        }
+      }
+    }
+    if (member.workspace.mode === "share") {
+      deleteShareBranchIfSafe(
+        canonicalProject,
+        branch,
+        member.workspace.landed,
+        member.workspace.landedHead,
+        member.workspace.baseHead,
+      );
+    }
+    replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
+    return;
   }
+  const canonicalStored = storedWorkspacePath(member, runId, canonicalProject);
   assertNoSymlinkComponents(canonicalProject, canonicalStored);
   // Verified removal: the stored path is cleared ONLY after the directory
   // is confirmed absent and the removal legs succeeded. On failure the
@@ -4061,6 +7641,19 @@ export function removeMemberWorkspace(
     }
     if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
       failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
+    }
+    // Branch lifecycle (#324): the worktree is gone and verified; delete
+    // the branch only when it cannot hold the sole copy of member work.
+    // Only the exact derived branch name is ever deleted.
+    const derivedBranch = `teamwork/${runId}/${member.name}`;
+    if (member.workspace.branch === derivedBranch) {
+      deleteShareBranchIfSafe(
+        canonicalProject,
+        derivedBranch,
+        member.workspace.landed,
+        member.workspace.landedHead,
+        member.workspace.baseHead,
+      );
     }
   } else {
     const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
@@ -4086,7 +7679,6 @@ export interface ViewPhase {
   label: string;
   index: number;
   total: number;
-  [key: string]: unknown;
 }
 
 export interface ViewThread {
@@ -4108,8 +7700,9 @@ export interface ViewArtifact {
   goal: string;
   running_summary: string;
   threads: ViewThread[];
-  reel: { frames: unknown[]; [key: string]: unknown };
-  [key: string]: unknown;
+  reel?: { frames: Array<string | Record<string, unknown>> };
+  feedback_ack?: { through_seq: number; text: string };
+  now?: Record<string, string>;
 }
 
 /** Alias matching the §8 artifact name. */
@@ -4118,7 +7711,6 @@ export type View = ViewArtifact;
 export interface PlanGoal {
   title: string;
   line: string;
-  [key: string]: unknown;
 }
 
 export type PlanThreadTasks = string | string[] | Record<string, string>;
@@ -4128,14 +7720,12 @@ export interface PlanThread {
   title: string;
   goal: string;
   tasks: PlanThreadTasks;
-  [key: string]: unknown;
 }
 
 export interface Plan {
   goal: PlanGoal;
   tasks: Record<string, string>;
   threads: PlanThread[];
-  [key: string]: unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -4149,6 +7739,36 @@ function hasKey(record: Record<string, unknown>, key: string): boolean {
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
   for (const key of keys) {
     if (!hasKey(record, key)) fail(code, `${what} is missing required key "${key}"`);
+  }
+}
+
+/**
+ * Closed-shape gate (#421): the §8-enumerated objects (view top/phase/reel,
+ * plan top/goal/thread) must carry EXACTLY their enumerated keys — unknown
+ * keys fail closed instead of persisting verbatim. Free-form descriptive
+ * interiors with no §8 enumeration (view list items, view threads, reel
+ * frame objects) stay open but type-checked by their validators.
+ */
+function requireExactKeys(
+  code: RunErrorCode,
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  what: string,
+): void {
+  requireClosedKeys(code, record, keys, [], what);
+}
+
+function requireClosedKeys(
+  code: RunErrorCode,
+  record: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+  what: string,
+): void {
+  requireKeys(code, record, required, what);
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(record).sort(compareCodeUnits)) {
+    if (!allowed.has(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
   }
 }
 
@@ -4230,7 +7850,7 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
       }
     }
   } catch (error) {
-    if (error instanceof RunError) throw error;
+    if (isRunError(error)) throw error;
     fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
 }
@@ -4241,7 +7861,9 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
  * non-object, BigInt, circular, and getter-throwing inputs fail closed with
  * the artifact's RunError code instead of a raw TypeError. `exclusiveMax`
  * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
- * inclusive {@link MAX_PLAN_BYTES} maximum.
+ * inclusive {@link MAX_PLAN_BYTES} maximum. `pretty` measures the WRITTEN
+ * (2-space + trailing newline) serialization so validator acceptance
+ * predicts write acceptance (#423).
  */
 function serializeJsonWithinLimit(
   value: unknown,
@@ -4249,11 +7871,12 @@ function serializeJsonWithinLimit(
   what: string,
   maxBytes: number,
   exclusiveMax: boolean,
+  pretty = false,
 ): void {
   assertJsonValue(value, code, what);
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    serialized = pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
   } catch (error) {
     fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
@@ -4263,14 +7886,16 @@ function serializeJsonWithinLimit(
     fail(
       code,
       exclusiveMax
-        ? `${what} must be <64KB (serialized ${bytes} bytes)`
+        ? `${what} must be <64KB (written ${bytes} bytes)`
         : `${what} must be at most ${maxBytes} bytes (serialized ${bytes} bytes)`,
     );
   }
 }
 
 function serializeViewWithinLimit(view: unknown): void {
-  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true);
+  // #423: the view cap measures the written pretty form (same bytes
+  // writeView re-checks), so validateView acceptance is writable.
+  serializeJsonWithinLimit(view, "invalid_view", "view", VIEW_MAX_BYTES, true, true);
 }
 
 /** Pretty-write serialization for a validated artifact; never leaks a raw throw (#162). */
@@ -4280,6 +7905,34 @@ function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: str
   } catch (error) {
     return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
+}
+
+/** Code-unit (UTF-16) key order: deterministic across hosts/locales (no localeCompare). */
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * #582: canonical JSON serialization for semantic compare-and-swap:
+ * object keys are recursively sorted, arrays keep their order. Validated
+ * artifact values are strict JSON (see assertJsonValue), so every value
+ * has a loss-free JSON representation.
+ */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (isRecord(value)) {
+    const keys = Object.keys(value).sort(compareCodeUnits);
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    return fail("invalid_plan", "plan is not JSON-serializable");
+  }
+  return serialized;
 }
 
 function validateViewVersion(view: Record<string, unknown>): void {
@@ -4299,7 +7952,7 @@ function validateViewScalars(view: Record<string, unknown>): void {
     fail("invalid_view", "view.as_of_seq must be a non-negative integer");
   }
   requireString("invalid_view", view["updated_at"], "view.updated_at", true);
-  requireString("invalid_view", view["headline"], "view.headline");
+  requireString("invalid_view", view["headline"], "view.headline", true);
   requireString("invalid_view", view["goal"], "view.goal");
   requireString("invalid_view", view["running_summary"], "view.running_summary");
 }
@@ -4307,8 +7960,8 @@ function validateViewScalars(view: Record<string, unknown>): void {
 function validateViewPhase(view: Record<string, unknown>): void {
   const phase = view["phase"];
   if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
-  requireKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
-  requireString("invalid_view", phase["label"], "view.phase.label");
+  requireExactKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
+  requireString("invalid_view", phase["label"], "view.phase.label", true);
   const phaseIndex = phase["index"];
   const phaseTotal = phase["total"];
   if (typeof phaseIndex !== "number" || !Number.isInteger(phaseIndex) || phaseIndex < 0) {
@@ -4365,8 +8018,14 @@ function validateViewThreads(view: Record<string, unknown>): void {
  * in the view (phase, reel frames, nested extras — not only list/thread
  * items) must match `^[a-z0-9-]{1,40}$`. Runs after the strict JSON gate, so
  * the document is acyclic; the walk is iterative regardless.
+ *
+ * Uniqueness (#422, residual of #164): ids key downstream state in ONE
+ * namespace across attention/workstreams/milestones/risks/threads/reel
+ * frames, so any duplicate `id` anywhere in the view fails closed instead
+ * of shadowing another entry (threads were already checked above).
  */
 function validateViewAllIds(view: Record<string, unknown>): void {
+  const seenIds = new Set<string>();
   const stack: unknown[] = [view];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -4375,31 +8034,72 @@ function validateViewAllIds(view: Record<string, unknown>): void {
       continue;
     }
     if (!isRecord(current)) continue;
-    if (hasKey(current, "id")) requireId("invalid_view", current["id"], "view id");
+    if (hasKey(current, "id")) {
+      const id = requireId("invalid_view", current["id"], "view id");
+      if (seenIds.has(id)) fail("invalid_view", `view contains duplicate id "${id}"`);
+      seenIds.add(id);
+    }
     for (const entryValue of Object.values(current)) stack.push(entryValue);
   }
 }
 
+function validateViewFeedbackAck(view: Record<string, unknown>): void {
+  if (!hasKey(view, "feedback_ack")) return;
+  const ack = view["feedback_ack"];
+  if (!isRecord(ack)) fail("invalid_view", "view.feedback_ack must be an object");
+  requireExactKeys("invalid_view", ack, ["through_seq", "text"], "view.feedback_ack");
+  const throughSeq = ack["through_seq"];
+  if (typeof throughSeq !== "number" || !Number.isInteger(throughSeq) || throughSeq < 0) {
+    fail("invalid_view", "view.feedback_ack.through_seq must be a non-negative integer");
+  }
+  requireString("invalid_view", ack["text"], "view.feedback_ack.text", true);
+}
+
+function validateViewNow(view: Record<string, unknown>): void {
+  if (!hasKey(view, "now")) return;
+  const now = view["now"];
+  if (!isRecord(now)) fail("invalid_view", "view.now must be an object");
+  const memberNames = Object.keys(now);
+  if (memberNames.length === 0) fail("invalid_view", "view.now must contain at least one member entry");
+  for (const memberName of memberNames) {
+    if (!MEMBER_PATTERN.test(memberName)) {
+      fail("invalid_view", `view.now has invalid member key ${boundedEcho(memberName)}`);
+    }
+    requireString("invalid_view", now[memberName], `view.now[${boundedEcho(memberName)}]`, true);
+  }
+}
+
 function validateViewReel(view: Record<string, unknown>): void {
+  if (!hasKey(view, "reel")) return;
   const reel = view["reel"];
   if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
-  requireKeys("invalid_view", reel, ["frames"], "view.reel");
+  requireExactKeys("invalid_view", reel, ["frames"], "view.reel");
   const frames = reel["frames"];
   if (!Array.isArray(frames) || frames.length < 2 || frames.length > 24) {
     fail("invalid_view", "view.reel.frames must contain 2-24 entries");
   }
+  // #421: frames are descriptive entries — strings or objects (both are
+  // shipped fixture styles). Scalars/null/arrays are not frames.
+  for (const frame of frames) {
+    if (typeof frame !== "string" && !isRecord(frame)) {
+      fail("invalid_view", "view.reel.frames entries must be strings or objects");
+    }
+  }
 }
 
 /**
- * Validate a §8 narrator view: required keys, types, `threads[1-6]`,
- * `reel.frames[2-24]`, enums (`state`/`kind`/`severity`) wherever present on
- * nested items, the §8 id regex wherever an `id` appears, and <64KB serialized.
+ * Validate a §8 narrator view: closed top level (12 required keys plus the
+ * optional host SKILL fields `reel`, `feedback_ack`, `now`; #421/#516),
+ * closed phase (and reel when present), types, `threads[1-6]`,
+ * `reel.frames[2-24]` (string/object entries), enums (`state`/`kind`/
+ * `severity`) wherever present on nested items, the §8 id regex + global
+ * uniqueness wherever an `id` appears (#422), and <64KB written serialized.
  * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
  */
 export function validateView(view: unknown): ViewArtifact {
   serializeViewWithinLimit(view);
   if (!isRecord(view)) fail("invalid_view", "view must be an object");
-  requireKeys(
+  requireClosedKeys(
     "invalid_view",
     view,
     [
@@ -4415,20 +8115,57 @@ export function validateView(view: unknown): ViewArtifact {
       "goal",
       "running_summary",
       "threads",
-      "reel",
     ],
+    ["reel", "feedback_ack", "now"],
     "view",
   );
   validateViewScalars(view);
   validateViewPhase(view);
   validateViewLists(view);
   validateViewThreads(view);
+  validateViewFeedbackAck(view);
+  validateViewNow(view);
   validateViewReel(view);
   validateViewAllIds(view);
-  return view as ViewArtifact;
+  return view as unknown as ViewArtifact;
 }
 
-/** Validate then atomically write `view.json` into a contained run dir. */
+/**
+ * Stored `as_of_seq` for the monotonicity gate in {@link writeView}
+ * (#305): `undefined` when no view exists yet. A present-but-corrupt
+ * stored view fails closed (`invalid_view`) — the gate cannot prove the
+ * incoming seq is not a regression, so it must never silently
+ * overwrite corruption.
+ */
+function readStoredViewSeq(viewPath: string): number | undefined {
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+  try {
+    return validateView(raw).as_of_seq;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt; refusing to overwrite it`);
+  }
+}
+
+/**
+ * Validate then atomically write `view.json` into a contained run dir,
+ * under the board lock (#305). Monotonicity: the incoming `as_of_seq`
+ * must be >= the stored view's `as_of_seq` (equal rewrites of the same
+ * snapshot are allowed); a stale writer finishing late fails
+ * `invalid_view` instead of regressing the published view. A corrupt
+ * stored view fails closed rather than being overwritten.
+ */
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateView(view);
@@ -4437,13 +8174,66 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   if (writtenBytes >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "view.json"), content);
-  return validated;
+  // #575: same published-run gate as board appends/reads — refuse corrupt
+  // or unpublished orphan dirs before taking the board lock or writing.
+  loadRun(dir, options);
+  const viewPath = join(dir, "view.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    const storedSeq = readStoredViewSeq(viewPath);
+    if (storedSeq !== undefined && validated.as_of_seq < storedSeq) {
+      fail(
+        "invalid_view",
+        `stale view: as_of_seq ${validated.as_of_seq} is behind stored as_of_seq ${storedSeq}; refusing to regress view.json`,
+      );
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(viewPath, content);
+    return validated;
+  });
+}
+
+/**
+ * Load and validate the stored `view.json` (#448): absent (never written
+ * by the narrator yet) returns `undefined`; present-but-corrupt fails
+ * `invalid_view`. Unlike `members.json`/`board.jsonl` — create-time
+ * artifacts whose absence is `not_found` damage (#434/#448) —
+ * `view.json` is written on demand, so absence is legitimate; a
+ * present artifact must never read as healthy-empty.
+ */
+export function loadView(runDir: string, options?: StoreOptions): ViewArtifact | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const viewPath = join(dir, "view.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(viewPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_view", `stored view.json at ${viewPath} is corrupt`);
+  }
+  return validateView(raw);
 }
 
 function wordCount(text: string): number {
   const trimmed = text.trim();
   return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
+}
+
+/**
+ * Plan task keys are member names by contract (§8 `tasks{member:task}`):
+ * the same MEMBER_PATTERN rule enforced for every other new member name
+ * (#419) — traversal-like, control-char, oversized, or otherwise
+ * non-conforming keys fail closed instead of persisting verbatim.
+ */
+function requirePlanTaskMemberKey(member: string, what: string): void {
+  if (!MEMBER_PATTERN.test(member)) {
+    fail("invalid_plan", `${what} key is not a valid member name: ${boundedEcho(member)}`);
+  }
 }
 
 function validatePlanThreadTasks(value: unknown, what: string): void {
@@ -4462,16 +8252,14 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
   }
   if (isRecord(value)) {
     const entries = Object.entries(value);
-    if (
-      entries.length === 0 ||
-      entries.some(
-        ([member, task]) => member.trim() === "" || typeof task !== "string" || task.trim() === "",
-      )
-    ) {
-      fail(
-        "invalid_plan",
-        `${what} must be a non-empty member->task object with non-empty string values`,
-      );
+    if (entries.length === 0) {
+      fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+    }
+    for (const [member, task] of entries) {
+      requirePlanTaskMemberKey(member, what);
+      if (typeof task !== "string" || task.trim() === "") {
+        fail("invalid_plan", `${what} must be a non-empty member->task object with non-empty string values`);
+      }
     }
     return;
   }
@@ -4485,21 +8273,24 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
  * member->non-empty-string record, and `threads[1-6]` each
  * with a unique §8-valid `id`, non-empty `title`/`goal`, and non-vacuous
  * `tasks`; the whole document must be loss-free JSON within
- * {@link MAX_PLAN_BYTES}. Throws
+ * {@link MAX_PLAN_BYTES} when serialized in the WRITTEN pretty form
+ * (2-space indent + trailing newline, #423/#614). Throws
  * {@link RunError} `invalid_plan` fail-closed; returns the typed plan.
  */
 export function validatePlan(plan: unknown): Plan {
-  // #153/#162: strict JSON + size gate BEFORE any property reads, mirroring
-  // validateView — non-objects still fail as "plan must be an object" below,
-  // while BigInt/circular/getter-throwing and oversize inputs fail here with
-  // invalid_plan instead of a raw TypeError from the write path.
-  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
+  // #153/#162/#614: strict JSON + size gate BEFORE any property reads,
+  // mirroring validateView — non-objects still fail as "plan must be an
+  // object" below, while BigInt/circular/getter-throwing and oversize
+  // inputs fail here with invalid_plan instead of a raw TypeError from the
+  // write path. Measures the WRITTEN pretty form so validator acceptance
+  // predicts writePlan acceptance.
+  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false, true);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
-  requireKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
+  requireExactKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
   const goal = plan["goal"];
   if (!isRecord(goal)) fail("invalid_plan", "plan.goal must be an object");
-  requireKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
+  requireExactKeys("invalid_plan", goal, ["title", "line"], "plan.goal");
   const title = requireString("invalid_plan", goal["title"], "plan.goal.title", true);
   const titleWords = wordCount(title);
   if (titleWords < 4 || titleWords > 8) {
@@ -4517,7 +8308,8 @@ export function validatePlan(plan: unknown): Plan {
     fail("invalid_plan", "plan.tasks must be a non-empty member->task object");
   }
   for (const [member, task] of taskEntries) {
-    if (member.trim() === "" || typeof task !== "string" || task.trim() === "") {
+    requirePlanTaskMemberKey(member, "plan.tasks");
+    if (typeof task !== "string" || task.trim() === "") {
       fail(
         "invalid_plan",
         `plan.tasks["${boundedEcho(member)}"] must be a non-empty string`,
@@ -4532,7 +8324,7 @@ export function validatePlan(plan: unknown): Plan {
   const seenThreadIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_plan", "plan.threads items must be objects");
-    requireKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
+    requireExactKeys("invalid_plan", thread, ["id", "title", "goal", "tasks"], "plan thread");
     const threadId = requireId("invalid_plan", thread["id"], "plan thread id");
     // #164: thread ids key downstream state, so they must be unique.
     if (seenThreadIds.has(threadId)) {
@@ -4544,11 +8336,30 @@ export function validatePlan(plan: unknown): Plan {
     validatePlanThreadTasks(thread["tasks"], "plan thread tasks");
   }
 
-  return plan as Plan;
+  return plan as unknown as Plan;
 }
 
-/** Validate then atomically write `plan.json` into a contained run dir. */
-export function writePlan(runDir: string, plan: unknown, options?: StoreOptions): Plan {
+/** Options for {@link writePlan}: store options plus an optional compare-and-swap expectation (#305). */
+export interface WritePlanOptions extends StoreOptions {
+  /**
+   * When given, the write proceeds only if the stored plan is exactly
+   * this plan (compared as canonical validated serializations): a
+   * writer holding a stale base fails `invalid_plan` loudly instead of
+   * silently overwriting a newer plan. Absent stored plan also refuses.
+   * When omitted, writes serialize under the board lock as
+   * last-writer-wins (plans carry no version/monotonic field).
+   */
+  expectedPlan?: unknown;
+}
+
+/**
+ * Validate then atomically write `plan.json` into a contained run dir,
+ * under the board lock (#305) so concurrent writers serialize instead
+ * of racing the rename. With `options.expectedPlan`, the write is a
+ * compare-and-swap against the stored plan and stale writers fail
+ * `invalid_plan`; without it, the locked write is last-writer-wins.
+ */
+export function writePlan(runDir: string, plan: unknown, options?: WritePlanOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validatePlan(plan);
   const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
@@ -4556,8 +8367,69 @@ export function writePlan(runDir: string, plan: unknown, options?: StoreOptions)
   if (writtenBytes > MAX_PLAN_BYTES) {
     fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
   }
-  writeTextAtomic(join(dir, "plan.json"), content);
-  return validated;
+  // #575: same published-run gate as board appends/reads — refuse corrupt
+  // or unpublished orphan dirs before taking the board lock or writing.
+  loadRun(dir, options);
+  const planPath = join(dir, "plan.json");
+  return withBoardLock(dir, (lock, lockPath) => {
+    if (options?.expectedPlan !== undefined) {
+      const expected = validatePlan(options.expectedPlan);
+      let storedRaw: unknown;
+      try {
+        const storedContent = readTextNoFollow(planPath);
+        try {
+          storedRaw = JSON.parse(storedContent) as unknown;
+        } catch {
+          return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+        }
+      } catch (error) {
+        if (error instanceof RunError && error.code === "not_found") {
+          return fail("invalid_plan", "plan CAS failed: no stored plan.json to compare against expectedPlan");
+        }
+        throw error;
+      }
+      let stored: Plan;
+      try {
+        stored = validatePlan(storedRaw);
+      } catch {
+        return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt; refusing CAS overwrite`);
+      }
+      if (canonicalJson(stored) !== canonicalJson(expected)) {
+        fail(
+          "invalid_plan",
+          "plan CAS mismatch: stored plan.json does not match expectedPlan; refusing to overwrite a newer plan",
+        );
+      }
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(planPath, content);
+    return validated;
+  });
+}
+
+/**
+ * Load and validate the stored `plan.json` (#448): absent (never written
+ * by the coordinator yet) returns `undefined`; present-but-corrupt
+ * fails `invalid_plan`. Absence is legitimate for this on-demand
+ * artifact; a present-but-corrupt plan must never read as healthy.
+ */
+export function loadPlan(runDir: string, options?: StoreOptions): Plan | undefined {
+  const dir = assertContainedRunDir(runDir, options);
+  const planPath = join(dir, "plan.json");
+  let content: string;
+  try {
+    content = readTextNoFollow(planPath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content) as unknown;
+  } catch {
+    return fail("invalid_plan", `stored plan.json at ${planPath} is corrupt`);
+  }
+  return validatePlan(raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -4612,7 +8484,17 @@ export interface StallContext {
   doneSeq: number | null;
 }
 
-export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle";
+export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle" | "hung";
+
+/**
+ * Default staleness bound for the `hung` cause (#344): a `working` member
+ * whose registry `updatedAt` is older than this relative to `options.now`
+ * no longer masks a stall. 10 minutes of zero receipt updates is far
+ * beyond a park slice (25s) or any board_wait call (≤55s); the monitor
+ * alert is advisory, so a rare false positive on a legitimately long
+ * silent turn costs one alert, while a hang previously masked forever.
+ */
+export const DETECT_STALL_WORKING_STALE_MS = 600_000;
 
 export interface StallReport {
   stalled: boolean;
@@ -4638,7 +8520,7 @@ function stallWakeOptions(member: MemberRecord): WakesMemberOptions {
   for (const channel of member.channels) {
     if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
   }
-  return { mentionsOnly: member.mentionsOnly, subscribedChannels };
+  return { mentionsOnly: member.mentionsOnly, subscribedChannels, allChannels: isAllChannelMember(member) };
 }
 
 /** Total `wakesMember` probe for the pure scan: a blank/unusual member name simply never wakes. */
@@ -4651,10 +8533,13 @@ function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
 }
 
 /**
- * Pure stall detection (§3.5/Q7, fixes #187/#212/#245): deterministic, no
- * I/O, no clock. `options.now` is accepted for signature symmetry with the
- * other core calls and is intentionally IGNORED — the report carries no
- * timestamp, so results are identical for any (or no) `now`.
+ * Pure stall detection (§3.5/Q7, fixes #187/#212/#245, #344): deterministic,
+ * no I/O. `options.now` (ISO string) is used ONLY for the `hung` cause: a
+ * `working` watcher with no receipt update for longer than
+ * `options.workingStaleMs` (default {@link DETECT_STALL_WORKING_STALE_MS})
+ * relative to `now` is treated as hung instead of masking the stall
+ * forever. Without a parseable `now`, behavior is exactly the pre-#344
+ * scan (any `working` watcher masks). The report carries no timestamp.
  *
  * Stall ⇔ watchers non-empty ∧ every watcher is `waiting|stopped|error` ∧
  * the job is not finished, where live = `state !== "killed"`, watchers =
@@ -4691,8 +8576,10 @@ function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
  * still counts as unanswered (board scan cannot see reads, only posts —
  * `lastReadSeq` is used only by the unaddressed lag check).
  */
-export function detectStall(input: StallContext, options?: { now?: string }): StallReport {
-  void options;
+export function detectStall(
+  input: StallContext,
+  options?: { now?: string; workingStaleMs?: number },
+): StallReport {
   const members = input.members ?? [];
   const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
   const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
@@ -4713,7 +8600,21 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
       summary: `not stalled: job finished at #${doneSeq}`,
     };
   }
-  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state));
+  // #344 hung-working: stale `working` receipts stop masking (see doc).
+  const nowMs = options?.now !== undefined ? Date.parse(options.now) : Number.NaN;
+  const staleMs =
+    options?.workingStaleMs !== undefined &&
+    Number.isFinite(options.workingStaleMs) &&
+    options.workingStaleMs >= 0
+      ? options.workingStaleMs
+      : DETECT_STALL_WORKING_STALE_MS;
+  const isHungWorking = (member: MemberRecord): boolean => {
+    if (member.state !== "working" || !Number.isFinite(nowMs)) return false;
+    const updatedMs = Date.parse(member.updatedAt);
+    return Number.isFinite(updatedMs) && nowMs - updatedMs > staleMs;
+  };
+  const hung = watchers.filter(isHungWorking);
+  const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state) && !isHungWorking(member));
   if (working !== undefined) {
     return {
       stalled: false,
@@ -4748,6 +8649,20 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
     sinceSeq: Math.min(...citeSeqs),
     summary,
   });
+
+  // 0. hung (#344): no fresh working watcher, but stale-working ones exist.
+  if (hung.length > 0) {
+    const waitingOn = hung.map((member) => member.name);
+    const cites = hung
+      .map((member) => member.lastPostSeq)
+      .filter((seq): seq is number => seq !== null);
+    return finish(
+      "hung",
+      waitingOn,
+      cites.length > 0 ? cites : [headSeq],
+      `stalled (hung): ${waitingOn.join(", ")} marked working with stale registry receipts (no fresh update)`,
+    );
+  }
 
   // 1. chain: mutual latest-post addressing between two watchers.
   for (let i = 0; i < watchers.length; i += 1) {
@@ -4845,8 +8760,8 @@ export function nextMonitorAlert(input: {
   return { alert: false, reason: "waiting-ticks" };
 }
 
-/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, e.g. `flash_lite`. */
-export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]*$/;
+/** Workflow tier name shape (Tier 3E-A, §3.5/R6): lowercase-led `[a-z0-9_-]`, max 32 chars (#620), e.g. `flash_lite`. */
+export const WORKFLOW_TIER_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 
 /**
  * Set or clear one operator-declared workflow tier in `run.json`
@@ -4891,4 +8806,94 @@ export function setWorkflowTier(
     return next;
   });
   return stored === null ? null : { ...stored };
+}
+
+/**
+ * Set (or clear, with null/empty) the persisted run title in `run.json`
+ * (#334 — agy's swarm title property, returned by status). The title is
+ * queryable state, unlike a `[title]` board post. Validation: a set
+ * title must be a non-empty, control-character-free string within the
+ * goal byte cap (#613: C0/DEL would forge line-oriented status output);
+ * clearing deletes the key. The read-modify-write runs under the board
+ * lock via {@link mutateRunRecord}; corrupt/missing runs propagate load
+ * errors.
+ */
+export function setRunTitle(runDir: string, title: string | null, options?: StoreOptions): string | null {
+  if (title !== null && (typeof title !== "string" || title.trim() === "")) {
+    fail("invalid_input", "run title must be a non-empty string (or null to clear)");
+  }
+  if (title !== null && hasControlChars(title)) {
+    fail("invalid_input", `run title must not contain control characters: ${boundedEcho(title)}`);
+  }
+  if (title !== null && byteLength(title) > MAX_GOAL_BYTES) {
+    fail("invalid_input", `run title must be at most ${MAX_GOAL_BYTES} bytes`);
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  loadRun(dir, options);
+  mutateRunRecord(dir, (record) => {
+    const next: RunRecord = { ...record };
+    if (title === null) delete next.title;
+    else next.title = title;
+    return next;
+  });
+  return title;
+}
+
+/**
+ * #8: keep a mismatched moved orphan dir out of the auto-swept `.orphan-`
+ * trash namespace after its restore rename failed. A sibling `.preserve`
+ * marker makes sweepOrphanTrashDir skip it; if the marker write fails
+ * before publication, rename the dir to a non-swept `.preserved-` sibling.
+ * Never deletes the dir and never swallows either failure.
+ */
+function preserveMismatchedOrphanDir(runDir: string, trashPath: string, restoreError: unknown): never {
+  const preserveMarker = `${trashPath}.preserve`;
+  let preservedPath = trashPath;
+  let preservationNote = "";
+  try {
+    writeBytesAtomic(preserveMarker, Buffer.from("preserved mismatched orphan reap trash\n", "utf8"));
+  } catch (markerError) {
+    if (markerError instanceof RunError && markerError.published) {
+      preservationNote = `; preserve marker published but sync failed: ${errorMessage(markerError)}`;
+    } else {
+      const renamedPath = `${runDir}.preserved-${process.pid}-${randomBytes(6).toString("hex")}`;
+      try {
+        renameSync(trashPath, renamedPath);
+        preservedPath = renamedPath;
+        preservationNote = `; marker write failed (${errorMessage(markerError)}), moved out of auto-sweep namespace`;
+      } catch (renameError) {
+        fail(
+          "io",
+          `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${trashPath} left untouched; marker write failed (${errorMessage(markerError)}); rename out of auto-sweep namespace failed (${errorMessage(renameError)}): ${errorMessage(restoreError)}`,
+        );
+      }
+    }
+  }
+  fail(
+    "io",
+    `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${preservedPath}${preservationNote}: ${errorMessage(restoreError)}`,
+  );
+}
+
+/** #8: check a trash dir's `.preserve` marker: skip, io corrupt entry, or absent (null). */
+function orphanTrashPreserveCheck(
+  trashPath: string,
+  baseRunId: string,
+): CorruptRun | "skip" | null {
+  const preserveMarker = `${trashPath}.preserve`;
+  try {
+    lstatSync(preserveMarker);
+    return "skip";
+  } catch (error) {
+    const code = errorCode(error);
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      return {
+        runDir: trashPath,
+        runId: baseRunId,
+        code: "io",
+        error: `cannot inspect orphan trash preserve marker ${preserveMarker}: ${errorMessage(error)}`,
+      };
+    }
+    return null;
+  }
 }

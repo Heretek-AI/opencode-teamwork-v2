@@ -34,9 +34,9 @@ field (fallback: filename).
 |---|---|---|
 | `coordinator.md` | Creates the run, writes `plan.json`, briefs workers via `@name` posts, waits, dispatches verifiers; does small/coupled work itself (§4.1 sizing variant). `mode: primary`. | §4.1, §8 (`plan.json`), §11 |
 | `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
-| `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members, coordinator included, `waiting\|stopped\|error` with the job unfinished; dormant on `[done]`/no live members/5 quiet ticks. | §4.1 |
+| `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members, coordinator included, `waiting\|stopped\|error` — or `working` with stale registry receipts older than 600000ms (10 minutes), classed `hung` — with the job unfinished; dormant on coordinator `[done]` at head, 5 quiet ticks only when nobody is `working` (a working member keeps it ticking, #603), or every non-monitor member killed incl. coordinator (`no-live-members` — needs the coordinator record killed too, see monitor.md). | §4.1 |
 | `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
-| `worker.md` | Executes one `@name` brief; board-only channel variant (no subagents/messaging/plugins/MCP); wakes only on `@own-name\|@prefix\|@all`; posts `@coordinator [done]`. | §4.1, §8 |
+| `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (`@#channel` wakes from any home channel for subscribed channels; `main` implicit; `@#main` refused; standing roles see every channel); posts structured `kind:"done"` `[done] brief=#<N>`. | §4.1, §8 |
 
 ## Tool ids (plugin contract, `codemode:false`)
 
@@ -46,9 +46,11 @@ dotted form at `codemode:false`): `teamwork_ping`, `teamwork_run_create`,
 `teamwork_run_list`, `teamwork_board_post`, `teamwork_board_read`,
 `teamwork_board_wait`, `teamwork_monitor_wait`, `teamwork_view_write`,
 `teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
-`teamwork_swarm_kill`, `teamwork_swarm_model`, `teamwork_swarm_models`,
-`teamwork_swarm_title`, `teamwork_swarm_channel`, `teamwork_workflow_run`,
-`teamwork_workflow_status` (18 tools once `teamwork_monitor_wait` lands
-with Tier 3E-A; 17 before it). The prompt-lint in `tests/unit/cli.test.ts`
-asserts every `teamwork_…` token in these files is in that allowlist, so
-a renamed or invented tool name fails the unit suite.
+`teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
+`teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
+`teamwork_workflow_run`, `teamwork_workflow_status` (19 tools). The prompt-lint in
+`tests/unit/cli.test.ts` asserts every `teamwork_…` token in these files
+is in that allowlist, and the parity harness in `tests/unit/plugin.test.ts`
+asserts each transcribed `required` set matches the registered plugin
+schemas, so a renamed or invented tool name or a required-field drift
+fails the unit suite.
