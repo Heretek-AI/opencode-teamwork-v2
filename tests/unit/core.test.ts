@@ -1110,6 +1110,23 @@ describe("view validation (§8)", () => {
 
   const invalidViews: Array<[string, (view: Record<string, unknown>) => void]> = [
     ["missing headline", (v) => delete v["headline"]],
+    ["empty version string", (v) => (v["version"] = "")],
+    ["whitespace version string", (v) => (v["version"] = "   ")],
+    ["null version", (v) => (v["version"] = null)],
+    ["empty updated_at", (v) => (v["updated_at"] = "")],
+    ["whitespace updated_at", (v) => (v["updated_at"] = "   ")],
+    ["empty headline", (v) => (v["headline"] = "")],
+    ["non-string headline", (v) => (v["headline"] = 42)],
+    ["empty phase label", (v) => (rec(v["phase"])["label"] = "")],
+    ["non-string phase label", (v) => (rec(v["phase"])["label"] = 42)],
+    ["negative phase index", (v) => (rec(v["phase"])["index"] = -1)],
+    [
+      "zero phase total",
+      (v) => {
+        rec(v["phase"])["index"] = 0;
+        rec(v["phase"])["total"] = 0;
+      },
+    ],
     ["negative as_of_seq", (v) => (v["as_of_seq"] = -1)],
     ["fractional as_of_seq", (v) => (v["as_of_seq"] = 1.5)],
     ["bad workstream state enum", (v) => (items(v["workstreams"])[0]!["state"] = "running")],
