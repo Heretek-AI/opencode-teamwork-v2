@@ -593,12 +593,10 @@ test("#562 swarm_add bind-step failure cleans up the already-created host sessio
     if (createdID === undefined) throw new Error("swarm_add did not create a session");
     const member = getMember(run.runDir, "leaky");
     expect(member.state).toBe("killed");
-    const cleanedUp =
-      fixture.host.removed.has(createdID) ||
-      fixture.host.interrupted.includes(createdID) ||
-      member.sessionID === createdID;
-    expect(cleanedUp).toBe(true);
+    expect(fixture.host.removed.has(createdID)).toBe(true);
+    expect(fixture.host.sessions.has(createdID)).toBe(false);
     expect(fixture.host.promptTexts.has(createdID)).toBe(false);
+    expect(member.sessionID).not.toBe(createdID);
   } finally {
     fixture.cleanup();
   }
