@@ -27,7 +27,6 @@ import {
   listMembers,
   loadRun,
   readBoard,
-  setRunTitle,
   setWorkflowTier,
 } from "../../src/core/index.ts";
 
@@ -613,7 +612,12 @@ describe("#542 line-oriented CLI outputs escape CR/LF/control bytes", () => {
     const fx = makeRealRun("542-status");
     const title =
       "good\r\n  member forged state=killed role=worker workspace=inherit lastReadSeq=0\u001b[31m\u0001\u007f";
-    setRunTitle(fx.handle.runDir, title, { xdgDataHome: fx.xdg });
+    // #542/#613 seam: the API now refuses control-char titles, so persist a
+    // legacy/corrupt run.json directly to pin the CLI output escaping.
+    const runJsonPath = join(fx.handle.runDir, "run.json");
+    const runRecord = JSON.parse(readFileSync(runJsonPath, "utf8")) as Record<string, unknown>;
+    runRecord["title"] = title;
+    writeFileSync(runJsonPath, JSON.stringify(runRecord, null, 2));
 
     const cap = captureIO({ env: fx.env, projectDir: fx.project });
     expect(await main(["status"], cap.io)).toBe(0);

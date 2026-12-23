@@ -42,16 +42,18 @@ with exploit details.
   custom-tool execution, so custom-tool gates still rest on frontmatter
   plus the deterministic tool-body checks above — do not rely on the
   `tool.execute.before` hook alone as a security boundary.
-- **No shell interpolation.** The complete subprocess inventory is four
+- **No shell interpolation.** The complete subprocess inventory is five
   argv-array sites with no shell (no `shell:true`, never a shell string):
-  core git operations (`src/core/index.ts:736-744`, `spawnSync`,
-  `shell:false`, scrubbed environment, timeout/buffer caps), the CLI probe
-  supervisor script (`src/cli/index.ts:553`, `spawn` inside
+  the core account-home fallback (`src/core/index.ts:547`, `spawnSync`
+  for absolute `getent passwd`, `shell:false`, minimal fixed environment,
+  timeout/buffer caps) and core git operations (`src/core/index.ts:858`,
+  `spawnSync`, `shell:false`, scrubbed environment, timeout/buffer caps);
+  the CLI probe supervisor script (`src/cli/index.ts:614`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
-  `spawnSync` (`src/cli/index.ts:600-610`, `shell:false`, timeout/buffer
-  caps), and the direct CLI version-probe fallback
-  (`src/cli/index.ts:679-684`, `spawnSync`, timeout/buffer caps). There
-  is no `execFileSync` use in `src/`.
+  `spawnSync` (`src/cli/index.ts:661`, `shell:false`, timeout/buffer
+  caps); and the direct CLI version-probe fallback
+  (`src/cli/index.ts:740`, `spawnSync`, timeout/buffer caps). There is no
+  `execFileSync` use in `src/`.
 
 ## Non-goals
 
