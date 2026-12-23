@@ -185,8 +185,15 @@ function capRunErrorMessage(message: string): string {
 /** Typed fail-closed error for every validation/containment refusal. */
 export class RunError extends Error {
   readonly code: RunErrorCode;
+  /**
+   * True when the failing write had ALREADY published its target (for
+   * example a post-rename directory fsync failure): callers may surface the
+   * durability error without rolling back the published state. Defaults to
+   * false for every pre-publication failure.
+   */
+  readonly published: boolean;
 
-  constructor(code: RunErrorCode, message: string) {
+  constructor(code: RunErrorCode, message: string, published = false) {
     // Belt-and-braces bound (#159): fragment sites use {@link boundedEcho},
     // and this cap guarantees no RunError message — including interpolated
     // paths — can flood a caller with unbounded user input. Messages at or
@@ -194,11 +201,17 @@ export class RunError extends Error {
     super(capRunErrorMessage(message));
     this.name = "RunError";
     this.code = code;
+    this.published = published;
   }
 }
 
 function fail(code: RunErrorCode, message: string): never {
   throw new RunError(code, message);
+}
+
+/** A post-publication failure: the target write already landed before this error. */
+function failPublished(code: RunErrorCode, message: string): never {
+  throw new RunError(code, message, true);
 }
 
 /**
@@ -1656,23 +1669,45 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
 }
 
+/** In-process-only test hook: force {@link fsyncDirectorySync} to fail for a dir. */
+let directoryFsyncFailureHookForTest: ((dirPath: string) => boolean) | null = null;
+
+/**
+ * Test seam: deterministically inject a directory-fsync failure for a chosen
+ * path (returning true from `hook` throws the same `io` error a real fsync
+ * failure produces). In-process only — never reachable from ambient env or
+ * project files. Pass `null` to reset; tests must restore it in `finally`.
+ */
+export function setDirectoryFsyncFailureHookForTest(
+  hook: ((dirPath: string) => boolean) | null,
+): void {
+  directoryFsyncFailureHookForTest = hook;
+}
+
 /**
  * fsync a directory so a rename inside it is power-loss durable (#304):
  * without this the rename itself can vanish on OS crash even though the
  * renamed file's bytes were synced. Fails closed (`io`) when the sync
- * cannot be proven — durability is part of the write contract.
+ * cannot be proven — durability is part of the write contract. Every
+ * call site invokes this AFTER the atomic rename/link has published the
+ * target, so all failures here are marked `published: true` (#7): callers
+ * must surface the durability error without rolling back the published
+ * state.
  */
 function fsyncDirectorySync(dirPath: string): void {
+  if (directoryFsyncFailureHookForTest?.(dirPath) === true) {
+    failPublished("io", `cannot fsync directory ${dirPath}: injected directory fsync failure`);
+  }
   let fd: number;
   try {
     fd = openSync(dirPath, fsConstants.O_RDONLY);
   } catch (error) {
-    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+    return failPublished("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
   }
   try {
     fsyncSync(fd);
   } catch (error) {
-    return fail("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
+    return failPublished("io", `cannot fsync directory ${dirPath}: ${errorMessage(error)}`);
   } finally {
     closeSyncGuarded(fd);
   }
@@ -1763,8 +1798,9 @@ function writeBytesAtomic(filePath: string, content: Buffer): void {
     fail("io", `cannot rename ${tmpPath} to ${filePath}: ${errorMessage(error)}`);
   }
   // #304: sync the directory so the rename itself survives a power loss.
-  // (If this fails the file is already published; the io error still
-  // surfaces rather than claiming a durability the write cannot prove.)
+  // (If this fails the file is already published; the error is marked
+  // published=true and still surfaces rather than claiming a durability
+  // the write cannot prove, #7.)
   fsyncDirectorySync(dirname(filePath));
 }
 
@@ -1925,10 +1961,9 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (typeof projectDir !== "string" || projectDir.trim() === "") {
     fail("invalid_json", `run.json projectDir is invalid in ${runDir}`);
   }
-  if (typeof createdAt !== "string" || createdAt.trim() === "") {
-    fail("invalid_json", `run.json createdAt is invalid in ${runDir}`);
-  }
-  const out: RunRecord = { runId, projectDir, createdAt };
+  const createdAtFailure = registryStringFailure(createdAt, "run.json createdAt");
+  if (createdAtFailure !== null) fail("invalid_json", `${createdAtFailure} in ${runDir}`);
+  const out: RunRecord = { runId, projectDir, createdAt: createdAt as string };
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     out.goal = goal;
@@ -2035,6 +2070,11 @@ function resolveCreatedAt(options?: CreateRunOptions): string {
   if (typeof createdAt !== "string" || createdAt.trim() === "") {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
+  // #10: clocks persist verbatim into run.json/members.json, so validate
+  // them with the same registry-string rules as every other persisted
+  // string (non-empty, single-line, bounded) before anything is written.
+  const failure = registryStringFailure(createdAt, "now");
+  if (failure !== null) fail("invalid_input", failure);
   return createdAt;
 }
 
@@ -2153,6 +2193,22 @@ function orphanEntriesReapable(entries: readonly string[]): boolean {
   );
 }
 
+/** In-process-only test hook fired after rename-aside and before re-verification. */
+let orphanReapAfterRenameHookForTest: ((runDir: string, trashPath: string) => void) | null = null;
+
+/**
+ * Test seam: invoked immediately after {@link tryReapOrphanRunDir} renames a
+ * candidate orphan aside (`renameSync(runDir, trashPath)`) and before the
+ * moved snapshot is re-verified. In-process only — never reachable from
+ * ambient env or project files. Pass `null` to reset; tests must restore it
+ * in `finally`.
+ */
+export function setOrphanReapAfterRenameHookForTest(
+  hook: ((runDir: string, trashPath: string) => void) | null,
+): void {
+  orphanReapAfterRenameHookForTest = hook;
+}
+
 /**
  * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
  * no `run.json`, only initialization files (or nothing), AND either:
@@ -2166,10 +2222,11 @@ function orphanEntriesReapable(entries: readonly string[]): boolean {
  * NOT an orphan (#573): it could be a published run whose `run.json` went
  * missing, so age alone never destroys it. Race-safe like stale-lock
  * reclaim (#224): the dir is renamed aside and re-verified before
- * deletion; on mismatch it is renamed back (or, when the path was
- * reoccupied meanwhile, the moved copy is dropped — the bounded residual
- * is a spurious io for a creator paused across the whole window, never
- * split-brain: unpublished dirs hold no posts).
+ * deletion; on mismatch it is renamed back, and when the path was
+ * reoccupied meanwhile the moved copy is preserved (never recursively
+ * deleted, #8), marked `.preserve` (or renamed to `.preserved-`) so
+ * listing sweeps keep it, and the reap fails closed (`io`) naming it —
+ * never split-brain: unpublished dirs hold no posts, creator files stay.
  * Caller must have containment-verified `runDir` already (no symlinked
  * components); new callers must run `assertNoSymlinkComponents` first.
  */
@@ -2216,6 +2273,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
     if (errorCode(error) === "ENOENT") return false;
     fail("io", `cannot reap orphan run dir ${runDir}: ${errorMessage(error)}`);
   }
+  orphanReapAfterRenameHookForTest?.(runDir, trashPath);
   const moved = orphanSnapshot(trashPath);
   const matches =
     moved !== null &&
@@ -2231,18 +2289,13 @@ function tryReapOrphanRunDir(runDir: string): boolean {
     return true;
   }
   // Contents changed under us (a creator resumed): restore the pathname
-  // when free; when a fresh dir already reoccupies it, drop our copy.
+  // when free. If a fresh dir already reoccupies it, NEVER recursively
+  // delete the mismatched moved dir (#8): preserve it intact and fail
+  // loudly with its path so an operator can reconcile the two trees.
   try {
     renameSync(trashPath, runDir);
-  } catch {
-    try {
-      rmSync(trashPath, { recursive: true, force: true });
-    } catch (cleanupError) {
-      fail(
-        "io",
-        `cannot restore orphan run dir ${runDir} after reap mismatch; removing moved copy failed: ${errorMessage(cleanupError)}`,
-      );
-    }
+  } catch (restoreError) {
+    preserveMismatchedOrphanDir(runDir, trashPath, restoreError);
   }
   return false;
 }
@@ -2809,7 +2862,8 @@ export interface RunListing {
  * trash dirs in a project store. Only dead-owner (ESRCH) or own-pid trash
  * is removed; live other-pid trash is skipped so a concurrent reaper is
  * never disturbed. Symlinked/non-directory/unreadable entries are never
- * followed or deleted — they surface as corrupt listing entries instead.
+ * followed or deleted (corrupt entries instead). #8: a sibling `.preserve`
+ * marker means operator evidence — never swept; probe io errors stay corrupt.
  */
 function sweepOrphanTrashDir(projectStore: string, name: string): CorruptRun | null {
   const match = ORPHAN_TRASH_NAME_PATTERN.exec(name);
@@ -2821,6 +2875,8 @@ function sweepOrphanTrashDir(projectStore: string, name: string): CorruptRun | n
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (pid !== process.pid && !isPidProvenDead(pid)) return null;
   const trashPath = join(projectStore, name);
+  const preserved = orphanTrashPreserveCheck(trashPath, baseRunId);
+  if (preserved !== null) return preserved === "skip" ? null : preserved;
   let stats;
   try {
     stats = lstatSync(trashPath);
@@ -2900,14 +2956,29 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
   // back to the store segment it was found under is a foreign/planted run
   // sharing this store — surface it as corrupt instead of listing it as
   // this project's. Key computation for the record's project is cached;
-  // a record project whose git probe now fails (broken repo) skips the
-  // check (null) rather than hiding an otherwise-loadable run.
+  // a record project whose git probe now fails (broken repo) or that no
+  // longer exists (removed linked checkout, #9) skips the check (null)
+  // rather than hiding an otherwise-loadable run.
   // #599: seed the cache with the canonical project's keys so a normal run
   // (record projectDir === canonical project) needs no second git probe.
   const recordKeyCache = new Map<string, string[] | null>([[canonicalProject, keys]]);
   const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
     const cached = recordKeyCache.get(recordProjectDir);
     if (cached !== undefined) return cached;
+    // #9: a recorded projectDir that no longer exists (for example a
+    // removed linked checkout) has no observable repository identity —
+    // treat it as unknown and skip the mismatch check rather than keying
+    // it as a foreign path and misclassifying the run. Present dirs
+    // (including plain dirs) still go through the real key computation.
+    try {
+      lstatSync(recordProjectDir);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        recordKeyCache.set(recordProjectDir, null);
+        return null;
+      }
+    }
     let computed: string[] | null;
     try {
       computed = projectStoreKeys(recordProjectDir);
@@ -5399,7 +5470,14 @@ function coordinatorMemberRecord(createdAt: string): MemberRecord {
 }
 
 function initialMembersFile(createdAt: string): MembersFile {
-  return { version: 1, members: [coordinatorMemberRecord(createdAt)], channels: [mainChannelRecord()] };
+  // #10 defense in depth: a bad clock must never be persisted into
+  // members.json even if a future caller bypasses resolveCreatedAt/loadRun.
+  const validatedCreatedAt = requireRegistryString(createdAt, "createdAt");
+  return {
+    version: 1,
+    members: [coordinatorMemberRecord(validatedCreatedAt)],
+    channels: [mainChannelRecord()],
+  };
 }
 
 function membersFilePath(dir: string): string {
@@ -6883,7 +6961,10 @@ function replaceMemberWorkspace(
  * Idempotence: a member already holding a workspace path returns it
  * unchanged when mode+path match this request, and fails `invalid_member`
  * otherwise. Git failures fail closed (`io`) with no record update and a
- * best-effort cleanup of any partially created wsDir. A crash-orphaned
+ * best-effort cleanup of any partially created wsDir. A post-publication
+ * failure after `members.json` lands (`RunError.published`, #7) propagates
+ * WITHOUT cleanup so the published workspace checkout/branch survive.
+ * A crash-orphaned
  * checkout/branch with no record is adopted instead of wedging (#324):
  * `baseHead` is then the project HEAD surveyed now and `commitsAhead`
  * counts the preserved commits.
@@ -6906,10 +6987,13 @@ export function createMemberWorkspace(
 }
 
 /**
- * #581: verify a pre-existing branch-mode wsDir is a crash-orphaned clone
- * of the project (a git work tree rooted at wsDir whose origin points at
- * canonicalProject), never arbitrary user data. Probe faults fail closed
- * as `io`; non-clone directories return false so the caller refuses.
+ * #581 + #11: verify a pre-existing branch-mode wsDir is a crash-orphaned
+ * isolated clone of the project — a git work tree rooted at wsDir whose
+ * origin points at canonicalProject AND whose git common dir is its own
+ * `.git` inside wsDir (never the project's common dir as a linked
+ * worktree would be, and never any other foreign common dir), never
+ * arbitrary user data or a share worktree. Probe faults fail closed as
+ * `io`; non-clone directories return false so the caller refuses.
  */
 function isCrashOrphanBranchClone(
   canonicalProject: string,
@@ -6941,14 +7025,70 @@ function isCrashOrphanBranchClone(
   if (!gitOk(origin)) return false;
   const originUrl = gitFirstLine(origin);
   if (originUrl === "") return false;
-  if (originUrl === canonicalProject) return true;
-  if (!isAbsolute(originUrl)) return false;
+  if (originUrl !== canonicalProject) {
+    if (!isAbsolute(originUrl)) return false;
+    try {
+      if (canonicalIfExists(originUrl) !== canonicalProject) return false;
+    } catch (error) {
+      if (error instanceof RunError) return false;
+      throw error;
+    }
+  }
+  // #11: kind check — an isolated clone's common dir is its own `.git`
+  // inside wsDir, distinct from the canonical project's common dir. A
+  // linked (share) worktree shares the project's common dir and fails.
+  const wsCommonDir = gitCommonDirFor(wsDir);
+  const projectCommonDir = gitCommonDirFor(canonicalProject);
+  if (wsCommonDir === null || projectCommonDir === null) return false;
+  if (wsCommonDir === projectCommonDir) return false;
+  let ownGitDir: string;
   try {
-    return canonicalIfExists(originUrl) === canonicalProject;
+    ownGitDir = canonicalIfExists(join(wsDir, ".git"));
   } catch (error) {
     if (error instanceof RunError) return false;
     throw error;
   }
+  return wsCommonDir === ownGitDir;
+}
+
+/**
+ * #11: verify a pre-existing share-mode wsDir is a genuine linked worktree
+ * of the canonical project before adopting it — a checkout on the member
+ * branch alone is not proof (a foreign repo or an isolated branch clone
+ * can sit on that branch). Requires an inside-work-tree probe, a
+ * top-level that canonicalizes exactly to wsDir (plain dirs inside the
+ * project also resolve the project common dir, so this check is
+ * essential), and a non-null git common dir equal to the canonical
+ * project's. Probe faults fail closed as `io`; verified non-matches
+ * return false so the caller refuses the dir untouched.
+ */
+function isProjectLinkedWorktree(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const inside = runGit(["-C", wsDir, "rev-parse", "--is-inside-work-tree"]);
+  if (inside.spawnErrorCode !== undefined || inside.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, inside);
+  }
+  if (!gitOk(inside) || gitFirstLine(inside) !== "true") return false;
+  const top = runGit(["-C", wsDir, "rev-parse", "--show-toplevel"]);
+  if (top.spawnErrorCode !== undefined || top.signal !== null) {
+    return failGitIo(`cannot probe existing workspace path for member ${memberName}`, top);
+  }
+  if (!gitOk(top)) return false;
+  let canonicalTop: string;
+  try {
+    canonicalTop = canonicalIfExists(gitFirstLine(top));
+  } catch (error) {
+    if (error instanceof RunError) return false;
+    throw error;
+  }
+  if (canonicalTop !== wsDir) return false;
+  const wsCommonDir = gitCommonDirFor(wsDir);
+  const projectCommonDir = gitCommonDirFor(canonicalProject);
+  if (wsCommonDir === null || projectCommonDir === null) return false;
+  return wsCommonDir === projectCommonDir;
 }
 
 function createMemberWorkspaceInner(
@@ -7050,6 +7190,15 @@ function createMemberWorkspaceInner(
     }
     const branchExistedBefore = branchProbe.state === "present";
     if (existedBefore && workspaceBranchOf(wsDir) === branch) {
+      // #11: a checkout on our branch is not enough — adopt only a genuine
+      // linked worktree of this project; any clone/foreign/plain dir is
+      // refused untouched (`invalid_input`) before adoption or removal.
+      if (!isProjectLinkedWorktree(canonicalProject, wsDir, member.name)) {
+        return fail(
+          "invalid_input",
+          `workspace path already exists and is not a linked worktree of this project for member ${member.name}: ${boundedEcho(wsDir)}`,
+        );
+      }
       adoptedExisting = true;
     } else if (branchExistedBefore && !existedBefore) {
       const result = runGit(["-C", canonicalProject, "worktree", "add", wsDir, branch]);
@@ -7120,6 +7269,15 @@ function createMemberWorkspaceInner(
     }
   } else if (existedBefore && workspaceBranchOf(wsDir) === branch) {
     // Branch-mode crash orphan: clone+checkout landed, record did not.
+    // #11: adopt only a verified isolated clone of this project; a
+    // share-style worktree or foreign repo on the same branch is refused
+    // untouched before any checkout or removal.
+    if (!isCrashOrphanBranchClone(canonicalProject, wsDir, member.name)) {
+      return fail(
+        "invalid_input",
+        `workspace path already exists and is not a crash-orphaned clone for member ${member.name}: ${boundedEcho(wsDir)}`,
+      );
+    }
     adoptedExisting = true;
   } else if (existedBefore) {
     // #581: branch-mode crash orphan killed after clone landed on the
@@ -7195,6 +7353,10 @@ function createMemberWorkspaceInner(
     );
     return { ...updated.workspace };
   } catch (error) {
+    // #7: a post-publication failure (e.g. post-rename directory fsync)
+    // means members.json already references this workspace checkout/branch
+    // — never clean up published state; propagate the durability error.
+    if (error instanceof RunError && error.published) throw error;
     // The workspace exists on disk but must not half-register: clean it up
     // best-effort and propagate the persistence failure unchanged.
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
@@ -8670,4 +8832,63 @@ export function setRunTitle(runDir: string, title: string | null, options?: Stor
     return next;
   });
   return title;
+}
+
+/**
+ * #8: keep a mismatched moved orphan dir out of the auto-swept `.orphan-`
+ * trash namespace after its restore rename failed. A sibling `.preserve`
+ * marker makes sweepOrphanTrashDir skip it; if the marker write fails
+ * before publication, rename the dir to a non-swept `.preserved-` sibling.
+ * Never deletes the dir and never swallows either failure.
+ */
+function preserveMismatchedOrphanDir(runDir: string, trashPath: string, restoreError: unknown): never {
+  const preserveMarker = `${trashPath}.preserve`;
+  let preservedPath = trashPath;
+  let preservationNote = "";
+  try {
+    writeBytesAtomic(preserveMarker, Buffer.from("preserved mismatched orphan reap trash\n", "utf8"));
+  } catch (markerError) {
+    if (markerError instanceof RunError && markerError.published) {
+      preservationNote = `; preserve marker published but sync failed: ${errorMessage(markerError)}`;
+    } else {
+      const renamedPath = `${runDir}.preserved-${process.pid}-${randomBytes(6).toString("hex")}`;
+      try {
+        renameSync(trashPath, renamedPath);
+        preservedPath = renamedPath;
+        preservationNote = `; marker write failed (${errorMessage(markerError)}), moved out of auto-sweep namespace`;
+      } catch (renameError) {
+        fail(
+          "io",
+          `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${trashPath} left untouched; marker write failed (${errorMessage(markerError)}); rename out of auto-sweep namespace failed (${errorMessage(renameError)}): ${errorMessage(restoreError)}`,
+        );
+      }
+    }
+  }
+  fail(
+    "io",
+    `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${preservedPath}${preservationNote}: ${errorMessage(restoreError)}`,
+  );
+}
+
+/** #8: check a trash dir's `.preserve` marker: skip, io corrupt entry, or absent (null). */
+function orphanTrashPreserveCheck(
+  trashPath: string,
+  baseRunId: string,
+): CorruptRun | "skip" | null {
+  const preserveMarker = `${trashPath}.preserve`;
+  try {
+    lstatSync(preserveMarker);
+    return "skip";
+  } catch (error) {
+    const code = errorCode(error);
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      return {
+        runDir: trashPath,
+        runId: baseRunId,
+        code: "io",
+        error: `cannot inspect orphan trash preserve marker ${preserveMarker}: ${errorMessage(error)}`,
+      };
+    }
+    return null;
+  }
 }

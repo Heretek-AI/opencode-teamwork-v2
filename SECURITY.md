@@ -44,9 +44,9 @@ with exploit details.
   `tool.execute.before` hook alone as a security boundary.
 - **No shell interpolation.** The complete subprocess inventory is five
   argv-array sites with no shell (no `shell:true`, never a shell string):
-  the core account-home fallback (`src/core/index.ts:547`, `spawnSync`
+  the core account-home fallback (`src/core/index.ts:560`, `spawnSync`
   for absolute `getent passwd`, `shell:false`, minimal fixed environment,
-  timeout/buffer caps) and core git operations (`src/core/index.ts:858`,
+  timeout/buffer caps) and core git operations (`src/core/index.ts:871`,
   `spawnSync`, `shell:false`, scrubbed environment, timeout/buffer caps);
   the CLI probe supervisor script (`src/cli/index.ts:614`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
