@@ -137,10 +137,10 @@ export const HELP_LINES: readonly string[] = [
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
   "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
-  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} — max 32 chars, same charset as [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} (max 32 chars, lowercase-led); spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
-  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; -- ends option parsing on free-text commands and remaining tokens are literal free text (never flags).",
+  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; `--` stops --project extraction (takeProjectFlag) across commands, and on free-text commands (run create, post) ends option parsing so remaining tokens are literal free text (wake/add/board/tiers parsers still apply to their remaining tokens).",
 ];
 
 export interface ExperimentalConfig {
@@ -443,10 +443,12 @@ export function doctorLines(info: DoctorInfo): string[] {
   }
   // #354: a version-shaped answer is not enough — name a host that is not
   // the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
-  // The structured probe is the baseline source of truth; legacy hand-built
-  // DoctorInfo without a probe only renders its display string (and the
-  // separate not-found WARN above).
-  const opencodeVersionText = probe?.status === "ok" ? probe.version : undefined;
+  const opencodeVersionText =
+    probe?.status === "ok"
+      ? probe.version
+      : probe === undefined && info.opencode !== "not found"
+        ? info.opencode
+        : undefined;
   if (opencodeVersionText !== undefined) {
     const triple = parseVersionTriple(opencodeVersionText);
     const baseline = parseVersionTriple(VERIFIED_OPENCODE_VERSION);
@@ -458,7 +460,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       triple[2] === baseline[2];
     if (!matchesBaseline) {
       lines.push(
-        `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (previous baseline v2.6.6; host contract unverified for this version; doctor still exits 0)`,
+        `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
       );
     }
   }

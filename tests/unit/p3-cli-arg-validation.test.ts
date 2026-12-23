@@ -13,6 +13,7 @@ import {
   HELP_LINES,
   USAGE,
   VERIFIED_OPENCODE_VERSION,
+  doctorLines,
   main,
   type CliIO,
   type CoreSeam,
@@ -1008,6 +1009,13 @@ describe("#620 workflow tier names are bounded in core and CLI", () => {
       providerID: "prov",
     });
   });
+
+  test("#620 HELP_LINES tiers line documents only the bounded tier pattern", () => {
+    const tiersLine = HELP_LINES.find((line) => line.trimStart().startsWith("tiers <runId>"));
+    expect(tiersLine, "HELP_LINES tiers line missing").toBeDefined();
+    expect(tiersLine).toContain("[a-z][a-z0-9_-]{0,31}");
+    expect(tiersLine).not.toContain("[a-z][a-z0-9_-]*");
+  });
 });
 
 describe("#627 verified OpenCode host baseline is v2.6.7 across CLI and docs", () => {
@@ -1074,5 +1082,26 @@ describe("#627 verified OpenCode host baseline is v2.6.7 across CLI and docs", (
       .find((line) => line.startsWith("## 9."));
     expect(sectionNineHeading, "GROUND_TRUTH §9 heading missing").toBeDefined();
     expect(sectionNineHeading).toContain("v2.6.7");
+  });
+
+  test("#627 probe-less doctorLines validates the v2.6.7 baseline and omits legacy baseline wording", () => {
+    const base = {
+      bun: "1.4.4",
+      node: "v26.15.1",
+      configPath: "/tmp/opencode.json",
+      configFound: true,
+      configError: null,
+      experimental: { todo: true, subagentDepth: 2 },
+    } as const;
+
+    const old = doctorLines({ ...base, opencode: "opencode v2.6.5" });
+    const warn = old.find((line) => line.startsWith("WARN: opencode version"));
+    expect(warn, JSON.stringify(old)).toBeDefined();
+    expect(warn).toContain("v2.6.5");
+    expect(warn).toContain("v2.6.7");
+    expect(warn).not.toContain("previous baseline v2.6.6");
+
+    const clean = doctorLines({ ...base, opencode: "opencode v2.6.7" });
+    expect(clean.some((line) => line.startsWith("WARN: opencode version"))).toBe(false);
   });
 });
