@@ -213,12 +213,16 @@ function findRegexEnd(text, start) {
 /**
  * Blank comments, string/template contents and regex literals in `text`,
  * preserving length, newlines and quote/backtick delimiters. Code inside
- * template interpolations `${...}` is kept.
+ * template interpolations `${...}` is kept. Also records the spans of real
+ * comments (not string/template/regex contents) so directive scans can tell
+ * comment text from literal text.
  * @param {string} text
- * @returns {string}
+ * @returns {{ masked: string, comments: { start: number, end: number, line: boolean }[] }}
  */
-export function maskNonCode(text) {
+function scanNonCode(text) {
   const out = text.split("");
+  /** @type {{start: number, end: number, line: boolean}[]} */
+  const comments = [];
   /** @type {{kind: string, depth: number}[]} */
   const stack = [];
   let prevChar = "";
@@ -332,13 +336,16 @@ export function maskNonCode(text) {
     }
 
     if (ch === "/" && text[i + 1] === "/") {
+      const start = i;
       while (i < text.length && text[i] !== "\n" && text[i] !== "\r") {
         blank(i);
         i += 1;
       }
+      comments.push({ start, end: i, line: true });
       continue;
     }
     if (ch === "/" && text[i + 1] === "*") {
+      const start = i;
       blank(i);
       blank(i + 1);
       i += 2;
@@ -351,6 +358,7 @@ export function maskNonCode(text) {
         blank(i + 1);
         i += 2;
       }
+      comments.push({ start, end: i, line: false });
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -406,7 +414,15 @@ export function maskNonCode(text) {
     noteCodeChar(ch);
     i += 1;
   }
-  return out.join("");
+  return { masked: out.join(""), comments };
+}
+
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+export function maskNonCode(text) {
+  return scanNonCode(text).masked;
 }
 
 /**
@@ -423,7 +439,8 @@ function hexDigitValue(ch) {
 
 /**
  * Decode a JS `\uXXXX`/`\u{...}` escape starting at `at`, or undefined
- * when malformed. Bounded to at most 6 hex digits for the brace form.
+ * when malformed. The brace form ignores arbitrary leading zeros and
+ * caps the significant hex digits at 6 (codepoint <= 0x10FFFF).
  * @param {string} text
  * @param {number} at
  * @returns {{ ch: string, end: number } | undefined}
@@ -434,15 +451,23 @@ function decodeUnicodeEscapeAt(text, at) {
   if (text[i] === "{") {
     i += 1;
     let value = 0;
-    let digits = 0;
-    while (i < text.length && digits < 7) {
+    let sawDigit = false;
+    let significant = 0;
+    while (i < text.length) {
       const digit = hexDigitValue(text[i]);
       if (digit < 0) break;
-      value = value * 16 + digit;
-      digits += 1;
+      sawDigit = true;
+      // Leading zeros are formatting only (JS accepts arbitrary runs of them);
+      // cap the significant hex digits so the value cannot overflow and the
+      // encoded code point stays representable (<= 0x10FFFF needs <= 6).
+      if (significant > 0 || digit !== 0) {
+        significant += 1;
+        if (significant > 6) return undefined;
+        value = value * 16 + digit;
+      }
       i += 1;
     }
-    if (digits === 0 || digits > 6 || text[i] !== "}" || value > 0x10ffff) return undefined;
+    if (!sawDigit || text[i] !== "}" || value > 0x10ffff) return undefined;
     return { ch: String.fromCodePoint(value), end: i + 1 };
   }
   if (at + 6 > text.length) return undefined;
@@ -797,6 +822,8 @@ function isPureLiteralExpression(raw) {
   if (s === "") return false;
   if (isSimpleOperand(s)) return true;
   const first = s[0] ?? "";
+  // Prefix ++/-- are effectful updates, not repeated unary +/- signs.
+  if ((first === "+" || first === "-") && s[1] === first) return false;
   if (first === "-" || first === "+" || first === "!" || first === "~") {
     const rest = trimWhitespace(s.slice(1));
     return rest !== "" && isPureLiteralExpression(rest);
@@ -815,6 +842,280 @@ function isPureLiteralExpression(raw) {
     });
   }
   return false;
+}
+
+/**
+ * Index of the previous non-whitespace char at or before `i`, or -1.
+ * @param {string} text
+ * @param {number} i
+ * @returns {number}
+ */
+function prevSignificantIndex(text, i) {
+  let j = i;
+  while (j >= 0 && isWhitespace(text[j])) j -= 1;
+  return j;
+}
+
+/**
+ * Index of the matching open delimiter for the closer at `closeAt`, or -1.
+ * Input is masked text (delimiters inside strings/comments already blanked).
+ * @param {string} text
+ * @param {number} closeAt
+ * @param {string} open
+ * @param {string} close
+ * @returns {number}
+ */
+function findMatchingBackward(text, closeAt, open, close) {
+  let depth = 0;
+  for (let i = closeAt; i >= 0; i -= 1) {
+    const ch = text[i];
+    if (ch === close) depth += 1;
+    else if (ch === open) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Index of the matching `>` for the `<` at `ltAt`, or -1. Skips `=>`
+ * (its `>` is not a generic closer) and bounds the forward scan.
+ * @param {string} text
+ * @param {number} ltAt
+ * @returns {number}
+ */
+function findMatchingAngleForward(text, ltAt) {
+  let depth = 0;
+  const limit = Math.min(text.length, ltAt + 4096);
+  for (let i = ltAt; i < limit; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === "<") {
+      if (text[i + 1] === "=") continue;
+      depth += 1;
+    } else if (ch === ">") {
+      if (i > 0 && text[i - 1] === "=") continue;
+      if (text[i + 1] === "=") continue;
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Index of the matching `<` for the `>` at `gtAt`, or -1.
+ * @param {string} text
+ * @param {number} gtAt
+ * @returns {number}
+ */
+function findMatchingAngleBackward(text, gtAt) {
+  let depth = 0;
+  const limit = Math.max(0, gtAt - 4096);
+  for (let i = gtAt; i >= limit; i -= 1) {
+    const ch = text[i] ?? "";
+    if (ch === ">") {
+      if (i > 0 && text[i - 1] === "=") continue;
+      if (text[i + 1] === "=") continue;
+      depth += 1;
+    } else if (ch === "<") {
+      if (text[i + 1] === "=") continue;
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Prefix keywords that may lead a TypeScript type expression. */
+const TYPE_PREFIX_KEYWORDS = [
+  "readonly",
+  "keyof",
+  "typeof",
+  "infer",
+  "unique",
+  "abstract",
+  "new",
+  "asserts",
+];
+
+/**
+ * End index (exclusive) of a TypeScript type expression starting at `start`
+ * in masked text, or -1 when it cannot be parsed. Handles keywords/prefix
+ * operators, unions/intersections, function types (`=>`), generic args
+ * (`<...>`), object/tuple literal types, arrays/indexed access, and
+ * conditional `extends ? :` types. Used to locate a function body brace
+ * after a return annotation without mistaking an object type literal for
+ * the body (#26).
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} [depth]
+ * @returns {number}
+ */
+function skipTypeAt(masked, start, depth = 0) {
+  if (depth > 32) return -1;
+  let i = skipWhitespace(masked, start);
+  for (;;) {
+    let advanced = false;
+    for (const kw of TYPE_PREFIX_KEYWORDS) {
+      if (startsWithWord(masked, i, kw)) {
+        i = skipWhitespace(masked, i + kw.length);
+        advanced = true;
+        break;
+      }
+    }
+    if (advanced) continue;
+    if (masked[i] === "|" || masked[i] === "&") {
+      i = skipWhitespace(masked, i + 1);
+      continue;
+    }
+    break;
+  }
+  if (i >= masked.length) return -1;
+  const ch = masked[i] ?? "";
+  if (ch === "<") {
+    const close = findMatchingAngleForward(masked, i);
+    if (close === -1) return -1;
+    i = skipWhitespace(masked, close + 1);
+    return skipTypeAt(masked, i, depth + 1);
+  }
+  if (ch === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) return -1;
+    i = close + 1;
+    const next = skipWhitespace(masked, i);
+    if (masked[next] === "=" && masked[next + 1] === ">") {
+      const ret = skipTypeAt(masked, next + 2, depth + 1);
+      if (ret === -1) return -1;
+      i = ret;
+    }
+    return skipTypeTail(masked, i, depth);
+  }
+  if (ch === "{") {
+    const close = findMatching(masked, i, "{", "}");
+    if (close === -1) return -1;
+    return skipTypeTail(masked, close + 1, depth);
+  }
+  if (ch === "[") {
+    const close = findMatching(masked, i, "[", "]");
+    if (close === -1) return -1;
+    return skipTypeTail(masked, close + 1, depth);
+  }
+  if (ch === "'" || ch === '"' || ch === "`") {
+    let j = i + 1;
+    while (j < masked.length && masked[j] !== ch) j += 1;
+    if (j >= masked.length) return -1;
+    return skipTypeTail(masked, j + 1, depth);
+  }
+  if (isDigit(ch) || (ch === "." && isDigit(masked[i + 1]))) {
+    let j = i + 1;
+    while (j < masked.length) {
+      const c = masked[j] ?? "";
+      if (isIdChar(c) || c === "." || ((c === "+" || c === "-") && (masked[j - 1] === "e" || masked[j - 1] === "E"))) {
+        j += 1;
+      } else {
+        break;
+      }
+    }
+    return skipTypeTail(masked, j, depth);
+  }
+  if (isIdStart(ch)) {
+    let j = i + 1;
+    while (isIdChar(masked[j])) j += 1;
+    const firstWord = masked.slice(i, j);
+    if (firstWord === "import") {
+      const callOpen = skipWhitespace(masked, j);
+      if (masked[callOpen] === "(") {
+        const callClose = findMatching(masked, callOpen, "(", ")");
+        if (callClose === -1) return -1;
+        j = callClose + 1;
+      }
+    }
+    for (;;) {
+      const k = skipWhitespace(masked, j);
+      if (masked[k] === "<") {
+        const close = findMatchingAngleForward(masked, k);
+        if (close === -1) return -1;
+        j = close + 1;
+        continue;
+      }
+      if (masked[k] === ".") {
+        const m = skipWhitespace(masked, k + 1);
+        if (isIdStart(masked[m])) {
+          let e = m + 1;
+          while (isIdChar(masked[e])) e += 1;
+          j = e;
+          continue;
+        }
+      }
+      break;
+    }
+    return skipTypeTail(masked, j, depth);
+  }
+  return -1;
+}
+
+/**
+ * Consume postfix/combining type syntax (array/indexed brackets, `|`/`&`
+ * unions, function-type `=>` returns, conditional `extends ? :`) after a
+ * parsed primary type.
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} depth
+ * @returns {number}
+ */
+function skipTypeTail(masked, start, depth) {
+  if (depth > 32) return -1;
+  let i = start;
+  for (;;) {
+    i = skipWhitespace(masked, i);
+    const c = masked[i] ?? "";
+    if (c === "[") {
+      const close = findMatching(masked, i, "[", "]");
+      if (close === -1) return -1;
+      i = close + 1;
+      continue;
+    }
+    if (c === "<") {
+      const close = findMatchingAngleForward(masked, i);
+      if (close === -1) return -1;
+      i = close + 1;
+      continue;
+    }
+    if (c === "|" || c === "&") {
+      const next = skipTypeAt(masked, i + 1, depth + 1);
+      if (next === -1) return -1;
+      i = next;
+      continue;
+    }
+    if (c === "=" && masked[i + 1] === ">") {
+      const next = skipTypeAt(masked, i + 2, depth + 1);
+      if (next === -1) return -1;
+      i = next;
+      continue;
+    }
+    if (startsWithWord(masked, i, "extends")) {
+      const bound = skipTypeAt(masked, i + "extends".length, depth + 1);
+      if (bound === -1) return -1;
+      const q = skipWhitespace(masked, bound);
+      if (masked[q] !== "?") {
+        i = bound;
+        continue;
+      }
+      const trueType = skipTypeAt(masked, q + 1, depth + 1);
+      if (trueType === -1) return -1;
+      const colon = skipWhitespace(masked, trueType);
+      if (masked[colon] !== ":") {
+        i = trueType;
+        continue;
+      }
+      const falseType = skipTypeAt(masked, colon + 1, depth + 1);
+      if (falseType === -1) return -1;
+      i = falseType;
+      continue;
+    }
+    return i;
+  }
 }
 
 /**
@@ -866,18 +1167,629 @@ function isNoopPromiseHandler(rawArg, noopNames) {
 }
 
 /**
+ * True when the `(...)` at `openParen` looks like a function/method/
+ * declaration parameter list (preceded by a name or `function`/generic
+ * close) rather than a value-arrow parameter list (`=`, `(`, `,`, `return`,
+ * `async`, ...). Used to tell `f(): () => T` (return type annotation) from
+ * `(x): (() => void) => ...` (value-arrow return type) (#4).
+ * @param {string} masked
+ * @param {number} openParen
+ * @returns {boolean}
+ */
+function isDeclarationParamGroup(masked, openParen) {
+  const before = prevSignificantIndex(masked, openParen - 1);
+  if (before < 0) return false;
+  const ch = masked[before] ?? "";
+  if (ch === ">") return true;
+  if (!isIdChar(ch)) return false;
+  let start = before;
+  while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+  const word = masked.slice(start, before + 1);
+  return word !== "return" && word !== "yield" && word !== "await" && word !== "async";
+}
+
+/**
+ * Locate the parameter list of an arrow function ending at the `=>` whose
+ * `=` is at `arrowEqAt`: parenthesized `(...)`, single identifier `x`, or
+ * `(x): ReturnType =>` value-arrow return annotations. Returns the syntax
+ * span/name and `before` (index just left of the params, or -1).
+ * @param {string} masked
+ * @param {number} arrowEqAt
+ * @returns {{ kind: "paren", open: number, close: number, before: number } | { kind: "ident", name: string, start: number, before: number } | null}
+ */
+function locateArrowParams(masked, arrowEqAt) {
+  let j = prevSignificantIndex(masked, arrowEqAt - 1);
+  if (j < 0) return null;
+  if (masked[j] === ")") {
+    const open = findMatchingBackward(masked, j, "(", ")");
+    if (open < 0) return null;
+    const beforeParen = prevSignificantIndex(masked, open - 1);
+    if (beforeParen >= 0 && masked[beforeParen] === ":") {
+      // Could be a value-arrow's parenthesized return type
+      // `(x): (() => void) => ...`, or a function/method return annotation
+      // `f(): () => T` where the current `()` are the arrow's own params.
+      const p = prevSignificantIndex(masked, beforeParen - 1);
+      if (p >= 0 && masked[p] === ")") {
+        const paramsOpen = findMatchingBackward(masked, p, "(", ")");
+        if (paramsOpen >= 0 && !isDeclarationParamGroup(masked, paramsOpen)) {
+          return { kind: "paren", open: paramsOpen, close: p, before: paramsOpen - 1 };
+        }
+      }
+      return { kind: "paren", open, close: j, before: open - 1 };
+    }
+    return { kind: "paren", open, close: j, before: open - 1 };
+  }
+  let k = j;
+  let guard = 0;
+  const limit = Math.max(0, arrowEqAt - 512);
+  while (k >= limit && guard < 128) {
+    guard += 1;
+    const ch = masked[k] ?? "";
+    if (isWhitespace(ch)) {
+      k -= 1;
+      continue;
+    }
+    if (ch === ":") {
+      const p = prevSignificantIndex(masked, k - 1);
+      if (p >= 0 && masked[p] === ")") {
+        const open = findMatchingBackward(masked, p, "(", ")");
+        if (open >= 0) return { kind: "paren", open, close: p, before: open - 1 };
+      }
+      return null;
+    }
+    if (ch === ")") {
+      const open = findMatchingBackward(masked, k, "(", ")");
+      if (open < 0) return null;
+      const beforeParen = prevSignificantIndex(masked, open - 1);
+      if (beforeParen >= 0 && masked[beforeParen] === ":") {
+        const p = prevSignificantIndex(masked, beforeParen - 1);
+        if (p >= 0 && masked[p] === ")") {
+          const paramsOpen = findMatchingBackward(masked, p, "(", ")");
+          if (paramsOpen >= 0 && !isDeclarationParamGroup(masked, paramsOpen)) {
+            return { kind: "paren", open: paramsOpen, close: p, before: paramsOpen - 1 };
+          }
+        }
+        return { kind: "paren", open, close: k, before: open - 1 };
+      }
+      return { kind: "paren", open, close: k, before: open - 1 };
+    }
+    if (ch === ">") {
+      if (k > 0 && masked[k - 1] === "=") return null;
+      const open = findMatchingAngleBackward(masked, k);
+      if (open < 0) return null;
+      k = open - 1;
+      continue;
+    }
+    if (ch === "]" || ch === "}") {
+      const open = findMatchingBackward(masked, k, ch === "]" ? "[" : "{", ch);
+      if (open < 0) return null;
+      k = open - 1;
+      continue;
+    }
+    if (isIdChar(ch)) {
+      let start = k;
+      while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+      const word = masked.slice(start, k + 1);
+      const before = prevSignificantIndex(masked, start - 1);
+      if (before >= 0 && masked[before] === ".") {
+        k = before - 1;
+        continue;
+      }
+      if (before >= 0 && masked[before] === ":") {
+        const p = prevSignificantIndex(masked, before - 1);
+        if (p >= 0 && masked[p] === ")") {
+          const open = findMatchingBackward(masked, p, "(", ")");
+          if (open >= 0) return { kind: "paren", open, close: p, before: open - 1 };
+        }
+        return null;
+      }
+      if (k === j) {
+        if (before < 0) return { kind: "ident", name: word, start, before: start - 1 };
+        const bch = masked[before] ?? "";
+        if (bch === "|" || bch === "&" || bch === "." || bch === ">" || bch === "]" || bch === "<") {
+          k = before;
+          continue;
+        }
+        if (isIdChar(bch)) {
+          let ps = before;
+          while (ps > 0 && isIdChar(masked[ps - 1])) ps -= 1;
+          const pw = masked.slice(ps, before + 1);
+          if (pw === "async") return { kind: "ident", name: word, start, before: start - 1 };
+          k = ps - 1;
+          continue;
+        }
+        return { kind: "ident", name: word, start, before: start - 1 };
+      }
+      k = start - 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === ".") {
+      k -= 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Index just left of an arrow's parameters (for type-context scanning back
+ * past `=>`), or -1 when the arrow cannot be resolved.
+ * @param {string} masked
+ * @param {number} arrowEqAt
+ * @returns {number}
+ */
+function skipArrowLeft(masked, arrowEqAt) {
+  const params = locateArrowParams(masked, arrowEqAt);
+  return params === null ? -1 : params.before;
+}
+
+/**
+ * Advance past a top-level `,` (or `limit`) inside a binding pattern,
+ * skipping balanced nested groups and default expressions.
+ * @param {string} text
+ * @param {number} start
+ * @param {number} limit
+ * @returns {number}
+ */
+function skipToPatternDelimiter(text, start, limit) {
+  let i = start;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  while (i < limit) {
+    const ch = text[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "," && paren === 0 && bracket === 0 && brace === 0) return i;
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Collect binding identifiers from a destructuring/identifier pattern at
+ * `start` in `text`, adding them through `add` (property keys are not
+ * bindings; shorthand keys and nested patterns are).
+ * @param {string} text
+ * @param {number} start
+ * @param {(name: string) => void} add
+ * @param {number} depth
+ * @returns {number}
+ */
+function parseBindingPattern(text, start, add, depth) {
+  if (depth > 16) return start;
+  let i = skipWhitespace(text, start);
+  while (text.startsWith("...", i)) i = skipWhitespace(text, i + 3);
+  const ch = text[i] ?? "";
+  if (ch === "") return i;
+  if (isIdStart(ch)) {
+    let j = i + 1;
+    while (isIdChar(text[j])) j += 1;
+    const name = text.slice(i, j);
+    if (name !== "this") add(name);
+    return j;
+  }
+  if (ch === "{") {
+    const close = findMatching(text, i, "{", "}");
+    if (close === -1) return i + 1;
+    let p = i + 1;
+    while (p < close) {
+      p = skipWhitespace(text, p);
+      if (p >= close) break;
+      const c = text[p] ?? "";
+      if (c === ",") {
+        p += 1;
+        continue;
+      }
+      if (text.startsWith("...", p)) {
+        p = parseBindingPattern(text, p + 3, add, depth + 1);
+        p = skipToPatternDelimiter(text, p, close);
+        continue;
+      }
+      if (c === "[") {
+        const computedClose = findMatching(text, p, "[", "]");
+        if (computedClose === -1) break;
+        p = skipWhitespace(text, computedClose + 1);
+        if (text[p] === ":") p = parseBindingPattern(text, p + 1, add, depth + 1);
+        p = skipToPatternDelimiter(text, p, close);
+        continue;
+      }
+      let keyEnd = p;
+      let key = "";
+      if (c === "'" || c === '"' || c === "`") {
+        let q = p + 1;
+        while (q < close && text[q] !== c) q += 1;
+        keyEnd = Math.min(q + 1, close);
+        key = text.slice(p + 1, q);
+      } else if (isDigit(c)) {
+        let q = p + 1;
+        while (q < close && (isDigit(text[q]) || text[q] === ".")) q += 1;
+        keyEnd = q;
+        key = text.slice(p, q);
+      } else if (isIdStart(c)) {
+        let q = p + 1;
+        while (q < close && isIdChar(text[q])) q += 1;
+        keyEnd = q;
+        key = text.slice(p, q);
+      } else {
+        p += 1;
+        continue;
+      }
+      p = skipWhitespace(text, keyEnd);
+      if (text[p] === ":") {
+        p = parseBindingPattern(text, p + 1, add, depth + 1);
+      } else if (isSimpleIdentifierWord(key)) {
+        add(key);
+      }
+      p = skipToPatternDelimiter(text, p, close);
+    }
+    return close + 1;
+  }
+  if (ch === "[") {
+    const close = findMatching(text, i, "[", "]");
+    if (close === -1) return i + 1;
+    let p = i + 1;
+    while (p < close) {
+      p = skipWhitespace(text, p);
+      if (p >= close) break;
+      const c = text[p] ?? "";
+      if (c === ",") {
+        p += 1;
+        continue;
+      }
+      p = parseBindingPattern(text, p, add, depth + 1);
+      p = skipToPatternDelimiter(text, p, close);
+      if (text[p] === ",") p += 1;
+    }
+    return close + 1;
+  }
+  return i;
+}
+
+/**
+ * Add every parameter binding in a parenthesized list to `add`. Splits
+ * top-level comma-separated parameters and takes each parameter's pattern
+ * before its optional `: type` / `= default` suffix.
+ * @param {string} masked
+ * @param {number} contentStart
+ * @param {number} closeParen
+ * @param {(name: string) => void} add
+ */
+function collectParamBindings(masked, contentStart, closeParen, add) {
+  const inner = masked.slice(contentStart, closeParen);
+  for (const rawPart of splitTopLevel(inner, ",")) {
+    let part = trimWhitespace(rawPart);
+    if (part === "") continue;
+    for (;;) {
+      let stripped = false;
+      for (const mod of ["public", "private", "protected", "readonly", "override"]) {
+        if (startsWithWord(part, 0, mod)) {
+          part = trimWhitespace(part.slice(mod.length));
+          stripped = true;
+        }
+      }
+      if (part.startsWith("...")) {
+        part = trimWhitespace(part.slice(3));
+        stripped = true;
+      }
+      if (!stripped) break;
+    }
+    if (part === "") continue;
+    let cut = part.length;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i] ?? "";
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket = Math.max(0, bracket - 1);
+      else if (ch === "{") brace += 1;
+      else if (ch === "}") brace = Math.max(0, brace - 1);
+      else if ((ch === ":" || ch === "=") && paren === 0 && bracket === 0 && brace === 0) {
+        cut = i;
+        break;
+      }
+    }
+    const pattern = trimWhitespace(part.slice(0, cut));
+    if (pattern === "") continue;
+    parseBindingPattern(pattern, 0, add, 0);
+  }
+}
+
+/** Keywords/operators whose following paren group is not a method param list. */
+const NON_METHOD_PAREN_WORDS = new Set([
+  "if", "for", "while", "switch", "catch", "with", "function", "return", "throw",
+  "typeof", "void", "delete", "await", "yield", "new", "in", "of", "instanceof",
+  "do", "else", "case", "super", "import",
+]);
+
+/**
+ * Scan a variable declarator's initializer starting just past `=` in masked
+ * text. Continues until the top-level declarator comma (returned so the
+ * caller can parse the next binding pattern), or until a declaration end:
+ * top-level `;`, newline (JS ASI), enclosing `)`/`}` (e.g. for-header),
+ * or end of input. Nested (), [], {} and masked string/template literals
+ * are skipped so their commas never look like declarator separators.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {{ kind: "comma" | "end", index: number }}
+ */
+function skipDeclaratorInitializer(masked, start) {
+  let i = skipWhitespace(masked, start);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  const limit = masked.length;
+  while (i < limit) {
+    const ch = masked[i] ?? "";
+    if (ch === "'" || ch === '"' || ch === "`") {
+      let j = i + 1;
+      while (j < limit && masked[j] !== ch) j += 1;
+      if (j >= limit) return { kind: "end", index: limit };
+      i = j + 1;
+      continue;
+    }
+    if (ch === "(") {
+      paren += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (paren === 0) return { kind: "end", index: i };
+      paren -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracket === 0) return { kind: "end", index: i };
+      bracket -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (brace === 0) return { kind: "end", index: i };
+      brace -= 1;
+      i += 1;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === ",") return { kind: "comma", index: i };
+      if (ch === ";" || ch === "\n" || ch === "\r") {
+        if (ch !== ";") {
+          // A leading comma on the next line continues the same declaration
+          // (`const a = 1\n, b = 2`); otherwise this is an ASI boundary.
+          const next = skipWhitespace(masked, i + 1);
+          if (masked[next] === ",") return { kind: "comma", index: next };
+        }
+        return { kind: "end", index: i };
+      }
+    }
+    i += 1;
+  }
+  return { kind: "end", index: limit };
+}
+
+/**
+ * Count every lexical binding occurrence of each identifier in `masked`:
+ * variable declarations, function/class declaration/expression names,
+ * enum/namespace/module declarations, parameters of functions/arrows/
+ * methods, catch parameters and destructuring patterns.
+ * Used to conservatively leave shadowed noop-handler names unjudged (#2).
+ * @param {string} masked
+ * @returns {Map<string, number>}
+ */
+function collectBindingCounts(masked) {
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  /**
+   * @param {string} name
+   */
+  const add = (name) => {
+    if (!isSimpleIdentifierWord(name) || name === "this") return;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  };
+  // Variable declarations: all top-level comma-separated declarator
+  // patterns after const/let/var (e.g. `const x = 1, h = ...;`).
+  for (const kw of ["const", "let", "var"]) {
+    let from = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, from);
+      if (at === -1) break;
+      from = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      let cursor = skipWhitespace(masked, at + kw.length);
+      for (let declarator = 0; declarator < 128; declarator += 1) {
+        if (
+          !isIdStart(masked[cursor]) &&
+          masked[cursor] !== "{" &&
+          masked[cursor] !== "[" &&
+          !masked.startsWith("...", cursor)
+        ) {
+          break;
+        }
+        const afterPattern = parseBindingPattern(masked, cursor, add, 0);
+        if (afterPattern <= cursor) break;
+        let next = skipWhitespace(masked, afterPattern);
+        if (masked[next] === "!" || masked[next] === "?") {
+          const afterModifier = skipWhitespace(masked, next + 1);
+          if (
+            masked[afterModifier] === ":" ||
+            masked[afterModifier] === "=" ||
+            masked[afterModifier] === "," ||
+            masked[afterModifier] === ";" ||
+            masked[afterModifier] === ")"
+          ) {
+            next = afterModifier;
+          }
+        }
+        if (masked[next] === ":") {
+          const typeEnd = skipTypeAt(masked, next + 1);
+          if (typeEnd === -1) break;
+          next = skipWhitespace(masked, typeEnd);
+        }
+        if (startsWithWord(masked, next, "of") || startsWithWord(masked, next, "in")) break;
+        if (masked[next] === "=" && masked[next + 1] !== ">" && masked[next + 1] !== "=") {
+          const sep = skipDeclaratorInitializer(masked, next + 1);
+          if (sep.kind === "comma") {
+            cursor = skipWhitespace(masked, sep.index + 1);
+            continue;
+          }
+          break;
+        }
+        if (masked[next] === ",") {
+          cursor = skipWhitespace(masked, next + 1);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  // Function declarations/expressions: name binding and parameters.
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("function", from);
+    if (at === -1) break;
+    from = at + "function".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "function".length])) continue;
+    let i = skipWhitespace(masked, at + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (isIdStart(masked[i])) {
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      add(masked.slice(i, j));
+      i = skipWhitespace(masked, j);
+    }
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    collectParamBindings(masked, i + 1, close, add);
+  }
+  // Class declarations/named class expressions: `class Name ...`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("class", from);
+    if (at === -1) break;
+    from = at + "class".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "class".length]) || masked[at - 1] === ".") continue;
+    const i = skipWhitespace(masked, at + "class".length);
+    if (!isIdStart(masked[i])) continue;
+    let j = i + 1;
+    while (isIdChar(masked[j])) j += 1;
+    const name = masked.slice(i, j);
+    if (name !== "extends" && name !== "implements") add(name);
+  }
+  // TS enum/namespace/module declarations: `enum Name ...`, `namespace A.B ...`.
+  for (const kw of ["enum", "namespace", "module"]) {
+    from = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, from);
+      if (at === -1) break;
+      from = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      const i = skipWhitespace(masked, at + kw.length);
+      if (!isIdStart(masked[i])) continue;
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      add(masked.slice(i, j));
+    }
+  }
+  // Arrow functions: parenthesized or single identifier params.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("=>", from);
+    if (at === -1) break;
+    from = at + 2;
+    const params = locateArrowParams(masked, at);
+    if (params === null) continue;
+    if (params.kind === "paren") {
+      collectParamBindings(masked, params.open + 1, params.close, add);
+    } else {
+      add(params.name);
+    }
+  }
+  // Catch parameters: `catch (e)`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("catch", from);
+    if (at === -1) break;
+    from = at + "catch".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "catch".length]) || masked[at - 1] === ".") continue;
+    const i = skipWhitespace(masked, at + "catch".length);
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    collectParamBindings(masked, i + 1, close, add);
+  }
+  // Method/function-like parameter lists `name(...) [: Return] {` (covers
+  // class/object methods and also re-counts function declaration params;
+  // duplicate counts only make a name more conservatively shadowed).
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("(", from);
+    if (at === -1) break;
+    from = at + 1;
+    const before = prevSignificantIndex(masked, at - 1);
+    if (before < 0 || !isIdChar(masked[before])) continue;
+    let start = before;
+    while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+    const word = masked.slice(start, before + 1);
+    if (NON_METHOD_PAREN_WORDS.has(word)) continue;
+    const close = findMatching(masked, at, "(", ")");
+    if (close === -1) continue;
+    let after = skipWhitespace(masked, close + 1);
+    if (masked[after] === ":") {
+      const typeEnd = skipTypeAt(masked, after + 1);
+      if (typeEnd === -1) continue;
+      after = skipWhitespace(masked, typeEnd);
+    }
+    if (masked[after] !== "{") continue;
+    collectParamBindings(masked, at + 1, close, add);
+  }
+  return counts;
+}
+
+/**
  * Names bound in this masked file to a noop promise handler (#280):
  * function declarations with noop bodies and const/let/var initialisers
  * that are noop handlers or aliases of an already-collected name
  * (bounded fixpoint passes for alias chains). Best-effort linear scan:
  * a TS type annotation (`const h: T = ...`, `function h(): void {...}`)
  * is skipped to the `=`/`{`, and exotic shapes simply stay unjudged.
+ * A name with any additional lexical binding in the file (parameter,
+ * block-scoped declaration, catch binding, ...) is conservatively left
+ * unresolved so shadowed references are never flagged (#2).
  * @param {string} masked
  * @returns {Set<string>}
  */
 function collectNoopHandlerNames(masked) {
   /** @type {Set<string>} */
   const names = new Set();
+  /** @type {Map<string, number>} */
+  const noopCounts = new Map();
+  /**
+   * @param {string} name
+   */
+  const recordNoop = (name) => {
+    names.add(name);
+    noopCounts.set(name, (noopCounts.get(name) ?? 0) + 1);
+  };
   // Function declarations: `function name(...) { ... }` (async allowed).
   let from = 0;
   for (;;) {
@@ -897,15 +1809,16 @@ function collectNoopHandlerNames(masked) {
     if (closeParen === -1) continue;
     j = skipWhitespace(masked, closeParen + 1);
     if (masked[j] === ":") {
-      // Return-type annotation: skip to the body brace.
-      const braceAt = masked.indexOf("{", j);
-      if (braceAt === -1) continue;
-      j = braceAt;
+      // Return-type annotation: parse the complete type so an object type
+      // literal (`: {}` / `: { ok: boolean }`) is not mistaken for the body.
+      const typeEnd = skipTypeAt(masked, j + 1);
+      if (typeEnd === -1) continue;
+      j = skipWhitespace(masked, typeEnd);
     }
     if (masked[j] !== "{") continue;
     const closeBrace = findMatching(masked, j, "{", "}");
     if (closeBrace === -1) continue;
-    if (isNoopBody(masked.slice(j + 1, closeBrace))) names.add(name);
+    if (isNoopBody(masked.slice(j + 1, closeBrace))) recordNoop(name);
   }
   // Variable declarations, repeated so alias chains resolve (bounded).
   for (let pass = 0; pass < 8; pass += 1) {
@@ -971,14 +1884,21 @@ function collectNoopHandlerNames(masked) {
         const init = masked.slice(initStart, end);
         const trimmed = trimWhitespace(init);
         if (isNoopPromiseHandler(init) || (isSimpleIdentifierWord(trimmed) && names.has(trimmed))) {
-          names.add(name);
+          recordNoop(name);
           grew = true;
         }
       }
     }
     if (!grew) break;
   }
-  return names;
+  if (names.size === 0) return names;
+  const bindings = collectBindingCounts(masked);
+  /** @type {Set<string>} */
+  const resolved = new Set();
+  for (const name of names) {
+    if ((noopCounts.get(name) ?? 0) >= (bindings.get(name) ?? 0)) resolved.add(name);
+  }
+  return resolved;
 }
 
 /**
@@ -1002,17 +1922,22 @@ function callArgText(masked, parenAt, argIndex) {
  * True when the call at `parenAt` in masked text has a noop handler at
  * `argIndex` (0 for `.catch(fn)`, 1 for `.then(ok, onRejected)` — #450:
  * a two-arg `.then` rejection handler swallows exactly like `.catch`),
- * additionally resolving same-file noop handler names (#280).
+ * additionally resolving same-file noop handler names (#280). The name
+ * index is resolved lazily so inline-only files never pay for the collect.
  * @param {string} masked
  * @param {number} parenAt
  * @param {number} argIndex
- * @param {Set<string>} [noopNames] same-file noop handler names (#280)
+ * @param {() => Set<string>} getNoopNames
  * @returns {boolean}
  */
-function callHasNoopHandler(masked, parenAt, argIndex, noopNames) {
+function callHasNoopHandler(masked, parenAt, argIndex, getNoopNames) {
   const arg = callArgText(masked, parenAt, argIndex);
   if (arg === null) return false;
-  return isNoopPromiseHandler(arg, noopNames);
+  const trimmed = trimWhitespace(arg);
+  if (isSimpleIdentifierWord(trimmed) || (startsWithWord(trimmed, 0, "async") && isSimpleIdentifierWord(trimWhitespace(trimmed.slice(5))))) {
+    return isNoopPromiseHandler(arg, getNoopNames());
+  }
+  return isNoopPromiseHandler(arg, undefined);
 }
 
 /**
@@ -1023,9 +1948,16 @@ function callHasNoopHandler(masked, parenAt, argIndex, noopNames) {
 function findEmptyCatchOffsetsInMasked(original, masked) {
   /** @type {number[]} */
   const offsets = [];
-  // Same-file noop handler names for identifier `.catch(handler)` (#280),
-  // computed once per file and only when a catch spelling is present.
-  const noopNames = masked.includes("catch") ? collectNoopHandlerNames(masked) : undefined;
+  // Same-file noop handler names for identifier promise handlers (#280),
+  // computed at most once per file and only when an identifier handler is
+  // encountered (inline handlers never need the name index). Not keyed on
+  // the `catch` spelling: `.then(ok, h)` and bracketed forms need it too.
+  /** @type {Set<string> | undefined} */
+  let cachedNoopNames;
+  const getNoopNames = () => {
+    if (cachedNoopNames === undefined) cachedNoopNames = collectNoopHandlerNames(masked);
+    return cachedNoopNames;
+  };
   let from = 0;
   for (;;) {
     const at = masked.indexOf("catch", from);
@@ -1036,7 +1968,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (prev === ".") {
       // Promise handler: `.catch(...)` / `?.catch(...)`.
       const parenAt = skipWhitespace(masked, at + "catch".length);
-      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 0, noopNames)) offsets.push(at);
+      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 0, getNoopNames)) offsets.push(at);
       continue;
     }
     if (isIdChar(masked[at + "catch".length])) continue; // e.g. `catcher`
@@ -1063,7 +1995,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (masked[at - 1] !== ".") continue;
     if (!startsWithWord(masked, at, "then")) continue;
     const parenAt = skipWhitespace(masked, at + "then".length);
-    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 1, noopNames)) offsets.push(at);
+    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 1, getNoopNames)) offsets.push(at);
   }
   // Bracketed promise forms: `p["catch"](() => {})`, `p["then"](ok, () => {})`.
   let bFrom = 0;
@@ -1076,7 +2008,7 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     const parenAt = skipWhitespace(masked, br.end);
     if (
       masked[parenAt] === "(" &&
-      callHasNoopHandler(masked, parenAt, br.content === "catch" ? 0 : 1, noopNames)
+      callHasNoopHandler(masked, parenAt, br.content === "catch" ? 0 : 1, getNoopNames)
     ) {
       offsets.push(at);
     }
@@ -1199,12 +2131,554 @@ export function hasFocusedOrSkippedTest(text) {
   return hasFocusedOrSkippedInMasked(text, maskNonCode(text));
 }
 
+/** Keywords that introduce a type expression to their right. */
+const TYPE_CONTEXT_WORDS = new Set([
+  "as",
+  "satisfies",
+  "extends",
+  "implements",
+  "keyof",
+  "typeof",
+  "readonly",
+  "infer",
+  "is",
+  "asserts",
+  "new",
+  "unique",
+  "abstract",
+]);
+
+/** Statement/value keywords that end a type-context scan (not a type). */
+const VALUE_BOUNDARY_WORDS = new Set([
+  "const",
+  "let",
+  "var",
+  "return",
+  "throw",
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "try",
+  "else",
+  "do",
+  "break",
+  "continue",
+  "function",
+  "class",
+  "enum",
+  "with",
+  "yield",
+  "await",
+  "case",
+  "default",
+  "delete",
+  "void",
+]);
+
+/**
+ * True when the `=` at `eqAt` is the RHS introducer of a `type Name[<...>] =`
+ * declaration in masked text.
+ * @param {string} masked
+ * @param {number} eqAt
+ * @returns {boolean}
+ */
+function isTypeAliasEquals(masked, eqAt) {
+  let p = prevSignificantIndex(masked, eqAt - 1);
+  if (p < 0) return false;
+  if (masked[p] === ">") {
+    const open = findMatchingAngleBackward(masked, p);
+    if (open < 0) return false;
+    p = prevSignificantIndex(masked, open - 1);
+  }
+  if (p < 0 || !isIdChar(masked[p])) return false;
+  let start = p;
+  while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+  if (start > 0 && masked[start - 1] === ".") return false;
+  p = prevSignificantIndex(masked, start - 1);
+  if (p < 0 || !isIdChar(masked[p])) return false;
+  let wStart = p;
+  while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
+  if (masked.slice(wStart, p + 1) !== "type") return false;
+  const before = prevSignificantIndex(masked, wStart - 1);
+  return before < 0 || masked[before] !== ".";
+}
+
+/**
+ * Index of the enclosing unmatched `<` before `pos` (ignoring `=>`), or -1.
+ * @param {string} masked
+ * @param {number} pos
+ * @returns {number}
+ */
+function findEnclosingAngleOpen(masked, pos) {
+  let depth = 0;
+  const limit = Math.max(0, pos - 4096);
+  for (let i = pos - 1; i >= limit; i -= 1) {
+    const ch = masked[i] ?? "";
+    if (ch === ">") {
+      if (i > 0 && masked[i - 1] === "=") continue;
+      if (masked[i + 1] === "=") continue;
+      depth += 1;
+    } else if (ch === "<") {
+      if (masked[i + 1] === "=") continue;
+      if (depth === 0) return i;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * @param {string} word
+ * @returns {boolean}
+ */
+function isTypeAngleLeadWord(word) {
+  return (
+    word === "new" ||
+    word === "extends" ||
+    word === "implements" ||
+    word === "function" ||
+    word === "class" ||
+    word === "interface" ||
+    word === "type" ||
+    word === "enum" ||
+    word === "namespace" ||
+    word === "declare" ||
+    word === "as" ||
+    word === "satisfies" ||
+    word === "keyof" ||
+    word === "typeof" ||
+    word === "readonly" ||
+    word === "infer" ||
+    word === "unique" ||
+    word === "abstract"
+  );
+}
+
+/**
+ * True when the `<...>` starting at `ltAt` is a type argument/parameter
+ * list (in a type annotation, `type`/`interface`/`class` header, `new`,
+ * `extends`/`implements`, `as`/`satisfies`, or generic call/arrow `(...)`),
+ * not an ordinary comparison in a value expression.
+ * @param {string} masked
+ * @param {number} ltAt
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function isAngleTypeArgs(masked, ltAt, depth) {
+  if (depth > 24) return false;
+  const close = findMatchingAngleForward(masked, ltAt);
+  if (close < 0) return false;
+  const p = prevSignificantIndex(masked, ltAt - 1);
+  if (p < 0) return false;
+  if (isIdChar(masked[p])) {
+    let tokenStart = p;
+    for (;;) {
+      while (tokenStart > 0 && isIdChar(masked[tokenStart - 1])) tokenStart -= 1;
+      const beforeDot = prevSignificantIndex(masked, tokenStart - 1);
+      if (beforeDot >= 0 && masked[beforeDot] === ".") {
+        const beforeName = prevSignificantIndex(masked, beforeDot - 1);
+        if (beforeName >= 0 && isIdChar(masked[beforeName])) {
+          tokenStart = beforeName;
+          continue;
+        }
+      }
+      break;
+    }
+    const beforeToken = prevSignificantIndex(masked, tokenStart - 1);
+    if (beforeToken >= 0 && isIdChar(masked[beforeToken])) {
+      let wStart = beforeToken;
+      while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
+      const word = masked.slice(wStart, beforeToken + 1);
+      if (isTypeAngleLeadWord(word)) return true;
+      if (word === "const" || word === "let" || word === "var" || word === "return") return false;
+    }
+    const after = skipWhitespace(masked, close + 1);
+    if (masked[after] === "(") return true;
+    return isTypeContextAt(masked, tokenStart, depth + 1);
+  }
+  if (masked[p] === "=") {
+    const after = skipWhitespace(masked, close + 1);
+    return masked[after] === "(";
+  }
+  return false;
+}
+
+/**
+ * Innermost enclosing `(`/`[`/`{` before `start`, or null. Skips complete
+ * balanced groups while scanning backwards.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {{ ch: string, index: number } | null}
+ */
+function findEnclosingOpenerBackward(masked, start) {
+  const limit = Math.max(0, start - 4096);
+  let i = start;
+  while (i >= limit) {
+    const ch = masked[i] ?? "";
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return null;
+      i = open - 1;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") return { ch, index: i };
+    i -= 1;
+  }
+  return null;
+}
+
+/**
+ * True when an enclosing ternary `?` precedes the colon at `colonAt`
+ * (ignoring optional-`?` markers directly before the colon and nullish /
+ * optional-chain `?` spellings).
+ * @param {string} masked
+ * @param {number} colonAt
+ * @returns {boolean}
+ */
+function hasTopLevelQuestionBefore(masked, colonAt) {
+  let start = colonAt - 1;
+  const direct = prevSignificantIndex(masked, start);
+  if (direct >= 0 && masked[direct] === "?") start = direct - 1;
+  const limit = Math.max(0, colonAt - 2048);
+  let i = start;
+  let guard = 0;
+  while (i >= limit && guard < 2048) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return false;
+      i = open - 1;
+      continue;
+    }
+    if (ch === "?") {
+      const prev = i > 0 ? (masked[i - 1] ?? "") : "";
+      const next = masked[i + 1] ?? "";
+      if (next === "?" || next === "." || next === ":" || prev === "?") {
+        i -= 2;
+        continue;
+      }
+      return true;
+    }
+    if (ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "(" || ch === "[" || ch === "=") {
+      return false;
+    }
+    i -= 1;
+  }
+  return false;
+}
+
+/** Declaration/modifier keywords whose statement can carry a type annotation. */
+const TYPE_DECL_WORDS = new Set(["let", "const", "var", "function", "class", "declare", "using"]);
+
+/**
+ * True when the statement containing `colonAt` (back to `boundary`, an
+ * enclosing `{` index or -1) is a declaration carrying a type annotation
+ * such as `let x: T`. The annotated LHS token itself is skipped so an
+ * object property literally named `const`/`let` is not mistaken for one.
+ * @param {string} masked
+ * @param {number} boundary
+ * @param {number} colonAt
+ * @returns {boolean}
+ */
+function statementHasTypeDeclarationKeyword(masked, boundary, colonAt) {
+  const limit = Math.max(boundary + 1, colonAt - 2048);
+  let i = colonAt - 1;
+  let checkedLhs = false;
+  let guard = 0;
+  while (i >= limit && guard < 2048) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < limit) return false;
+      i = open - 1;
+      if (!checkedLhs) checkedLhs = true;
+      continue;
+    }
+    if (ch === ";" || ch === "{" || ch === "}" || ch === "(" || ch === "[" || ch === "," || ch === "=") {
+      return false;
+    }
+    if (isIdChar(ch)) {
+      let start = i;
+      while (start > boundary + 1 && isIdChar(masked[start - 1])) start -= 1;
+      const word = masked.slice(start, i + 1);
+      const before = prevSignificantIndex(masked, start - 1);
+      if (before >= 0 && masked[before] === ".") {
+        i = before - 1;
+        continue;
+      }
+      if (!checkedLhs) {
+        checkedLhs = true;
+        i = start - 1;
+        continue;
+      }
+      if (TYPE_DECL_WORDS.has(word)) return true;
+      if (word === "case" || word === "default" || word === "return" || word === "throw" || word === "break" || word === "continue") {
+        return false;
+      }
+      i = start - 1;
+      continue;
+    }
+    i -= 1;
+  }
+  return false;
+}
+
+/**
+ * Classify a `{` in masked text as a type literal/body ("type"), a class
+ * body ("class"), or any other brace ("other").
+ * @param {string} masked
+ * @param {number} braceAt
+ * @param {number} depth
+ * @returns {"type" | "class" | "other"}
+ */
+function classifyBraceKind(masked, braceAt, depth) {
+  if (depth > 24) return "other";
+  const before = prevSignificantIndex(masked, braceAt - 1);
+  if (before < 0) return "other";
+  const ch = masked[before] ?? "";
+  if (ch === ":") return isColonTypeAnnotation(masked, before, depth + 1) ? "type" : "other";
+  if (ch === "=") {
+    if (isTypeAliasEquals(masked, before)) return "type";
+    const angleOpen = findEnclosingAngleOpen(masked, before);
+    if (angleOpen >= 0 && isAngleTypeArgs(masked, angleOpen, depth + 1)) return "type";
+    return "other";
+  }
+  if (ch === "|" || ch === "&" || ch === "(" || ch === "," || ch === "<") {
+    return isTypeContextAt(masked, braceAt, depth + 1) ? "type" : "other";
+  }
+  if (ch === ">") {
+    if (before > 0 && masked[before - 1] === "=") {
+      return isTypeContextAt(masked, braceAt, depth + 1) ? "type" : "other";
+    }
+    const open = findMatchingAngleBackward(masked, before);
+    if (open < 0) return "other";
+    return classifyDeclarationHeaderBrace(masked, prevSignificantIndex(masked, open - 1), depth + 1);
+  }
+  if (isIdChar(ch)) {
+    return classifyDeclarationHeaderBrace(masked, before, depth + 1);
+  }
+  return "other";
+}
+
+/**
+ * Scan a declaration header leftwards from `startIndex` for `interface`
+ * ("type") or `class` ("class"); other constructs are "other".
+ * @param {string} masked
+ * @param {number} startIndex
+ * @param {number} depth
+ * @returns {"type" | "class" | "other"}
+ */
+function classifyDeclarationHeaderBrace(masked, startIndex, depth) {
+  if (depth > 24) return "other";
+  const limit = Math.max(0, startIndex - 1024);
+  let i = prevSignificantIndex(masked, startIndex);
+  let guard = 0;
+  while (i >= limit && guard < 256) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return "other";
+      i = prevSignificantIndex(masked, open - 1);
+      continue;
+    }
+    if (ch === ">") {
+      if (i > 0 && masked[i - 1] === "=") return "other";
+      const open = findMatchingAngleBackward(masked, i);
+      if (open < 0) return "other";
+      i = prevSignificantIndex(masked, open - 1);
+      continue;
+    }
+    if (ch === "{" || ch === "}" || ch === ";" || ch === "=" || ch === "," || ch === ":" || ch === "?") {
+      return "other";
+    }
+    if (isIdChar(ch)) {
+      let start = i;
+      while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+      const word = masked.slice(start, i + 1);
+      const before = prevSignificantIndex(masked, start - 1);
+      if (before >= 0 && masked[before] === ".") {
+        i = before - 1;
+        continue;
+      }
+      if (word === "interface") return "type";
+      if (word === "class") return "class";
+      if (
+        word === "enum" || word === "namespace" || word === "module" ||
+        word === "function" || word === "if" || word === "for" ||
+        word === "while" || word === "switch" || word === "catch" ||
+        word === "with" || word === "else" || word === "do" ||
+        word === "try" || word === "finally" || word === "return" ||
+        word === "const" || word === "let" || word === "var" ||
+        word === "new" || word === "typeof" || word === "await" ||
+        word === "yield" || word === "throw"
+      ) {
+        return "other";
+      }
+      i = before;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "<") return "other";
+    i -= 1;
+  }
+  return "other";
+}
+
+/**
+ * True when the colon at `colonAt` is a TypeScript type annotation colon
+ * (declaration, parameter, return type, type-literal/interface/class
+ * member), not an object-literal value separator, ternary colon or label.
+ * @param {string} masked
+ * @param {number} colonAt
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function isColonTypeAnnotation(masked, colonAt, depth) {
+  if (depth > 24) return false;
+  if (hasTopLevelQuestionBefore(masked, colonAt)) return false;
+  const before = prevSignificantIndex(masked, colonAt - 1);
+  if (before < 0) return false;
+  if (masked[before] === ")") return true;
+  const opener = findEnclosingOpenerBackward(masked, colonAt - 1);
+  if (opener !== null) {
+    if (opener.ch === "(") return true;
+    if (opener.ch === "[") return isTypeContextAt(masked, opener.index, depth + 1);
+    if (opener.ch === "{") {
+      const kind = classifyBraceKind(masked, opener.index, depth + 1);
+      if (kind === "type" || kind === "class") return true;
+      return statementHasTypeDeclarationKeyword(masked, opener.index, colonAt);
+    }
+    return false;
+  }
+  return statementHasTypeDeclarationKeyword(masked, -1, colonAt);
+}
+
+/**
+ * True when the position at `at` sits in a TypeScript type position,
+ * used to gate operators (`=`, `,`, `=>`) that appear in both type and
+ * value syntax (#4). Scans backwards from `at` with bounded lookback.
+ * @param {string} masked
+ * @param {number} at
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function isTypeContextAt(masked, at, depth) {
+  if (depth > 24) return false;
+  const limit = Math.max(0, at - 4096);
+  let i = prevSignificantIndex(masked, at - 1);
+  let guard = 0;
+  while (i >= limit && guard < 2048) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")") {
+      const open = findMatchingBackward(masked, i, "(", ")");
+      if (open < 0) return false;
+      i = prevSignificantIndex(masked, open - 1);
+      continue;
+    }
+    if (ch === "]" || ch === "}") {
+      const openChar = ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return false;
+      i = prevSignificantIndex(masked, open - 1);
+      continue;
+    }
+    if (ch === ">") {
+      if (i > 0 && masked[i - 1] === "=") {
+        const before = skipArrowLeft(masked, i - 1);
+        if (before < 0) return false;
+        i = prevSignificantIndex(masked, before);
+        continue;
+      }
+      const open = findMatchingAngleBackward(masked, i);
+      if (open < 0) return false;
+      i = prevSignificantIndex(masked, open - 1);
+      continue;
+    }
+    if (ch === "(") return isTypeContextAt(masked, i, depth + 1);
+    if (ch === "[") return isTypeContextAt(masked, i, depth + 1);
+    if (ch === "{") return classifyBraceKind(masked, i, depth + 1) !== "other";
+    if (ch === "<") return isAngleTypeArgs(masked, i, depth + 1);
+    if (ch === ":") return isColonTypeAnnotation(masked, i, depth + 1);
+    if (ch === "=") {
+      if (i + 1 < masked.length && masked[i + 1] === ">") {
+        const before = skipArrowLeft(masked, i);
+        if (before < 0) return false;
+        i = prevSignificantIndex(masked, before);
+        continue;
+      }
+      const prev = i > 0 ? (masked[i - 1] ?? "") : "";
+      const next = masked[i + 1] ?? "";
+      if (
+        next === "=" || prev === "=" || prev === "!" || prev === "+" ||
+        prev === "-" || prev === "*" || prev === "/" || prev === "%" ||
+        prev === "&" || prev === "|" || prev === "^"
+      ) {
+        return false;
+      }
+      if (isTypeAliasEquals(masked, i)) return true;
+      const angleOpen = findEnclosingAngleOpen(masked, i);
+      if (angleOpen >= 0 && isAngleTypeArgs(masked, angleOpen, depth + 1)) return true;
+      return false;
+    }
+    if (ch === ";") return false;
+    if (ch === "," || ch === "." || ch === "|" || ch === "&") {
+      i -= 1;
+      continue;
+    }
+    if (isIdChar(ch)) {
+      let start = i;
+      while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+      const word = masked.slice(start, i + 1);
+      const before = prevSignificantIndex(masked, start - 1);
+      if (before >= 0 && masked[before] === ".") {
+        i = before - 1;
+        continue;
+      }
+      if (TYPE_CONTEXT_WORDS.has(word)) return true;
+      if (VALUE_BOUNDARY_WORDS.has(word)) return false;
+      i = prevSignificantIndex(masked, start - 1);
+      continue;
+    }
+    if (ch === "?" || ch === "!" || ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" || ch === "^" || ch === "~") {
+      return false;
+    }
+    i -= 1;
+  }
+  return false;
+}
+
 /**
  * Explicit `any` in a type position in masked text (#281): a standalone
  * `any` word whose previous non-whitespace token is a type introducer
- * (`:`, `<`, `,`, `(`, `|`, `&`, `[`, `=`, `?`) or one of the keywords
- * `as`/`extends`/`satisfies`/`is`/`readonly`/`keyof` (#508). Member access
- * (`x.any`), calls
+ * (`:`, `<`, `(`, `|`, `&`, `[`, `?`) or one of the keywords
+ * `as`/`extends`/`satisfies`/`is`/`readonly`/`keyof` (#508), or an
+ * operator that only introduces a type in a type context (`=`, `,`, and
+ * arrow `=>` return position, #4). Member access (`x.any`), calls
  * (`any(...)`), declaration names (`const any`), property names
  * (`{ any: ... }`) and identifiers merely containing `any` are not
  * flagged. Comments/strings/regexes are already masked out, so prose
@@ -1245,7 +2719,12 @@ function hasExplicitAnyInMasked(masked) {
       if (isIdChar(beforeParen) || beforeParen === ")" || beforeParen === "]" || beforeParen === ".") continue;
       return true;
     }
-    if (prevCh === ":" || prevCh === "<" || prevCh === "," || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "=" || prevCh === "?") {
+    if (prevCh === ":") return true;
+    if (prevCh === "=" || prevCh === "," || (prevCh === ">" && p > 0 && masked[p - 1] === "=")) {
+      if (isTypeContextAt(masked, at, 0)) return true;
+      continue;
+    }
+    if (prevCh === "<" || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "?") {
       return true;
     }
   }
@@ -1253,23 +2732,29 @@ function hasExplicitAnyInMasked(masked) {
 
 /**
  * `@ts-ignore`/`@ts-nocheck`/`@ts-expect-error` directive in comment
- * position (#281/#509): the occurrence must sit in masked-out (non-code)
- * text and its line prefix must end at a comment opener (`//`, `/*`, or a
- * docblock `*`), so the same spelling inside a string literal is not
- * flagged.
+ * position (#281/#509): the occurrence must sit inside a real comment span
+ * (not a string/template/regex that merely contains the spelling) and its
+ * line prefix must end at a comment opener (`//`, `/*`, or a docblock `*`).
  * @param {string} original
- * @param {string} masked
+ * @param {{ start: number, end: number, line: boolean }[]} comments
  * @returns {boolean}
  */
-function hasTsIgnoreInText(original, masked) {
+function hasTsIgnoreInComments(original, comments) {
   for (const needle of ["@ts-ignore", "@ts-nocheck", "@ts-expect-error"]) {
     let from = 0;
+    let commentIndex = 0;
     for (;;) {
       const at = original.indexOf(needle, from);
       if (at === -1) break;
       from = at + needle.length;
-      const m = masked[at];
-      if (m === undefined || !isWhitespace(m)) continue;
+      while (
+        commentIndex < comments.length &&
+        (comments[commentIndex]?.end ?? 0) <= at
+      ) {
+        commentIndex += 1;
+      }
+      const comment = comments[commentIndex];
+      if (comment === undefined || at < comment.start || at + needle.length > comment.end) continue;
       const lineStart = original.lastIndexOf("\n", at - 1) + 1;
       const prefix = trimWhitespace(original.slice(lineStart, at));
       if (prefix === "" || prefix.endsWith("//") || prefix.endsWith("/*") || prefix.endsWith("*")) return true;
@@ -1281,10 +2766,11 @@ function hasTsIgnoreInText(original, masked) {
 /**
  * @param {string} original
  * @param {string} masked
+ * @param {{ start: number, end: number, line: boolean }[]} comments
  * @returns {boolean}
  */
-function hasExplicitAnyOrTsIgnoreInMasked(original, masked) {
-  return hasExplicitAnyInMasked(masked) || hasTsIgnoreInText(original, masked);
+function hasExplicitAnyOrTsIgnoreInMasked(original, masked, comments) {
+  return hasExplicitAnyInMasked(masked) || hasTsIgnoreInComments(original, comments);
 }
 
 /**
@@ -1295,7 +2781,8 @@ function hasExplicitAnyOrTsIgnoreInMasked(original, masked) {
  * @returns {boolean}
  */
 export function hasExplicitAnyOrTsIgnore(text) {
-  return hasExplicitAnyOrTsIgnoreInMasked(text, maskNonCode(text));
+  const { masked, comments } = scanNonCode(text);
+  return hasExplicitAnyOrTsIgnoreInMasked(text, masked, comments);
 }
 
 /** @type {string[]} */
@@ -1308,10 +2795,10 @@ function check(path) {
   const rel = relative(ROOT, path);
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
-  const masked = maskNonCode(text);
+  const { masked, comments } = scanNonCode(text);
   if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
-  if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck/@ts-expect-error (no-suppression gate, #281)`);
+  if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked, comments)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck/@ts-expect-error (no-suppression gate, #281)`);
 }
 
 /**
