@@ -70,6 +70,10 @@ the graceful first step. `swarm_kill{name, force?}` executes, in order:
    commits (`commitsAhead > 0` and not `landed`) and `force` is not set,
    refuse with `ERROR: … unlanded work …` (agy: "`kill` deletes the workspace,
    so land the change first", native_swarm SKILL). `force:true` overrides.
+   A clean workspace whose HEAD commit is already an ancestor of project
+   HEAD auto-sets `landed` on refresh (#524); after a cherry-pick or for an
+   unmerged branch the coordinator marks it with CLI `land <runId> <member>
+   [--project <dir>]`. Dirty workspaces still veto (never landed).
 3. Set `state:"killed"` + `killedAt` in `members.json` (the cooperative flag
    the park loop polls — a parked worker returns outcome `"killed"` and stops
    itself; a working worker sees it at its next park/post).
@@ -324,11 +328,11 @@ Core exports (argv `spawnSync` only, never shell; all git failures →
 export function gitCommonDirFor(projectDir: string): string | null        // null when not a repo
 export function createMemberWorkspace(runDir, projectDir, memberName, mode: WorkspaceMode, options?): MemberWorkspace
   // inherit → {mode, path: projectDir}
-  // share   → git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD; records baseHead + dirtyAtAdd (git status --porcelain on projectDir)
-  // branch  → git clone --shared <repo> <wsDir> then checkout -b teamwork/<runId>/<member>
-export function refreshMemberWorkspace(runDir, memberName, options?): MemberWorkspace  // commitsAhead = rev-list --count <baseHead>..HEAD (share/branch), dirty = status --porcelain non-empty
-export function landMemberWorkspace(runDir, memberName, options?): { landed: boolean; commitsAhead: number }  // landed:= commitsAhead===0 || explicitly marked via markWorkspaceLanded
-export function markWorkspaceLanded(runDir, memberName, options?): MemberWorkspace
+  // share   → git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD; fresh non-bare share seeds the parent working tree (modified/staged/untracked via temp GIT_INDEX_FILE + add -A/write-tree → read-tree -u --reset + reset -q, #526); records baseHead + dirtyAtAdd (git status --porcelain --untracked-files=all on projectDir)
+  // branch  → git clone --no-local --no-hardlinks <repo> <wsDir> (isolated object store, no alternates, #527) then checkout -b teamwork/<runId>/<member>
+export function refreshMemberWorkspace(runDir, memberName, options?): MemberWorkspace  // commitsAhead = rev-list --count <baseHead>..HEAD (share/branch), dirty = status --porcelain --untracked-files=all non-empty; landed auto-set when clean and workspace HEAD is already an ancestor of project HEAD (#524)
+export function landMemberWorkspace(runDir, memberName, options?): { landed: boolean; commitsAhead: number }  // landed:= !dirty && (commitsAhead===0 || workspace.landed===true (explicit CLI land or merged-ancestry auto-land))
+export function markWorkspaceLanded(runDir, memberName, options?): MemberWorkspace  // CLI: opencode-teamwork land <runId> <member> [--project <dir>]
 export function removeMemberWorkspace(runDir, memberName, options?): void  // git worktree remove --force / rm clone dir; inherit → no-op; refuses path escaping .teamwork-workspaces dir
 export function pinRunHead(runDir, options?): { headSha?: string; branch?: string; dirty?: boolean }  // writes into run.json (additive fields), read via loadRun
 ```

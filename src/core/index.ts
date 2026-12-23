@@ -68,6 +68,7 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -620,14 +621,53 @@ export function setGitPathForTest(path: string | null): void {
  * spawn creates commits, so identity never affects a core outcome.
  * HOME/XDG_CONFIG_HOME likewise stay out, so no ambient global config
  * file is consulted — callers pass explicit `-C`/cwd instead.
+ *
+ * PATH is forwarded only through {@link trustedGitPathEnv} (#529): the
+ * allowlist NAME stays ["PATH"] (#351 pins the list), but the inherited
+ * value is filtered to absolute entries whose canonical directory passes
+ * {@link trustedBinDir}, so a repo-configured filter/helper (e.g.
+ * filter.lfs.process = git-lfs filter-process) cannot be shadowed by a
+ * writable/temp PATH entry ahead of the real helper.
  */
 export const GIT_ENV_ALLOWLIST: readonly string[] = ["PATH"];
+
+/**
+ * Filter the inherited PATH for core git spawns (#529): keep absolute
+ * entries whose canonical directory passes {@link trustedBinDir}, dropping
+ * duplicates and preserving PATH order. A temp/evil shadow dir is skipped;
+ * when no entry survives the variable is omitted (fail closed).
+ */
+function trustedGitPathEnv(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const entry of raw.split(delimiter)) {
+    if (entry === "" || !isAbsolute(entry)) continue;
+    let canonical: string;
+    try {
+      canonical = realpathSync.native(entry);
+    } catch {
+      continue;
+    }
+    if (!trustedBinDir(canonical)) continue;
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    kept.push(canonical);
+  }
+  return kept.length === 0 ? undefined : kept.join(delimiter);
+}
 
 function scrubbedGitEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {};
   for (const name of GIT_ENV_ALLOWLIST) {
     const value = process.env[name];
-    if (value !== undefined) env[name] = value;
+    if (value === undefined) continue;
+    if (name === "PATH") {
+      const filtered = trustedGitPathEnv(value);
+      if (filtered !== undefined) env[name] = filtered;
+      continue;
+    }
+    env[name] = value;
   }
   // Deterministic (English) git diagnostics: the not-a-repo verdict in
   // gitCommonDirFor is matched on stderr text (#392), so a localized git
@@ -637,10 +677,47 @@ function scrubbedGitEnv(): Record<string, string | undefined> {
   return env;
 }
 
-function runGit(args: readonly string[], cwd?: string): GitRunResult {
+/**
+ * Config hardening prepended to EVERY core git spawn (#528): repo-local
+ * `.git/config` can otherwise point core.hooksPath/core.fsmonitor at
+ * scripts executed by routine pin/survey/workspace ops. `-c` overrides
+ * repo/global config for this process only. Deliberately no
+ * `protocol.allow=never`: local clone/worktree flows need the `file`
+ * transport (#527).
+ */
+const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+];
+
+function runGit(
+  args: readonly string[],
+  cwd?: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): GitRunResult {
   const gitPath = resolveGitPath();
   if (gitPath === null) {
     return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
+  }
+  const env = scrubbedGitEnv();
+  // Internal-only extra env (#526 temp seed index): callers may pass the
+  // single literal GIT_INDEX_FILE with an absolute path; any other key is
+  // rejected fail-closed so this seam never widens ambient env trust.
+  if (extraEnv !== undefined) {
+    for (const key of Object.keys(extraEnv)) {
+      if (key !== "GIT_INDEX_FILE") {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
+      }
+    }
+    const indexFile = extraEnv["GIT_INDEX_FILE"];
+    if (indexFile !== undefined) {
+      if (!isAbsolute(indexFile)) {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
+      }
+      env["GIT_INDEX_FILE"] = indexFile;
+    }
   }
   // Overall operation deadline (#432): once the compound budget is
   // spent, later calls (including best-effort cleanup legs) fail closed
@@ -655,9 +732,9 @@ function runGit(args: readonly string[], cwd?: string): GitRunResult {
   }
   let result: ReturnType<typeof spawnSync>;
   try {
-    result = spawnSync(gitPath, [...args], {
+    result = spawnSync(gitPath, [...GIT_SAFETY_CONFIG_ARGS, ...args], {
       cwd,
-      env: scrubbedGitEnv(),
+      env,
       timeout: timeoutMs,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
@@ -1973,7 +2050,7 @@ function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
     pin.dirty = false;
     return pin;
   }
-  const statusResult = runGit(["-C", target, "status", "--porcelain"]);
+  const statusResult = runGit(["-C", target, "status", "--porcelain", "--untracked-files=all"]);
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
@@ -5584,9 +5661,11 @@ function storedWorkspacePath(member: MemberRecord, runId: string): string {
 
 function porcelainDirty(cwd: string, action: string): boolean {
   // Bare project (#338): no work tree exists to be dirty, and worktree
-  // add / clone --shared from a bare root remain valid sources.
+  // add / isolated clone from a bare root remain valid sources.
   if (isBareRepository(cwd, action)) return false;
-  const result = runGit(["-C", cwd, "status", "--porcelain"]);
+  // #530: override repo-local status.showUntrackedFiles=no so untracked
+  // WIP cannot be hidden from the #332 dirty-work land/kill guards.
+  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all"]);
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";
 }
@@ -5599,6 +5678,33 @@ function gitHeadSha(cwd: string, action: string): string {
     return fail("io", `${action}: unexpected HEAD output: ${boundedEcho(gitFirstLine(result))}`);
   }
   return sha;
+}
+
+/**
+ * Whether the workspace HEAD commit is already contained in the project
+ * HEAD (#524). Used by refresh to auto-detect a merged branch as landed.
+ * A non-zero `merge-base --is-ancestor` exit (unmerged branch, including
+ * exit 128 when an isolated branch clone's object is absent from the
+ * project) is conservatively false — not an error. Spawn/signal/timeout
+ * failures fail closed (io), never collapse to landed.
+ */
+function workspaceHeadContainedInProject(
+  runDir: string,
+  wsDir: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): boolean {
+  const wsHead = gitHeadSha(
+    wsDir,
+    `cannot read workspace HEAD to check land state for member ${memberName}`,
+  );
+  const handle = loadRun(runDir, options);
+  const projectDir = canonicalProjectDir(handle.projectDir);
+  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", wsHead, "HEAD"]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null) {
+    return failGitIo(`cannot check land state for member ${memberName}`, result);
+  }
+  return result.status === 0;
 }
 
 /**
@@ -5628,9 +5734,13 @@ function replaceMemberWorkspace(
  * Create (or idempotently return) a member's workspace (§3.2):
  * - `inherit`: no git; records `{mode, path: <canonical project>}`.
  * - `share`: `git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD`
- *   in the project; `baseHead` is the new worktree's HEAD and `dirtyAtAdd`
- *   the project's porcelain state surveyed BEFORE the add.
- * - `branch`: `git clone --shared <project> <wsDir>`, then
+ *   in the project, seeded from the project's current working tree
+ *   (uncommitted/staged/untracked files via a temp index, #526; bare
+ *   sources skip seeding and crash-orphan adoption keeps the preserved
+ *   checkout); `baseHead` is the new worktree's HEAD and `dirtyAtAdd` the
+ *   project's porcelain state surveyed BEFORE the add.
+ * - `branch`: `git clone --no-local --no-hardlinks <project> <wsDir>`
+ *   (fully isolated object store, no alternates, #527), then
  *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
  *
  * The member must exist and be live; `projectDir` is canonicalized with
@@ -5751,6 +5861,7 @@ function createMemberWorkspaceInner(
   // commits as ahead instead of falsely reporting them landed.
   let createdBranch: string | null = null;
   let adoptedExisting = false;
+  let seededFromParent = false;
   if (mode === "share") {
     const branchProbe = probeGitBranch(canonicalProject, branch);
     if (branchProbe.state === "failed") {
@@ -5767,6 +5878,37 @@ function createMemberWorkspaceInner(
       }
       adoptedExisting = true;
     } else {
+      // #526: agy parity — a fresh share worktree starts from the project's
+      // current files including uncommitted/staged/untracked WIP. Snapshot
+      // the working tree through a temp index OUTSIDE the project so the
+      // project's own index is untouched, then seed the new worktree after
+      // `worktree add` (bare sources have no work tree to snapshot).
+      let seedTree: string | null = null;
+      if (!isBareRepository(canonicalProject, `cannot survey project repository type before creating workspace for member ${member.name}`)) {
+        let seedTempDir: string | null = null;
+        try {
+          seedTempDir = mkdtempSync(join(tmpdir(), "teamwork-seed-"));
+          const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") };
+          const addResult = runGit(["-C", canonicalProject, "add", "-A"], undefined, seedEnv);
+          if (!gitOk(addResult)) {
+            return failGitIo(`cannot snapshot project working tree for member ${member.name}`, addResult);
+          }
+          const treeResult = runGit(["-C", canonicalProject, "write-tree"], undefined, seedEnv);
+          if (!gitOk(treeResult)) {
+            return failGitIo(`cannot snapshot project working tree for member ${member.name}`, treeResult);
+          }
+          const tree = gitFirstLine(treeResult).toLowerCase();
+          if (!GIT_SHA_PATTERN.test(tree)) {
+            return fail(
+              "io",
+              `cannot snapshot project working tree for member ${member.name}: invalid tree sha: ${boundedEcho(gitFirstLine(treeResult))}`,
+            );
+          }
+          seedTree = tree;
+        } finally {
+          if (seedTempDir !== null) rmSync(seedTempDir, { recursive: true, force: true });
+        }
+      }
       const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
       if (!gitOk(result)) {
         cleanupPartialWorkspace(
@@ -5781,12 +5923,27 @@ function createMemberWorkspaceInner(
         return failGitIo(`cannot create share workspace for member ${member.name}`, result);
       }
       createdBranch = branch;
+      if (seedTree !== null) {
+        const readResult = runGit(["-C", wsDir, "read-tree", "-u", "--reset", seedTree]);
+        if (!gitOk(readResult)) {
+          cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+          return failGitIo(`cannot seed share workspace for member ${member.name}`, readResult);
+        }
+        const resetResult = runGit(["-C", wsDir, "reset", "-q"]);
+        if (!gitOk(resetResult)) {
+          cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
+          return failGitIo(`cannot seed share workspace for member ${member.name}`, resetResult);
+        }
+        seededFromParent = true;
+      }
     }
   } else if (existedBefore && workspaceBranchOf(wsDir) === branch) {
     // Branch-mode crash orphan: clone+checkout landed, record did not.
     adoptedExisting = true;
   } else {
-    const cloneResult = runGit(["clone", "--shared", canonicalProject, wsDir]);
+    // #527: full isolated local clone (no alternates, no hardlinks) so the
+    // workspace object store survives source reset/reflog-expire/gc.
+    const cloneResult = runGit(["clone", "--no-local", "--no-hardlinks", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
       cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
       return failGitIo(`cannot clone branch workspace for member ${member.name}`, cloneResult);
@@ -5810,6 +5967,8 @@ function createMemberWorkspaceInner(
     if (adoptedExisting) {
       initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
       initialDirty = porcelainDirty(wsDir, `cannot survey adopted workspace status for member ${member.name}`);
+    } else if (seededFromParent) {
+      initialDirty = porcelainDirty(wsDir, `cannot survey seeded workspace status for member ${member.name}`);
     }
   } catch (error) {
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
@@ -5847,13 +6006,15 @@ function createMemberWorkspaceInner(
 }
 
 /**
- * Refresh a share/branch workspace's `commitsAhead` and `dirty` (§3.2):
- * `git rev-list --count <baseHead>..HEAD` plus a porcelain survey
- * inside the workspace (an absent `baseHead` refreshes the count to 0;
- * a recorded-but-unreachable baseHead fails `io`). Persists via
- * `updateMember` and returns the workspace record.
- * `inherit` returns the record unchanged. The stored path is shape-checked
- * against the exact `.teamwork-workspaces/<runId>/<member>` root first.
+ * Refresh a share/branch workspace's `commitsAhead`, `dirty`, and
+ * `landed` (§3.2): `git rev-list --count <baseHead>..HEAD` plus a
+ * porcelain survey inside the workspace (an absent `baseHead` refreshes
+ * the count to 0; a recorded-but-unreachable baseHead fails `io`). A
+ * clean workspace whose HEAD is already an ancestor of the project HEAD
+ * auto-sets `landed` (#524). Persists via `updateMember` and returns the
+ * workspace record. `inherit` returns the record unchanged. The stored path
+ * is shape-checked against the exact `.teamwork-workspaces/<runId>/<member>`
+ * root first.
  */
 export function refreshMemberWorkspace(
   runDir: string,
@@ -5898,28 +6059,37 @@ function refreshMemberWorkspaceInner(
   // alongside the commit count so land/kill guards can refuse to
   // destroy dirty trees. Fails closed (io) like the rev-list leg.
   const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
+  // #524: a clean workspace whose HEAD commit is already contained in the
+  // project HEAD (e.g. its branch was merged) counts as landed without an
+  // explicit mark. Preserve an explicit landed:true, and never treat dirty
+  // work as landed (landMemberWorkspace still vetoes it).
+  let landed = member.workspace.landed === true;
+  if (!dirty && !landed && commitsAhead > 0) {
+    landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
+  }
   // #552: killed members refuse registry patches (updateMember), but a
   // leftover workspace still needs an accurate land-guard refresh before a
   // non-force kill may remove it — return the fresh survey read-only.
   if (member.state === "killed") {
-    return { ...member.workspace, commitsAhead, dirty };
+    return { ...member.workspace, commitsAhead, dirty, landed };
   }
   const updated = updateMember(
     dir,
     member.name,
-    { workspace: { ...member.workspace, commitsAhead, dirty } },
+    { workspace: { ...member.workspace, commitsAhead, dirty, landed } },
     options,
   );
   return { ...updated.workspace };
 }
 
 /**
- * Land check (§3.2): refreshes `commitsAhead` and `dirty`, then
+ * Land check (§3.2): refreshes `commitsAhead`, `dirty`, and `landed`, then
  * `landed := !dirty && ((workspace.landed === true) || commitsAhead === 0)`.
- * Persists only the refreshed counters (never the landed flag — explicit
- * landing is {@link markWorkspaceLanded}, asserted by the coordinator
- * after cherry-pick/merge back). Dirty work vetoes landed even when
- * the coordinator previously marked it: uncommitted edits are not
+ * `refreshMemberWorkspace` auto-sets `landed` when a clean workspace HEAD
+ * is already contained in project HEAD (#524) and persists it alongside
+ * the counters; explicit landing after cherry-pick/unmerged commits is
+ * {@link markWorkspaceLanded} (CLI `land`). Dirty work vetoes landed even
+ * when the coordinator previously marked it: uncommitted edits are not
  * captured by any cherry-pick/merge of commits (#332).
  */
 export function landMemberWorkspace(
@@ -5934,8 +6104,10 @@ export function landMemberWorkspace(
 }
 
 /**
- * Mark a workspace landed (coordinator asserts this after cherry-pick /
- * merge back) and refresh `commitsAhead`. Returns the workspace record.
+ * Mark a workspace landed and refresh `commitsAhead`/`dirty` (#524; CLI
+ * `land` surface). Needed after cherry-pick or for an unmerged branch whose
+ * commits are not ancestors of project HEAD; merged branches are already
+ * auto-landed by refresh. Returns the workspace record.
  */
 export function markWorkspaceLanded(
   runDir: string,

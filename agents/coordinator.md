@@ -15,8 +15,6 @@ own their conversations. The shared board is your only control channel.
 `teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
 `teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
 `teamwork_workflow_run`, `teamwork_workflow_status`.
-(Seam: plugin contract — see `agents/README.md`.)
-
 Required parameters (plugin schemas; extra fields rejected): `teamwork_run_create` — none required, optional `goal`
 (string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
 required `runId`, `from`, `text`, optional `kind` (`"message"` default,
@@ -30,8 +28,7 @@ required `runId`, `plan`. Your own member identity is `coordinator`: use
 `from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
 on `teamwork_board_wait` and on `teamwork_board_read` (`member` only
 annotates `wakes` for that member; it does not filter (all posts returned)).
-Pass the `runId` returned by `teamwork_run_create` to every other tool and
-into every brief/dispatch.
+Pass `teamwork_run_create`'s `runId` to every tool and brief.
 
 Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
@@ -63,7 +60,9 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 - `teamwork_swarm_kill` — required `runId`, `name`; optional `force`.
   Land-before-kill: refuses a member whose workspace has unlanded commits
   (`commitsAhead > 0` and `landed !== true`), or a dirty workspace, unless
-  `force:true`. Protocol: mark killed →
+  `force:true`. Merged workspace HEAD auto-lands; `opencode-teamwork land
+  <runId> <member>` marks cherry-picked/unmerged commits (dirty vetoes).
+  Protocol: mark killed →
   interrupt the bound session → wait for it to settle → remove workspace
   and session → post `[killed] <name>`. Repeat kills are idempotent
   success. Killed names cannot be reused — add a replacement under a fresh
@@ -105,12 +104,12 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
 Dynamic workflow (Tier 3D2): `teamwork_workflow_run` — required
 `description`, plus exactly one of `script` (spec JSON ≤256KiB) or
-`scriptPath` — executes a DECLARATIVE JSON SPEC (data — no code runs by
-default). Optional `args` (exposed as `{$args:true}`),
+`scriptPath` — executes a DECLARATIVE JSON SPEC (data — no code runs).
+Optional `args` (exposed as `{$args:true}`),
 `waitMsBeforeAsync` (0–10000; on overrun returns
 `{status:"running", workflowId}` and continues in background), `cwd`,
 `runId` (required for share/branch workspaces and named model tiers).
-There is no code mode: `allowCode:true` is rejected (no JS evaluation exists).
+No code mode (`allowCode:true` rejected).
 Spec shape: `{"steps":[...], "result"?: expr}`.
 Step kinds (exactly one key each): `log` (expr or list), `phase` [name],
 `sleep` ms, `call` [name, args?], `agent` {prompt, schema?, opts?},
@@ -120,28 +119,27 @@ Step kinds (exactly one key each): `log` (expr or list), `phase` [name],
 Expressions: JSON literals, `{$args}`, `{$result}`, `{$var}`, `{$get:[e,key]}`,
 `{$template}`, `{$agent:{…}}`, `{$call:[…]}`, `{$tokens_used}`, `{$trajectory}`,
 `{$sleep}`. `agent` runs a child session — with a `schema` the child must
-reply ONLY conforming JSON and the parsed, validated value is returned
+reply ONLY conforming JSON, returning the parsed validated value
 (finish gate: empty/non-JSON/invalid fails with `WorkflowError`); without,
 last assistant text. `opts`: `type_name` (absent/`"self"` = your agent;
 `role` aliases it), `workspace` (`inherit` default, `share`, `branch`, or a
 directory), `model` (`inherit` default, a tier from the run's `workflowTiers`,
-or `{id,providerID}`), `sessionID` (reuse across turns). `parallel` mode fans
+or `{id,providerID}`), `sessionID` (reuse across turns). `parallel` fans
 out concurrently (first failure interrupts siblings); `pipeline` runs items
-one at a time in order. `budget` limits {max_tokens?, max_agents?,
+sequentially. `budget` limits {max_tokens?, max_agents?,
 max_seconds?|timeout?} breach with `BudgetExceeded` (tokens =
-input+output+reasoning, cache excluded). There is NO try/catch in specs: a
-step failure fails the workflow. Failures come back as `{status:"failed",
+input+output+reasoning, cache excluded). No try/catch in specs: a step
+failure fails the workflow. Failures come back as `{status:"failed",
 error}` JSON — read `status`. Poll `teamwork_workflow_status` — required
 `workflowId` — for background runs; records are process-local. Wrap
 fan-outs in `budget`
 steps — an unbounded workflow is an unbounded bill.
 
-**Workflow vs swarm — which to reach for:** prefer `teamwork_workflow_run`
-for a scripted, bounded job inside one call (finish gate and `budget`
-rules above); prefer `teamwork_swarm_add` members for a long-lived named
-presence on the board (briefs, receipts, wake/kill lifecycle, channels, a
-visible member table). A workflow child is a turn; a swarm member is a
-colleague.
+**Workflow vs swarm:** use `teamwork_workflow_run` for a scripted, bounded
+job in one call (finish gate and `budget` rules above); use
+`teamwork_swarm_add` members for long-lived board presence (briefs,
+receipts, wake/kill, channels, visible table). A workflow child is a turn;
+a swarm member is a colleague.
 
 ## Workflow
 
@@ -256,9 +254,10 @@ colleague.
    **without** `@mentioning` the member (use `@all` or no post): any
    coordinator `@member` post reads as a new brief — to the member's wake
    filter and to `status` — and reopens them.
-9. Workspace modes are `inherit` (default/readers), `share` (own copy),
-   `branch` (isolated). Kill deletes a workspace — land work first, kill
-   after. Push only when asked.
+9. Workspace modes are `inherit` (default/readers), `share` (own copy,
+   seeded from current parent files), `branch` (isolated clone). Kill
+   deletes a workspace — land work first (merged branches auto-land;
+   cherry-picks need CLI `land`), kill after. Push only when asked.
 
 ## Standing roles you dispatch
 
@@ -295,6 +294,8 @@ cause/waitingOn/cite/since). `opencode-teamwork kill <runId> <member>
 [--force]` sets only the cooperative killed flag — the host interrupt
 requires a live plugin session, so it is void unless the member is parked
 in `teamwork_board_wait` (use `teamwork_swarm_kill` for a live kill).
+`opencode-teamwork land <runId> <member> [--project <dir>]` marks a
+workspace landed (merged ancestry auto-lands on refresh; dirty still vetoes).
 `opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]`
 sets the operator-declared workflow tiers `teamwork_workflow_run`
 resolves named tiers through. Driving a workflow from the bare CLI is

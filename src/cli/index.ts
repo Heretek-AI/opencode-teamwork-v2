@@ -8,6 +8,7 @@
  *                                   print board messages as `#seq from: text`
  *   monitor <runId> [--project <dir>] one-shot stall check (exit 0 = no stall, 3 = stalled)
  *   kill <runId> <member> [--force] cooperative-flag kill (host interrupt needs a live plugin session; exit 4 = flag set, NOT confirmed dead, #350)
+ *   land <runId> <member>           mark a member workspace landed (after cherry-pick/merge; exit 0)
  *   post <runId> <from> <text...>   append a board message (the CLI doorbell: wakes a member parked in board_wait)
  *   wake <runId> <member> [--text <text>]  post the @member doorbell as coordinator (parked members only)
  *   add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <ref>]
@@ -83,7 +84,7 @@ export const PACKAGE_VERSION = VERSION;
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|post <runId> <from> <text...>|wake <runId> <member> [--text <text>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...>|board <runId> [--since N] [--member name] [--channel <name>]|post <runId> <from> <text...>|wake <runId> <member> [--text <text>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -98,6 +99,7 @@ export const HELP_LINES: readonly string[] = [
   "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
+  "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
   "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]*; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
@@ -809,6 +811,8 @@ export interface CoreSeam {
   ) => unknown;
   /** Tier 3E: land guard check — { landed, commitsAhead } (refreshes first in core). */
   landMemberWorkspace?: (runDir: string, name: string, input: RunDirInput) => unknown;
+  /** #524: mark a member workspace landed (CLI `land` surface). */
+  markWorkspaceLanded?: (runDir: string, name: string, input: RunDirInput) => unknown;
   /** Tier 3E: set the cooperative killed flag (idempotent in core). */
   markMemberKilled?: (runDir: string, name: string, input: RunDirInput) => unknown;
   /** Tier 3E: load run.json (workflowTiers surface for `tiers --list`). */
@@ -865,6 +869,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("getMember"),
       ...passThrough("updateMember"),
       ...passThrough("landMemberWorkspace"),
+      ...passThrough("markWorkspaceLanded"),
       ...passThrough("markMemberKilled"),
       ...passThrough("loadRun"),
       ...passThrough("detectStall"),
@@ -940,6 +945,10 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const landMemberWorkspaceT =
     typeof mod["landMemberWorkspace"] === "function"
       ? (mod["landMemberWorkspace"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
+      : undefined;
+  const markWorkspaceLandedT =
+    typeof mod["markWorkspaceLanded"] === "function"
+      ? (mod["markWorkspaceLanded"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
       : undefined;
   const markMemberKilledT =
     typeof mod["markMemberKilled"] === "function"
@@ -1059,6 +1068,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ? {
           landMemberWorkspace: (runDir: string, name: string, input: RunDirInput) =>
             landMemberWorkspaceT(runDir, name, storeOpts(input.env)),
+        }
+      : {}),
+    ...(markWorkspaceLandedT !== undefined
+      ? {
+          markWorkspaceLanded: (runDir: string, name: string, input: RunDirInput) =>
+            markWorkspaceLandedT(runDir, name, storeOpts(input.env)),
         }
       : {}),
     ...(markMemberKilledT !== undefined
@@ -2834,6 +2849,42 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   return 4;
 }
 
+async function runLand(args: string[], io: ResolvedIO): Promise<number> {
+  const runId = args[0];
+  const member = args[1];
+  if (
+    !isRunIdToken(runId) ||
+    member === undefined ||
+    member.trim() === "" ||
+    member.startsWith("-")
+  ) {
+    return usageExit(io);
+  }
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  if (rest.length > 0) {
+    const token = rest[0] as string;
+    if (token.startsWith("-")) return flagErrorExit(io, `unknown land flag: ${boundedEcho(token)}`);
+    return flagErrorExit(io, `unexpected land argument: ${boundedEcho(token)}`);
+  }
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // Fail closed on a corrupt run (#335/#524), mirroring kill: validate
+  // run.json before mutating members.json.
+  const loadRunFn = seamRequired(core.loadRun, "loadRun");
+  await loadRunFn(runDir, { projectDir, env: io.env });
+  const markLandedFn = seamRequired(core.markWorkspaceLanded, "markWorkspaceLanded");
+  const workspace = asRecord(await markLandedFn(runDir, member, { projectDir, env: io.env })) ?? {};
+  const commitsAhead =
+    typeof workspace["commitsAhead"] === "number" && Number.isFinite(workspace["commitsAhead"])
+      ? Math.trunc(workspace["commitsAhead"] as number)
+      : 0;
+  io.stdout(`marked ${member} landed (commitsAhead=${commitsAhead})`);
+  return 0;
+}
+
 interface ParsedTiersArgs {
   runId: string;
   projectDir: string | undefined;
@@ -2981,6 +3032,7 @@ export async function main(
       command === "run" ||
       command === "monitor" ||
       command === "kill" ||
+      command === "land" ||
       command === "tiers") &&
       (isHelpToken(rest[0]) || (command === "run" && rest[0] === "create" && isHelpToken(rest[1]))));
   try {
@@ -3006,6 +3058,7 @@ export async function main(
     if (command === "add") return await runAdd(rest, io);
     if (command === "monitor") return await runMonitor(rest, io);
     if (command === "kill") return await runKill(rest, io);
+    if (command === "land") return await runLand(rest, io);
     if (command === "tiers") return await runTiers(rest, io);
     return usageExit(io);
   } catch (error) {
