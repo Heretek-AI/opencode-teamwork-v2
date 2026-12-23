@@ -298,3 +298,26 @@ $ readelf -n ~/.local/bin/agy.1797953600316158471.old | grep -i 'Build ID'
 
 - **Docs rebound:** GT §1 current pin (with operator static drift check `sha256sum ~/.local/bin/agy` == pin; mismatch = silent swap → re-audit §§2/5/6/8 + §1/NOTES), §2 offsets, §5 helium/model bundle, §6 counts/hooks, §8 env-gate offsets, §10 current-binary wording; GT §1 line 11 adds the static toolchain strings; README `agy` attribution updated **1.6.1 → 1.6.3** (lines 8 and 164, matching the §1 pin version); dated `d44ab3fb…` bundle provenance (`20261222T*`/team-08/09 evidence) intentionally preserved as dated provenance, not falsified to `a62a01d4…`. No `agy` model turn run.
 - **Drift-probe evaluation:** `.github/workflows/host-drift.yml` runs in CI where `~/.local/bin/agy` is absent and is pinned to OpenCode host drift only (0 `agy` hits, grep exit 1) — no workflow change made (adding a host-binary agy probe there would be non-deterministic/overreach for a repo CI runner). Instead: a deterministic doc-consistency unit guard was added (#515 block in `tests/unit/lint.test.ts`, red pre-fix → green post-fix; checks §1 pin fields, README version attribution == pin version, every GT §§2–8 offset line cites the pin short prefix `a62a01d4…`, and NOTES records the full pin sha256) plus the static operator check documented in GT §1, with this dated re-hash evidence recorded above.
+
+## #570 — agy 1.6.3 GT §8 env-gate inventory recount (2026-12-23, #570)
+
+Static byte-search method only — no `agy` execution, no model turn, no `--help`/`--version` invocation; `~/.local/bin/agy` was read as bytes. Current pin sha256: `a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb` (version attribution 1.6.3 per GT §1; `~/.local/bin/agy` path is the only path form recorded here, no machine-local path in shipped docs).
+
+- **Expected vs actual (pre-fix):** issue #570 lists 13 env-gate names present in the pinned `agy` binary that the single GT §8 "Undocumented env gates" bullet omitted. Static byte-searches confirmed each name/offset/count below; grepping the pre-fix GT §8 bullet for those 13 names returned rc=1 (no match), i.e. all 13 were absent from the documented inventory.
+- **The 13 omitted gates (exact name / offset(s) / count):**
+  - `AGY_CLI_DISABLE_SAFETY_FILTERING` @`0x932ea74` (×1)
+  - `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` @`0x93ac4f7` (×1)
+  - `AGY_LLM_GATEWAY_API_KEY` @`0x92ae8ab` (×1)
+  - `AGY_LLM_GATEWAY_URL` @`0x92574f4` (×1)
+  - `AGY_LLM_GATEWAY_EXTRA_MODELS` @`0x92fc012`, `0x9445e11` (×2)
+  - `AGY_CLI_MODEL_MAX_OUTPUT_TOKENS` @`0x9321a38` (×1)
+  - `AGY_CLI_MODEL_API_MAX_RETRIES` @`0x9309684` (×1)
+  - `AGY_CLI_MODEL_EXPERIMENT_PROFILES` @`0x932dcd4` (×1)
+  - `AGY_CLI_INTERACTIVE_HEADLESS` @`0x92fbad2` (×1)
+  - `AGY_CLI_NONINTERACTIVE_HEADLESS` @`0x932297a` (×1)
+  - `AGY_REMOTE_AGENT_BACKEND` @`0x92be5c4` (×1)
+  - `AGY_ALLOWED_DOMAINS` @`0x9257a98` (×1)
+  - `AGY_BUSINESS_PAYGO_TIER` @`0x92bbd6b`, `0x95a406a` (×2)
+- **Fix:** updated only the single GT §8 "Undocumented env gates" bullet line, keeping the existing entries intact and appending these 13 gates with names, offsets, and explicit `×N` counts, still hedged as presence-only (static byte-searches only; no execution, gate effects unproven; names/offsets/counts only — no semantics claimed). The separate #522 item (stale `AGY_CLI_DISABLE_AUTO_UPDATE` count/semantics) is distinct and not re-litigated here.
+- **Deterministic guard:** added `docs agy env-gate inventory (#570)` in `tests/unit/lint.test.ts` (from commit 3db3f6c) asserting the §8 bullet keeps the presence-only hedge and pin prefix `a62a01d4…`, and that each of the 13 gates has all expected offsets and `×N` count adjacent in its segment. Red pre-fix (`27 pass 1 fail`), green post-fix (`28 pass 0 fail`).
+- **Verification:** `bun test tests/unit/lint.test.ts` green post-fix; `bun run typecheck && bun run lint && bun run test:unit` green.
