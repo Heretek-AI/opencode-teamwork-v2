@@ -1,6 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -215,7 +227,7 @@ describe("shipped dist entries load standalone (#394)", () => {
     // the build, so it also lands executable in the npm tarball). Mode
     // 644 made direct execution fail EACCES before main() ever ran; only
     // npm install's chmod masked it.
-    expect(statSync(resolvedBin).mode & 0o777).toBe(0o755);
+    expect(fstatSync(openSync(resolvedBin, "r")).mode & 0o777).toBe(0o755);
     const directExec = runCaptured([resolvedBin, "--version"], {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
@@ -384,12 +396,21 @@ describe("shipped dist entries load standalone (#394)", () => {
     const unpack = runCaptured(["tar", "-xzf", tarball, "-C", unpackDir]);
     expectRunOk(unpack, "unpack packed tarball");
     const unpackedBin = join(unpackDir, "package", "dist", "cli", "index.js");
-    expect(existsSync(unpackedBin)).toBe(true);
-    // #645: assert the tarball's unpacked mode BEFORE any execution and
-    // execute directly without a chmod repair. scripts/build.mjs emits 0755.
-    const unpackedMode = statSync(unpackedBin).mode & 0o777;
-    expect(unpackedMode, `packed tarball bin mode expected 0755, got ${unpackedMode.toString(8)}`).toBe(0o755);
-    const firstLine = readFileSync(unpackedBin, "utf8").split("\n")[0];
+    // CodeQL js/file-system-race: one open, then fstat + read from the fd —
+    // no exists/stat-then-read window between check and use.
+    const binFd = openSync(unpackedBin, "r");
+    let firstLine: string;
+    try {
+      // #645: assert the tarball's unpacked mode BEFORE any execution and
+      // execute directly without a chmod repair. scripts/build.mjs emits 0755.
+      const unpackedMode = fstatSync(binFd).mode & 0o777;
+      expect(unpackedMode, `packed tarball bin mode expected 0755, got ${unpackedMode.toString(8)}`).toBe(0o755);
+      const head = Buffer.alloc(64);
+      const readCount = readSync(binFd, head, 0, head.length, 0);
+      firstLine = head.toString("utf8", 0, readCount).split("\n")[0] ?? "";
+    } finally {
+      closeSync(binFd);
+    }
     expect(firstLine).toBe("#!/usr/bin/env bun");
     const viaBun = runCaptured(["bun", unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
     expectRunOk(viaBun, "unpacked bin via bun --version");

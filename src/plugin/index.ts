@@ -2082,7 +2082,6 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
     }
     if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
     count = rawN;
-    seen = true;
   }
   return { count, slices };
 }
@@ -3932,15 +3931,18 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       throw new WorkflowError("agent(prompt, …) requires a non-empty string prompt");
     }
     const opts = parseAgentOpts(optsRaw);
-    const schema = parseWorkflowSchema(schemaRaw);
     // #346 finish gate (agy parity): a schema is REQUIRED for every
     // agent call — schema-less agents fail visibly BEFORE any session is
-    // created instead of succeeding on bare last-assistant text.
-    if (schema === undefined) {
+    // created instead of succeeding on bare last-assistant text. The
+    // narrowing to a defined Record<...> is what lets downstream code
+    // use the schema unguarded (CodeQL #101/#102).
+    const schemaParsed = parseWorkflowSchema(schemaRaw);
+    if (schemaParsed === undefined) {
       throw new WorkflowError(
         "agent finish gate: schema is required for every agent call (no finish without a schema; pass a JSON Schema so the reply is parsed and validated)",
       );
     }
+    const schema: Record<string, unknown> = schemaParsed;
     const reuseSession = opts.sessionID !== undefined;
     // Deadline/token discipline applies to reused sessions too; only the
     // creation cap is skipped for them (reuse creates nothing).
@@ -4082,10 +4084,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       assertBudgetScopeActive();
       assertNotCancelled(record);
       const promptFn = wfSessionFn(rt, "prompt");
-      const promptText =
-        schema === undefined
-          ? promptArg
-          : `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
+      const promptText = `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
       try {
         await promptFn({ sessionID, text: promptText });
       } catch (error) {
@@ -4143,10 +4142,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         throw new WorkflowError(
           `agent returned no assistant text (finish gate: empty context, session ${boundedEcho(sessionID)})`,
         );
-      }
-      if (schema === undefined) {
-        await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
-        return text;
       }
       let parsed: unknown;
       try {
@@ -4460,7 +4455,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
-    let hostText: string | undefined;
     if (typeof hostCall === "function") {
       // #624: the real host catalog keys teamwork tools by their effective
       // namespaced id (`teamwork_<name>`), so resolve bare and dotted

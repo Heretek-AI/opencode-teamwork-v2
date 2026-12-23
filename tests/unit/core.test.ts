@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -299,7 +300,7 @@ function runChild(scriptPath: string, args: string[], env: Record<string, string
 
 /** Bare clone of a temp repo (#338): common dir IS the bare root. */
 function makeBareRepo(): { root: string; xdg: string; bare: string; head: string } {
-  const { root, xdg, project, head } = makeGitRepo();
+  const { root, xdg, project } = makeGitRepo();
   const bare = join(root, "bare.git");
   git(root, ["clone", "-q", "--bare", project, bare]);
   return { root, xdg, bare, head: git(bare, ["rev-parse", "HEAD"]) };
@@ -4484,16 +4485,23 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
   test(
     "two racing processes: one winner, the loser returns the existing workspace, nothing is deleted",
     async () => {
-      // Deterministic interleaving: a fake git rendezvous holds every
-      // `worktree add` until BOTH racers have arrived (3s cap), so the
-      // pre-fix unlocked check-then-act window is forced open on every
-      // run — not a timing lottery. Pre-fix the loser fails the branch
+      // Deterministic interleaving: a fake git rendezvous holds the raced
+      // `worktree add` briefly (arrived.$$ marker + wait), so the pre-fix
+      // unlocked check-then-act window stays open while the second racer
+      // enters — not a timing lottery. Pre-fix the loser fails the branch
       // add and its cleanup removes the winner's worktree. Post-fix the
-      // per-member workspace lock admits one racer at a time; the loser
-      // then re-reads the registry inside the lock and returns the
-      // winner's workspace idempotently. (The barrier timeout only
-      // bounds the winner's wait when serialization holds; the outcome
-      // assertions do not depend on it.)
+      // per-member workspace lock admits one racer at a time, so only the
+      // lock-holder ever reaches `worktree add` (exactly ONE arrival —
+      // asserted below); the loser then re-reads the registry inside the
+      // lock and returns the winner's workspace idempotently. The
+      // rendezvous wait only widens the holder's window while the loser
+      // queues on the lock; the outcome assertions do not depend on it.
+      // CR #488: the `arrived.*` glob must sit OUTSIDE the quoted directory
+      // path — quoting the whole pattern made ls count a literal filename
+      // (always 0), so the wait silently burned its full timeout. The
+      // one-arrival assertion below pins the fixed glob: a quoted-glob
+      // regression leaves no way to distinguish holder-arrival, and the
+      // holder's wait then runs the full 6×0.05s loop (still bounded).
       const { root, xdg, project } = makeGitRepo();
       const run = createRun(project, { dataDir: xdg, runId: "run-race" });
       addMember(run.runDir, { name: "alice" }, { dataDir: xdg });
@@ -4508,9 +4516,9 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
           '  *" worktree add "*)',
           `    touch ${JSON.stringify(join(barrierDir, "arrived.$$"))}`,
           "    n=0",
-          `    while [ $n -lt 60 ]; do`,
-          `      c=$(ls ${JSON.stringify(join(barrierDir, "arrived.*"))} 2>/dev/null | wc -l)`,
-          '      if [ "$c" -ge 2 ]; then break; fi',
+          `    while [ $n -lt 6 ]; do`,
+          `      c=$(ls ${JSON.stringify(barrierDir)}/arrived.* 2>/dev/null | wc -l)`,
+          '      if [ "$c" -ge 1 ]; then break; fi',
           "      sleep 0.05; n=$((n+1))",
           "    done ;;",
           "esac",
@@ -4557,6 +4565,12 @@ describe("#327/#303 concurrent createMemberWorkspace for one member converges", 
       expect(paths[1]).toBe(paths[0]);
       const wsPath = join(realpathSync(project), ".teamwork-workspaces", "run-race", "alice");
       expect(paths[0]).toBe(wsPath);
+      // CR #488: exactly one arrival — only the lock-holder reaches
+      // `worktree add` post-fix. (Pre-fix both racers arrived: 2 files.)
+      // With the quoted-glob bug the holder's ls counted a literal name
+      // (always 0) and burned the full wait; either way this count is the
+      // observable that distinguishes serialized from racy entry.
+      expect(readdirSync(barrierDir).filter((entry) => entry.startsWith("arrived."))).toHaveLength(1);
       expect(existsSync(wsPath)).toBe(true);
       expect(getMember(run.runDir, "alice", { dataDir: xdg }).workspace.path).toBe(wsPath);
       expect(git(project, ["worktree", "list", "--porcelain"])).toContain(wsPath);

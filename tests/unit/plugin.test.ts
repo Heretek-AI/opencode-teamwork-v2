@@ -78,6 +78,13 @@ interface Captured {
   permissionHandlers: Map<string, HookHandler>;
   beforeHandlers: HookHandler[];
   host: HostControl;
+  /**
+   * CR #488: deterministic release for the held-transform variant —
+   * fires the captured transform callback on demand. Null in every other
+   * variant. Lets watchdog tests assert "no tools registered" without
+   * racing a timer against polling.
+   */
+  fireHeldTransform: (() => void) | null;
 }
 
 /** Tier 3D1 fake host seam: recording `ctx.session`/`ctx.model` stand-ins. */
@@ -264,12 +271,20 @@ function fakeContext(options?: {
    * setup-end completeness.
    */
   deferTransformMs?: number;
+  /**
+   * CR #488: when true, the transform callback is captured but NEVER fired
+   * automatically; the test fires it via `Captured.fireHeldTransform`.
+   * Deterministic alternative to `deferTransformMs` for watchdog-ordering
+   * assertions that must not race wall-clock timers.
+   */
+  holdTransform?: boolean;
 }): Captured {
   const tools: ToolDefinition[] = [];
   const namespaces: Array<{ name: string; description: string }> = [];
   const permissionHandlers = new Map<string, HookHandler>();
   const beforeHandlers: HookHandler[] = [];
   const host = options?.hostControl ?? newHostControl();
+  let heldFire: (() => void) | null = null;
   const ctx: PluginContext = {
     location: { directory: options?.projectDir ?? projectDir },
     // #647: mirror the real host ToolDomain shape: hooks register through
@@ -281,7 +296,9 @@ function fakeContext(options?: {
           namespace: (ns: { name: string; description: string }) => namespaces.push(ns),
           add: (tool: ToolDefinition) => tools.push(tool),
         };
-        if (options?.deferTransformMs !== undefined) {
+        if (options?.holdTransform === true) {
+          heldFire = () => fn(editor);
+        } else if (options?.deferTransformMs !== undefined) {
           setTimeout(() => fn(editor), options.deferTransformMs);
         } else {
           fn(editor);
@@ -302,7 +319,20 @@ function fakeContext(options?: {
       ? { session: fakeSessionApi(host), model: fakeModelApi(host) }
       : {}),
   };
-  return { ctx, tools, namespaces, permissionHandlers, beforeHandlers, host };
+  return {
+    ctx,
+    tools,
+    namespaces,
+    permissionHandlers,
+    beforeHandlers,
+    host,
+    fireHeldTransform: () => {
+      if (heldFire === null) throw new Error("no held transform to fire (holdTransform variant only)");
+      const fire = heldFire;
+      heldFire = null;
+      fire();
+    },
+  };
 }
 
 function toolByName(tools: ToolDefinition[], name: string): ToolDefinition {
@@ -1454,7 +1484,9 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const previous = process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
     process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
     try {
-      const captured = fakeContext({ deferTransformMs: 90 });
+      // CR #488: held (not 90ms-timed) transform — firing the watchdog WARN
+      // before releasing the callback is deterministic; no timer-vs-poll race.
+      const captured = fakeContext({ holdTransform: true });
       const lines: string[] = [];
       const original = console.warn;
       console.warn = (...args: unknown[]) => {
@@ -1468,8 +1500,11 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
           () => lines.join("\n").includes("never fired within"),
           "watchdog degraded WARN for unfired transform",
         );
-        // At watchdog time the callback has still not fired (90ms > 20ms):
+        // The callback is still held (never released), so registration is
+        // provably absent — asserted from held state, not from timer timing.
         expect(captured.tools).toHaveLength(0);
+        if (captured.fireHeldTransform === null) throw new Error("held transform missing (test harness bug)");
+        captured.fireHeldTransform();
         await waitUntil(() => captured.tools.length === 19, "late deferred transform to register 19 tools");
       } finally {
         console.warn = original;
@@ -2571,15 +2606,35 @@ describe("#478: agents/*.md required-field transcriptions match registered schem
     plugin.setup(ctx);
     expect([...(TRANSCRIBED["coordinator.md"] ?? [])].sort()).toEqual([...EXPECTED_TOOLS].sort());
     const agentsDir = join(import.meta.dir, "../../agents");
+    // CR #488: parse the COMPLETE documented list from the prompt and compare
+    // exact sets both ways. A bare `includes(expectedPhrase)` accepts an
+    // extra field appended after the expected prefix (e.g. worker board_post
+    // documented as runId/from/text/channel still contains the runId/from/text
+    // phrase), so prompt-side drift in the adding direction was invisible.
+    const documentedRequired = (text: string, name: string): string[] | null => {
+      const match = new RegExp(`\`teamwork_${name}\`\\s*—\\s*required\\s+((?:\`[a-zA-Z0-9_]+\`(?:,\\s*)?)+)`).exec(
+        text,
+      );
+      if (match === null) return null;
+      return [...(match[1] ?? "").matchAll(/`([a-zA-Z0-9_]+)`/g)].map((field) => field[1] ?? "");
+    };
     for (const [file, toolNames] of Object.entries(TRANSCRIBED)) {
       const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
       for (const name of toolNames) {
-        const required = toolByName(tools, name).input.required ?? [];
-        const expected =
-          required.length > 0
-            ? `\`teamwork_${name}\` — required ${required.map((field) => `\`${field}\``).join(", ")}`
-            : (NO_REQUIRED_PHRASE[name] ?? `\`teamwork_${name}\``);
-        expect(text.includes(expected), `${file}: ${expected}`).toBe(true);
+        const required = [...(toolByName(tools, name).input.required ?? [])].sort();
+        if (required.length > 0) {
+          const documented = documentedRequired(text, name);
+          expect(documented, `${file}: \`teamwork_${name}\` required list must be documented`).not.toBeNull();
+          expect([...(documented ?? [])].sort(), `${file}: \`teamwork_${name}\` documented required set`).toEqual(
+            required,
+          );
+        } else {
+          const expected = NO_REQUIRED_PHRASE[name] ?? `\`teamwork_${name}\``;
+          expect(text.includes(expected), `${file}: ${expected}`).toBe(true);
+          // The documented-required parse must not find a required list for
+          // a schema-empty tool either (same exactness in this direction).
+          expect(documentedRequired(text, name), `${file}: \`teamwork_${name}\` must not document required fields`).toBeNull();
+        }
       }
     }
   });

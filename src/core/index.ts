@@ -7767,7 +7767,7 @@ function requireClosedKeys(
 ): void {
   requireKeys(code, record, required, what);
   const allowed = new Set([...required, ...optional]);
-  for (const key of Object.keys(record).sort()) {
+  for (const key of Object.keys(record).sort(compareCodeUnits)) {
     if (!allowed.has(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
   }
 }
@@ -7907,6 +7907,11 @@ function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: str
   }
 }
 
+/** Code-unit (UTF-16) key order: deterministic across hosts/locales (no localeCompare). */
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * #582: canonical JSON serialization for semantic compare-and-swap:
  * object keys are recursively sorted, arrays keep their order. Validated
@@ -7918,7 +7923,7 @@ function canonicalJson(value: unknown): string {
     return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
   }
   if (isRecord(value)) {
-    const keys = Object.keys(value).sort();
+    const keys = Object.keys(value).sort(compareCodeUnits);
     return `{${keys
       .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
       .join(",")}}`;

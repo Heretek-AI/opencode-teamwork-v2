@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -243,7 +244,24 @@ describe("core-store P2 regressions", () => {
         expect(seq).toBeLessThanOrEqual(seededLines + writerCount);
       }
 
-      const content = readFileSync(boardPath, "utf8");
+      // CodeQL js/file-system-race: verify through one fd (open + read from
+      // the descriptor) instead of a name-based read after the seed open.
+      let content = "";
+      {
+        const verifyFd = openSync(boardPath, "r");
+        try {
+          const chunks: Buffer[] = [];
+          const buf = Buffer.alloc(1 << 20);
+          for (;;) {
+            const n = readSync(verifyFd, buf, 0, buf.length, null);
+            if (n === 0) break;
+            chunks.push(Buffer.from(buf.subarray(0, n)));
+          }
+          content = Buffer.concat(chunks).toString("utf8");
+        } finally {
+          closeSync(verifyFd);
+        }
+      }
       let newlineCount = 0;
       for (let index = 0; index < content.length; index += 1) {
         if (content.charCodeAt(index) === 10) newlineCount += 1;

@@ -1399,8 +1399,8 @@ function parseBindingPattern(text, start, add, depth) {
         p = skipToPatternDelimiter(text, p, close);
         continue;
       }
-      let keyEnd = p;
-      let key = "";
+      let keyEnd;
+      let key;
       if (c === "'" || c === '"' || c === "`") {
         let q = p + 1;
         while (q < close && text[q] !== c) q += 1;

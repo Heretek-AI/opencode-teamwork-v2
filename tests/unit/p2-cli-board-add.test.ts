@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main, type CliIO } from "../../src/cli/index.ts";
@@ -166,7 +166,14 @@ describe("P2 #538: CLI add --brief fails atomically before consuming the member 
       ]);
       expect(existsSync(boardPath)).toBe(false);
 
-      writeFileSync(boardPath, "");
+      // CodeQL js/file-system-race: create-once via the open itself (wx)
+      // instead of exists-check then writeFileSync.
+      const boardFd = openSync(boardPath, "wx");
+      try {
+        writeSync(boardFd, "");
+      } finally {
+        closeSync(boardFd);
+      }
       const retry = captureIO({ env, projectDir: xdg });
       expect(await main(["add", handle.runId, "gamma", "--brief", "do the thing"], retry.io)).toBe(4);
       expect(retry.out[0]).toContain("added-unbound gamma");
