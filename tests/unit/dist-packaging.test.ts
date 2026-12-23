@@ -219,9 +219,20 @@ describe("shipped dist entries load standalone (#394)", () => {
     expect(resolvedPlugin).toBe(DIST_PLUGIN);
     expect(resolvedBin).toBe(DIST_CLI);
     expect(existsSync(resolvedPlugin)).toBe(true);
-    expect(existsSync(resolvedBin)).toBe(true);
+    // CodeQL js/file-system-race: no existsSync(resolvedBin) check before
+    // use — the single open below IS the existence proof (ENOENT fails
+    // the test), and fstat + first-line read share that one descriptor.
+    const binFirstLine = ((): string => {
+      const fd = openSync(resolvedBin, "r");
+      try {
+        const head = Buffer.alloc(64);
+        const n = readSync(fd, head, 0, head.length, 0);
+        return head.toString("utf8", 0, n).split("\n")[0] ?? "";
+      } finally {
+        closeSync(fd);
+      }
+    })();
     // The bin entry keeps its bun shebang in the shipped bundle.
-    const binFirstLine = readFileSync(resolvedBin, "utf8").split("\n")[0];
     expect(binFirstLine).toBe("#!/usr/bin/env bun");
     // #451: the shipped bin must be executable AS SHIPPED (mode 755 from
     // the build, so it also lands executable in the npm tarball). Mode

@@ -155,7 +155,11 @@ describe("core-store P2 regressions", () => {
       // Seed a large valid board so whole-board validation under the board
       // lock makes each writer hold the lock for ~O(board size) at base,
       // starving later writers past the fixed 10s lock deadline.
-      const fd = openSync(boardPath, "w");
+      // CodeQL js/file-system-race: ONE descriptor for the whole test —
+      // seed through it, keep it open across the writers, verify through
+      // it (absolute-position reads). No second name-based open of
+      // boardPath after the seed check/open.
+      const fd = openSync(boardPath, "w+");
       try {
         let chunk: string[] = [];
         for (let i = 1; i <= seededLines; i += 1) {
@@ -175,8 +179,9 @@ describe("core-store P2 regressions", () => {
             chunk = [];
           }
         }
-      } finally {
+      } catch (error) {
         closeSync(fd);
+        throw error;
       }
 
       const corePath = new URL("../../src/core/index.ts", import.meta.url).pathname;
@@ -244,23 +249,22 @@ describe("core-store P2 regressions", () => {
         expect(seq).toBeLessThanOrEqual(seededLines + writerCount);
       }
 
-      // CodeQL js/file-system-race: verify through one fd (open + read from
-      // the descriptor) instead of a name-based read after the seed open.
+      // Verify through the seed descriptor (absolute-position reads see
+      // the writers' appends on the same inode), then close it.
       let content = "";
-      {
-        const verifyFd = openSync(boardPath, "r");
-        try {
-          const chunks: Buffer[] = [];
-          const buf = Buffer.alloc(1 << 20);
-          for (;;) {
-            const n = readSync(verifyFd, buf, 0, buf.length, null);
-            if (n === 0) break;
-            chunks.push(Buffer.from(buf.subarray(0, n)));
-          }
-          content = Buffer.concat(chunks).toString("utf8");
-        } finally {
-          closeSync(verifyFd);
+      try {
+        const chunks: Buffer[] = [];
+        const buf = Buffer.alloc(1 << 20);
+        let position = 0;
+        for (;;) {
+          const n = readSync(fd, buf, 0, buf.length, position);
+          if (n === 0) break;
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+          position += n;
         }
+        content = Buffer.concat(chunks).toString("utf8");
+      } finally {
+        closeSync(fd);
       }
       let newlineCount = 0;
       for (let index = 0; index < content.length; index += 1) {

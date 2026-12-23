@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main, type CliIO } from "../../src/cli/index.ts";
@@ -164,10 +164,9 @@ describe("P2 #538: CLI add --brief fails atomically before consuming the member 
       expect(listMembers(handle.runDir, { xdgDataHome: xdg }).map((m) => m.name)).toEqual([
         "coordinator",
       ]);
-      expect(existsSync(boardPath)).toBe(false);
-
-      // CodeQL js/file-system-race: create-once via the open itself (wx)
-      // instead of exists-check then writeFileSync.
+      // CodeQL js/file-system-race: no existsSync pre-check. The wx open
+      // below IS the absence proof (EEXIST if still present after rmSync)
+      // and the recreation in one step.
       const boardFd = openSync(boardPath, "wx");
       try {
         writeSync(boardFd, "");

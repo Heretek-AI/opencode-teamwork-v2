@@ -661,6 +661,10 @@ function collectReassignedNames(masked) {
     if (isWrite) {
       let back = start - 1;
       while (back >= 0 && isWhitespace(masked[back])) back -= 1;
+      // CR #488: member assignments (`box.h = 2`, `this.h = ...`) write a
+      // property, not the bare binding — skip when the name is preceded
+      // by `.` (also covers `?.` chains ending at this name).
+      if (back >= 0 && masked[back] === ".") continue;
       let kwStart = back;
       while (kwStart > 0 && isIdChar(masked[kwStart - 1])) kwStart -= 1;
       const kw = back >= 0 && isIdChar(masked[back]) ? masked.slice(kwStart, back + 1) : "";
@@ -1855,6 +1859,12 @@ function collectNoopHandlerNames(masked) {
     names.add(name);
     noopCounts.set(name, (noopCounts.get(name) ?? 0) + 1);
   };
+  // CR #488: reassigned names are collected BEFORE any recording pass
+  // (function declarations included) so a reassigned noop is never
+  // recorded in the first place — final-loop exclusion alone left
+  // `function h() {} h = realHandler` classified via the declaration pass.
+  /** @type {Set<string>} */
+  const reassignedNames = collectReassignedNames(masked);
   // Function declarations: `function name(...) { ... }` (async allowed).
   let from = 0;
   for (;;) {
@@ -1883,14 +1893,11 @@ function collectNoopHandlerNames(masked) {
     if (masked[j] !== "{") continue;
     const closeBrace = findMatching(masked, j, "{", "}");
     if (closeBrace === -1) continue;
-    if (isNoopBody(masked.slice(j + 1, closeBrace))) recordNoop(name);
+    if (isNoopBody(masked.slice(j + 1, closeBrace)) && !reassignedNames.has(name)) recordNoop(name);
   }
-  // CR #488: names written after their noop initialiser (`let h = () => {};
-  // h = () => report();`) — the recorded handler is no longer the noop, so
-  // the name must stay unclassified. Collected up front; checked below at
-  // record time so alias propagation never records through a reassigned name.
-  /** @type {Set<string>} */
-  const reassignedNames = collectReassignedNames(masked);
+  // CR #488 (continued): the variable-declaration passes below consult the
+  // same reassignedNames set at record time, so alias propagation never
+  // records through a reassigned name.
   // CR #488 (alias/shadow): whole-file binding counts are needed BEFORE the
   // alias passes (a source name with != 1 binding may resolve elsewhere).
   const allBindings = collectBindingCounts(masked);
@@ -2807,7 +2814,10 @@ function hasExplicitAnyInMasked(masked) {
       while (q >= 0 && isWhitespace(masked[q])) q -= 1;
       const beforeParen = q >= 0 ? (masked[q] ?? "") : "";
       if (isIdChar(beforeParen) || beforeParen === ")" || beforeParen === "]" || beforeParen === ".") continue;
-      return isTypeContextAt(masked, p, 0);
+      // CR #488: a parenthesized VALUE must not terminate the scan — if the
+      // context is not a type context, keep scanning for later violations.
+      if (isTypeContextAt(masked, p, 0)) return true;
+      continue;
     }
     // CR #488: value positions after these punctuation forms must NOT be
     // flagged merely for the punctuation: object values (`{ n: any }`),
@@ -2819,6 +2829,35 @@ function hasExplicitAnyInMasked(masked) {
     // classification, and `|`/`&`/`,` as transparent continuations.
     if (prevCh === ":" || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "?") {
       if (isTypeContextAt(masked, at, 0)) return true;
+      // CR #488: conditional-type branches (`T extends U ? any : never`,
+      // `... ? never : any`) are type positions even though the `?`/`:' in
+      // a VALUE ternary is not. Distinguish by the enclosing statement: a
+      // `type`/`interface` declaration keyword before the nearest `;`/`{`
+      // boundary makes this a type context. In a value ternary there is no
+      // such keyword (`const v = flag ? any : 0` stays clean).
+      if (prevCh === "?" || prevCh === ":") {
+        let b = p - 1;
+        let foundTypeDecl = false;
+        let guard = 0;
+        while (b >= 0 && guard < 4096) {
+          guard += 1;
+          const bc = masked[b] ?? "";
+          if (bc === ";" || bc === "{" || bc === "}") break;
+          if (isIdChar(bc)) {
+            let bs = b;
+            while (bs > 0 && isIdChar(masked[bs - 1])) bs -= 1;
+            const bw = masked.slice(bs, b + 1);
+            if (bw === "type" || bw === "interface") {
+              foundTypeDecl = true;
+              break;
+            }
+            b = bs - 1;
+            continue;
+          }
+          b -= 1;
+        }
+        if (foundTypeDecl) return true;
+      }
       continue;
     }
     if (prevCh === "=" || prevCh === "," || (prevCh === ">" && p > 0 && masked[p - 1] === "=")) {
