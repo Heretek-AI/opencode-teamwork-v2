@@ -5822,7 +5822,9 @@ export interface ViewArtifact {
   goal: string;
   running_summary: string;
   threads: ViewThread[];
-  reel: { frames: Array<string | Record<string, unknown>> };
+  reel?: { frames: Array<string | Record<string, unknown>> };
+  feedback_ack?: { through_seq: number; text: string };
+  now?: Record<string, string>;
 }
 
 /** Alias matching the §8 artifact name. */
@@ -5875,9 +5877,20 @@ function requireExactKeys(
   keys: readonly string[],
   what: string,
 ): void {
-  requireKeys(code, record, keys, what);
+  requireClosedKeys(code, record, keys, [], what);
+}
+
+function requireClosedKeys(
+  code: RunErrorCode,
+  record: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+  what: string,
+): void {
+  requireKeys(code, record, required, what);
+  const allowed = new Set([...required, ...optional]);
   for (const key of Object.keys(record).sort()) {
-    if (!keys.includes(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
+    if (!allowed.has(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
   }
 }
 
@@ -6033,7 +6046,7 @@ function validateViewScalars(view: Record<string, unknown>): void {
     fail("invalid_view", "view.as_of_seq must be a non-negative integer");
   }
   requireString("invalid_view", view["updated_at"], "view.updated_at", true);
-  requireString("invalid_view", view["headline"], "view.headline");
+  requireString("invalid_view", view["headline"], "view.headline", true);
   requireString("invalid_view", view["goal"], "view.goal");
   requireString("invalid_view", view["running_summary"], "view.running_summary");
 }
@@ -6042,7 +6055,7 @@ function validateViewPhase(view: Record<string, unknown>): void {
   const phase = view["phase"];
   if (!isRecord(phase)) fail("invalid_view", "view.phase must be an object");
   requireExactKeys("invalid_view", phase, ["label", "index", "total"], "view.phase");
-  requireString("invalid_view", phase["label"], "view.phase.label");
+  requireString("invalid_view", phase["label"], "view.phase.label", true);
   const phaseIndex = phase["index"];
   const phaseTotal = phase["total"];
   if (typeof phaseIndex !== "number" || !Number.isInteger(phaseIndex) || phaseIndex < 0) {
@@ -6124,7 +6137,34 @@ function validateViewAllIds(view: Record<string, unknown>): void {
   }
 }
 
+function validateViewFeedbackAck(view: Record<string, unknown>): void {
+  if (!hasKey(view, "feedback_ack")) return;
+  const ack = view["feedback_ack"];
+  if (!isRecord(ack)) fail("invalid_view", "view.feedback_ack must be an object");
+  requireExactKeys("invalid_view", ack, ["through_seq", "text"], "view.feedback_ack");
+  const throughSeq = ack["through_seq"];
+  if (typeof throughSeq !== "number" || !Number.isInteger(throughSeq) || throughSeq < 0) {
+    fail("invalid_view", "view.feedback_ack.through_seq must be a non-negative integer");
+  }
+  requireString("invalid_view", ack["text"], "view.feedback_ack.text", true);
+}
+
+function validateViewNow(view: Record<string, unknown>): void {
+  if (!hasKey(view, "now")) return;
+  const now = view["now"];
+  if (!isRecord(now)) fail("invalid_view", "view.now must be an object");
+  const memberNames = Object.keys(now);
+  if (memberNames.length === 0) fail("invalid_view", "view.now must contain at least one member entry");
+  for (const memberName of memberNames) {
+    if (!MEMBER_PATTERN.test(memberName)) {
+      fail("invalid_view", `view.now has invalid member key ${boundedEcho(memberName)}`);
+    }
+    requireString("invalid_view", now[memberName], `view.now[${boundedEcho(memberName)}]`, true);
+  }
+}
+
 function validateViewReel(view: Record<string, unknown>): void {
+  if (!hasKey(view, "reel")) return;
   const reel = view["reel"];
   if (!isRecord(reel)) fail("invalid_view", "view.reel must be an object");
   requireExactKeys("invalid_view", reel, ["frames"], "view.reel");
@@ -6142,17 +6182,18 @@ function validateViewReel(view: Record<string, unknown>): void {
 }
 
 /**
- * Validate a §8 narrator view: exact enumerated keys (top/phase/reel are
- * closed shapes, #421), types, `threads[1-6]`, `reel.frames[2-24]`
- * (string/object entries), enums (`state`/`kind`/`severity`) wherever
- * present on nested items, the §8 id regex + global uniqueness wherever
- * an `id` appears (#422), and <64KB written serialized.
+ * Validate a §8 narrator view: closed top level (12 required keys plus the
+ * optional host SKILL fields `reel`, `feedback_ack`, `now`; #421/#516),
+ * closed phase (and reel when present), types, `threads[1-6]`,
+ * `reel.frames[2-24]` (string/object entries), enums (`state`/`kind`/
+ * `severity`) wherever present on nested items, the §8 id regex + global
+ * uniqueness wherever an `id` appears (#422), and <64KB written serialized.
  * Throws {@link RunError} `invalid_view` fail-closed; returns the typed view.
  */
 export function validateView(view: unknown): ViewArtifact {
   serializeViewWithinLimit(view);
   if (!isRecord(view)) fail("invalid_view", "view must be an object");
-  requireExactKeys(
+  requireClosedKeys(
     "invalid_view",
     view,
     [
@@ -6168,14 +6209,16 @@ export function validateView(view: unknown): ViewArtifact {
       "goal",
       "running_summary",
       "threads",
-      "reel",
     ],
+    ["reel", "feedback_ack", "now"],
     "view",
   );
   validateViewScalars(view);
   validateViewPhase(view);
   validateViewLists(view);
   validateViewThreads(view);
+  validateViewFeedbackAck(view);
+  validateViewNow(view);
   validateViewReel(view);
   validateViewAllIds(view);
   return view as unknown as ViewArtifact;

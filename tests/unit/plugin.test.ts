@@ -13,6 +13,7 @@ import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
+  MEMBER_PATTERN,
   addMember,
   appendBoardMessage,
   bindMemberSession,
@@ -1928,6 +1929,7 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
 
     const view = props("view_write")["view"];
     expect(view?.type).toBe("object");
+    expect(view?.additionalProperties).toBe(false);
     expect(view?.required).toEqual([
       "version",
       "as_of_seq",
@@ -1941,13 +1943,29 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       "goal",
       "running_summary",
       "threads",
-      "reel",
     ]);
+    expect(view?.properties?.["headline"]?.minLength).toBe(1);
+    expect(view?.properties?.["phase"]?.properties?.["label"]?.minLength).toBe(1);
     expect(view?.properties?.["threads"]?.minItems).toBe(1);
     expect(view?.properties?.["threads"]?.maxItems).toBe(6);
     expect(view?.properties?.["threads"]?.items?.required).toEqual(["id"]);
     expect(view?.properties?.["reel"]?.properties?.["frames"]?.minItems).toBe(2);
     expect(view?.properties?.["reel"]?.properties?.["frames"]?.maxItems).toBe(24);
+    const feedbackAck = view?.properties?.["feedback_ack"];
+    expect(feedbackAck?.type).toBe("object");
+    expect(feedbackAck?.required).toEqual(["through_seq", "text"]);
+    expect(feedbackAck?.additionalProperties).toBe(false);
+    expect(feedbackAck?.properties?.["through_seq"]).toMatchObject({ type: "integer", minimum: 0 });
+    expect(feedbackAck?.properties?.["text"]).toMatchObject({ type: "string", minLength: 1 });
+    const now = view?.properties?.["now"];
+    expect(now?.type).toBe("object");
+    expect(now?.minProperties).toBe(1);
+    expect(now?.propertyNames).toMatchObject({
+      pattern: MEMBER_PATTERN.source,
+      minLength: 1,
+      maxLength: 32,
+    });
+    expect(now?.additionalProperties).toMatchObject({ type: "string", minLength: 1 });
 
     const plan = props("plan_write")["plan"];
     expect(plan?.type).toBe("object");
