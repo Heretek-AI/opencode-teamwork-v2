@@ -144,6 +144,7 @@ import {
   MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
+  MAX_REGISTRY_STRING_BYTES,
   MEMBER_PATTERN,
   VIEW_KINDS,
   VIEW_SEVERITIES,
@@ -1197,15 +1198,21 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
  * one hung member cannot multiply the call budget by N. Warnings are
  * posted in member order after all gets settle; failures are collected and
  * surfaced via `reportBestEffortFailures`.
+ *
+ * #565: the scan is abort-aware — an aborted call stops before starting
+ * host reads and again before posting any scan result, so a cancelled
+ * monitor tick never mutates the board.
  */
 async function monitorQuotaScan(
   ctx: unknown,
+  callCtx: unknown,
   runDir: string,
   state: MonitorRunState,
   members: readonly MemberRecord[],
   headSeq: number,
   scanBudgetMs: number,
 ): Promise<void> {
+  if (callAborted(callCtx)) return;
   const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
   if (getTimeoutMs <= 0) return;
   const getFn = hostFn(ctx, "session", "get", getTimeoutMs);
@@ -1247,7 +1254,9 @@ async function monitorQuotaScan(
       }
     }),
   );
+  if (callAborted(callCtx)) return;
   for (const result of scanResults) {
+    if (callAborted(callCtx)) return;
     if (result.failure !== null) {
       failures.push(result.failure);
       continue;
@@ -1318,6 +1327,12 @@ function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
   if (remaining !== undefined) {
     if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
       throw new InputError(`quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
+    }
+    // #617: mirror the declared schema minimum 0 and swarm_add's explicit
+    // check; a negative remaining allowance is invalid caller input, never
+    // a value credits flags may authorize.
+    if (remaining < 0) {
+      throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(remaining)}`);
     }
     out.quotaRemaining = remaining;
   }
@@ -1818,10 +1833,18 @@ function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   assertAllowedKeys(value, ["id", "providerID", "variant"]);
   // #412: id/providerID/variant render into single-line swarm_status
   // output and flow to host session.create — CR/LF/control chars refused.
+  // #621: mirror core requireRegistryString's UTF-8 byte cap (#410) so an
+  // oversized ref is rejected before host session.switchModel/create runs.
   const cleanField = (name: string): string => {
     const text = requireNonEmptyString(value, name);
     if (hasControlChars(text)) {
       throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
+    }
+    const bytes = new TextEncoder().encode(text).length;
+    if (bytes > MAX_REGISTRY_STRING_BYTES) {
+      throw new InputError(
+        `${field}.${name} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`,
+      );
     }
     return text;
   };
@@ -2128,6 +2151,11 @@ async function resolveForkPrefix(
     throw new InputError(
       "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
     );
+  }
+  // #618: caller-supplied member names mirror the declared memberSchema
+  // pattern in the tool body, before any host read/getMember normalization.
+  if (fromMember !== undefined) {
+    requireValidMemberName(fromMember, "swarm_add fork fromMember");
   }
   let sourceSessionID: string | null = null;
   if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
@@ -4043,6 +4071,17 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       throw new WorkflowError("with_budget: set at most one of max_seconds/timeout (they are aliases)");
     }
     const seconds = timeout ?? maxSeconds;
+    // #561: a deadline delay beyond the 32-bit setTimeout ceiling overflows
+    // and fires ~immediately ("deadline passed" in ms). Refuse it visibly
+    // like guarded sleep before any timer is scheduled.
+    if (seconds !== undefined) {
+      const delayMs = seconds * 1000;
+      if (delayMs > MAX_TIMEOUT_MS) {
+        throw new WorkflowError(
+          `with_budget ${timeout !== undefined ? "timeout" : "max_seconds"} exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${delayMs}ms)`,
+        );
+      }
+    }
     const scope = { tokens_used: () => wfTokensUsed() };
     const budget: BudgetState = {};
     const budgetMaxTokens = limitNumber("max_tokens");
@@ -4649,9 +4688,9 @@ function modelSchema(): ToolInputSchema {
     description: "Model reference: {id, providerID} required strings, optional variant. Never hardcoded by the plugin.",
     required: ["id", "providerID"],
     properties: {
-      id: { type: "string", minLength: 1 },
-      providerID: { type: "string", minLength: 1 },
-      variant: { type: "string", minLength: 1 },
+      id: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
+      providerID: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
+      variant: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
     },
     additionalProperties: false,
   };
@@ -5306,6 +5345,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const homeChannel = optionalHomeChannel(record);
         if (kind !== undefined && kind !== "message" && kind !== "done") {
           throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
+        }
+        // #622: the schema maxLength counts UTF-16 units while core enforces
+        // MAX_BOARD_TEXT_BYTES UTF-8 bytes (and kind "done" adds the
+        // "[done] " prefix via doneMessage). Enforce the exact persisted
+        // payload cap BEFORE first-touch binding or any other side effect.
+        const persistedText =
+          kind === "done" && !text.startsWith("[done]") ? `[done] ${text}` : text;
+        const persistedBytes = new TextEncoder().encode(persistedText).length;
+        if (persistedBytes > MAX_BOARD_TEXT_BYTES) {
+          const label = kind === "done" ? "done message text" : "message text";
+          throw new InputError(
+            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${persistedBytes})`,
+          );
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
@@ -6092,6 +6144,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           try {
             bindMemberSession(runDir, memberName, sessionID, roleAgent, { role: effectiveRole });
           } catch (error) {
+            // #562: bind refusal (e.g. a concurrent kill) must not strand the
+            // just-created host session with no registry reference — remove it
+            // best-effort and drop it from workflow session tracking before
+            // returning the bind-step error.
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed");
+            if (activeWorkflow !== undefined) {
+              for (const owner of workflowChain(activeWorkflow)) {
+                owner.sessions.delete(sessionID);
+                owner.createdSessions.delete(sessionID);
+              }
+            }
             throw new InputError(
               `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
@@ -6264,6 +6327,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertAllowedKeys(record, ["runId", "name", "force"]);
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
+        requireValidMemberName(name, "name");
         const force = record["force"];
         if (force !== undefined && typeof force !== "boolean") {
           throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
@@ -6598,6 +6662,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertAllowedKeys(record, ["runId", "name", "text"]);
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
+        requireValidMemberName(name, "name");
         const text = requireNonEmptyString(record, "text");
         if (new TextEncoder().encode(text).length > MAX_BOARD_TEXT_BYTES) {
           throw new InputError(`text exceeds the ${MAX_BOARD_TEXT_BYTES}-byte cap`);
@@ -6669,8 +6734,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #337 quota gate (caller-supplied only) before any switch/read.
         assertQuotaGate(optionalQuotaGate(record), "swarm_model");
         const nameOpt = optionalString(record, "name");
-        if (nameOpt !== undefined && nameOpt.trim() === "") {
-          throw new InputError("name must be a non-empty string");
+        if (nameOpt !== undefined) {
+          if (nameOpt.trim() === "") {
+            throw new InputError("name must be a non-empty string");
+          }
+          requireValidMemberName(nameOpt, "name");
         }
         const runDir = runDirFor(ctx, runId);
         const callerMember = callerBoundMember(runDir, callCtx);
@@ -7036,6 +7104,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // #344: pass now so stale-working (hung) members stop masking stalls.
           const report = detectStall({ members, board, doneSeq }, { now: new Date().toISOString() });
           lastReport = report;
+          // #565: host abort wins before any slice side effect (quota scan,
+          // alert post, dormancy state) — return aborted with the report.
+          if (callAborted(callCtx)) {
+            return jsonResult({ outcome: "aborted", report });
+          }
           const hasLiveNonMonitor = members.some(
             (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
           );
@@ -7056,7 +7129,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const scanBudgetMs =
             timeoutMs === 0 ? MONITOR_IMMEDIATE_SCAN_GRACE_MS : callDeadline - Date.now();
           if (scanBudgetMs > 0) {
-            await monitorQuotaScan(ctx, runDir, state, members, headSeq, scanBudgetMs);
+            await monitorQuotaScan(ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs);
+          }
+          // #565: abort may have flipped while the quota scan awaited host
+          // calls — return aborted before timeout/alert/dormant handling so
+          // no alert is posted and the board is not mutated.
+          if (callAborted(callCtx)) {
+            return jsonResult({ outcome: "aborted", report });
           }
           // The quota scan awaits host calls: re-check the call deadline
           // before any alert post so an expired budget never posts late.
@@ -7685,7 +7764,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
 function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandler> {
   const permissionEvaluate = permissionEvaluateHandler(notes, ctx);
   const toolExecuteBefore = toolExecuteBeforeHandler(notes, ctx);
-  const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => void }> = [];
+  const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => unknown }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
   const permissionHook = safeGet(permissionObj, "hook");
@@ -7693,13 +7772,12 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     attempts.push({
       label: "permission hook (evaluate)",
       kind: "permission",
-      run: () => {
+      run: () =>
         (permissionHook as (name: string, handler: HookHandler) => unknown).call(
           permissionObj,
           "evaluate",
           permissionEvaluate,
-        );
-      },
+        ),
     });
   }
 
@@ -7710,9 +7788,8 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     attempts.push({
       label: "tool.execute.before hook",
       kind: "tool",
-      run: () => {
-        (toolBefore as (handler: HookHandler) => unknown).call(toolExecuteObj, toolExecuteBefore);
-      },
+      run: () =>
+        (toolBefore as (handler: HookHandler) => unknown).call(toolExecuteObj, toolExecuteBefore),
     });
   }
 
@@ -7721,13 +7798,12 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     attempts.push({
       label: "tool hook (execute.before)",
       kind: "tool",
-      run: () => {
+      run: () =>
         (toolHook as (name: string, handler: HookHandler) => unknown).call(
           toolObj,
           "execute.before",
           toolExecuteBefore,
-        );
-      },
+        ),
     });
   }
 
@@ -7737,51 +7813,69 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
       {
         label: "permission hook (evaluate)",
         kind: "permission",
-        run: () => {
+        run: () =>
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
             "evaluate",
             permissionEvaluate,
-          );
-        },
+          ),
       },
       {
         label: "tool hook (execute.before)",
         kind: "tool",
-        run: () => {
+        run: () =>
           (genericHook as (name: string, handler: HookHandler) => unknown).call(
             ctx,
             "execute.before",
             toolExecuteBefore,
-          );
-        },
+          ),
       },
     );
   }
 
+  const recordRegistrationFailure = (label: string, error: unknown): void => {
+    const message = errorMessage(error);
+    notes.push(`hook registration failed (${label}): ${message}`);
+    // Loud, not note-only (#169): a silently hookless plugin must be
+    // visible in host logs at setup time, not only at unload.
+    loudSignal(ctx, "warn", `[teamwork] WARN: hook registration failed (${label}): ${message}`);
+  };
   // #292 first-success-wins per handler: skip later alias shapes once a
   // handler is registered; a throwing shape falls through to the next.
+  // #626: on the live v2.6.7 host registrars return Promises — a returned
+  // thenable claims the handler immediately (no duplicate alias
+  // registration) and settles its note asynchronously: rejection is caught
+  // and emitted loudly via the same failure note/WARN, never recorded as
+  // registered and never left as an unhandled rejection.
   let permissionRegistered = false;
   let toolRegistered = false;
   let executedAttempts = 0;
   for (const attempt of attempts) {
     if (attempt.kind === "permission" ? permissionRegistered : toolRegistered) continue;
     executedAttempts += 1;
+    let result: unknown;
     try {
-      attempt.run();
+      result = attempt.run();
+    } catch (error) {
+      recordRegistrationFailure(attempt.label, error);
+      continue;
+    }
+    if (typeof safeGet(result, "then") === "function") {
       if (attempt.kind === "permission") permissionRegistered = true;
       else toolRegistered = true;
-      notes.push(`registered: ${attempt.label}`);
-    } catch (error) {
-      notes.push(`hook registration failed (${attempt.label}): ${errorMessage(error)}`);
-      // Loud, not note-only (#169): a silently hookless plugin must be
-      // visible in host logs at setup time, not only at unload.
-      loudSignal(
-        ctx,
-        "warn",
-        `[teamwork] WARN: hook registration failed (${attempt.label}): ${errorMessage(error)}`,
+      Promise.resolve(result).then(
+        () => {
+          notes.push(`registered: ${attempt.label}`);
+        },
+        (error: unknown) => {
+          recordRegistrationFailure(attempt.label, error);
+        },
       );
+      continue;
     }
+    if (attempt.kind === "permission") permissionRegistered = true;
+    else toolRegistered = true;
+    notes.push(`registered: ${attempt.label}`);
   }
   if (executedAttempts === 0) {
     notes.push("hook registration degraded: no hook registrar available");
