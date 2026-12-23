@@ -91,16 +91,29 @@ export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
  * Persisted-payload ceilings (#153), aligned with the §8 view cap of 64KiB.
  * `VIEW_MAX_BYTES` is EXCLUSIVE (GT §8: view serialized length must be
  * <64KB) and measures the WRITTEN pretty serialization in both
- * validateView and writeView (#423); the other three are INCLUSIVE maxima
- * on UTF-8 byte length (board `text`, `run_create` goal) or compact
- * serialized bytes (plan), so exactly-at-cap is accepted and cap+1 is
- * refused. Core enforcement is the invariant; plugin/CLI schemas only
- * mirror them.
+ * validateView and writeView (#423); `MAX_PLAN_BYTES` is an INCLUSIVE
+ * maximum on the same WRITTEN pretty serialization in both validatePlan
+ * and writePlan (#614), and the other two are INCLUSIVE maxima on UTF-8
+ * byte length (board `text`, `run_create` goal). Exactly-at-cap is
+ * accepted and cap+1 is refused. Core enforcement is the invariant;
+ * plugin/CLI schemas only mirror them.
  */
 export const VIEW_MAX_BYTES = 64 * 1024;
 export const MAX_PLAN_BYTES = 64 * 1024;
 export const MAX_BOARD_TEXT_BYTES = 64 * 1024;
 export const MAX_GOAL_BYTES = 64 * 1024;
+
+/**
+ * Board-message collection ceilings (#623): the #153 text byte cap bounds
+ * only `text`, while the persisted board line also serializes `mentions`
+ * and `channels` arrays. Explicit `mentions` and derived mention/channel
+ * lists are capped by count (same fail-closed style as the #410 registry
+ * caps; 64 mirrors MAX_MEMBER_CHANNELS) so a single post cannot bypass the
+ * 64KB payload ceiling via an oversized array. INCLUSIVE maxima: exactly
+ * at cap is accepted, cap+1 is refused with `invalid_board_message`.
+ */
+export const MAX_BOARD_MENTIONS = 64;
+export const MAX_BOARD_CHANNELS = 64;
 
 /**
  * Member-registry ceilings (#410), same fail-closed style as the #153
@@ -188,8 +201,39 @@ function fail(code: RunErrorCode, message: string): never {
   throw new RunError(code, message);
 }
 
+/**
+ * Safe `RunError` classification (#595): `instanceof` invokes a thrown
+ * value's Proxy `getPrototypeOf` trap and throws on a revoked Proxy (or a
+ * trap throwing anything), so classification itself must never throw.
+ * Returns false when the check fails, treating that value as a non-RunError
+ * caught error for the caller's coded fail-closed path.
+ */
+function isRunError(error: unknown): error is RunError {
+  try {
+    return error instanceof RunError;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Never throws, for any caught/thrown value (#595). `instanceof` itself
+ * throws on a revoked Proxy, a hostile `message` getter can throw anything,
+ * and `String(...)` throws on null-prototype objects — any of those would
+ * escape the `assertJsonValue` catch and break the coded RunError contract.
+ * Normal Error messages and strings pass through; every failure degrades to
+ * the fixed "unknown error" placeholder.
+ */
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    if (error instanceof Error) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
+    return typeof error === "string" ? error : String(error);
+  } catch {
+    return "unknown error";
+  }
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -1644,8 +1688,12 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     out.dirty = dirty;
   }
   // Tier 3D2 workflow tiers (§3.4): absent is fine; present must be a
-  // record of model refs (string id/providerID, string variant when
-  // present) — anything else is invalid_json like every other field.
+  // record of model refs under the SAME shape rules setWorkflowTier
+  // enforces (#566): tier keys match WORKFLOW_TIER_PATTERN and
+  // id/providerID/variant pass the shared registry-string bounds, so a
+  // tampered/corrupt run.json cannot smuggle newline/control chars, empty
+  // variants, or arbitrary tier names into tier resolution or
+  // `tiers --list`. Failures stay invalid_json like every other field.
   const workflowTiers = record["workflowTiers"];
   if (workflowTiers !== undefined) {
     if (typeof workflowTiers !== "object" || workflowTiers === null || Array.isArray(workflowTiers)) {
@@ -1653,22 +1701,26 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     }
     const tiers: Record<string, MemberModelRef> = {};
     for (const [tier, ref] of Object.entries(workflowTiers as Record<string, unknown>)) {
+      if (!WORKFLOW_TIER_PATTERN.test(tier)) {
+        fail("invalid_json", `run.json workflowTiers tier name is invalid: ${boundedEcho(tier)} in ${runDir}`);
+      }
       if (typeof ref !== "object" || ref === null || Array.isArray(ref)) {
         fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
       }
       const refRecord = ref as Record<string, unknown>;
-      const id = refRecord["id"];
-      const providerID = refRecord["providerID"];
-      if (typeof id !== "string" || id.trim() === "" || typeof providerID !== "string" || providerID.trim() === "") {
-        fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
-      }
-      const parsedRef: MemberModelRef = { id, providerID };
+      const idFailure = registryStringFailure(refRecord["id"], "workflowTiers.id");
+      if (idFailure !== null) fail("invalid_json", `run.json ${idFailure} in ${runDir}`);
+      const providerFailure = registryStringFailure(refRecord["providerID"], "workflowTiers.providerID");
+      if (providerFailure !== null) fail("invalid_json", `run.json ${providerFailure} in ${runDir}`);
+      const parsedRef: MemberModelRef = {
+        id: refRecord["id"] as string,
+        providerID: refRecord["providerID"] as string,
+      };
       const variant = refRecord["variant"];
       if (variant !== undefined) {
-        if (typeof variant !== "string") {
-          fail("invalid_json", `run.json workflowTiers.${tier}.variant is invalid in ${runDir}`);
-        }
-        parsedRef.variant = variant;
+        const variantFailure = registryStringFailure(variant, "workflowTiers.variant");
+        if (variantFailure !== null) fail("invalid_json", `run.json ${variantFailure} in ${runDir}`);
+        parsedRef.variant = variant as string;
       }
       tiers[tier] = parsedRef;
     }
@@ -2276,6 +2328,13 @@ export interface RunListing {
  * store dir is refused.
  */
 export function listRunsDetailed(projectDir: string, options?: StoreOptions): RunListing {
+  // #599: the whole listing (including project-key git common-dir probes)
+  // shares the #432 overall git deadline so repeated probes cannot stack
+  // unbounded per-call budgets.
+  return withGitDeadline(() => listRunsDetailedInner(projectDir, options));
+}
+
+function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
   // Dual-read (#183, widened #310): enumerate the wide write-key store
@@ -2295,7 +2354,9 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
   // this project's. Key computation for the record's project is cached;
   // a record project whose git probe now fails (broken repo) skips the
   // check (null) rather than hiding an otherwise-loadable run.
-  const recordKeyCache = new Map<string, string[] | null>();
+  // #599: seed the cache with the canonical project's keys so a normal run
+  // (record projectDir === canonical project) needs no second git probe.
+  const recordKeyCache = new Map<string, string[] | null>([[canonicalProject, keys]]);
   const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
     const cached = recordKeyCache.get(recordProjectDir);
     if (cached !== undefined) return cached;
@@ -2744,24 +2805,64 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   const mentions: string[] = [];
   const channels: string[] = [];
   const addChannel = (channel: string): void => {
-    if (!channels.includes(channel)) channels.push(channel);
+    if (channels.includes(channel)) return;
+    // #623: bound the collected channel list (explicit @# routing plus
+    // @#tokens in text share this count) before persisting the array.
+    if (channels.length >= MAX_BOARD_CHANNELS) {
+      fail(
+        "invalid_board_message",
+        `message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries`,
+      );
+    }
+    channels.push(channel);
   };
   // #415: a present non-array mentions (number/object/string/null from a
   // JS caller) fails closed with a coded RunError — never a raw TypeError
   // from iterating it, and a string must not persist per-character.
-  if (input.mentions !== undefined && !Array.isArray(input.mentions)) {
-    fail("invalid_board_message", `mentions must be an array of member names: ${boundedEcho(input.mentions)}`);
+  const explicitMentions = input.mentions;
+  if (explicitMentions !== undefined) {
+    if (!Array.isArray(explicitMentions)) {
+      fail(
+        "invalid_board_message",
+        `mentions must be an array of member names: ${boundedEcho(explicitMentions)}`,
+      );
+    }
+    // #623: refuse an over-cap explicit array in O(1) BEFORE the
+    // de-duplication loop below (which uses `includes`, i.e. O(n²)) and
+    // before any board write, so a huge mentions list cannot persist an
+    // oversized board line past the 64KB payload ceiling.
+    if (explicitMentions.length > MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} entries (got ${explicitMentions.length})`,
+      );
+    }
   }
-  for (const raw of input.mentions ?? []) {
+  for (const raw of explicitMentions ?? []) {
     if (typeof raw === "string" && raw.trim().startsWith("@#")) {
       addChannel(requireChannelName(raw, "mention channel"));
       continue;
     }
     const name = requireMemberName(raw, "mention");
-    if (!mentions.includes(name)) mentions.push(name);
+    if (mentions.includes(name)) continue;
+    if (mentions.length >= MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+      );
+    }
+    mentions.push(name);
   }
   for (const mention of mentionsFromText(input.text)) {
-    if (MEMBER_PATTERN.test(mention) && !mentions.includes(mention)) mentions.push(mention);
+    if (!MEMBER_PATTERN.test(mention) || mentions.includes(mention)) continue;
+    // #623: derived mentions share the same ceiling as explicit ones.
+    if (mentions.length >= MAX_BOARD_MENTIONS) {
+      fail(
+        "invalid_board_message",
+        `mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+      );
+    }
+    mentions.push(mention);
   }
   for (const channel of channelsFromText(input.text)) {
     if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
@@ -4681,25 +4782,35 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-function requireRegistryString(raw: unknown, what: string): string {
-  if (typeof raw !== "string" || raw.trim() === "") {
-    return failInvalidMember(`${what} must be a non-empty string`);
-  }
+/**
+ * Shared registry/model-ref string rules (#412/#410/#566): non-empty after
+ * trim, single-line (no C0/DEL control chars), and at most
+ * {@link MAX_REGISTRY_STRING_BYTES} UTF-8 bytes. Returns the failure
+ * message or null when valid, so the member-registry write path
+ * (`invalid_member`) and the `run.json` read path (`invalid_json`) enforce
+ * the exact same shape under their own failure code.
+ */
+function registryStringFailure(raw: unknown, what: string): string | null {
+  if (typeof raw !== "string" || raw.trim() === "") return `${what} must be a non-empty string`;
   // #412: CR/LF/control characters would forge lines in line-oriented
   // renderings (swarm_status) and leak into host session calls — refused
   // here so every registry string (model refs included) is single-line.
   if (hasControlChars(raw)) {
-    return failInvalidMember(`${what} must not contain control characters: ${boundedEcho(raw)}`);
+    return `${what} must not contain control characters: ${boundedEcho(raw)}`;
   }
   // #410: registry strings persist in members.json and are re-parsed on
   // hot paths — cap them like every other persisted payload.
   const bytes = byteLength(raw);
   if (bytes > MAX_REGISTRY_STRING_BYTES) {
-    return failInvalidMember(
-      `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`,
-    );
+    return `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
   }
-  return raw;
+  return null;
+}
+
+function requireRegistryString(raw: unknown, what: string): string {
+  const failure = registryStringFailure(raw, what);
+  if (failure !== null) return failInvalidMember(failure);
+  return raw as string;
 }
 
 function parseModelRef(raw: unknown, what: string): MemberModelRef | null {
@@ -6732,7 +6843,7 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
       }
     }
   } catch (error) {
-    if (error instanceof RunError) throw error;
+    if (isRunError(error)) throw error;
     fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
 }
@@ -7124,15 +7235,18 @@ function validatePlanThreadTasks(value: unknown, what: string): void {
  * member->non-empty-string record, and `threads[1-6]` each
  * with a unique §8-valid `id`, non-empty `title`/`goal`, and non-vacuous
  * `tasks`; the whole document must be loss-free JSON within
- * {@link MAX_PLAN_BYTES}. Throws
+ * {@link MAX_PLAN_BYTES} when serialized in the WRITTEN pretty form
+ * (2-space indent + trailing newline, #423/#614). Throws
  * {@link RunError} `invalid_plan` fail-closed; returns the typed plan.
  */
 export function validatePlan(plan: unknown): Plan {
-  // #153/#162: strict JSON + size gate BEFORE any property reads, mirroring
-  // validateView — non-objects still fail as "plan must be an object" below,
-  // while BigInt/circular/getter-throwing and oversize inputs fail here with
-  // invalid_plan instead of a raw TypeError from the write path.
-  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false);
+  // #153/#162/#614: strict JSON + size gate BEFORE any property reads,
+  // mirroring validateView — non-objects still fail as "plan must be an
+  // object" below, while BigInt/circular/getter-throwing and oversize
+  // inputs fail here with invalid_plan instead of a raw TypeError from the
+  // write path. Measures the WRITTEN pretty form so validator acceptance
+  // predicts writePlan acceptance.
+  serializeJsonWithinLimit(plan, "invalid_plan", "plan", MAX_PLAN_BYTES, false, true);
   if (!isRecord(plan)) fail("invalid_plan", "plan must be an object");
   requireExactKeys("invalid_plan", plan, ["goal", "tasks", "threads"], "plan");
 
