@@ -185,8 +185,15 @@ function capRunErrorMessage(message: string): string {
 /** Typed fail-closed error for every validation/containment refusal. */
 export class RunError extends Error {
   readonly code: RunErrorCode;
+  /**
+   * True when the failing write had ALREADY published its target (for
+   * example a post-rename directory fsync failure): callers may surface the
+   * durability error without rolling back the published state. Defaults to
+   * false for every pre-publication failure.
+   */
+  readonly published: boolean;
 
-  constructor(code: RunErrorCode, message: string) {
+  constructor(code: RunErrorCode, message: string, published = false) {
     // Belt-and-braces bound (#159): fragment sites use {@link boundedEcho},
     // and this cap guarantees no RunError message — including interpolated
     // paths — can flood a caller with unbounded user input. Messages at or
@@ -194,6 +201,7 @@ export class RunError extends Error {
     super(capRunErrorMessage(message));
     this.name = "RunError";
     this.code = code;
+    this.published = published;
   }
 }
 
@@ -1656,6 +1664,21 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   }
 }
 
+/** In-process-only test hook: force {@link fsyncDirectorySync} to fail for a dir. */
+let directoryFsyncFailureHookForTest: ((dirPath: string) => boolean) | null = null;
+
+/**
+ * Test seam: deterministically inject a directory-fsync failure for a chosen
+ * path (returning true from `hook` throws the same `io` error a real fsync
+ * failure produces). In-process only — never reachable from ambient env or
+ * project files. Pass `null` to reset; tests must restore it in `finally`.
+ */
+export function setDirectoryFsyncFailureHookForTest(
+  hook: ((dirPath: string) => boolean) | null,
+): void {
+  directoryFsyncFailureHookForTest = hook;
+}
+
 /**
  * fsync a directory so a rename inside it is power-loss durable (#304):
  * without this the rename itself can vanish on OS crash even though the
@@ -1663,6 +1686,9 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
  * cannot be proven — durability is part of the write contract.
  */
 function fsyncDirectorySync(dirPath: string): void {
+  if (directoryFsyncFailureHookForTest?.(dirPath) === true) {
+    fail("io", `cannot fsync directory ${dirPath}: injected directory fsync failure`);
+  }
   let fd: number;
   try {
     fd = openSync(dirPath, fsConstants.O_RDONLY);
@@ -2153,6 +2179,22 @@ function orphanEntriesReapable(entries: readonly string[]): boolean {
   );
 }
 
+/** In-process-only test hook fired after rename-aside and before re-verification. */
+let orphanReapAfterRenameHookForTest: ((runDir: string, trashPath: string) => void) | null = null;
+
+/**
+ * Test seam: invoked immediately after {@link tryReapOrphanRunDir} renames a
+ * candidate orphan aside (`renameSync(runDir, trashPath)`) and before the
+ * moved snapshot is re-verified. In-process only — never reachable from
+ * ambient env or project files. Pass `null` to reset; tests must restore it
+ * in `finally`.
+ */
+export function setOrphanReapAfterRenameHookForTest(
+  hook: ((runDir: string, trashPath: string) => void) | null,
+): void {
+  orphanReapAfterRenameHookForTest = hook;
+}
+
 /**
  * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
  * no `run.json`, only initialization files (or nothing), AND either:
@@ -2216,6 +2258,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
     if (errorCode(error) === "ENOENT") return false;
     fail("io", `cannot reap orphan run dir ${runDir}: ${errorMessage(error)}`);
   }
+  orphanReapAfterRenameHookForTest?.(runDir, trashPath);
   const moved = orphanSnapshot(trashPath);
   const matches =
     moved !== null &&
