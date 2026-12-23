@@ -3955,6 +3955,43 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     }
   });
 
+  test("#552 already-killed/flagged member with a dirty workspace refuses non-force swarm_kill; force still removes it", async () => {
+    const gitDir = makeGitProject();
+    try {
+      const captured = swarmSetup({ projectDir: gitDir });
+      const handle = createRun(gitDir, { goal: "issue552-dirty-already-killed" });
+      const [author] = await addViaTool(
+        captured,
+        handle.runId,
+        { name: "author", brief: "dirty work", workspace: { mode: "share" } },
+      );
+      const wsPath = String(author?.["workspace"] ?? "");
+      expect(existsSync(wsPath)).toBe(true);
+      // The CLI kill only marks the member killed (cooperative flag); the
+      // uncommitted work remains in the workspace. A later non-force
+      // swarm_kill on the already-killed member must re-check the land
+      // guard instead of deleting the dirty tree while resuming cleanup.
+      writeFileSync(join(wsPath, "wip.txt"), "UNCOMMITTED WORK\n", "utf8");
+      markMemberKilled(handle.runDir, "author");
+
+      const kill = toolByName(captured.tools, "swarm_kill").execute;
+      const refused = expectError(await kill({ runId: handle.runId, name: "author" }, coordCtx));
+      expect(refused).toMatch(/uncommitted|dirty/i);
+      expect(refused).toContain("force:true");
+      expect(readFileSync(join(wsPath, "wip.txt"), "utf8")).toBe("UNCOMMITTED WORK\n");
+      expect(existsSync(wsPath)).toBe(true);
+
+      const forced = parseJsonText(
+        await kill({ runId: handle.runId, name: "author", force: true }, coordCtx),
+      ) as Record<string, unknown>;
+      expect(forced["outcome"]).toBe("killed");
+      expect(forced["workspaceRemoved"]).toBe(true);
+      expect(existsSync(wsPath)).toBe(false);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
   test("#316 swarm_prompt revives a stopped bound member by prompting its session", async () => {
     const captured = swarmSetup();
     const handle = createRun(projectDir, { goal: "issue316-revive" });
@@ -4850,6 +4887,212 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     );
     expect(wfDenied).toContain("spawn denied");
     expect(hostCalls(captured, "create")).toHaveLength(0);
+  });
+
+  test("#551 depth-2 workflow child host spawn gate: permission.evaluate and tool.execute.before deny subagent/task", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const handle = createRun(projectDir, { goal: "issue551-depth-hooks" });
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const script = JSON.stringify({
+      steps: [{ agent: { prompt: "child task", schema: { type: "string" } } }],
+    });
+    const runFrom = async (callCtx: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      parseJsonText(
+        await wf({ description: "depth-wf", script, runId: handle.runId }, callCtx),
+      ) as Record<string, unknown>;
+
+    // Depth chain root(0) -> child1(1) -> child2(2).
+    const out0 = await runFrom(coordCtx);
+    expect(out0["status"]).toBe("completed");
+    const child1 = String((out0["sessions"] as string[])[0] ?? "");
+    expect(child1).not.toBe("");
+    const out1 = await runFrom({ agent: "coordinator", sessionID: child1 });
+    expect(out1["status"]).toBe("completed");
+    const child2 = String((out1["sessions"] as string[])[0] ?? "");
+    expect(child2).not.toBe("");
+
+    // Control: the teamwork workflow_run body already refuses a depth-3
+    // create from child2 before any host session is created.
+    const createsBefore = hostCalls(captured, "create").length;
+    const deniedWorkflow = expectError(
+      await wf(
+        { description: "depth-wf-3", script, runId: handle.runId },
+        { agent: "coordinator", sessionID: child2 },
+      ),
+    );
+    expect(deniedWorkflow).toContain("depth");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBefore);
+
+    const permission = captured.permissionHandlers.get("evaluate");
+    const before = captured.beforeHandlers[0];
+    if (permission === undefined || before === undefined) {
+      throw new Error("hook handlers not registered");
+    }
+    // Host subagent/task spawn hooks must consult the plugin depth map too:
+    // child2 is at depth 2 (host subagent_depth default 2), so both
+    // coordinator and general identities must be denied in both hooks.
+    const permCoord: Record<string, unknown> = {
+      agent: "coordinator",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: child2,
+      effect: "allow",
+    };
+    permission(permCoord);
+    expect(permCoord["effect"]).toBe("deny");
+    const permGeneral: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: child2,
+      effect: "allow",
+    };
+    permission(permGeneral);
+    expect(permGeneral["effect"]).toBe("deny");
+    const beforeCoord: Record<string, unknown> = {
+      tool: "task",
+      agent: "coordinator",
+      sessionID: child2,
+      effect: "allow",
+    };
+    before(beforeCoord);
+    expect(beforeCoord["effect"]).toBe("deny");
+    const beforeGeneral: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: child2,
+      effect: "allow",
+    };
+    before(beforeGeneral);
+    expect(beforeGeneral["effect"]).toBe("deny");
+
+    // Positive control: a bound member session is denied in the same hooks.
+    const [alpha] = await addViaTool(captured, handle.runId, { name: "alpha", brief: "alpha brief" });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const permBound: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      resources: ["task"],
+      sessionID: alphaSession,
+      effect: "allow",
+    };
+    permission(permBound);
+    expect(permBound["effect"]).toBe("deny");
+    const beforeBound: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: alphaSession,
+      effect: "allow",
+    };
+    before(beforeBound);
+    expect(beforeBound["effect"]).toBe("deny");
+
+    // Negative control: an unbound depth-0 session keeps the allow path.
+    const permFree: Record<string, unknown> = {
+      agent: "general",
+      action: "subagent",
+      sessionID: "ses_551_unbound_control",
+      effect: "allow",
+    };
+    permission(permFree);
+    expect(permFree["effect"]).toBe("allow");
+    const beforeFree: Record<string, unknown> = {
+      tool: "task",
+      agent: "general",
+      sessionID: "ses_551_unbound_control",
+      effect: "allow",
+    };
+    before(beforeFree);
+    expect(beforeFree["effect"]).toBe("allow");
+  });
+
+  test("#550 bound-member spawn denial holds across runId values for workflow_run and swarm_add (zero spawns)", async () => {
+    const captured = swarmSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const runA = createRun(projectDir, { goal: "issue550-run-A" });
+    const runB = createRun(projectDir, { goal: "issue550-run-B" });
+    const add = toolByName(captured.tools, "swarm_add").execute;
+    const wf = toolByName(captured.tools, "workflow_run").execute;
+    const wfScript = JSON.stringify({
+      steps: [{ agent: { prompt: "spawn child", schema: { type: "string" } } }],
+    });
+
+    // Bound general-agent member: same-run denied (control), cross-run and
+    // no-runId must be denied too, with zero sessions created.
+    const [alpha] = await addViaTool(captured, runA.runId, {
+      name: "alpha",
+      brief: "do work",
+      role: "general",
+    });
+    const alphaSession = String(alpha?.["sessionID"] ?? "");
+    const alphaCtx = { agent: "general", sessionID: alphaSession };
+    expect(expectError(await wf({ description: "same", script: wfScript, runId: runA.runId }, alphaCtx))).toContain(
+      "spawn denied",
+    );
+    const createsBeforeAlphaAttacks = hostCalls(captured, "create").length;
+    const alphaCross = expectError(
+      await wf({ description: "other", script: wfScript, runId: runB.runId }, alphaCtx),
+    );
+    expect(alphaCross).toContain("spawn denied");
+    expect(alphaCross).toContain("bound member");
+    const alphaNoRun = expectError(await wf({ description: "none", script: wfScript }, alphaCtx));
+    expect(alphaNoRun).toContain("spawn denied");
+    expect(alphaNoRun).toContain("bound member");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeAlphaAttacks);
+
+    // Bound custom-role member: cross-run workflow_run must be denied.
+    const [carol] = await addViaTool(captured, runA.runId, {
+      name: "carol",
+      brief: "do research",
+      role: "researcher",
+    });
+    const carolCtx = { agent: "researcher", sessionID: String(carol?.["sessionID"] ?? "") };
+    const createsBeforeCarol = hostCalls(captured, "create").length;
+    const carolCross = expectError(
+      await wf({ description: "carol-other", script: wfScript, runId: runB.runId }, carolCtx),
+    );
+    expect(carolCross).toContain("spawn denied");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeCarol);
+
+    // Coordinator-role bound member: same-run swarm_add denied (control),
+    // cross-run swarm_add must be denied too with no member/session created.
+    const [lead] = await addViaTool(captured, runA.runId, {
+      name: "lead",
+      brief: "do lead",
+      role: "coordinator",
+    });
+    const leadCtx = { agent: "coordinator", sessionID: String(lead?.["sessionID"] ?? "") };
+    expect(expectError(await add({ runId: runA.runId, name: "sub", brief: "nested" }, leadCtx))).toContain(
+      "spawn denied",
+    );
+    const membersBBefore = listMembers(runB.runDir).map((member) => member.name);
+    const createsBeforeLeadCross = hostCalls(captured, "create").length;
+    const leadCross = expectError(
+      await add({ runId: runB.runId, name: "sub", brief: "nested evil fully coordinated" }, leadCtx),
+    );
+    expect(leadCross).toContain("spawn denied");
+    expect(leadCross).toContain("bound member");
+    expect(listMembers(runB.runDir).map((member) => member.name)).toEqual(membersBBefore);
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeLeadCross);
+
+    // Cross-process binding (written straight to core, never registered in
+    // this process): a claim on a DIFFERENT runId skips the caller-run
+    // lookup but must still find the binding via the project registry scan.
+    const runC = createRun(projectDir, { goal: "issue550-run-C" });
+    const foreignSession = "ses_550_foreign_never_registered";
+    addMember(runC.runDir, { name: "foreign" });
+    bindMemberSession(runC.runDir, "foreign", foreignSession, "general");
+    const createsBeforeForeign = hostCalls(captured, "create").length;
+    const foreignCross = expectError(
+      await wf(
+        { description: "foreign-cross", script: wfScript, runId: runB.runId },
+        { agent: "general", sessionID: foreignSession },
+      ),
+    );
+    expect(foreignCross).toContain("spawn denied");
+    expect(foreignCross).toContain("bound member");
+    expect(hostCalls(captured, "create")).toHaveLength(createsBeforeForeign);
   });
 });
 
@@ -6280,6 +6523,153 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       }
     } finally {
       rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#553 nested workflow_run via call_tool shares the outer max_agents budget and outer session tracking", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+
+    // Positive leg: one nested child runs within the outer budget and the
+    // outer record tracks that nested session (settle removes it from the
+    // host).
+    const leaf = JSON.stringify({
+      steps: [{ agent: { prompt: "nested leaf", schema: { type: "string" } } }],
+    });
+    const singleOuter = JSON.stringify({
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [{ call: ["workflow_run", { description: "inner-leaf", script: leaf }] }],
+          },
+        },
+      ],
+    });
+    const oneOut = await runWorkflow(captured, { description: "outer-one", script: singleOuter });
+    expect(hostCreateArgs(captured)).toHaveLength(1);
+    const oneSessions = (oneOut["sessions"] as string[] | undefined) ?? [];
+    expect(oneSessions).toHaveLength(1);
+    expect(captured.host.removedSessions.has(oneSessions[0] as string)).toBe(true);
+
+    // Attack leg: five nested workflows with 16 fan-out items each must not
+    // escape the outer max_agents=4. Total creates across the call remain
+    // bounded, and every session created is tracked on the outer record
+    // and removed on settle.
+    const createsBefore = hostCreateArgs(captured).length;
+    const items = Array.from({ length: 16 }, (_, index) => `t${index}`);
+    const childSpec = { steps: [{ agentMany: { items, prompt: "p", schema: { type: "string" } } }] };
+    const callStep = { call: ["workflow_run", { description: "nested", script: JSON.stringify(childSpec) }] };
+    const fanOuter = {
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [callStep, callStep, callStep, callStep, callStep],
+          },
+        },
+      ],
+    };
+    const fanOut = await runWorkflow(captured, { description: "outer-fan", script: JSON.stringify(fanOuter) });
+    const fanCreated = hostCreateArgs(captured).length - createsBefore;
+    expect(fanCreated).toBeGreaterThan(0);
+    expect(fanCreated).toBeLessThanOrEqual(4);
+    const fanOuterSessions = (fanOut["sessions"] as string[] | undefined) ?? [];
+    expect(fanOuterSessions.length).toBe(fanCreated);
+    for (const sessionID of fanOuterSessions) {
+      expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+    }
+  });
+
+  test("#553 nested swarm_add via call_tool is bounded/accounted by the outer budget and cleaned on settle", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '"ok"';
+    const handle = createRun(projectDir, { goal: "issue553-swarmadd" });
+    const outerSpec = {
+      steps: [
+        {
+          budget: {
+            limits: { max_agents: 4 },
+            steps: [{ call: ["swarm_add", { runId: handle.runId, name: "crew", brief: "spawned via workflow", tasks: 16 }] }],
+          },
+        },
+      ],
+    };
+    const out = await runWorkflow(captured, {
+      description: "outer-swarm",
+      script: JSON.stringify(outerSpec),
+      runId: handle.runId,
+    });
+    const creates = hostCreateArgs(captured);
+    expect(creates.length).toBeGreaterThan(0);
+    expect(creates.length).toBeLessThanOrEqual(4);
+    const outerSessions = (out["sessions"] as string[] | undefined) ?? [];
+    expect(outerSessions.length).toBe(creates.length);
+    const memberSessions = listMembers(handle.runDir)
+      .filter((member) => member.name !== "coordinator" && member.sessionID !== null)
+      .map((member) => member.sessionID as string);
+    expect(memberSessions.length).toBeLessThanOrEqual(4);
+    for (const sessionID of outerSessions) {
+      expect(captured.host.removedSessions.has(sessionID)).toBe(true);
+      expect(captured.host.sessions.has(sessionID)).toBe(false);
+    }
+    expect(captured.host.sessions.size).toBe(0);
+  });
+
+  test("#553 outer workflow_status cancel interrupts and removes a nested workflow child", async () => {
+    const captured = fakeContext({ withHostApi: true });
+    const cleanup = plugin.setup(captured.ctx);
+    try {
+      captured.host.assistantForPrompt = () => '"ok"';
+      captured.host.waitDelayForPrompt = (text) => (text.includes("slow-inner") ? 60_000 : 0);
+      const inner = { steps: [{ agent: { prompt: "slow-inner task", schema: { type: "string" } } }] };
+      const outer = { steps: [{ call: ["workflow_run", { description: "inner", script: JSON.stringify(inner) }] }] };
+      const first = await runWorkflow(captured, {
+        description: "outer-cancel",
+        waitMsBeforeAsync: 10,
+        script: JSON.stringify(outer),
+      });
+      expect(first["status"]).toBe("running");
+      const workflowId = String(first["workflowId"] ?? "");
+      expect(workflowId).not.toBe("");
+      await waitUntil(
+        () =>
+          captured.host.calls.some(
+            (call) =>
+              call.api === "session" &&
+              call.method === "prompt" &&
+              String((call.arg as Record<string, unknown>)["text"] ?? "").includes("slow-inner"),
+          ),
+        "nested child prompt",
+      );
+      const childID = [...captured.host.sessions.keys()][0] ?? "";
+      expect(childID).not.toBe("");
+      await waitUntil(
+        () =>
+          captured.host.calls.some(
+            (call) =>
+              call.api === "session" &&
+              call.method === "wait" &&
+              String((call.arg as Record<string, unknown>)["sessionID"] ?? "") === childID,
+          ),
+        "nested child in-flight wait",
+      );
+      const cancelled = parseJsonText(
+        await toolByName(captured.tools, "workflow_status").execute({ workflowId, cancel: true }, wfCoordCtx),
+      ) as Record<string, unknown>;
+      expect(cancelled["status"]).toBe("cancelled");
+      expect(cancelled["cancelled"]).toBe(true);
+      const cancelSessions = (cancelled["sessions"] as string[] | undefined) ?? [];
+      expect(cancelSessions).toContain(childID);
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !captured.host.removedSessions.has(childID)) {
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
+      }
+      expect(interruptedSessions(captured)).toContain(childID);
+      expect(captured.host.removedSessions.has(childID)).toBe(true);
+      expect(captured.host.sessions.has(childID)).toBe(false);
+    } finally {
+      cleanup();
     }
   });
 });

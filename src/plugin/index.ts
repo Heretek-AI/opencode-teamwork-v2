@@ -1533,29 +1533,41 @@ function assertSpawnAllowed(
   projectDir?: string,
 ): number {
   const sessionID = callSessionID(callCtx);
+  let runDirBindingMissed = true;
   if (runDir !== undefined) {
     const caller = callerBoundMember(runDir, callCtx);
-    if (caller !== null && caller.name !== "coordinator") {
+    if (caller !== null) {
+      runDirBindingMissed = false;
+      if (caller.name !== "coordinator") {
+        throw new InputError(
+          `${toolName} spawn denied: bound member ${caller.name} (session ${boundedEcho(sessionID ?? "")}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+        );
+      }
+    }
+  }
+  // #550: a miss in the claimed run's registry must fall through to the
+  // process-local bound set and the project-wide registry scan — a bound
+  // member passing a different valid runId must still be denied.
+  if (runDirBindingMissed) {
+    if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
       throw new InputError(
-        `${toolName} spawn denied: bound member ${caller.name} (session ${boundedEcho(sessionID ?? "")}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+        `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
       );
     }
-  } else if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
-    throw new InputError(
-      `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
-    );
-  } else if (sessionID !== null && projectDir !== undefined) {
-    // #325: no runDir to consult — scan this project's registries so a
-    // binding made by another process (empty set in this process) still
-    // denies. Scan failures propagate (corrupt registry = fail closed,
-    // exactly like callerBoundMember above).
-    const foreign = boundMemberInAnyRun(projectDir, sessionID);
-    if (foreign !== null) {
-      registerBoundSessionID(foreign.sessionID);
-      if (foreign.name !== "coordinator") {
-        throw new InputError(
-          `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
-        );
+    if (sessionID !== null && projectDir !== undefined) {
+      // #325/#550: scan this project's registries so a binding made by
+      // another process (empty set in this process) still denies even when
+      // the caller supplied a runId for a different run. Scan failures
+      // propagate (corrupt registry = fail closed, exactly like
+      // callerBoundMember above).
+      const foreign = boundMemberInAnyRun(projectDir, sessionID);
+      if (foreign !== null) {
+        registerBoundSessionID(foreign.sessionID);
+        if (foreign.name !== "coordinator") {
+          throw new InputError(
+            `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+          );
+        }
       }
     }
   }
@@ -1904,6 +1916,12 @@ interface WorkflowRecord {
   cancelled: boolean;
   /** Runtime captured at launch so cancel/unload can interrupt+clean up without the launching call (#333). */
   runtime?: WorkflowRuntime;
+  /** Parent workflow record when launched via nested `call_tool` (#553). */
+  parent: WorkflowRecord | undefined;
+  /** Nested workflow children linked from this record (#553). */
+  children: Set<WorkflowRecord>;
+  /** Swarm members created via nested `swarm_add` during this workflow, reaped on settle (#553). */
+  swarmMembers: Array<{ runDir: string; name: string }>;
   result?: unknown;
   error?: { name: string; message: string; denied?: boolean };
   logs: string[];
@@ -1924,6 +1942,76 @@ interface WorkflowRecord {
 
 /** Process-local workflow records by workflowId (lost on unload — documented). */
 const workflowRecords = new Map<string, WorkflowRecord>();
+
+/**
+ * Active workflow execution context (#553): a workflow script's async
+ * execution — including nested `call_tool` registry dispatch — observes its
+ * owning record, so nested `workflow_run`/`swarm_add` link into the parent
+ * chain and propagate budgets, session tracking, cancellation and cleanup.
+ */
+const activeWorkflowRecord = new AsyncLocalStorage<WorkflowRecord>();
+
+function currentWorkflowRecord(): WorkflowRecord | undefined {
+  return activeWorkflowRecord.getStore();
+}
+
+/** Record-to-root workflow chain (cycle-guarded), nearest record first (#553). */
+function workflowChain(record: WorkflowRecord): WorkflowRecord[] {
+  const chain: WorkflowRecord[] = [];
+  const seen = new Set<WorkflowRecord>();
+  let current: WorkflowRecord | undefined = record;
+  while (current !== undefined && !seen.has(current)) {
+    seen.add(current);
+    chain.push(current);
+    current = current.parent;
+  }
+  return chain;
+}
+
+/** All nested descendant workflow records, breadth-first, cycle-guarded (#553). */
+function workflowDescendants(record: WorkflowRecord): WorkflowRecord[] {
+  const descendants: WorkflowRecord[] = [];
+  const seen = new Set<WorkflowRecord>();
+  const stack = [...record.children];
+  while (stack.length > 0) {
+    const child = stack.pop();
+    if (child === undefined || seen.has(child)) continue;
+    seen.add(child);
+    descendants.push(child);
+    for (const grandchild of child.children) stack.push(grandchild);
+  }
+  return descendants;
+}
+
+/**
+ * Track a session on `record` and every ancestor (#553): outer workflow
+ * status/cancel report nested sessions and outer cleanup removes them.
+ */
+function trackWorkflowSession(record: WorkflowRecord, sessionID: string, created: boolean): void {
+  for (const owner of workflowChain(record)) {
+    owner.sessions.add(sessionID);
+    if (created) owner.createdSessions.add(sessionID);
+  }
+}
+
+function markWorkflowSessionInFlight(record: WorkflowRecord, sessionID: string): void {
+  for (const owner of workflowChain(record)) owner.inFlight.add(sessionID);
+}
+
+function clearWorkflowSessionInFlight(record: WorkflowRecord, sessionID: string): void {
+  for (const owner of workflowChain(record)) owner.inFlight.delete(sessionID);
+}
+
+function setWorkflowSnapshot(record: WorkflowRecord, sessionID: string, snapshot: TokenSnapshot): void {
+  for (const owner of workflowChain(record)) owner.snapshots.set(sessionID, snapshot);
+}
+
+function markWorkflowCancelled(record: WorkflowRecord): void {
+  if (record.status !== "running") return;
+  record.cancelled = true;
+  record.status = "cancelled";
+  record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+}
 /** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
 const toolExecuteRegistry = new Map<string, ToolDefinition["execute"]>();
 let workflowIdCounter = 0;
@@ -2391,13 +2479,21 @@ async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord)
   record.cancelled = true;
   record.status = "cancelled";
   record.error = { name: "WorkflowCancelled", message: "workflow cancelled" };
+  // #553: cascade cancellation to nested workflow children and interrupt
+  // their in-flight sessions alongside this record's own.
+  const descendants = workflowDescendants(record);
+  for (const child of descendants) markWorkflowCancelled(child);
+  const sessions = new Set<string>();
+  for (const candidate of [record, ...descendants]) {
+    for (const sessionID of candidate.inFlight) sessions.add(sessionID);
+  }
   // Interrupt-only (no follow-up wait): the in-flight agent's own wait
   // settles from the interrupt on the host, and the run's finally-cleanup
   // removes the sessions. Awaiting a second wait here could re-pend on
   // the just-ended turn and stall the cancel call itself.
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
   if (interruptFn !== undefined) {
-    for (const sessionID of [...record.inFlight]) {
+    for (const sessionID of sessions) {
       try {
         await interruptFn({ sessionID });
       } catch (error) {
@@ -2447,6 +2543,16 @@ function cancelWorkflowsForUnload(): number {
  * the created paths stay in the result payload as history.
  */
 async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  // #553: cancel any still-running nested workflow children first so they
+  // cannot create more sessions after the outer settle.
+  for (const child of workflowDescendants(record)) {
+    if (child.status !== "running" || child.runtime === undefined) continue;
+    try {
+      await cancelWorkflowRecord(child.runtime, child);
+    } catch (error) {
+      record.logs.push(boundedEcho(`cleanup cancel nested ${child.workflowId} failed: ${detailText(error)}`));
+    }
+  }
   await interruptInFlight(rt, record);
   const removeFn = hostFn(rt.hostCtx, "session", "remove");
   if (removeFn !== undefined) {
@@ -2458,26 +2564,50 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
       }
     }
   }
-  if (record.ephemeralMembers.length === 0) return;
-  let runDir: string;
-  try {
-    runDir = wfRunDir(rt);
-  } catch (error) {
-    record.logs.push(boundedEcho(`cleanup ephemeral reaping skipped: ${detailText(error)}`));
-    return;
-  }
-  for (const memberName of [...record.ephemeralMembers]) {
+  if (record.ephemeralMembers.length > 0) {
+    let runDir: string | undefined;
     try {
-      const before = getMember(runDir, memberName);
-      if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
-      const marked = markMemberKilled(runDir, memberName);
-      const sid = marked.sessionID ?? before.sessionID;
-      if (sid !== null) {
-        boundMemberSessionIDs.delete(sid);
-        workflowSessionDepths.delete(sid);
-      }
+      runDir = wfRunDir(rt);
     } catch (error) {
-      record.logs.push(boundedEcho(`cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`));
+      record.logs.push(boundedEcho(`cleanup ephemeral reaping skipped: ${detailText(error)}`));
+    }
+    if (runDir !== undefined) {
+      for (const memberName of [...record.ephemeralMembers]) {
+        try {
+          const before = getMember(runDir, memberName);
+          if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
+          const marked = markMemberKilled(runDir, memberName);
+          const sid = marked.sessionID ?? before.sessionID;
+          if (sid !== null) {
+            boundMemberSessionIDs.delete(sid);
+            workflowSessionDepths.delete(sid);
+          }
+        } catch (error) {
+          record.logs.push(boundedEcho(`cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`));
+        }
+      }
+    }
+  }
+  if (record.swarmMembers.length > 0) {
+    const reaped = new Set<string>();
+    for (const member of [...record.swarmMembers]) {
+      const key = `${member.runDir}\u0000${member.name}`;
+      if (reaped.has(key)) continue;
+      reaped.add(key);
+      try {
+        const before = getMember(member.runDir, member.name);
+        if (before.workspace.mode !== "inherit" && before.workspace.path !== undefined) {
+          removeMemberWorkspace(member.runDir, member.name);
+        }
+        const marked = markMemberKilled(member.runDir, member.name);
+        const sid = marked.sessionID ?? before.sessionID;
+        if (sid !== null) {
+          unregisterBoundSessionID(sid);
+          workflowSessionDepths.delete(sid);
+        }
+      } catch (error) {
+        record.logs.push(boundedEcho(`cleanup reap swarm member ${member.name} failed: ${detailText(error)}`));
+      }
     }
   }
 }
@@ -2490,7 +2620,7 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
     try {
       const raw = await getFn({ sessionID });
       if (isRecord(raw) && safeGet(raw, "tokens") !== undefined) {
-        record.snapshots.set(sessionID, tokenSnapshotOf(safeGet(raw, "tokens")));
+        setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(raw, "tokens")));
       }
     } catch (error) {
       record.logs.push(boundedEcho(`tokens snapshot ${sessionID} failed: ${detailText(error)}`));
@@ -2539,21 +2669,74 @@ async function checkBudgets(
   }
 }
 
+type WorkflowSlotAvailability = { allowed: true } | { allowed: false; breach: string };
+
 /**
- * Synchronous creation-cap probe for the reservation in `agent()`: true
- * when no active budget's max_agents is already reached by created +
- * reserved sessions. Called and incremented with no await between, so
- * concurrent parallel calls cannot both reserve the last slot.
+ * Synchronous chain-wide creation-cap probe (#408/#553): every record from
+ * `record` up through ancestors enforces its active max_agents budgets (or
+ * the default per-call cap when it declares no max_agents), counting
+ * created + reserved sessions across its whole nested subtree. A nested
+ * workflow/swarm_add therefore charges the outer call's budget.
  */
-function hasAgentSlot(record: WorkflowRecord): boolean {
-  const counted = record.createdSessions.size + record.reservedSessions;
-  // #408: an active budget that declares max_agents governs (checkBudgets
-  // enforces it as BudgetExceeded); with no declared cap the per-workflow
-  // default binds, so one call can never mint unbounded sessions.
-  if (record.budgets.some((budget) => budget.maxAgents !== undefined)) {
-    return record.budgets.every((budget) => budget.maxAgents === undefined || counted < budget.maxAgents);
+function workflowSlotAvailability(record: WorkflowRecord): WorkflowSlotAvailability {
+  for (const owner of workflowChain(record)) {
+    const counted = owner.createdSessions.size + owner.reservedSessions;
+    if (owner.budgets.some((budget) => budget.maxAgents !== undefined)) {
+      for (const budget of owner.budgets) {
+        if (budget.maxAgents !== undefined && counted >= budget.maxAgents) {
+          return {
+            allowed: false,
+            breach: `max_agents=${budget.maxAgents} reached (${owner.createdSessions.size} created)`,
+          };
+        }
+      }
+    } else if (counted >= DEFAULT_WORKFLOW_MAX_AGENTS) {
+      return { allowed: false, breach: "default" };
+    }
   }
-  return counted < DEFAULT_WORKFLOW_MAX_AGENTS;
+  return { allowed: true };
+}
+
+/** True when a slot can be reserved synchronously (no await between check/increment). */
+function hasAgentSlot(record: WorkflowRecord): boolean {
+  return workflowSlotAvailability(record).allowed;
+}
+
+interface WorkflowSlotReservation {
+  chain: WorkflowRecord[];
+  released: boolean;
+}
+
+/**
+ * Atomically check and reserve one creation slot across the workflow chain
+ * (#553): all ancestors' reservedSessions increment synchronously, so
+ * concurrent parallel calls across nested workflows/swarm_add cannot both
+ * pass the last slot. Release on failure; commit converts the reservation
+ * into a tracked created session on every ancestor.
+ */
+function reserveAgentSlot(record: WorkflowRecord): WorkflowSlotReservation | null {
+  if (!hasAgentSlot(record)) return null;
+  const chain = workflowChain(record);
+  for (const owner of chain) owner.reservedSessions += 1;
+  return { chain, released: false };
+}
+
+function releaseAgentSlot(reservation: WorkflowSlotReservation): void {
+  if (reservation.released) return;
+  reservation.released = true;
+  for (const owner of reservation.chain) {
+    owner.reservedSessions = Math.max(0, owner.reservedSessions - 1);
+  }
+}
+
+function commitAgentSlot(reservation: WorkflowSlotReservation, sessionID: string): void {
+  if (reservation.released) return;
+  reservation.released = true;
+  for (const owner of reservation.chain) {
+    owner.reservedSessions = Math.max(0, owner.reservedSessions - 1);
+    owner.sessions.add(sessionID);
+    owner.createdSessions.add(sessionID);
+  }
 }
 
 /** Resolve a loaded run dir for the workflow (cached; loud WorkflowError). */
@@ -2898,11 +3081,19 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // Reserve a creation slot synchronously (no await between check and
     // increment) so parallel agent() calls cannot both pass max_agents
     // before either session exists. Released on creation failure and in
-    // the inFlight finally below.
-    let slotReserved = false;
+    // the inFlight finally below. #553: the chain-wide reservation charges
+    // every ancestor workflow's slot budget atomically.
+    let slotReservation: WorkflowSlotReservation | null = null;
     if (!reuseSession) {
       assertBudgetScopeActive();
-      if (!hasAgentSlot(record)) {
+      assertNotCancelled(record);
+      const reservation = reserveAgentSlot(record);
+      if (reservation === null) {
+        const availability = workflowSlotAvailability(record);
+        if (!availability.allowed && availability.breach !== "default") {
+          await interruptInFlight(rt, record);
+          throw new BudgetExceeded(`workflow budget exceeded: ${availability.breach}`);
+        }
         // A declared budget cap breaches here as BudgetExceeded; reaching
         // this line means the #408 default per-workflow cap is the binder.
         await checkBudgets(rt, record, "start");
@@ -2910,8 +3101,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           `workflow agent cap exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
         );
       }
-      record.reservedSessions += 1;
-      slotReserved = true;
+      slotReservation = reservation;
     }
     const requestedType = opts.typeName ?? opts.role;
     const agentName =
@@ -2923,11 +3113,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // Reuse: skip create (and workspace/tier resolution); prompt/wait/
       // context run on the existing session, keeping its conversation.
       sessionID = opts.sessionID;
-      record.sessions.add(sessionID);
+      trackWorkflowSession(record, sessionID, false);
     } else {
       const modelRef = await resolveTier(rt, opts.model);
       const resolved = await resolveWorkspace(opts, agentName);
       assertBudgetScopeActive();
+      assertNotCancelled(record);
       const createFn = wfSessionFn(rt, "create");
       let created: unknown;
       try {
@@ -2942,18 +3133,19 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       const createdID = createdSessionID(created);
       if (createdID === null) throw new WorkflowError("agent session.create returned no session id");
       sessionID = createdID;
-      record.sessions.add(sessionID);
-      record.createdSessions.add(sessionID);
+      // Creation succeeded: the reservation converts to the creation
+      // count on every ancestor — release it here so a live session is
+      // never counted twice against max_agents. Released exactly once.
+      if (slotReservation !== null) {
+        commitAgentSlot(slotReservation, sessionID);
+        slotReservation = null;
+      } else {
+        trackWorkflowSession(record, sessionID, true);
+      }
+      assertNotCancelled(record);
       // #322: account this child's spawn depth so a depth-budget caller
       // session cannot reset depth by spawning parentless grandchildren.
       workflowSessionDepths.set(sessionID, rt.callerDepth + 1);
-      // Creation succeeded: the reservation converts to the creation
-      // count above — release it here so a live session is never counted
-      // twice against max_agents. Released exactly once.
-      if (slotReserved) {
-        record.reservedSessions -= 1;
-        slotReserved = false;
-      }
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
         try {
@@ -2968,11 +3160,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     assertBudgetScopeActive();
     } catch (error) {
-      if (slotReserved) record.reservedSessions -= 1;
+      if (slotReservation !== null) {
+        releaseAgentSlot(slotReservation);
+        slotReservation = null;
+      }
       throw error;
     }
 
-    record.inFlight.add(sessionID);
+    markWorkflowSessionInFlight(record, sessionID);
     try {
       const promptFn = wfSessionFn(rt, "prompt");
       const promptText =
@@ -3002,7 +3197,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           if (isRecord(rawGet)) {
             outcome = parseSessionGet(rawGet).outcome;
             if (safeGet(rawGet, "tokens") !== undefined) {
-              record.snapshots.set(sessionID, tokenSnapshotOf(safeGet(rawGet, "tokens")));
+              setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(rawGet, "tokens")));
             }
           }
         } catch (error) {
@@ -3048,8 +3243,11 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
       return parsed;
     } finally {
-      record.inFlight.delete(sessionID);
-      if (slotReserved) record.reservedSessions -= 1;
+      clearWorkflowSessionInFlight(record, sessionID);
+      if (slotReservation !== null) {
+        releaseAgentSlot(slotReservation);
+        slotReservation = null;
+      }
     }
   };
 
@@ -3316,9 +3514,15 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // failure. Denied calls throw ToolDeniedError (denied:true).
     const classifyToolFailure = (failureText: string): WorkflowError => {
       const detail = boundedEcho(failureText);
-      return /denied/i.test(failureText)
-        ? new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`)
-        : new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+      if (/denied/i.test(failureText)) {
+        return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`);
+      }
+      // #553: a nested workflow budget breach surfaced through tool ERROR
+      // content stays typed BudgetExceeded for the enclosing workflow.
+      if (/workflow budget exceeded/i.test(failureText)) {
+        return new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+      }
+      return new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detail}`);
     };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
@@ -4826,7 +5030,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
         // bound members and swarm-role agents must not spawn via this tool.
-        const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add");
+        const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add", resolveCwd(ctx));
         // #377 positive authorization: swarm_add posts its brief AS
         // coordinator and stamps parentMember="coordinator" — that
         // attribution is only truthful for a real coordinator caller.
@@ -5005,6 +5209,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // coordinator brief attribution below is truthful.
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
+        const activeWorkflow = currentWorkflowRecord();
         const membersOut: Array<Record<string, unknown>> = [];
         for (const memberName of memberNames) {
           const existing = registryMember(runDir, memberName);
@@ -5066,6 +5271,27 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             });
             continue;
           }
+          // #553: when invoked inside an active workflow, each new member
+          // session charges every ancestor workflow's slot budget atomically
+          // before any member/workspace/session side effect for this entry.
+          let workflowSlot: WorkflowSlotReservation | null = null;
+          if (activeWorkflow !== undefined) {
+            if (activeWorkflow.cancelled) {
+              throw new InputError("swarm_add denied: workflow cancelled");
+            }
+            const reservation = reserveAgentSlot(activeWorkflow);
+            if (reservation === null) {
+              const availability = workflowSlotAvailability(activeWorkflow);
+              if (!availability.allowed && availability.breach !== "default") {
+                throw new InputError(`workflow budget exceeded: ${availability.breach}`);
+              }
+              throw new InputError(
+                `workflow budget exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
+              );
+            }
+            workflowSlot = reservation;
+          }
+          try {
           if (existing === null) {
             try {
               addMember(runDir, {
@@ -5103,6 +5329,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               );
             }
           }
+          // #553: track the workflow-created swarm member on the active
+          // record and all ancestors so settle/cancel reaps it even if a
+          // later creation step fails.
+          if (activeWorkflow !== undefined) {
+            const entry = { runDir, name: memberName };
+            for (const owner of workflowChain(activeWorkflow)) owner.swarmMembers.push(entry);
+          }
           const effectiveRole = roleOpt ?? existing?.role ?? "worker";
           const roleAgent = roleAgentForRole(effectiveRole);
           let workspace: MemberWorkspace;
@@ -5128,6 +5361,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             throw new InputError(
               `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
             );
+          }
+          // #553: commit the reservation to ancestor records now that a
+          // host session exists (outer sessions/cleanup include it).
+          if (workflowSlot !== null) {
+            commitAgentSlot(workflowSlot, sessionID);
+            workflowSlot = null;
           }
           try {
             bindMemberSession(runDir, memberName, sessionID, roleAgent);
@@ -5179,6 +5418,18 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // when no model was resolvable and the host default applies.
             ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
           });
+          } catch (error) {
+            if (workflowSlot !== null) {
+              releaseAgentSlot(workflowSlot);
+              workflowSlot = null;
+            }
+            throw error;
+          } finally {
+            if (workflowSlot !== null) {
+              releaseAgentSlot(workflowSlot);
+              workflowSlot = null;
+            }
+          }
         }
         return jsonResult({ members: membersOut });
       }),
@@ -5324,11 +5575,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           visit(target);
         }
         for (const rec of subtreePostOrder) {
-          if (rec.state === "killed") continue;
+          // #552: already-killed members with a leftover workspace must
+          // still pass the land guard before the resume path deletes it;
+          // killed members whose workspace path was cleared stay inert.
           let workspaceNow = rec.workspace;
           if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
             workspaceNow = refreshMemberWorkspace(runDir, rec.name);
           }
+          if (workspaceNow.path === undefined) continue;
           if (workspaceNow.dirty === true && force !== true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
@@ -6273,7 +6527,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           runDir,
           callCtx,
           "workflow_run",
-          runDir === undefined ? resolveCwd(ctx) : undefined,
+          resolveCwd(ctx),
         );
         let script: string;
         if (hasScript) {
@@ -6290,10 +6544,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         workflowIdCounter += 1;
         const workflowId = `wf-${randomUUID().replace(/-/g, "").slice(0, 8)}-${workflowIdCounter}`;
+        const parentWorkflow = currentWorkflowRecord();
         const record: WorkflowRecord = {
           workflowId,
           status: "running",
           cancelled: false,
+          parent: parentWorkflow,
+          children: new Set(),
+          swarmMembers: [],
           logs: [],
           phases: [],
           workspaces: [],
@@ -6324,6 +6582,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
         }
         workflowRecords.set(workflowId, record);
+        if (parentWorkflow !== undefined) parentWorkflow.children.add(record);
         const rt: WorkflowRuntime = {
           hostCtx: ctx,
           callCtx: callCtx ?? {},
@@ -6340,7 +6599,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #329: this workflow's own execution runs under its effective
         // depth so nested spawn gates (assertSpawnAllowed) and any
         // further call_tool recursion see the real nesting level.
-        const runPromise = workflowNestingDepth.run(callerDepth, async () => {
+        // #553: it also runs under its active record context so nested
+        // call_tool workflow_run/swarm_add link into this parent chain.
+        const runPromise = workflowNestingDepth.run(callerDepth, () =>
+          activeWorkflowRecord.run(record, async () => {
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
@@ -6370,7 +6632,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               record.logs.push(boundedEcho(`cleanup failed: ${detailText(cleanupError)}`));
             }
           }
-        });
+          }),
+        );
         record.promise = runPromise;
         if (waitMs <= 0) {
           await runPromise;
@@ -6513,11 +6776,22 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         // must not spawn regardless of its agent name (e.g. `general`).
         // Missing sessionID in the event falls through to the role rule.
         const boundSessionID = eventSessionID(event);
+        // #551: plugin-accounted workflow depth is parentless on the host,
+        // so host subagent/task spawn hooks must consult the depth map —
+        // at the host subagent_depth budget any agent identity is denied.
         if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
+            hostCtx,
+            "permission.evaluate",
+          );
+        } else if (spawnDepthOfSession(boundSessionID) >= HOST_SUBAGENT_DEPTH_BUDGET) {
+          markDenied(
+            event,
+            notes,
+            `subagent spawn denied: session ${boundedEcho(boundSessionID ?? "<unknown>")} at workflow depth ${spawnDepthOfSession(boundSessionID)} reached host subagent_depth budget ${HOST_SUBAGENT_DEPTH_BUDGET} (agent ${display})`,
             hostCtx,
             "permission.evaluate",
           );
@@ -6573,11 +6847,21 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
         const boundSessionID = eventSessionID(event);
+        // #551: workflow-created sessions are parentless host roots; the
+        // plugin depth map enforces the host subagent_depth budget here too.
         if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
             `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
+            hostCtx,
+            "tool.execute.before",
+          );
+        } else if (spawnDepthOfSession(boundSessionID) >= HOST_SUBAGENT_DEPTH_BUDGET) {
+          markDenied(
+            event,
+            notes,
+            `subagent spawn denied: session ${boundedEcho(boundSessionID ?? "<unknown>")} at workflow depth ${spawnDepthOfSession(boundSessionID)} reached host subagent_depth budget ${HOST_SUBAGENT_DEPTH_BUDGET} (tool ${boundedEcho(toolName)})`,
             hostCtx,
             "tool.execute.before",
           );

@@ -42,6 +42,7 @@ import {
   MAX_GOAL_BYTES,
   addMember,
   appendBoardMessage,
+  createMemberWorkspace,
   createRun,
   getMember,
   loadRun,
@@ -2112,6 +2113,77 @@ describe("Tier 3E-B: CLI kill (cooperative flag + land guard)", () => {
     expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(4);
     expect(forced.out).toEqual([killedLine]);
     expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("#552 dirty workspace with commitsAhead=0 refuses without --force (not flagged); --force overrides", async () => {
+    // #552: landMemberWorkspace returns {landed:false, commitsAhead:0} for a
+    // dirty tree. The CLI must honour landed:false instead of treating
+    // commitsAhead===0 as landed and flagging the member killed.
+    const fake = tierFakeCore({ members: [alphaMember], land: { landed: false, commitsAhead: 0 } });
+    const refused = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha"], refused.io)).toBe(1);
+    expect(refused.out).toEqual([]);
+    expect(refused.err[0]).toContain("ERROR:");
+    expect(refused.err[0]).toContain("alpha");
+    expect(refused.err[0]).toMatch(/unlanded|uncommitted|dirty/i);
+    expect(fake.calls.killed).toEqual([]);
+    expect(fake.calls.landCalls).toBe(1);
+    expect(fake.members[0]?.state).toBe("waiting");
+
+    const forced = captureIO({ core: fake.core });
+    expect(await main(["kill", "run-1", "alpha", "--force"], forced.io)).toBe(4);
+    expect(forced.out).toEqual([killedLine]);
+    expect(fake.calls.killed).toEqual(["alpha"]);
+  });
+
+  test("#552 real core: non-force CLI kill leaves dirty uncommitted work intact and member live", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tw-cli552-"));
+    const project = join(root, "proj");
+    const xdg = join(root, "xdg");
+    mkdirSync(project, { recursive: true });
+    mkdirSync(xdg, { recursive: true });
+    const gitEnv: Record<string, string | undefined> = { ...process.env };
+    for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete gitEnv[name];
+    const git = (args: string[]): void => {
+      const result = spawnSync("git", args, { cwd: project, env: gitEnv, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`setup git ${args.join(" ")} failed: ${String(result.stderr)}`);
+    };
+    try {
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Tester"]);
+      writeFileSync(join(project, "base.txt"), "base\n");
+      git(["add", "base.txt"]);
+      git(["commit", "-qm", "base"]);
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(project, { goal: "cli-kill-dirty", xdgDataHome: xdg });
+      addMember(
+        handle.runDir,
+        { name: "dirty", role: "worker", workspace: { mode: "branch" } },
+        { xdgDataHome: xdg },
+      );
+      const ws = createMemberWorkspace(handle.runDir, project, "dirty", "branch", { xdgDataHome: xdg });
+      expect(typeof ws.path).toBe("string");
+      const wipPath = join(ws.path as string, "wip.txt");
+      writeFileSync(wipPath, "UNCOMMITTED WORK\n");
+
+      const refused = captureIO({ env, projectDir: project });
+      expect(await main(["kill", handle.runId, "dirty", "--project", project], refused.io)).toBe(1);
+      expect(refused.out).toEqual([]);
+      expect(refused.err[0]).toContain("ERROR:");
+      expect(refused.err[0]).toContain("dirty");
+      expect(refused.err[0]).toMatch(/unlanded|uncommitted|dirty/i);
+      expect(existsSync(wipPath)).toBe(true);
+      expect(getMember(handle.runDir, "dirty", { xdgDataHome: xdg }).state).not.toBe("killed");
+
+      // --force still flags the member killed (exit 4 = cooperative flag set).
+      const forced = captureIO({ env, projectDir: project });
+      expect(await main(["kill", handle.runId, "dirty", "--project", project, "--force"], forced.io)).toBe(4);
+      expect(forced.out[0]).toContain("flagged dirty killed");
+      expect(getMember(handle.runDir, "dirty", { xdgDataHome: xdg }).state).toBe("killed");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("flag errors exit 2: missing member, duplicate/valued --force, unknown flag, extra arg", async () => {

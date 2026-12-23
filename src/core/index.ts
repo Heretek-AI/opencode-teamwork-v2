@@ -5538,6 +5538,12 @@ function refreshMemberWorkspaceInner(
   // alongside the commit count so land/kill guards can refuse to
   // destroy dirty trees. Fails closed (io) like the rev-list leg.
   const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
+  // #552: killed members refuse registry patches (updateMember), but a
+  // leftover workspace still needs an accurate land-guard refresh before a
+  // non-force kill may remove it — return the fresh survey read-only.
+  if (member.state === "killed") {
+    return { ...member.workspace, commitsAhead, dirty };
+  }
   const updated = updateMember(
     dir,
     member.name,
