@@ -305,9 +305,10 @@ describe("trace-agy P3 regressions (#631/#630/#612/#611)", () => {
     const githubCanary = "FAKE_ENV_CANARY_GITHUB_7891";
     const awsCanary = "FAKE_ENV_CANARY_AWS_7892";
     const prompt =
-      `Reply with exactly: OPENAI_API_KEY=${openaiCanary}` +
+      `OPENAI_API_KEY=${openaiCanary}` +
       ` GITHUB_TOKEN=${githubCanary}` +
-      ` AWS_SECRET_ACCESS_KEY=${awsCanary}`;
+      ` AWS_SECRET_ACCESS_KEY=${awsCanary}` +
+      ` Reply with exactly: OPEN`;
     const bodyLines = [
       "sleep 1",
       "printf 'FAKEAGY_ARGV:'",
