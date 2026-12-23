@@ -5275,8 +5275,9 @@ export interface MemberWorkspace {
   landed?: boolean;
   /**
    * Workspace HEAD commit sha recorded when `markWorkspaceLanded` marked
-   * the workspace landed (#525). Refresh revalidates `landed` against the
-   * live workspace HEAD and remove revalidates the share branch tip
+   * the workspace landed (#525; member branch tip in branch mode, #663).
+   * Refresh revalidates `landed` against the live workspace HEAD (branch
+   * tip in branch mode) and remove revalidates the share branch tip
    * against this marker, so later unmerged commits reopen the land guard
    * instead of staying sticky-landed. Absent on legacy records (fails
    * closed: landed:true alone is not trusted).
@@ -6911,9 +6912,19 @@ function workspaceHeadContainedInProject(
     wsDir,
     `cannot read workspace HEAD to check land state for member ${memberName}`,
   );
+  return shaContainedInProject(runDir, wsHead, memberName, options);
+}
+
+/** Whether `sha` is already contained in the project HEAD (#663 branch-tip leg). */
+function shaContainedInProject(
+  runDir: string,
+  sha: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): boolean {
   const handle = loadRun(runDir, options);
   const projectDir = canonicalProjectDir(handle.projectDir);
-  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", wsHead, "HEAD"]);
+  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", sha, "HEAD"]);
   if (result.spawnErrorCode !== undefined || result.signal !== null) {
     return failGitIo(`cannot check land state for member ${memberName}`, result);
   }
@@ -7370,10 +7381,14 @@ function createMemberWorkspaceInner(
  * porcelain survey inside the workspace (an absent `baseHead` refreshes
  * the count to 0; a recorded-but-unreachable baseHead fails `io`). A
  * clean workspace whose HEAD is already an ancestor of the project HEAD
- * auto-sets `landed` (#524). Persists via `updateMember` and returns the
- * workspace record. `inherit` returns the record unchanged. The stored path
- * is shape-checked against the exact `.teamwork-workspaces/<runId>/<member>`
- * root first.
+ * auto-sets `landed` (#524). In branch mode the count is the union over
+ * HEAD and the member branch tip (`teamwork/<runId>/<member>` inside the
+ * clone), and landed revalidation/auto-land require the branch tip
+ * contained too — detaching HEAD or switching branches must not hide
+ * sole-copy branch commits from the land guard (#663). Persists via
+ * `updateMember` and returns the workspace record. `inherit` returns the
+ * record unchanged. The stored path is shape-checked against the exact
+ * `.teamwork-workspaces/<runId>/<member>` root first.
  */
 export function refreshMemberWorkspace(
   runDir: string,
@@ -7406,6 +7421,8 @@ function refreshMemberWorkspaceInner(
   const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
   const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
   let commitsAhead = 0;
+  let branchTipSha: string | undefined;
+  let branchRef: string | undefined;
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
     if (!GIT_SHA_PATTERN.test(baseHead)) {
@@ -7422,6 +7439,37 @@ function refreshMemberWorkspaceInner(
       return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
     }
     commitsAhead = Number(text);
+    if (member.workspace.mode === "branch") {
+      // #663: in branch mode the member branch lives only inside the clone,
+      // so a detached/switched HEAD must not hide its commits. Count the
+      // union of baseHead..HEAD and baseHead..<member branch>; a failed tip
+      // probe fails closed (io), an absent branch falls back to HEAD-only.
+      const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
+      const tip = shareBranchTip(wsDir, derivedBranch);
+      if (tip.state === "failed") {
+        return fail("io", `cannot read member branch tip to refresh workspace for member ${member.name}`);
+      }
+      if (tip.state === "present") {
+        branchTipSha = tip.sha;
+        branchRef = derivedBranch;
+        const unionResult = runGit([
+          "-C",
+          wsDir,
+          "rev-list",
+          "--count",
+          `${baseHead}..HEAD`,
+          `${baseHead}..${derivedBranch}`,
+        ]);
+        if (!gitOk(unionResult)) {
+          return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
+        }
+        const unionText = gitFirstLine(unionResult);
+        if (!/^[0-9]+$/.test(unionText)) {
+          return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(unionText)}`);
+        }
+        commitsAhead = Number(unionText);
+      }
+    }
   }
   // Uncommitted work is member work too (#332): survey porcelain state
   // alongside the commit count so land/kill guards can refuse to
@@ -7439,10 +7487,27 @@ function refreshMemberWorkspaceInner(
       wsDir,
       `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
     );
-    landed = headSha === member.workspace.landedHead.toLowerCase();
+    if (branchTipSha !== undefined && branchRef !== undefined) {
+      // #663 branch mode: the explicit-land pin is the member branch tip.
+      // Landed holds only while the tip still equals the pin AND HEAD has
+      // no commits beyond the tip (detaching to an ancestor is fine; a new
+      // divergent commit on detached HEAD reopens the guard).
+      const beyond = runGit(["-C", wsDir, "merge-base", "--is-ancestor", "HEAD", `refs/heads/${branchRef}`]);
+      if (beyond.spawnErrorCode !== undefined || beyond.signal !== null) {
+        return failGitIo(`cannot revalidate land state for member ${member.name}`, beyond);
+      }
+      landed = branchTipSha === member.workspace.landedHead.toLowerCase() && beyond.status === 0;
+    } else {
+      landed = headSha === member.workspace.landedHead.toLowerCase();
+    }
   }
   if (!dirty && !landed && commitsAhead > 0) {
     landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
+    if (landed && branchTipSha !== undefined) {
+      // #663: a detached HEAD at baseHead is trivially contained; the
+      // member branch tip must be contained in the project too.
+      landed = shaContainedInProject(dir, branchTipSha, member.name, options);
+    }
   }
   // #552: killed members refuse registry patches (updateMember), but a
   // leftover workspace still needs an accurate land-guard refresh before a
@@ -7495,13 +7560,26 @@ export function markWorkspaceLanded(
   // #525: bind landed:true to the workspace HEAD sha at marking time so a
   // later unmerged commit reopens the land guard on refresh/remove. Inherit
   // and pathless records have no workspace branch to pin; mark them without
-  // a marker (refresh returns them unchanged).
+  // a marker (refresh returns them unchanged). #663 branch mode: pin the
+  // member branch tip instead of HEAD — marking while HEAD is detached at
+  // baseHead must not launder sole-copy branch commits, and refresh
+  // revalidates against that same tip.
   let landedHead: string | undefined;
   if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
-    landedHead = gitHeadSha(
-      refreshed.path,
-      `cannot read workspace HEAD to mark landed for member ${memberName}`,
-    );
+    if (refreshed.mode === "branch" && refreshed.branch !== undefined) {
+      const tip = shareBranchTip(refreshed.path, refreshed.branch);
+      if (tip.state === "failed") {
+        return fail("io", `cannot read member branch tip to mark landed for member ${memberName}`);
+      }
+      landedHead = tip.state === "present"
+        ? tip.sha
+        : gitHeadSha(refreshed.path, `cannot read workspace HEAD to mark landed for member ${memberName}`);
+    } else {
+      landedHead = gitHeadSha(
+        refreshed.path,
+        `cannot read workspace HEAD to mark landed for member ${memberName}`,
+      );
+    }
   }
   const workspacePatch: MemberWorkspace = { ...refreshed, landed: true };
   if (landedHead !== undefined) {
