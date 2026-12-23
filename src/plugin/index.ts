@@ -6122,6 +6122,42 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout");
         });
         const promptFn = requireHostSessionFn(ctx, "prompt");
+        // #657: mirror the wfAgent late-create guard (#555/#556) for every
+        // swarm_add side effect that follows an await. Work resolving after
+        // workflow cancel / with_budget deadline / settle must never commit,
+        // bind, post, or prompt; a just-created session is discarded via the
+        // same removal path wfAgent uses (failed removes stay pending on the
+        // workflow record for retry). Typed throws surface through `guard`
+        // as ERROR content and through workflow call_tool as
+        // WorkflowError/BudgetExceeded, exactly like wfAgent's asserts.
+        const swarmAddWorkflowTripped = (): boolean =>
+          budgetScopeCancelled() ||
+          (activeWorkflow !== undefined && (activeWorkflow.cancelled || activeWorkflow.settled));
+        const throwSwarmAddWorkflowTripped = (): never => {
+          if (activeWorkflow !== undefined && activeWorkflow.cancelled) {
+            throw new WorkflowError("workflow cancelled");
+          }
+          if (budgetScopeCancelled()) {
+            throw new BudgetExceeded(
+              "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+            );
+          }
+          throw new WorkflowError("workflow settled before session creation completed");
+        };
+        const assertSwarmWorkflowActive = (): void => {
+          if (swarmAddWorkflowTripped()) throwSwarmAddWorkflowTripped();
+        };
+        const discardLateSwarmAddSession = async (lateSessionID: string, label: string): Promise<never> => {
+          await discardWorkflowSession(ctx, activeWorkflow, lateSessionID, label);
+          if (activeWorkflow !== undefined) {
+            for (const owner of workflowChain(activeWorkflow)) {
+              owner.sessions.delete(lateSessionID);
+              owner.createdSessions.delete(lateSessionID);
+            }
+          }
+          unregisterBoundSessionID(lateSessionID);
+          return throwSwarmAddWorkflowTripped();
+        };
         // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
         // any member is created (a miss/conflict fails with zero side
         // effects, like the fork preflight above). With no explicit model
@@ -6158,6 +6194,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
           if (existing !== null && existing.sessionID !== null) {
+            // #657: a resume reached after cancel/deadline/settle (e.g. an
+            // earlier fan-out member's prompt spanned the cancel) must not
+            // post the recovery brief or re-prompt this bound session. The
+            // bound session itself is pre-existing — never discarded here.
+            assertSwarmWorkflowActive();
             // #388 idempotent resume: an identical retry of a partially
             // failed fan-out finds earlier members already bound. When the
             // member's coordinator brief post matches this call's brief
@@ -6214,6 +6255,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             if (!completedSwarmAddKeys.has(completionKey)) {
               const resumeMetadata =
                 `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
+              // #657: recheck immediately before the resume prompt.
+              assertSwarmWorkflowActive();
               try {
                 await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${memberBrief}` });
               } catch (error) {
@@ -6256,6 +6299,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             workflowSlot = reservation;
           }
           try {
+          // #657: refuse before any member/workspace/session side effect
+          // when the workflow already tripped during a preceding await
+          // (fork/model resolution or an earlier fan-out member).
+          assertSwarmWorkflowActive();
           if (existing === null) {
             try {
               addMember(runDir, {
@@ -6326,6 +6373,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
             );
           }
+          // #657: recheck after the create await, before depth/commit/bind
+          // (mirror wfAgent :4014-4031): a session created after cancel /
+          // budget deadline / settle is discarded unprompted and never
+          // committed to the workflow record. The reserved slot is released
+          // by the catch/finally below, exactly once.
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late create");
+          }
           // #557: persist spawn-depth provenance before committing/binding/
           // prompting; a write failure is fail-closed (remove created session).
           const persistedDepth = callerSpawnDepth + 1;
@@ -6363,6 +6418,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
           registerBoundSessionID(sessionID);
           workflowSessionDepths.set(sessionID, persistedDepth);
+          // #657: recheck before the board post; a tripped workflow discards
+          // the just-bound session instead of posting/prompting it.
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late bind");
+          }
           let briefMessage;
           try {
             // #592: an unbound resume may follow CLI `add --brief`, which
@@ -6399,6 +6459,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // needs its exact member name and the brief seq; the coordinator
           // only learns createdSeq from the result, the child never would.
           const briefMetadata = `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefMessage.seq}\n\n`;
+          // #657: recheck immediately before the prompt (mirror wfAgent's
+          // pre-prompt asserts).
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late prompt");
+          }
           try {
             await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${memberBrief}` });
           } catch (error) {
