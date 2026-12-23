@@ -297,3 +297,90 @@ describe("docs agy pin consistency (#515)", () => {
     expect(notes, `docs/NOTES.md must contain the GT §1 pin sha256 ${pinSha}`).toContain(pinSha);
   });
 });
+
+describe("docs agy env-gate inventory (#570)", () => {
+  const root = join(import.meta.dir, "..", "..");
+  const gtLines = readFileSync(join(root, "docs", "GROUND_TRUTH.md"), "utf8").split("\n");
+  const start = gtLines.findIndex((line) => /^## 8\./.test(line));
+  const end = gtLines.findIndex((line) => /^## 9\./.test(line));
+  const section = start >= 0 && end > start ? gtLines.slice(start + 1, end) : [];
+  const inventoryLine =
+    section.find((line) => line.includes("Undocumented env gates")) ?? "";
+
+  const expectedGates = [
+    { name: "AGY_CLI_DISABLE_SAFETY_FILTERING", offsets: ["0x932ea74"], count: 1 },
+    { name: "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX", offsets: ["0x93ac4f7"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_API_KEY", offsets: ["0x92ae8ab"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_URL", offsets: ["0x92574f4"], count: 1 },
+    {
+      name: "AGY_LLM_GATEWAY_EXTRA_MODELS",
+      offsets: ["0x92fc012", "0x9445e11"],
+      count: 2,
+    },
+    { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x9321a38"], count: 1 },
+    { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x9309684"], count: 1 },
+    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES", offsets: ["0x932dcd4"], count: 1 },
+    { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x92fbad2"], count: 1 },
+    { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x932297a"], count: 1 },
+    { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x92be5c4"], count: 1 },
+    { name: "AGY_ALLOWED_DOMAINS", offsets: ["0x9257a98"], count: 1 },
+    {
+      name: "AGY_BUSINESS_PAYGO_TIER",
+      offsets: ["0x92bbd6b", "0x95a406a"],
+      count: 2,
+    },
+  ] as const;
+
+  test("GT §8 env-gate inventory bullet keeps presence-only pin hedge", () => {
+    expect(
+      inventoryLine,
+      "docs/GROUND_TRUTH.md §8 must keep a bullet line containing 'Undocumented env gates'",
+    ).not.toBe("");
+    expect(
+      inventoryLine,
+      "§8 env-gate inventory must stay hedged as presence only (no semantics claimed)",
+    ).toContain("presence only");
+    expect(
+      inventoryLine,
+      "§8 env-gate inventory must cite the §1 pin short prefix a62a01d4…",
+    ).toMatch(/a62a01d4(?:…|\.\.\.)/);
+  });
+
+  test("GT §8 env-gate inventory lists all 13 agy 1.6.3 gates with offsets and counts", () => {
+    expect(
+      inventoryLine,
+      "docs/GROUND_TRUTH.md §8 must keep a bullet line containing 'Undocumented env gates'",
+    ).not.toBe("");
+    // Bound each gate's annotation run at the next env-token mention, so the
+    // offsets/count asserted for one gate cannot be satisfied by a neighbour.
+    const tokenPattern = /\b(?:AGY|JETSKI|ANTIGRAVITY)_[A-Z0-9_]+\b/g;
+    const tokens = Array.from(inventoryLine.matchAll(tokenPattern), (match) => {
+      const tokenStart = match.index ?? 0;
+      return { text: match[0], start: tokenStart, end: tokenStart + match[0].length };
+    });
+    const offenders: string[] = [];
+    for (const gate of expectedGates) {
+      const occurrences = tokens.filter((token) => token.text === gate.name);
+      if (occurrences.length === 0) {
+        offenders.push(`${gate.name}: missing from §8 env-gate inventory bullet`);
+        continue;
+      }
+      const matched = occurrences.some((occurrence) => {
+        const next = tokens.find((token) => token.start > occurrence.start);
+        const segment = inventoryLine.slice(occurrence.end, next ? next.start : inventoryLine.length);
+        const hasAllOffsets = gate.offsets.every((offset) => segment.includes(offset));
+        const hasCount = new RegExp(`×${gate.count}(?!\\d)`).test(segment);
+        return hasAllOffsets && hasCount;
+      });
+      if (!matched) {
+        offenders.push(
+          `${gate.name}: expected offsets ${gate.offsets.join(", ")} and count ×${gate.count} adjacent in §8 env-gate inventory`,
+        );
+      }
+    }
+    expect(
+      offenders,
+      "all 13 #570 env gates must be listed with expected offsets and counts in the §8 inventory bullet",
+    ).toEqual([]);
+  });
+});
