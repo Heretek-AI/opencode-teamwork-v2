@@ -2224,9 +2224,9 @@ export function setOrphanReapAfterRenameHookForTest(
  * reclaim (#224): the dir is renamed aside and re-verified before
  * deletion; on mismatch it is renamed back, and when the path was
  * reoccupied meanwhile the moved copy is preserved (never recursively
- * deleted, #8) and the reap fails closed (`io`) naming the preserved
- * path — never split-brain: unpublished dirs hold no posts, and a
- * creator that resumed keeps its files.
+ * deleted, #8), marked `.preserve` (or renamed to `.preserved-`) so
+ * listing sweeps keep it, and the reap fails closed (`io`) naming it —
+ * never split-brain: unpublished dirs hold no posts, creator files stay.
  * Caller must have containment-verified `runDir` already (no symlinked
  * components); new callers must run `assertNoSymlinkComponents` first.
  */
@@ -2295,10 +2295,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
   try {
     renameSync(trashPath, runDir);
   } catch (restoreError) {
-    fail(
-      "io",
-      `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${trashPath}: ${errorMessage(restoreError)}`,
-    );
+    preserveMismatchedOrphanDir(runDir, trashPath, restoreError);
   }
   return false;
 }
@@ -2865,7 +2862,8 @@ export interface RunListing {
  * trash dirs in a project store. Only dead-owner (ESRCH) or own-pid trash
  * is removed; live other-pid trash is skipped so a concurrent reaper is
  * never disturbed. Symlinked/non-directory/unreadable entries are never
- * followed or deleted — they surface as corrupt listing entries instead.
+ * followed or deleted (corrupt entries instead). #8: a sibling `.preserve`
+ * marker means operator evidence — never swept; probe io errors stay corrupt.
  */
 function sweepOrphanTrashDir(projectStore: string, name: string): CorruptRun | null {
   const match = ORPHAN_TRASH_NAME_PATTERN.exec(name);
@@ -2877,6 +2875,8 @@ function sweepOrphanTrashDir(projectStore: string, name: string): CorruptRun | n
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (pid !== process.pid && !isPidProvenDead(pid)) return null;
   const trashPath = join(projectStore, name);
+  const preserved = orphanTrashPreserveCheck(trashPath, baseRunId);
+  if (preserved !== null) return preserved === "skip" ? null : preserved;
   let stats;
   try {
     stats = lstatSync(trashPath);
@@ -8832,4 +8832,63 @@ export function setRunTitle(runDir: string, title: string | null, options?: Stor
     return next;
   });
   return title;
+}
+
+/**
+ * #8: keep a mismatched moved orphan dir out of the auto-swept `.orphan-`
+ * trash namespace after its restore rename failed. A sibling `.preserve`
+ * marker makes sweepOrphanTrashDir skip it; if the marker write fails
+ * before publication, rename the dir to a non-swept `.preserved-` sibling.
+ * Never deletes the dir and never swallows either failure.
+ */
+function preserveMismatchedOrphanDir(runDir: string, trashPath: string, restoreError: unknown): never {
+  const preserveMarker = `${trashPath}.preserve`;
+  let preservedPath = trashPath;
+  let preservationNote = "";
+  try {
+    writeBytesAtomic(preserveMarker, Buffer.from("preserved mismatched orphan reap trash\n", "utf8"));
+  } catch (markerError) {
+    if (markerError instanceof RunError && markerError.published) {
+      preservationNote = `; preserve marker published but sync failed: ${errorMessage(markerError)}`;
+    } else {
+      const renamedPath = `${runDir}.preserved-${process.pid}-${randomBytes(6).toString("hex")}`;
+      try {
+        renameSync(trashPath, renamedPath);
+        preservedPath = renamedPath;
+        preservationNote = `; marker write failed (${errorMessage(markerError)}), moved out of auto-sweep namespace`;
+      } catch (renameError) {
+        fail(
+          "io",
+          `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${trashPath} left untouched; marker write failed (${errorMessage(markerError)}); rename out of auto-sweep namespace failed (${errorMessage(renameError)}): ${errorMessage(restoreError)}`,
+        );
+      }
+    }
+  }
+  fail(
+    "io",
+    `cannot restore orphan run dir ${runDir} after reap mismatch: preserved moved dir ${preservedPath}${preservationNote}: ${errorMessage(restoreError)}`,
+  );
+}
+
+/** #8: check a trash dir's `.preserve` marker: skip, io corrupt entry, or absent (null). */
+function orphanTrashPreserveCheck(
+  trashPath: string,
+  baseRunId: string,
+): CorruptRun | "skip" | null {
+  const preserveMarker = `${trashPath}.preserve`;
+  try {
+    lstatSync(preserveMarker);
+    return "skip";
+  } catch (error) {
+    const code = errorCode(error);
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      return {
+        runDir: trashPath,
+        runId: baseRunId,
+        code: "io",
+        error: `cannot inspect orphan trash preserve marker ${preserveMarker}: ${errorMessage(error)}`,
+      };
+    }
+    return null;
+  }
 }
