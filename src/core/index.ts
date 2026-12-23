@@ -1597,7 +1597,10 @@ function orphanSnapshot(runDir: string): OrphanSnapshot | null {
 /**
  * An orphan holds only createRun's own initialization files and never a
  * published `run.json`; anything else (operator files, a live run) is
- * not reapable.
+ * not reapable. Allowlisted names are necessary, never sufficient: the
+ * caller still requires proven orphanhood (a valid dead creator marker,
+ * or an empty marker-less dir) so a published run missing `run.json`
+ * with board/members history is preserved (#573).
  */
 function orphanEntriesReapable(entries: readonly string[]): boolean {
   return entries.every(
@@ -1614,23 +1617,34 @@ function orphanEntriesReapable(entries: readonly string[]): boolean {
 
 /**
  * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
- * no `run.json`, only initialization files, AND either a creator marker
- * whose pid is proven dead (`kill(pid, 0)` ESRCH — a live pid, including
- * our own, is never reaped) or (legacy/malformed-marker dirs) the dir
- * aged past {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck.
- * Race-safe like stale-lock reclaim (#224): the dir is renamed aside and
- * re-verified before deletion; on mismatch it is renamed back (or, when
- * the path was reoccupied meanwhile, the moved copy is dropped — the
- * bounded residual is a spurious io for a creator paused across the
- * whole window, never split-brain: unpublished dirs hold no posts).
- * Caller must have containment-verified `runDir` already.
+ * no `run.json`, only initialization files (or nothing), AND either:
+ * - a present creator marker parses as a complete `<pid>:<hex>` token
+ *   whose pid is proven dead (`kill(pid, 0)` ESRCH — our own pid, a live
+ *   pid, EPERM, or a malformed/ambiguous marker is never reaped), or
+ * - no marker exists at all AND the dir is empty, aged past
+ *   {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck (the only
+ *   window is a kill between mkdir and the marker write).
+ * A marker-less or malformed-marker dir holding board/members history is
+ * NOT an orphan (#573): it could be a published run whose `run.json` went
+ * missing, so age alone never destroys it. Race-safe like stale-lock
+ * reclaim (#224): the dir is renamed aside and re-verified before
+ * deletion; on mismatch it is renamed back (or, when the path was
+ * reoccupied meanwhile, the moved copy is dropped — the bounded residual
+ * is a spurious io for a creator paused across the whole window, never
+ * split-brain: unpublished dirs hold no posts).
+ * Caller must have containment-verified `runDir` already (no symlinked
+ * components); new callers must run `assertNoSymlinkComponents` first.
  */
 function tryReapOrphanRunDir(runDir: string): boolean {
   const snap1 = orphanSnapshot(runDir);
   if (snap1 === null || !orphanEntriesReapable(snap1.entries)) return false;
-  const markerPid = snap1.marker === null ? null : parseLockTokenPid(snap1.marker);
+  const markerPresent = snap1.entries.includes(CREATE_OWNER_FILE);
   let markerToken: string | null = null;
-  if (markerPid !== null) {
+  if (markerPresent) {
+    if (snap1.marker === null) return false;
+    const markerPid = parseLockTokenPid(snap1.marker);
+    // Malformed marker: ambiguous, fail closed (#573).
+    if (markerPid === null) return false;
     if (markerPid === process.pid) return false;
     if (!isPidProvenDead(markerPid)) {
       // A live creator owns this dir — age never overrides pid proof.
@@ -1638,6 +1652,10 @@ function tryReapOrphanRunDir(runDir: string): boolean {
     }
     markerToken = snap1.marker;
   } else {
+    // Only an empty marker-less dir proves a kill between mkdir and the
+    // marker write; any board/members file could be published history
+    // whose run.json went missing (#573), so fail closed preserving it.
+    if (snap1.entries.length > 0) return false;
     if (Date.now() - snap1.mtimeMs < CREATE_ORPHAN_GRACE_MS) return false;
     spinBoardLockWait(CREATE_ORPHAN_RECHECK_MS);
     const snap2 = orphanSnapshot(runDir);
@@ -1646,6 +1664,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
       snap2.dev !== snap1.dev ||
       snap2.ino !== snap1.ino ||
       snap2.mtimeMs !== snap1.mtimeMs ||
+      snap2.entries.length !== 0 ||
       snap2.entries.join("\n") !== snap1.entries.join("\n") ||
       snap2.marker !== snap1.marker
     ) {
@@ -1693,8 +1712,10 @@ function tryReapOrphanRunDir(runDir: string): boolean {
 /**
  * Reap a proven mid-create orphan for a contained run dir (#308):
  * returns true iff an orphan (no `run.json`, initialization files only,
- * creator proven dead or aged+stable) was removed. Published runs,
- * live creators' dirs, symlinks, and dirs holding unknown files return
+ * either a valid dead creator marker or an empty marker-less dir aged +
+ * stable) was removed. Published runs (including one whose `run.json`
+ * went missing but still holds board history/members, #573), live or
+ * malformed markers, symlinks, and dirs holding unknown files return
  * false untouched. After a reap, `createRun` with the same id succeeds
  * instead of failing `already_exists` forever.
  */
@@ -1824,11 +1845,16 @@ function createRunAttempt(
   // legacy key must refuse as already_exists instead of shadowing it with
   // a fresh write-key run — unless that dir is a proven mid-create
   // orphan (#308), which is reaped first. The write-key dir itself keeps
-  // the mkdir EEXIST path below.
+  // the mkdir EEXIST path below. Containment (#574): symlinked dual-key
+  // store components are refused BEFORE any existence probe or orphan
+  // reap follows them out of the store.
   for (const storeKey of projectStoreKeys(canonicalProject)) {
     const dualKeyDir = join(base, "opencode", "teamwork", storeKey, runId);
-    if (dualKeyDir !== runDir && pathExistsLstat(dualKeyDir)) {
-      if (!tryReapOrphanRunDir(dualKeyDir)) refuseExistingRunDir(dualKeyDir);
+    if (dualKeyDir !== runDir) {
+      assertNoSymlinkComponents(base, dualKeyDir);
+      if (pathExistsLstat(dualKeyDir)) {
+        if (!tryReapOrphanRunDir(dualKeyDir)) refuseExistingRunDir(dualKeyDir);
+      }
     }
   }
 
@@ -3101,7 +3127,15 @@ function rollbackPartialAppend(fd: number | undefined, originalSize: number | un
   }
 }
 
-interface BoardTail {
+interface BoardFileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+interface BoardTail extends BoardFileIdentity {
   seq: number;
   needsSeparator: boolean;
   truncateTo?: number;
@@ -3165,8 +3199,10 @@ function parseTailSegment(
  * final line that is invalid JSON is a torn partial append to truncate
  * under lock, with seq from the previous line. A newline-terminated
  * invalid final line fails closed. Whole-board validation also gates
- * every append (#306, see `appendUnderLock`): the tail window alone must
- * never mint seqs onto a board {@link readBoard} cannot read.
+ * every append (#306) but runs OUTSIDE the board lock via
+ * `validateBoardForAppend` (#572); under lock the append verifies this
+ * file identity/tail and any valid extension, so the lock is never held
+ * across an O(n) whole-board parse.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
@@ -3186,8 +3222,15 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   try {
     const fdStats = fstatSync(fd);
     if (!fdStats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+    const identity: BoardFileIdentity = {
+      dev: fdStats.dev,
+      ino: fdStats.ino,
+      size: fdStats.size,
+      mtimeMs: fdStats.mtimeMs,
+      ctimeMs: fdStats.ctimeMs,
+    };
     const size = fdStats.size;
-    if (size === 0) return { seq: 0, needsSeparator: false };
+    if (size === 0) return { seq: 0, needsSeparator: false, ...identity };
     let windowBytes = 64 * 1024;
     let segments: BoardTailSegment[] = [];
     for (;;) {
@@ -3231,13 +3274,13 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       if (start === 0 || segments.length >= 2) break;
       windowBytes *= 2;
     }
-    if (segments.length === 0) return { seq: 0, needsSeparator: false };
+    if (segments.length === 0) return { seq: 0, needsSeparator: false, ...identity };
     const last = segments.at(-1);
     const prev = segments.at(-2);
-    if (last === undefined) return { seq: 0, needsSeparator: false };
+    if (last === undefined) return { seq: 0, needsSeparator: false, ...identity };
     if (last.terminated) {
       const message = parseTailSegment(fd, boardPath, last, 0);
-      return { seq: message.seq, needsSeparator: false };
+      return { seq: message.seq, needsSeparator: false, ...identity };
     }
     // Unterminated final line.
     let rawLast: unknown;
@@ -3248,7 +3291,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       // allocating from the previous line's seq.
       let prevSeq = 0;
       if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
-      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart };
+      return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart, ...identity };
     }
     let prevSeq = 0;
     if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
@@ -3268,7 +3311,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       }
       throw error;
     }
-    return { seq: message.seq, needsSeparator: true };
+    return { seq: message.seq, needsSeparator: true, ...identity };
   } finally {
     closeSyncGuarded(fd);
   }
@@ -3325,6 +3368,245 @@ function appendMessageToBoard(
   }
 }
 
+interface BoardAppendSnapshot extends BoardFileIdentity {
+  lastSeq: number;
+  newlineCount: number;
+  endsWithNewline: boolean;
+  reusable: boolean;
+}
+
+/**
+ * Validate the whole board content outside the board lock (#572) using
+ * the same line parser and fail-closed/torn-tail rules as
+ * `parseBoardContent`, without retaining the parsed messages. Returns
+ * the final seq, newline count for accurate line numbers on appended
+ * extensions, whether the content ended at a newline/line boundary, and
+ * whether an invalid unterminated torn tail was ignored (such a snapshot
+ * is only usable if the file identity is unchanged when locked).
+ */
+function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendSnapshot, keyof BoardFileIdentity> {
+  const endsWithNewline = content === "" || content.endsWith("\n");
+  let lastSeq = 0;
+  let newlineCount = 0;
+  let reusable = true;
+  let lineIndex = 0;
+  let chunkStart = 0;
+  for (;;) {
+    const nl = content.indexOf("\n", chunkStart);
+    const line = nl === -1 ? content.slice(chunkStart) : content.slice(chunkStart, nl);
+    const isUnterminatedFinalLine = nl === -1 && !endsWithNewline;
+    if (line.trim() !== "") {
+      try {
+        const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
+        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
+        lastSeq = message.seq;
+      } catch (error) {
+        if (
+          isUnterminatedFinalLine &&
+          lastSeq > 0 &&
+          error instanceof RunError &&
+          error.code === "invalid_board_message"
+        ) {
+          reusable = false;
+        } else {
+          throw error;
+        }
+      }
+    }
+    if (nl === -1) break;
+    lineIndex += 1;
+    newlineCount += 1;
+    chunkStart = nl + 1;
+  }
+  return { lastSeq, newlineCount, endsWithNewline, reusable };
+}
+
+/** Read + whole-board-validate the board OUTSIDE the board lock (#572). */
+function readBoardSnapshot(boardPath: string, noFollow: number): BoardAppendSnapshot {
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    let content: string;
+    let identity: BoardFileIdentity;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+      const buffer = readFileSync(fd);
+      const after = fstatSync(fd);
+      identity = {
+        dev: after.dev,
+        ino: after.ino,
+        size: buffer.length,
+        mtimeMs: after.mtimeMs,
+        ctimeMs: after.ctimeMs,
+      };
+      content = buffer.toString("utf8");
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    }
+    return { ...identity, ...scanBoardContent(content, boardPath) };
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/**
+ * Whole-board validation before taking the board lock (#572). The
+ * unlocked read may observe another writer mid-append (most visibly the
+ * first line on an empty board); a live lock owner means wait for its
+ * write to settle and re-validate. Otherwise confirm once (a lock may
+ * have just released) and fail closed with the parser's error.
+ */
+function validateBoardForAppend(
+  boardPath: string,
+  lockPath: string,
+  noFollow: number,
+): BoardAppendSnapshot {
+  const deadline = Date.now() + 10_000;
+  let confirmations = 0;
+  for (;;) {
+    try {
+      return readBoardSnapshot(boardPath, noFollow);
+    } catch (error) {
+      if (!(error instanceof RunError && error.code === "invalid_board_message")) throw error;
+      const status = lockStatusByPath(lockPath);
+      if (status.state === "live" && Date.now() < deadline) {
+        spinBoardLockWait(10);
+        continue;
+      }
+      if (confirmations < 1) {
+        confirmations += 1;
+        spinBoardLockWait(1);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/** Read a validated board extension range through O_NOFOLLOW, or null if the file identity changed. */
+function readBoardExtension(
+  boardPath: string,
+  start: number,
+  length: number,
+  expected: BoardFileIdentity,
+  noFollow: number,
+): string | null {
+  let fd: number;
+  try {
+    fd = openSync(boardPath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") fail("symlink", `refusing symlinked file: ${boardPath}`);
+    if (errorCode(error) === "ENOENT") fail("not_found", `board missing: ${boardPath}`);
+    fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+  }
+  try {
+    let buffer: Buffer;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile()) fail("invalid_input", `not a regular file: ${boardPath}`);
+      if (stats.dev !== expected.dev || stats.ino !== expected.ino || stats.size !== expected.size) {
+        return null;
+      }
+      buffer = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const n = readSync(fd, buffer, read, length - read, start + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      if (read !== length) return null;
+    } catch (error) {
+      if (error instanceof RunError) throw error;
+      fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
+    }
+    return buffer.toString("utf8");
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/** Validate lines appended after a reusable snapshot; any corruption fails closed. */
+function validateBoardExtension(
+  boardPath: string,
+  snapshot: BoardAppendSnapshot,
+  delta: string,
+  expectedSeq: number,
+): void {
+  let text = delta;
+  let lineIndex = snapshot.newlineCount;
+  if (!snapshot.endsWithNewline) {
+    if (!text.startsWith("\n")) {
+      fail("invalid_board_message", `invalid board extension at board line ${lineIndex + 1} of ${boardPath}`);
+    }
+    text = text.slice(1);
+    lineIndex += 1;
+  }
+  if (!text.endsWith("\n")) {
+    fail("invalid_board_message", `unterminated board extension at board line ${lineIndex + 1} of ${boardPath}`);
+  }
+  let previousSeq = snapshot.lastSeq;
+  let start = 0;
+  for (;;) {
+    const nl = text.indexOf("\n", start);
+    if (nl === -1) break;
+    const line = text.slice(start, nl);
+    if (line.trim() !== "") {
+      const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
+      const message = parseBoardMessage(record, lineIndex, boardPath, previousSeq);
+      previousSeq = message.seq;
+    }
+    lineIndex += 1;
+    start = nl + 1;
+  }
+  if (previousSeq !== expectedSeq) {
+    fail("invalid_board_message", `board tail seq mismatch in ${boardPath}`);
+  }
+}
+
+/**
+ * Verify the validated snapshot still covers the board now that we hold
+ * the exclusive lock: exact identity match (including a same-content torn
+ * tail), or same inode cleanly extended by valid appended lines. Any
+ * other change returns false so the caller releases the lock and
+ * re-validates outside it; corrupt extensions throw invalid_board_message.
+ */
+function boardMatchesSnapshot(
+  boardPath: string,
+  snapshot: BoardAppendSnapshot,
+  tail: BoardTail,
+  noFollow: number,
+): boolean {
+  if (
+    tail.dev === snapshot.dev &&
+    tail.ino === snapshot.ino &&
+    tail.size === snapshot.size &&
+    tail.mtimeMs === snapshot.mtimeMs &&
+    tail.ctimeMs === snapshot.ctimeMs
+  ) {
+    return true;
+  }
+  if (
+    !snapshot.reusable ||
+    tail.dev !== snapshot.dev ||
+    tail.ino !== snapshot.ino ||
+    tail.size <= snapshot.size
+  ) {
+    return false;
+  }
+  const delta = readBoardExtension(boardPath, snapshot.size, tail.size - snapshot.size, tail, noFollow);
+  if (delta === null) return false;
+  validateBoardExtension(boardPath, snapshot, delta, tail.seq);
+  return true;
+}
+
 /**
  * System board authors exempt from the registry check (#312): the
  * plugin-internal posts that must land even when no member record exists
@@ -3341,10 +3623,11 @@ const SYSTEM_BOARD_AUTHORS: ReadonlySet<string> = new Set(["coordinator", "monit
 function appendUnderLock(
   boardPath: string,
   validated: ValidatedBoardInput,
+  snapshot: BoardAppendSnapshot,
   lock: BoardLock,
   lockPath: string,
   noFollow: number,
-): BoardMessage {
+): BoardMessage | null {
   // Re-verify ownership immediately before allocating the seq and writing:
   // if the lock file was removed/replaced while we waited, fail closed
   // instead of racing the successor (CodeRabbit #111 Major).
@@ -3364,25 +3647,18 @@ function appendUnderLock(
       fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
     }
   }
-  // #306: appendable must imply readable. The tail-only allocation below
-  // cannot see mid-board corruption (a garbage/dup-seq line), so validate
-  // the WHOLE board first — same parser and fail-closed semantics as
-  // readBoard (the unterminated torn tail after valid lines still heals
-  // via the tail path below; a garbage-only board fails here per #313 and
-  // is healed only via repairBoard). This reintroduces an O(n) parse under the lock, deliberately:
-  // extending a board no member can read or wake from is worse than the
-  // parse cost. Corrupt boards are healed explicitly via repairBoard.
-  let content: string;
-  try {
-    content = readTextNoFollow(boardPath);
-  } catch (error) {
-    if (error instanceof RunError && error.code === "not_found") {
-      fail("not_found", `board missing: ${boardPath}`);
-    }
-    throw error;
-  }
-  parseBoardContent(content, boardPath);
+  // #306 + #572: appendable must imply readable, but the whole-board
+  // validation (same parser/fail-closed semantics as readBoard; torn
+  // unterminated tail after valid lines still heals below, garbage-only
+  // fails closed per #313 and is healed only via repairBoard) already ran
+  // OUTSIDE this lock in validateBoardForAppend. Under lock we only do the
+  // O(1)/tail work: read the tail and verify the board is either the exact
+  // validated snapshot (including an intentionally torn tail) or a clean
+  // append-extension of it. A stale snapshot returns null so the caller
+  // releases the lock and re-validates outside it; a corrupt extension
+  // throws invalid_board_message here before any write.
   const tail = readBoardTail(boardPath, noFollow);
+  if (!boardMatchesSnapshot(boardPath, snapshot, tail, noFollow)) return null;
   const message: BoardMessage = {
     seq: tail.seq + 1,
     from: validated.from,
@@ -3437,11 +3713,24 @@ export function appendBoardMessage(
   }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lockPath = `${boardPath}.lock`;
-  const lock = acquireBoardLock(lockPath, noFollow);
-  try {
-    return appendUnderLock(boardPath, validated, lock, lockPath, noFollow);
-  } finally {
-    releaseBoardLock(lock, lockPath);
+  let snapshot = validateBoardForAppend(boardPath, lockPath, noFollow);
+  for (let attempt = 0; ; attempt += 1) {
+    const lock = acquireBoardLock(lockPath, noFollow);
+    let outcome: BoardMessage | null;
+    try {
+      outcome = appendUnderLock(boardPath, validated, snapshot, lock, lockPath, noFollow);
+    } finally {
+      releaseBoardLock(lock, lockPath);
+    }
+    if (outcome !== null) return outcome;
+    if (attempt >= 7) {
+      fail("io", `board changed during append validation: ${boardPath}`);
+    }
+    // The snapshot went stale while waiting for the lock (e.g. a torn
+    // tail was healed or the board was atomically replaced): re-validate
+    // outside the lock and retry. Normal concurrent appends extend the
+    // snapshot and are handled under lock without a full re-read.
+    snapshot = validateBoardForAppend(boardPath, lockPath, noFollow);
   }
 }
 
@@ -3574,9 +3863,13 @@ export interface RunRepairResult {
  * from the operator input — the original values are unrecoverable from
  * corrupt bytes, which is exactly why they are quarantined, not edited).
  * A healthy record is left untouched (`restored: false`). A MISSING
- * `run.json` fails `not_found`: that is a mid-create orphan (#308),
- * adopted by {@link reapOrphanRunDir} + `createRun`, not by inventing a
- * record here. Symlink/io corruption fails closed without quarantining.
+ * `run.json` fails `not_found`: only an unpublished mid-create orphan
+ * (initialization files with a proven dead creator marker, or an empty
+ * dir, #308) is adopted by {@link reapOrphanRunDir} + `createRun`; a
+ * published run with board/members history is NOT reapable (#573) and
+ * its `run.json` must be restored cautiously, never by inventing a
+ * record here or routing it into the destructive reap path.
+ * Symlink/io corruption fails closed without quarantining.
  * Repair the run before {@link repairMembers} (which gates on loadRun).
  */
 export function repairRun(
@@ -3604,7 +3897,7 @@ export function repairRun(
       if (error instanceof RunError && error.code === "not_found") {
         fail(
           "not_found",
-          `run.json missing in ${dir}; use reapOrphanRunDir/createRun for mid-create orphans (#308)`,
+          `run.json missing in ${dir}; restore it if this is a published run (reapOrphanRunDir will refuse history-bearing dirs, #573); only proven mid-create orphans are adopted via reapOrphanRunDir/createRun (#308)`,
         );
       }
       if (!(error instanceof RunError && error.code === "invalid_json")) throw error;
