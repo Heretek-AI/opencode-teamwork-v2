@@ -6100,17 +6100,31 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           workflowSessionDepths.set(sessionID, persistedDepth);
           let briefMessage;
           try {
-            // #318: the brief lands in the member's first channel (its
-            // first explicit subscription — the channels passed here for a
-            // new member, the stored channels for a resumed unbound one;
-            // "main" when it has none).
-            const memberChannels = existing !== null ? existing.channels : (channels ?? []);
-            const briefChannel = memberChannels[0] ?? "main";
-            briefMessage = appendBoardMessage(runDir, {
-              from: "coordinator",
-              text: `@${memberName} ${memberBrief}`,
-              channel: briefChannel,
-            });
+            // #592: an unbound resume may follow CLI `add --brief`, which
+            // already posted this exact coordinator brief. Reuse that post
+            // (same predicate as the bound-resume path) instead of
+            // appending a duplicate.
+            const priorBrief =
+              existing === null
+                ? undefined
+                : readBoard(runDir, 0).find(
+                    (m) => m.from === "coordinator" && m.text === `@${memberName} ${memberBrief}`,
+                  );
+            if (priorBrief !== undefined) {
+              briefMessage = priorBrief;
+            } else {
+              // #318: the brief lands in the member's first channel (its
+              // first explicit subscription — the channels passed here for a
+              // new member, the stored channels for a resumed unbound one;
+              // "main" when it has none).
+              const memberChannels = existing !== null ? existing.channels : (channels ?? []);
+              const briefChannel = memberChannels[0] ?? "main";
+              briefMessage = appendBoardMessage(runDir, {
+                from: "coordinator",
+                text: `@${memberName} ${memberBrief}`,
+                channel: briefChannel,
+              });
+            }
           } catch (error) {
             throw new InputError(
               `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
