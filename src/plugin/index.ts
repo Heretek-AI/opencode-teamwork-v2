@@ -344,8 +344,14 @@ function errorMessage(error: unknown): string {
   // guard's own catch and reject into the host. Every failure path here
   // degrades to the fixed "unknown error" text.
   try {
-    if (error instanceof RunError) return error.message;
-    if (error instanceof Error) return error.message;
+    if (error instanceof RunError) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
+    if (error instanceof Error) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
     return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
   } catch {
     return "unknown error";
@@ -369,8 +375,9 @@ function safeErrorName(error: unknown): string {
  * error message can flood the model context. Normal diagnostics are shorter
  * and pass through unchanged.
  */
-function capErrorText(message: string): string {
-  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+function capErrorText(message: unknown): string {
+  const text = typeof message === "string" ? message : "unknown error";
+  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
   return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
