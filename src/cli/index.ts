@@ -1651,9 +1651,9 @@ export function wakesCliMember(message: BoardMessage, member: string): boolean {
   return wakesMember(message, member);
 }
 
-/** Advisory member-name normalization for status derivation (trim, strip one "@", lowercase). */
+/** Advisory member-name normalization for status derivation (trim, strip all leading "@", lowercase). */
 function statusMemberName(raw: string): string {
-  return raw.trim().replace(/^@/, "").toLowerCase();
+  return raw.trim().replace(/^@+/, "").toLowerCase();
 }
 
 /** Completion post per §4.1 protocol form: optional `@coordinator`, then `[done]` at text start. */
@@ -2566,10 +2566,13 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   const detectStallFn = seamRequired(core.detectStall, "detectStall");
   const members = normalizeMemberRecords(await listMembersFn(runDir, { projectDir, env: io.env }));
   const board = normalizeBoardMessages(await core.readBoard(runId, { projectDir, env: io.env }));
-  // doneSeq: last seq with from==="coordinator" && kind==="done" (null if none).
+  // #593: doneSeq: last seq with a normalized coordinator author
+  // (trim/strip-all-@/lowercase, matching the plugin's monitorDoneSeq) and
+  // kind==="done" (null if none).
   let doneSeq: number | null = null;
   for (const message of board) {
-    if (message.from === "coordinator" && message.kind === "done") doneSeq = message.seq;
+    const author = message.from.trim().replace(/^@+/, "").toLowerCase();
+    if (author === "coordinator" && message.kind === "done") doneSeq = message.seq;
   }
   const report = normalizeStallReport(await detectStallFn({ members, board, doneSeq }));
   if (!report.stalled) {
@@ -2776,6 +2779,11 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // #546: fail closed on a corrupt/missing run.json before any member or
+  // board mutation (non-brief add previously skipped every run/board gate),
+  // surfaced as ERROR exit 1 via main.
+  const loadRunFn = seamRequired(core.loadRun, "loadRun");
+  await loadRunFn(runDir, { projectDir, env: io.env });
   const briefText = brief !== undefined ? `@${name} ${brief}` : undefined;
   // #538: validate the exact brief board post (UTF-8 cap) and the board
   // precondition BEFORE addMember mutates members.json, so a rejected add
@@ -2855,6 +2863,10 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   // a load failure is a runtime ERROR exit 1 via main, before any flag.
   const loadRunFn = seamRequired(core.loadRun, "loadRun");
   await loadRunFn(runDir, { projectDir, env: io.env });
+  // #547: also fail closed when board.jsonl is missing/damaged (readBoard
+  // enforces run + board health), matching status/board/monitor/post and
+  // never flagging a member in a split-brain run.
+  await core.readBoard(runId, { projectDir, env: io.env });
   const getMemberFn = seamRequired(core.getMember, "getMember");
   const landFn = seamRequired(core.landMemberWorkspace, "landMemberWorkspace");
   const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
@@ -3005,6 +3017,10 @@ async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  // #547: fail closed on a run whose board.jsonl (or run.json) is
+  // missing/damaged before listing or mutating workflow tiers: readBoard
+  // enforces run + board health, matching status/board/monitor/post.
+  await core.readBoard(runId, { projectDir, env: io.env });
   if (mode === "list") {
     const loadRunFn = seamRequired(core.loadRun, "loadRun");
     const tiers = normalizeWorkflowTiers(await loadRunFn(runDir, { projectDir, env: io.env }));
