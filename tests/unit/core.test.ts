@@ -1389,23 +1389,32 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     );
   });
 
-  test("plan serialized cap (#153): exactly-at-cap accepted by validator, cap+1 rejected, bytes not chars", () => {
+  test("plan serialized cap (#153/#614): written pretty exactly-at-cap accepted, cap+1 rejected, bytes not chars", () => {
+    const prettyBytes = (value: unknown): number =>
+      Buffer.byteLength(`${JSON.stringify(value, null, 2)}\n`, "utf8");
     // #421: plans are closed shapes, so the filler lives in the allowed
     // tasks value (same boundary assertions, no extra top-level key).
     const base = validPlan();
-    const emptyBytes = Buffer.byteLength(JSON.stringify({ ...base, tasks: { "alpha-1": "" } }), "utf8");
+    const emptyBytes = prettyBytes({ ...base, tasks: { "alpha-1": "" } });
     const fillerLen = MAX_PLAN_BYTES - emptyBytes;
     const atCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen) } };
-    expect(Buffer.byteLength(JSON.stringify(atCap), "utf8")).toBe(MAX_PLAN_BYTES);
+    expect(prettyBytes(atCap)).toBe(MAX_PLAN_BYTES);
     expect(validatePlan(atCap) as unknown).toEqual(atCap);
 
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     const overCap = { ...base, tasks: { "alpha-1": "x".repeat(fillerLen + 1) } };
-    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBe(MAX_PLAN_BYTES + 1);
+    expect(prettyBytes(overCap)).toBe(MAX_PLAN_BYTES + 1);
+    // Disagreement window: compact <= cap but written pretty > cap. Validator
+    // and writer must AGREE — both refuse (the written form governs, #614).
+    expect(Buffer.byteLength(JSON.stringify(overCap), "utf8")).toBeLessThanOrEqual(MAX_PLAN_BYTES);
     expectCode(() => validatePlan(overCap), "invalid_plan");
     expectCode(() => writePlan(run.runDir, overCap, { dataDir: xdg }), "invalid_plan");
     expect(existsSync(join(run.runDir, "plan.json"))).toBe(false);
+    // Exact inclusive boundary on the written form: accepted and writable.
+    expect(validatePlan(atCap) as unknown).toEqual(atCap);
+    writePlan(run.runDir, atCap, { dataDir: xdg });
+    expect(existsSync(join(run.runDir, "plan.json"))).toBe(true);
 
     const multibyteOver = {
       ...base,
