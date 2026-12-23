@@ -212,10 +212,21 @@ PYEOF
 }
 
 snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
-  local dir="$1" out="$2"
+  local dir="$1" out="$2" rc=0
   : >"$out"
   if [ -d "$dir" ]; then
-    (cd "$dir" && find . -follow -type f -printf '%s %p\n' 2>/dev/null | sort -k2 >>"$out") || true
+    # Fail-closed (#661 P1): pipefail is scoped to this subshell so a
+    # find/sort death (e.g. sort temp quota) surfaces in rc instead of
+    # being masked, without changing the harness's other pipelines.
+    # The marker leads with a newline so it starts its own line even
+    # when a dying sort left a prefix-truncated partial last line.
+    (
+      set -o pipefail
+      cd "$dir" && find . -follow -type f -printf '%s %p\n' 2>/dev/null | sort -k2 >>"$out"
+    ) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf '\n# INCOMPLETE: snapshot pipeline failed rc=%s scope=%s\n' "$rc" "$dir" >>"$out" || true
+    fi
   else
     echo "# absent: $dir" >>"$out"
   fi
@@ -762,6 +773,9 @@ for d in "${STATE_SNAPSHOT_DIRS[@]}"; do
   {
     echo "# state dir: $d"
     diff -u --label "a/$d" --label "b/$d" "$RAW_DIR/before-$i.txt" "$RAW_DIR/after-$i.txt" || true
+    if grep -q '^# INCOMPLETE:' "$RAW_DIR/before-$i.txt" "$RAW_DIR/after-$i.txt" 2>/dev/null; then
+      echo "# INCOMPLETE: snapshot pipeline failed for state dir $d (marker in state-snapshot manifest); this scope's diff must not be read as clean/unchanged"
+    fi
   } >>"$BUNDLE/fs-diff.patch"
   cp "$RAW_DIR/after-$i.txt" "$BUNDLE/state-snapshot/" 2>/dev/null || true
   i=$((i + 1))
