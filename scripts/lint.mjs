@@ -53,6 +53,15 @@
  *    #506), each followed — after optional whitespace/comments and
  *    optional further `.member`/`[...]` chain segments — by a call `(`.
  *    `xit`/`xdescribe` likewise allow whitespace before `(`.
+ *  - #666: a modifier obtained as a value on a test/describe/it receiver
+ *    (incl. import/assignment aliases of it) is flagged even without a
+ *    following call — `const o = test.only`, `const { only } = test` —
+ *    because binding the focused/skipped callable is the evasion.
+ *    Non-test receivers keep the pre-existing call-only rule
+ *    (`const only = cfg.only` stays legal). Bracket keys built by
+ *    string-literal concatenation (`test["sk" + "ip"]`) are decoded by
+ *    a secondary pass over the original text (masking blanks string
+ *    contents but leaves `+`/`()`/`[]` structure visible in masked).
  *  - No unbounded-input regexes: all scans are indexOf/char loops over
  *    the masked text (see the S8786 note below), and bracket-string
  *    extraction is capped so per-candidate work stays bounded.
@@ -2184,17 +2193,567 @@ function isModifierCall(original, masked, pos) {
   return false;
 }
 
+/** Bare test-runner function names whose modifiers focus/skip (#666). */
+const TEST_RECEIVER_WORDS = new Set(["test", "describe", "it", "suite"]);
+
+/**
+ * @param {string} masked
+ * @param {number} fromExclusive
+ * @returns {number}
+ */
+function prevNonWhitespaceIndex(masked, fromExclusive) {
+  let i = fromExclusive - 1;
+  while (i >= 0 && isWhitespace(masked[i])) i -= 1;
+  return i;
+}
+
+/**
+ * Identifier word ending at or before `endExclusive` (whitespace skipped),
+ * decoding `\uXXXX`/`\u{...}` escapes. Undefined when no word ends there.
+ * @param {string} masked
+ * @param {number} endExclusive
+ * @returns {{value: string, start: number, end: number} | undefined}
+ */
+function wordEndingAt(masked, endExclusive) {
+  let end = endExclusive;
+  while (end > 0 && isWhitespace(masked[end - 1])) end -= 1;
+  let start = end;
+  while (start > 0 && (isIdChar(masked[start - 1]) || masked[start - 1] === "\\")) {
+    start -= 1;
+    if (end - start > 128) return undefined;
+  }
+  if (start === end) return undefined;
+  return { value: decodeStringEscapes(masked.slice(start, end)), start, end };
+}
+
+/**
+ * One simple string literal at `i` in masked text, decoded from the
+ * original at the same offsets (masking blanks contents, keeps quotes).
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} i
+ * @returns {{content: string, end: number} | undefined}
+ */
+function parseSimpleStringAt(original, masked, i) {
+  const quote = masked[i];
+  if (quote !== "'" && quote !== '"' && quote !== "`") return undefined;
+  let j = i + 1;
+  while (j < masked.length && j - i <= MAX_BRACKET_STRING && masked[j] !== quote) j += 1;
+  if (j >= masked.length || masked[j] !== quote) return undefined;
+  if (quote === "`" && original.slice(i + 1, j).includes("${")) return undefined;
+  return { content: decodeStringEscapes(original.slice(i + 1, j)), end: j + 1 };
+}
+
+/**
+ * Bracket key built from string literals joined by `+` (parens allowed):
+ * `["sk" + "ip"]`, `[('on' + 'ly')]`. Masking blanks the literal
+ * contents but leaves `+`/`()`/`[]` visible, so the masked text gives
+ * the token structure and the original gives each literal's value.
+ * Any non-literal token (identifier, call, operator) rejects the key.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} at index of `[`
+ * @returns {{content: string, end: number} | undefined}
+ */
+function bracketComputedString(original, masked, at) {
+  let i = at + 1;
+  let content = "";
+  let sawString = false;
+  let parenDepth = 0;
+  for (let guard = 0; guard < 64; guard += 1) {
+    i = skipWhitespace(masked, i);
+    const ch = masked[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const lit = parseSimpleStringAt(original, masked, i);
+      if (lit === undefined) return undefined;
+      content += lit.content;
+      if (content.length > MAX_BRACKET_STRING) return undefined;
+      sawString = true;
+      i = lit.end;
+      continue;
+    }
+    if (ch === "+") {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) return undefined;
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (parenDepth !== 0 || !sawString) return undefined;
+      return { content, end: i + 1 };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Index just past a member chain (`.ident`/`?.ident`/`[key]` segments)
+ * starting the search at `pos`; stops at the first other token (`(`,
+ * `;`, operators, ...). Bounded like the other chain walks.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} pos
+ * @returns {number}
+ */
+function modifierChainEnd(original, masked, pos) {
+  let i = pos;
+  for (let guard = 0; guard < 32; guard += 1) {
+    const j = skipWhitespace(masked, i);
+    const ch = masked[j];
+    if (ch === "?" && masked[j + 1] === ".") {
+      const ident = readIdentifierAt(masked, skipWhitespace(masked, j + 2));
+      if (ident === undefined) return j;
+      i = ident.end;
+      continue;
+    }
+    if (ch === ".") {
+      const ident = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
+      if (ident === undefined) return j;
+      i = ident.end;
+      continue;
+    }
+    if (ch === "[") {
+      const br = bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
+      if (br === undefined) return j;
+      i = br.end;
+      continue;
+    }
+    return j;
+  }
+  return skipWhitespace(masked, i);
+}
+
+/**
+ * @param {string} specifier
+ * @returns {boolean}
+ */
+function isTestModuleSpecifier(specifier) {
+  return (
+    specifier.includes("bun:test") ||
+    specifier.includes("node:test") ||
+    specifier.includes("vitest") ||
+    specifier.includes("@jest/globals") ||
+    specifier === "jest"
+  );
+}
+
+/**
+ * Names in this file that denote a test/describe/it function (#666):
+ * the bare words, names imported (possibly renamed) from a test-runner
+ * module, and simple assignment aliases of those (`const t = test`).
+ * Namespace imports (`import * as bt from "bun:test"`) are tracked
+ * separately — `bt.test` is a test receiver, `bt.expect` is not.
+ * @param {string} original
+ * @param {string} masked
+ * @returns {{names: Set<string>, namespaces: Set<string>}}
+ */
+function collectTestishNames(original, masked) {
+  /** @type {Set<string>} */
+  const names = new Set(TEST_RECEIVER_WORDS);
+  /** @type {Set<string>} */
+  const namespaces = new Set();
+  // Import bindings from test-runner modules.
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("import", from);
+    if (at === -1) break;
+    from = at + "import".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "import".length])) continue;
+    let quoteAt = -1;
+    const limit = Math.min(masked.length, at + 1024);
+    for (let j = at + "import".length; j < limit; j += 1) {
+      const c = masked[j];
+      if (c === ";" || c === "(") break;
+      if (c === "'" || c === '"') {
+        quoteAt = j;
+        break;
+      }
+    }
+    if (quoteAt === -1) continue;
+    const lit = parseSimpleStringAt(original, masked, quoteAt);
+    if (lit === undefined || !isTestModuleSpecifier(lit.content)) continue;
+    const seg = masked.slice(at + "import".length, quoteAt);
+    const starAt = seg.indexOf("*");
+    if (starAt >= 0) {
+      const asWord = readIdentifierAt(seg, skipWhitespace(seg, starAt + 1));
+      if (asWord !== undefined && asWord.value === "as") {
+        const ns = readIdentifierAt(seg, skipWhitespace(seg, asWord.end));
+        if (ns !== undefined) namespaces.add(ns.value);
+      }
+    }
+    const braceOpen = seg.indexOf("{");
+    const braceClose = seg.lastIndexOf("}");
+    if (braceOpen >= 0 && braceClose > braceOpen) {
+      for (const entry of seg.slice(braceOpen + 1, braceClose).split(",")) {
+        /** @type {string[]} */
+        const words = [];
+        let k = 0;
+        while (k < entry.length) {
+          if (isIdStart(entry[k])) {
+            const id = readIdentifierAt(entry, k);
+            if (id !== undefined) {
+              words.push(id.value);
+              k = id.end;
+              continue;
+            }
+          }
+          k += 1;
+        }
+        let orig = words[0];
+        let local = words[0];
+        const asIdx = words.indexOf("as");
+        if (asIdx > 0) {
+          orig = words[asIdx - 1];
+          local = words[asIdx + 1];
+        } else if (orig === "type") {
+          orig = words[1];
+          local = words[1];
+        }
+        if (orig !== undefined && TEST_RECEIVER_WORDS.has(orig) && local !== undefined) names.add(local);
+      }
+    }
+    // Default import: first binding word before `{`/`*`.
+    const headEnd = braceOpen >= 0 ? braceOpen : starAt >= 0 ? starAt : seg.length;
+    const headFirst = readIdentifierAt(seg, skipWhitespace(seg, 0));
+    if (headFirst !== undefined && headFirst.value !== "type" && headFirst.end <= headEnd) {
+      names.add(headFirst.value);
+    }
+  }
+  // Simple assignment aliases: `lhs = <testish>` with a no-call chain.
+  /** @type {Array<[string, string, string | undefined]>} */
+  const edges = [];
+  let i = 0;
+  while (i < masked.length) {
+    if (!isIdStart(masked[i])) {
+      i += 1;
+      continue;
+    }
+    const wordStart = i;
+    const word = readIdentifierAt(masked, i);
+    if (word === undefined) {
+      i += 1;
+      continue;
+    }
+    i = word.end;
+    const prevAt = prevNonWhitespaceIndex(masked, wordStart);
+    if (prevAt >= 0 && masked[prevAt] === ".") continue;
+    const eq = skipWhitespace(masked, word.end);
+    if (masked[eq] !== "=" || masked[eq + 1] === "=" || masked[eq + 1] === ">") continue;
+    if (eq > 0 && "=<>!+-*/%&|^".includes(masked[eq - 1] ?? "")) continue;
+    const rhs = readIdentifierAt(masked, skipWhitespace(masked, eq + 1));
+    if (rhs === undefined) continue;
+    let p = rhs.end;
+    /** @type {string | null | undefined} */
+    let firstSeg;
+    let ok = true;
+    for (let guard = 0; guard < 32; guard += 1) {
+      const j = skipWhitespace(masked, p);
+      const ch = masked[j];
+      if (ch === "(") {
+        ok = false;
+        break;
+      }
+      if (ch === "?" && masked[j + 1] === ".") {
+        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 2));
+        if (id === undefined) {
+          ok = false;
+          break;
+        }
+        if (firstSeg === undefined) firstSeg = id.value;
+        p = id.end;
+        continue;
+      }
+      if (ch === ".") {
+        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
+        if (id === undefined) {
+          ok = false;
+          break;
+        }
+        if (firstSeg === undefined) firstSeg = id.value;
+        p = id.end;
+        continue;
+      }
+      if (ch === "[") {
+        const br = bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
+        if (br === undefined) {
+          ok = false;
+          break;
+        }
+        if (firstSeg === undefined) firstSeg = null;
+        p = br.end;
+        continue;
+      }
+      break;
+    }
+    if (ok) edges.push([word.value, rhs.value, firstSeg ?? undefined]);
+  }
+  let changed = true;
+  for (let pass = 0; changed && pass < 64; pass += 1) {
+    changed = false;
+    for (const [lhs, rhsRoot, firstSeg] of edges) {
+      if (names.has(lhs)) continue;
+      if (names.has(rhsRoot) || (namespaces.has(rhsRoot) && firstSeg !== undefined && TEST_RECEIVER_WORDS.has(firstSeg))) {
+        names.add(lhs);
+        changed = true;
+      }
+    }
+  }
+  return { names, namespaces };
+}
+
+/**
+ * Walk backwards from a `.`/`[` access at `accessPos` over its receiver
+ * chain; report the root start when the receiver is a test/describe/it
+ * name (or `ns.test`-style namespace access). Call-result receivers
+ * (`foo().only`) are unknown and never testish.
+ * @param {string} masked
+ * @param {number} accessPos
+ * @param {{names: Set<string>, namespaces: Set<string>}} testish
+ * @returns {{start: number} | undefined}
+ */
+function testishReceiverAt(masked, accessPos, testish) {
+  /** @type {Array<string | null>} */
+  const segments = [];
+  let pos = accessPos;
+  /** @type {string | undefined} */
+  let root;
+  let rootStart = -1;
+  for (let guard = 0; guard < 32; guard += 1) {
+    const at = prevNonWhitespaceIndex(masked, pos);
+    if (at < 0) return undefined;
+    const ch = masked[at];
+    if (ch === ".") {
+      pos = at;
+      continue;
+    }
+    if (ch === "?") {
+      pos = at;
+      continue;
+    }
+    if (ch === "]") {
+      const open = findMatchingBackward(masked, at, "[", "]");
+      if (open < 0) return undefined;
+      segments.unshift(null);
+      pos = open;
+      continue;
+    }
+    if (ch === ")") return undefined;
+    if (!isIdChar(ch) && ch !== "\\") return undefined;
+    const word = wordEndingAt(masked, at + 1);
+    if (word === undefined) return undefined;
+    const before = prevNonWhitespaceIndex(masked, word.start);
+    if (before >= 0 && masked[before] === ".") {
+      segments.unshift(word.value);
+      let cursor = before;
+      const q = prevNonWhitespaceIndex(masked, cursor);
+      if (q >= 0 && masked[q] === "?") cursor = q;
+      pos = cursor;
+      continue;
+    }
+    root = word.value;
+    rootStart = word.start;
+    break;
+  }
+  if (root === undefined) return undefined;
+  if (testish.names.has(root)) return { start: rootStart };
+  if (testish.namespaces.has(root)) {
+    const first = segments[0];
+    if (first !== undefined && first !== null && TEST_RECEIVER_WORDS.has(first)) return { start: rootStart };
+  }
+  return undefined;
+}
+
+/**
+ * A modifier access on a test receiver used as a value (bound, stored,
+ * passed, returned, called-via-chain — #666). `typeof` probes and
+ * comparisons (`test.only === undefined`) do not obtain the callable.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} accessPos index of the `.`/`[` opening the modifier
+ * @param {number} modifierEnd index just past the modifier word/key
+ * @param {{names: Set<string>, namespaces: Set<string>}} testish
+ * @returns {boolean}
+ */
+function isTestishModifierValue(original, masked, accessPos, modifierEnd, testish) {
+  const info = testishReceiverAt(masked, accessPos, testish);
+  if (info === undefined) return false;
+  const before = wordEndingAt(masked, info.start);
+  if (before !== undefined && before.value === "typeof") return false;
+  const end = modifierChainEnd(original, masked, modifierEnd);
+  if (masked.startsWith("===", end) || masked.startsWith("!==", end)) return false;
+  if (masked.startsWith("==", end) || masked.startsWith("!=", end)) return false;
+  const next = readIdentifierAt(masked, end);
+  if (next !== undefined && (next.value === "instanceof" || next.value === "in")) return false;
+  return true;
+}
+
+/**
+ * Skip one destructuring-pattern entry: from `i` to the top-level `,`
+ * (or pattern close), tracking nested `{}`/`[]`/`()`.
+ * @param {string} masked
+ * @param {number} i
+ * @param {number} close
+ * @returns {number}
+ */
+function skipPatternEntry(masked, i, close) {
+  let depth = 0;
+  let j = i;
+  while (j < close) {
+    const c = masked[j];
+    if (c === "{" || c === "[" || c === "(") depth += 1;
+    else if (c === "}" || c === "]" || c === ")") {
+      if (depth === 0) break;
+      depth -= 1;
+    } else if (c === "," && depth === 0) break;
+    j += 1;
+  }
+  return j;
+}
+
+/**
+ * Does a `{...}` pattern (between `open`/`close`) bind a modifier key
+ * (`only`, `skip: s`, `"only": o`, `["on" + "ly"]: o`, defaults) (#666)?
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} open
+ * @param {number} close
+ * @returns {boolean}
+ */
+function destructuredPatternHasModifier(original, masked, open, close) {
+  let i = open + 1;
+  while (i < close) {
+    i = skipWhitespace(masked, i);
+    if (i >= close) break;
+    const ch = masked[i];
+    if (ch === ",") {
+      i += 1;
+      continue;
+    }
+    if (ch === "." && masked[i + 1] === "." && masked[i + 2] === ".") {
+      i = skipPatternEntry(masked, i + 3, close);
+      continue;
+    }
+    /** @type {string | undefined} */
+    let key;
+    if (ch === "[") {
+      const br = bracketComputedString(original, masked, i) ?? bracketString(original, masked, i);
+      if (br === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = br.content;
+      i = br.end;
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      const lit = parseSimpleStringAt(original, masked, i);
+      if (lit === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = lit.content;
+      i = lit.end;
+      for (;;) {
+        const j = skipWhitespace(masked, i);
+        if (masked[j] !== "+") break;
+        const part = parseSimpleStringAt(original, masked, skipWhitespace(masked, j + 1));
+        if (part === undefined) break;
+        key += part.content;
+        i = part.end;
+      }
+    } else {
+      const id = readIdentifierAt(masked, i);
+      if (id === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = id.value;
+      i = id.end;
+    }
+    if (FOCUSED_OR_SKIPPED_WORDS.has(key)) return true;
+    i = skipPatternEntry(masked, i, close);
+  }
+  return false;
+}
+
+/**
+ * `const { only } = test` / `({ skip: s } = describe)` family (#666):
+ * a `{...}` pattern whose source (after `=`, optional TS annotation)
+ * is a test receiver with no intervening call, binding a modifier key.
+ * @param {string} original
+ * @param {string} masked
+ * @param {{names: Set<string>, namespaces: Set<string>}} testish
+ * @returns {boolean}
+ */
+function hasTestishDestructuredModifier(original, masked, testish) {
+  let from = 0;
+  for (;;) {
+    const open = masked.indexOf("{", from);
+    if (open === -1) return false;
+    from = open + 1;
+    const close = findMatching(masked, open, "{", "}");
+    if (close === -1) return false;
+    let i = skipWhitespace(masked, close + 1);
+    if (masked[i] === ":") {
+      let j = i + 1;
+      let depth = 0;
+      let found = -1;
+      while (j < masked.length && j - close < 4096) {
+        const c = masked[j];
+        if (c === "{" || c === "[" || c === "(" || c === "<") depth += 1;
+        else if (c === "}" || c === "]" || c === ")" || c === ">") {
+          if (depth === 0) break;
+          depth -= 1;
+        } else if (depth === 0 && c === "=") {
+          found = j;
+          break;
+        } else if (depth === 0 && (c === ";" || c === ",")) break;
+        j += 1;
+      }
+      if (found === -1) continue;
+      i = found;
+    }
+    if (masked[i] !== "=" || masked[i + 1] === "=" || masked[i + 1] === ">") continue;
+    const srcId = readIdentifierAt(masked, skipWhitespace(masked, i + 1));
+    if (srcId === undefined) continue;
+    let srcTestish = testish.names.has(srcId.value);
+    if (!srcTestish && testish.namespaces.has(srcId.value)) {
+      let j = skipWhitespace(masked, srcId.end);
+      if (masked[j] === "?" && masked[j + 1] === ".") j += 1;
+      if (masked[j] === ".") {
+        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
+        if (id !== undefined && TEST_RECEIVER_WORDS.has(id.value)) srcTestish = true;
+      }
+    }
+    if (!srcTestish) continue;
+    if (masked[modifierChainEnd(original, masked, srcId.end)] === "(") continue;
+    if (destructuredPatternHasModifier(original, masked, open, close)) return true;
+  }
+}
+
 /**
  * @param {string} original
  * @param {string} masked
  * @returns {boolean}
  */
 function hasFocusedOrSkippedInMasked(original, masked) {
+  const testish = collectTestishNames(original, masked);
+  // Destructured bindings from a test receiver (#666).
+  if (hasTestishDestructuredModifier(original, masked, testish)) return true;
   // Dotted forms: `.skip(...)`, `.skipIf(cond)(...)`, `.if(cond)(...)`,
   // `.only (`, `.skip\n(`, `.only.concurrent(`, whitespace/newline/comment
   // between the dot and the modifier (`test. skip`, `test.\nskip`,
   // `test./*c*/skip`, #507), and unicode-escaped identifiers
-  // (`.\u0073kip(...)`, #506).
+  // (`.\u0073kip(...)`, #506). #666: on a test receiver the modifier
+  // obtained as a value (`const o = test.only`) flags without a call.
   let from = 0;
   for (;;) {
     const at = masked.indexOf(".", from);
@@ -2204,28 +2763,32 @@ function hasFocusedOrSkippedInMasked(original, masked) {
     if (
       ident !== undefined &&
       FOCUSED_OR_SKIPPED_WORDS.has(ident.value) &&
-      isModifierCall(original, masked, ident.end)
+      ((isModifierCall(original, masked, ident.end)) ||
+        isTestishModifierValue(original, masked, at, ident.end, testish))
     ) {
       return true;
     }
   }
   // Bracketed forms: `test["only"](...)`, `test [ 'skip' ] (...)`,
-  // `test["skipIf"](...)`, escaped strings (`test["\u0073kip"]`, #506).
+  // `test["skipIf"](...)`, escaped strings (`test["\u0073kip"]`, #506),
+  // and string-concat keys (`test["sk" + "ip"]`, #666).
   from = 0;
   for (;;) {
     const at = masked.indexOf("[", from);
     if (at === -1) break;
     from = at + 1;
-    const br = bracketString(original, masked, at);
+    const br = bracketString(original, masked, at) ?? bracketComputedString(original, masked, at);
     if (br === undefined) continue;
     if (
       FOCUSED_OR_SKIPPED_WORDS.has(br.content) &&
-      isModifierCall(original, masked, br.end)
+      ((isModifierCall(original, masked, br.end)) ||
+        isTestishModifierValue(original, masked, at, br.end, testish))
     ) {
       return true;
     }
   }
-  // Bare forms: `xit (`, `xdescribe\n(`.
+  // Bare forms: `xit (`, `xdescribe\n(`, plus binding the bare skipped
+  // callable to a name (`const f = xit`, #666; plain `=` RHS only).
   for (const word of ["xdescribe", "xit"]) {
     from = 0;
     for (;;) {
@@ -2235,6 +2798,16 @@ function hasFocusedOrSkippedInMasked(original, masked) {
       if (isIdChar(masked[at - 1])) continue;
       if (!startsWithWord(masked, at, word)) continue;
       if (masked[skipWhitespace(masked, at + word.length)] === "(") return true;
+      const prevAt = prevNonWhitespaceIndex(masked, at);
+      if (
+        prevAt >= 0 &&
+        masked[prevAt] === "=" &&
+        masked[prevAt + 1] !== "=" &&
+        masked[prevAt + 1] !== ">" &&
+        (prevAt === 0 || !"=<>!".includes(masked[prevAt - 1] ?? ""))
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -2242,7 +2815,8 @@ function hasFocusedOrSkippedInMasked(original, masked) {
 
 /**
  * True when `text` focuses/skips a test in any recognised spelling
- * (including `.skipIf`/`.if`, chained and escaped forms — #506).
+ * (including `.skipIf`/`.if`, chained and escaped forms — #506, and
+ * modifiers bound/destructured from a test receiver — #666).
  * @param {string} text
  * @returns {boolean}
  */
