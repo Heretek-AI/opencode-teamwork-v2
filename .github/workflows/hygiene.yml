@@ -21,3 +21,4 @@ jobs:
     uses: Heretek-AI/.github/.github/workflows/hygiene.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
     with:
       audit_workflows: true
+      check_typos: true

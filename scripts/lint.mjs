@@ -3,15 +3,16 @@
  * Zero-dependency lint for the greenfield tree (M2):
  *  1. no imports/refs into legacy_quarantine/ from src/ or tests/
  *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe,
- *     incl. spaced, bracketed, chained and unicode/hex-escaped call forms;
- *     #506) in src/ or tests/
+ *     incl. spaces/newlines/comments after the dot, bracketed, chained
+ *     and unicode/hex-escaped call forms; #506/#507) in src/ or tests/
  *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
  *     promise `.catch(...)` handler, that after stripping comments holds
  *     no effectful statement (empty, `;`-only, comment-only, or made only
  *     of noop statements such as `void 0;` / a bare literal or identifier).
- *  4. no explicit `any` type or `@ts-ignore`/`@ts-nocheck` directive in
- *     src/ (#281 no-suppression gate): `any` is judged on masked code in
- *     type positions only, directives only in comment position.
+ *  4. no explicit `any` type or `@ts-ignore`/`@ts-nocheck`/
+ *     `@ts-expect-error` directive in src/ (#281 no-suppression gate):
+ *     `any` is judged on masked code in type positions only, directives
+ *     only in comment position.
  *
  * Scanner heuristic (best-effort, zero-dependency, linear-time):
  *  - `maskNonCode` blanks comments, string/template contents and regex
@@ -43,7 +44,9 @@
  *    name to a noop handler (#280: function declaration, const/let/var
  *    initialiser, or alias of one); imported, unknown and member
  *    handlers cannot be resolved locally and are not judged.
- *  - .skip/.skipIf/.only/.if are recognised after `.` or `[...]` as
+ *  - .skip/.skipIf/.only/.if are recognised after `.` (whitespace,
+ *    newlines and comments between the dot and the modifier word are
+ *    skipped — comments are masked to whitespace, #507) or `[...]` as
  *    modifier words (bracket contents are read back from the original
  *    text at the masked offsets — JS string escapes `\uXXXX`/`\u{...}`/
  *    `\xXX` and escaped identifiers such as `.\u0073kip` are decoded,
@@ -1137,14 +1140,16 @@ function isModifierCall(original, masked, pos) {
  */
 function hasFocusedOrSkippedInMasked(original, masked) {
   // Dotted forms: `.skip(...)`, `.skipIf(cond)(...)`, `.if(cond)(...)`,
-  // `.only (`, `.skip\n(`, `.only.concurrent(`, and unicode-escaped
-  // identifiers (`.\u0073kip(...)`, #506).
+  // `.only (`, `.skip\n(`, `.only.concurrent(`, whitespace/newline/comment
+  // between the dot and the modifier (`test. skip`, `test.\nskip`,
+  // `test./*c*/skip`, #507), and unicode-escaped identifiers
+  // (`.\u0073kip(...)`, #506).
   let from = 0;
   for (;;) {
     const at = masked.indexOf(".", from);
     if (at === -1) break;
     from = at + 1;
-    const ident = readIdentifierAt(masked, at + 1);
+    const ident = readIdentifierAt(masked, skipWhitespace(masked, at + 1));
     if (
       ident !== undefined &&
       FOCUSED_OR_SKIPPED_WORDS.has(ident.value) &&
@@ -1198,7 +1203,8 @@ export function hasFocusedOrSkippedTest(text) {
  * Explicit `any` in a type position in masked text (#281): a standalone
  * `any` word whose previous non-whitespace token is a type introducer
  * (`:`, `<`, `,`, `(`, `|`, `&`, `[`, `=`, `?`) or one of the keywords
- * `as`/`extends`/`satisfies`/`is`. Member access (`x.any`), calls
+ * `as`/`extends`/`satisfies`/`is`/`readonly`/`keyof` (#508). Member access
+ * (`x.any`), calls
  * (`any(...)`), declaration names (`const any`), property names
  * (`{ any: ... }`) and identifiers merely containing `any` are not
  * flagged. Comments/strings/regexes are already masked out, so prose
@@ -1220,7 +1226,16 @@ function hasExplicitAnyInMasked(masked) {
     let wStart = p + 1;
     while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
     const prevWord = masked.slice(wStart, p + 1);
-    if (prevWord === "as" || prevWord === "extends" || prevWord === "satisfies" || prevWord === "is") return true;
+    if (
+      prevWord === "as" ||
+      prevWord === "extends" ||
+      prevWord === "satisfies" ||
+      prevWord === "is" ||
+      prevWord === "readonly" ||
+      prevWord === "keyof"
+    ) {
+      return true;
+    }
     if (prevCh === "(") {
       // Call argument `f(any)` vs grouping/tuple `(any)`: a call's paren
       // follows an operand (identifier, `)`, `]`); anything else groups.
@@ -1237,16 +1252,17 @@ function hasExplicitAnyInMasked(masked) {
 }
 
 /**
- * `@ts-ignore`/`@ts-nocheck` directive in comment position (#281): the
- * occurrence must sit in masked-out (non-code) text and its line prefix
- * must end at a comment opener (`//`, `/*`, or a docblock `*`), so the
- * same spelling inside a string literal is not flagged.
+ * `@ts-ignore`/`@ts-nocheck`/`@ts-expect-error` directive in comment
+ * position (#281/#509): the occurrence must sit in masked-out (non-code)
+ * text and its line prefix must end at a comment opener (`//`, `/*`, or a
+ * docblock `*`), so the same spelling inside a string literal is not
+ * flagged.
  * @param {string} original
  * @param {string} masked
  * @returns {boolean}
  */
 function hasTsIgnoreInText(original, masked) {
-  for (const needle of ["@ts-ignore", "@ts-nocheck"]) {
+  for (const needle of ["@ts-ignore", "@ts-nocheck", "@ts-expect-error"]) {
     let from = 0;
     for (;;) {
       const at = original.indexOf(needle, from);
@@ -1273,7 +1289,8 @@ function hasExplicitAnyOrTsIgnoreInMasked(original, masked) {
 
 /**
  * True when `text` uses an explicit `any` type or a
- * `@ts-ignore`/`@ts-nocheck` directive (#281; gated in src/ only).
+ * `@ts-ignore`/`@ts-nocheck`/`@ts-expect-error` directive (#281/#509;
+ * gated in src/ only).
  * @param {string} text
  * @returns {boolean}
  */
@@ -1294,7 +1311,7 @@ function check(path) {
   const masked = maskNonCode(text);
   if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
-  if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck (no-suppression gate, #281)`);
+  if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck/@ts-expect-error (no-suppression gate, #281)`);
 }
 
 /**
@@ -1511,7 +1528,7 @@ function runMain() {
     for (const v of violations) console.error(v);
     process.exit(1);
   }
-  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/, no explicit any/@ts-ignore in src/, no machine-local paths in shipped files)");
+  console.log("lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/, no explicit any/@ts-ignore/@ts-nocheck/@ts-expect-error in src/, no machine-local paths in shipped files)");
 }
 
 function isMainModule() {
