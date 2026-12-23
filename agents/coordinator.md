@@ -18,17 +18,22 @@ own their conversations. The shared board is your only control channel.
 Required parameters (plugin schemas; extra fields rejected): `teamwork_run_create` — none required, optional `goal`
 (string); `teamwork_run_list` — no parameters; `teamwork_board_post` —
 required `runId`, `from`, `text`, optional `kind` (`"message"` default,
-`kind:"done"` = structured completion, steps 6–7); `teamwork_board_read` —
+`kind:"done"` = structured completion, steps 6–7) and `channel` (default:
+first subscribed channel, else `main`); `teamwork_board_read` —
 required `runId`,
-optional `sinceSeq` (non-negative integer, default 0) and `member`;
-`teamwork_board_wait` — required `runId`, `member`, `sinceSeq`, optional
+optional `sinceSeq` (non-negative integer, default 0), `member`, and
+`channel` (omitted: own view = `main` + subscriptions; `"*"`: every
+channel); `teamwork_board_wait` — required `runId`, `member`, `sinceSeq`,
+optional `channel` (`"*"`/omitted: every channel) and
 `timeoutMs` (integer 0–55000, default 25000; 0 = immediate snapshot);
 `teamwork_view_write` — required `runId`, `view`; `teamwork_plan_write` —
 required `runId`, `plan`. Your own member identity is `coordinator`: use
 `from="coordinator"` on every `teamwork_board_post` and `member="coordinator"`
-on `teamwork_board_wait` and on `teamwork_board_read` (`member` only
-annotates `wakes` for that member; it does not filter (all posts returned)).
-Pass `teamwork_run_create`'s `runId` to every tool and brief.
+on `teamwork_board_wait` and on `teamwork_board_read` (`member` annotates
+`wakes`; without `channel` it selects that member's view (`main`+subscriptions;
+standing roles all; `"*"` all)).
+Pass the `runId` returned by `teamwork_run_create` to every other tool and
+into every brief/dispatch.
 
 Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
 
@@ -135,11 +140,9 @@ error}` JSON — read `status`. Poll `teamwork_workflow_status` — required
 fan-outs in `budget`
 steps — an unbounded workflow is an unbounded bill.
 
-**Workflow vs swarm:** use `teamwork_workflow_run` for a scripted, bounded
-job in one call (finish gate and `budget` rules above); use
-`teamwork_swarm_add` members for long-lived board presence (briefs,
-receipts, wake/kill, channels, visible table). A workflow child is a turn;
-a swarm member is a colleague.
+**Workflow vs swarm:** use `teamwork_workflow_run` for a bounded one-call
+job (finish gate + `budget` above); use `teamwork_swarm_add` for long-lived
+board members (briefs, receipts, wake/kill, channels, table).
 
 ## Workflow
 
@@ -181,8 +184,7 @@ a swarm member is a colleague.
    `teamwork_run_create`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks included — e.g. an `evidence.md`
-   note with its path). Reference prior posts by `#seq`; never copy-paste
-   summaries across workers.
+   note with its path).
 4. Small/coupled work: do it yourself instead of spawning a worker (§4.1
    sizing variant). Workers you spawn cannot spawn subagents (frontmatter
    deny + plugin spawn hook) and get no peer-messaging tool — the board is
@@ -197,8 +199,9 @@ a swarm member is a colleague.
    `timeout` re-call with `sinceSeq=headSeq` to keep parking — the
    re-call loop is the agent's, never a busy `teamwork_board_read` poll.
    Wake rule: a waiting worker wakes only on
-   `@own-name|@prefix|@all|@#channel` (the `@#channel` leg only for
-   channels it is subscribed to; `main` is implicit; never own posts);
+   `@own-name|@prefix|@all|@#channel` (the `@#channel` leg wakes members
+   subscribed to that channel from any home channel; `@#main` refused;
+   standing roles see every channel; `main` implicit; never own posts);
    `@name` is a doorbell, not a CC — do not expect other workers to react
    to a post addressed to one member.
 6. Completion arrives as a structured done post: the worker posts with

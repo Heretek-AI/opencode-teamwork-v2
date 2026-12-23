@@ -24,8 +24,12 @@ with exploit details.
   (files-only). Exact standing roles are bound to their own member
   name — coordinator exact-only, verifier/monitor also as a
   `<role>-<digits>` fan-out shard — and a standing-role author name in
-  `from` may only be used by that exact role (or a same-role
-  verifier/monitor shard, #373). Other named identities (`worker`,
+  `from` (exact or `<role>-<digits>` shard, after stripping ALL leading
+  `@` prefixes) may only be used by a same-role caller: exact coordinator
+  for coordinator, a same-role verifier/monitor role or shard for
+  verifier/monitor, and narrator/narrator-N authors are always refused
+  (#373/#609/#605; worker/general refused even on unbound records).
+  Other named identities (`worker`,
   member names/shards) post under a declared member name. Authorship
   hygiene, not authentication (`board.jsonl` is FS-writable by the
   same UID). The `permission.evaluate` hook

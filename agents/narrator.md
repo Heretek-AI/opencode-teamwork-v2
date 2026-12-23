@@ -52,9 +52,10 @@ only write). `teamwork_board_wait` is denied for narrator (#384 one-shot
 lifecycle below).
 
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0) and `member` (`member` only annotates `wakes` for that member; it does not
-filter (all posts returned) — omit it, or pass your member name
-`narrator`); `teamwork_view_write` — required `runId`, `view`. Your `runId`
+(non-negative integer, default 0) and `member` (`member` annotates `wakes`;
+without `channel` it selects that member's view (`main`+subscriptions; standing
+roles all; `"*"` all) — omit it, or pass your member name `narrator`);
+`teamwork_view_write` — required `runId`, `view`. Your `runId`
 comes from the coordinator's dispatch (`teamwork_run_create` return) — you
 do not create the run, never post, and have no `from`.
 
