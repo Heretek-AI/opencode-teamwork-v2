@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -311,18 +311,64 @@ describe("shipped dist entries load standalone (#394)", () => {
     expect(status.stdout).toContain(runId);
   }, 60_000);
 
-  // #418: pin the PACKED artifact laurels — the tarball must carry the bin
-  // entry with its bun shebang, and the unpacked bin must EXECUTE. npm pack
-  // runs prepack (scripts/build.mjs) so the tarball is the real shipped
-  // shape. Known build-side gap (reported, misc-core owns the fix): the
-  // build emits dist/cli/index.js mode 644 with no chmod step, so the
-  // tarball stores it 644 and a bare unpacked direct exec fails EACCES —
-  // the consumer path works because npm bin-linking chmods the target on
-  // install (verified: consumer install lands 755 and `.bin` runs 0.1.0).
-  // This test mirrors that install step (chmod 755) before direct exec; it
-  // pins packed content + shebang + executability-through-shebang, and
-  // stays green wherever the build-side mode is fixed.
-  test("packed tarball carries bin with shebang; unpacked bin executes --version (#418)", () => {
+  // #646: the #401 exit-code contract (usage 2, runtime 1, monitor stall 3,
+  // success 0) must hold for the SHIPPED dist CLI, not only the src entry:
+  // stripping the top-level `process.exit(await main())` glue from the
+  // bundled dist output otherwise kept the whole suite green while shell
+  // exit codes became 0. Run the copied-alone dist artifact.
+  test("dist/cli/index.js copied alone preserves OS exit codes: success 0, usage 2, runtime 1, stall 3 (#646)", () => {
+    const projectDir = join(scratch, "exit-project");
+    const xdg = join(scratch, "exit-xdg");
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(xdg, { recursive: true });
+    const env = { XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+
+    const version = runCaptured(["bun", aloneCli, "--version"], { cwd: projectDir, env });
+    expect(version.status, `dist CLI --version expected exit 0; stdout=${version.stdout} stderr=${version.stderr}`).toBe(0);
+    expect(version.stdout.trim()).toBe("0.1.0");
+
+    const usage = runCaptured(["bun", aloneCli, "bogus-a5-cmd"], { cwd: projectDir, env });
+    expect(
+      usage.status,
+      `dist CLI usage error expected exit 2; stdout=${usage.stdout} stderr=${usage.stderr}`,
+    ).toBe(2);
+    expect(usage.stderr).toContain("Usage:");
+
+    const runtime = runCaptured(["bun", aloneCli, "board", "no-such-run"], { cwd: projectDir, env });
+    expect(
+      runtime.status,
+      `dist CLI runtime error expected exit 1; stdout=${runtime.stdout} stderr=${runtime.stderr}`,
+    ).toBe(1);
+    expect(runtime.stderr).toStartWith("ERROR:");
+
+    const created = runCaptured(["bun", aloneCli, "run", "create", "dist exit stall"], {
+      cwd: projectDir,
+      env,
+    });
+    expect(
+      created.status,
+      `dist CLI run create expected exit 0; stdout=${created.stdout} stderr=${created.stderr}`,
+    ).toBe(0);
+    const runIdLine = created.stdout.split("\n").find((line) => line.startsWith("runId: "));
+    if (!runIdLine) {
+      throw new Error(`dist CLI run create printed no runId line: stdout=${created.stdout} stderr=${created.stderr}`);
+    }
+    const runId = runIdLine.slice("runId: ".length).trim();
+
+    const stall = runCaptured(["bun", aloneCli, "monitor", runId], { cwd: projectDir, env });
+    expect(
+      stall.status,
+      `dist CLI monitor stall expected exit 3; stdout=${stall.stdout} stderr=${stall.stderr}`,
+    ).toBe(3);
+    expect(stall.stdout).toContain("stall: idle waitingOn=coordinator");
+  }, 120_000);
+
+  // #418/#645: pin the PACKED artifact laurels — the tarball must carry the
+  // bin entry with its bun shebang in mode 0755 (scripts/build.mjs sets
+  // 0755), and the unpacked bin must DIRECTLY EXECUTE as shipped. Assert the
+  // unpacked mode and execute without a test-side chmod repair so a
+  // 0644-tarball regression fails here EACCES/in-mode instead of passing.
+  test("packed tarball carries bin with shebang in 0755 mode; unpacked bin directly executes --version (#418/#645)", () => {
     const packDir = join(scratch, "pack");
     const unpackDir = join(scratch, "unpacked");
     mkdirSync(packDir, { recursive: true });
@@ -339,14 +385,16 @@ describe("shipped dist entries load standalone (#394)", () => {
     expectRunOk(unpack, "unpack packed tarball");
     const unpackedBin = join(unpackDir, "package", "dist", "cli", "index.js");
     expect(existsSync(unpackedBin)).toBe(true);
+    // #645: assert the tarball's unpacked mode BEFORE any execution and
+    // execute directly without a chmod repair. scripts/build.mjs emits 0755.
+    const unpackedMode = statSync(unpackedBin).mode & 0o777;
+    expect(unpackedMode, `packed tarball bin mode expected 0755, got ${unpackedMode.toString(8)}`).toBe(0o755);
     const firstLine = readFileSync(unpackedBin, "utf8").split("\n")[0];
     expect(firstLine).toBe("#!/usr/bin/env bun");
     const viaBun = runCaptured(["bun", unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
     expectRunOk(viaBun, "unpacked bin via bun --version");
     expect(viaBun.stdout.trim()).toBe("0.1.0");
-    // npm bin-link equivalent (chmod on install), then DIRECT exec through
-    // the shebang — the kernel/env path a `.bin` symlink relies on.
-    chmodSync(unpackedBin, 0o755);
+    // DIRECT exec of the unpacked artifact through its shebang (no chmod).
     const direct = runCaptured([unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
     expectRunOk(direct, "unpacked bin direct exec --version");
     expect(direct.stdout.trim()).toBe("0.1.0");

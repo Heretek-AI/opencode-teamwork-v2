@@ -31,6 +31,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  assertContainedRunDir,
   assertInside,
   assertModelAvailable,
   GIT_ENV_ALLOWLIST,
@@ -642,6 +643,45 @@ describe("containment and symlinks", () => {
     expectCode(() => assertInside("/store/root", "/store/root/../escape", "runDir"), "containment");
   });
 
+  // #639 residual layer: a regular file at the exact expected store run-dir
+  // path passes every earlier containment check (canonical path compare,
+  // symlink walks) and must be refused by assertContainedRunDir's final
+  // real-directory check. Deleting assertRunDirIsRealDirectory turns this red.
+  test("#639 layer: assertContainedRunDir refuses a regular file at the expected run-dir path", () => {
+    const { xdg, project } = makeTemp();
+    const fileRunDir = join(xdg, "opencode", "teamwork", projectKeyForProjectDir(project), "run-file");
+    mkdirSync(dirname(fileRunDir), { recursive: true });
+    writeFileSync(fileRunDir, "not a directory");
+    expectCode(() => assertContainedRunDir(fileRunDir, { dataDir: xdg }), "containment");
+    // Control: a real run directory at the same store shape passes.
+    const run = createRun(project, { dataDir: xdg, runId: "run-real" });
+    expect(assertContainedRunDir(run.runDir, { dataDir: xdg })).toBe(run.runDir);
+  });
+
+  // #639 residual layer: writeTextAtomic's assertFileSafe pre-check must
+  // refuse a symlinked plan.json even when no expectedPlan CAS pre-read
+  // touches plan.json first. Deleting assertFileSafe turns this red.
+  test("#639 layer: writePlan refuses a symlinked plan.json via writeTextAtomic assertFileSafe", () => {
+    const { root, xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planPath = join(run.runDir, "plan.json");
+    const outside = join(root, "outside-plan-target.json");
+    writeFileSync(outside, "OUTSIDE-UNCHANGED");
+    symlinkSync(outside, planPath);
+    expectCode(() => writePlan(run.runDir, validPlan(), { dataDir: xdg }), "symlink");
+    expect(readFileSync(outside, "utf8")).toBe("OUTSIDE-UNCHANGED");
+    expect(lstatSync(planPath).isSymbolicLink()).toBe(true);
+  });
+
+  test("#639 layer: writePlan refuses a directory at plan.json via writeTextAtomic assertFileSafe", () => {
+    const { xdg, project } = makeTemp();
+    const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    const planPath = join(run.runDir, "plan.json");
+    mkdirSync(planPath);
+    expectCode(() => writePlan(run.runDir, validPlan(), { dataDir: xdg }), "invalid_input");
+    expect(lstatSync(planPath).isDirectory()).toBe(true);
+  });
+
   test("symlinked run entries are refused and skipped, never followed", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
@@ -1221,6 +1261,10 @@ describe("plan validation (§8)", () => {
     ["thread missing tasks", (p) => delete items(p["threads"])[0]!["tasks"]],
     ["thread empty title", (p) => (items(p["threads"])[0]!["title"] = "")],
     ["thread empty tasks array", (p) => (items(p["threads"])[0]!["tasks"] = [])],
+    ["thread missing goal", (p) => delete items(p["threads"])[0]!["goal"]],
+    ["thread empty goal", (p) => (items(p["threads"])[0]!["goal"] = "")],
+    ["thread whitespace goal", (p) => (items(p["threads"])[0]!["goal"] = "   ")],
+    ["thread non-string goal", (p) => (items(p["threads"])[0]!["goal"] = 42)],
   ];
 
   for (const [name, mutate] of invalidPlans) {
@@ -2302,15 +2346,38 @@ describe("power-loss durability: fsync on atomic writes and board appends (#304)
   // (tmp+rename, no torn files) is pinned by the rest of the suite.
   test("core write paths fsync the tmp file before rename, the directory after rename, and board appends before close", () => {
     const source = readFileSync(join(import.meta.dir, "../../src/core/index.ts"), "utf8");
-    expect(source.match(/fsyncSync\(/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    expect(source.match(/fsyncSync\(/g)?.length ?? 0).toBeGreaterThanOrEqual(6);
     expect(source).toContain("fsyncDirectorySync");
-    // The directory sync must run after the rename in writeTextAtomic.
+    // writeTextAtomic: the tmp data fsync must follow writeAllSync and
+    // precede the rename that publishes the file; the directory sync must
+    // follow that rename.
     const atomicStart = source.indexOf("function writeTextAtomic");
-    const renameAt = source.indexOf("renameSync(tmpPath, filePath)", atomicStart);
-    const dirSyncAt = source.indexOf("fsyncDirectorySync(dirname(filePath))", atomicStart);
     expect(atomicStart).toBeGreaterThan(-1);
-    expect(renameAt).toBeGreaterThan(-1);
+    const atomicEnd = source.indexOf("\nfunction writeJsonAtomic", atomicStart);
+    expect(atomicEnd).toBeGreaterThan(atomicStart);
+    const atomicBody = source.slice(atomicStart, atomicEnd);
+    const tmpWriteAt = atomicBody.indexOf("writeAllSync(tmpFd");
+    const tmpFsyncAt = atomicBody.indexOf("fsyncSync(tmpFd)");
+    const renameAt = atomicBody.indexOf("renameSync(tmpPath, filePath)");
+    const dirSyncAt = atomicBody.indexOf("fsyncDirectorySync(dirname(filePath))");
+    expect(tmpWriteAt).toBeGreaterThan(-1);
+    expect(tmpFsyncAt).toBeGreaterThan(tmpWriteAt);
+    expect(renameAt).toBeGreaterThan(tmpFsyncAt);
     expect(dirSyncAt).toBeGreaterThan(renameAt);
+    // #304/#640: tie durability to the board-append site itself, not just a
+    // global fsync count — the append's fsync must follow its writeAllSync
+    // and precede the finally close that releases the board lock.
+    const appendStart = source.indexOf("function appendMessageToBoard");
+    expect(appendStart).toBeGreaterThan(-1);
+    const appendEnd = source.indexOf("\ninterface BoardAppendSnapshot", appendStart);
+    expect(appendEnd).toBeGreaterThan(appendStart);
+    const appendBody = source.slice(appendStart, appendEnd);
+    const appendWriteAt = appendBody.indexOf("writeAllSync(fd");
+    const appendFsyncAt = appendBody.indexOf("fsyncSync(fd)");
+    const appendCloseAt = appendBody.indexOf("closeSyncGuarded(fd)");
+    expect(appendWriteAt).toBeGreaterThan(-1);
+    expect(appendFsyncAt).toBeGreaterThan(appendWriteAt);
+    expect(appendCloseAt).toBeGreaterThan(appendFsyncAt);
   });
 });
 
@@ -2947,23 +3014,16 @@ describe("owner-only file modes (#174)", () => {
     const run = createRun(project, { dataDir: xdg, runId: "run-canary" });
     const canary = "CANARY-SECRET-98765";
     writeFileSync(join(run.runDir, "board.jsonl"), `{"seq":1,"from":"x","text":"${canary}" broken\n`);
-    let boardMessage = "";
-    try {
-      readBoard(run.runDir, 0, { dataDir: xdg });
-    } catch (error) {
-      boardMessage = (error as RunError).message;
-      expect(boardMessage).toContain("invalid JSON on board line 1");
-    }
-    expect(boardMessage).not.toContain(canary);
+    // #641: assert the refusal BEFORE/outside any catch guard so a fail-open
+    // readBoard returning [] fails this test instead of skipping the oracle.
+    const boardError = catchRunError(() => readBoard(run.runDir, 0, { dataDir: xdg }));
+    expect(boardError.code).toBe("invalid_board_message");
+    expect(boardError.message).toContain("invalid JSON on board line 1");
+    expect(boardError.message).not.toContain(canary);
     writeFileSync(join(run.runDir, "run.json"), `{"runId":"run-canary","projectDir":"${canary}`);
-    let runMessage = "";
-    try {
-      loadRun(run.runDir, { dataDir: xdg });
-    } catch (error) {
-      runMessage = (error as RunError).message;
-    }
-    expect(runMessage).toContain("invalid JSON");
-    expect(runMessage).not.toContain(canary);
+    const runError = catchRunError(() => loadRun(run.runDir, { dataDir: xdg }));
+    expect(runError.message).toContain("invalid JSON");
+    expect(runError.message).not.toContain(canary);
   });
 });
 
