@@ -239,3 +239,62 @@ All 210 Wave-2 verified findings remediated in severity order (P0: 0 open; P1: 1
 Cross-squad seam decisions recorded at merge (both contracts preserved unless noted): board-post identity gate combines #373 inverse forgery denial with #375/#361 verifier/monitor shard allowance; `markDenied` surface split (#286) is signature 5-arg with `tool.execute.before` loud-unverified (host discards effect/denied, §9 B1); `swarm_add` `quotaRemaining` is one field with dual documented semantics (#337 caller-reported gate input + #383 operator-declared stored total — conflated by design at merge, see schema description); narrator lifecycle is one-shot/no-park (#384 wins over #321's narrator-park leg; #321 ships `mentionsOnly:false` any-post park for members/dormant monitor); doctor probe resolution defers to core trusted-dir discipline (#342/#347 supersede #387 absolute-only walk; `resolveTrustedExecutable(name, pathEnv)` param seam); createRun publish order combines #308 owner-marker reaping with #446 publish-last (marker → board/members init → survey → atomic `run.json` → drop marker); monitor dormant wording corrected to post-#370 truth (no synthesized coordinator; #453 premise updated at merge).
 
 Follow-up candidates flagged by squads, deliberately NOT shipped here: tolerant agy `members.json` importer (#460 modeling only); `repairBoard`/`repairMembers`/`repairRun` CLI verb (core-API only, #306/#307 precedent); plan-size analog of #423 (validatePlan compact vs writePlan pretty disagreement class, #153 pins compact semantics); view list-item interiors remain open (#421 residual, no §8 enumeration); CI flat-import smoke for shipped dist (unit/e2e coverage exists, #285 residual).
+
+## #515 — agy pin superseded: d44ab3fb… → a62a01d4… (2026-12-23)
+
+Read-only re-hash + static byte-searches (no `agy` execution, no `agy` model turn; trace evidence read from the main checkout's `.audit-traces/team-10/`):
+
+```text
+$ (cd ~/.local/bin && sha256sum agy agy.1797953600316158471.old && stat -c '%s %y %n' agy agy.1797953600316158471.old)
+a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb  agy
+93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57  agy.1797953600316158471.old
+375415784 2026-12-23 02:43:12.097648237 -0500 agy
+369959912 2026-12-19 15:46:45.103216522 -0500 agy.1797953600316158471.old
+$ readelf -n ~/.local/bin/agy | grep -i 'Build ID'
+  Build ID: 6499625b34a19c1f0b7415431ed20842
+$ readelf -n ~/.local/bin/agy.1797953600316158471.old | grep -i 'Build ID'
+  Build ID: c9ca673d44b101b86d710ad15df4d5da
+```
+
+- Matches #515 verbatim. Live binary `a62a01d4…` is 375415784 B (mtime `2026-12-23 02:43:12.097648237 -0500`), BuildID `6499625b34a19c1f0b7415431ed20842`. Size deltas: **+446464 B** vs predecessor `d44ab3fb…` (374969320 B, `2026-12-22 10:33:23 -0500`, BuildID `92d7ed5faebbd7b7125ba013555e3948` per the dated #457/#479 record — that binary and its `.old` backup are absent from disk, not re-hashed here) and **+5455872 B** vs original `93a2c733…` (369959912 B). The preserved `.old` (`agy.1797953600316158471.old`, 369959912 B, mtime `2026-12-19 15:46:45.103216522 -0500`, BuildID `c9ca673d44b101b86d710ad15df4d5da`) still hashes exactly to the original M1 pin; only `agy` and that `.old` remain in `~/.local/bin/`.
+- **Version 1.6.3 evidence (not a version-string-only claim):** team-10 trace bundle `20261223T075623Z-3526260` — `command.json` `agy_sha256=a62a01d4…`, `exit_code=0`, `model_lock={"decision":"accept","locked_model":"gemini-helium-medium","mode":"meta-no-model"}`, `sha256sum -c MANIFEST.sha256` all OK, `stdout.log` = `1.6.3`; static byte-search `b'1.6.3\n'` ×1 @ `0x12a4811f`. Models bundle `20261223T075649Z-3541018` — same sha/exit/model_lock, MANIFEST OK, 23 lines, line 10 `gemini-helium-medium\tGemini Helium (Medium)`. Embedded changelog still lags one release: top `## 1.6.2` @ `0x9da061c`, `## 1.6.1` @ `0x9da3adc`.
+- **Recount table (d44 `d44ab3fb…` → current a62 `a62a01d4…`; all current values re-verified by python mmap byte-search, 2026-12-23):**
+
+| string / count | d44ab3fb… (old) | a62a01d4… (new, 2026-12-23) |
+|---|---|---|
+| `--model %s conflicts with --effort=%s` | ×1 @`0x932a139` | ×1 @`0x9364a55` |
+| `--settings must be a JSON object of settings.json keys` | ×1 @`0x93c61d2` | ×1 @`0x9400db0` |
+| `--remote-agent does not support --print yet` | ×1 @`0x9361b47` | ×1 @`0x939c5a2` |
+| `--remote-agent does not support --disable-memory` | not recorded | ×1 @`0x93c2b59` |
+| `--print and --prompt-interactive are mutually exclusive` | ×1 @`0x93b621b` | ×1 @`0x93f0df9` |
+| `--input-format %s requires --output-format %s` | ×2 @`0x9374ea7` | ×2 @`0x93af986` |
+| `## 1.5.0` | ×1 @`0x9d33abf` | ×1 @`0x9dd60d6` |
+| `## 1.6.1` | ×1 @`0x9d014c8` in GT (NOTES #457 entry records `0x9d014c5`) | ×1 @`0x9da3adc` |
+| `## 1.6.2` (new top) | — | ×1 @`0x9da061c` |
+| `b'1.6.3\n'` | — | ×1 @`0x12a4811f` |
+| `gemini-helium-low` | ×1 @`0x91f2ef7` | ×1 @`0x922d5cc` |
+| `gemini-helium-medium` | ×1 @`0x923116c` | ×1 @`0x926b840` |
+| `gemini-helium-high` | ×1 @`0x9208229` | ×1 @`0x924290f` |
+| `gemini-helium-xhigh` | ×1 @`0x921cfe8` | ×1 @`0x92576bc` |
+| `UserPromptSubmit` | ×18 first @`0x4413136` | ×18 first @`0x441a3be` |
+| `Agent Plugins 1.1.0` | ×4 | ×4 first @`0x9473414` |
+| `BeforeTool` / `BeforeAgent` | ×0 / ×0 | ×0 / ×0 |
+| `FeatureFlag` | ×43 | ×43 |
+| `TryAcquire` / `Gate.TryAcquire` | ×9 / ×0 | ×9 / ×0 |
+| `AGY_CLI_DISABLE_AUTO_UPDATE` | ×1 @`0x92b38cf` | ×2 @`0x92ee030` |
+| `AGY_CLI_SWARM_BEE` | ×1 @`0x91f6fe9` | ×1 @`0x92316cf` |
+| `JETSKI_SWARM_BACKEND` | ×1 @`0x92371ac` | ×1 @`0x9271880` |
+| `JETSKI_SWARM_NODE_LABEL` | not recorded | ×1 @`0x92b3212` |
+| `AGY_ENABLE_SHARED_SERVER` | ×1 @`0x9283bdc` | ×1 @`0x92be2dc` |
+| `AGY_LLM_GATEWAY_MODELS` | @`0x925ddf9` | ×2 first @`0x92984e2` |
+| `AGY_LLM_GATEWAY_TIER_*` | not recorded | ×3 first @`0x92bf3a4` |
+| `AGY_CLI_VERSION_OVERRIDE` | not recorded | ×1 @`0x92be2c4` |
+| `ANTIGRAVITY_LS_ADDRESS` | ×26 @`0x925e497` | ×26 first @`0x9298b80` |
+| `AGY_MODEL` | ×0 | ×0 |
+| distinct `enable-*` substrings | 282 | 282 (verified incl. `enable-native-swarm`, raw ×5) |
+| binary-only extras (`gemini-4-argon-{low,medium,high}`, `claude-opus-5-5-max`, `claude-sonnet-5-5-max`, `gemini-pro-orchestrator-{argon,g1-pro,voice}`) | ×1 each | ×1 each |
+| `gemini-4-carbon-xhigh` | ×0 | ×0 |
+| static Go build strings | `go1.28-20261211-RC00` (NOTES P2) | `go1.28-20261214-RC00` ×2 first @`0x9e96ba0`; path `google3/third_party/jetski/cmd/cli/cli` ×2 first @`0x9ea74d5` and tags `external,include_agyhub_bundle,jlsgo` ×2 first @`0x9ea7545` unchanged |
+
+- **Docs rebound:** GT §1 current pin (with operator static drift check `sha256sum ~/.local/bin/agy` == pin; mismatch = silent swap → re-audit §§2/5/6/8 + §1/NOTES), §2 offsets, §5 helium/model bundle, §6 counts/hooks, §8 env-gate offsets, §10 current-binary wording; GT §1 line 11 adds the static toolchain strings; README `agy` attribution updated **1.6.1 → 1.6.3** (lines 8 and 164, matching the §1 pin version); dated `d44ab3fb…` bundle provenance (`20261222T*`/team-08/09 evidence) intentionally preserved as dated provenance, not falsified to `a62a01d4…`. No `agy` model turn run.
+- **Drift-probe evaluation:** `.github/workflows/host-drift.yml` runs in CI where `~/.local/bin/agy` is absent and is pinned to OpenCode host drift only (0 `agy` hits, grep exit 1) — no workflow change made (adding a host-binary agy probe there would be non-deterministic/overreach for a repo CI runner). Instead: a deterministic doc-consistency unit guard was added (#515 block in `tests/unit/lint.test.ts`, red pre-fix → green post-fix; checks §1 pin fields, README version attribution == pin version, every GT §§2–8 offset line cites the pin short prefix `a62a01d4…`, and NOTES records the full pin sha256) plus the static operator check documented in GT §1, with this dated re-hash evidence recorded above.

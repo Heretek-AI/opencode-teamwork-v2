@@ -238,3 +238,62 @@ describe("lint maskNonCode", () => {
     expect(hasEmptyCatch(text)).toBe(true);
   });
 });
+
+describe("docs agy pin consistency (#515)", () => {
+  const root = join(import.meta.dir, "..", "..");
+  const gtLines = readFileSync(join(root, "docs", "GROUND_TRUTH.md"), "utf8").split("\n");
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const notes = readFileSync(join(root, "docs", "NOTES.md"), "utf8");
+
+  const pinLineIndex = gtLines.findIndex((line) => line.includes("Current on-disk pin"));
+  const pinLine = pinLineIndex === -1 ? "" : (gtLines[pinLineIndex] ?? "");
+  // The §1 line also carries superseded pin hashes (tarball + M1 binary);
+  // the current pin is the first 64-hex token in the "Current on-disk pin"
+  // clause.
+  const pinClause = pinLine.slice(Math.max(0, pinLine.indexOf("Current on-disk pin")));
+  const pinSha = pinClause.match(/\b[0-9a-f]{64}\b/)?.[0] ?? "";
+  const shortPrefix = pinSha.slice(0, 8);
+  const pinVersion = pinLine.match(/Version attribution:\s*\*\*(\d+\.\d+\.\d+)/)?.[1] ?? "";
+
+  test("GT §1 pin line carries a full sha256, BuildID, byte size and version attribution", () => {
+    expect(pinLine, "docs/GROUND_TRUTH.md must keep a line containing 'Current on-disk pin'").not.toBe("");
+    expect(pinSha, `§1 pin sha256 must be 64 lowercase hex chars in: ${pinLine}`).toMatch(/^[0-9a-f]{64}$/);
+    expect(shortPrefix, "§1 pin short prefix must be 8 hex chars").toHaveLength(8);
+    expect(pinVersion, "§1 pin line must carry 'Version attribution: **X.Y.Z'").toMatch(/^\d+\.\d+\.\d+$/);
+    expect(pinLine, "§1 pin line must mention a BuildID").toContain("BuildID");
+    expect(pinLine, "§1 pin line must cite a 32-hex BuildID value").toMatch(/\b[0-9a-f]{32}\b/);
+    expect(pinLine, "§1 pin line must cite a byte size like '123 B'").toMatch(/\b\d+ B\b/);
+  });
+
+  test("README.md agy version attribution matches the GT §1 pinned version", () => {
+    const matches = Array.from(readme.matchAll(/`agy`\s+(\d+\.\d+\.\d+)/g), (match) => match[1] ?? "");
+    expect(matches.length, "README.md must attribute `agy` with a version").toBeGreaterThan(0);
+    for (const [index, version] of matches.entries()) {
+      expect(
+        version,
+        `README.md \`agy\` attribution #${index + 1} must match GT §1 pinned version ${pinVersion}`,
+      ).toBe(pinVersion);
+    }
+  });
+
+  test("GT §§2–8 offset lines carry the current pin short prefix", () => {
+    const start = gtLines.findIndex((line) => /^## 2\./.test(line));
+    const end = gtLines.findIndex((line) => /^## 9\./.test(line));
+    expect(start, "GROUND_TRUTH.md must have a '## 2.' heading").toBeGreaterThanOrEqual(0);
+    expect(end, "GROUND_TRUTH.md must have a '## 9.' heading").toBeGreaterThan(start);
+    const pinMarker = `${shortPrefix}…`;
+    const offenders: string[] = [];
+    for (let i = start + 1; i < end; i += 1) {
+      const line = gtLines[i] ?? "";
+      if (/0x[0-9a-f]{5,}/.test(line) && !line.includes(pinMarker)) {
+        offenders.push(`line ${i + 1} lacks ${pinMarker}`);
+      }
+    }
+    expect(offenders, "every offset line in GT §§2–8 must cite the §1 pin short prefix").toEqual([]);
+  });
+
+  test("docs/NOTES.md records the current GT §1 pin sha256", () => {
+    expect(pinSha, "GT §1 pin sha256 must be valid before checking NOTES").toMatch(/^[0-9a-f]{64}$/);
+    expect(notes, `docs/NOTES.md must contain the GT §1 pin sha256 ${pinSha}`).toContain(pinSha);
+  });
+});
