@@ -4320,7 +4320,7 @@ function viewSchema(): ToolInputSchema {
   });
   return {
     type: "object",
-    description: "Narrator view artifact (§8 shape, serialized <64KB); core validator is authoritative.",
+    description: "Narrator view artifact (§8 shape + optional SKILL fields, serialized <64KB); core validator is authoritative.",
     required: [
       "version",
       "as_of_seq",
@@ -4334,19 +4334,18 @@ function viewSchema(): ToolInputSchema {
       "goal",
       "running_summary",
       "threads",
-      "reel",
     ],
     properties: {
       version: { description: "Non-empty string or finite number." },
       as_of_seq: { type: "integer", minimum: 0 },
       updated_at: { type: "string", minLength: 1 },
-      headline: { type: "string" },
+      headline: { type: "string", minLength: 1 },
       phase: {
         type: "object",
         required: ["label", "index", "total"],
         additionalProperties: false,
         properties: {
-          label: { type: "string" },
+          label: { type: "string", minLength: 1 },
           index: { type: "integer", minimum: 0 },
           total: { type: "integer", minimum: 1 },
         },
@@ -4382,6 +4381,23 @@ function viewSchema(): ToolInputSchema {
             items: { anyOf: [{ type: "string" }, { type: "object" }] },
           },
         },
+      },
+      feedback_ack: {
+        type: "object",
+        description: "Optional host SKILL ack: board seq acknowledged and the coordinator's note.",
+        required: ["through_seq", "text"],
+        additionalProperties: false,
+        properties: {
+          through_seq: { type: "integer", minimum: 0 },
+          text: { type: "string", minLength: 1 },
+        },
+      },
+      now: {
+        type: "object",
+        description: "Optional host SKILL per-member status: member -> non-empty text.",
+        minProperties: 1,
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
+        additionalProperties: { type: "string", minLength: 1 },
       },
     },
     additionalProperties: false,
