@@ -25,7 +25,7 @@ const RESULT_LINE = '{"event":"result","status":"SUCCESS","result":"fake-pong"}'
 // (`sort -k2`); every other sort call site passes through to the real
 // sort so the rest of the bundle stays well-formed.
 
-type SortMode = "real" | "fail" | "partial";
+type SortMode = "real" | "fail" | "partial" | "findfail";
 
 interface Fixture {
   root: string;
@@ -89,6 +89,31 @@ function shadowSortSource(mode: Exclude<SortMode, "real">): string {
   ].join("\n");
 }
 
+function realFindPath(): string {
+  const found = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" });
+  const candidate = (found.stdout ?? "").trim().split("\n")[0] ?? "";
+  return candidate.startsWith("/") ? candidate : "/usr/bin/find";
+}
+
+// Find-death shadow (sabotage pin): only the snapshot() invocation
+// (distinctive -samefile prune args) dies mid-stream after one partial
+// line; every other find call in the harness passes through. Unlike a
+// sort death (last pipeline stage, rc propagates unaided), a find death
+// is only visible via the subshell-scoped pipefail — removing that
+// pipefail must turn the findfail test below red.
+function shadowFindSource(): string {
+  return [
+    "#!/usr/bin/env bash",
+    "for _a in \"$@\"; do",
+    '  if [ "$_a" = "-samefile" ]; then',
+    "    printf '4096 ./pre-existing.txt\\n'; exit 1",
+    "  fi",
+    "done",
+    `exec ${realFindPath()} "$@"`,
+    "",
+  ].join("\n");
+}
+
 function createFixture(sortMode: SortMode): Fixture {
   const root = mkdtempSync(join(tmpdir(), "p1-trace-661-"));
   const auditedRoot = join(root, "audited");
@@ -114,7 +139,11 @@ function createFixture(sortMode: SortMode): Fixture {
     const stubPath = join(binDir, "agy");
     writeFileSync(stubPath, stubSource());
     chmodSync(stubPath, 0o755);
-    if (sortMode !== "real") {
+    if (sortMode === "findfail") {
+      const shadowPath = join(binDir, "find");
+      writeFileSync(shadowPath, shadowFindSource());
+      chmodSync(shadowPath, 0o755);
+    } else if (sortMode !== "real") {
       const shadowPath = join(binDir, "sort");
       writeFileSync(shadowPath, shadowSortSource(sortMode));
       chmodSync(shadowPath, 0o755);
@@ -249,6 +278,18 @@ describe("trace-agy #661 P1 snapshot completeness signalling", () => {
       // is incomplete and must say so in-bundle.
       expect(result.before0).toContain("./pre-existing.txt");
       expect(result.after0).toContain("./pre-existing.txt");
+      expect(result.before0).toMatch(INCOMPLETE_MARKER);
+      expect(result.after0).toMatch(INCOMPLETE_MARKER);
+      const caveats = incompleteFsDiffLines(result.fsDiff);
+      expect(caveats.length).toBeGreaterThan(0);
+      expect(caveats.some((line) => line.includes(result.workspace))).toBe(true);
+    });
+  });
+
+  test("find death mid-stream is marked in-bundle (pipefail leg)", () => {
+    withRun("findfail", (result) => {
+      expect(result.status).toBe(0);
+      expect(result.spawned).toBe(true);
       expect(result.before0).toMatch(INCOMPLETE_MARKER);
       expect(result.after0).toMatch(INCOMPLETE_MARKER);
       const caveats = incompleteFsDiffLines(result.fsDiff);
