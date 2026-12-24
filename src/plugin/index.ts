@@ -1472,13 +1472,21 @@ async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
 async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberModelRef | null> {
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return null;
+  // #664: inherit-lookup failures are loud, never silent. A thrown
+  // session.get/context (or a hostile context shape) that leaves the
+  // inherit unresolvable falls back to the host default at create-time,
+  // but that fallback is flagged with a WARN naming the failure — the
+  // doc promise above ("explicitly, never silently"). A successful
+  // inherit (including via the context fallback) stays silent.
+  const failures: string[] = [];
   const getFn = hostFn(ctx, "session", "get");
   if (getFn !== undefined) {
     let ref: MemberModelRef | null = null;
     try {
       const raw = await getFn({ sessionID });
       ref = extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
-    } catch {
+    } catch (error) {
+      failures.push(`session.get: ${detailText(error)}`);
       ref = null;
     }
     if (ref !== null) return ref;
@@ -1488,17 +1496,29 @@ async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberMod
     let rawContext: unknown;
     try {
       rawContext = await contextFn({ sessionID });
-    } catch {
+    } catch (error) {
+      failures.push(`session.context: ${detailText(error)}`);
       rawContext = undefined;
     }
-    if (Array.isArray(rawContext)) {
-      for (let index = rawContext.length - 1; index >= 0; index -= 1) {
-        const message = rawContext[index];
-        if (!isRecord(message)) continue;
-        const ref = extractModelRef(safeGet(message, "model"));
-        if (ref !== null) return ref;
+    try {
+      if (Array.isArray(rawContext)) {
+        for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+          const message = rawContext[index];
+          if (!isRecord(message)) continue;
+          const ref = extractModelRef(safeGet(message, "model"));
+          if (ref !== null) return ref;
+        }
       }
+    } catch (error) {
+      failures.push(`session.context shape: ${detailText(error)}`);
     }
+  }
+  if (failures.length > 0) {
+    loudSignal(
+      ctx,
+      "warn",
+      `[teamwork] WARN: swarm_add caller model inherit lookup failed (${failures.join("; ")}): member will fall back to the host default model instead of the caller model (#664)`,
+    );
   }
   return null;
 }
@@ -7843,12 +7863,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
  * Returns a short pattern label, or null when no mutation is visible.
  */
 function verifierShellMutation(event: unknown): string | null {
-  const resources = safeGet(event, "resources");
+  // #664: fail closed on uninspectable resources — a revoked proxy
+  // (`Array.isArray` throws), a throwing `resources` getter, a throwing
+  // array iterator/element getter, or a present-but-non-string/non-array
+  // value means the shell command cannot be inspected for in-place
+  // mutations, so deny rather than silently allow. Absent (`undefined`)
+  // resources keep the historical allow (nothing declared to inspect).
+  let resources: unknown;
+  try {
+    resources = (event as Record<string, unknown>)["resources"];
+  } catch {
+    return "unreadable shell resources";
+  }
   const parts: string[] = [];
-  if (Array.isArray(resources)) {
-    for (const r of resources) if (typeof r === "string") parts.push(r);
-  } else if (typeof resources === "string") {
-    parts.push(resources);
+  try {
+    if (Array.isArray(resources)) {
+      for (const r of resources) if (typeof r === "string") parts.push(r);
+    } else if (typeof resources === "string") {
+      parts.push(resources);
+    } else if (resources !== undefined) {
+      return "unreadable shell resources";
+    }
+  } catch {
+    return "unreadable shell resources";
   }
   const cmd = parts.join(" ");
   if (cmd.trim() === "") return null;
@@ -8036,7 +8073,49 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         }
       }
     } catch (error) {
-      notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
+      const detail = errorMessage(error);
+      notes.push(`permission.evaluate handler failed (${detail})`);
+      // #664: fail closed on the deny-decision path instead of notes-only
+      // allow. Re-classify with the safe helpers: a shell evaluation for a
+      // read-only/verifier agent (or with no readable agent identity), and
+      // any spawn evaluation, were being decided for denial — markDenied.
+      // Genuinely allowed evaluations keep their allow, but the failure is
+      // always loud, never notes-only.
+      let denyCandidate = false;
+      try {
+        const tokens = agentTokensForDeny(event);
+        const shellHint =
+          valueHintsShell(asString(safeGet(event, "action"))) || valueHintsShell(toolNameOf(event));
+        const gatedShellAgent =
+          tokens.length === 0 ||
+          tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
+        denyCandidate =
+          (shellHint && gatedShellAgent) ||
+          isSpawnTool(asString(safeGet(event, "action"))) ||
+          isSpawnTool(toolNameOf(event));
+      } catch {
+        denyCandidate = false;
+      }
+      if (denyCandidate) {
+        markDenied(
+          event,
+          notes,
+          `permission evaluation denied fail-closed after handler failure (${detail})`,
+          hostCtx,
+          "permission.evaluate",
+        );
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: permission.evaluate handler failed (${detail}): denying fail-closed (#664)`,
+        );
+      } else {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: permission.evaluate handler failed (${detail}): no deny-gate matched, allowing (#664)`,
+        );
+      }
     }
   };
 }
@@ -8103,7 +8182,44 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
         }
       }
     } catch (error) {
-      notes.push(`tool.execute.before handler ignored malformed event (${errorMessage(error)})`);
+      const detail = errorMessage(error);
+      notes.push(`tool.execute.before handler failed (${detail})`);
+      // #664: same fail-closed rule as permission.evaluate — re-classify
+      // with the safe helpers and deny evaluations this handler was
+      // deciding for denial (narrator board ops, view/plan write gates,
+      // spawn); other evaluations keep their allow, always loudly.
+      let denyCandidate = false;
+      try {
+        const candidateTool = toolNameOf(event);
+        const candidateAgent = agentOf(event);
+        denyCandidate =
+          ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) && eventIsNarrator(event)) ||
+          (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
+          (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
+          isSpawnTool(candidateTool);
+      } catch {
+        denyCandidate = false;
+      }
+      if (denyCandidate) {
+        markDenied(
+          event,
+          notes,
+          `tool execution denied fail-closed after handler failure (${detail})`,
+          hostCtx,
+          "tool.execute.before",
+        );
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: tool.execute.before handler failed (${detail}): denying fail-closed (#664)`,
+        );
+      } else {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: tool.execute.before handler failed (${detail}): no deny-gate matched, allowing (#664)`,
+        );
+      }
     }
   };
 }
