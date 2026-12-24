@@ -156,6 +156,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  clearPendingSessionRemoval,
   createChannel,
   createMemberWorkspace,
   createRun,
@@ -166,6 +167,7 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  listPendingSessionRemovals,
   listRunsDetailed,
   loadMembers,
   loadRun,
@@ -176,6 +178,7 @@ import {
   nextMonitorAlert,
   readBoard,
   readBoardForChannel,
+  recordPendingSessionRemoval,
   refreshMemberWorkspace,
   removeMemberWorkspace,
   resolveRunDir,
@@ -878,7 +881,9 @@ const boundMemberSessionIDs = new Set<string>();
  * fresh process still refuses budget-busting spawns from sessions whose
  * workflow already settled. Bound swarm members are denied outright (see
  * `assertSpawnAllowed`), so in practice the depth map binds workflow-created
- * children. Persisted provenance is never deleted by settle/unload cleanup.
+ * children. Persisted provenance is never deleted by settle/unload
+ * cleanup; at the 4096-entry cap only provably-dead entries (not bound
+ * to a live member, not pending removal) are pruned (#657 P3).
  */
 const DEFAULT_HOST_SUBAGENT_DEPTH = 2;
 const workflowSessionDepths = new Map<string, number>();
@@ -2766,18 +2771,132 @@ function markWorkflowCancelled(record: WorkflowRecord): void {
   wakeWorkflowSleepers(record);
 }
 
-/** Idempotent best-effort removal for late/persist-failed sessions (#556/#557/#559). */
+/**
+ * In-process session IDs whose persisted depth provenance must survive a
+ * cap prune (#657 P3): bound members, every depth this process has
+ * accounted, and everything tracked/pending on live workflow records.
+ * Core adds registry-bound and durable-pending-removal IDs on top.
+ */
+function provenanceProtectedSessionIDs(extra: readonly string[] = []): Set<string> {
+  const protectedIDs = new Set<string>(boundMemberSessionIDs);
+  for (const id of workflowSessionDepths.keys()) protectedIDs.add(id);
+  for (const record of workflowRecords.values()) {
+    for (const id of record.sessions) protectedIDs.add(id);
+    for (const id of record.createdSessions) protectedIDs.add(id);
+    for (const id of record.inFlight) protectedIDs.add(id);
+    for (const id of record.pendingSessionRemovals) protectedIDs.add(id);
+  }
+  for (const id of extra) {
+    if (id !== "") protectedIDs.add(id);
+  }
+  return protectedIDs;
+}
+
+/**
+ * Retry durable pending session removals queued by direct (non-workflow)
+ * `swarm_add` discards (#657 P3): enumerated from every run registry
+ * under the setup project and retried at setup, cleared per item only on
+ * success. Fire-and-forget from `setup` (host setup is synchronous);
+ * failures stay queued and surface loudly, never silently.
+ */
+async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
+  let projectDir: string;
+  try {
+    projectDir = resolveCwd(hostCtx);
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry skipped: cannot resolve project dir (${detailText(error)})`,
+    );
+    return;
+  }
+  let runs: ReturnType<typeof listRunsDetailed>["runs"];
+  try {
+    runs = listRunsDetailed(projectDir).runs;
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry skipped: cannot list runs (${detailText(error)})`,
+    );
+    return;
+  }
+  const removeFn = hostFn(hostCtx, "session", "remove");
+  for (const run of runs) {
+    let pending: string[];
+    try {
+      pending = listPendingSessionRemovals(run.runDir);
+    } catch (error) {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: pending session removal retry for run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
+      );
+      continue;
+    }
+    for (const sessionID of pending) {
+      if (removeFn === undefined) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: host session.remove unavailable (queued durably in run ${boundedEcho(run.runId)})`,
+        );
+        continue;
+      }
+      try {
+        await removeFn({ sessionID });
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: ${detailText(error)} (queued durably in run ${boundedEcho(run.runId)})`,
+        );
+        continue;
+      }
+      try {
+        clearPendingSessionRemoval(run.runDir, sessionID);
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal for ${boundedEcho(sessionID)} succeeded but clearing its durable record failed: ${detailText(error)}`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Idempotent best-effort removal for late/persist-failed sessions
+ * (#556/#557/#559). With a workflow `record`, failures stay pending on
+ * it for retry; without one (direct coordinator `swarm_add`, #657 P3)
+ * failures are queued durably in the run store (`runDir`) so a later
+ * setup retries them instead of orphaning the host session silently.
+ */
 async function discardWorkflowSession(
   hostCtx: unknown,
   record: WorkflowRecord | undefined,
   sessionID: string,
   label: string,
+  runDir?: string,
 ): Promise<void> {
   const removeFn = hostFn(hostCtx, "session", "remove");
   const logFailure = (reason: string): void => {
     if (record !== undefined) {
       record.pendingSessionRemovals.add(sessionID);
       appendWorkflowLog(record, `${label} remove ${sessionID} failed: ${reason}`);
+    } else if (runDir !== undefined) {
+      try {
+        recordPendingSessionRemoval(runDir, sessionID);
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: ${label} remove ${boundedEcho(sessionID)} failed: ${reason}; durable pending-removal record also failed: ${detailText(error)}`,
+        );
+        return;
+      }
     }
     loudSignal(
       hostCtx,
@@ -2793,6 +2912,18 @@ async function discardWorkflowSession(
     await removeFn({ sessionID });
   } catch (error) {
     logFailure(detailText(error));
+    return;
+  }
+  if (record === undefined && runDir !== undefined) {
+    try {
+      clearPendingSessionRemoval(runDir, sessionID);
+    } catch (error) {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: ${label} remove ${boundedEcho(sessionID)} succeeded but clearing its durable pending-removal record failed: ${detailText(error)}`,
+      );
+    }
   }
 }
 /** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
@@ -4203,7 +4334,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // a durable write failure is fail-closed (remove the created session).
       const nextDepth = rt.callerDepth + 1;
       try {
-        saveWorkflowSessionDepth(rt.setupLocationDir, createdID, nextDepth);
+        saveWorkflowSessionDepth(
+          rt.setupLocationDir,
+          createdID,
+          nextDepth,
+          undefined,
+          provenanceProtectedSessionIDs(rt.callerSessionID !== null ? [rt.callerSessionID] : []),
+        );
       } catch (error) {
         if (slotReservation !== null) {
           releaseAgentSlot(slotReservation);
@@ -4293,9 +4430,15 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       assertBudgetScopeActive();
       assertNotCancelled(record);
-      if (outcome === "interrupted" || outcome === "error") {
+      // #657 P3: allowlist gate — the proven host outcome vocabulary is
+      // lowercase `succeeded|interrupted`, so only a (normalized)
+      // `succeeded` outcome may proceed to context/schema. Every other
+      // outcome — interrupted/error in any casing, failed, cancelled,
+      // unknown, empty, or absent — fails the agent step coded, instead
+      // of falling through to stale context text.
+      if (outcome === null || outcome.trim().toLowerCase() !== "succeeded") {
         throw new WorkflowError(
-          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome} before finishing (finish gate)`,
+          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome ?? "none"} before finishing (finish gate)`,
         );
       }
       const contextFn = wfSessionFn(rt, "context");
@@ -6338,7 +6481,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             loudSignal(ctx, "warn", "[teamwork] WARN: swarm_add late create after timeout returned no session id");
             return;
           }
-          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout");
+          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout", runDir);
         });
         const promptFn = requireHostSessionFn(ctx, "prompt");
         // #657: mirror the wfAgent late-create guard (#555/#556) for every
@@ -6367,7 +6510,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (swarmAddWorkflowTripped()) throwSwarmAddWorkflowTripped();
         };
         const discardLateSwarmAddSession = async (lateSessionID: string, label: string): Promise<never> => {
-          await discardWorkflowSession(ctx, activeWorkflow, lateSessionID, label);
+          await discardWorkflowSession(ctx, activeWorkflow, lateSessionID, label, runDir);
           if (activeWorkflow !== undefined) {
             for (const owner of workflowChain(activeWorkflow)) {
               owner.sessions.delete(lateSessionID);
@@ -6604,9 +6747,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // prompting; a write failure is fail-closed (remove created session).
           const persistedDepth = callerSpawnDepth + 1;
           try {
-            saveWorkflowSessionDepth(projectDir, sessionID, persistedDepth);
+            saveWorkflowSessionDepth(
+              projectDir,
+              sessionID,
+              persistedDepth,
+              undefined,
+              provenanceProtectedSessionIDs(
+                callSessionID(callCtx) !== null ? [String(callSessionID(callCtx))] : [],
+              ),
+            );
           } catch (error) {
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed");
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed", runDir);
             throw new WorkflowError(
               `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
@@ -6624,7 +6775,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // just-created host session with no registry reference — remove it
             // best-effort and drop it from workflow session tracking before
             // returning the bind-step error.
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed");
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed", runDir);
             if (activeWorkflow !== undefined) {
               for (const owner of workflowChain(activeWorkflow)) {
                 owner.sessions.delete(sessionID);
@@ -8826,6 +8977,16 @@ const plugin = {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
     }
+    // #657 P3: retry durable pending session removals queued by direct
+    // swarm_add discards before this process loaded. Fire-and-forget
+    // (setup is synchronous); failures stay queued and surface loudly.
+    void retryPendingSessionRemovals(hostCtx).catch((error: unknown) => {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: pending session removal retry failed: ${detailText(error)}`,
+      );
+    });
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
         clearWatchdog();

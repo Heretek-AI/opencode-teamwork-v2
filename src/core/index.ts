@@ -1175,16 +1175,212 @@ export function saveWorkflowSessionDepths(
   writeJsonAtomic(filePath, normalized);
 }
 
-/** Record one created session's spawn depth (read-modify-write, fail-closed). */
+/**
+ * Durable pending host-session removals for one run (#657 P3): a direct
+ * (non-workflow) `swarm_add` discard whose `session.remove` failed must
+ * survive plugin unload so a later setup can retry it — process-local
+ * workflow pending sets cannot cover that path. Stored as
+ * `<runDir>/pending-session-removals.json` (`{version:1, pending:[ids]}`),
+ * mutated under the board lock like the member registry. Missing file =
+ * empty; corrupt/oversize/malformed content fails closed, never a silent
+ * empty queue.
+ */
+const PENDING_SESSION_REMOVALS_FILE = "pending-session-removals.json";
+const MAX_PENDING_SESSION_REMOVALS = 1024;
+const MAX_PENDING_SESSION_REMOVALS_BYTES = 1024 * 1024;
+
+function pendingSessionRemovalsFilePath(dir: string): string {
+  return join(dir, PENDING_SESSION_REMOVALS_FILE);
+}
+
+function parsePendingSessionRemovals(raw: unknown, filePath: string): string[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    fail("invalid_json", `pending-session-removals.json must contain an object: ${filePath}`);
+  }
+  const record = raw as Record<string, unknown>;
+  if (record["version"] !== 1 || !Array.isArray(record["pending"])) {
+    fail("invalid_json", `pending-session-removals.json has an unsupported shape: ${filePath}`);
+  }
+  const pendingRaw = record["pending"] as unknown[];
+  if (pendingRaw.length > MAX_PENDING_SESSION_REMOVALS) {
+    fail(
+      "invalid_json",
+      `pending-session-removals.json exceeds the ${MAX_PENDING_SESSION_REMOVALS}-entry cap: ${filePath}`,
+    );
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of pendingRaw) {
+    const validated = validateWorkflowDepthEntry(entry, 0, filePath, "invalid_json");
+    if (!seen.has(validated.sessionID)) {
+      seen.add(validated.sessionID);
+      out.push(validated.sessionID);
+    }
+  }
+  return out;
+}
+
+function loadPendingSessionRemovalsUnlocked(dir: string): string[] {
+  const filePath = pendingSessionRemovalsFilePath(dir);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return [];
+    throw error;
+  }
+  if (byteLength(content) > MAX_PENDING_SESSION_REMOVALS_BYTES) {
+    fail(
+      "invalid_json",
+      `pending-session-removals.json exceeds the ${MAX_PENDING_SESSION_REMOVALS_BYTES}-byte cap: ${filePath}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  return parsePendingSessionRemovals(parsed, filePath);
+}
+
+/** Pending host-session removals queued durably for a run (missing file = `[]`). */
+export function listPendingSessionRemovals(runDir: string, options?: StoreOptions): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  return loadPendingSessionRemovalsUnlocked(dir);
+}
+
+function mutatePendingSessionRemovals(
+  dir: string,
+  mutator: (pending: string[]) => string[],
+): string[] {
+  return withBoardLock(dir, (lock, lockPath) => {
+    const updated = mutator(loadPendingSessionRemovalsUnlocked(dir));
+    assertBoardLockOwned(lock, lockPath);
+    writeJsonAtomic(pendingSessionRemovalsFilePath(dir), { version: 1, pending: updated });
+    return updated;
+  });
+}
+
+/** Queue a host-session removal durably for retry after unload/reload (idempotent). */
+export function recordPendingSessionRemoval(
+  runDir: string,
+  sessionID: string,
+  options?: StoreOptions,
+): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateWorkflowDepthEntry(
+    sessionID,
+    0,
+    pendingSessionRemovalsFilePath(dir),
+    "invalid_input",
+  );
+  return mutatePendingSessionRemovals(dir, (pending) => {
+    if (pending.includes(validated.sessionID)) return pending;
+    if (pending.length >= MAX_PENDING_SESSION_REMOVALS) {
+      fail(
+        "invalid_input",
+        `pending session removals for ${dir} exceed the ${MAX_PENDING_SESSION_REMOVALS}-entry cap`,
+      );
+    }
+    return [...pending, validated.sessionID];
+  });
+}
+
+/** Drop one queued removal after it succeeds (idempotent; empty queue stays `[]`). */
+export function clearPendingSessionRemoval(
+  runDir: string,
+  sessionID: string,
+  options?: StoreOptions,
+): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateWorkflowDepthEntry(
+    sessionID,
+    0,
+    pendingSessionRemovalsFilePath(dir),
+    "invalid_input",
+  );
+  return mutatePendingSessionRemovals(dir, (pending) =>
+    pending.filter((id) => id !== validated.sessionID),
+  );
+}
+
+/**
+ * Sessions whose depth provenance must never be pruned (#657 P3): bound
+ * to a live (non-killed) member in any run of the project, queued for a
+ * durable pending removal, plus caller-supplied in-process protections
+ * (the plugin's bound/depth/workflow sets, invisible to the store).
+ * Corrupt run entries make deadness unprovable — fail closed rather than
+ * prune an entry that might be bound in an unscannable registry.
+ */
+function workflowDepthProtectedSessionIDs(
+  projectDir: string,
+  options: StoreOptions | undefined,
+  extraProtected: Iterable<string> | undefined,
+): Set<string> {
+  const listing = listRunsDetailed(projectDir, options);
+  if (listing.corrupt.length > 0) {
+    const first = listing.corrupt[0] as { runId: string; code: string };
+    fail(
+      "invalid_input",
+      `cannot prove workflow depth entries dead: corrupt run ${first.runId} (${first.code}) in the project store`,
+    );
+  }
+  const protectedIDs = new Set<string>();
+  for (const id of extraProtected ?? []) {
+    if (typeof id === "string" && id !== "") protectedIDs.add(id);
+  }
+  for (const run of listing.runs) {
+    for (const member of listMembers(run.runDir, options)) {
+      if (member.state !== "killed" && member.sessionID !== null) {
+        protectedIDs.add(member.sessionID);
+      }
+    }
+    for (const id of listPendingSessionRemovals(run.runDir, options)) protectedIDs.add(id);
+  }
+  return protectedIDs;
+}
+
+/**
+ * Record one created session's spawn depth (read-modify-write, fail-closed).
+ * At the entry cap, provably-dead entries (not bound to a live member, not
+ * pending removal, not caller-protected) are pruned first (#657 P3);
+ * entries for bound/pending sessions are never pruned. When no dead
+ * entries exist the write still refuses, now naming the store file and
+ * the remedy instead of bricking every later spawn silently.
+ */
 export function saveWorkflowSessionDepth(
   projectDir: string,
   sessionID: string,
   depth: number,
   options?: StoreOptions,
+  protectedSessionIDs?: Iterable<string>,
 ): void {
   const filePath = workflowDepthsFilePath(projectDir, options);
   const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
   const current = loadWorkflowSessionDepths(projectDir, options);
+  const isNew = !(validated.sessionID in current);
+  if (isNew && Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+    let protectedIDs: Set<string>;
+    try {
+      protectedIDs = workflowDepthProtectedSessionIDs(projectDir, options, protectedSessionIDs);
+    } catch (error) {
+      fail(
+        "invalid_input",
+        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and dead entries could not be proven prunable (${errorMessage(error)}); remedy: repair or remove the corrupt runs in the project store, or remove ${filePath} manually`,
+      );
+    }
+    protectedIDs.add(validated.sessionID);
+    for (const id of Object.keys(current)) {
+      if (!protectedIDs.has(id)) delete current[id];
+    }
+    if (Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+      fail(
+        "invalid_input",
+        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and every remaining entry is bound to a live member or pending removal; remedy: kill bound members (swarm_kill) or let pending removals drain, or remove ${filePath} manually`,
+      );
+    }
+  }
   current[validated.sessionID] = validated.depth;
   saveWorkflowSessionDepths(projectDir, current, options);
 }
