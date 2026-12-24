@@ -44,7 +44,7 @@ Verified against **OpenCode v2.6.7** (host runtime contract in
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
-| `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs pinned OpenCode v2.6.6 CLI; infra vs drift reporting) |
+| `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs pinned OpenCode v2.6.7 CLI; infra vs drift reporting) |
 
 ## Tools (`teamwork_*`)
 
@@ -102,8 +102,9 @@ itself and kill deletes nothing; `share` (git worktree) and `branch`
 `.teamwork-workspaces/<runId>/<member>/` and kill deletes only those,
 after landing. The CLI records landing with `opencode-teamwork land`
 for clean or dirty trees after a cherry-pick/unmerged commit (merged
-branches auto-land on refresh); dirty edits still veto a non-force
-kill. Worker sessions are not plugin/MCP-free: `swarm_add` does not
+branches auto-land on refresh); dirty share/branch edits still veto a non-force
+kill (inherit members are surveyed at the CLI land/kill surface; a
+plugin inherit kill deletes nothing). Worker sessions are not plugin/MCP-free: `swarm_add` does not
 strip plugins/MCP, and the surfaces follow host/project config.
 
 ## Honest limits (degraded / blocked)
@@ -178,7 +179,7 @@ bun run src/cli/index.ts doctor
 
 Host drift: `.github/workflows/host-drift.yml` runs weekly (Mondays
 05:17 UTC) + manual dispatch only, installs the pinned OpenCode CLI
-v2.6.6 and asserts plugin load + agent catalog with no model call; infra
+v2.6.7 and asserts plugin load + agent catalog with no model call; infra
 failures are reported distinctly from drift.
 
 ## Docs

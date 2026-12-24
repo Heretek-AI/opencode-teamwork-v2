@@ -1065,6 +1065,9 @@ export function projectKeyForProjectDir(projectDir: string): string {
  */
 const MAX_WORKFLOW_DEPTHS_BYTES = 256 * 1024;
 const MAX_WORKFLOW_DEPTH_ENTRIES = 4096;
+const WORKFLOW_DEPTH_ACTIVE_FILE = "workflow-depth-active.json";
+const MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES = 4096;
+const MAX_WORKFLOW_DEPTH_ACTIVE_BYTES = 256 * 1024;
 const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
 const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
 
@@ -1072,6 +1075,12 @@ function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): str
   const base = storeRootPath(options);
   const key = projectKeyForProjectDir(projectDir);
   return join(base, key, "workflow-depths.json");
+}
+
+function workflowDepthActiveFilePath(projectDir: string, options?: StoreOptions): string {
+  const base = storeRootPath(options);
+  const key = projectKeyForProjectDir(projectDir);
+  return join(base, key, WORKFLOW_DEPTH_ACTIVE_FILE);
 }
 
 function validateWorkflowDepthEntry(
@@ -1157,6 +1166,114 @@ function normalizeWorkflowDepthsForWrite(
   return out;
 }
 
+function loadWorkflowDepthActiveIDs(
+  projectDir: string,
+  options?: StoreOptions,
+): Set<string> {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  assertNoSymlinkComponents(base, filePath);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return new Set<string>();
+    throw error;
+  }
+  if (byteLength(content) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap: ${filePath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} must contain an object: ${filePath}`);
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record["version"] !== 1 || !Array.isArray(record["active"])) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} has an unsupported shape: ${filePath}`);
+  }
+  const raw = record["active"] as unknown[];
+  if (raw.length > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap: ${filePath}`);
+  }
+  const out = new Set<string>();
+  for (const entry of raw) {
+    out.add(validateWorkflowDepthEntry(entry, 0, filePath, "invalid_json").sessionID);
+  }
+  return out;
+}
+
+function saveWorkflowDepthActiveIDs(
+  projectDir: string,
+  active: ReadonlySet<string>,
+  options?: StoreOptions,
+): void {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  if (active.size > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
+    fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap`);
+  }
+  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) }, null, 2)}\n`;
+  if (byteLength(serialized) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
+    fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap`);
+  }
+  writeTextAtomic(filePath, serialized);
+}
+
+/**
+ * Mark or clear a session's persisted workflow-liveness marker. Plugin
+ * workflow/swarm creates mark sessions active before depth persistence;
+ * settle/unload/discard clears only after the session is no longer
+ * tracked. A second process pruning at cap protects marked IDs even
+ * when the session has no registry member binding (inherit workflows).
+ */
+/**
+ * Project-wide lock serializing activity-marker load→modify→save across
+ * plugin processes (#669 CR): a dedicated lock file beside the marker,
+ * using the same acquire/release primitive as board locks. The marker
+ * directory is ensured first (the lock file lives inside it).
+ */
+function withWorkflowDepthActiveLock<T>(
+  projectDir: string,
+  options: StoreOptions | undefined,
+  operation: () => T,
+): T {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  const lockPath = `${filePath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+export function setWorkflowSessionDepthActive(
+  projectDir: string,
+  sessionID: string,
+  active: boolean,
+  options?: StoreOptions,
+): void {
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  const validated = validateWorkflowDepthEntry(sessionID, 0, filePath, "invalid_input");
+  withWorkflowDepthActiveLock(projectDir, options, () => {
+    const current = loadWorkflowDepthActiveIDs(projectDir, options);
+    if (active) current.add(validated.sessionID);
+    else current.delete(validated.sessionID);
+    saveWorkflowDepthActiveIDs(projectDir, current, options);
+  });
+}
+
 /** Persist a complete workflow session-depth map for a project (atomic, owner-only). */
 export function saveWorkflowSessionDepths(
   projectDir: string,
@@ -1175,16 +1292,220 @@ export function saveWorkflowSessionDepths(
   writeJsonAtomic(filePath, normalized);
 }
 
-/** Record one created session's spawn depth (read-modify-write, fail-closed). */
+/**
+ * Durable pending host-session removals for one run (#657 P3): a direct
+ * (non-workflow) `swarm_add` discard whose `session.remove` failed must
+ * survive plugin unload so a later setup can retry it — process-local
+ * workflow pending sets cannot cover that path. Stored as
+ * `<runDir>/pending-session-removals.json` (`{version:1, pending:[ids]}`),
+ * mutated under the board lock like the member registry. Missing file =
+ * empty; corrupt/oversize/malformed content fails closed, never a silent
+ * empty queue.
+ */
+const PENDING_SESSION_REMOVALS_FILE = "pending-session-removals.json";
+const MAX_PENDING_SESSION_REMOVALS = 1024;
+const MAX_PENDING_SESSION_REMOVALS_BYTES = 1024 * 1024;
+
+function pendingSessionRemovalsFilePath(dir: string): string {
+  return join(dir, PENDING_SESSION_REMOVALS_FILE);
+}
+
+function parsePendingSessionRemovals(raw: unknown, filePath: string): string[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    fail("invalid_json", `pending-session-removals.json must contain an object: ${filePath}`);
+  }
+  const record = raw as Record<string, unknown>;
+  if (record["version"] !== 1 || !Array.isArray(record["pending"])) {
+    fail("invalid_json", `pending-session-removals.json has an unsupported shape: ${filePath}`);
+  }
+  const pendingRaw = record["pending"] as unknown[];
+  if (pendingRaw.length > MAX_PENDING_SESSION_REMOVALS) {
+    fail(
+      "invalid_json",
+      `pending-session-removals.json exceeds the ${MAX_PENDING_SESSION_REMOVALS}-entry cap: ${filePath}`,
+    );
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of pendingRaw) {
+    const validated = validateWorkflowDepthEntry(entry, 0, filePath, "invalid_json");
+    if (!seen.has(validated.sessionID)) {
+      seen.add(validated.sessionID);
+      out.push(validated.sessionID);
+    }
+  }
+  return out;
+}
+
+function loadPendingSessionRemovalsUnlocked(dir: string): string[] {
+  const filePath = pendingSessionRemovalsFilePath(dir);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return [];
+    throw error;
+  }
+  if (byteLength(content) > MAX_PENDING_SESSION_REMOVALS_BYTES) {
+    fail(
+      "invalid_json",
+      `pending-session-removals.json exceeds the ${MAX_PENDING_SESSION_REMOVALS_BYTES}-byte cap: ${filePath}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  return parsePendingSessionRemovals(parsed, filePath);
+}
+
+/** Pending host-session removals queued durably for a run (missing file = `[]`). */
+export function listPendingSessionRemovals(runDir: string, options?: StoreOptions): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  return loadPendingSessionRemovalsUnlocked(dir);
+}
+
+function mutatePendingSessionRemovals(
+  dir: string,
+  mutator: (pending: string[]) => string[],
+): string[] {
+  return withBoardLock(dir, (lock, lockPath) => {
+    const updated = mutator(loadPendingSessionRemovalsUnlocked(dir));
+    const serialized = `${JSON.stringify({ version: 1, pending: updated }, null, 2)}\n`;
+    if (byteLength(serialized) > MAX_PENDING_SESSION_REMOVALS_BYTES) {
+      fail(
+        "invalid_input",
+        `pending session removals for ${dir} would exceed the ${MAX_PENDING_SESSION_REMOVALS_BYTES}-byte cap; existing queue left unchanged`,
+      );
+    }
+    assertBoardLockOwned(lock, lockPath);
+    writeTextAtomic(pendingSessionRemovalsFilePath(dir), serialized);
+    return updated;
+  });
+}
+
+/** Queue a host-session removal durably for retry after unload/reload (idempotent). */
+export function recordPendingSessionRemoval(
+  runDir: string,
+  sessionID: string,
+  options?: StoreOptions,
+): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateWorkflowDepthEntry(
+    sessionID,
+    0,
+    pendingSessionRemovalsFilePath(dir),
+    "invalid_input",
+  );
+  return mutatePendingSessionRemovals(dir, (pending) => {
+    if (pending.includes(validated.sessionID)) return pending;
+    if (pending.length >= MAX_PENDING_SESSION_REMOVALS) {
+      fail(
+        "invalid_input",
+        `pending session removals for ${dir} exceed the ${MAX_PENDING_SESSION_REMOVALS}-entry cap`,
+      );
+    }
+    return [...pending, validated.sessionID];
+  });
+}
+
+/** Drop one queued removal after it succeeds (idempotent; empty queue stays `[]`). */
+export function clearPendingSessionRemoval(
+  runDir: string,
+  sessionID: string,
+  options?: StoreOptions,
+): string[] {
+  const dir = assertContainedRunDir(runDir, options);
+  const validated = validateWorkflowDepthEntry(
+    sessionID,
+    0,
+    pendingSessionRemovalsFilePath(dir),
+    "invalid_input",
+  );
+  return mutatePendingSessionRemovals(dir, (pending) =>
+    pending.filter((id) => id !== validated.sessionID),
+  );
+}
+
+/**
+ * Sessions whose depth provenance must never be pruned (#657 P3): bound
+ * to a live (non-killed) member in any run of the project, queued for a
+ * durable pending removal, plus caller-supplied in-process protections
+ * (the plugin's bound/depth/workflow sets, invisible to the store).
+ * Corrupt run entries make deadness unprovable — fail closed rather than
+ * prune an entry that might be bound in an unscannable registry.
+ */
+function workflowDepthProtectedSessionIDs(
+  projectDir: string,
+  options: StoreOptions | undefined,
+  extraProtected: Iterable<string> | undefined,
+): Set<string> {
+  const listing = listRunsDetailed(projectDir, options);
+  if (listing.corrupt.length > 0) {
+    const first = listing.corrupt[0] as { runId: string; code: string };
+    fail(
+      "invalid_input",
+      `cannot prove workflow depth entries dead: corrupt run ${first.runId} (${first.code}) in the project store`,
+    );
+  }
+  const protectedIDs = new Set<string>();
+  for (const id of extraProtected ?? []) {
+    if (typeof id === "string" && id !== "") protectedIDs.add(id);
+  }
+  for (const id of loadWorkflowDepthActiveIDs(projectDir, options)) protectedIDs.add(id);
+  for (const run of listing.runs) {
+    for (const member of listMembers(run.runDir, options)) {
+      if (member.state !== "killed" && member.sessionID !== null) {
+        protectedIDs.add(member.sessionID);
+      }
+    }
+    for (const id of listPendingSessionRemovals(run.runDir, options)) protectedIDs.add(id);
+  }
+  return protectedIDs;
+}
+
+/**
+ * Record one created session's spawn depth (read-modify-write, fail-closed).
+ * At the entry cap, provably-dead entries (not bound to a live member, not
+ * pending removal, not caller-protected) are pruned first (#657 P3);
+ * entries for bound/pending sessions are never pruned. When no dead
+ * entries exist the write still refuses, now naming the store file and
+ * the remedy instead of bricking every later spawn silently.
+ */
 export function saveWorkflowSessionDepth(
   projectDir: string,
   sessionID: string,
   depth: number,
   options?: StoreOptions,
+  protectedSessionIDs?: Iterable<string>,
 ): void {
   const filePath = workflowDepthsFilePath(projectDir, options);
   const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
   const current = loadWorkflowSessionDepths(projectDir, options);
+  const isNew = !(validated.sessionID in current);
+  if (isNew && Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+    let protectedIDs: Set<string>;
+    try {
+      protectedIDs = workflowDepthProtectedSessionIDs(projectDir, options, protectedSessionIDs);
+    } catch (error) {
+      fail(
+        "invalid_input",
+        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and dead entries could not be proven prunable (${errorMessage(error)}); remedy: repair or remove the corrupt runs in the project store, or remove ${filePath} manually`,
+      );
+    }
+    protectedIDs.add(validated.sessionID);
+    for (const id of Object.keys(current)) {
+      if (!protectedIDs.has(id)) delete current[id];
+    }
+    if (Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+      fail(
+        "invalid_input",
+        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and every remaining entry is bound to a live member or pending removal; remedy: kill bound members (swarm_kill) or let pending removals drain, or remove ${filePath} manually`,
+      );
+    }
+  }
   current[validated.sessionID] = validated.depth;
   saveWorkflowSessionDepths(projectDir, current, options);
 }
@@ -3189,17 +3510,17 @@ function normalizeChannelForCompare(raw: string): string {
  * (domain-shaped). `user@alice.com`, `user@example.com`, and `@alice.com`
  * therefore produce NO mention (previously they false-woke `alice` /
  * `example`), while `@@alice` still parses as `alice` (all leading `@`
- * stripped, one normalization at every layer). Only tokens matching
- * {@link MEMBER_PATTERN} survive — the same filter the write path applies
- * in `collectMentionsAndChannels` — so agy-valid `parser_2` / `2fa`
- * handles become wake candidates while overlong / invalid tokens never do.
+ * stripped, one normalization at every layer; trailing hyphens too (#656:
+ * `@alice-` → `alice`, so a persisted mention is always addressable and a
+ * literal `alice-` member is still prefix-reached). Only tokens matching
+ * {@link MEMBER_PATTERN} survive — the same filter the write path applies in `collectMentionsAndChannels` — so agy-valid handles wake, overlong never do.
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
-    const normalized = name.toLowerCase();
+    const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
     if (!MEMBER_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
@@ -3285,8 +3606,8 @@ function parseBoardMessage(
       if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
       continue;
     }
-    const normalized = normalizeMemberName(mention).toLowerCase();
-    if (!mentions.includes(normalized)) mentions.push(normalized);
+    const normalized = trimHyphensEnd(normalizeMemberName(mention).toLowerCase()); // #656
+    if (normalized !== "" && !mentions.includes(normalized)) mentions.push(normalized);
   }
   const rawChannels = record["channels"];
   let channels: string[];
@@ -3467,7 +3788,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
       addChannel(requireChannelName(raw, "mention channel"));
       continue;
     }
-    const name = requireMemberName(raw, "mention");
+    const name = trimHyphensEnd(requireMemberName(raw, "mention")); // #656: explicit alice- → alice
     if (mentions.includes(name)) continue;
     if (mentions.length >= MAX_BOARD_MENTIONS) {
       fail(
@@ -5051,7 +5372,7 @@ export function wakesMember(
     // #382: stored candidates normalize exactly like wake identities
     // (trim, strip ALL leading `@`, lowercase) so a raw stored `@@alice`
     // wakes `alice` on the direct-API path too, not only via board parse.
-    candidates.add(normalizeWakeIdentity(mention));
+    candidates.add(trimHyphensEnd(normalizeWakeIdentity(mention))); // #656: stored alice- → alice
   }
   for (const mention of mentionsFromText(message.text)) {
     candidates.add(mention);
@@ -5263,11 +5584,14 @@ export interface MemberWorkspace {
   baseHead?: string;
   dirtyAtAdd?: boolean;
   /**
-   * Last refreshed uncommitted-work state (tracked modifications or
-   * untracked files) surveyed by `refreshMemberWorkspace` (#332). Absent
-   * on inherit/legacy records = unknown. A dirty workspace is never
-   * landed: `landMemberWorkspace` reports `landed=false` while dirty
-   * even at `commitsAhead=0`, and the plugin kill guard refuses a
+   * Last refreshed uncommitted-work state surveyed by
+   * `refreshMemberWorkspace` (#332; guard survey also covers
+   * skip-worktree modifications and, in fresh share/branch workspaces,
+   * ignored files — #663 P3; the inherit project survey covers
+   * skip-worktree but not ignored files — #658). Absent on
+   * legacy/never-dirty inherit records = unknown. A dirty workspace is
+   * never landed: `landMemberWorkspace` reports `landed=false` while
+   * dirty even at `commitsAhead=0`, and the plugin kill guard refuses a
    * non-force kill of a dirty workspace.
    */
   dirty?: boolean;
@@ -5275,8 +5599,9 @@ export interface MemberWorkspace {
   landed?: boolean;
   /**
    * Workspace HEAD commit sha recorded when `markWorkspaceLanded` marked
-   * the workspace landed (#525). Refresh revalidates `landed` against the
-   * live workspace HEAD and remove revalidates the share branch tip
+   * the workspace landed (#525; member branch tip in branch mode, #663).
+   * Refresh revalidates `landed` against the live workspace HEAD (branch
+   * tip in branch mode) and remove revalidates the share branch tip
    * against this marker, so later unmerged commits reopen the land guard
    * instead of staying sticky-landed. Absent on legacy records (fails
    * closed: landed:true alone is not trusted).
@@ -5513,7 +5838,7 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
 /** C0 controls + DEL: never valid inside a persisted registry string (#412). */
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
+    const code = value.codePointAt(index) ?? 0;
     if (code < 32 || code === 127) return true;
   }
   return false;
@@ -6220,8 +6545,8 @@ function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
 /**
  * Whitelisted member patch (state/model/channels/mentionsOnly/receipt
  * seqs/workspace/quotaRemaining; workspace merges present fields). Every
- * value is validated fail-closed; unknown fields are refused. Killed
- * members refuse patches (an empty patch is a no-op read, returned as-is).
+ * value is validated fail-closed; unknown fields are refused. `lastReadSeq` is monotonic (#656): a stale write clamps to the stored cursor under the lock while sibling fields still apply.
+ * Killed members refuse patches (an empty patch is a no-op read, returned as-is).
  */
 export function updateMember(
   runDir: string,
@@ -6256,7 +6581,7 @@ export function updateMember(
     if (validated.model !== undefined) member.model = validated.model;
     if (validated.channels !== undefined) member.channels = validated.channels;
     if (validated.mentionsOnly !== undefined) member.mentionsOnly = validated.mentionsOnly;
-    if (validated.lastReadSeq !== undefined) member.lastReadSeq = validated.lastReadSeq;
+    if (validated.lastReadSeq !== undefined) member.lastReadSeq = Math.max(member.lastReadSeq, validated.lastReadSeq); // #656: monotonic cursor, clamp under lock
     if (validated.lastPostSeq !== undefined) member.lastPostSeq = validated.lastPostSeq;
     if (validated.parkedSinceSeq !== undefined) member.parkedSinceSeq = validated.parkedSinceSeq;
     if (validated.workspace !== undefined) {
@@ -6661,10 +6986,19 @@ type GitBranchProbe = { state: "present" | "absent" } | { state: "failed"; resul
  * `rev-parse --verify --quiet` exits 1 for a genuinely absent ref and 128
  * for fatal errors (without --quiet a missing ref also exits 128). Only a
  * clean exit 1 is "absent"; spawn errors, signals, timeouts, and other
- * exits are probe failures that callers must fail closed on.
+ * exits are probe failures that callers must fail closed on. #663 (P3):
+ * a BROKEN ref also exits 1, but with a `warning: ignoring broken ref …`
+ * on stderr — any output on either stream means the probe did not
+ * cleanly establish absence, so it is a failure, never "absent".
  */
 function isGitRefAbsent(result: GitRunResult): boolean {
-  return result.spawnErrorCode === undefined && result.signal === null && result.status === 1;
+  return (
+    result.spawnErrorCode === undefined &&
+    result.signal === null &&
+    result.status === 1 &&
+    result.stdout.trim() === "" &&
+    result.stderr.trim() === ""
+  );
 }
 
 /**
@@ -6883,6 +7217,198 @@ function porcelainDirty(cwd: string, action: string): boolean {
   return result.stdout.trim() !== "";
 }
 
+/**
+ * Whether any ignored file is present in `cwd` (#663 P3, S10): the
+ * porcelain survey shows clean for `!!` ignored paths, so sole-copy WIP
+ * in an ignored path (e.g. a member's only copy of a `*.log` data file
+ * in a branch clone) was destroyed by an ordinary non-force kill.
+ * `--ignored=matching` collapses ignored directories to one line, so
+ * the answer is an existence check, not a full enumeration.
+ */
+function ignoredPresent(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.split("\n").some((line) => line.startsWith("!! "));
+}
+
+/**
+ * Whether any skip-worktree file's worktree content differs from its
+ * index blob (#663 P3, S11). Skip-worktree bits are deliberate git
+ * invisibility — `git status`/`ls-files --modified` hide the change —
+ * so compare content directly: `ls-files -v -s -z` tags each entry
+ * (`S ` = skip-worktree) with its index sha; a missing/unreadable file
+ * or a sha mismatch is changed sole-copy content. Spawn/signal/timeout
+ * failures fail closed (io); a plain hash-object failure (deleted
+ * file) counts as modified.
+ */
+/**
+ * Whether `path` is excluded by the repo's sparse-checkout patterns
+ * (last matching pattern wins; `!` negates). Reads
+ * `<gitDir>/info/sparse-checkout` via `rev-parse --git-dir` (worktree
+ * aware through the common dir would need `--git-common-dir`; the
+ * per-worktree info file is the one git itself consults for sparse
+ * patterns in linked worktrees). Missing/unreadable pattern file or a
+ * git probe failure fails closed as "not excluded" — callers treat
+ * that as modified, never clean. Pattern matching is the subset sparse
+ * checkout uses in practice: optional leading `/` anchors at the root,
+ * trailing `/` matches a directory prefix, `*`/`?`/`[...]` via glob
+ * translation per path segment (no `**` crossing unless written).
+ */
+/**
+ * Bounded glob matcher for one path segment (never regex): classic
+ * two-pointer wildcard match with `*`/`?` backtracking to the last star
+ * only — O(n·m) worst case on segment lengths, no catastrophic
+ * backtracking regardless of pattern (`*a*a*…b` vs 48×`a` stays linear-
+ * ish). `**` is treated as consecutive stars within the segment.
+ */
+function globSegmentMatches(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let starP = -1;
+  let starT = -1;
+  while (t < text.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      p += 1;
+      t += 1;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starP = p;
+      starT = t;
+      p += 1;
+    } else if (starP !== -1) {
+      p = starP + 1;
+      starT += 1;
+      t = starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p += 1;
+  return p === pattern.length;
+}
+
+/** Segment-wise glob match of `pattern` against `subject` (both `/`-joined). `**` segments span zero+ whole segments. */
+function globPathMatches(pattern: string, subject: string): boolean {
+  const pSegs = pattern.split("/");
+  const sSegs = subject.split("/");
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === pSegs.length) return si === sSegs.length;
+    const seg = pSegs[pi] as string;
+    if (seg === "**") {
+      for (let skip = si; skip <= sSegs.length; skip += 1) {
+        if (matchFrom(pi + 1, skip)) return true;
+      }
+      return false;
+    }
+    if (si >= sSegs.length) return false;
+    if (!globSegmentMatches(seg, sSegs[si] as string)) return false;
+    return matchFrom(pi + 1, si + 1);
+  };
+  return matchFrom(0, 0);
+}
+
+function sparsePatternExcludes(cwd: string, path: string): boolean {
+  // #669 CR: retained patterns are inert when sparse checkout is
+  // disabled (`git sparse-checkout disable` keeps the file) — only an
+  // effectively-enabled sparse checkout can make an omission clean.
+  const enabled = runGit(["-C", cwd, "config", "--get", "core.sparseCheckout"]);
+  if (!gitOk(enabled)) return false;
+  const flag = gitFirstLine(enabled).trim().toLowerCase();
+  if (flag !== "true" && flag !== "1" && flag !== "yes" && flag !== "on") return false;
+  const gitDirResult = runGit(["-C", cwd, "rev-parse", "--git-dir"]);
+  if (!gitOk(gitDirResult)) return false;
+  const gitDirRaw = gitFirstLine(gitDirResult);
+  if (gitDirRaw === "") return false;
+  const gitDir = isAbsolute(gitDirRaw) ? gitDirRaw : join(cwd, gitDirRaw);
+  let content: string;
+  try {
+    content = readTextNoFollow(join(gitDir, "info", "sparse-checkout"));
+  } catch {
+    return false;
+  }
+  let excluded = false;
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    const pattern = (negated ? line.slice(1) : line).trim();
+    if (pattern === "") continue;
+    const anchored = pattern.startsWith("/");
+    const pat = anchored ? pattern.slice(1) : pattern;
+    const dirOnly = pat.endsWith("/");
+    const patCore = dirOnly ? pat.slice(0, -1) : pat;
+    const subjects = dirOnly
+      ? path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))
+      : [path];
+    const matched = subjects.some(
+      (subject) =>
+        globPathMatches(patCore, subject) ||
+        (!anchored && globSegmentMatches(patCore, subject.split("/").pop() ?? subject)),
+    );
+    // Sparse-checkout polarity is INVERTED vs .gitignore: a plain
+    // pattern INCLUDES, a `!` pattern EXCLUDES. Last match wins.
+    if (matched) excluded = negated;
+  }
+  return excluded;
+}
+
+function skipWorktreeModified(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "ls-files", "-v", "-s", "-z"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  for (const entry of result.stdout.split("\0")) {
+    if (!entry.startsWith("S ")) continue;
+    // Entry shape: `S <mode> <index-sha> <stage>\t<path>` (-z: unquoted).
+    const tab = entry.indexOf("\t");
+    if (tab < 0) return true;
+    const indexSha = entry.slice(2, tab).split(" ")[1]?.toLowerCase() ?? "";
+    const path = entry.slice(tab + 1);
+    if (path === "" || !GIT_SHA_PATTERN.test(indexSha)) return true;
+    const hash = runGit(["-C", cwd, "hash-object", "--", path]);
+    if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
+    if (!gitOk(hash)) {
+      // A sparse-checkout omission is also skip-worktree but deliberately
+      // absent from the worktree (`ls-files --sparse` still lists it, as
+      // it does for a deleted skip-worktree file — probe output alone
+      // cannot distinguish them). The sparse-checkout pattern file is
+      // the authority: a path excluded by the last matching pattern was
+      // intentionally omitted (clean); a path the patterns include that
+      // is missing was deleted (modified). Non-sparse repos have no
+      // exclusion, so every hash failure there stays modified.
+      let present = true;
+      try {
+        lstatSync(join(cwd, path));
+      } catch {
+        present = false;
+      }
+      if (!present && sparsePatternExcludes(cwd, path)) continue;
+      return true;
+    }
+    if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
+  }
+  return false;
+}
+
+/**
+ * Dirty survey behind the land/kill guards (#332, extended #663 P3):
+ * porcelain dirt short-circuits; otherwise skip-worktree modifications
+ * count, and — for fresh member workspaces only (`includeIgnored`) —
+ * ignored files count too. A share worktree / branch clone starts
+ * without ignored files (seeding excludes them, a clone never copies
+ * them), so an ignored file found there is member-created sole-copy
+ * WIP; the accepted tradeoff is that member build outputs veto a
+ * non-force kill (force remains available). The project survey for
+ * inherit members passes `includeIgnored: false`: the project tree is
+ * not fresh, ignored build artifacts are ubiquitous there, and an
+ * inherit kill deletes nothing (#658). Bare repos have no work tree
+ * to survey (#338).
+ */
+function guardDirty(cwd: string, action: string, includeIgnored: boolean): boolean {
+  if (isBareRepository(cwd, action)) return false;
+  if (porcelainDirty(cwd, action)) return true;
+  if (skipWorktreeModified(cwd, action)) return true;
+  if (includeIgnored && ignoredPresent(cwd, action)) return true;
+  return false;
+}
+
 function gitHeadSha(cwd: string, action: string): string {
   const result = runGit(["-C", cwd, "rev-parse", "HEAD"]);
   if (!gitOk(result)) return failGitIo(action, result);
@@ -6911,9 +7437,19 @@ function workspaceHeadContainedInProject(
     wsDir,
     `cannot read workspace HEAD to check land state for member ${memberName}`,
   );
+  return shaContainedInProject(runDir, wsHead, memberName, options);
+}
+
+/** Whether `sha` is already contained in the project HEAD (#663 branch-tip leg). */
+function shaContainedInProject(
+  runDir: string,
+  sha: string,
+  memberName: string,
+  options?: WorkspaceOptions,
+): boolean {
   const handle = loadRun(runDir, options);
   const projectDir = canonicalProjectDir(handle.projectDir);
-  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", wsHead, "HEAD"]);
+  const result = runGit(["-C", projectDir, "merge-base", "--is-ancestor", sha, "HEAD"]);
   if (result.spawnErrorCode !== undefined || result.signal !== null) {
     return failGitIo(`cannot check land state for member ${memberName}`, result);
   }
@@ -6957,10 +7493,15 @@ function replaceMemberWorkspace(
  *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
  *
  * The member must exist and be live; `projectDir` is canonicalized with
- * {@link canonicalProjectDir} semantics (missing dir fails `not_found`).
- * Idempotence: a member already holding a workspace path returns it
- * unchanged when mode+path match this request, and fails `invalid_member`
- * otherwise. Git failures fail closed (`io`) with no record update and a
+ * {@link canonicalProjectDir} semantics (missing dir fails `not_found`)
+ * and must be the run's recorded project or a worktree of the same
+ * repository — a foreign-repo `projectDir` fails `invalid_member` before
+ * any git mutation (#663 P2, #534). Idempotence: a member already holding
+ * a workspace path returns it unchanged when mode+path match this
+ * request, and fails `invalid_member` otherwise; a path-present
+ * share/branch record without `baseHead` fails closed (`io`) instead of
+ * returning an uncountable workspace (#663 P2). Git failures fail closed
+ * (`io`) with no record update and a
  * best-effort cleanup of any partially created wsDir. A post-publication
  * failure after `members.json` lands (`RunError.published`, #7) propagates
  * WITHOUT cleanup so the published workspace checkout/branch survive.
@@ -7108,6 +7649,24 @@ function createMemberWorkspaceInner(
     return failInvalidMember(`cannot create a workspace for killed member: ${member.name}`);
   }
   const canonicalProject = canonicalProjectDir(projectDir);
+  // #663 (P2): the caller checkout must be the run's recorded project or a
+  // worktree of the same repository (#534 — the same validation
+  // refresh/remove apply via validatedWorkspaceRoot against the trusted
+  // run project). A foreign-repo projectDir fails invalid_member BEFORE
+  // any worktree/branch/exclude mutation; previously it persisted a
+  // foreign rootDir that refresh/remove then refused forever (a permanent
+  // cross-repo wedge). The run project itself skips the git listing so
+  // non-repo runs keep their existing behavior (share/branch fail io at
+  // the git legs, inherit needs no git).
+  const canonicalRunProject = canonicalProjectDir(loadRun(dir, options).projectDir);
+  if (canonicalProject !== canonicalRunProject) {
+    const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
+    if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalProject, root))) {
+      return failInvalidMember(
+        `member ${member.name} workspace projectDir escapes the run project's repository: ${boundedEcho(canonicalProject)}`,
+      );
+    }
+  }
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
   const expectedPath =
     mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
@@ -7121,6 +7680,16 @@ function createMemberWorkspaceInner(
     const existingExpected =
       mode === "inherit" ? existingRoot : join(existingRoot, ".teamwork-workspaces", runId, member.name);
     if (member.workspace.mode === mode && (existingPath === expectedPath || existingPath === existingExpected)) {
+      // #663 (P2): a path-present share/branch record without baseHead has
+      // an unknown ahead-count; returning it as-is would let refresh/land
+      // report commitsAhead=0 and launder sole-copy commits into a kill.
+      // Fail closed (io), mirroring refresh.
+      if (mode !== "inherit" && member.workspace.baseHead === undefined) {
+        return fail(
+          "io",
+          `cannot create workspace for member ${member.name}: existing workspace record has a path but no baseHead`,
+        );
+      }
       return { ...member.workspace };
     }
     return failInvalidMember(
@@ -7367,13 +7936,21 @@ function createMemberWorkspaceInner(
 /**
  * Refresh a share/branch workspace's `commitsAhead`, `dirty`, and
  * `landed` (§3.2): `git rev-list --count <baseHead>..HEAD` plus a
- * porcelain survey inside the workspace (an absent `baseHead` refreshes
- * the count to 0; a recorded-but-unreachable baseHead fails `io`). A
+ * porcelain survey inside the workspace (a path-present record with an
+ * absent `baseHead` fails closed `io` — the ahead-count is unknown and
+ * must never read as 0/landed, #663 P2 cf. #525; a
+ * recorded-but-unreachable baseHead fails `io`). A
  * clean workspace whose HEAD is already an ancestor of the project HEAD
- * auto-sets `landed` (#524). Persists via `updateMember` and returns the
- * workspace record. `inherit` returns the record unchanged. The stored path
- * is shape-checked against the exact `.teamwork-workspaces/<runId>/<member>`
- * root first.
+ * auto-sets `landed` (#524). In branch mode the count is the union over
+ * HEAD and the member branch tip (`teamwork/<runId>/<member>` inside the
+ * clone), and landed revalidation/auto-land require the branch tip
+ * contained too — detaching HEAD or switching branches must not hide
+ * sole-copy branch commits from the land guard (#663). Persists via
+ * `updateMember` and returns the workspace record. For `inherit` the
+ * project tree is surveyed for dirty edits instead (#658; ignored files
+ * excluded) and a clean, previously-unsurveyed inherit record returns
+ * unchanged. The stored path is shape-checked against the exact
+ * `.teamwork-workspaces/<runId>/<member>` root first.
  */
 export function refreshMemberWorkspace(
   runDir: string,
@@ -7394,7 +7971,34 @@ function refreshMemberWorkspaceInner(
 ): MemberWorkspace {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
-  if (member.workspace.mode === "inherit") return { ...member.workspace };
+  if (member.workspace.mode === "inherit") {
+    // #658 (P3): inherit is the project tree itself, so the dirty veto
+    // must survey it — returning the record unsurveyed read as clean
+    // (landed:true) and a non-force kill flagged the member despite
+    // dirty edits. Survey the validated workspace root (run project or
+    // its persisted linked-worktree root, #534) with porcelain +
+    // skip-worktree dirt, never ignored files (see guardDirty). A
+    // non-git project has no dirty state to survey and returns the
+    // record unchanged, as does a clean survey with no stale dirty
+    // flag — the legacy inherit record shape is preserved.
+    const handle = loadRun(dir, options);
+    const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+    if (gitCommonDirFor(canonicalRunProject) === null) return { ...member.workspace };
+    const surveyRoot = validatedWorkspaceRoot(member, canonicalRunProject);
+    const dirty = guardDirty(
+      surveyRoot,
+      `cannot survey project status for inherit member ${member.name}`,
+      false,
+    );
+    if (!dirty && member.workspace.dirty !== true) return { ...member.workspace };
+    const surveyed: MemberWorkspace = { ...member.workspace, dirty };
+    if (dirty) surveyed.landed = false;
+    // #552: killed members refuse registry patches — return the fresh
+    // survey read-only.
+    if (member.state === "killed") return surveyed;
+    const updated = updateMember(dir, member.name, { workspace: surveyed }, options);
+    return { ...updated.workspace };
+  }
   // #533: a pathless share/branch record is legitimate before workspace
   // creation (e.g. CLI `add --workspace share|branch`). There is no
   // workspace to survey/refresh: treat it as a no-op like inherit. This
@@ -7406,6 +8010,8 @@ function refreshMemberWorkspaceInner(
   const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
   const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
   let commitsAhead = 0;
+  let branchTipSha: string | undefined;
+  let branchRef: string | undefined;
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
     if (!GIT_SHA_PATTERN.test(baseHead)) {
@@ -7422,11 +8028,56 @@ function refreshMemberWorkspaceInner(
       return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
     }
     commitsAhead = Number(text);
+    if (member.workspace.mode === "branch") {
+      // #663: in branch mode the member branch lives only inside the clone,
+      // so a detached/switched HEAD must not hide its commits. Count the
+      // union of baseHead..HEAD and baseHead..<member branch>; a failed tip
+      // probe fails closed (io), an absent branch falls back to HEAD-only.
+      const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
+      const tip = shareBranchTip(wsDir, derivedBranch);
+      if (tip.state === "failed") {
+        return fail("io", `cannot read member branch tip to refresh workspace for member ${member.name}`);
+      }
+      if (tip.state === "present") {
+        branchTipSha = tip.sha;
+        branchRef = derivedBranch;
+        const unionResult = runGit([
+          "-C",
+          wsDir,
+          "rev-list",
+          "--count",
+          `${baseHead}..HEAD`,
+          `${baseHead}..${derivedBranch}`,
+        ]);
+        if (!gitOk(unionResult)) {
+          return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
+        }
+        const unionText = gitFirstLine(unionResult);
+        if (!/^[0-9]+$/.test(unionText)) {
+          return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(unionText)}`);
+        }
+        commitsAhead = Number(unionText);
+      }
+    }
+  } else {
+    // #663 (P2): a path-present share/branch record without baseHead has
+    // an unknown ahead-count — without baseHead there is nothing to count
+    // from (the branch tip alone cannot count ahead). Fail closed (io)
+    // like #525's landedHead-missing precedent; never refresh the count
+    // to 0, which land/the kill guard would read as landed and destroy
+    // sole-copy branch commits.
+    return fail(
+      "io",
+      `cannot refresh workspace for member ${member.name}: workspace record has a path but no baseHead`,
+    );
   }
-  // Uncommitted work is member work too (#332): survey porcelain state
-  // alongside the commit count so land/kill guards can refuse to
-  // destroy dirty trees. Fails closed (io) like the rev-list leg.
-  const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
+  // Uncommitted work is member work too (#332): survey the guard dirt
+  // state alongside the commit count so land/kill guards can refuse to
+  // destroy dirty trees. #663 (P3): the guard survey also sees
+  // skip-worktree modifications and ignored sole-copy files in this
+  // fresh workspace, which porcelain alone hides. Fails closed (io)
+  // like the rev-list leg.
+  const dirty = guardDirty(wsDir, `cannot survey workspace status for member ${member.name}`, true);
   // #524/#525: a clean workspace whose HEAD commit is already contained in
   // the project HEAD (e.g. its branch was merged) counts as landed without
   // an explicit mark. An explicit landed:true is revalidated against the
@@ -7439,10 +8090,27 @@ function refreshMemberWorkspaceInner(
       wsDir,
       `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
     );
-    landed = headSha === member.workspace.landedHead.toLowerCase();
+    if (branchTipSha !== undefined && branchRef !== undefined) {
+      // #663 branch mode: the explicit-land pin is the member branch tip.
+      // Landed holds only while the tip still equals the pin AND HEAD has
+      // no commits beyond the tip (detaching to an ancestor is fine; a new
+      // divergent commit on detached HEAD reopens the guard).
+      const beyond = runGit(["-C", wsDir, "merge-base", "--is-ancestor", "HEAD", `refs/heads/${branchRef}`]);
+      if (beyond.spawnErrorCode !== undefined || beyond.signal !== null) {
+        return failGitIo(`cannot revalidate land state for member ${member.name}`, beyond);
+      }
+      landed = branchTipSha === member.workspace.landedHead.toLowerCase() && beyond.status === 0;
+    } else {
+      landed = headSha === member.workspace.landedHead.toLowerCase();
+    }
   }
   if (!dirty && !landed && commitsAhead > 0) {
     landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
+    if (landed && branchTipSha !== undefined) {
+      // #663: a detached HEAD at baseHead is trivially contained; the
+      // member branch tip must be contained in the project too.
+      landed = shaContainedInProject(dir, branchTipSha, member.name, options);
+    }
   }
   // #552: killed members refuse registry patches (updateMember), but a
   // leftover workspace still needs an accurate land-guard refresh before a
@@ -7495,13 +8163,26 @@ export function markWorkspaceLanded(
   // #525: bind landed:true to the workspace HEAD sha at marking time so a
   // later unmerged commit reopens the land guard on refresh/remove. Inherit
   // and pathless records have no workspace branch to pin; mark them without
-  // a marker (refresh returns them unchanged).
+  // a marker (refresh returns them unchanged). #663 branch mode: pin the
+  // member branch tip instead of HEAD — marking while HEAD is detached at
+  // baseHead must not launder sole-copy branch commits, and refresh
+  // revalidates against that same tip.
   let landedHead: string | undefined;
   if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
-    landedHead = gitHeadSha(
-      refreshed.path,
-      `cannot read workspace HEAD to mark landed for member ${memberName}`,
-    );
+    if (refreshed.mode === "branch" && refreshed.branch !== undefined) {
+      const tip = shareBranchTip(refreshed.path, refreshed.branch);
+      if (tip.state === "failed") {
+        return fail("io", `cannot read member branch tip to mark landed for member ${memberName}`);
+      }
+      landedHead = tip.state === "present"
+        ? tip.sha
+        : gitHeadSha(refreshed.path, `cannot read workspace HEAD to mark landed for member ${memberName}`);
+    } else {
+      landedHead = gitHeadSha(
+        refreshed.path,
+        `cannot read workspace HEAD to mark landed for member ${memberName}`,
+      );
+    }
   }
   const workspacePatch: MemberWorkspace = { ...refreshed, landed: true };
   if (landedHead !== undefined) {
@@ -7856,6 +8537,162 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
 }
 
 /**
+ * Exact UTF-8 byte length of `JSON.stringify(text)` without materializing
+ * the escaped string. Mirrors well-formed `JSON.stringify` escaping:
+ * short escapes are 2 bytes, other C0 controls and lone surrogates become
+ * 6-byte `\uXXXX`, a surrogate pair is emitted raw as 4 UTF-8 bytes, and
+ * any other code unit is raw UTF-8 (1–3 bytes).
+ */
+function jsonStringByteLength(text: string): number {
+  let bytes = 2;
+  for (let index = 0; index < text.length; index += 1) {
+    const codeUnit = text.charCodeAt(index);
+    if (
+      codeUnit === 0x22 ||
+      codeUnit === 0x5c ||
+      codeUnit === 0x08 ||
+      codeUnit === 0x09 ||
+      codeUnit === 0x0a ||
+      codeUnit === 0x0c ||
+      codeUnit === 0x0d
+    ) {
+      bytes += 2;
+    } else if (codeUnit < 0x20) {
+      bytes += 6;
+    } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : -1;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      bytes += 6;
+    } else if (codeUnit < 0x80) {
+      bytes += 1;
+    } else if (codeUnit < 0x800) {
+      bytes += 2;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Exact byte length of the serialization {@link serializeJsonWithinLimit}
+ * would measure, computed formulaically with an iterative walk (#654):
+ * compact overhead per entry/element, or — for the pretty form — each
+ * newline + 2-space indent level per entry/element plus the closing
+ * newline + indent, and the trailing newline. No serialized string is
+ * materialized, so a deeply nested input cannot amplify into an
+ * O(depth²) pretty string before the size gate refuses it; work stays
+ * proportional to the input the caller already built. Strictness mirrors
+ * {@link assertJsonValue} (the walk re-reads properties, so a value that
+ * changed between the two walks still fails closed coded, never raw),
+ * and any raw throw is converted to the artifact's RunError code.
+ */
+function exactSerializedByteLength(
+  value: unknown,
+  code: RunErrorCode,
+  what: string,
+  pretty: boolean,
+): number {
+  const notSerializable = (detail: string): never =>
+    fail(code, `${what} is not JSON-serializable: ${detail}`);
+  try {
+    let total = pretty ? 1 : 0;
+    const ancestors = new Set<object>();
+    type SizeFrame =
+      | { kind: "enter"; value: unknown; depth: number }
+      | { kind: "exit"; value: object };
+    const stack: SizeFrame[] = [{ kind: "enter", value, depth: 0 }];
+    while (stack.length > 0) {
+      const frame = stack.pop() as SizeFrame;
+      if (frame.kind === "exit") {
+        ancestors.delete(frame.value);
+        continue;
+      }
+      const current = frame.value;
+      const depth = frame.depth;
+      if (current === null) {
+        total += 4;
+        continue;
+      }
+      if (typeof current === "string") {
+        total += jsonStringByteLength(current);
+        continue;
+      }
+      if (typeof current === "boolean") {
+        total += current ? 4 : 5;
+        continue;
+      }
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable("non-finite number");
+        total += JSON.stringify(current).length;
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(`unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable("cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable("symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable("array with non-index properties");
+          }
+        }
+        const count = current.length;
+        if (count === 0) {
+          total += 2;
+          continue;
+        }
+        total += pretty
+          ? 2 + (1 + 2 * depth) + count * (1 + 2 * (depth + 1)) + (count - 1)
+          : 2 + (count - 1);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = count - 1; index >= 0; index -= 1) {
+          stack.push({ kind: "enter", value: current[index], depth: depth + 1 });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        const keys = Object.keys(obj);
+        const count = keys.length;
+        if (count === 0) {
+          total += 2;
+          continue;
+        }
+        // Pretty per entry: newline + indent(depth+1) + key + ": " ;
+        // compact per entry: key + ":".
+        total += pretty
+          ? 2 + (1 + 2 * depth) + (count - 1) + count * (1 + 2 * (depth + 1) + 2)
+          : 2 + (count - 1) + count;
+        for (const key of keys) total += jsonStringByteLength(key);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = count - 1; index >= 0; index -= 1) {
+          stack.push({
+            kind: "enter",
+            value: (obj as Record<string, unknown>)[keys[index] as string],
+            depth: depth + 1,
+          });
+        }
+      }
+    }
+    return total;
+  } catch (error) {
+    if (isRunError(error)) throw error;
+    fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+}
+
+/**
  * Serialize an artifact input under its byte cap (#153/#162). Runs the strict
  * JSON-value check BEFORE any property reads in the shape validators, so
  * non-object, BigInt, circular, and getter-throwing inputs fail closed with
@@ -7863,7 +8700,10 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
  * keeps the §8 view rule (serialized bytes must be <64KB); plan uses the
  * inclusive {@link MAX_PLAN_BYTES} maximum. `pretty` measures the WRITTEN
  * (2-space + trailing newline) serialization so validator acceptance
- * predicts write acceptance (#423).
+ * predicts write acceptance (#423). The exact byte length is computed
+ * BEFORE any stringify (#654) and over-cap inputs refuse with the same
+ * message as before, so a pretty string is only ever materialized when
+ * the exact length is already within the cap.
  */
 function serializeJsonWithinLimit(
   value: unknown,
@@ -7874,6 +8714,15 @@ function serializeJsonWithinLimit(
   pretty = false,
 ): void {
   assertJsonValue(value, code, what);
+  const exactBytes = exactSerializedByteLength(value, code, what, pretty);
+  if (exclusiveMax ? exactBytes >= maxBytes : exactBytes > maxBytes) {
+    fail(
+      code,
+      exclusiveMax
+        ? `${what} must be <64KB (written ${exactBytes} bytes)`
+        : `${what} must be at most ${maxBytes} bytes (serialized ${exactBytes} bytes)`,
+    );
+  }
   let serialized: string | undefined;
   try {
     serialized = pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
@@ -7905,6 +8754,32 @@ function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: str
   } catch (error) {
     return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
   }
+}
+
+/**
+ * Single snapshot for artifact writes (#654): parse the exact string
+ * {@link stringifyArtifactForWrite} produced and re-validate that plain
+ * snapshot; write paths persist and return the snapshot, never the
+ * caller's (possibly getter-backed) object again. A mutating getter that
+ * swaps a value between validation and serialization therefore either
+ * fails coded here (invalid serialized form) or persists only the
+ * validated serialized form — it can never sneak a corrupt artifact past
+ * the validator. Written bytes are the exact snapshotted string, so
+ * honest inputs stay byte-identical to the direct pretty serialization.
+ */
+function validatedArtifactSnapshot(
+  content: string,
+  code: RunErrorCode,
+  what: string,
+  validate: (value: unknown) => unknown,
+): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch (error) {
+    return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+  return validate(parsed);
 }
 
 /** Code-unit (UTF-16) key order: deterministic across hosts/locales (no localeCompare). */
@@ -8168,12 +9043,17 @@ function readStoredViewSeq(viewPath: string): number | undefined {
  */
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
-  const validated = validateView(view);
-  const content = stringifyArtifactForWrite(validated, "invalid_view", "view");
+  const inputChecked = validateView(view);
+  const content = stringifyArtifactForWrite(inputChecked, "invalid_view", "view");
   const writtenBytes = byteLength(content);
   if (writtenBytes >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
+  // #654: re-validate the serialized snapshot; seq/return below read it,
+  // never the caller's object again.
+  const validated = validatedArtifactSnapshot(content, "invalid_view", "view", (value) =>
+    validateView(value),
+  ) as ViewArtifact;
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
@@ -8361,19 +9241,30 @@ export interface WritePlanOptions extends StoreOptions {
  */
 export function writePlan(runDir: string, plan: unknown, options?: WritePlanOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
-  const validated = validatePlan(plan);
-  const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
+  const inputChecked = validatePlan(plan);
+  const content = stringifyArtifactForWrite(inputChecked, "invalid_plan", "plan");
   const writtenBytes = byteLength(content);
   if (writtenBytes > MAX_PLAN_BYTES) {
     fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
   }
+  // #654: re-validate the serialized snapshot; the compare-and-swap below
+  // and the return read it, never the caller's object again.
+  const validated = validatedArtifactSnapshot(content, "invalid_plan", "plan", (value) =>
+    validatePlan(value),
+  ) as Plan;
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
   const planPath = join(dir, "plan.json");
   return withBoardLock(dir, (lock, lockPath) => {
     if (options?.expectedPlan !== undefined) {
-      const expected = validatePlan(options.expectedPlan);
+      // #654: snapshot the CAS expectation the same way as the write
+      // itself, so canonicalJson compares plain validated data only.
+      const expectedChecked = validatePlan(options.expectedPlan);
+      const expectedContent = stringifyArtifactForWrite(expectedChecked, "invalid_plan", "plan");
+      const expected = validatedArtifactSnapshot(expectedContent, "invalid_plan", "plan", (value) =>
+        validatePlan(value),
+      ) as Plan;
       let storedRaw: unknown;
       try {
         const storedContent = readTextNoFollow(planPath);

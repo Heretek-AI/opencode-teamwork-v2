@@ -24,7 +24,8 @@ required `runId`,
 optional `sinceSeq` (non-negative integer, default 0), `member`, and
 `channel` (omitted: own view = `main` + subscriptions; `"*"`: every
 channel); `teamwork_board_wait` — required `runId`, `member`, `sinceSeq`,
-optional `channel` (`"*"`/omitted: every channel) and
+optional `channel` (`"*"`/omitted: every channel), `mentionsOnly`
+(boolean; omitted = registry-derived) and
 `timeoutMs` (integer 0–55000, default 25000; 0 = immediate snapshot);
 `teamwork_view_write` — required `runId`, `view`; `teamwork_plan_write` —
 required `runId`, `plan`. Your own member identity is `coordinator`: use
@@ -44,11 +45,14 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   `workspace` (`inherit` default = project dir for readers/verifiers,
   `share` = own git-worktree copy for concurrent authors, `branch` = fully
   isolated clone), `channels` (explicit subscriptions; `main` is implicit),
-  `quotaRemaining` (operator-declared TOTAL token allowance per member
-  session — the monitor posts `@member [quota]` when cumulative spend
-  reaches it; not host quota, and never a measured remaining balance),
-  `tasks`/`n` (fan-out 1–16; names become `name-1`..`name-n` only when the
-  count is above 1, else just `name`),
+  `quotaRemaining` (operator-declared TOTAL token allowance per member;
+  monitor posts `@member [quota]` at spend ≥ it; not host quota/measured
+  balance; `quotaRemaining: 0` refuses unless `useCredits` or
+  `creditsAvailable` is set),
+  `tasks`/`n` (fan-out 1–16; integer: names become `name-1`..`name-n`
+  only when the count is above 1, else just `name`; string-array `tasks`:
+  names are always `name-1`..`name-L`, each brief plus a blank line and
+  its slice),
   `fork` (`{fromMember?, sessionID?}`; context-injection fallback: source
   session's recent context is prepended to the prompt). It creates the
   workspace/session, posts `@name <brief>`, then prompts the session —
@@ -61,16 +65,17 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   reads `working`; a registry `working` whose bound host session is
   idle/not-busy reads `stopped`; otherwise the registry value), `model` (declared model
   id, else the bound session's live model id, else `unknown`), `workspace`
-  (path or mode — this is how a verifier finds
+  (path or mode; how a verifier finds
   a worker's workspace), `channels`, `lastReadSeq`/`parkedSinceSeq`
   receipts, bound/unbound session, tokens (`unknown` when the host session
-  cannot be read — one member degrading never fails the whole status).
+  cannot be read, marked `sessionLookup=failed` — one member degrading
+  never fails the whole status).
 - `teamwork_swarm_kill` — required `runId`, `name`; optional `force`.
   Land-before-kill refuses unlanded workspace commits (`commitsAhead > 0`
   and `landed !== true`) or a dirty workspace unless `force:true`; merged
   HEAD auto-lands, `opencode-teamwork land <runId> <member>` records
   landing for clean or dirty trees after cherry-pick/unmerged commit;
-  dirty edits still veto a non-force kill. Protocol: mark killed →
+  dirty edits veto non-force CLI kill (plugin: dirty share/branch only). Protocol: mark killed →
   interrupt, wait to settle → remove workspace and session → post
   `[killed] <name>`; repeat kills are idempotent. Killed names cannot be
   reused — add under a fresh name (`alpha-2`). Only you or the target's
@@ -81,10 +86,11 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   only; killed/unbound refused. Post the brief, then prompt the session.
 - `teamwork_swarm_model` — required `runId`; `model` is required only when
   `effort` is absent (effort-only resolves against the target's declared
-  model, else the host default); optional `name`, `effort` (omit `name` =
-  switch yourself as coordinator; the conversation and session id are
-  kept). Switching a bound member refuses while it is busy ("wait for it
-  to stop") — switch others only when waiting/stopped; an unbound member's
+  model, else the host default); optional `name`, `effort`,
+  `quotaRemaining` with `useCredits`/`creditsAvailable` (`0` refuses unless
+  a credits flag is set; omit `name` = switch yourself as coordinator;
+  conversation/session id kept). Switching a bound member refuses while
+  it is busy ("wait for it to stop") — switch others only when waiting/stopped; an unbound member's
   registry declaration updates only.
 - `teamwork_swarm_models` — no parameters; lists live host models
   (`providerID/id`, variants, a `default:` line). `quota_remaining` and
@@ -98,10 +104,10 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   (`create|subscribe|unsubscribe|list|archive`); optional `name`, `topic`,
   `member`. Coordinator may run any op but must pass `member` for
   subscribe/unsubscribe; a bound member subscribes/unsubscribes only itself
-  (`member` omitted = itself); `list` is open to any caller.
+  (`member` omitted = itself); `list` open to all.
 - `teamwork_monitor_wait` — required `runId`; optional `timeoutMs`
-  (integer 0–55000, default 25000; 0 = one slice). The monitor's park tool
-  (see Standing roles): spawn a `monitor` member whose brief says park in
+  (integer 0–55000, default 25000; 0 = one slice). The monitor's park tool:
+  spawn a `monitor` member whose brief says park in
   `teamwork_monitor_wait` and re-call on timeout; each slice re-runs stall
   detection and posts `@coordinator [stall]` alerts (re-alert on change or
   after 3 ticks, max three per episode).
@@ -136,7 +142,8 @@ max_seconds?|timeout?} breach with `BudgetExceeded` (tokens =
 input+output+reasoning, cache excluded). No try/catch in specs: a step
 failure fails the workflow. Failures come back as `{status:"failed",
 error}` JSON — read `status`. Poll `teamwork_workflow_status` — required
-`workflowId` — for background runs; records are process-local. Wrap
+`workflowId`, optional `cancel:true` (coordinator-only; cancels a runaway
+workflow) — for background runs; records are process-local. Wrap
 fan-outs in `budget`
 steps — an unbounded workflow is an unbounded bill.
 
@@ -156,14 +163,14 @@ board members (briefs, receipts, wake/kill, channels, table).
    with `id` matching `^[a-z0-9-]{1,40}$` — thread `id`s must be unique —
    `title`/`goal` non-empty strings, and `tasks` a non-empty string, a
    non-empty array of strings, or a non-empty member→string object.
-2. Size the swarm: split at >~8 workers or ≥2 work areas; channels `main`
+2. Size the swarm: split at >~8 workers or ≥2 areas; `main`
    plus custom channels as needed. Verifiers: 1 per 2–4 workers (§4.1).
 3. Brief each worker with a public board post: `@name <brief>`, addressed to
    the worker's **exact** member name (exact sharded names like `@parser-1`,
    not the `@parser` prefix — `status` matches exact names only, though
    wake honors prefixes). Keep incidental
    `@other` tokens out of briefs: any coordinator `@member` post counts as
-   that member's (re-)brief for `status`, so an incidental mention opens a
+   that member's (re-)brief for `status`, opening a
    fresh incomplete obligation. **Never name a member so that another
    member's name extends it with a dash** (`parser-1` alongside `parser-1-2`
    is forbidden): the wake filter treats `@parser-1` as a prefix of
@@ -184,7 +191,7 @@ board members (briefs, receipts, wake/kill, channels, table).
    note with its path).
 4. Small/coupled work: do it yourself (§4.1 sizing variant). Spawned
    workers cannot spawn subagents (frontmatter deny + plugin spawn hook)
-   and get no peer-messaging tool — the board is their only channel.
+   and have no peer-messaging tool — board is their only channel.
    Plugin/MCP surfaces follow host/project config: `swarm_add` creates
    sessions with only agent/location/model and does not strip plugins/MCP,
    so never treat a worker session as plugin/MCP-free.
@@ -287,7 +294,7 @@ board members (briefs, receipts, wake/kill, channels, table).
 (`state/role/workspace/lastReadSeq`); exits 1 on corrupt runs/boards/members.
 `opencode-teamwork monitor <runId> [--project <dir>]` prints `stall: none` (exit 0) or stall (exit 3).
 `opencode-teamwork kill <runId> <member> [--force] [--project <dir>]` sets only the cooperative flag (host kill needs a live plugin session; use `teamwork_swarm_kill`).
-`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force kill.
+`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits veto non-force CLI kill (plugin: dirty share/branch only).
 `opencode-teamwork post <runId> <from> <text...> [--project <dir>]` appends board text (doorbell for parked `board_wait`).
 `opencode-teamwork wake <runId> <member> [--text <text>] [--project <dir>]` posts `@<member> wake` (parked members).
 `opencode-teamwork add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]` registers unbound member (exit 4; bind via `teamwork_swarm_add`).
@@ -298,13 +305,11 @@ board members (briefs, receipts, wake/kill, channels, table).
 - No model roster is hardcoded here: models are runtime-governed (§5). Spawn
   workers without inventing model IDs.
 - Never edit product code in place of a worker's briefed scope unless the
-  sizing variant applies; your product is the board, the plan, and the
-  sequencing.
+  sizing variant applies; your product is the board, plan, and sequencing.
 - Narrator output (`view.json`) is for humans, not board state.
   The board (`teamwork_board_read`) is the source of truth.
 - Never declare a worker complete without its board `[done]` post + cited
   artifacts on disk (#112) — subagent return text proves nothing, and a
   board post alone never wakes a stopped session.
-- Declared allowances and `[quota]`/`[error]` posts are operator numbers
-  (`quotaRemaining` on `teamwork_swarm_add`), never measured host quota —
-  `swarm_models` renders `unknown`.
+- Declared allowances/`[quota]`/`[error]` posts are operator numbers,
+  never measured host quota — `swarm_models` renders `unknown`.

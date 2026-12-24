@@ -142,6 +142,7 @@ import {
   CHANNEL_PATTERN,
   ID_PATTERN,
   MAX_BOARD_TEXT_BYTES,
+  MAX_CHANNEL_TOPIC_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
   MAX_REGISTRY_STRING_BYTES,
@@ -155,6 +156,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  clearPendingSessionRemoval,
   createChannel,
   createMemberWorkspace,
   createRun,
@@ -165,6 +167,7 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  listPendingSessionRemovals,
   listRunsDetailed,
   loadMembers,
   loadRun,
@@ -175,11 +178,13 @@ import {
   nextMonitorAlert,
   readBoard,
   readBoardForChannel,
+  recordPendingSessionRemoval,
   refreshMemberWorkspace,
   removeMemberWorkspace,
   resolveRunDir,
   RunError,
   saveWorkflowSessionDepth,
+  setWorkflowSessionDepthActive,
   setRunTitle,
   subscribeMember,
   unsubscribeMember,
@@ -220,9 +225,13 @@ export interface ToolCallContext {
 
 /**
  * JSON Schema accepted by the host for a tool input (#157). Deliberately a
- * loose recursive shape: schemas mirror core constraints (runId/member
- * patterns, sinceSeq minimum, text caps, view/plan required lists) without
- * trying to encode the full recursive core validators — core enforcement in
+ * loose recursive shape: schemas mirror core constraints where they are
+ * char-expressible (runId/member/role patterns and caps, sinceSeq minimum,
+ * view/plan required lists) and, for byte-capped fields, declare the core
+ * UTF-8 byte cap as the schema character cap — schema `maxLength` counts
+ * characters while runtime counts UTF-8 bytes, and characters ≤ bytes, so
+ * the schema never rejects runtime-valid input (descriptions say so);
+ * multibyte values may still be refused at execute. Core enforcement in
  * the execute bodies remains the invariant, the schema is advisory.
  */
 export interface ToolInputSchema {
@@ -302,6 +311,8 @@ const PLAN_WRITE_AGENTS: ReadonlySet<string> = new Set(["coordinator"]);
 const STANDING_ROLE_AGENTS: ReadonlySet<string> = new Set(["coordinator", "narrator", "monitor", "verifier"]);
 /** Subagent-mode swarm agents that must never spawn further subagents (#243). */
 const SWARM_SUBAGENT_ROLES: ReadonlySet<string> = new Set(["worker", "narrator", "monitor", "verifier"]);
+/** swarm_status frontmatter denials (#659): verifier keeps swarm_status; worker/narrator/monitor do not. */
+const SWARM_STATUS_DENIED_ROLES: ReadonlySet<string> = new Set(["worker", "narrator", "monitor"]);
 
 class InputError extends Error {
   constructor(message: string) {
@@ -344,8 +355,14 @@ function errorMessage(error: unknown): string {
   // guard's own catch and reject into the host. Every failure path here
   // degrades to the fixed "unknown error" text.
   try {
-    if (error instanceof RunError) return error.message;
-    if (error instanceof Error) return error.message;
+    if (error instanceof RunError) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
+    if (error instanceof Error) {
+      const message = error.message;
+      return typeof message === "string" ? message : "unknown error";
+    }
     return typeof error === "string" && error.trim() !== "" ? error : "unknown error";
   } catch {
     return "unknown error";
@@ -369,8 +386,9 @@ function safeErrorName(error: unknown): string {
  * error message can flood the model context. Normal diagnostics are shorter
  * and pass through unchanged.
  */
-function capErrorText(message: string): string {
-  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+function capErrorText(message: unknown): string {
+  const text = typeof message === "string" ? message : "unknown error";
+  const escaped = text.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
@@ -866,7 +884,9 @@ const boundMemberSessionIDs = new Set<string>();
  * fresh process still refuses budget-busting spawns from sessions whose
  * workflow already settled. Bound swarm members are denied outright (see
  * `assertSpawnAllowed`), so in practice the depth map binds workflow-created
- * children. Persisted provenance is never deleted by settle/unload cleanup.
+ * children. Persisted provenance is never deleted by settle/unload
+ * cleanup; at the 4096-entry cap only provably-dead entries (not bound
+ * to a live member, not pending removal) are pruned (#657 P3).
  */
 const DEFAULT_HOST_SUBAGENT_DEPTH = 2;
 const workflowSessionDepths = new Map<string, number>();
@@ -998,7 +1018,12 @@ function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: st
   return `${runDir} ${memberName} ${sessionID} ${briefSeq}`;
 }
 
-function registerBoundSessionID(sessionID: unknown): void {
+function registerBoundSessionID(sessionID: unknown, memberName?: string): void {
+  // Coordinator bindings are never cached as denied members: the trusted
+  // coordinator record keeps spawn/run_create authority, and caching its
+  // session would make assertNotBoundMemberSession / the spawn gate
+  // reject it as an ordinary bound member (#669 CR).
+  if (memberName === "coordinator") return;
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
 }
 
@@ -1072,7 +1097,7 @@ function applyFirstTouchBinding(
   }
   if (member.sessionID === null) {
     const bound = bindMemberSession(runDir, member.name, sessionID, callAgentName(callCtx));
-    registerBoundSessionID(bound.sessionID);
+    registerBoundSessionID(bound.sessionID, bound.name);
     return { member: bound, killed: false };
   }
   if (member.sessionID !== sessionID) {
@@ -1084,13 +1109,13 @@ function applyFirstTouchBinding(
     const agent = callAgentName(callCtx);
     if (agent !== undefined) {
       const refreshed = bindMemberSession(runDir, member.name, sessionID, agent);
-      registerBoundSessionID(refreshed.sessionID);
+      registerBoundSessionID(refreshed.sessionID, refreshed.name);
       return { member: refreshed, killed: false };
     }
   }
   // Already-bound session verified by this process: remember it for
   // the #243-residual spawn denial even though no bind write was needed.
-  registerBoundSessionID(sessionID);
+  registerBoundSessionID(sessionID, member.name);
   return { member, killed: false };
 }
 
@@ -1465,13 +1490,21 @@ async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
 async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberModelRef | null> {
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return null;
+  // #664: inherit-lookup failures are loud, never silent. A thrown
+  // session.get/context (or a hostile context shape) that leaves the
+  // inherit unresolvable falls back to the host default at create-time,
+  // but that fallback is flagged with a WARN naming the failure — the
+  // doc promise above ("explicitly, never silently"). A successful
+  // inherit (including via the context fallback) stays silent.
+  const failures: string[] = [];
   const getFn = hostFn(ctx, "session", "get");
   if (getFn !== undefined) {
     let ref: MemberModelRef | null = null;
     try {
       const raw = await getFn({ sessionID });
       ref = extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
-    } catch {
+    } catch (error) {
+      failures.push(`session.get: ${detailText(error)}`);
       ref = null;
     }
     if (ref !== null) return ref;
@@ -1481,17 +1514,29 @@ async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberMod
     let rawContext: unknown;
     try {
       rawContext = await contextFn({ sessionID });
-    } catch {
+    } catch (error) {
+      failures.push(`session.context: ${detailText(error)}`);
       rawContext = undefined;
     }
-    if (Array.isArray(rawContext)) {
-      for (let index = rawContext.length - 1; index >= 0; index -= 1) {
-        const message = rawContext[index];
-        if (!isRecord(message)) continue;
-        const ref = extractModelRef(safeGet(message, "model"));
-        if (ref !== null) return ref;
+    try {
+      if (Array.isArray(rawContext)) {
+        for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+          const message = rawContext[index];
+          if (!isRecord(message)) continue;
+          const ref = extractModelRef(safeGet(message, "model"));
+          if (ref !== null) return ref;
+        }
       }
+    } catch (error) {
+      failures.push(`session.context shape: ${detailText(error)}`);
     }
+  }
+  if (failures.length > 0) {
+    loudSignal(
+      ctx,
+      "warn",
+      `[teamwork] WARN: swarm_add caller model inherit lookup failed (${failures.join("; ")}): member will fall back to the host default model instead of the caller model (#664)`,
+    );
   }
   return null;
 }
@@ -1774,6 +1819,37 @@ function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecor
 }
 
 /**
+ * Effective bound member for a caller session (#655): the claimed run's
+ * registry first (`callerBoundMember`), then the project-wide scan
+ * (`boundMemberInAnyRun`) — mirrors the `assertSpawnAllowed` fallthrough
+ * so a session bound to a non-coordinator member in ANY run of this
+ * project is settled by its binding over a claimed `coordinator` agent
+ * name on the non-spawn coordinator gates. Null when unbound. Corrupt
+ * registries throw through to the surrounding guard (fail closed),
+ * exactly like the spawn path.
+ */
+function effectiveBoundMember(runDir: string, callCtx: unknown, projectDir: string): MemberRecord | null {
+  const caller = callerBoundMember(runDir, callCtx);
+  if (caller !== null) return caller;
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) return null;
+  const foreign = boundMemberInAnyRun(projectDir, sessionID);
+  if (foreign !== null) registerBoundSessionID(foreign.sessionID, foreign.name);
+  return foreign;
+}
+
+/**
+ * Parent-authority binding (#669 CR): parentMember grants are scoped to
+ * the TARGET run — a session bound to a same-named member in another run
+ * must never inherit this run's parent authority by name collision.
+ * Project-wide effective binding (above) is only for vetoing claimed
+ * coordinator authority; grants come from here.
+ */
+function targetRunBoundMember(runDir: string, callCtx: unknown): MemberRecord | null {
+  return callerBoundMember(runDir, callCtx);
+}
+
+/**
  * Hook spawn-denial verdict for a session (#325): the process-local set
  * first, then the registry scan (a binding from another process must
  * deny in a fresh process too). A scan failure denies fail-closed for
@@ -1785,7 +1861,7 @@ function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean 
   try {
     const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
     if (found !== null) {
-      registerBoundSessionID(found.sessionID);
+      registerBoundSessionID(found.sessionID, found.name);
       return true;
     }
   } catch (error) {
@@ -1801,6 +1877,44 @@ function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean 
 
 function isCoordinatorAgent(callCtx: unknown): boolean {
   return agentOf(callCtx).trim().toLowerCase() === "coordinator";
+}
+
+/**
+ * Frontmatter-mirror body gate (#659): the shipped subagent frontmatter
+ * denies `ping`/`run_create`/`run_list`/`swarm_models`/`workflow_status`
+ * outright for every subagent role and `swarm_status` for worker/narrator/
+ * monitor (verifier keeps it), but frontmatter is offering-layer only — a
+ * permissive-agent bound session reaching the tool body executed freely.
+ * Deny-direction like {@link isSwarmSubagentRoleAgent}: positively
+ * identified denied roles (tokens see through object/slashed/sharded
+ * shapes) are refused; coordinator, unknown/no-agent (legacy/test seam),
+ * and other primary agents pass, so unrelated primary sessions keep working.
+ */
+function assertNotDeniedByFrontmatter(
+  toolName: string,
+  callCtx: unknown,
+  deniedRoles: ReadonlySet<string>,
+): void {
+  if (agentTokensForDeny(callCtx).some((token) => deniedRoles.has(token))) {
+    const agent = agentOf(callCtx);
+    throw new InputError(
+      `${toolName} denied: agent ${agent === "" ? "<unknown>" : boundedEcho(agent)} may not call ${toolName} (frontmatter deny, body gate #659)`,
+    );
+  }
+}
+
+/**
+ * Bound-session veto for the no-runDir tools (#659/#655): a session this
+ * process bound to a (non-coordinator) swarm member gains nothing by
+ * claiming a permitted agent name — the binding is the authority.
+ */
+function assertNotBoundMemberSession(toolName: string, callCtx: unknown): void {
+  const sessionID = callSessionID(callCtx);
+  if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
+    );
+  }
 }
 
 /**
@@ -1859,7 +1973,7 @@ function assertSpawnAllowed(
       // callerBoundMember above).
       const foreign = boundMemberInAnyRun(projectDir, sessionID);
       if (foreign !== null) {
-        registerBoundSessionID(foreign.sessionID);
+        registerBoundSessionID(foreign.sessionID, foreign.name);
         if (foreign.name !== "coordinator") {
           throw new InputError(
             `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
@@ -2445,6 +2559,124 @@ const MAX_WORKFLOW_WAIT_MS = 10_000;
  */
 const MAX_PING_MESSAGE_CHARS = 1024;
 const MAX_WORKFLOW_DESCRIPTION_CHARS = 1024;
+
+/** Dotted/bracketed display path for a nested `args` value (`args.a[0]`). */
+function workflowArgsPath(path: string, key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+}
+
+/**
+ * Strict loss-free JSON snapshot for `workflow_run` `args` (#654): mirrors
+ * core's artifact rule — every value `JSON.stringify` would silently drop
+ * or rewrite (`undefined`, functions, symbols, BigInt, non-finite numbers,
+ * cyclic or non-plain objects, symbol-keyed/non-enumerable properties,
+ * sparse arrays) is refused up front with the offending arg path, instead
+ * of being rewritten to `null`/dropped or failing late mid-workflow. The
+ * iterative single walk reads each property once and builds a plain clone,
+ * so the value handed to the workflow is the validated snapshot itself.
+ */
+function snapshotWorkflowArgs(value: unknown): unknown {
+  const notSerializable = (path: string, detail: string): never => {
+    throw new InputError(`args must be a JSON-serializable value at ${path}: ${detail}`);
+  };
+  let cloned: unknown;
+  let currentPath = "args";
+  try {
+    const ancestors = new Set<object>();
+    type ArgsFrame =
+      | { kind: "enter"; value: unknown; path: string; assign: (next: unknown) => void }
+      | { kind: "exit"; value: object };
+    const stack: ArgsFrame[] = [
+      {
+        kind: "enter",
+        value,
+        path: "args",
+        assign: (next) => {
+          cloned = next;
+        },
+      },
+    ];
+    while (stack.length > 0) {
+      const frame = stack.pop() as ArgsFrame;
+      if (frame.kind === "exit") {
+        ancestors.delete(frame.value);
+        continue;
+      }
+      currentPath = frame.path;
+      const current = frame.value;
+      if (current === null || typeof current === "string" || typeof current === "boolean") {
+        frame.assign(current);
+        continue;
+      }
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
+        frame.assign(current);
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(frame.path, `unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable(frame.path, "cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable(frame.path, "symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable(frame.path, "array with non-index properties");
+          }
+        }
+        const out: unknown[] = [];
+        frame.assign(out);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = current.length - 1; index >= 0; index -= 1) {
+          const childPath = `${frame.path}[${index}]`;
+          currentPath = childPath;
+          const childValue: unknown = current[index];
+          const slot = index;
+          stack.push({
+            kind: "enter",
+            value: childValue,
+            path: childPath,
+            assign: (next) => {
+              out[slot] = next;
+            },
+          });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable(frame.path, "non-plain object");
+        const keys = Object.keys(obj);
+        if (Object.getOwnPropertyNames(obj).length !== keys.length) {
+          notSerializable(frame.path, "non-enumerable properties");
+        }
+        const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        frame.assign(out);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = keys.length - 1; index >= 0; index -= 1) {
+          const key = keys[index] as string;
+          const childPath = workflowArgsPath(frame.path, key);
+          currentPath = childPath;
+          const childValue: unknown = (obj as Record<string, unknown>)[key];
+          stack.push({
+            kind: "enter",
+            value: childValue,
+            path: childPath,
+            assign: (next) => {
+              out[key] = next;
+            },
+          });
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof InputError) throw error;
+    throw new InputError(`args must be a JSON-serializable value at ${currentPath}: ${detailText(error)}`);
+  }
+  return cloned;
+}
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -2596,18 +2828,154 @@ function markWorkflowCancelled(record: WorkflowRecord): void {
   wakeWorkflowSleepers(record);
 }
 
-/** Idempotent best-effort removal for late/persist-failed sessions (#556/#557/#559). */
+/**
+ * In-process session IDs whose persisted depth provenance must survive a
+ * cap prune (#657 P3): bound members, every depth this process has
+ * accounted, and everything tracked/pending on live workflow records.
+ * Core adds registry-bound and durable-pending-removal IDs on top.
+ */
+function provenanceProtectedSessionIDs(extra: readonly string[] = []): Set<string> {
+  const protectedIDs = new Set<string>(boundMemberSessionIDs);
+  for (const id of workflowSessionDepths.keys()) protectedIDs.add(id);
+  for (const record of workflowRecords.values()) {
+    for (const id of record.sessions) protectedIDs.add(id);
+    for (const id of record.createdSessions) protectedIDs.add(id);
+    for (const id of record.inFlight) protectedIDs.add(id);
+    for (const id of record.pendingSessionRemovals) protectedIDs.add(id);
+  }
+  for (const id of extra) {
+    if (id !== "") protectedIDs.add(id);
+  }
+  return protectedIDs;
+}
+
+/** Persist/release the cross-process liveness marker for a depth entry. */
+function setWorkflowDepthActiveBestEffort(projectDir: string, sessionID: string, active: boolean): void {
+  try {
+    setWorkflowSessionDepthActive(projectDir, sessionID, active);
+  } catch (error) {
+    loudSignal(
+      undefined,
+      "warn",
+      `[teamwork] WARN: workflow depth active marker ${active ? "set" : "clear"} failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
+}
+
+/**
+ * Retry durable pending session removals queued by direct (non-workflow)
+ * `swarm_add` discards (#657 P3): enumerated from every run registry
+ * under the setup project and retried at setup, cleared per item only on
+ * success. Fire-and-forget from `setup` (host setup is synchronous);
+ * failures stay queued and surface loudly, never silently.
+ */
+async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
+  let projectDir: string;
+  try {
+    projectDir = resolveCwd(hostCtx);
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry skipped: cannot resolve project dir (${detailText(error)})`,
+    );
+    return;
+  }
+  let runs: ReturnType<typeof listRunsDetailed>["runs"];
+  try {
+    runs = listRunsDetailed(projectDir).runs;
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry skipped: cannot list runs (${detailText(error)})`,
+    );
+    return;
+  }
+  const removeFn = hostFn(hostCtx, "session", "remove");
+  for (const run of runs) {
+    let pending: string[];
+    try {
+      pending = listPendingSessionRemovals(run.runDir);
+    } catch (error) {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: pending session removal retry for run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
+      );
+      continue;
+    }
+    for (const sessionID of pending) {
+      if (removeFn === undefined) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: host session.remove unavailable (queued durably in run ${boundedEcho(run.runId)})`,
+        );
+        continue;
+      }
+      try {
+        await removeFn({ sessionID });
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: ${detailText(error)} (queued durably in run ${boundedEcho(run.runId)})`,
+        );
+        continue;
+      }
+      try {
+        clearPendingSessionRemoval(run.runDir, sessionID);
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: pending session removal for ${boundedEcho(sessionID)} succeeded but clearing its durable record failed: ${detailText(error)}`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Idempotent best-effort removal for late/persist-failed sessions
+ * (#556/#557/#559). With a workflow `record`, failures stay pending on
+ * it for retry; without one (direct coordinator `swarm_add`, #657 P3)
+ * failures are queued durably in the run store (`runDir`) so a later
+ * setup retries them instead of orphaning the host session silently.
+ */
+/** Clear a depth-active marker when removal is confirmed or durably queued (#669 CR). */
+function clearDepthActiveMarker(hostCtx: unknown, projectDir: string | undefined, sessionID: string): void {
+  if (projectDir === undefined) return;
+  setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
+}
+
 async function discardWorkflowSession(
   hostCtx: unknown,
   record: WorkflowRecord | undefined,
   sessionID: string,
   label: string,
+  runDir?: string,
 ): Promise<void> {
   const removeFn = hostFn(hostCtx, "session", "remove");
   const logFailure = (reason: string): void => {
     if (record !== undefined) {
       record.pendingSessionRemovals.add(sessionID);
       appendWorkflowLog(record, `${label} remove ${sessionID} failed: ${reason}`);
+    } else if (runDir !== undefined) {
+      try {
+        recordPendingSessionRemoval(runDir, sessionID);
+      } catch (error) {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: ${label} remove ${boundedEcho(sessionID)} failed: ${reason}; durable pending-removal record also failed: ${detailText(error)}`,
+        );
+        return;
+      }
+      // Durable pending record recorded: core protects the ID via the
+      // pending-removal scan, so the active marker may clear (#669 CR).
+      clearDepthActiveMarker(hostCtx, resolveCwd(hostCtx), sessionID);
     }
     loudSignal(
       hostCtx,
@@ -2623,6 +2991,25 @@ async function discardWorkflowSession(
     await removeFn({ sessionID });
   } catch (error) {
     logFailure(detailText(error));
+    return;
+  }
+  // Confirmed removal (#669 CR): if this session was workflow-owned it is
+  // no longer pending anywhere on this record — clear its active marker.
+  // (Record-owned pending entries are cleared by cleanupWorkflowInner's
+  // loop, which also clears markers on confirmed removal.)
+  if (record !== undefined && !record.pendingSessionRemovals.has(sessionID)) {
+    clearDepthActiveMarker(hostCtx, record.runtime?.setupLocationDir, sessionID);
+  }
+  if (record === undefined && runDir !== undefined) {
+    try {
+      clearPendingSessionRemoval(runDir, sessionID);
+    } catch (error) {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: ${label} remove ${boundedEcho(sessionID)} succeeded but clearing its durable pending-removal record failed: ${detailText(error)}`,
+      );
+    }
   }
 }
 /** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
@@ -2683,7 +3070,7 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
     const bKeys = Object.keys(b);
     return (
       aKeys.length === bKeys.length &&
-      aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && jsonValueEqual(a[key], b[key]))
+      aKeys.every((key) => Object.hasOwn(b, key) && jsonValueEqual(a[key], b[key]))
     );
   }
   return false;
@@ -3359,6 +3746,29 @@ function cancelWorkflowsForUnload(): number {
       });
     }
   }
+  for (const projectDir of new Set([...workflowRecords.values()].flatMap((record) => {
+    const dirs: string[] = [];
+    if (record.runtime !== undefined) dirs.push(record.runtime.setupLocationDir);
+    return dirs;
+  }))) {
+    const activeIDs = new Set<string>();
+    for (const record of workflowRecords.values()) {
+      if (record.runtime?.setupLocationDir !== projectDir) continue;
+      for (const id of record.sessions) activeIDs.add(id);
+      for (const id of record.createdSessions) activeIDs.add(id);
+      for (const id of record.inFlight) activeIDs.add(id);
+      for (const id of record.pendingSessionRemovals) activeIDs.add(id);
+    }
+    for (const id of workflowSessionDepths.keys()) activeIDs.add(id);
+    const pendingIDs = new Set<string>();
+    for (const record of workflowRecords.values()) {
+      if (record.runtime?.setupLocationDir !== projectDir) continue;
+      for (const id of record.pendingSessionRemovals) pendingIDs.add(id);
+    }
+    for (const id of activeIDs) {
+      if (!pendingIDs.has(id)) setWorkflowDepthActiveBestEffort(projectDir, id, false);
+    }
+  }
   workflowRecords.clear();
   boundMemberSessionIDs.clear();
   workflowSessionDepths.clear();
@@ -3424,6 +3834,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         try {
           await removeFn({ sessionID });
           record.pendingSessionRemovals.delete(sessionID);
+          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, false);
         } catch (error) {
           reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
         }
@@ -3447,6 +3858,9 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
           if (sid !== null) {
             boundMemberSessionIDs.delete(sid);
             workflowSessionDepths.delete(sid);
+            if (!record.pendingSessionRemovals.has(sid)) {
+              setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+            }
           }
           record.pendingEphemeralReaps.delete(memberName);
         } catch (error) {
@@ -3467,6 +3881,9 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         if (sid !== null) {
           unregisterBoundSessionID(sid);
           workflowSessionDepths.delete(sid);
+          if (!record.pendingSessionRemovals.has(sid)) {
+            setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+          }
         }
         record.pendingSwarmReaps.delete(key);
       } catch (error) {
@@ -4032,8 +4449,15 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // #557: persist per-project spawn-depth provenance before commit/prompt;
       // a durable write failure is fail-closed (remove the created session).
       const nextDepth = rt.callerDepth + 1;
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, true);
       try {
-        saveWorkflowSessionDepth(rt.setupLocationDir, createdID, nextDepth);
+        saveWorkflowSessionDepth(
+          rt.setupLocationDir,
+          createdID,
+          nextDepth,
+          undefined,
+          provenanceProtectedSessionIDs(rt.callerSessionID !== null ? [rt.callerSessionID] : []),
+        );
       } catch (error) {
         if (slotReservation !== null) {
           releaseAgentSlot(slotReservation);
@@ -4057,6 +4481,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // #322: account this child's spawn depth so a depth-budget caller
       // session cannot reset depth by spawning parentless grandchildren.
       workflowSessionDepths.set(sessionID, nextDepth);
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, true);
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
         try {
@@ -4066,7 +4491,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
             `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(sessionID);
+        registerBoundSessionID(sessionID, resolved.ephemeralMember);
       }
     }
     assertBudgetScopeActive();
@@ -4123,9 +4548,15 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       assertBudgetScopeActive();
       assertNotCancelled(record);
-      if (outcome === "interrupted" || outcome === "error") {
+      // #657 P3: allowlist gate — the proven host outcome vocabulary is
+      // lowercase `succeeded|interrupted`, so only a (normalized)
+      // `succeeded` outcome may proceed to context/schema. Every other
+      // outcome — interrupted/error in any casing, failed, cancelled,
+      // unknown, empty, or absent — fails the agent step coded, instead
+      // of falling through to stale context text.
+      if (outcome === null || outcome.trim().toLowerCase() !== "succeeded") {
         throw new WorkflowError(
-          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome} before finishing (finish gate)`,
+          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome ?? "none"} before finishing (finish gate)`,
         );
       }
       const contextFn = wfSessionFn(rt, "context");
@@ -4880,9 +5311,24 @@ function modelSchema(): ToolInputSchema {
     description: "Model reference: {id, providerID} required strings, optional variant. Never hardcoded by the plugin.",
     required: ["id", "providerID"],
     properties: {
-      id: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
-      providerID: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
-      variant: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
+      id: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Model id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
+      providerID: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Provider id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
+      variant: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Optional model variant (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
     },
     additionalProperties: false,
   };
@@ -5207,8 +5653,11 @@ function markDenied(
  * Host schema fragments (#157), mirroring core exactly where core defines
  * the rule: runId pattern/maxLength come from core `ID_PATTERN`
  * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
- * `MEMBER_PATTERN` (2A lowercase member names). Text maxLength values mirror
- * the core UTF-8 byte caps char-for-char as a generous advisory bound;
+ * `MEMBER_PATTERN` (2A lowercase member names), char-expressible caps
+ * (role ≤32, member/now keys ≤24) match core maxima. Text maxLength values
+ * set the schema character limit to the core UTF-8 byte cap: schema
+ * maxLength counts characters while runtime counts UTF-8 bytes, and
+ * characters ≤ bytes, so the schema never rejects runtime-valid input;
  * multibyte enforcement stays in core. Member fields on
  * board_read/board_wait are pattern-enforced in the tool bodies too
  * (#417, requireValidMemberName) — core's lenient wake compare remains
@@ -5336,7 +5785,7 @@ function viewSchema(): ToolInputSchema {
         type: "object",
         description: "Optional host SKILL per-member status: member -> non-empty text.",
         minProperties: 1,
-        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 24 },
         additionalProperties: { type: "string", minLength: 1 },
       },
     },
@@ -5429,7 +5878,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
 
   addAndRegister({
     name: "ping",
-    description: "No-op scaffold tool: replies pong.",
+    description:
+      "No-op scaffold tool: replies pong. Shipped subagent frontmatter denies ping for every subagent role; the tool body refuses those callers too (#659).",
     input: {
       type: "object",
       properties: {
@@ -5442,10 +5892,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
+        assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
+        assertNotBoundMemberSession("ping", callCtx);
         const message = optionalString(record, "message");
         if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
           throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
@@ -5456,23 +5908,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
 
   addAndRegister({
     name: "run_create",
-    description: "Create a teamwork run for the current project. Returns { runId, path } as JSON.",
+    description:
+      "Create a teamwork run for the current project. Returns { runId, path } as JSON. Shipped subagent frontmatter denies run_create for every subagent role; the tool body refuses those callers too (#659).",
     input: {
       type: "object",
       properties: {
         goal: {
           type: "string",
           maxLength: MAX_GOAL_BYTES,
-          description: `Optional run goal recorded in run.json (at most ${MAX_GOAL_BYTES} UTF-8 bytes).`,
+          description: `Optional run goal recorded in run.json (runtime at most ${MAX_GOAL_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
         },
       },
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["goal"]);
+        assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
+        assertNotBoundMemberSession("run_create", callCtx);
         const goal = optionalString(record, "goal");
         const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
         return jsonResult({ runId: handle.runId, path: handle.runDir });
@@ -5482,17 +5937,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "run_list",
     description:
-      "List runs for the current project (#389). Returns JSON {runs, corrupt}: runs is the valid run records; corrupt entries {runId, runDir, code, error} surface runs with missing/invalid run.json instead of silently hiding them (the CLI status parity core listRunsDetailed provides — plugin callers must not mistake a corrupt run for an absent one).",
+      "List runs for the current project (#389). Returns JSON {runs, corrupt}: runs is the valid run records; corrupt entries {runId, runDir, code, error} surface runs with missing/invalid run.json instead of silently hiding them (the CLI status parity core listRunsDetailed provides — plugin callers must not mistake a corrupt run for an absent one). Shipped subagent frontmatter denies run_list for every subagent role; the tool body refuses those callers too (#659).",
     input: {
       type: "object",
       properties: {},
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
+        assertNotDeniedByFrontmatter("run_list", callCtx, SWARM_SUBAGENT_ROLES);
+        assertNotBoundMemberSession("run_list", callCtx);
         return jsonResult(listRunsDetailed(resolveCwd(ctx)));
       }),
   });
@@ -5553,6 +6010,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
+        // #655: a session bound to a non-coordinator member (the binding
+        // is the authority, as in assertSpawnAllowed) must not post as
+        // coordinator on a claimed coordinator agent — that forges
+        // from:"coordinator" past the #113 anti-spoof binding. A bound
+        // coordinator record is not vetoed; posting as itself is untouched.
+        if (from.trim().replace(/^@+/, "").toLowerCase() === "coordinator" && isCoordinatorAgent(callCtx)) {
+          const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+          if (boundCaller !== null && boundCaller.name !== "coordinator") {
+            throw new InputError(
+              `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as coordinator; the binding is the authority, only the coordinator may post as coordinator`,
+            );
+          }
+        }
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
         // bind/verify against this execute session BEFORE the append —
         // a different live session or a killed member is a hard ERROR
@@ -5688,7 +6158,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "board_wait",
     description:
-      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the narrator/monitor dormant-revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) never parks — every narrator identity shape (string/object/sharded/slashed) and every wait-as-narrator-member is denied (#380/#384); empty/missing member yields ERROR content. Reserved pseudo-members: member all is always denied, and member coordinator only for the coordinator caller (agent coordinator or a session bound to the coordinator record) — arbitrary sessions cannot consume coordinator wakes or mutate its receipts (#381). Registered members first-touch-bind to this session (a different live session is refused).",
+      "Blocking wait (Tier 3C park): long-polls for messages that wake member after sinceSeq (§4.1 doorbell: @own/@prefix/@all/@#channel, never own posts) for up to timeoutMs (default 25000; 0 = single snapshot, the old non-blocking behavior). Returns JSON {outcome, messages, headSeq}: outcome wake (messages non-empty; headSeq is the last returned seq), timeout (deadline; re-call with sinceSeq=headSeq to keep parking — the re-call loop is yours, do not busy-poll board_read instead), killed (member state killed in the registry), or aborted (host AbortSignal). This is the wake-filtered view, unlike board_read visibility. Optional mentionsOnly (#321, agy swarm_wait mentions_only): absent = registry-derived; false = wake on ANY post in subscribed channels (own posts still excluded — the dormant-monitor revival watcher park); true = mentions-only regardless of registry. The narrator (files-only, never posts) never parks — every narrator identity shape (string/object/sharded/slashed) and every wait-as-narrator-member is denied (#380/#384); empty/missing member yields ERROR content. Reserved pseudo-members: member all is always denied, and member coordinator only for the coordinator caller (agent coordinator or a session bound to the coordinator record) — arbitrary sessions cannot consume coordinator wakes or mutate its receipts (#381). Registered members first-touch-bind to this session (a different live session is refused).",
     input: {
       type: "object",
       properties: {
@@ -5710,7 +6180,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         mentionsOnly: {
           type: "boolean",
           description:
-            "Wake filter override (#321): false wakes on any post in subscribed channels (own posts excluded; required for the narrator watcher park and dormant-monitor revival), true forces mentions-only. Absent = registry-derived.",
+            "Wake filter override (#321): false wakes on any post in subscribed channels (own posts excluded; used for the dormant-monitor revival park — narrator identities are always denied, #384), true forces mentions-only. Absent = registry-derived.",
         },
       },
       required: ["runId", "member", "sinceSeq"],
@@ -5763,12 +6233,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         if (targetKey === "coordinator") {
-          const callerMember = callerBoundMember(runDir, callCtx);
-          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+          const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+          // #655: a bound non-coordinator member's binding vetoes its
+          // claimed coordinator agent (spawn doctrine, all gates).
+          const coordinatorClaimVetoed =
+            isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+          const coordinatorAuthorized =
+            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) || callerMember?.name === "coordinator";
           if (!coordinatorAuthorized) {
             const agent = agentOf(callCtx);
             throw new InputError(
-              `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+              coordinatorClaimVetoed && callerMember !== null
+                ? `board_wait denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not wait as member "coordinator"; the binding is the authority`
+                : `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
             );
           }
         }
@@ -5961,7 +6438,18 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `plan_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
           );
         }
-        writePlan(runDirFor(ctx, runId), plan);
+        const runDir = runDirFor(ctx, runId);
+        // #655: binding is the authority — a session bound to a
+        // non-coordinator member does not gain plan_write by claiming
+        // the coordinator agent (mirrors assertSpawnAllowed). A bound
+        // coordinator record is not vetoed.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          throw new InputError(
+            `plan_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write plan as coordinator; the binding is the authority, only the coordinator may write plan.json`,
+          );
+        }
+        writePlan(runDir, plan);
         return jsonResult({ ok: true, runId });
       }),
   });
@@ -5976,7 +6464,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         runId: runIdSchema(),
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
         brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
-        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
+        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, maxLength: 32, description: "Agent/role name (default worker; at most 32 characters, mirroring core ROLE_PATTERN); host validates custom agents loudly." },
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
@@ -6119,9 +6607,45 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             loudSignal(ctx, "warn", "[teamwork] WARN: swarm_add late create after timeout returned no session id");
             return;
           }
-          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout");
+          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout", runDir);
         });
         const promptFn = requireHostSessionFn(ctx, "prompt");
+        // #657: mirror the wfAgent late-create guard (#555/#556) for every
+        // swarm_add side effect that follows an await. Work resolving after
+        // workflow cancel / with_budget deadline / settle must never commit,
+        // bind, post, or prompt; a just-created session is discarded via the
+        // same removal path wfAgent uses (failed removes stay pending on the
+        // workflow record for retry). Typed throws surface through `guard`
+        // as ERROR content and through workflow call_tool as
+        // WorkflowError/BudgetExceeded, exactly like wfAgent's asserts.
+        const swarmAddWorkflowTripped = (): boolean =>
+          budgetScopeCancelled() ||
+          (activeWorkflow !== undefined && (activeWorkflow.cancelled || activeWorkflow.settled));
+        const throwSwarmAddWorkflowTripped = (): never => {
+          if (activeWorkflow !== undefined && activeWorkflow.cancelled) {
+            throw new WorkflowError("workflow cancelled");
+          }
+          if (budgetScopeCancelled()) {
+            throw new BudgetExceeded(
+              "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+            );
+          }
+          throw new WorkflowError("workflow settled before session creation completed");
+        };
+        const assertSwarmWorkflowActive = (): void => {
+          if (swarmAddWorkflowTripped()) throwSwarmAddWorkflowTripped();
+        };
+        const discardLateSwarmAddSession = async (lateSessionID: string, label: string): Promise<never> => {
+          await discardWorkflowSession(ctx, activeWorkflow, lateSessionID, label, runDir);
+          if (activeWorkflow !== undefined) {
+            for (const owner of workflowChain(activeWorkflow)) {
+              owner.sessions.delete(lateSessionID);
+              owner.createdSessions.delete(lateSessionID);
+            }
+          }
+          unregisterBoundSessionID(lateSessionID);
+          return throwSwarmAddWorkflowTripped();
+        };
         // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
         // any member is created (a miss/conflict fails with zero side
         // effects, like the fork preflight above). With no explicit model
@@ -6158,6 +6682,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
           if (existing !== null && existing.sessionID !== null) {
+            // #657: a resume reached after cancel/deadline/settle (e.g. an
+            // earlier fan-out member's prompt spanned the cancel) must not
+            // post the recovery brief or re-prompt this bound session. The
+            // bound session itself is pre-existing — never discarded here.
+            assertSwarmWorkflowActive();
             // #388 idempotent resume: an identical retry of a partially
             // failed fan-out finds earlier members already bound. When the
             // member's coordinator brief post matches this call's brief
@@ -6214,6 +6743,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             if (!completedSwarmAddKeys.has(completionKey)) {
               const resumeMetadata =
                 `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
+              // #657: recheck immediately before the resume prompt.
+              assertSwarmWorkflowActive();
               try {
                 await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${memberBrief}` });
               } catch (error) {
@@ -6256,6 +6787,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             workflowSlot = reservation;
           }
           try {
+          // #657: refuse before any member/workspace/session side effect
+          // when the workflow already tripped during a preceding await
+          // (fork/model resolution or an earlier fan-out member).
+          assertSwarmWorkflowActive();
           if (existing === null) {
             try {
               addMember(runDir, {
@@ -6326,13 +6861,30 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
             );
           }
+          // #657: recheck after the create await, before depth/commit/bind
+          // (mirror wfAgent :4014-4031): a session created after cancel /
+          // budget deadline / settle is discarded unprompted and never
+          // committed to the workflow record. The reserved slot is released
+          // by the catch/finally below, exactly once.
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late create");
+          }
           // #557: persist spawn-depth provenance before committing/binding/
           // prompting; a write failure is fail-closed (remove created session).
           const persistedDepth = callerSpawnDepth + 1;
+          setWorkflowDepthActiveBestEffort(projectDir, sessionID, true);
           try {
-            saveWorkflowSessionDepth(projectDir, sessionID, persistedDepth);
+            saveWorkflowSessionDepth(
+              projectDir,
+              sessionID,
+              persistedDepth,
+              undefined,
+              provenanceProtectedSessionIDs(
+                callSessionID(callCtx) !== null ? [String(callSessionID(callCtx))] : [],
+              ),
+            );
           } catch (error) {
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed");
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed", runDir);
             throw new WorkflowError(
               `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
@@ -6350,7 +6902,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // just-created host session with no registry reference — remove it
             // best-effort and drop it from workflow session tracking before
             // returning the bind-step error.
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed");
+            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed", runDir);
             if (activeWorkflow !== undefined) {
               for (const owner of workflowChain(activeWorkflow)) {
                 owner.sessions.delete(sessionID);
@@ -6361,8 +6913,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
           }
-          registerBoundSessionID(sessionID);
+          registerBoundSessionID(sessionID, memberName);
           workflowSessionDepths.set(sessionID, persistedDepth);
+          // #657: recheck before the board post; a tripped workflow discards
+          // the just-bound session instead of posting/prompting it.
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late bind");
+          }
           let briefMessage;
           try {
             // #592: an unbound resume may follow CLI `add --brief`, which
@@ -6399,6 +6956,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // needs its exact member name and the brief seq; the coordinator
           // only learns createdSeq from the result, the child never would.
           const briefMetadata = `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefMessage.seq}\n\n`;
+          // #657: recheck immediately before the prompt (mirror wfAgent's
+          // pre-prompt asserts).
+          if (swarmAddWorkflowTripped()) {
+            await discardLateSwarmAddSession(sessionID, "swarm_add late prompt");
+          }
           try {
             await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${memberBrief}` });
           } catch (error) {
@@ -6438,7 +7000,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "swarm_status",
     description:
-      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -), declaredAllowance=<operator-declared TOTAL token allowance|unknown> quota=degraded (no host quota surface exists, #337 — the stored field is a declared total, never a remaining balance). Bound-session `session.get` failures degrade that member to unknown values and never fail the whole status.",
+      "Render swarm member status (Tier 3D1/#334): header `runId=… members=… bound=… killed=… head=<board head seq> tail_from_seq=0 board=<board.jsonl path> open_board=<board.jsonl path> title=<persisted run title|->` (title last — may contain spaces; open_board is the exact affordance coordinators end replies with, there is no shipped board UI), then one line per member with derived state (killed wins; a busy host session reads working; otherwise the registry state), model, workspace, channels, receipts, killed=<bool> and last_post_time (member record updatedAt when the board has a post from them — board messages carry no timestamps — else -), declaredAllowance=<operator-declared TOTAL token allowance|unknown> quota=degraded (no host quota surface exists, #337 — the stored field is a declared total, never a remaining balance). Bound-session `session.get` failures degrade that member to unknown values (its line carries `sessionLookup=failed` and a WARN is logged, #664) and never fail the whole status. Shipped worker/narrator/monitor frontmatter denies swarm_status (verifier keeps it); the tool body refuses denied-role and bound-member callers too (#659).",
     input: {
       type: "object",
       properties: { runId: runIdSchema() },
@@ -6446,12 +7008,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId"]);
         const runId = requireRunId(record);
+        assertNotDeniedByFrontmatter("swarm_status", callCtx, SWARM_STATUS_DENIED_ROLES);
         const runDir = runDirFor(ctx, runId);
+        // #659/#655: a session bound to a denied-role member gains nothing
+        // by claiming a permitted agent — the binding is the authority.
+        // A bound verifier (or coordinator record) is not vetoed.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (
+          boundCaller !== null &&
+          boundCaller.name !== "coordinator" &&
+          agentTokens(boundCaller.role).some((token) => SWARM_STATUS_DENIED_ROLES.has(token))
+        ) {
+          throw new InputError(
+            `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
+          );
+        }
         const members = listMembers(runDir);
         // #334 parity header inputs: persisted title + board head/authors.
         const persistedTitle = loadRun(runDir).title;
@@ -6462,15 +7038,23 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         let boundCount = 0;
         let killedCount = 0;
         const lines: string[] = [];
+        // #664: session.get failures are collected and surfaced (WARN via
+        // reportBestEffortFailures + a per-line sessionLookup=failed marker)
+        // instead of silently degrading to registry values indistinguishable
+        // from a successful no-tokens read.
+        const sessionGetFailures: string[] = [];
         for (const member of members) {
           if (member.sessionID !== null) boundCount += 1;
           if (member.state === "killed") killedCount += 1;
           let parsedGet: ParsedSessionGet | null = null;
+          let sessionLookupFailed = false;
           if (member.sessionID !== null && getFn !== undefined) {
             try {
               parsedGet = parseSessionGet(await getFn({ sessionID: member.sessionID }));
-            } catch {
+            } catch (error) {
               parsedGet = null;
+              sessionLookupFailed = true;
+              sessionGetFailures.push(`${member.name}: session.get failed: ${detailText(error)}`);
             }
           }
           let derivedState: string = member.state;
@@ -6499,9 +7083,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
           const lastPostTime = hasPost ? member.updatedAt : "-";
           lines.push(
-            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded`,
+            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded${sessionLookupFailed ? " sessionLookup=failed" : ""}`,
           );
         }
+        reportBestEffortFailures(ctx, "swarm_status session.get", sessionGetFailures);
         const boardPath = join(runDir, "board.jsonl");
         const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? escapeControlChars(persistedTitle) : "-"}`;
         return textResult([header, ...lines].join("\n"));
@@ -6541,13 +7126,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (target.name === "coordinator") {
           throw new InputError("swarm_kill denied: the coordinator cannot be killed");
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
+        // #655: binding over claim — a bound non-coordinator member's
+        // claimed coordinator agent contributes no authority here; its
+        // parentMember authority below is unaffected. #655 P3: a killed
+        // parent's parentMember authority lapses with its state (as on
+        // board post/spawn); coordinator paths are unaffected. #669 CR:
+        // the parent grant is target-run-scoped (parentCaller), while the
+        // coordinator-claim veto stays project-wide (callerMember).
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        const killedParentClaim =
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const authorized =
-          isCoordinatorAgent(callCtx) ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!authorized) {
           throw new InputError(
-            `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+            killedParentClaim && parentCaller !== null
+              ? `swarm_kill denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+                : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
           );
         }
         // #336 subtree: collect the target's parentMember descendants
@@ -6584,10 +7185,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // still pass the land guard before the resume path deletes it;
           // killed members whose workspace path was cleared stay inert.
           let workspaceNow = rec.workspace;
-          if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
-            workspaceNow = refreshMemberWorkspace(runDir, rec.name);
-          }
+          // #658 seam (coordinator): inherit members are NOT refreshed
+          // or vetoed here — plugin kill deletes nothing for inherit and
+          // its work product already lives in the shared project tree,
+          // so a dirty veto would block the normal lifecycle (2 e2e
+          // failures proven). Core still surveys inherit for the CLI
+          // land/kill surface where the finding repro ran.
+          if (workspaceNow.mode === "inherit") continue;
           if (workspaceNow.path === undefined) continue;
+          workspaceNow = refreshMemberWorkspace(runDir, rec.name);
           if (workspaceNow.dirty === true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
@@ -6704,11 +7310,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const sid = stopped.sessionID;
           if (sid !== null) {
             const removeFn = hostFn(ctx, "session", "remove");
+            let sessionRemoved = false;
             if (removeFn === undefined) {
               details.push(`${prefix}session.remove: host session API unavailable`);
             } else {
               try {
                 await removeFn({ sessionID: sid });
+                sessionRemoved = true;
               } catch (error) {
                 details.push(`${prefix}session.remove: ${detailText(error)}`);
               }
@@ -6716,6 +7324,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // #325: forget the killed session locally (registry scan
             // remains the cross-process authority for its record).
             unregisterBoundSessionID(sid);
+            if (sessionRemoved) {
+              setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
+            }
           }
           try {
             const noticeText = `@coordinator [killed] ${rec.name}`;
@@ -6788,13 +7399,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt denied: member ${target.name} is unbound (no session to prompt); create/resume it with swarm_add first`,
           );
         }
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
+        // #655: binding over claim (see swarm_kill) — parentMember
+        // authority is unaffected by the coordinator-claim veto.
+        // #655 P3: a killed parent's authority lapses with its state.
+        // #669 CR: parent grant is target-run-scoped (parentCaller).
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        const killedParentClaim =
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const authorized =
-          isCoordinatorAgent(callCtx) ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!authorized) {
           throw new InputError(
-            `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
+            killedParentClaim && parentCaller !== null
+              ? `swarm_prompt denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not prompt ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+                : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
           );
         }
         const promptFn = requireHostSessionFn(ctx, "prompt");
@@ -6805,7 +7429,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(target.sessionID);
+        registerBoundSessionID(target.sessionID, target.name);
         // Best-effort receipt: the prompt already landed, so a registry
         // write failure never fails the revival (board/session are truth).
         const receiptFailures: string[] = [];
@@ -6852,9 +7476,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           requireValidMemberName(nameOpt, "name");
         }
         const runDir = runDirFor(ctx, runId);
-        const callerMember = callerBoundMember(runDir, callCtx);
-        const targetName = nameOpt ?? callerMember?.name;
+        // #655: effective (project-wide) binding, so a bound
+        // non-coordinator member cannot reach the coordinator
+        // self-switch branch or the named-target gate by claiming the
+        // coordinator agent — see the named-target check below.
+        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
+        const targetName = nameOpt ?? parentCaller?.name;
         if (targetName === undefined) {
+          // #669 CR: bound-member veto applies here too — a session bound
+          // to a non-coordinator member in ANY run may not self-switch by
+          // claiming the coordinator agent (mirrors the named-target gate).
+          if (callerMember !== null && callerMember.name !== "coordinator") {
+            throw new InputError(
+              `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch its own model as coordinator; the binding is the authority — a bound member may not switch its own or others' model`,
+            );
+          }
           if (!isCoordinatorAgent(callCtx)) {
             throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
           }
@@ -6894,13 +7531,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // may re-model a member. This covers named self-switches and the
         // no-name path after it resolves to the caller-bound member, so a
         // bound worker can no longer re-price its own or others' model.
+        // #655: binding over claim — a bound non-coordinator member's
+        // claimed coordinator agent contributes no authority here; its
+        // coordinator-record / parentMember authority is unaffected.
+        const coordinatorClaimVetoed =
+          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        // #655 P3: a killed parent's parentMember authority lapses with
+        // its state; the coordinator-record leg above is unaffected.
+        const killedParentClaim =
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const modelAuthorized =
-          isCoordinatorAgent(callCtx) ||
-          callerMember?.name === "coordinator" ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
+          parentCaller?.name === "coordinator" ||
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!modelAuthorized) {
           throw new InputError(
-            `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+            killedParentClaim && parentCaller !== null
+              ? `swarm_model denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+                : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
           );
         }
         // Effort-only switch resolves against the target's declared model,
@@ -6959,17 +7609,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "swarm_models",
     description:
-      "List host models live (Tier 3D1, §Q6/#337): one line per model `providerID/id variants=… quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`, plus a `default:` line. Quota is an honestly DECLARED degraded port (GT §11): the host exposes no quota surface, so remaining/reset are never numbers fabricated here; operator allowances live on members (declaredAllowance in swarm_status) and caller-supplied remaining can gate swarm_add/swarm_model. No model ids are hardcoded.",
+      "List host models live (Tier 3D1, §Q6/#337): one line per model `providerID/id variants=… quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`, plus a `default:` line. Quota is an honestly DECLARED degraded port (GT §11): the host exposes no quota surface, so remaining/reset are never numbers fabricated here; operator allowances live on members (declaredAllowance in swarm_status) and caller-supplied remaining can gate swarm_add/swarm_model. No model ids are hardcoded. Shipped subagent frontmatter denies swarm_models for every subagent role; the tool body refuses those callers too (#659).",
     input: {
       type: "object",
       properties: {},
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
+        assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
+        assertNotBoundMemberSession("swarm_models", callCtx);
         const listFn = requireHostModelFn(ctx, "list");
         let rawList: unknown;
         try {
@@ -7045,7 +7697,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       type: "object",
       properties: {
         runId: runIdSchema(),
-        title: { type: "string", minLength: 1, description: "Run title text." },
+        title: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_BOARD_TEXT_BYTES - "[title] ".length,
+          description: `Run title text (the "[title] " board post, prefix included, must fit ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes at runtime; schema counts characters, runtime counts UTF-8 bytes; control characters are refused).`,
+        },
       },
       required: ["runId", "title"],
       additionalProperties: false,
@@ -7064,6 +7721,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
+        // #655: binding is the authority — a claimed coordinator agent
+        // does not authorize a session bound to a non-coordinator
+        // member. A bound coordinator record is not vetoed.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          throw new InputError(
+            `swarm_title denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not set title as coordinator; the binding is the authority, only the coordinator may set the run title`,
+          );
+        }
         // #613: control characters (CR/LF/DEL/C0) would forge lines in
         // swarm_status, so refuse them before any mutation; core
         // setRunTitle enforces the same invariant.
@@ -7099,7 +7765,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         runId: runIdSchema(),
         op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"], description: "Channel operation." },
         name: channelNameSchema("Channel name (required except for list)."),
-        topic: { type: "string", description: "Channel topic for create." },
+        topic: {
+          type: "string",
+          maxLength: MAX_CHANNEL_TOPIC_BYTES,
+          description: `Channel topic for create (runtime at most ${MAX_CHANNEL_TOPIC_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+        },
         member: memberSchema("Target member for subscribe/unsubscribe."),
       },
       required: ["runId", "op"],
@@ -7388,7 +8058,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
     input: {
       type: "object",
       properties: {
-        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
+        script: {
+          type: "string",
+          maxLength: MAX_WORKFLOW_SCRIPT_BYTES,
+          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes); exactly one of script/scriptPath.`,
+        },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: {
           type: "string",
@@ -7538,14 +8212,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #408 args byte cap — also BEFORE storing any record (same
         // lingering-running-record hazard as allowCode above). Serialized
         // size is the bound that matters for fan-out via {$args:true}.
-        if (recordIn["args"] !== undefined) {
-          let serializedArgs: string | undefined;
+        // #654: presence is own-key based (explicit `args: undefined` is
+        // present-but-non-JSON, not absent) and the value is strictly
+        // snapshotted — non-JSON values fail here, coded and path-named,
+        // never silently dropped/rewritten or late mid-workflow.
+        let argsSnapshot: unknown = undefined;
+        if (Object.prototype.hasOwnProperty.call(recordIn, "args")) {
+          let rawArgs: unknown;
           try {
-            serializedArgs = JSON.stringify(recordIn["args"]) as string | undefined;
+            rawArgs = recordIn["args"];
+          } catch (readError) {
+            throw new InputError(`args must be a JSON-serializable value at args: ${detailText(readError)}`);
+          }
+          argsSnapshot = snapshotWorkflowArgs(rawArgs);
+          let serializedArgs: string;
+          try {
+            serializedArgs = JSON.stringify(argsSnapshot) as string;
           } catch (serializeError) {
             throw new InputError(`args must be a JSON-serializable value: ${detailText(serializeError)}`);
           }
-          if (serializedArgs !== undefined && workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
+          if (workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
             throw new InputError(`args exceeds the ${MAX_WORKFLOW_ARGS_BYTES}-byte cap`);
           }
         }
@@ -7563,7 +8249,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           ...(runDir !== undefined ? { runDir } : {}),
         };
         record.runtime = rt;
-        const argsValue = recordIn["args"];
+        const argsValue = argsSnapshot;
         // #329: this workflow's own execution runs under its effective
         // depth so nested spawn gates (assertSpawnAllowed) and any
         // further call_tool recursion see the real nesting level.
@@ -7631,7 +8317,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "workflow_status",
     description:
-      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed|cancelled, result?, error?, phases, logs (last 100), workspaces, sessions}. Pass cancel:true to cancel a running workflow (#333): flags it cancelled, interrupts in-flight sessions (settle cleanup removes them), and returns the payload with cancelled:true (false when it had already settled). Records are process-local: status is lost on plugin unload/host restart (unload cancels in-flight workflows first, #333); an unknown workflowId returns ERROR: content.",
+      "Poll a workflow started by teamwork_workflow_run (Tier 3D2): returns JSON {workflowId, status: running|completed|failed|cancelled, result?, error?, phases, logs (last 100), workspaces, sessions}. Pass cancel:true to cancel a running workflow (#333): flags it cancelled, interrupts in-flight sessions (settle cleanup removes them), and returns the payload with cancelled:true (false when it had already settled). Records are process-local: status is lost on plugin unload/host restart (unload cancels in-flight workflows first, #333); an unknown workflowId returns ERROR: content. Body gate (#659): shipped subagent frontmatter denies workflow_status for every subagent role and the body refuses them; cancel:true additionally requires coordinator-equivalent authority (coordinator agent without a bound-member veto, or the workflow-owning session).",
     input: {
       type: "object",
       properties: {
@@ -7642,7 +8328,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input) =>
+    execute: (input, callCtx) =>
       guard(async () => {
         const recordIn = requireInputObject(input);
         assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
@@ -7656,6 +8342,66 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError(
             `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
           );
+        }
+        // #659 frontmatter-mirror gate: every shipped subagent role is
+        // denied workflow_status; the body refuses them even when a
+        // permissive-agent bound session reaches it. cancel:true is
+        // destructive (#333 interrupts in-flight sessions), so it requires
+        // coordinator-equivalent authority: the workflow-owning session,
+        // or a coordinator claim with no bound-member veto (the binding is
+        // the authority, #655). Unknown/no-agent callers keep the legacy
+        // deny-direction posture (no positive denied identity).
+        assertNotDeniedByFrontmatter(
+          "workflow_status",
+          callCtx,
+          cancel === true ? new Set<string>() : SWARM_SUBAGENT_ROLES,
+        );
+        if (cancel === true) {
+          const sessionID = callSessionID(callCtx);
+          const runtimeRunDir = record.runtime?.runDir;
+          const boundCaller =
+            runtimeRunDir !== undefined
+              ? effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx))
+              : null;
+          if (boundCaller !== null && boundCaller.name !== "coordinator") {
+            throw new InputError(
+              `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
+            );
+          }
+          if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+            throw new InputError(
+              `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
+            );
+          }
+          const ownerSession =
+            sessionID !== null &&
+            typeof record.runtime?.callerSessionID === "string" &&
+            record.runtime.callerSessionID === sessionID;
+          const tokens = agentTokensForDeny(callCtx);
+          const subagentToken = tokens.some((token) => SWARM_SUBAGENT_ROLES.has(token));
+          const coordinatorClaim = tokens.includes("coordinator");
+          const denyCancel =
+            !ownerSession &&
+            (subagentToken || (!coordinatorClaim && tokens.length > 0));
+          if (denyCancel) {
+            const agent = agentOf(callCtx);
+            throw new InputError(
+              `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
+            );
+          }
+        } else if (record.runtime?.runDir !== undefined) {
+          // Read gate bound veto: a denied-role bound member claiming a
+          // permitted agent gains nothing (#655).
+          const boundReader = effectiveBoundMember(record.runtime.runDir, callCtx, resolveCwd(ctx));
+          if (
+            boundReader !== null &&
+            boundReader.name !== "coordinator" &&
+            agentTokens(boundReader.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
+          ) {
+            throw new InputError(
+              `workflow_status denied: bound member ${boundReader.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
+            );
+          }
         }
         if (cancel === true) {
           let didCancel = false;
@@ -7687,12 +8433,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
  * Returns a short pattern label, or null when no mutation is visible.
  */
 function verifierShellMutation(event: unknown): string | null {
-  const resources = safeGet(event, "resources");
+  // #664: fail closed on uninspectable resources — a revoked proxy
+  // (`Array.isArray` throws), a throwing `resources` getter, a throwing
+  // array iterator/element getter, or a present-but-non-string/non-array
+  // value means the shell command cannot be inspected for in-place
+  // mutations, so deny rather than silently allow. Absent (`undefined`)
+  // resources keep the historical allow (nothing declared to inspect).
+  let resources: unknown;
+  try {
+    resources = (event as Record<string, unknown>)["resources"];
+  } catch {
+    return "unreadable shell resources";
+  }
   const parts: string[] = [];
-  if (Array.isArray(resources)) {
-    for (const r of resources) if (typeof r === "string") parts.push(r);
-  } else if (typeof resources === "string") {
-    parts.push(resources);
+  try {
+    if (Array.isArray(resources)) {
+      for (const r of resources) if (typeof r === "string") parts.push(r);
+    } else if (typeof resources === "string") {
+      parts.push(resources);
+    } else if (resources !== undefined) {
+      return "unreadable shell resources";
+    }
+  } catch {
+    return "unreadable shell resources";
   }
   const cmd = parts.join(" ");
   if (cmd.trim() === "") return null;
@@ -7880,7 +8643,49 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         }
       }
     } catch (error) {
-      notes.push(`permission.evaluate handler ignored malformed event (${errorMessage(error)})`);
+      const detail = errorMessage(error);
+      notes.push(`permission.evaluate handler failed (${detail})`);
+      // #664: fail closed on the deny-decision path instead of notes-only
+      // allow. Re-classify with the safe helpers: a shell evaluation for a
+      // read-only/verifier agent (or with no readable agent identity), and
+      // any spawn evaluation, were being decided for denial — markDenied.
+      // Genuinely allowed evaluations keep their allow, but the failure is
+      // always loud, never notes-only.
+      let denyCandidate = false;
+      try {
+        const tokens = agentTokensForDeny(event);
+        const shellHint =
+          valueHintsShell(asString(safeGet(event, "action"))) || valueHintsShell(toolNameOf(event));
+        const gatedShellAgent =
+          tokens.length === 0 ||
+          tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
+        denyCandidate =
+          (shellHint && gatedShellAgent) ||
+          isSpawnTool(asString(safeGet(event, "action"))) ||
+          isSpawnTool(toolNameOf(event));
+      } catch {
+        denyCandidate = false;
+      }
+      if (denyCandidate) {
+        markDenied(
+          event,
+          notes,
+          `permission evaluation denied fail-closed after handler failure (${detail})`,
+          hostCtx,
+          "permission.evaluate",
+        );
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: permission.evaluate handler failed (${detail}): denying fail-closed (#664)`,
+        );
+      } else {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: permission.evaluate handler failed (${detail}): no deny-gate matched, allowing (#664)`,
+        );
+      }
     }
   };
 }
@@ -7947,7 +8752,44 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
         }
       }
     } catch (error) {
-      notes.push(`tool.execute.before handler ignored malformed event (${errorMessage(error)})`);
+      const detail = errorMessage(error);
+      notes.push(`tool.execute.before handler failed (${detail})`);
+      // #664: same fail-closed rule as permission.evaluate — re-classify
+      // with the safe helpers and deny evaluations this handler was
+      // deciding for denial (narrator board ops, view/plan write gates,
+      // spawn); other evaluations keep their allow, always loudly.
+      let denyCandidate = false;
+      try {
+        const candidateTool = toolNameOf(event);
+        const candidateAgent = agentOf(event);
+        denyCandidate =
+          ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) && eventIsNarrator(event)) ||
+          (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
+          (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
+          isSpawnTool(candidateTool);
+      } catch {
+        denyCandidate = false;
+      }
+      if (denyCandidate) {
+        markDenied(
+          event,
+          notes,
+          `tool execution denied fail-closed after handler failure (${detail})`,
+          hostCtx,
+          "tool.execute.before",
+        );
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: tool.execute.before handler failed (${detail}): denying fail-closed (#664)`,
+        );
+      } else {
+        loudSignal(
+          hostCtx,
+          "warn",
+          `[teamwork] WARN: tool.execute.before handler failed (${detail}): no deny-gate matched, allowing (#664)`,
+        );
+      }
     }
   };
 }
@@ -8045,43 +8887,85 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     // visible in host logs at setup time, not only at unload.
     loudSignal(ctx, "warn", `[teamwork] WARN: hook registration failed (${label}): ${message}`);
   };
+  // #653 (P3): positive-evidence parity with the tools signal (#201) —
+  // a silently dead hook name (#288) must not pass load/drift checks
+  // green. Emitted on settled success only (the chain below guarantees
+  // exactly once per kind per setup: no line while pending, none when
+  // every shape for the kind rejected).
+  const recordRegistrationSuccess = (label: string): void => {
+    notes.push(`registered: ${label}`);
+    loudSignal(ctx, "info", `[teamwork] registered hook: ${label}`);
+  };
   // #292 first-success-wins per handler: skip later alias shapes once a
   // handler is registered; a throwing shape falls through to the next.
-  // #626: on the live v2.6.7 host registrars return Promises — a returned
-  // thenable claims the handler immediately (no duplicate alias
-  // registration) and settles its note asynchronously: rejection is caught
-  // and emitted loudly via the same failure note/WARN, never recorded as
-  // registered and never left as an unhandled rejection.
+  // #626/#653: on the live v2.6.7 host registrars return Promises — a
+  // returned thenable must NOT claim the handler at return time, or an
+  // async rejection would suppress every fallback alias. Settlement
+  // decides: fulfilment marks registered and stops that kind's chain;
+  // rejection records the failure loudly (same note/WARN) and advances
+  // the chain to the next shape for that kind. While a shape of a kind
+  // is pending no later alias for that kind is attempted (no duplicate
+  // registration), and a pending shape of one kind never blocks the
+  // other kind. Rejections are always handled, never unhandled, and
+  // never recorded as registered.
   let permissionRegistered = false;
   let toolRegistered = false;
   let executedAttempts = 0;
-  for (const attempt of attempts) {
-    if (attempt.kind === "permission" ? permissionRegistered : toolRegistered) continue;
-    executedAttempts += 1;
-    let result: unknown;
-    try {
-      result = attempt.run();
-    } catch (error) {
-      recordRegistrationFailure(attempt.label, error);
-      continue;
-    }
-    if (typeof safeGet(result, "then") === "function") {
-      if (attempt.kind === "permission") permissionRegistered = true;
-      else toolRegistered = true;
-      Promise.resolve(result).then(
-        () => {
-          notes.push(`registered: ${attempt.label}`);
-        },
-        (error: unknown) => {
+  const runKindAttempts = (
+    kindAttempts: typeof attempts,
+    markRegistered: () => void,
+    isRegistered: () => boolean,
+  ): void => {
+    let index = 0;
+    function step(): void {
+      while (index < kindAttempts.length) {
+        if (isRegistered()) return;
+        const attempt = kindAttempts[index];
+        if (attempt === undefined) return;
+        index += 1;
+        executedAttempts += 1;
+        let result: unknown;
+        try {
+          result = attempt.run();
+        } catch (error) {
           recordRegistrationFailure(attempt.label, error);
-        },
-      );
-      continue;
+          continue;
+        }
+        if (typeof safeGet(result, "then") === "function") {
+          Promise.resolve(result).then(
+            () => {
+              if (isRegistered()) return;
+              markRegistered();
+              recordRegistrationSuccess(attempt.label);
+            },
+            (error: unknown) => {
+              recordRegistrationFailure(attempt.label, error);
+              step();
+            },
+          );
+          return;
+        }
+        markRegistered();
+        recordRegistrationSuccess(attempt.label);
+        return;
+      }
     }
-    if (attempt.kind === "permission") permissionRegistered = true;
-    else toolRegistered = true;
-    notes.push(`registered: ${attempt.label}`);
-  }
+    step();
+  };
+  runKindAttempts(
+    attempts.filter((attempt) => attempt.kind === "permission"),
+    () => {
+      permissionRegistered = true;
+    },
+    () => permissionRegistered,
+  );
+  runKindAttempts(
+    attempts.filter((attempt) => attempt.kind === "tool"),
+    () => {
+      toolRegistered = true;
+    },
+    () => toolRegistered,
+  );
   if (executedAttempts === 0) {
     notes.push("hook registration degraded: no hook registrar available");
     loudSignal(
@@ -8173,7 +9057,14 @@ const plugin = {
       if (toolsFailure === undefined) toolsFailure = message;
       notes.push(`tool registration degraded: ${message}`);
     };
+    // #653 (P3): the host fires transform 4-6x per setup; the operator
+    // signal is once per setup (catalog idempotence is unchanged). The
+    // watchdog/cleanup never-fired WARNs are separate direct loudSignal
+    // calls, so a late first fire still emits its signal after them.
+    let toolSignalEmitted = false;
     const emitToolSignal = (detail: string | undefined, count: number): void => {
+      if (toolSignalEmitted) return;
+      toolSignalEmitted = true;
       if (detail !== undefined || count === 0) {
         loudSignal(
           hostCtx,
@@ -8317,6 +9208,16 @@ const plugin = {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
     }
+    // #657 P3: retry durable pending session removals queued by direct
+    // swarm_add discards before this process loaded. Fire-and-forget
+    // (setup is synchronous); failures stay queued and surface loudly.
+    void retryPendingSessionRemovals(hostCtx).catch((error: unknown) => {
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: pending session removal retry failed: ${detailText(error)}`,
+      );
+    });
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
         clearWatchdog();

@@ -13,14 +13,14 @@ nothing under the old layout exists anymore; do not resurrect it.
   (callable default exports fail validation silently — see GROUND_TRUTH §9),
   tools via `ctx.tool.transform` → `editor.add({..., options:{namespace:"teamwork", codemode:false}})`.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
-- `src/cli/index.ts` — thin CLI: `doctor|status|run create|board|post|wake|add|monitor|kill|land|tiers`. `doctor` always exits 0 (WARN lines, incl. git/store-writability probes); `kill` first-time flag exits 4, already-killed 0; `add` registers unbound, exit 4; `land` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force kill.
+- `src/cli/index.ts` — thin CLI: `doctor|status|run create|board|post|wake|add|monitor|kill|land|tiers`. `doctor` always exits 0 (WARN lines, incl. git/store-writability probes); `kill` first-time flag exits 4, already-killed 0; `add` registers unbound, exit 4; `land` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force CLI kill (plugin: dirty share/branch only; inherit deletes nothing).
 - `agents/*.md` — coordinator (primary), worker, narrator, monitor, verifier.
   Copy only these five into `.opencode/agents/` (README.md there registers a bogus agent).
 
 ## Rules
 
 1. Zero runtime dependencies (`dependencies: {}`); devDeps only typescript/@types/bun.
-2. Never `.skip`/`.only`, never empty `catch {}` in `src/` (lint enforces), never weaken tests.
+2. Never `.skip`/`.only`, never empty `catch {}` in `src/` (lint enforces the documented heuristic shapes in scripts/lint.mjs — including same-file noop-call catches; imported/unknown handlers are not judged, so review is still required), never weaken tests.
 3. Tools return `ERROR: …` content on failure; never throw into the host.
 4. No hardcoded model roster — model choice is runtime-governed (GROUND_TRUTH §5).
 5. No shell interpolation: subprocesses via argv arrays only.

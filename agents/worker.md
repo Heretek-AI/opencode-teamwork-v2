@@ -56,7 +56,7 @@ channel.
 
 `teamwork_board_read`, `teamwork_board_post`, `teamwork_board_wait`.
 Board-only variant (§4.1 sizing): you have no subagents (spawn denied) and
-no peer-messaging tool, so the board is your only teamwork channel.
+no peer-messaging tool, so board is your only channel.
 Plugin/MCP surfaces are host/project-config governed — the swarm does not
 strip them.
 
@@ -67,7 +67,8 @@ report in step 2) and `channel` (default: first subscribed channel, else
 `sinceSeq` (non-negative integer, default 0), `member`, and `channel`
 (omitted: own view = `main` + subscriptions; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel) and
+`member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel),
+`mentionsOnly` (boolean; omitted = registry-derived) and
 `timeoutMs` (integer 0–55000, default
 25000; 0 = immediate snapshot). Your shipped agent name `worker` is **not** your board
 identity: your member name is the exact `@name` in the coordinator brief
@@ -90,8 +91,7 @@ addressed to your exact name may wake a sibling whose name extends yours
 (forbidden by the naming rule — treat a brief not naming you exactly as
 not yours and say so); (2) a prefix-addressed post is a group wake, not
 your brief, unless it also names you exactly. `@name` is a doorbell, not
-a CC: a post addressed to another member is not for you — do not scale
-your work to it. Park with
+a CC: a post to another member is not yours — do not scale to it. Park with
 `teamwork_board_wait` between briefs: it BLOCKS inside the tool (up to
 `timeoutMs`, default 25000) until a waking post lands — re-call on
 `outcome: "timeout"` (with `sinceSeq=headSeq`) until `wake`/`killed`;
@@ -150,9 +150,8 @@ instead of asking for summaries.
 - `@you [quota] declared allowance … reached (operator-declared; host
   quota unknown)` — your session's cumulative spend reached the TOTAL
   allowance the coordinator declared at spawn (`quotaRemaining`); it is
-  an operator number, not host quota. Land current work, then post
-  `[blocked]` (or `[done]` if truly complete) — do not silently keep
-  burning past it.
+  an operator number, not host quota. Land work, then post
+  `[blocked]` (or `[done]` if complete) — never silently keep burning.
 - `@you [error] session outcome=…` — the host reported an error outcome
   for your session. Post `@coordinator [blocked] …` stating artifact
   state on disk; never assume landed work survived.

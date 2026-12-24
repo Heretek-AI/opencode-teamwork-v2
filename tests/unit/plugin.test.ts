@@ -1457,10 +1457,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       let cleanup: ReturnType<typeof plugin.setup> | undefined;
       try {
         cleanup = plugin.setup(captured.ctx);
-        // Synchronously after setup-end (host reality): nothing registered,
-        // and honestly no completion/degradation signal either yet.
+        // Synchronously after setup-end (host reality): no tools yet, and
+        // honestly no tools completion/degradation signal either yet. (The
+        // fake's hook registrars are synchronous, so per-kind hook lines
+        // (#653 P3) legitimately appear here; the deferred surface under
+        // test is the tools signal alone.)
         expect(captured.tools).toHaveLength(0);
-        expect(lines.join("\n")).not.toContain("registered");
+        expect(lines.join("\n")).not.toContain("[teamwork] registered 19 tools");
         expect(lines.join("\n")).not.toContain("degraded");
         await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
       } finally {
@@ -2003,7 +2006,7 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
     expect(now?.propertyNames).toMatchObject({
       pattern: MEMBER_PATTERN.source,
       minLength: 1,
-      maxLength: 32,
+      maxLength: 24,
     });
     expect(now?.additionalProperties).toMatchObject({ type: "string", minLength: 1 });
 
@@ -2148,6 +2151,9 @@ describe("narrator files-only role binding (#238)", () => {
     );
     expect(denied).toContain("board_post denied");
     expect(denied).toContain("narrator");
+    // #665: pin the exact #238 files-only reason — the inverse author gate's
+    // "must not post as standing role narrator" must not satisfy this test.
+    expect(denied).toContain("board_post denied: narrator is files-only and must never post to the board");
 
     const waitDenied = expectError(
       await toolByName(tools, "board_wait").execute(
@@ -2156,6 +2162,7 @@ describe("narrator files-only role binding (#238)", () => {
       ),
     );
     expect(waitDenied).toContain("board_wait denied");
+    expect(waitDenied).toContain("board_wait denied: narrator is files-only and must not wait on the board");
 
     const viewOk = parseJsonText(
       await toolByName(tools, "view_write").execute(

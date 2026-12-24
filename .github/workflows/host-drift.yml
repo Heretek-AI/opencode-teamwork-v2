@@ -2,7 +2,7 @@ name: Host drift probe
 
 # #114: successor to the deleted 1.x nightly. Detects OpenCode host drift
 # (plugin-load / agent-catalog contract changes) against the PINNED
-# repo-tested CLI (v2.6.6 per GROUND_TRUTH §9; #202). The tarball is
+# repo-tested CLI (v2.6.7 verified baseline per GROUND_TRUTH §9; #202/#667). The tarball is
 # sha256-verified before extraction/execution — bump the version and
 # checksum together from the release asset digest / SHA256SUMS. Runs on
 # schedule + manual dispatch only — never on PRs.
@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   probe:
-    name: Probe pinned OpenCode host v2.6.6
+    name: Probe pinned OpenCode host v2.6.7
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -52,22 +52,23 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - name: Install pinned opencode CLI v2.6.6 from GitHub release tarball (sha256-verified)
+      - name: Install pinned opencode CLI v2.6.7 from GitHub release tarball (sha256-verified)
         id: install
         continue-on-error: true
         run: |
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/oc-bin"
-          # Pinned host (#202): repo-tested v2.6.6 (GROUND_TRUTH §9), never a
-          # floating `releases/latest`. npm `opencode-ai` latest is the old
-          # v1 line; the v2 host ships only via GitHub releases.
-          # Expected sha256 source: GitHub release v2.6.6 asset digest for
+          # Pinned host (#202/#667): repo-tested v2.6.7 verified baseline
+          # (GROUND_TRUTH §9), never a floating `releases/latest`. npm
+          # `opencode-ai` latest is the old v1 line; the v2 host ships
+          # only via GitHub releases.
+          # Expected sha256 source: GitHub release v2.6.7 asset digest for
           # opencode-linux-x64.tar.gz (`gh api repos/anomalyco/opencode/
-          # releases/tags/v2.6.6`, assets[].digest), cross-checked against
+          # releases/tags/v2.6.7`, assets[].digest), cross-checked against
           # the release's SHA256SUMS asset. Bump version+checksum together.
           # Absolute path: GITHUB_PATH updates later steps, not this shell.
-          open_code_version="2.6.6"
-          expected_sha256="66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e"
+          open_code_version="2.6.7"
+          expected_sha256="528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217"
           curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/oc.tar.gz" \
             "https://github.com/anomalyco/opencode/releases/download/v${open_code_version}/opencode-linux-x64.tar.gz"
           actual_sha256="$(sha256sum "$RUNNER_TEMP/oc.tar.gz" | awk '{print $1}')"
@@ -133,10 +134,13 @@ jobs:
             echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
             exit 1
           fi
-          # Tool registration: positive evidence required (#201). Probed on
-          # v2.6.6: `plugin list` never runs plugin setup(), but
-          # `debug agents` does, and plugin console.warn reaches stderr
-          # under --print-logs while stdout stays clean JSON. Require the
+          # Tool + hook registration: positive evidence required (#201;
+          # hook parity #653 P3). Verified locally on the pinned v2.6.7
+          # host (no-model scaffold, 2026-12-23; the original probes were
+          # v2.6.6, pre-bump): `plugin list` never runs plugin setup()
+          # (no registered lines in its log), but `debug agents` does,
+          # and plugin log lines reach stderr under --print-logs while
+          # stdout stays clean JSON. Require the
           # `[teamwork] registered 19 tools` line and forbid the degraded
           # WARN line — a plugin that loads but registers zero tools (the
           # classic registrar-drift shape) must FAIL here as drift, never
@@ -144,10 +148,16 @@ jobs:
           # pinned exactly (#287: a `[0-9]+` range accepted 1 or 17): 19
           # must stay in sync with EXPECTED_TOOLS in
           # tests/unit/plugin.test.ts, which unit-checks the same count.
+          # Hook parity (#288/#653): also require BOTH per-kind hook
+          # success lines — permission hook (evaluate) and tool hook
+          # (execute.before), the registrar shapes the pinned host
+          # registers via (probed above) — so a silently-dead hook name
+          # FAILS here instead of passing green on the tools line alone.
+          # Presence (>=1 each), not exact count: a host may run plugin
+          # setup in multiple contexts per process, repeating the lines.
           # Honest limit: the count is plugin-side `editor.add`
-          # non-throws — no host tool-catalog CLI exists on v2.6.6, so a
-          # host that silently skips invalid defs is bounded by this pin
-          # plus the degraded-WARN absence, not by a catalog read-back.
+          # non-throws, bounded by this pin plus the degraded-WARN
+          # absence, not by a host catalog read-back.
           opencode debug agents --standalone --log-level debug --print-logs \
             > "$RUNNER_TEMP/agents.json" 2> "$RUNNER_TEMP/agents-smoke.log"
           if grep -q "\[teamwork\] WARN: tool registration degraded" "$RUNNER_TEMP/agents-smoke.log"; then
@@ -155,6 +165,8 @@ jobs:
             exit 1
           fi
           grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"
           # Agent catalog: all five shipped agents must parse.
           node -e '
           const fs = require("fs");

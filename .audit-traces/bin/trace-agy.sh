@@ -79,6 +79,41 @@ case "$QUIESCE_SECS" in
 esac
 if [ "$QUIESCE_SECS" -gt 120 ]; then QUIESCE_SECS=120; fi
 QUIESCE_HARD_CAP_SECS=120
+# Snapshot bounds (#661 P2): a state dir containing a symlink farm into
+# /proc/self/fd, /proc/<pid>/root, or a dense symlink DAG previously
+# expanded unboundedly under `find -follow` (13.2M lines/60s in the wild,
+# reaching sort). The entry cap (enforced before sort, so sort temp
+# stays bounded too) and the per-snapshot find timeout fail closed with
+# the P1 INCOMPLETE marker instead. Env-overridable for deterministic
+# small-scale tests; invalid/zero values fall back to the defaults.
+SNAPSHOT_MAX_ENTRIES_RAW="${TRACE_SNAPSHOT_MAX_ENTRIES:-200000}"
+case "$SNAPSHOT_MAX_ENTRIES_RAW" in
+'' | *[!0-9]*) SNAPSHOT_MAX_ENTRIES_RAW=200000 ;;
+esac
+# Normalize as decimal before Bash arithmetic: a leading zero is octal in
+# $((...)), and an unbounded digit string can overflow the later +1.
+SNAPSHOT_MAX_ENTRIES_RAW="$(printf '%s' "$SNAPSHOT_MAX_ENTRIES_RAW" | sed 's/^0*//')"
+if [ -z "$SNAPSHOT_MAX_ENTRIES_RAW" ]; then SNAPSHOT_MAX_ENTRIES_RAW=0; fi
+if [ "${#SNAPSHOT_MAX_ENTRIES_RAW}" -gt 7 ] || [ "$SNAPSHOT_MAX_ENTRIES_RAW" -gt 1000000 ]; then
+  SNAPSHOT_MAX_ENTRIES=1000000
+elif [ "$SNAPSHOT_MAX_ENTRIES_RAW" -eq 0 ]; then
+  SNAPSHOT_MAX_ENTRIES=200000
+else
+  SNAPSHOT_MAX_ENTRIES="$SNAPSHOT_MAX_ENTRIES_RAW"
+fi
+SNAPSHOT_TIMEOUT_SECS_RAW="${TRACE_SNAPSHOT_TIMEOUT_SECS:-30}"
+case "$SNAPSHOT_TIMEOUT_SECS_RAW" in
+'' | *[!0-9]*) SNAPSHOT_TIMEOUT_SECS_RAW=30 ;;
+esac
+SNAPSHOT_TIMEOUT_SECS_RAW="$(printf '%s' "$SNAPSHOT_TIMEOUT_SECS_RAW" | sed 's/^0*//')"
+if [ -z "$SNAPSHOT_TIMEOUT_SECS_RAW" ]; then SNAPSHOT_TIMEOUT_SECS_RAW=0; fi
+if [ "${#SNAPSHOT_TIMEOUT_SECS_RAW}" -gt 3 ] || [ "$SNAPSHOT_TIMEOUT_SECS_RAW" -gt 300 ]; then
+  SNAPSHOT_TIMEOUT_SECS=300
+elif [ "$SNAPSHOT_TIMEOUT_SECS_RAW" -eq 0 ]; then
+  SNAPSHOT_TIMEOUT_SECS=30
+else
+  SNAPSHOT_TIMEOUT_SECS="$SNAPSHOT_TIMEOUT_SECS_RAW"
+fi
 ALLOW_ANY_HELIUM_TIER=0
 TIMEOUT_SECS=600
 WORKSPACE=""
@@ -168,6 +203,11 @@ BUNDLE="$AUDIT_ROOT/$TEAM_ID/$RUN_ID"
 mkdir -p "$BUNDLE/state-snapshot" "$BUNDLE/agent-traces" || exit 1
 RAW_DIR="$(mktemp -d /tmp/trace-agy.XXXXXX)" || exit 1
 trap 'rm -rf "$RAW_DIR"' EXIT
+# Staged INCOMPLETE markers for sibling sort failures (#661 P3) whose
+# sites run before skipped-files.log exists; flushed into that log
+# before finish_manifest so the failure is self-evident in-bundle.
+SORT_FAILURES_TMP="$RAW_DIR/sort-failures.tmp"
+: >"$SORT_FAILURES_TMP"
 
 redact() { # redact <src> <dst>
   python3 - "$1" "$2" <<'PYEOF'
@@ -178,6 +218,11 @@ src, dst = sys.argv[1], sys.argv[2]
 # consume them (e.g. leave a Bearer token behind). Keep this list in
 # sync with the copy in write_command_json below.
 patterns = [
+    # #655 P3: PEM blocks and URL-userinfo passwords first, so the
+    # generic key/value rules below can never partially consume them
+    # (leaving a PEM body or credential URL behind a mangled prefix).
+    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
@@ -197,25 +242,75 @@ patterns = [
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
+    # bare (`token VALUE`) credential values, which the `[:=]` rules
+    # above miss; the flag form requires the credential name to end the
+    # flag token so `--password-policy strict` stays untouched. AKIA:
+    # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
+    # (short AKIA-like strings stay untouched).
+    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    # Single-pass fallback for an unterminated PRIVATE KEY block: find
+    # headers with a bounded-label scan and truncate at the first one,
+    # instead of rescanning the tail for every unmatched BEGIN header.
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 try:
     text = open(src, "rb").read().decode("utf-8", "replace")
 except OSError:
     # Vanished/unreadable source: empty payload (the #355 final pass
     # then records it copy-missing) instead of a traceback.
     text = ""
-for pat, repl in patterns:
+text = re.sub(patterns[0][0], patterns[0][1], text)
+text = _redact_pem_private_key(text)
+for pat, repl in patterns[1:]:
     text = re.sub(pat, repl, text)
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 PYEOF
 }
 
+note_sort_failure() { # note_sort_failure <site> <rc>: stage a sort-failure marker (#661 P3)
+  printf '# INCOMPLETE: sort failed rc=%s site=%s\n' "$2" "$1" >>"$SORT_FAILURES_TMP" || true
+}
+
 snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
-  local dir="$1" out="$2"
+  local dir="$1" out="$2" rc=0 entries=0
   : >"$out"
   if [ -d "$dir" ]; then
-    (cd "$dir" && find . -follow -type f -printf '%s %p\n' 2>/dev/null | sort -k2 >>"$out") || true
+    # Fail-closed (#661 P1): pipefail is scoped to this subshell so a
+    # find/sort death (e.g. sort temp quota) surfaces in rc instead of
+    # being masked, without changing the harness's other pipelines.
+    # The marker leads with a newline so it starts its own line even
+    # when a dying sort left a prefix-truncated partial last line.
+    # Bounded traversal (#661 P2), keeping the find|sort -k2 pipeline:
+    # symlinks stay followed (legitimate symlinked state dirs are
+    # captured), but (a) virtual-FS roots and "/" are pruned when
+    # reached via a symlink (-samefile compares the resolved inode, so
+    # ./link -> /proc, /sys, /dev, or /proc/<pid>/root -> / never
+    # descend; -xdev was rejected because under -follow it also drops
+    # legitimate cross-device symlinked dirs), (b) `timeout` bounds
+    # find wall-time (rc=124 surfaces via pipefail), and (c) `head`
+    # caps find output at MAX+1 lines BEFORE sort, bounding sort temp
+    # as well; the +1 sentinel plus the post-count below makes cap
+    # truncation deterministically detectable (a SIGPIPE race with
+    # <=pipe-buffer excess lines would otherwise pass rc=0).
+    (
+      set -o pipefail
+      cd "$dir" && timeout "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>/dev/null | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+    ) || rc=$?
+    entries="$(awk '{n++} END {print n + 0}' "$out" 2>/dev/null || echo 0)"
+    case "$entries" in
+    '' | *[!0-9]*) entries=0 ;;
+    esac
+    if [ "$entries" -gt "$SNAPSHOT_MAX_ENTRIES" ]; then
+      printf '\n# INCOMPLETE: snapshot entry cap %s exceeded scope=%s\n' "$SNAPSHOT_MAX_ENTRIES" "$dir" >>"$out" || true
+    elif [ "$rc" -ne 0 ]; then
+      printf '\n# INCOMPLETE: snapshot pipeline failed rc=%s scope=%s\n' "$rc" "$dir" >>"$out" || true
+    fi
   else
     echo "# absent: $dir" >>"$out"
   fi
@@ -227,21 +322,43 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
 # subagents/*.json, messages/*.json under */.system_generated/swarm/) are
 # small, so sha256 them: a same-size content edit is then visible in fs-diff.
 snapshot_hashed_swarm() { # snapshot_hashed_swarm <brain-dir> <outfile>
-  local brain="$1" out="$2"
+  local brain="$1" out="$2" rc=0
   : >"$out"
   if [ -d "$brain" ]; then
-    (cd "$brain" && find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
-      printf '%s %s %s\n' "$(sha256sum "$f" 2>/dev/null | awk '{print $1}')" "$(stat -c %s "$f" 2>/dev/null || echo '?')" "$f"
-    done >>"$out") || true
+    # Fail-closed (#661 P3): pipefail scoped to this subshell, same
+    # pattern as snapshot() — a find/sort death leaves an INCOMPLETE
+    # marker inside the hashed manifest instead of a silent empty or
+    # prefix-truncated one that diffs falsely clean.
+    (
+      set -o pipefail
+      cd "$brain" && find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
+        printf '%s %s %s\n' "$(sha256sum "$f" 2>/dev/null | awk '{print $1}')" "$(stat -c %s "$f" 2>/dev/null || echo '?')" "$f"
+      done >>"$out"
+    ) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf '\n# INCOMPLETE: swarm hash pipeline failed rc=%s scope=%s\n' "$rc" "$brain" >>"$out" || true
+    fi
   else
     echo "# absent: $brain" >>"$out"
   fi
 }
 
 brain_signature() { # brain_signature <dir>: cheap change signature (size+mtime+path, no content reads)
-  local brain="$1"
+  local brain="$1" out="" rc=0
   if [ -d "$brain" ]; then
-    (cd "$brain" && find . -type f -printf '%s %T@ %p\0' 2>/dev/null | sort -z | sha256sum | awk '{print $1}')
+    # Fail-closed (#661 P3): pipefail scoped to the command substitution
+    # so a find/sort/sha256sum death surfaces as an INCOMPLETE token
+    # instead of a constant hash-of-partial-input that quiesce_brain
+    # would misread as a stable signature.
+    out="$( (
+      set -o pipefail
+      cd "$brain" && find . -type f -printf '%s %T@ %p\0' 2>/dev/null | sort -z | sha256sum | awk '{print $1}'
+    ) 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf 'INCOMPLETE-sort-failed-rc=%s' "$rc"
+    else
+      printf '%s' "$out"
+    fi
   else
     echo absent
   fi
@@ -260,6 +377,15 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
   echo "# --- post-exit quiescence (brain): QUIESCE_SECS=$QUIESCE_SECS hard_cap=${QUIESCE_HARD_CAP_SECS}s ---" >>"$log"
   while [ "$elapsed" -lt "$QUIESCE_HARD_CAP_SECS" ]; do
     sig="$(brain_signature "$brain")"
+    case "$sig" in
+    INCOMPLETE-*)
+      # #661 P3: a dead signature pipeline must never read as "stable";
+      # log the failure in-bundle and stop polling (the final
+      # copy-missing pass still records any owed-but-missing copies).
+      echo "# INCOMPLETE: brain signature pipeline failed (sig=$sig) at elapsed=${elapsed}s; quiescence unverifiable, stopping poll" >>"$log"
+      return 0
+      ;;
+    esac
     if [ "$sig" = "$prev" ]; then
       stable=$((stable + 1))
     else
@@ -320,6 +446,11 @@ from collections import defaultdict
 # patterns mirror redact()'s list (env-assignment + Authorization rules);
 # keep in sync with redact() above.
 _argv_patterns = [
+    # #655 P3: PEM blocks and URL-userinfo passwords first, so the
+    # generic key/value rules below can never partially consume them
+    # (leaving a PEM body or credential URL behind a mangled prefix).
+    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
@@ -335,9 +466,23 @@ _argv_patterns = [
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
+    # bare (`token VALUE`) credential values, which the `[:=]` rules
+    # above miss; the flag form requires the credential name to end the
+    # flag token so `--password-policy strict` stays untouched. AKIA:
+    # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
+    # (short AKIA-like strings stay untouched).
+    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 def _scrub_argv_element(part):
-    for _pat, _repl in _argv_patterns:
+    part = re.sub(_argv_patterns[0][0], _argv_patterns[0][1], part)
+    part = _redact_pem_private_key(part)
+    for _pat, _repl in _argv_patterns[1:]:
         part = re.sub(_pat, _repl, part)
     return part
 try:
@@ -544,6 +689,11 @@ argv = sys.argv[15:]
 # serialization, on both accepted and rejected paths — the same patterns
 # as redact() above; keep in sync.
 _redact_patterns = [
+    # #655 P3: PEM blocks and URL-userinfo passwords first, so the
+    # generic key/value rules below can never partially consume them
+    # (leaving a PEM body or credential URL behind a mangled prefix).
+    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
@@ -563,11 +713,25 @@ _redact_patterns = [
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
+    # bare (`token VALUE`) credential values, which the `[:=]` rules
+    # above miss; the flag form requires the credential name to end the
+    # flag token so `--password-policy strict` stays untouched. AKIA:
+    # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
+    # (short AKIA-like strings stay untouched).
+    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 def _redact_text(s):
     if not isinstance(s, str):
         return s
-    for _pat, _repl in _redact_patterns:
+    s = re.sub(_redact_patterns[0][0], _redact_patterns[0][1], s)
+    s = _redact_pem_private_key(s)
+    for _pat, _repl in _redact_patterns[1:]:
         s = re.sub(_pat, _repl, s)
     return s
 argv = [_redact_text(a) for a in argv]
@@ -597,11 +761,53 @@ with open(out, "w", encoding="utf-8") as f:
 PYEOF
 }
 
+manifest_expected_count() { # bundle files the MANIFEST must list (recipe excludes MANIFEST.sha256 + .MANIFEST.tmp)
+  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
+}
+
 finish_manifest() {
-  (
-    cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp" 2>/dev/null
-    mv ".MANIFEST.tmp" MANIFEST.sha256
-  )
+  # Completeness cross-check (#661 P2): `sha256sum -c` alone validates
+  # only listed entries, so a truncated generation (find/sort/xargs or
+  # sha256sum death, stderr no longer suppressed) would pass silently.
+  # Compare MANIFEST line count against the bundle file count (same
+  # exclusion recipe as generation); on mismatch record
+  # MANIFEST-INCOMPLETE.txt in-bundle, regenerate once (the retry
+  # counts the marker file itself, so a recovered manifest lists it),
+  # and fail non-zero if any attempt mismatched or the pipeline died.
+  local attempt=0 gen_rc=0 mismatch=0 expected=0 manifest_lines=0 inner_rc=0
+  while [ "$attempt" -lt 2 ]; do
+    attempt=$((attempt + 1))
+    gen_rc=0
+    (
+      set -o pipefail
+      cd "$BUNDLE" || exit 1
+      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
+      inner_rc=$?
+      mv ".MANIFEST.tmp" MANIFEST.sha256 || exit 1
+      exit "$inner_rc"
+    ) || gen_rc=$?
+    expected="$(manifest_expected_count)"
+    case "$expected" in
+    '' | *[!0-9]*) expected=0 ;;
+    esac
+    if [ -f "$BUNDLE/MANIFEST.sha256" ]; then
+      manifest_lines="$(awk 'END {print NR + 0}' "$BUNDLE/MANIFEST.sha256")"
+    else
+      manifest_lines=0
+    fi
+    case "$manifest_lines" in
+    '' | *[!0-9]*) manifest_lines=0 ;;
+    esac
+    if [ "$gen_rc" -eq 0 ] && [ "$expected" = "$manifest_lines" ]; then
+      if [ "$mismatch" -eq 0 ]; then
+        return 0
+      fi
+      return 1
+    fi
+    mismatch=1
+    printf '# MANIFEST INCOMPLETE: manifest_lines=%s bundle_files=%s gen_rc=%s (bundle_files excludes MANIFEST.sha256/.MANIFEST.tmp)\n' "$manifest_lines" "$expected" "$gen_rc" >"$BUNDLE/MANIFEST-INCOMPLETE.txt" || true
+  done
+  return 1
 }
 
 if [ "$LOCK_DECISION" = "reject" ]; then
@@ -761,7 +967,11 @@ for d in "${STATE_SNAPSHOT_DIRS[@]}"; do
   snapshot "$d" "$RAW_DIR/after-$i.txt"
   {
     echo "# state dir: $d"
+    echo "# NOTE: size-only manifest (size+path) for this scope; same-size content edits are NOT visible in this diff (content hashes cover only the brain-swarm section below)"
     diff -u --label "a/$d" --label "b/$d" "$RAW_DIR/before-$i.txt" "$RAW_DIR/after-$i.txt" || true
+    if grep -q '^# INCOMPLETE:' "$RAW_DIR/before-$i.txt" "$RAW_DIR/after-$i.txt" 2>/dev/null; then
+      echo "# INCOMPLETE: snapshot pipeline failed for state dir $d (marker in state-snapshot manifest); this scope's diff must not be read as clean/unchanged"
+    fi
   } >>"$BUNDLE/fs-diff.patch"
   cp "$RAW_DIR/after-$i.txt" "$BUNDLE/state-snapshot/" 2>/dev/null || true
   i=$((i + 1))
@@ -771,6 +981,9 @@ cp "$RAW_DIR/after-brain-swarm-sha256.txt" "$BUNDLE/state-snapshot/" 2>/dev/null
 {
   echo "# brain swarm sha256 (content hashes under */.system_generated/swarm/; same-size edits visible)"
   diff -u --label a/brain-swarm-sha256 --label b/brain-swarm-sha256 "$RAW_DIR/before-brain-swarm-sha256.txt" "$RAW_DIR/after-brain-swarm-sha256.txt" || true
+  if grep -q '^# INCOMPLETE:' "$RAW_DIR/before-brain-swarm-sha256.txt" "$RAW_DIR/after-brain-swarm-sha256.txt" 2>/dev/null; then
+    echo "# INCOMPLETE: swarm hash pipeline failed for brain scope (marker in state-snapshot manifest); this scope's diff must not be read as clean/unchanged"
+  fi
 } >>"$BUNDLE/fs-diff.patch"
 git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-after.txt" 2>/dev/null || echo "# not a git workspace" >"$RAW_DIR/git-after.txt"
 {
@@ -864,7 +1077,7 @@ for tok in sys.stdin.read().splitlines():
     elif re.fullmatch(uuid_pat, tok):
         print(tok)
 ' >>"$OBSERVED_IDS_FILE" || true
-sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || true
+sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || note_sort_failure observed-ids-pre "$?"
 if [ -d "$GEM_BRAIN" ]; then
   python3 - "$GEM_BRAIN" "$MARKER" "$OBSERVED_IDS_FILE" <<'PYEOF' || true
 import os, re, sys
@@ -913,7 +1126,7 @@ with open(ids_path, "w", encoding="utf-8") as f:
         f.write(v + "\n")
 PYEOF
 fi
-sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || true
+sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || note_sort_failure observed-ids-post "$?"
 TRACE_ATTRIBUTED_IDS_CSV="$(paste -sd, "$OBSERVED_IDS_FILE" 2>/dev/null || true)"
 export TRACE_ATTRIBUTED_IDS_CSV
 if [ -d "$GEM_CONV" ]; then
@@ -1063,13 +1276,13 @@ if [ -d "$GEM_CONFIG" ]; then
     printf 'config/%s\tsnapshot-only\n' "${f#"$GEM_CONFIG"/}" >>"$SKIP_TMP"
   done
 fi
-sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure skipped-files "$?"
 echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
 # Workspace traces were size-capped, binary-screened and redacted at copy
 # time for ALL extensions (including *.db/*.sqlite*/*.pb, #629); append
 # their size/binary skip entries (deduped by ws_skip_log) and record the
 # exact workspace skipped count.
-sort -u "$WORKSPACE_SKIPPED_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+sort -u "$WORKSPACE_SKIPPED_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure workspace-skipped "$?"
 echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' "$BUNDLE/skipped-files.log")" >>"$BUNDLE/skipped-files.log"
 
 # Final completeness pass (#355): re-scan for allowlisted <10M files
@@ -1157,11 +1370,21 @@ fi
   [ -f "$dst" ] && rm -f "$dst"
   printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
 done
-sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure final-missing "$?"
 echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
+# Flush staged sort-failure markers (#661 P3) so every sibling sort
+# death above is self-evident inside this bundle's completeness log.
+if [ -s "$SORT_FAILURES_TMP" ]; then
+  cat "$SORT_FAILURES_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || true
+fi
 
 write_command_json "$EXIT_CODE" "$END_ISO" "agy_version_probe=$AGY_VERSION_PROBE; output_format_requested=${OUTPUT_FORMAT_REQUESTED:-absent}"
-finish_manifest
+MANIFEST_RC=0
+finish_manifest || MANIFEST_RC=$?
 echo "bundle: $BUNDLE"
 echo "agy exit: $EXIT_CODE"
+if [ "$MANIFEST_RC" -ne 0 ]; then
+  echo "manifest incomplete: see MANIFEST-INCOMPLETE.txt in bundle" >&2
+  exit 3
+fi
 exit "$EXIT_CODE"
