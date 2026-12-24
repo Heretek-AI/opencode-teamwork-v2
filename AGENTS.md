@@ -20,7 +20,7 @@ nothing under the old layout exists anymore; do not resurrect it.
 ## Rules
 
 1. Zero runtime dependencies (`dependencies: {}`); devDeps only typescript/@types/bun.
-2. Never `.skip`/`.only`, never empty `catch {}` in `src/` (lint enforces), never weaken tests.
+2. Never `.skip`/`.only`, never empty `catch {}` in `src/` (lint enforces the documented heuristic shapes in scripts/lint.mjs — including same-file noop-call catches; imported/unknown handlers are not judged, so review is still required), never weaken tests.
 3. Tools return `ERROR: …` content on failure; never throw into the host.
 4. No hardcoded model roster — model choice is runtime-governed (GROUND_TRUTH §5).
 5. No shell interpolation: subprocesses via argv arrays only.

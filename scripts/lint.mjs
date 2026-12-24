@@ -7,8 +7,9 @@
  *     and unicode/hex-escaped call forms; #506/#507) in src/ or tests/
  *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
  *     promise `.catch(...)` handler, that after stripping comments holds
- *     no effectful statement (empty, `;`-only, comment-only, or made only
- *     of noop statements such as `void 0;` / a bare literal or identifier).
+ *     no effectful statement (empty, `;`-only, comment-only, made only
+ *     of noop statements such as `void 0;` / a bare literal or identifier,
+ *     or calls only to same-file noop functions with pure arguments).
  *  4. no explicit `any` type or `@ts-ignore`/`@ts-nocheck`/
  *     `@ts-expect-error` directive in src/ (#281 no-suppression gate):
  *     `any` is judged on masked code in type positions only, directives
@@ -44,6 +45,13 @@
  *    name to a noop handler (#280: function declaration, const/let/var
  *    initialiser, or alias of one); imported, unknown and member
  *    handlers cannot be resolved locally and are not judged.
+ *    The same same-file noop resolution judges call statements/expression
+ *    bodies (#666): `catch { swallow(); }` / `() => swallow()` where
+ *    `swallow` is bound in the same file to a noop handler (including a
+ *    wrapper whose whole body only calls another such noop) and every
+ *    argument is a pure literal expression is a swallow. Unknown,
+ *    imported or member callees (`recover()`, `obj.noop()`) and calls
+ *    with effectful arguments stay unjudged (effectful).
  *  - .skip/.skipIf/.only/.if are recognised after `.` (whitespace,
  *    newlines and comments between the dot and the modifier word are
  *    skipped — comments are masked to whitespace, #507) or `[...]` as
@@ -71,7 +79,7 @@
  * (main-guard below) runs nothing and exposes the helpers for tests.
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // fileURLToPath decodes %20 etc.; URL.pathname keeps escapes and breaks
@@ -771,17 +779,56 @@ function isSimpleOperand(raw) {
 }
 
 /**
+ * True when `raw` (masked) is exactly one call `name(args)` / `name?.(args)`
+ * — optionally parenthesized or `void`-prefixed — to a name in `noopNames`,
+ * with only pure-literal arguments (#666: a catch/handler whose whole body
+ * calls a same-file empty function is a semantic empty catch). Unknown,
+ * imported and member callees are not in the same-file set; effectful
+ * arguments keep the call effectful, so neither is judged a noop call.
  * @param {string} raw
+ * @param {Set<string>} [noopNames]
  * @returns {boolean}
  */
-function isNoopStatement(raw) {
+function isNoopCallStatement(raw, noopNames) {
+  if (noopNames === undefined || noopNames.size === 0) return false;
+  let s = trimWhitespace(raw);
+  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+    if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
+    s = trimWhitespace(s.slice(1, s.length - 1));
+    if (s === "") return false;
+  }
+  if (startsWithWord(s, 0, "void")) {
+    const rest = trimWhitespace(s.slice(4));
+    return rest !== "" && isNoopCallStatement(rest, noopNames);
+  }
+  if (!isIdStart(s[0])) return false;
+  let i = 1;
+  while (isIdChar(s[i])) i += 1;
+  if (!noopNames.has(s.slice(0, i))) return false;
+  i = skipWhitespace(s, i);
+  if (s[i] === "?" && s[i + 1] === ".") i = skipWhitespace(s, i + 2);
+  if (s[i] !== "(") return false;
+  const close = findMatching(s, i, "(", ")");
+  if (close === -1 || trimWhitespace(s.slice(close + 1)) !== "") return false;
+  const argsText = s.slice(i + 1, close);
+  if (trimWhitespace(argsText) === "") return true;
+  return splitTopLevel(argsText, ",").every((arg) => isPureLiteralExpression(arg));
+}
+
+/**
+ * @param {string} raw
+ * @param {Set<string>} [noopNames]
+ * @returns {boolean}
+ */
+function isNoopStatement(raw, noopNames) {
   const s = trimWhitespace(raw);
   if (s === "") return true;
   if (s[0] === "{") {
     const close = findMatching(s, 0, "{", "}");
     if (close !== s.length - 1) return false;
-    return isNoopBody(s.slice(1, close));
+    return isNoopBody(s.slice(1, close), noopNames);
   }
+  if (isNoopCallStatement(s, noopNames)) return true;
   if (startsWithWord(s, 0, "void")) {
     const rest = trimWhitespace(s.slice(4));
     return rest !== "" && isSimpleOperand(rest);
@@ -798,9 +845,10 @@ function isNoopStatement(raw) {
  * A (masked) catch body is a swallow iff every top-level statement in it
  * is empty or a noop statement.
  * @param {string} body
+ * @param {Set<string>} [noopNames]
  * @returns {boolean}
  */
-function isNoopBody(body) {
+function isNoopBody(body, noopNames) {
   /** @type {string[]} */
   const statements = [];
   let paren = 0;
@@ -822,7 +870,7 @@ function isNoopBody(body) {
   }
   statements.push(body.slice(start));
   for (const stmt of statements) {
-    if (!isNoopStatement(stmt)) return false;
+    if (!isNoopStatement(stmt, noopNames)) return false;
   }
   return true;
 }
@@ -1225,7 +1273,8 @@ function skipTypeTail(masked, start, depth) {
  * expression (`=> null`, `=> 42`, `=> x`, `=> ({})`, ... — the #450
  * family mirroring try/catch bare literals), plus an identifier bound
  * in the same file to one of those shapes (#280, see
- * collectNoopHandlerNames). Everything else is left alone.
+ * collectNoopHandlerNames), plus a body that only calls such a
+ * same-file noop (#666). Everything else is left alone.
  * @param {string} rawArg masked handler argument (first call argument)
  * @param {Set<string>} [noopNames] same-file noop handler names
  * @returns {boolean}
@@ -1246,7 +1295,7 @@ function isNoopPromiseHandler(rawArg, noopNames) {
     if (s[braceAt] !== "{") return false;
     const closeBrace = findMatching(s, braceAt, "{", "}");
     if (closeBrace === -1) return false;
-    return isNoopBody(s.slice(braceAt + 1, closeBrace));
+    return isNoopBody(s.slice(braceAt + 1, closeBrace), noopNames);
   }
   if (noopNames !== undefined && isSimpleIdentifierWord(s) && noopNames.has(s)) return true;
   const arrow = findTopLevelArrow(s);
@@ -1256,8 +1305,9 @@ function isNoopPromiseHandler(rawArg, noopNames) {
   if (rhs[0] === "{") {
     const close = findMatching(rhs, 0, "{", "}");
     if (close === -1 || trimWhitespace(rhs.slice(close + 1)) !== "") return false;
-    return isNoopBody(rhs.slice(1, close));
+    return isNoopBody(rhs.slice(1, close), noopNames);
   }
+  if (isNoopCallStatement(rhs, noopNames)) return true;
   if (startsWithWord(rhs, 0, "void")) {
     const rest = trimWhitespace(rhs.slice(4));
     return rest !== "" && isSimpleOperand(rest);
@@ -1897,34 +1947,46 @@ function collectNoopHandlerNames(masked) {
   /** @type {Set<string>} */
   const reassignedNames = collectReassignedNames(masked);
   // Function declarations: `function name(...) { ... }` (async allowed).
-  let from = 0;
-  for (;;) {
-    const at = masked.indexOf("function", from);
-    if (at === -1) break;
-    from = at + "function".length;
-    if (isIdChar(masked[at - 1])) continue;
-    let i = skipWhitespace(masked, at + "function".length);
-    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
-    if (!isIdStart(masked[i])) continue;
-    let j = i;
-    while (isIdChar(masked[j])) j += 1;
-    const name = masked.slice(i, j);
-    j = skipWhitespace(masked, j);
-    if (masked[j] !== "(") continue;
-    const closeParen = findMatching(masked, j, "(", ")");
-    if (closeParen === -1) continue;
-    j = skipWhitespace(masked, closeParen + 1);
-    if (masked[j] === ":") {
-      // Return-type annotation: parse the complete type so an object type
-      // literal (`: {}` / `: { ok: boolean }`) is not mistaken for the body.
-      const typeEnd = skipTypeAt(masked, j + 1);
-      if (typeEnd === -1) continue;
-      j = skipWhitespace(masked, typeEnd);
+  // Bounded fixpoint passes (#666): a wrapper whose whole body only calls
+  // an already-collected noop (`function outer() { inner(); }`) is itself
+  // a noop on a later pass; a mutually/self-recursive pair never gets a
+  // base empty body, so it stays unrecorded and the passes terminate.
+  for (let pass = 0; pass < 8; pass += 1) {
+    let grew = false;
+    let from = 0;
+    for (;;) {
+      const at = masked.indexOf("function", from);
+      if (at === -1) break;
+      from = at + "function".length;
+      if (isIdChar(masked[at - 1])) continue;
+      let i = skipWhitespace(masked, at + "function".length);
+      if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+      if (!isIdStart(masked[i])) continue;
+      let j = i;
+      while (isIdChar(masked[j])) j += 1;
+      const name = masked.slice(i, j);
+      if (names.has(name)) continue;
+      j = skipWhitespace(masked, j);
+      if (masked[j] !== "(") continue;
+      const closeParen = findMatching(masked, j, "(", ")");
+      if (closeParen === -1) continue;
+      j = skipWhitespace(masked, closeParen + 1);
+      if (masked[j] === ":") {
+        // Return-type annotation: parse the complete type so an object type
+        // literal (`: {}` / `: { ok: boolean }`) is not mistaken for the body.
+        const typeEnd = skipTypeAt(masked, j + 1);
+        if (typeEnd === -1) continue;
+        j = skipWhitespace(masked, typeEnd);
+      }
+      if (masked[j] !== "{") continue;
+      const closeBrace = findMatching(masked, j, "{", "}");
+      if (closeBrace === -1) continue;
+      if (isNoopBody(masked.slice(j + 1, closeBrace), names) && !reassignedNames.has(name)) {
+        recordNoop(name);
+        grew = true;
+      }
     }
-    if (masked[j] !== "{") continue;
-    const closeBrace = findMatching(masked, j, "{", "}");
-    if (closeBrace === -1) continue;
-    if (isNoopBody(masked.slice(j + 1, closeBrace)) && !reassignedNames.has(name)) recordNoop(name);
+    if (!grew) break;
   }
   // CR #488 (continued): the variable-declaration passes below consult the
   // same reassignedNames set at record time, so alias propagation never
@@ -2008,8 +2070,16 @@ function collectNoopHandlerNames(masked) {
           names.has(trimmed) &&
           sourceBindingCount === 1 &&
           !reassignedNames.has(trimmed);
+        // #666: a non-identifier initialiser that only calls an already
+        // collected noop (`const h = () => swallow();`) is a noop too.
+        // Bare-identifier initialisers keep the CR #488 source-binding
+        // guard above instead of the names shortcut inside the handler
+        // judge (which would bypass the shadow check).
+        const initIsNoop = isSimpleIdentifierWord(trimmed)
+          ? isNoopPromiseHandler(init)
+          : isNoopPromiseHandler(init, names);
         if (
-          (isNoopPromiseHandler(init) || sourceIsUnshadowedNoop) &&
+          (initIsNoop || sourceIsUnshadowedNoop) &&
           !reassignedNames.has(name)
         ) {
           recordNoop(name);
@@ -2050,8 +2120,9 @@ function callArgText(masked, parenAt, argIndex) {
  * True when the call at `parenAt` in masked text has a noop handler at
  * `argIndex` (0 for `.catch(fn)`, 1 for `.then(ok, onRejected)` — #450:
  * a two-arg `.then` rejection handler swallows exactly like `.catch`),
- * additionally resolving same-file noop handler names (#280). The name
- * index is resolved lazily so inline-only files never pay for the collect.
+ * additionally resolving same-file noop handler names (#280/#666: an
+ * inline handler that only calls a same-file noop needs the index too).
+ * The name index is resolved lazily, at most once per file.
  * @param {string} masked
  * @param {number} parenAt
  * @param {number} argIndex
@@ -2061,11 +2132,7 @@ function callArgText(masked, parenAt, argIndex) {
 function callHasNoopHandler(masked, parenAt, argIndex, getNoopNames) {
   const arg = callArgText(masked, parenAt, argIndex);
   if (arg === null) return false;
-  const trimmed = trimWhitespace(arg);
-  if (isSimpleIdentifierWord(trimmed) || (startsWithWord(trimmed, 0, "async") && isSimpleIdentifierWord(trimWhitespace(trimmed.slice(5))))) {
-    return isNoopPromiseHandler(arg, getNoopNames());
-  }
-  return isNoopPromiseHandler(arg, undefined);
+  return isNoopPromiseHandler(arg, getNoopNames());
 }
 
 /**
@@ -2076,10 +2143,10 @@ function callHasNoopHandler(masked, parenAt, argIndex, getNoopNames) {
 function findEmptyCatchOffsetsInMasked(original, masked) {
   /** @type {number[]} */
   const offsets = [];
-  // Same-file noop handler names for identifier promise handlers (#280),
-  // computed at most once per file and only when an identifier handler is
-  // encountered (inline handlers never need the name index). Not keyed on
-  // the `catch` spelling: `.then(ok, h)` and bracketed forms need it too.
+  // Same-file noop handler names (#280/#666), computed at most once per
+  // file and only when a handler/catch that could reference them is
+  // encountered. Not keyed on the `catch` spelling: `.then(ok, h)` and
+  // bracketed forms need it too.
   /** @type {Set<string> | undefined} */
   let cachedNoopNames;
   const getNoopNames = () => {
@@ -2109,7 +2176,12 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (masked[i] !== "{") continue;
     const close = findMatching(masked, i, "{", "}");
     if (close === -1) continue;
-    if (isNoopBody(masked.slice(i + 1, close))) offsets.push(at);
+    const catchBody = masked.slice(i + 1, close);
+    // A noop-call body always contains a call paren; only then is the
+    // same-file name index needed (#666), so plain noop-operand bodies
+    // never pay for the collect.
+    const noopNames = catchBody.includes("(") ? getNoopNames() : undefined;
+    if (isNoopBody(catchBody, noopNames)) offsets.push(at);
   }
   // Two-arg promise form (#450): `.then(onFulfilled, onRejected)` —
   // only the SECOND argument is a rejection handler. The first argument
@@ -3548,14 +3620,81 @@ function check(path) {
 }
 
 /**
- * @param {string} dir
+ * True when `targetReal` is `rootReal` itself or a path beneath it
+ * (canonical both sides; exact `..` boundary, never a prefix string
+ * match that `src-evil/` could satisfy against `src/`).
+ * @param {string} rootReal
+ * @param {string} targetReal
+ * @returns {boolean}
  */
-function walk(dir) {
+function isWithinLintRoot(rootReal, targetReal) {
+  const rel = relative(rootReal, targetReal);
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
+}
+
+/**
+ * Recursively check source files under `dir` (#666 symlinked dirs).
+ * A Dirent for a symlink-to-directory reports neither isDirectory() nor
+ * a source extension, so without this handling a committed symlink
+ * under src//tests/ hid its whole subtree from every lint leg.
+ * Symlinks are resolved with realpathSync and judged fail-closed:
+ * a target contained in one of the canonical lint roots (src//tests/)
+ * is followed — directories are descended, source files (by link name
+ * or target name) are checked — while a target escaping every root,
+ * or a broken link, is reported as a violation and NOT followed, so
+ * outside files are never silently pulled into scope. Every entered
+ * directory's canonical path is recorded in `visited`; an alias or
+ * cycle back to an entered directory returns immediately, which both
+ * prevents infinite recursion and checks each real directory once.
+ * @param {string} dir
+ * @param {string[]} canonicalRoots
+ * @param {Set<string>} visited
+ */
+function walk(dir, canonicalRoots, visited) {
+  let dirReal;
+  try {
+    dirReal = realpathSync(dir);
+  } catch {
+    return;
+  }
+  if (visited.has(dirReal)) return;
+  visited.add(dirReal);
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules") continue;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) walk(path);
-    else if (SOURCE_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) check(path);
+    if (entry.isSymbolicLink()) {
+      const rel = relative(ROOT, path);
+      let targetReal;
+      try {
+        targetReal = realpathSync(path);
+      } catch {
+        violations.push(`${rel}: broken symlink (fail-closed; not followed)`);
+        continue;
+      }
+      if (!canonicalRoots.some((rootReal) => isWithinLintRoot(rootReal, targetReal))) {
+        violations.push(`${rel}: symlinked path escapes lint roots (fail-closed; not followed)`);
+        continue;
+      }
+      let targetStat;
+      try {
+        targetStat = statSync(path);
+      } catch {
+        violations.push(`${rel}: broken symlink (fail-closed; not followed)`);
+        continue;
+      }
+      if (targetStat.isDirectory()) {
+        walk(path, canonicalRoots, visited);
+      } else if (
+        targetStat.isFile() &&
+        (SOURCE_EXTENSIONS.some((ext) => entry.name.endsWith(ext)) ||
+          SOURCE_EXTENSIONS.some((ext) => targetReal.endsWith(ext)))
+      ) {
+        check(path);
+      }
+      continue;
+    }
+    if (entry.isDirectory()) walk(path, canonicalRoots, visited);
+    else if (entry.isFile() && SOURCE_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) check(path);
   }
 }
 
@@ -3570,6 +3709,13 @@ function walk(dir) {
  * form (angle brackets) is deliberately not flagged, and neither is the
  * bare home root with no username segment. Linear indexOf scans with a
  * bounded segment walk — no regex over unbounded input (house style).
+ * #666: the same concrete-username rule is judged across separator mixes
+ * (forward slash, backslash, runs of either as in escaped string
+ * literals), Windows drive-rooted Users/home paths (drive letter is
+ * case-insensitive, root word matched case-insensitively), and the
+ * localhost-host file-URL spelling of the home roots. Left boundaries
+ * still reject relative paths and ordinary URLs (an authority segment
+ * before the root word), so repo-relative prose stays legal.
  */
 const LOCAL_PATH_ROOTS = ["/home/", "/Users/"];
 const LOCAL_PATH_FILE_ROOTS = ["home/", "Users/", "root/"];
@@ -3604,6 +3750,68 @@ function localPathSegmentEnd(text, i) {
   while (j < text.length && isLocalPathUserChar(text[j])) j += 1;
   if (j === i) return -1;
   return j;
+}
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isAsciiLetter(ch) {
+  return ch !== undefined && ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z"));
+}
+
+/**
+ * @param {string | undefined} ch
+ * @returns {boolean}
+ */
+function isPathSeparatorChar(ch) {
+  return ch === "/" || ch === "\\";
+}
+
+/**
+ * End offset (exclusive) of the separator run (`/` and/or `\`, one or
+ * more — runs cover escaped double-backslash spellings as written in
+ * source string literals) starting at `i`, or -1 when none starts there.
+ * @param {string} text
+ * @param {number} i
+ * @returns {number}
+ */
+function localPathSeparatorRunEnd(text, i) {
+  let j = i;
+  while (j < text.length && isPathSeparatorChar(text[j])) j += 1;
+  return j === i ? -1 : j;
+}
+
+/**
+ * The maximal ASCII-letter word starting at `i`, or undefined.
+ * @param {string} text
+ * @param {number} i
+ * @returns {{ word: string, end: number } | undefined}
+ */
+function localPathAsciiWordAt(text, i) {
+  let j = i;
+  while (j < text.length && isAsciiLetter(text[j])) j += 1;
+  if (j === i) return undefined;
+  return { word: text.slice(i, j), end: j };
+}
+
+/**
+ * True when `lowerNeedle` (already lowercase ASCII) matches `text` at
+ * `i` case-insensitively. Manual compare: a lowercased copy of the text
+ * could change length on exotic code points and misalign offsets.
+ * @param {string} text
+ * @param {number} i
+ * @param {string} lowerNeedle
+ * @returns {boolean}
+ */
+function startsWithIgnoreCaseAt(text, i, lowerNeedle) {
+  if (i + lowerNeedle.length > text.length) return false;
+  for (let k = 0; k < lowerNeedle.length; k += 1) {
+    const ch = text[i + k] ?? "";
+    const lowered = ch >= "A" && ch <= "Z" ? String.fromCharCode(ch.charCodeAt(0) + 32) : ch;
+    if (lowered !== lowerNeedle[k]) return false;
+  }
+  return true;
 }
 
 /**
@@ -3645,6 +3853,86 @@ export function findMachineLocalPathOffsets(text) {
     }
     return -1;
   });
+  // #666 (separator mixes): a rooted home/Users path where any separator
+  // in the run may be `/` or `\` — a backslash after the root word, a
+  // leading backslash, and runs of either. Only the first char of a
+  // separator run can start
+  // a match, and a user/path char glued on its left (relative prose such
+  // as `relative/home/…`, or an authority segment of an ordinary URL)
+  // rejects it, mirroring the scan() left boundary above.
+  for (let i = 0; i < text.length; i += 1) {
+    if (!isPathSeparatorChar(text[i])) continue;
+    const prev = i > 0 ? text[i - 1] : undefined;
+    if (prev !== undefined && (isLocalPathUserChar(prev) || isPathSeparatorChar(prev))) continue;
+    const afterSep = localPathSeparatorRunEnd(text, i);
+    if (afterSep === -1) continue;
+    const rootWord = localPathAsciiWordAt(text, afterSep);
+    if (rootWord === undefined || (rootWord.word !== "home" && rootWord.word !== "Users")) continue;
+    const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
+    if (afterRootSep === -1) continue;
+    const end = localPathSegmentEnd(text, afterRootSep);
+    if (end !== -1) spans.push({ start: i, end });
+  }
+  // #666 (Windows drive-rooted): `<letter>:` + separator run + Users/home
+  // (case-insensitive) + separator run + concrete username. A letter or
+  // separator glued on the left rejects; `<user>` placeholders and bare
+  // roots yield no username segment and stay legal.
+  for (let i = 0; i + 2 < text.length; i += 1) {
+    if (!isAsciiLetter(text[i]) || text[i + 1] !== ":") continue;
+    const prev = i > 0 ? text[i - 1] : undefined;
+    if (prev !== undefined && (isLocalPathUserChar(prev) || isPathSeparatorChar(prev) || prev === ":")) continue;
+    const afterSep = localPathSeparatorRunEnd(text, i + 2);
+    if (afterSep === -1) continue;
+    const rootWord = localPathAsciiWordAt(text, afterSep);
+    if (rootWord === undefined) continue;
+    const lowered = rootWord.word.toLowerCase();
+    if (lowered !== "users" && lowered !== "home") continue;
+    const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
+    if (afterRootSep === -1) continue;
+    const end = localPathSegmentEnd(text, afterRootSep);
+    if (end !== -1) spans.push({ start: i, end });
+  }
+  // #666 (localhost file URLs): `file://localhost/` + home/Users/root +
+  // concrete username, or the same with an embedded drive-rooted Users
+  // path after the host. The host comparison is case-insensitive; any
+  // other host (or a non-home path such as `/etc/…`) is not this leg.
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "f" && text[i] !== "F") continue;
+    if (!startsWithIgnoreCaseAt(text, i, "file://")) continue;
+    const prev = i > 0 ? text[i - 1] : undefined;
+    if (prev !== undefined && (isLocalPathUserChar(prev) || isPathSeparatorChar(prev))) continue;
+    const hostStart = i + "file://".length;
+    let hostEnd = hostStart;
+    while (hostEnd < text.length && isLocalPathUserChar(text[hostEnd])) hostEnd += 1;
+    if (text.slice(hostStart, hostEnd).toLowerCase() !== "localhost") continue;
+    const afterHostSep = localPathSeparatorRunEnd(text, hostEnd);
+    if (afterHostSep === -1) continue;
+    let userStart = -1;
+    if (isAsciiLetter(text[afterHostSep]) && text[afterHostSep + 1] === ":") {
+      const afterDriveSep = localPathSeparatorRunEnd(text, afterHostSep + 2);
+      const driveWord = afterDriveSep === -1 ? undefined : localPathAsciiWordAt(text, afterDriveSep);
+      if (driveWord !== undefined) {
+        const lowered = driveWord.word.toLowerCase();
+        if (lowered === "users" || lowered === "home") {
+          const afterRootSep = localPathSeparatorRunEnd(text, driveWord.end);
+          if (afterRootSep !== -1) userStart = afterRootSep;
+        }
+      }
+    }
+    if (userStart === -1) {
+      const rootWord = localPathAsciiWordAt(text, afterHostSep);
+      if (
+        rootWord !== undefined &&
+        (rootWord.word === "home" || rootWord.word === "Users" || rootWord.word === "root")
+      ) {
+        const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
+        if (afterRootSep !== -1) userStart = afterRootSep;
+      }
+    }
+    if (userStart === -1) continue;
+    const end = localPathSegmentEnd(text, userStart);
+    if (end !== -1) spans.push({ start: i, end });
+  }
   spans.sort((a, b) => a.start - b.start);
   /** @type {number[]} */
   const offsets = [];
@@ -3746,12 +4034,24 @@ function findShippedLocalPathViolations() {
 }
 
 function runMain() {
+  // Canonical lint roots + shared visited set (#666): an absent top-level
+  // dir is the only tolerated miss; traversal errors inside an existing
+  // tree propagate and fail lint (CodeRabbit #111). Symlink containment
+  // is judged against these canonical roots (see walk()).
+  /** @type {string[]} */
+  const targets = [];
+  /** @type {string[]} */
+  const canonicalRoots = [];
   for (const dir of SOURCE_DIRS) {
     const target = join(ROOT, dir);
-    // Only an absent top-level dir is tolerated; traversal errors inside an
-    // existing tree propagate and fail lint (CodeRabbit #111).
     if (!existsSync(target)) continue;
-    walk(target);
+    targets.push(target);
+    canonicalRoots.push(realpathSync(target));
+  }
+  /** @type {Set<string>} */
+  const visited = new Set();
+  for (const target of targets) {
+    walk(target, canonicalRoots, visited);
   }
 
   // #420 LOCAL-PATHS leg: shipped files must carry no machine-local paths.
