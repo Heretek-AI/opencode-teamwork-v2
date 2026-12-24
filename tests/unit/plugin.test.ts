@@ -2148,6 +2148,9 @@ describe("narrator files-only role binding (#238)", () => {
     );
     expect(denied).toContain("board_post denied");
     expect(denied).toContain("narrator");
+    // #665: pin the exact #238 files-only reason — the inverse author gate's
+    // "must not post as standing role narrator" must not satisfy this test.
+    expect(denied).toContain("board_post denied: narrator is files-only and must never post to the board");
 
     const waitDenied = expectError(
       await toolByName(tools, "board_wait").execute(
@@ -2156,6 +2159,7 @@ describe("narrator files-only role binding (#238)", () => {
       ),
     );
     expect(waitDenied).toContain("board_wait denied");
+    expect(waitDenied).toContain("board_wait denied: narrator is files-only and must not wait on the board");
 
     const viewOk = parseJsonText(
       await toolByName(tools, "view_write").execute(

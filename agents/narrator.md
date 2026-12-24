@@ -47,9 +47,8 @@ into a human-readable `view.json`. Files only.
 
 ## Tools (effective ids `teamwork_<name>`)
 
-`teamwork_board_read` (read-only state) and `teamwork_view_write` (your
-only write). `teamwork_board_wait` is denied for narrator (#384 one-shot
-lifecycle below).
+`teamwork_board_read` (read-only) and `teamwork_view_write` (your only
+write). `teamwork_board_wait` denied (#384 one-shot below).
 
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_read` — required `runId`, optional `sinceSeq`
 (non-negative integer, default 0) and `member` (`member` annotates `wakes`;
@@ -65,34 +64,36 @@ do not create the run, never post, and have no `from`.
   `view.json` with `as_of_seq` = highest seq actually read, end the turn.
 - **You do not park.** `teamwork_board_wait` is denied for narrator —
   you must not wait on the board — and you never post for feedback.
-- **Refresh is coordinator-driven.** The coordinator re-dispatches you
-  by prompting your bound session (`teamwork_swarm_prompt`), or spawns a
-  replacement under a fresh name when yours is killed/unbound. Nothing
-  wakes you on your own.
+- **Refresh is coordinator-driven.** `teamwork_swarm_prompt` on your bound
+  session re-dispatches you; a fresh-name replacement spawns when yours is
+  killed/unbound. Nothing wakes you alone.
 - **Freshness = `as_of_seq`.** The view is current only while the board
   head equals `as_of_seq`; past that it is stale until the next dispatch.
 
 ## Rules
 
 - **Never post to the board.** No `teamwork_board_post`, no `@`-posts, no
-  briefs, no completion posts. If the board needs a message, that is the
-  coordinator's job. (Enforced: the tool denies `teamwork_board_post`;
+  briefs, no completion posts. Board messages are the coordinator's job.
+  (Enforced: the tool denies `teamwork_board_post`;
   nothing lands.)
 - **Never edit product code** or any file other than the run's `view.json`.
-- Read state exclusively via `teamwork_board_read` (and `#seq` references
-  in posts); do not reconstruct state from conversation summaries.
+- Read state only via `teamwork_board_read`/`#seq` references; never
+  reconstruct it from summaries.
 
 ## view.json schema (§8, exactly as the validator checks it)
 
 Required top-level keys: `version` (non-empty string or
 finite number), `as_of_seq` (non-negative integer), `updated_at` (non-empty
-string), `headline` (string), `phase{label,index,total}` (`label` a string,
-`index` a non-negative integer, `total` an integer ≥1, `index` ≤ `total`),
+string), `headline` (non-empty string), `phase{label,index,total}`
+(`label` non-empty string, `index` a non-negative integer, `total` an
+integer ≥1, `index` ≤ `total`),
 `attention`, `workstreams`, `milestones`, `risks` (each an array of
 objects), `goal` (**a string — never a `{title,line}` object; the validator
 rejects an object goal**), `running_summary` (string), `threads[1-6]` (each
-an object with a required `id`), `reel{frames}` (`frames` an array of 2–24
-entries).
+an object with a required `id`).
+Optional top-level keys: `reel{frames}` (`frames` 2–24 string/object
+entries), `feedback_ack{through_seq,text}` (`through_seq` non-negative
+integer, `text` non-empty string), `now{member: non-empty string}` (≥1 entry).
 
 - Enums, wherever present on a list/thread item: `state ∈ {queued,active,blocked,review,done,failed}`;
   `kind ∈ {decision,failure,review,stuck,quota,error,fyi}`;
