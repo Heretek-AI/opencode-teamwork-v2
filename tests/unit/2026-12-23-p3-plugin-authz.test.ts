@@ -359,7 +359,7 @@ describe("#655 P3 killed parent retains no kill/prompt/model authority over chil
   });
 });
 
-describe("#658 P3 plugin swarm_kill preflight surveys inherit members", () => {
+describe("#658 seam: plugin swarm_kill does not veto dirty inherit (core/CLI survey retains the veto)", () => {
   interface InheritFixture {
     captured: Captured;
     projectDir: string;
@@ -389,26 +389,22 @@ describe("#658 P3 plugin swarm_kill preflight surveys inherit members", () => {
 
   const coordCtx = { agent: "coordinator", sessionID: "ses_p3_658_coord" };
 
-  test("dirty inherit project tree vetoes non-force kill (member not killed); clean control proceeds", async () => {
+  // Coordinator seam (#658): the plugin preflight veto for dirty inherit
+  // was reverted — inherit kill deletes nothing and the work product
+  // already lives in the shared tree, so the veto blocked the normal
+  // lifecycle (2 e2e failures). Core/CLI retain the survey veto
+  // (pinned in 2026-12-23-p3-git-workspaces.test.ts); plugin kill of a
+  // dirty inherit member proceeds and deletes nothing.
+  test("dirty inherit project tree does not veto plugin kill; dirty file intact (nothing deleted)", async () => {
     const fx = setupInheritFixture("inherit-dirty", "ivy");
     writeFileSync(fx.seedPath, "dirty inherit work\n");
 
-    const dirtyError = expectError(
+    const out = expectSuccessJson(
       await toolByName(fx.captured.tools, "swarm_kill").execute({ runId: fx.runId, name: "ivy" }, coordCtx),
     );
-    expect(dirtyError).toMatch(/uncommitted|dirty/i);
-    expect(dirtyError).toContain("force:true");
-    expect(getMember(fx.runDir, "ivy").state).not.toBe("killed");
-    expect(readFileSync(fx.seedPath, "utf8")).toBe("dirty inherit work\n");
-
-    git(fx.projectDir, ["checkout", "--", "seed.txt"]);
-    const cleanOut = expectSuccessJson(
-      await toolByName(fx.captured.tools, "swarm_kill").execute({ runId: fx.runId, name: "ivy" }, coordCtx),
-    );
-    expect(cleanOut["outcome"]).toBe("killed");
+    expect(out["outcome"]).toBe("killed");
     expect(getMember(fx.runDir, "ivy").state).toBe("killed");
-    // Inherit kill deletes nothing.
-    expect(readFileSync(fx.seedPath, "utf8")).toBe("seed\n");
+    expect(readFileSync(fx.seedPath, "utf8")).toBe("dirty inherit work\n");
   });
 
   test("force:true dirty inherit control proceeds without the preflight survey", async () => {

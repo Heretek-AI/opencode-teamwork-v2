@@ -6881,17 +6881,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // still pass the land guard before the resume path deletes it;
           // killed members whose workspace path was cleared stay inert.
           let workspaceNow = rec.workspace;
-          // #658 P3 plugin leg: inherit refresh surveys the project tree
-          // for dirty edits (core 28c78d0), so refresh inherit members
-          // too — even pathless ones — or a dirty inherit member reads
-          // as clean and a non-force kill slips past the veto below.
-          // Pathless share/branch records have nothing to survey (the
-          // else-continue preserves that); force already skipped above.
-          if (workspaceNow.mode === "inherit" || workspaceNow.path !== undefined) {
-            workspaceNow = refreshMemberWorkspace(runDir, rec.name);
-          } else {
-            continue;
-          }
+          // #658 seam (coordinator): inherit members are NOT refreshed
+          // or vetoed here — plugin kill deletes nothing for inherit and
+          // its work product already lives in the shared project tree,
+          // so a dirty veto would block the normal lifecycle (2 e2e
+          // failures proven). Core still surveys inherit for the CLI
+          // land/kill surface where the finding repro ran.
+          if (workspaceNow.mode === "inherit") continue;
+          if (workspaceNow.path === undefined) continue;
+          workspaceNow = refreshMemberWorkspace(runDir, rec.name);
           if (workspaceNow.dirty === true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
