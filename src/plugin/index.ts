@@ -6667,17 +6667,23 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
         // #655: binding over claim — a bound non-coordinator member's
         // claimed coordinator agent contributes no authority here; its
-        // parentMember authority below is unaffected.
+        // parentMember authority below is unaffected. #655 P3: a killed
+        // parent's parentMember authority lapses with its state (as on
+        // board post/spawn); coordinator paths are unaffected.
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        const killedParentClaim =
+          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
         const authorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
         if (!authorized) {
           throw new InputError(
-            coordinatorClaimVetoed && callerMember !== null
-              ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
-              : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+            killedParentClaim && callerMember !== null
+              ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+                : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
           );
         }
         // #336 subtree: collect the target's parentMember descendants
@@ -6714,10 +6720,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // still pass the land guard before the resume path deletes it;
           // killed members whose workspace path was cleared stay inert.
           let workspaceNow = rec.workspace;
-          if (workspaceNow.mode !== "inherit" && workspaceNow.path !== undefined) {
+          // #658 P3 plugin leg: inherit refresh surveys the project tree
+          // for dirty edits (core 28c78d0), so refresh inherit members
+          // too — even pathless ones — or a dirty inherit member reads
+          // as clean and a non-force kill slips past the veto below.
+          // Pathless share/branch records have nothing to survey (the
+          // else-continue preserves that); force already skipped above.
+          if (workspaceNow.mode === "inherit" || workspaceNow.path !== undefined) {
             workspaceNow = refreshMemberWorkspace(runDir, rec.name);
+          } else {
+            continue;
           }
-          if (workspaceNow.path === undefined) continue;
           if (workspaceNow.dirty === true) {
             throw new InputError(
               `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
@@ -6921,16 +6934,21 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
         // #655: binding over claim (see swarm_kill) — parentMember
         // authority is unaffected by the coordinator-claim veto.
+        // #655 P3: a killed parent's authority lapses with its state.
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        const killedParentClaim =
+          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
         const authorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
         if (!authorized) {
           throw new InputError(
-            coordinatorClaimVetoed && callerMember !== null
-              ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not prompt ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
-              : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
+            killedParentClaim && callerMember !== null
+              ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not prompt ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+                : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
           );
         }
         const promptFn = requireHostSessionFn(ctx, "prompt");
@@ -7039,15 +7057,21 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // coordinator-record / parentMember authority is unaffected.
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+        // #655 P3: a killed parent's parentMember authority lapses with
+        // its state; the coordinator-record leg above is unaffected.
+        const killedParentClaim =
+          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
         const modelAuthorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
           callerMember?.name === "coordinator" ||
-          (callerMember !== null && target.parentMember === callerMember.name);
+          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
         if (!modelAuthorized) {
           throw new InputError(
-            coordinatorClaimVetoed && callerMember !== null
-              ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
-              : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+            killedParentClaim && callerMember !== null
+              ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+              : coordinatorClaimVetoed && callerMember !== null
+                ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+                : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
           );
         }
         // Effort-only switch resolves against the target's declared model,
