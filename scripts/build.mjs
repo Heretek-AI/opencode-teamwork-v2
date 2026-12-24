@@ -19,7 +19,10 @@
  * dependency is introduced: only the installed TypeScript devDependency
  * and the Bun binary. The result keeps zero runtime dependencies —
  * the bundles inline the local `src/core` module and reference only
- * `node:` builtins.
+ * `node:` builtins. Bun's bundler strips the `node:` prefix in
+ * `--target=bun` output (#666), so the build rewrites bare builtin
+ * specifiers in the bundles back to `node:` form after bundling and
+ * fails closed if any bare builtin specifier remains.
  *
  * Artifacts: dist/core/index.js (tsc), dist/plugin/index.js and
  * dist/cli/index.js (single-file bundles). `dist/` is gitignored;
@@ -33,7 +36,8 @@
  * `build: ...` on stderr and exit 1.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { builtinModules } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -75,6 +79,43 @@ function runStep(label, command, args) {
   }
 }
 
+/** Bare builtin names as emitted by Bun's bundler (`node:` stripped). */
+const BARE_BUILTIN_SPECIFIERS = new Set(
+  builtinModules.filter((name) => !name.startsWith("node:")),
+);
+
+/**
+ * Rewrite bare builtin specifiers (`from "fs"`, `import("path")`, ...)
+ * to their `node:` form in a finished bundle, keeping the header claim
+ * above true for the shipped artifact (#666). `--target=bun` is kept for
+ * the bundles themselves (CLI shebang, `import.meta.main`); only the
+ * specifier spelling is normalized afterwards, and a residual bare
+ * builtin fails the build instead of shipping a false claim.
+ * @param {string} file bundle path inside dist/
+ */
+function normalizeBuiltinSpecifiers(file) {
+  const pattern = /\b(from|import|require)(\s*\(?\s*)(["'])([A-Za-z0-9_/.-]+)\3/g;
+  const text = readFileSync(file, "utf8");
+  let rewritten = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(pattern)) {
+    const specifier = match[4] ?? "";
+    if (!BARE_BUILTIN_SPECIFIERS.has(specifier)) continue;
+    const quote = match[3] ?? '"';
+    rewritten += text.slice(lastIndex, match.index);
+    rewritten += `${match[1] ?? ""}${match[2] ?? ""}${quote}node:${specifier}${quote}`;
+    lastIndex = match.index + match[0].length;
+  }
+  rewritten += text.slice(lastIndex);
+  if (rewritten !== text) writeFileSync(file, rewritten);
+  for (const match of rewritten.matchAll(pattern)) {
+    const specifier = match[4] ?? "";
+    if (BARE_BUILTIN_SPECIFIERS.has(specifier)) {
+      fail(`bundle ${file} still references bare builtin specifier "${specifier}" (node:-only claim)`);
+    }
+  }
+}
+
 function main() {
   // Containment: DIST_DIR is built by join(ROOT, "dist") directly, so its
   // parent is always the package root — assert it before any recursive rm.
@@ -106,6 +147,12 @@ function main() {
     "--format=esm",
     "--outfile=dist/cli/index.js",
   ]);
+
+  // #666: Bun strips `node:` in --target=bun output; restore the node:
+  // spelling in both bundles (and fail if any bare builtin remains) so
+  // the shipped artifacts match the header claim.
+  normalizeBuiltinSpecifiers(join(DIST_DIR, "plugin", "index.js"));
+  normalizeBuiltinSpecifiers(join(DIST_DIR, "cli", "index.js"));
 
   // #451: the shipped `bin` entry must be executable as shipped. `dist/`
   // is gitignored build output, so the mode cannot ride in git; the build
