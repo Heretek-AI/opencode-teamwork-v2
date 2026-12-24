@@ -1,11 +1,12 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-The package remains at `0.1.0` on `main`: the greenfield rebuild was
-released as [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
-(PR #111), and the later Tier 3 and audit-remediation work — including
-[PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
-merged 2026-12-23 — is on `main` without a newer release tag.
+Current release: [`v1.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.1.0)
+(2026-12-24) — the full greenfield system (Tier 3 swarm completion plus the
+2026-12-23 audit remediation, [PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488)
+and [PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669)) on
+top of the [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
+greenfield rebuild (PR #111).
 
 One Teamwork run mirrors the `agy` 1.6.3 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -190,9 +191,9 @@ failures are reported distinctly from drift.
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,
 `v0.1.0`); post-release #112 (PR #118), #113 (PR #117), #114
 (PRs #120/#121), #115 (PR #116) — all closed. Tier 3 (3A–3E), Tier 2
-remediation, Tier 1 hardening, and the merged #488 audit remediation
-through the 2026-12-23 landing commits (`86e4112`, `4988da6`,
-`da9ba65`, `a6c4ef4`) remain part of the unreleased `0.1.0` line on
-`main`; keep Sonar's open cognitive-complexity follow-up
+remediation, Tier 1 hardening, the merged #488 audit remediation, and the
+2026-12-23 cycle remediation ([PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669),
+Epic #668) shipped together as `v1.1.0`; keep Sonar's open
+cognitive-complexity follow-up
 [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.
