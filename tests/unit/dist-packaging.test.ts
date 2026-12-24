@@ -250,7 +250,7 @@ describe("shipped dist entries load standalone (#394)", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(directExec, "direct exec of shipped bin --version");
-    expect(directExec.stdout.trim()).toBe("0.1.0");
+    expect(directExec.stdout.trim()).toBe("1.1.0");
     // Execute the exports.default target in place (not the alone copy):
     // a layout/import regression confined to dist/ fails here.
     const script = [
@@ -272,7 +272,7 @@ describe("shipped dist entries load standalone (#394)", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(version, "exports bin --version");
-    expect(version.stdout.trim()).toBe("0.1.0");
+    expect(version.stdout.trim()).toBe("1.1.0");
   }, 60_000);
 
   test("package.json main/types fallback + exports.types exist and build emits declarations (#283/#279)", () => {
@@ -355,7 +355,7 @@ describe("shipped dist entries load standalone (#394)", () => {
 
     const version = runCaptured(["bun", aloneCli, "--version"], { cwd: projectDir, env });
     expect(version.status, `dist CLI --version expected exit 0; stdout=${version.stdout} stderr=${version.stderr}`).toBe(0);
-    expect(version.stdout.trim()).toBe("0.1.0");
+    expect(version.stdout.trim()).toBe("1.1.0");
 
     const usage = runCaptured(["bun", aloneCli, "bogus-a5-cmd"], { cwd: projectDir, env });
     expect(
@@ -432,11 +432,11 @@ describe("shipped dist entries load standalone (#394)", () => {
     expect(firstLine).toBe("#!/usr/bin/env bun");
     const viaBun = runCaptured(["bun", unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
     expectRunOk(viaBun, "unpacked bin via bun --version");
-    expect(viaBun.stdout.trim()).toBe("0.1.0");
+    expect(viaBun.stdout.trim()).toBe("1.1.0");
     // DIRECT exec of the unpacked artifact through its shebang (no chmod).
     const direct = runCaptured([unpackedBin, "--version"], { env: { XDG_DATA_HOME: xdgDataHome } });
     expectRunOk(direct, "unpacked bin direct exec --version");
-    expect(direct.stdout.trim()).toBe("0.1.0");
+    expect(direct.stdout.trim()).toBe("1.1.0");
   }, 180_000);
 
   // #505: npm pack runs prepack+prepare (scripts/build.mjs) BEFORE it

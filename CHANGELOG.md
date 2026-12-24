@@ -2,7 +2,7 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-24 — Tier 3 completion + 2026-12-23 audit remediation
 
 - **Audit remediation cycle 2026-12-23 (#652 → #668)**: all 49 Wave-2 verified
   findings fixed (P1 2, P2 11, P3 36 in strict severity waves; P0 vacuous):

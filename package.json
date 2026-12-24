@@ -1,6 +1,6 @@
 {
   "name": "@heretek-ai/opencode-teamwork-v2",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Greenfield clean-room rebuild: Antigravity-style swarm orchestration for OpenCode (M2 scaffold).",
   "license": "MIT",
   "repository": {
