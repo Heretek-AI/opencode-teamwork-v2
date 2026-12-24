@@ -5263,11 +5263,14 @@ export interface MemberWorkspace {
   baseHead?: string;
   dirtyAtAdd?: boolean;
   /**
-   * Last refreshed uncommitted-work state (tracked modifications or
-   * untracked files) surveyed by `refreshMemberWorkspace` (#332). Absent
-   * on inherit/legacy records = unknown. A dirty workspace is never
-   * landed: `landMemberWorkspace` reports `landed=false` while dirty
-   * even at `commitsAhead=0`, and the plugin kill guard refuses a
+   * Last refreshed uncommitted-work state surveyed by
+   * `refreshMemberWorkspace` (#332; guard survey also covers
+   * skip-worktree modifications and, in fresh share/branch workspaces,
+   * ignored files — #663 P3; the inherit project survey covers
+   * skip-worktree but not ignored files — #658). Absent on
+   * legacy/never-dirty inherit records = unknown. A dirty workspace is
+   * never landed: `landMemberWorkspace` reports `landed=false` while
+   * dirty even at `commitsAhead=0`, and the plugin kill guard refuses a
    * non-force kill of a dirty workspace.
    */
   dirty?: boolean;
@@ -6662,10 +6665,19 @@ type GitBranchProbe = { state: "present" | "absent" } | { state: "failed"; resul
  * `rev-parse --verify --quiet` exits 1 for a genuinely absent ref and 128
  * for fatal errors (without --quiet a missing ref also exits 128). Only a
  * clean exit 1 is "absent"; spawn errors, signals, timeouts, and other
- * exits are probe failures that callers must fail closed on.
+ * exits are probe failures that callers must fail closed on. #663 (P3):
+ * a BROKEN ref also exits 1, but with a `warning: ignoring broken ref …`
+ * on stderr — any output on either stream means the probe did not
+ * cleanly establish absence, so it is a failure, never "absent".
  */
 function isGitRefAbsent(result: GitRunResult): boolean {
-  return result.spawnErrorCode === undefined && result.signal === null && result.status === 1;
+  return (
+    result.spawnErrorCode === undefined &&
+    result.signal === null &&
+    result.status === 1 &&
+    result.stdout.trim() === "" &&
+    result.stderr.trim() === ""
+  );
 }
 
 /**
@@ -6882,6 +6894,71 @@ function porcelainDirty(cwd: string, action: string): boolean {
   const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all"]);
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";
+}
+
+/**
+ * Whether any ignored file is present in `cwd` (#663 P3, S10): the
+ * porcelain survey shows clean for `!!` ignored paths, so sole-copy WIP
+ * in an ignored path (e.g. a member's only copy of a `*.log` data file
+ * in a branch clone) was destroyed by an ordinary non-force kill.
+ * `--ignored=matching` collapses ignored directories to one line, so
+ * the answer is an existence check, not a full enumeration.
+ */
+function ignoredPresent(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.split("\n").some((line) => line.startsWith("!! "));
+}
+
+/**
+ * Whether any skip-worktree file's worktree content differs from its
+ * index blob (#663 P3, S11). Skip-worktree bits are deliberate git
+ * invisibility — `git status`/`ls-files --modified` hide the change —
+ * so compare content directly: `ls-files -v -s -z` tags each entry
+ * (`S ` = skip-worktree) with its index sha; a missing/unreadable file
+ * or a sha mismatch is changed sole-copy content. Spawn/signal/timeout
+ * failures fail closed (io); a plain hash-object failure (deleted
+ * file) counts as modified.
+ */
+function skipWorktreeModified(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "ls-files", "-v", "-s", "-z"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  for (const entry of result.stdout.split("\0")) {
+    if (!entry.startsWith("S ")) continue;
+    // Entry shape: `S <mode> <index-sha> <stage>\t<path>` (-z: unquoted).
+    const tab = entry.indexOf("\t");
+    if (tab < 0) return true;
+    const indexSha = entry.slice(2, tab).split(" ")[1]?.toLowerCase() ?? "";
+    const path = entry.slice(tab + 1);
+    if (path === "" || !GIT_SHA_PATTERN.test(indexSha)) return true;
+    const hash = runGit(["-C", cwd, "hash-object", "--", path]);
+    if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
+    if (!gitOk(hash)) return true;
+    if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
+  }
+  return false;
+}
+
+/**
+ * Dirty survey behind the land/kill guards (#332, extended #663 P3):
+ * porcelain dirt short-circuits; otherwise skip-worktree modifications
+ * count, and — for fresh member workspaces only (`includeIgnored`) —
+ * ignored files count too. A share worktree / branch clone starts
+ * without ignored files (seeding excludes them, a clone never copies
+ * them), so an ignored file found there is member-created sole-copy
+ * WIP; the accepted tradeoff is that member build outputs veto a
+ * non-force kill (force remains available). The project survey for
+ * inherit members passes `includeIgnored: false`: the project tree is
+ * not fresh, ignored build artifacts are ubiquitous there, and an
+ * inherit kill deletes nothing (#658). Bare repos have no work tree
+ * to survey (#338).
+ */
+function guardDirty(cwd: string, action: string, includeIgnored: boolean): boolean {
+  if (isBareRepository(cwd, action)) return false;
+  if (porcelainDirty(cwd, action)) return true;
+  if (skipWorktreeModified(cwd, action)) return true;
+  if (includeIgnored && ignoredPresent(cwd, action)) return true;
+  return false;
 }
 
 function gitHeadSha(cwd: string, action: string): string {
@@ -7421,8 +7498,10 @@ function createMemberWorkspaceInner(
  * clone), and landed revalidation/auto-land require the branch tip
  * contained too — detaching HEAD or switching branches must not hide
  * sole-copy branch commits from the land guard (#663). Persists via
- * `updateMember` and returns the workspace record. `inherit` returns the
- * record unchanged. The stored path is shape-checked against the exact
+ * `updateMember` and returns the workspace record. For `inherit` the
+ * project tree is surveyed for dirty edits instead (#658; ignored files
+ * excluded) and a clean, previously-unsurveyed inherit record returns
+ * unchanged. The stored path is shape-checked against the exact
  * `.teamwork-workspaces/<runId>/<member>` root first.
  */
 export function refreshMemberWorkspace(
@@ -7444,7 +7523,34 @@ function refreshMemberWorkspaceInner(
 ): MemberWorkspace {
   const dir = assertContainedRunDir(runDir, options);
   const member = getMember(dir, memberName, options);
-  if (member.workspace.mode === "inherit") return { ...member.workspace };
+  if (member.workspace.mode === "inherit") {
+    // #658 (P3): inherit is the project tree itself, so the dirty veto
+    // must survey it — returning the record unsurveyed read as clean
+    // (landed:true) and a non-force kill flagged the member despite
+    // dirty edits. Survey the validated workspace root (run project or
+    // its persisted linked-worktree root, #534) with porcelain +
+    // skip-worktree dirt, never ignored files (see guardDirty). A
+    // non-git project has no dirty state to survey and returns the
+    // record unchanged, as does a clean survey with no stale dirty
+    // flag — the legacy inherit record shape is preserved.
+    const handle = loadRun(dir, options);
+    const canonicalRunProject = canonicalProjectDir(handle.projectDir);
+    if (gitCommonDirFor(canonicalRunProject) === null) return { ...member.workspace };
+    const surveyRoot = validatedWorkspaceRoot(member, canonicalRunProject);
+    const dirty = guardDirty(
+      surveyRoot,
+      `cannot survey project status for inherit member ${member.name}`,
+      false,
+    );
+    if (!dirty && member.workspace.dirty !== true) return { ...member.workspace };
+    const surveyed: MemberWorkspace = { ...member.workspace, dirty };
+    if (dirty) surveyed.landed = false;
+    // #552: killed members refuse registry patches — return the fresh
+    // survey read-only.
+    if (member.state === "killed") return surveyed;
+    const updated = updateMember(dir, member.name, { workspace: surveyed }, options);
+    return { ...updated.workspace };
+  }
   // #533: a pathless share/branch record is legitimate before workspace
   // creation (e.g. CLI `add --workspace share|branch`). There is no
   // workspace to survey/refresh: treat it as a no-op like inherit. This
@@ -7517,10 +7623,13 @@ function refreshMemberWorkspaceInner(
       `cannot refresh workspace for member ${member.name}: workspace record has a path but no baseHead`,
     );
   }
-  // Uncommitted work is member work too (#332): survey porcelain state
-  // alongside the commit count so land/kill guards can refuse to
-  // destroy dirty trees. Fails closed (io) like the rev-list leg.
-  const dirty = porcelainDirty(wsDir, `cannot survey workspace status for member ${member.name}`);
+  // Uncommitted work is member work too (#332): survey the guard dirt
+  // state alongside the commit count so land/kill guards can refuse to
+  // destroy dirty trees. #663 (P3): the guard survey also sees
+  // skip-worktree modifications and ignored sole-copy files in this
+  // fresh workspace, which porcelain alone hides. Fails closed (io)
+  // like the rev-list leg.
+  const dirty = guardDirty(wsDir, `cannot survey workspace status for member ${member.name}`, true);
   // #524/#525: a clean workspace whose HEAD commit is already contained in
   // the project HEAD (e.g. its branch was merged) counts as landed without
   // an explicit mark. An explicit landed:true is revalidated against the
