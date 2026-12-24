@@ -134,10 +134,13 @@ jobs:
             echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
             exit 1
           fi
-          # Tool registration: positive evidence required (#201). Probed on
-          # v2.6.6: `plugin list` never runs plugin setup(), but
-          # `debug agents` does, and plugin console.warn reaches stderr
-          # under --print-logs while stdout stays clean JSON. Require the
+          # Tool + hook registration: positive evidence required (#201;
+          # hook parity #653 P3). Verified locally on the pinned v2.6.7
+          # host (no-model scaffold, 2026-12-23; the original probes were
+          # v2.6.6, pre-bump): `plugin list` never runs plugin setup()
+          # (no registered lines in its log), but `debug agents` does,
+          # and plugin log lines reach stderr under --print-logs while
+          # stdout stays clean JSON. Require the
           # `[teamwork] registered 19 tools` line and forbid the degraded
           # WARN line — a plugin that loads but registers zero tools (the
           # classic registrar-drift shape) must FAIL here as drift, never
@@ -145,10 +148,16 @@ jobs:
           # pinned exactly (#287: a `[0-9]+` range accepted 1 or 17): 19
           # must stay in sync with EXPECTED_TOOLS in
           # tests/unit/plugin.test.ts, which unit-checks the same count.
+          # Hook parity (#288/#653): also require BOTH per-kind hook
+          # success lines — permission hook (evaluate) and tool hook
+          # (execute.before), the registrar shapes the pinned host
+          # registers via (probed above) — so a silently-dead hook name
+          # FAILS here instead of passing green on the tools line alone.
+          # Presence (>=1 each), not exact count: a host may run plugin
+          # setup in multiple contexts per process, repeating the lines.
           # Honest limit: the count is plugin-side `editor.add`
-          # non-throws — no host tool-catalog CLI exists on v2.6.6, so a
-          # host that silently skips invalid defs is bounded by this pin
-          # plus the degraded-WARN absence, not by a catalog read-back.
+          # non-throws, bounded by this pin plus the degraded-WARN
+          # absence, not by a host catalog read-back.
           opencode debug agents --standalone --log-level debug --print-logs \
             > "$RUNNER_TEMP/agents.json" 2> "$RUNNER_TEMP/agents-smoke.log"
           if grep -q "\[teamwork\] WARN: tool registration degraded" "$RUNNER_TEMP/agents-smoke.log"; then
@@ -156,6 +165,8 @@ jobs:
             exit 1
           fi
           grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"
           # Agent catalog: all five shipped agents must parse.
           node -e '
           const fs = require("fs");

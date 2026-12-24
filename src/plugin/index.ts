@@ -8201,6 +8201,15 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     // visible in host logs at setup time, not only at unload.
     loudSignal(ctx, "warn", `[teamwork] WARN: hook registration failed (${label}): ${message}`);
   };
+  // #653 (P3): positive-evidence parity with the tools signal (#201) —
+  // a silently dead hook name (#288) must not pass load/drift checks
+  // green. Emitted on settled success only (the chain below guarantees
+  // exactly once per kind per setup: no line while pending, none when
+  // every shape for the kind rejected).
+  const recordRegistrationSuccess = (label: string): void => {
+    notes.push(`registered: ${label}`);
+    loudSignal(ctx, "info", `[teamwork] registered hook: ${label}`);
+  };
   // #292 first-success-wins per handler: skip later alias shapes once a
   // handler is registered; a throwing shape falls through to the next.
   // #626/#653: on the live v2.6.7 host registrars return Promises — a
@@ -8241,7 +8250,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
             () => {
               if (isRegistered()) return;
               markRegistered();
-              notes.push(`registered: ${attempt.label}`);
+              recordRegistrationSuccess(attempt.label);
             },
             (error: unknown) => {
               recordRegistrationFailure(attempt.label, error);
@@ -8251,7 +8260,7 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
           return;
         }
         markRegistered();
-        notes.push(`registered: ${attempt.label}`);
+        recordRegistrationSuccess(attempt.label);
         return;
       }
     }
@@ -8362,7 +8371,14 @@ const plugin = {
       if (toolsFailure === undefined) toolsFailure = message;
       notes.push(`tool registration degraded: ${message}`);
     };
+    // #653 (P3): the host fires transform 4-6x per setup; the operator
+    // signal is once per setup (catalog idempotence is unchanged). The
+    // watchdog/cleanup never-fired WARNs are separate direct loudSignal
+    // calls, so a late first fire still emits its signal after them.
+    let toolSignalEmitted = false;
     const emitToolSignal = (detail: string | undefined, count: number): void => {
+      if (toolSignalEmitted) return;
+      toolSignalEmitted = true;
       if (detail !== undefined || count === 0) {
         loudSignal(
           hostCtx,
