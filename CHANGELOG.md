@@ -4,6 +4,16 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Audit remediation cycle 2026-12-23 (#652 → #668)**: all 49 Wave-2 verified
+  findings fixed (P1 2, P2 11, P3 36 in strict severity waves; P0 vacuous):
+  branch-mode land-guard tip counting, trace-harness snapshot/manifest
+  completeness, binding-over-claim authority on every coordinator gate,
+  async hook-registrar fall-through + positive hook signal, exact size-gate
+  pre-bound, durable workflow discard retry + strict agent-finish gate,
+  CLI doctor/help/wake/dash-value contracts, host-drift pin synced to the
+  v2.6.7 verified baseline (sha256-verified), lint alias/noop/local-path/
+  symlink legs with `node:`-only dist specifiers. See `docs/NOTES.md`
+  cycle entry for seams (incl. #658 inherit-veto scoping) and sabotage proofs.
 - **Tier 3 swarm completion (3A–3E, #176–#252)**: member registry,
   channels and delivery receipts in `members.json` (3A); git workspaces
   (`inherit`/`share`/`branch`), projectKey v2 dual-read and run HEAD pin

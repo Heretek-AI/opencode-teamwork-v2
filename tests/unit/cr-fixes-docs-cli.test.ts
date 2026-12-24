@@ -144,8 +144,8 @@ test("#22 land wording records clean/dirty landings and dirty veto on non-force 
       text,
       `${label} must state land records a landing for clean or dirty trees`,
     ).toMatch(/records? (a )?landing.*clean or dirty trees/i);
-    expect(text, `${label} must state dirty edits still veto a non-force kill`).toMatch(
-      /dirty edits still veto a non-force kill/i,
+    expect(text, `${label} must state dirty share/branch edits still veto a non-force kill`).toMatch(
+      /dirty share\/branch edits (still )?veto(s)? (a )?non-force kill/i,
     );
   }
   const cleanOrDirtyOccurrences = coordinator.match(/clean or dirty/gi) ?? [];
