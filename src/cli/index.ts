@@ -2119,6 +2119,18 @@ interface ProjectFlagResult {
 }
 
 /**
+ * #365/#658(D): is this (present, non-blank) flag value flag-like — a typo'd
+ * flag swallowed as the value? The space form (`--flag -x`) is ambiguous, so ANY
+ * `-`-led next token is refused. The inline form (`--flag=-x`) is
+ * unambiguous, so only a `--`-led value is flag-like; a single-dash value
+ * (`--text=-3pm`, `--brief=-dash`) is a genuine value. Shared by every
+ * value-taking flag parser so `--project` agrees with the rest.
+ */
+function isFlagLikeValue(value: string, inline: boolean): boolean {
+  return inline ? value.startsWith("--") : value.startsWith("-");
+}
+
+/**
  * Extracts `--project <dir>` / `--project=<dir>` tokens; returns remainder.
  * Strict (#146): empty values, a flag-like value token, a missing value and
  * duplicates are all errors instead of silent last-wins / swallowed flags.
@@ -2142,16 +2154,24 @@ function takeProjectFlag(args: string[]): ProjectFlagResult {
       let value: string | undefined;
       if (arg === "--project") {
         const next = args[i + 1];
-        if (next === undefined || next.startsWith("--") || next === "-h") {
-          return { projectDir, rest, error: "--project requires a non-empty directory value" };
+        if (next === undefined || next.trim().length === 0 || isFlagLikeValue(next, false)) {
+          return {
+            projectDir,
+            rest,
+            error: "--project requires a non-empty directory value (a flag-like token is not a value)",
+          };
         }
         value = next;
         i += 1;
       } else {
         value = arg.slice("--project=".length);
-      }
-      if (value.trim() === "") {
-        return { projectDir, rest, error: "--project requires a non-empty directory value" };
+        if (value.trim().length === 0 || isFlagLikeValue(value, true)) {
+          return {
+            projectDir,
+            rest,
+            error: "--project requires a non-empty directory value (a flag-like token is not a value)",
+          };
+        }
       }
       projectDir = value;
     } else {
@@ -2496,9 +2516,12 @@ function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | 
   const value = flagValue(arg, rest, i, "--member");
   // Flag-like values are a missing-value typo, not a member named '--since'
   // (#365): reject like --project/--clear and the kill/wake/add member
-  // positionals, which all refuse '-'-led tokens. Valid member names never
-  // start with '-'.
-  if (value === undefined || value.trim().length === 0 || value.startsWith("-")) return { status: "error" };
+  // positionals. The space form refuses any '-'-led token; the inline form
+  // (--member=-alice, #658(D)) is unambiguous and only a '--'-led value is
+  // flag-like.
+  if (value === undefined || value.trim().length === 0 || isFlagLikeValue(value, arg.startsWith("--member="))) {
+    return { status: "error" };
+  }
   return { status: "ok", member: value };
 }
 
@@ -2867,7 +2890,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--text" || token.startsWith("--text=")) {
       if (text !== undefined) return flagErrorExit(io, "--text given more than once");
       const value = token === "--text" ? rest[i + 1] : token.slice("--text=".length);
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, token !== "--text")) {
         return flagErrorExit(io, "--text requires a value (a flag-like token is not a value)");
       }
       text = value;
@@ -2884,7 +2907,16 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
   // Unknown member throws here -> main ERROR exit 1 (no doorbell posted).
   const getMemberFn = seamRequired(core.getMember, "getMember");
-  await getMemberFn(runDir, member, { projectDir, env: io.env });
+  const memberRecord = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
+  // #658(B): a doorbell to a killed member wakes nobody (seq wasted), and
+  // wake authors as coordinator, so waking coordinator itself is a
+  // self-doorbell. Both are runtime refusals (exit 1 via main), no post.
+  if (member === "coordinator") {
+    throw new Error("cannot wake coordinator: coordinator authors the wake doorbell");
+  }
+  if (memberRecord !== null && memberRecord["state"] === "killed") {
+    throw new Error(`cannot wake killed member: ${member}`);
+  }
   const doorbell =
     text === undefined
       ? `@${member} wake`
@@ -2931,14 +2963,14 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--brief" || inlineValue("--brief") !== undefined) {
       if (brief !== undefined) return flagErrorExit(io, "--brief given more than once");
       const value = takeValue("--brief");
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--brief") !== undefined)) {
         return flagErrorExit(io, "--brief requires a value (a flag-like token is not a value)");
       }
       brief = value;
     } else if (token === "--role" || inlineValue("--role") !== undefined) {
       if (role !== undefined) return flagErrorExit(io, "--role given more than once");
       const value = takeValue("--role");
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--role") !== undefined)) {
         return flagErrorExit(io, "--role requires a value (a flag-like token is not a value)");
       }
       if (!ROLE_PATTERN.test(value)) {
@@ -2948,7 +2980,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     } else if (token === "--workspace" || inlineValue("--workspace") !== undefined) {
       if (workspaceMode !== undefined) return flagErrorExit(io, "--workspace given more than once");
       const value = takeValue("--workspace");
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--workspace") !== undefined)) {
         return flagErrorExit(io, "--workspace requires a value (a flag-like token is not a value)");
       }
       if (value !== "inherit" && value !== "share" && value !== "branch") {
@@ -2958,7 +2990,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     } else if (token === "--model" || inlineValue("--model") !== undefined) {
       if (model !== undefined) return flagErrorExit(io, "--model given more than once");
       const value = takeValue("--model");
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--model") !== undefined)) {
         return flagErrorExit(io, "--model requires a value (a flag-like token is not a value)");
       }
       const parsed = parseTierModelSpec(value);
@@ -3165,7 +3197,7 @@ function parseTiersArgs(args: string[]): TiersArgsParse {
       } else {
         value = token.slice("--clear=".length);
       }
-      if (value === undefined || value.trim() === "" || value.startsWith("-")) {
+      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, token.startsWith("--clear="))) {
         return { ok: false, message: "--clear requires a tier name" };
       }
       clearTier = value;
@@ -3243,6 +3275,62 @@ function isHelpToken(token: string | undefined): boolean {
   return token === "--help" || token === "-h";
 }
 
+const HELP_VERBS = new Set([
+  "doctor",
+  "status",
+  "board",
+  "post",
+  "wake",
+  "add",
+  "run",
+  "monitor",
+  "kill",
+  "land",
+  "tiers",
+]);
+/** Verbs whose first positional is `<runId>` (`<verb> <runId> --help`). */
+const HELP_ONE_POSITIONAL_VERBS = new Set(["board", "monitor", "tiers", "kill", "land"]);
+/** Verbs with `<runId> <member>` positionals (`<verb> <runId> <member> --help`). */
+const HELP_TWO_POSITIONAL_VERBS = new Set(["wake", "add", "kill", "land"]);
+
+function isHelpPositionalToken(token: string | undefined): boolean {
+  return token !== undefined && token.trim() !== "" && !token.startsWith("-");
+}
+
+/**
+ * #658(C): index of a `--help`/`-h` token in a recognized help shape, or -1.
+ * Recognized prefixes: `[]` (global `--help`/`-h`/`help`), `[<verb>]`,
+ * `["run", "create"]`, `[<verb>, <runId>]` for one-positional verbs, and
+ * `[<verb>, <runId>, <member>]` for two-positional verbs — so help after the
+ * positionals (`board <runId> --help`) is help, while a help token consumed
+ * as a flag value (`board <runId> --member --help`) or inside free text
+ * (`post … --help …`, `run create … --help`) is not intercepted.
+ */
+function helpTokenIndex(argv: readonly string[]): number {
+  const command = argv[0];
+  if (isHelpToken(command) || command === "help") return 0;
+  if (command !== undefined && HELP_VERBS.has(command) && isHelpToken(argv[1])) return 1;
+  if (command === "run" && argv[1] === "create" && isHelpToken(argv[2])) return 2;
+  if (
+    command !== undefined &&
+    HELP_ONE_POSITIONAL_VERBS.has(command) &&
+    isRunIdToken(argv[1]) &&
+    isHelpToken(argv[2])
+  ) {
+    return 2;
+  }
+  if (
+    command !== undefined &&
+    HELP_TWO_POSITIONAL_VERBS.has(command) &&
+    isRunIdToken(argv[1]) &&
+    isHelpPositionalToken(argv[2]) &&
+    isHelpToken(argv[3])
+  ) {
+    return 3;
+  }
+  return -1;
+}
+
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   ioOrPrint: CliIO | ((line: string) => void) = {},
@@ -3271,23 +3359,17 @@ export async function main(
   // meaning (unknown flag / goal text).
   const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
   const [command, ...rest] = normalizedArgv;
-  const helpRequested =
-    isHelpToken(command) ||
-    command === "help" ||
-    ((command === "doctor" ||
-      command === "status" ||
-      command === "board" ||
-      command === "post" ||
-      command === "wake" ||
-      command === "add" ||
-      command === "run" ||
-      command === "monitor" ||
-      command === "kill" ||
-      command === "land" ||
-      command === "tiers") &&
-      (isHelpToken(rest[0]) || (command === "run" && rest[0] === "create" && isHelpToken(rest[1]))));
+  const helpIndex = helpTokenIndex(normalizedArgv);
   try {
-    if (helpRequested) {
+    if (helpIndex >= 0) {
+      // #658(C): help must be the terminal token; trailing junk after a
+      // recognized help token is malformed usage (exit 2), never ignored.
+      if (helpIndex !== normalizedArgv.length - 1) {
+        return flagErrorExit(
+          io,
+          `unexpected argument after ${normalizedArgv[helpIndex]}: ${boundedEcho(normalizedArgv[helpIndex + 1] ?? "")}`,
+        );
+      }
       // `doctor --help` is a doctor invocation: keep the #443 sink guard.
       if (command === "doctor") {
         for (const line of HELP_LINES) writeDoctorLine(io, line);
@@ -3297,10 +3379,16 @@ export async function main(
       return 0;
     }
     if (command === "--version") {
+      if (rest.length > 0) {
+        return flagErrorExit(io, `unexpected argument after --version: ${boundedEcho(rest[0] ?? "")}`);
+      }
       io.stdout(PACKAGE_VERSION);
       return 0;
     }
-    if (command === "doctor" && rest.length === 0) return runDoctor(io);
+    // #658(A): doctor ALWAYS exits 0 — trailing/malformed tokens never route
+    // to usage; diagnostics run regardless (exact `doctor --help` above is
+    // the only help-shaped exception, and it also exits 0).
+    if (command === "doctor") return runDoctor(io);
     if (command === "status") return await runStatus(rest, io);
     if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
     if (command === "board") return await runBoard(rest, io);
