@@ -38,9 +38,10 @@ All notable changes documented here (Keep a Changelog, Semver).
   (#147/#158/#170/#194/#195/#197/#198/#200/#203/#204/#207); plugin
   never-throw setup, canonical hooks and loud registration (#201/#204).
 - **Host-drift probe (#114)**: scheduled/manual workflow installs the
-  latest release CLI, runs a no-model catalog smoke + unit check, and
-  files a single deduped drift issue (infra distinguished from drift);
-  green and sabotage-red dispatches proven.
+  pinned OpenCode CLI v2.6.7 (sha256-verified release tarball, never a
+  floating latest release), runs a no-model catalog smoke + unit check,
+  and files a single deduped drift issue (infra distinguished from
+  drift); green and sabotage-red dispatches proven.
 - **Leaf supervision (#112)**: real-runtime probe reproduced narration-only
   zero-artifact completion; coordinator prompt now requires board-verified
   `[done]` + on-disk artifacts and fresh-spawn re-wake; CLI `status`
