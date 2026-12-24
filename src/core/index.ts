@@ -3189,17 +3189,17 @@ function normalizeChannelForCompare(raw: string): string {
  * (domain-shaped). `user@alice.com`, `user@example.com`, and `@alice.com`
  * therefore produce NO mention (previously they false-woke `alice` /
  * `example`), while `@@alice` still parses as `alice` (all leading `@`
- * stripped, one normalization at every layer). Only tokens matching
- * {@link MEMBER_PATTERN} survive — the same filter the write path applies
- * in `collectMentionsAndChannels` — so agy-valid `parser_2` / `2fa`
- * handles become wake candidates while overlong / invalid tokens never do.
+ * stripped, one normalization at every layer; trailing hyphens too (#656:
+ * `@alice-` → `alice`, so a persisted mention is always addressable and a
+ * literal `alice-` member is still prefix-reached). Only tokens matching
+ * {@link MEMBER_PATTERN} survive — the same filter the write path applies in `collectMentionsAndChannels` — so agy-valid handles wake, overlong never do.
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
-    const normalized = name.toLowerCase();
+    const normalized = name.toLowerCase().replace(/-+$/, ""); // #656: @alice- → alice
     if (!MEMBER_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
@@ -3285,8 +3285,8 @@ function parseBoardMessage(
       if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
       continue;
     }
-    const normalized = normalizeMemberName(mention).toLowerCase();
-    if (!mentions.includes(normalized)) mentions.push(normalized);
+    const normalized = normalizeMemberName(mention).toLowerCase().replace(/-+$/, ""); // #656
+    if (normalized !== "" && !mentions.includes(normalized)) mentions.push(normalized);
   }
   const rawChannels = record["channels"];
   let channels: string[];
@@ -3467,7 +3467,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
       addChannel(requireChannelName(raw, "mention channel"));
       continue;
     }
-    const name = requireMemberName(raw, "mention");
+    const name = requireMemberName(raw, "mention").replace(/-+$/, ""); // #656: explicit alice- → alice
     if (mentions.includes(name)) continue;
     if (mentions.length >= MAX_BOARD_MENTIONS) {
       fail(
@@ -5051,7 +5051,7 @@ export function wakesMember(
     // #382: stored candidates normalize exactly like wake identities
     // (trim, strip ALL leading `@`, lowercase) so a raw stored `@@alice`
     // wakes `alice` on the direct-API path too, not only via board parse.
-    candidates.add(normalizeWakeIdentity(mention));
+    candidates.add(normalizeWakeIdentity(mention).replace(/-+$/, "")); // #656: stored alice- → alice
   }
   for (const mention of mentionsFromText(message.text)) {
     candidates.add(mention);
@@ -6221,8 +6221,8 @@ function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
 /**
  * Whitelisted member patch (state/model/channels/mentionsOnly/receipt
  * seqs/workspace/quotaRemaining; workspace merges present fields). Every
- * value is validated fail-closed; unknown fields are refused. Killed
- * members refuse patches (an empty patch is a no-op read, returned as-is).
+ * value is validated fail-closed; unknown fields are refused. `lastReadSeq` is monotonic (#656): a stale write clamps to the stored cursor under the lock while sibling fields still apply.
+ * Killed members refuse patches (an empty patch is a no-op read, returned as-is).
  */
 export function updateMember(
   runDir: string,
@@ -6257,7 +6257,7 @@ export function updateMember(
     if (validated.model !== undefined) member.model = validated.model;
     if (validated.channels !== undefined) member.channels = validated.channels;
     if (validated.mentionsOnly !== undefined) member.mentionsOnly = validated.mentionsOnly;
-    if (validated.lastReadSeq !== undefined) member.lastReadSeq = validated.lastReadSeq;
+    if (validated.lastReadSeq !== undefined) member.lastReadSeq = Math.max(member.lastReadSeq, validated.lastReadSeq); // #656: monotonic cursor, clamp under lock
     if (validated.lastPostSeq !== undefined) member.lastPostSeq = validated.lastPostSeq;
     if (validated.parkedSinceSeq !== undefined) member.parkedSinceSeq = validated.parkedSinceSeq;
     if (validated.workspace !== undefined) {
