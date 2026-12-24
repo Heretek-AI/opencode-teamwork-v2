@@ -1457,10 +1457,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       let cleanup: ReturnType<typeof plugin.setup> | undefined;
       try {
         cleanup = plugin.setup(captured.ctx);
-        // Synchronously after setup-end (host reality): nothing registered,
-        // and honestly no completion/degradation signal either yet.
+        // Synchronously after setup-end (host reality): no tools yet, and
+        // honestly no tools completion/degradation signal either yet. (The
+        // fake's hook registrars are synchronous, so per-kind hook lines
+        // (#653 P3) legitimately appear here; the deferred surface under
+        // test is the tools signal alone.)
         expect(captured.tools).toHaveLength(0);
-        expect(lines.join("\n")).not.toContain("registered");
+        expect(lines.join("\n")).not.toContain("[teamwork] registered 19 tools");
         expect(lines.join("\n")).not.toContain("degraded");
         await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
       } finally {
