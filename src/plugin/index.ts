@@ -142,6 +142,7 @@ import {
   CHANNEL_PATTERN,
   ID_PATTERN,
   MAX_BOARD_TEXT_BYTES,
+  MAX_CHANNEL_TOPIC_BYTES,
   MAX_GOAL_BYTES,
   MAX_PLAN_BYTES,
   MAX_REGISTRY_STRING_BYTES,
@@ -220,9 +221,13 @@ export interface ToolCallContext {
 
 /**
  * JSON Schema accepted by the host for a tool input (#157). Deliberately a
- * loose recursive shape: schemas mirror core constraints (runId/member
- * patterns, sinceSeq minimum, text caps, view/plan required lists) without
- * trying to encode the full recursive core validators — core enforcement in
+ * loose recursive shape: schemas mirror core constraints where they are
+ * char-expressible (runId/member/role patterns and caps, sinceSeq minimum,
+ * view/plan required lists) and, for byte-capped fields, declare the core
+ * UTF-8 byte cap as the schema character cap — schema `maxLength` counts
+ * characters while runtime counts UTF-8 bytes, and characters ≤ bytes, so
+ * the schema never rejects runtime-valid input (descriptions say so);
+ * multibyte values may still be refused at execute. Core enforcement in
  * the execute bodies remains the invariant, the schema is advisory.
  */
 export interface ToolInputSchema {
@@ -2492,6 +2497,124 @@ const MAX_WORKFLOW_WAIT_MS = 10_000;
  */
 const MAX_PING_MESSAGE_CHARS = 1024;
 const MAX_WORKFLOW_DESCRIPTION_CHARS = 1024;
+
+/** Dotted/bracketed display path for a nested `args` value (`args.a[0]`). */
+function workflowArgsPath(path: string, key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+}
+
+/**
+ * Strict loss-free JSON snapshot for `workflow_run` `args` (#654): mirrors
+ * core's artifact rule — every value `JSON.stringify` would silently drop
+ * or rewrite (`undefined`, functions, symbols, BigInt, non-finite numbers,
+ * cyclic or non-plain objects, symbol-keyed/non-enumerable properties,
+ * sparse arrays) is refused up front with the offending arg path, instead
+ * of being rewritten to `null`/dropped or failing late mid-workflow. The
+ * iterative single walk reads each property once and builds a plain clone,
+ * so the value handed to the workflow is the validated snapshot itself.
+ */
+function snapshotWorkflowArgs(value: unknown): unknown {
+  const notSerializable = (path: string, detail: string): never => {
+    throw new InputError(`args must be a JSON-serializable value at ${path}: ${detail}`);
+  };
+  let cloned: unknown;
+  let currentPath = "args";
+  try {
+    const ancestors = new Set<object>();
+    type ArgsFrame =
+      | { kind: "enter"; value: unknown; path: string; assign: (next: unknown) => void }
+      | { kind: "exit"; value: object };
+    const stack: ArgsFrame[] = [
+      {
+        kind: "enter",
+        value,
+        path: "args",
+        assign: (next) => {
+          cloned = next;
+        },
+      },
+    ];
+    while (stack.length > 0) {
+      const frame = stack.pop() as ArgsFrame;
+      if (frame.kind === "exit") {
+        ancestors.delete(frame.value);
+        continue;
+      }
+      currentPath = frame.path;
+      const current = frame.value;
+      if (current === null || typeof current === "string" || typeof current === "boolean") {
+        frame.assign(current);
+        continue;
+      }
+      if (typeof current === "number") {
+        if (!Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
+        frame.assign(current);
+        continue;
+      }
+      if (typeof current !== "object") notSerializable(frame.path, `unsupported type ${typeof current}`);
+      const obj = current as object;
+      if (ancestors.has(obj)) notSerializable(frame.path, "cyclic structure");
+      if (Object.getOwnPropertySymbols(current).length > 0) {
+        notSerializable(frame.path, "symbol-keyed properties");
+      }
+      if (Array.isArray(current)) {
+        for (const key of Object.keys(current)) {
+          const index = Number(key);
+          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+            notSerializable(frame.path, "array with non-index properties");
+          }
+        }
+        const out: unknown[] = [];
+        frame.assign(out);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = current.length - 1; index >= 0; index -= 1) {
+          const childPath = `${frame.path}[${index}]`;
+          currentPath = childPath;
+          const childValue: unknown = current[index];
+          const slot = index;
+          stack.push({
+            kind: "enter",
+            value: childValue,
+            path: childPath,
+            assign: (next) => {
+              out[slot] = next;
+            },
+          });
+        }
+      } else {
+        const proto = Object.getPrototypeOf(current) as unknown;
+        if (proto !== Object.prototype && proto !== null) notSerializable(frame.path, "non-plain object");
+        const keys = Object.keys(obj);
+        if (Object.getOwnPropertyNames(obj).length !== keys.length) {
+          notSerializable(frame.path, "non-enumerable properties");
+        }
+        const out: Record<string, unknown> = {};
+        frame.assign(out);
+        ancestors.add(obj);
+        stack.push({ kind: "exit", value: obj });
+        for (let index = keys.length - 1; index >= 0; index -= 1) {
+          const key = keys[index] as string;
+          const childPath = workflowArgsPath(frame.path, key);
+          currentPath = childPath;
+          const childValue: unknown = (obj as Record<string, unknown>)[key];
+          stack.push({
+            kind: "enter",
+            value: childValue,
+            path: childPath,
+            assign: (next) => {
+              out[key] = next;
+            },
+          });
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof InputError) throw error;
+    throw new InputError(`args must be a JSON-serializable value at ${currentPath}: ${detailText(error)}`);
+  }
+  return cloned;
+}
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -4927,9 +5050,24 @@ function modelSchema(): ToolInputSchema {
     description: "Model reference: {id, providerID} required strings, optional variant. Never hardcoded by the plugin.",
     required: ["id", "providerID"],
     properties: {
-      id: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
-      providerID: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
-      variant: { type: "string", minLength: 1, maxLength: MAX_REGISTRY_STRING_BYTES },
+      id: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Model id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
+      providerID: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Provider id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
+      variant: {
+        type: "string",
+        minLength: 1,
+        maxLength: MAX_REGISTRY_STRING_BYTES,
+        description: `Optional model variant (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+      },
     },
     additionalProperties: false,
   };
@@ -5254,8 +5392,11 @@ function markDenied(
  * Host schema fragments (#157), mirroring core exactly where core defines
  * the rule: runId pattern/maxLength come from core `ID_PATTERN`
  * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
- * `MEMBER_PATTERN` (2A lowercase member names). Text maxLength values mirror
- * the core UTF-8 byte caps char-for-char as a generous advisory bound;
+ * `MEMBER_PATTERN` (2A lowercase member names), char-expressible caps
+ * (role ≤32, member/now keys ≤24) match core maxima. Text maxLength values
+ * set the schema character limit to the core UTF-8 byte cap: schema
+ * maxLength counts characters while runtime counts UTF-8 bytes, and
+ * characters ≤ bytes, so the schema never rejects runtime-valid input;
  * multibyte enforcement stays in core. Member fields on
  * board_read/board_wait are pattern-enforced in the tool bodies too
  * (#417, requireValidMemberName) — core's lenient wake compare remains
@@ -5383,7 +5524,7 @@ function viewSchema(): ToolInputSchema {
         type: "object",
         description: "Optional host SKILL per-member status: member -> non-empty text.",
         minProperties: 1,
-        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 32 },
+        propertyNames: { pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 24 },
         additionalProperties: { type: "string", minLength: 1 },
       },
     },
@@ -5510,7 +5651,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         goal: {
           type: "string",
           maxLength: MAX_GOAL_BYTES,
-          description: `Optional run goal recorded in run.json (at most ${MAX_GOAL_BYTES} UTF-8 bytes).`,
+          description: `Optional run goal recorded in run.json (runtime at most ${MAX_GOAL_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
         },
       },
       additionalProperties: false,
@@ -6054,7 +6195,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         runId: runIdSchema(),
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
         brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
-        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, description: "Agent/role name (default worker); host validates custom agents loudly." },
+        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, maxLength: 32, description: "Agent/role name (default worker; at most 32 characters, mirroring core ROLE_PATTERN); host validates custom agents loudly." },
         model: modelSchema(),
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
@@ -7212,7 +7353,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       type: "object",
       properties: {
         runId: runIdSchema(),
-        title: { type: "string", minLength: 1, description: "Run title text." },
+        title: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_BOARD_TEXT_BYTES - "[title] ".length,
+          description: `Run title text (the "[title] " board post, prefix included, must fit ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes at runtime; schema counts characters, runtime counts UTF-8 bytes; control characters are refused).`,
+        },
       },
       required: ["runId", "title"],
       additionalProperties: false,
@@ -7275,7 +7421,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         runId: runIdSchema(),
         op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"], description: "Channel operation." },
         name: channelNameSchema("Channel name (required except for list)."),
-        topic: { type: "string", description: "Channel topic for create." },
+        topic: {
+          type: "string",
+          maxLength: MAX_CHANNEL_TOPIC_BYTES,
+          description: `Channel topic for create (runtime at most ${MAX_CHANNEL_TOPIC_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+        },
         member: memberSchema("Target member for subscribe/unsubscribe."),
       },
       required: ["runId", "op"],
@@ -7564,7 +7714,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
     input: {
       type: "object",
       properties: {
-        script: { type: "string", maxLength: MAX_WORKFLOW_SCRIPT_BYTES, description: "Declarative workflow spec JSON (≤256KiB); exactly one of script/scriptPath." },
+        script: {
+          type: "string",
+          maxLength: MAX_WORKFLOW_SCRIPT_BYTES,
+          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes); exactly one of script/scriptPath.`,
+        },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: {
           type: "string",
@@ -7714,14 +7868,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #408 args byte cap — also BEFORE storing any record (same
         // lingering-running-record hazard as allowCode above). Serialized
         // size is the bound that matters for fan-out via {$args:true}.
-        if (recordIn["args"] !== undefined) {
-          let serializedArgs: string | undefined;
+        // #654: presence is own-key based (explicit `args: undefined` is
+        // present-but-non-JSON, not absent) and the value is strictly
+        // snapshotted — non-JSON values fail here, coded and path-named,
+        // never silently dropped/rewritten or late mid-workflow.
+        let argsSnapshot: unknown = undefined;
+        if (Object.prototype.hasOwnProperty.call(recordIn, "args")) {
+          let rawArgs: unknown;
           try {
-            serializedArgs = JSON.stringify(recordIn["args"]) as string | undefined;
+            rawArgs = recordIn["args"];
+          } catch (readError) {
+            throw new InputError(`args must be a JSON-serializable value at args: ${detailText(readError)}`);
+          }
+          argsSnapshot = snapshotWorkflowArgs(rawArgs);
+          let serializedArgs: string;
+          try {
+            serializedArgs = JSON.stringify(argsSnapshot) as string;
           } catch (serializeError) {
             throw new InputError(`args must be a JSON-serializable value: ${detailText(serializeError)}`);
           }
-          if (serializedArgs !== undefined && workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
+          if (workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
             throw new InputError(`args exceeds the ${MAX_WORKFLOW_ARGS_BYTES}-byte cap`);
           }
         }
@@ -7739,7 +7905,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           ...(runDir !== undefined ? { runDir } : {}),
         };
         record.runtime = rt;
-        const argsValue = recordIn["args"];
+        const argsValue = argsSnapshot;
         // #329: this workflow's own execution runs under its effective
         // depth so nested spawn gates (assertSpawnAllowed) and any
         // further call_tool recursion see the real nesting level.

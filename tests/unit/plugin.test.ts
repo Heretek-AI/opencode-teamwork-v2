@@ -2006,7 +2006,7 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
     expect(now?.propertyNames).toMatchObject({
       pattern: MEMBER_PATTERN.source,
       minLength: 1,
-      maxLength: 32,
+      maxLength: 24,
     });
     expect(now?.additionalProperties).toMatchObject({ type: "string", minLength: 1 });
 

@@ -8308,6 +8308,32 @@ function stringifyArtifactForWrite(value: unknown, code: RunErrorCode, what: str
   }
 }
 
+/**
+ * Single snapshot for artifact writes (#654): parse the exact string
+ * {@link stringifyArtifactForWrite} produced and re-validate that plain
+ * snapshot; write paths persist and return the snapshot, never the
+ * caller's (possibly getter-backed) object again. A mutating getter that
+ * swaps a value between validation and serialization therefore either
+ * fails coded here (invalid serialized form) or persists only the
+ * validated serialized form — it can never sneak a corrupt artifact past
+ * the validator. Written bytes are the exact snapshotted string, so
+ * honest inputs stay byte-identical to the direct pretty serialization.
+ */
+function validatedArtifactSnapshot(
+  content: string,
+  code: RunErrorCode,
+  what: string,
+  validate: (value: unknown) => unknown,
+): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch (error) {
+    return fail(code, `${what} is not JSON-serializable: ${boundedEcho(errorMessage(error))}`);
+  }
+  return validate(parsed);
+}
+
 /** Code-unit (UTF-16) key order: deterministic across hosts/locales (no localeCompare). */
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -8569,12 +8595,17 @@ function readStoredViewSeq(viewPath: string): number | undefined {
  */
 export function writeView(runDir: string, view: unknown, options?: StoreOptions): ViewArtifact {
   const dir = assertContainedRunDir(runDir, options);
-  const validated = validateView(view);
-  const content = stringifyArtifactForWrite(validated, "invalid_view", "view");
+  const inputChecked = validateView(view);
+  const content = stringifyArtifactForWrite(inputChecked, "invalid_view", "view");
   const writtenBytes = byteLength(content);
   if (writtenBytes >= VIEW_MAX_BYTES) {
     fail("invalid_view", `view must be <64KB (written ${writtenBytes} bytes)`);
   }
+  // #654: re-validate the serialized snapshot; seq/return below read it,
+  // never the caller's object again.
+  const validated = validatedArtifactSnapshot(content, "invalid_view", "view", (value) =>
+    validateView(value),
+  ) as ViewArtifact;
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
@@ -8762,19 +8793,30 @@ export interface WritePlanOptions extends StoreOptions {
  */
 export function writePlan(runDir: string, plan: unknown, options?: WritePlanOptions): Plan {
   const dir = assertContainedRunDir(runDir, options);
-  const validated = validatePlan(plan);
-  const content = stringifyArtifactForWrite(validated, "invalid_plan", "plan");
+  const inputChecked = validatePlan(plan);
+  const content = stringifyArtifactForWrite(inputChecked, "invalid_plan", "plan");
   const writtenBytes = byteLength(content);
   if (writtenBytes > MAX_PLAN_BYTES) {
     fail("invalid_plan", `plan must be at most ${MAX_PLAN_BYTES} bytes (written ${writtenBytes} bytes)`);
   }
+  // #654: re-validate the serialized snapshot; the compare-and-swap below
+  // and the return read it, never the caller's object again.
+  const validated = validatedArtifactSnapshot(content, "invalid_plan", "plan", (value) =>
+    validatePlan(value),
+  ) as Plan;
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
   const planPath = join(dir, "plan.json");
   return withBoardLock(dir, (lock, lockPath) => {
     if (options?.expectedPlan !== undefined) {
-      const expected = validatePlan(options.expectedPlan);
+      // #654: snapshot the CAS expectation the same way as the write
+      // itself, so canonicalJson compares plain validated data only.
+      const expectedChecked = validatePlan(options.expectedPlan);
+      const expectedContent = stringifyArtifactForWrite(expectedChecked, "invalid_plan", "plan");
+      const expected = validatedArtifactSnapshot(expectedContent, "invalid_plan", "plan", (value) =>
+        validatePlan(value),
+      ) as Plan;
       let storedRaw: unknown;
       try {
         const storedContent = readTextNoFollow(planPath);
