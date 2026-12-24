@@ -789,6 +789,41 @@ function isSimpleOperand(raw) {
  * @param {Set<string>} [noopNames]
  * @returns {boolean}
  */
+/**
+ * True when every noop callee called in `body` resolves unambiguously:
+ * the name has exactly one lexical binding in the file and is not
+ * reassigned (#669 CR). A wrapper calling a parameter/shadowed name
+ * that happens to share a noop's name must not inherit noop status.
+ * @param {string} body masked body/initialiser text
+ * @param {Set<string>} noopNames
+ * @param {Map<string, number>} bindingCounts
+ * @returns {boolean}
+ */
+function callCalleesUnambiguous(body, noopNames, bindingCounts) {
+  if (noopNames === undefined || noopNames.size === 0) return true;
+  for (const name of noopNames) {
+    if ((bindingCounts.get(name) ?? 0) !== 1) {
+      // Only matters when actually called in this body.
+      let from = 0;
+      for (;;) {
+        const at = body.indexOf(name, from);
+        if (at === -1) break;
+        from = at + name.length;
+        if (isIdChar(body[at - 1]) || isIdChar(body[at + name.length])) continue;
+        let j = at + name.length;
+        while (j < body.length && (body[j] === " " || body[j] === "\t" || body[j] === "\n" || body[j] === "\r")) j += 1;
+        if (body[j] === "(" || (body[j] === "?" && body[j + 1] === ".")) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * @param {string} raw
+ * @param {Set<string>} [noopNames]
+ * @returns {boolean}
+ */
 function isNoopCallStatement(raw, noopNames) {
   if (noopNames === undefined || noopNames.size === 0) return false;
   let s = trimWhitespace(raw);
@@ -1940,12 +1975,21 @@ function collectNoopHandlerNames(masked) {
     names.add(name);
     noopCounts.set(name, (noopCounts.get(name) ?? 0) + 1);
   };
+  // #669 CR: declaration identity is its source OFFSET, not its name —
+  // two same-named noop declarations in separate scopes must each count
+  // (the final binding filter compares against the whole-file binding
+  // count), while fixpoint re-visits of one declaration must not.
+  /** @type {Set<number>} */
+  const recordedDeclOffsets = new Set();
   // CR #488: reassigned names are collected BEFORE any recording pass
   // (function declarations included) so a reassigned noop is never
   // recorded in the first place — final-loop exclusion alone left
   // `function h() {} h = realHandler` classified via the declaration pass.
   /** @type {Set<string>} */
   const reassignedNames = collectReassignedNames(masked);
+  // Whole-file binding counts are needed BEFORE the function pass too
+  // (#669 CR: wrapper bodies calling a shadowed name must not classify).
+  const allBindingsEarly = collectBindingCounts(masked);
   // Function declarations: `function name(...) { ... }` (async allowed).
   // Bounded fixpoint passes (#666): a wrapper whose whole body only calls
   // an already-collected noop (`function outer() { inner(); }`) is itself
@@ -1965,7 +2009,7 @@ function collectNoopHandlerNames(masked) {
       let j = i;
       while (isIdChar(masked[j])) j += 1;
       const name = masked.slice(i, j);
-      if (names.has(name)) continue;
+      if (recordedDeclOffsets.has(at)) continue;
       j = skipWhitespace(masked, j);
       if (masked[j] !== "(") continue;
       const closeParen = findMatching(masked, j, "(", ")");
@@ -1981,8 +2025,15 @@ function collectNoopHandlerNames(masked) {
       if (masked[j] !== "{") continue;
       const closeBrace = findMatching(masked, j, "{", "}");
       if (closeBrace === -1) continue;
-      if (isNoopBody(masked.slice(j + 1, closeBrace), names) && !reassignedNames.has(name)) {
+      // #669 CR: a function wrapper's body may only call a noop through
+      // an UNAMBIGUOUS binding: if the callee name has any other lexical
+      // binding in the file (parameter, second declaration, ...), the
+      // call may resolve elsewhere — leave unclassified. The final
+      // filter alone removed the source name but kept the wrapper.
+      const bodyOk = isNoopBody(masked.slice(j + 1, closeBrace), names) && callCalleesUnambiguous(masked.slice(j + 1, closeBrace), names, allBindingsEarly);
+      if (bodyOk && !reassignedNames.has(name)) {
         recordNoop(name);
+        recordedDeclOffsets.add(at);
         grew = true;
       }
     }
@@ -1993,7 +2044,7 @@ function collectNoopHandlerNames(masked) {
   // records through a reassigned name.
   // CR #488 (alias/shadow): whole-file binding counts are needed BEFORE the
   // alias passes (a source name with != 1 binding may resolve elsewhere).
-  const allBindings = collectBindingCounts(masked);
+  const allBindings = allBindingsEarly;
   // Variable declarations, repeated so alias chains resolve (bounded).
   for (let pass = 0; pass < 8; pass += 1) {
     let grew = false;
@@ -2009,7 +2060,7 @@ function collectNoopHandlerNames(masked) {
         let j = i;
         while (isIdChar(masked[j])) j += 1;
         const name = masked.slice(i, j);
-        if (names.has(name)) continue;
+        if (recordedDeclOffsets.has(at)) continue;
         j = skipWhitespace(masked, j);
         if (masked[j] === ":") {
           // Type annotation: skip to the top-level `=` of the initialiser.
@@ -2078,11 +2129,18 @@ function collectNoopHandlerNames(masked) {
         const initIsNoop = isSimpleIdentifierWord(trimmed)
           ? isNoopPromiseHandler(init)
           : isNoopPromiseHandler(init, names);
+        // #669 CR: non-identifier initialisers propagating noop status
+        // through a wrapper call require the callee binding to be
+        // unambiguous (exactly one binding, unreassigned) — a wrapper
+        // calling a shadowed/parameter name stays unclassified.
+        const initCalleesOk = isSimpleIdentifierWord(trimmed) || !initIsNoop || callCalleesUnambiguous(init, names, allBindings);
         if (
           (initIsNoop || sourceIsUnshadowedNoop) &&
+          initCalleesOk &&
           !reassignedNames.has(name)
         ) {
           recordNoop(name);
+          recordedDeclOffsets.add(at);
           grew = true;
         }
       }

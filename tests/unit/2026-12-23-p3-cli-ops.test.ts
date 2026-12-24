@@ -150,13 +150,20 @@ describe("#658(B) wake refuses killed members and coordinator itself", () => {
 });
 
 describe("#658(C) help/version junk exits 2; --help after positionals is help", () => {
+  test("doctor with trailing help junk still exits 0 (doctor always exits 0, #669 CR)", async () => {
+    for (const argv of [["doctor", "--help", "extra"], ["doctor", "-h", "extra"], ["doctor", "--help"]]) {
+      const cap = captureIO({});
+      const code = await main(argv, cap.io);
+      expect(code, `${argv.join(" ")} must exit 0`).toBe(0);
+    }
+  });
+
   test("trailing junk after --help/--version/help/<verb> --help exits 2 with Usage and no stdout", async () => {
     for (const argv of [
       ["--help", "extra"],
       ["-h", "extra"],
       ["help", "extra"],
       ["--version", "extra"],
-      ["doctor", "--help", "extra"],
       ["board", "--help", "run1"],
       ["status", "--help", "extra"],
     ]) {

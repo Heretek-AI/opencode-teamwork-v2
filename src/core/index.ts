@@ -1065,6 +1065,9 @@ export function projectKeyForProjectDir(projectDir: string): string {
  */
 const MAX_WORKFLOW_DEPTHS_BYTES = 256 * 1024;
 const MAX_WORKFLOW_DEPTH_ENTRIES = 4096;
+const WORKFLOW_DEPTH_ACTIVE_FILE = "workflow-depth-active.json";
+const MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES = 4096;
+const MAX_WORKFLOW_DEPTH_ACTIVE_BYTES = 256 * 1024;
 const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
 const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
 
@@ -1072,6 +1075,12 @@ function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): str
   const base = storeRootPath(options);
   const key = projectKeyForProjectDir(projectDir);
   return join(base, key, "workflow-depths.json");
+}
+
+function workflowDepthActiveFilePath(projectDir: string, options?: StoreOptions): string {
+  const base = storeRootPath(options);
+  const key = projectKeyForProjectDir(projectDir);
+  return join(base, key, WORKFLOW_DEPTH_ACTIVE_FILE);
 }
 
 function validateWorkflowDepthEntry(
@@ -1155,6 +1164,87 @@ function normalizeWorkflowDepthsForWrite(
     out[validated.sessionID] = validated.depth;
   }
   return out;
+}
+
+function loadWorkflowDepthActiveIDs(
+  projectDir: string,
+  options?: StoreOptions,
+): Set<string> {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  assertNoSymlinkComponents(base, filePath);
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return new Set<string>();
+    throw error;
+  }
+  if (byteLength(content) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap: ${filePath}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content) as unknown;
+  } catch {
+    fail("invalid_json", `invalid JSON in ${filePath}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} must contain an object: ${filePath}`);
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record["version"] !== 1 || !Array.isArray(record["active"])) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} has an unsupported shape: ${filePath}`);
+  }
+  const raw = record["active"] as unknown[];
+  if (raw.length > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
+    fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap: ${filePath}`);
+  }
+  const out = new Set<string>();
+  for (const entry of raw) {
+    out.add(validateWorkflowDepthEntry(entry, 0, filePath, "invalid_json").sessionID);
+  }
+  return out;
+}
+
+function saveWorkflowDepthActiveIDs(
+  projectDir: string,
+  active: ReadonlySet<string>,
+  options?: StoreOptions,
+): void {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  if (active.size > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
+    fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap`);
+  }
+  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort() }, null, 2)}\n`;
+  if (byteLength(serialized) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
+    fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap`);
+  }
+  writeTextAtomic(filePath, serialized);
+}
+
+/**
+ * Mark or clear a session's persisted workflow-liveness marker. Plugin
+ * workflow/swarm creates mark sessions active before depth persistence;
+ * settle/unload/discard clears only after the session is no longer
+ * tracked. A second process pruning at cap protects marked IDs even
+ * when the session has no registry member binding (inherit workflows).
+ */
+export function setWorkflowSessionDepthActive(
+  projectDir: string,
+  sessionID: string,
+  active: boolean,
+  options?: StoreOptions,
+): void {
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  const validated = validateWorkflowDepthEntry(sessionID, 0, filePath, "invalid_input");
+  const current = loadWorkflowDepthActiveIDs(projectDir, options);
+  if (active) current.add(validated.sessionID);
+  else current.delete(validated.sessionID);
+  saveWorkflowDepthActiveIDs(projectDir, current, options);
 }
 
 /** Persist a complete workflow session-depth map for a project (atomic, owner-only). */
@@ -1256,8 +1346,15 @@ function mutatePendingSessionRemovals(
 ): string[] {
   return withBoardLock(dir, (lock, lockPath) => {
     const updated = mutator(loadPendingSessionRemovalsUnlocked(dir));
+    const serialized = `${JSON.stringify({ version: 1, pending: updated }, null, 2)}\n`;
+    if (byteLength(serialized) > MAX_PENDING_SESSION_REMOVALS_BYTES) {
+      fail(
+        "invalid_input",
+        `pending session removals for ${dir} would exceed the ${MAX_PENDING_SESSION_REMOVALS_BYTES}-byte cap; existing queue left unchanged`,
+      );
+    }
     assertBoardLockOwned(lock, lockPath);
-    writeJsonAtomic(pendingSessionRemovalsFilePath(dir), { version: 1, pending: updated });
+    writeTextAtomic(pendingSessionRemovalsFilePath(dir), serialized);
     return updated;
   });
 }
@@ -1330,6 +1427,7 @@ function workflowDepthProtectedSessionIDs(
   for (const id of extraProtected ?? []) {
     if (typeof id === "string" && id !== "") protectedIDs.add(id);
   }
+  for (const id of loadWorkflowDepthActiveIDs(projectDir, options)) protectedIDs.add(id);
   for (const run of listing.runs) {
     for (const member of listMembers(run.runDir, options)) {
       if (member.state !== "killed" && member.sessionID !== null) {
@@ -3395,7 +3493,7 @@ export function mentionsFromText(text: string): string[] {
   for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
     const name = match[1];
     if (name === undefined) continue;
-    const normalized = name.toLowerCase().replace(/-+$/, ""); // #656: @alice- → alice
+    const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
     if (!MEMBER_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
@@ -3481,7 +3579,7 @@ function parseBoardMessage(
       if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
       continue;
     }
-    const normalized = normalizeMemberName(mention).toLowerCase().replace(/-+$/, ""); // #656
+    const normalized = trimHyphensEnd(normalizeMemberName(mention).toLowerCase()); // #656
     if (normalized !== "" && !mentions.includes(normalized)) mentions.push(normalized);
   }
   const rawChannels = record["channels"];
@@ -3663,7 +3761,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
       addChannel(requireChannelName(raw, "mention channel"));
       continue;
     }
-    const name = requireMemberName(raw, "mention").replace(/-+$/, ""); // #656: explicit alice- → alice
+    const name = trimHyphensEnd(requireMemberName(raw, "mention")); // #656: explicit alice- → alice
     if (mentions.includes(name)) continue;
     if (mentions.length >= MAX_BOARD_MENTIONS) {
       fail(
@@ -5247,7 +5345,7 @@ export function wakesMember(
     // #382: stored candidates normalize exactly like wake identities
     // (trim, strip ALL leading `@`, lowercase) so a raw stored `@@alice`
     // wakes `alice` on the direct-API path too, not only via board parse.
-    candidates.add(normalizeWakeIdentity(mention).replace(/-+$/, "")); // #656: stored alice- → alice
+    candidates.add(trimHyphensEnd(normalizeWakeIdentity(mention))); // #656: stored alice- → alice
   }
   for (const mention of mentionsFromText(message.text)) {
     candidates.add(mention);
@@ -7116,6 +7214,85 @@ function ignoredPresent(cwd: string, action: string): boolean {
  * failures fail closed (io); a plain hash-object failure (deleted
  * file) counts as modified.
  */
+/**
+ * Whether `path` is excluded by the repo's sparse-checkout patterns
+ * (last matching pattern wins; `!` negates). Reads
+ * `<gitDir>/info/sparse-checkout` via `rev-parse --git-dir` (worktree
+ * aware through the common dir would need `--git-common-dir`; the
+ * per-worktree info file is the one git itself consults for sparse
+ * patterns in linked worktrees). Missing/unreadable pattern file or a
+ * git probe failure fails closed as "not excluded" — callers treat
+ * that as modified, never clean. Pattern matching is the subset sparse
+ * checkout uses in practice: optional leading `/` anchors at the root,
+ * trailing `/` matches a directory prefix, `*`/`?`/`[...]` via glob
+ * translation per path segment (no `**` crossing unless written).
+ */
+function sparsePatternExcludes(cwd: string, path: string): boolean {
+  const gitDirResult = runGit(["-C", cwd, "rev-parse", "--git-dir"]);
+  if (!gitOk(gitDirResult)) return false;
+  const gitDirRaw = gitFirstLine(gitDirResult);
+  if (gitDirRaw === "") return false;
+  const gitDir = isAbsolute(gitDirRaw) ? gitDirRaw : join(cwd, gitDirRaw);
+  let content: string;
+  try {
+    content = readTextNoFollow(join(gitDir, "info", "sparse-checkout"));
+  } catch {
+    return false;
+  }
+  let excluded = false;
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    const pattern = (negated ? line.slice(1) : line).trim();
+    if (pattern === "") continue;
+    const anchored = pattern.startsWith("/");
+    const pat = anchored ? pattern.slice(1) : pattern;
+    const dirOnly = pat.endsWith("/");
+    const patCore = dirOnly ? pat.slice(0, -1) : pat;
+    const subjects = dirOnly
+      ? path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))
+      : [path];
+    const globToRegExp = (glob: string): RegExp => {
+      let source = "^";
+      for (let i = 0; i < glob.length; i += 1) {
+        const ch = glob[i] as string;
+        if (ch === "*") {
+          if (glob[i + 1] === "*") {
+            source += ".*";
+            i += 1;
+          } else {
+            source += "[^/]*";
+          }
+        } else if (ch === "?") {
+          source += "[^/]";
+        } else if (ch === "[") {
+          const close = glob.indexOf("]", i + 1);
+          if (close === -1) {
+            source += "\\[";
+          } else {
+            source += glob.slice(i, close + 1);
+            i = close;
+          }
+        } else {
+          source += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+        }
+      }
+      return new RegExp(`${source}$`);
+    };
+    const regex = globToRegExp(patCore);
+    const matched = subjects.some(
+      (subject) =>
+        regex.test(subject) ||
+        (!anchored && regex.test(subject.split("/").pop() ?? subject)),
+    );
+    // Sparse-checkout polarity is INVERTED vs .gitignore: a plain
+    // pattern INCLUDES, a `!` pattern EXCLUDES. Last match wins.
+    if (matched) excluded = negated;
+  }
+  return excluded;
+}
+
 function skipWorktreeModified(cwd: string, action: string): boolean {
   const result = runGit(["-C", cwd, "ls-files", "-v", "-s", "-z"]);
   if (!gitOk(result)) return failGitIo(action, result);
@@ -7129,7 +7306,24 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     if (path === "" || !GIT_SHA_PATTERN.test(indexSha)) return true;
     const hash = runGit(["-C", cwd, "hash-object", "--", path]);
     if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
-    if (!gitOk(hash)) return true;
+    if (!gitOk(hash)) {
+      // A sparse-checkout omission is also skip-worktree but deliberately
+      // absent from the worktree (`ls-files --sparse` still lists it, as
+      // it does for a deleted skip-worktree file — probe output alone
+      // cannot distinguish them). The sparse-checkout pattern file is
+      // the authority: a path excluded by the last matching pattern was
+      // intentionally omitted (clean); a path the patterns include that
+      // is missing was deleted (modified). Non-sparse repos have no
+      // exclusion, so every hash failure there stays modified.
+      let present = true;
+      try {
+        lstatSync(join(cwd, path));
+      } catch {
+        present = false;
+      }
+      if (!present && sparsePatternExcludes(cwd, path)) continue;
+      return true;
+    }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
   }
   return false;

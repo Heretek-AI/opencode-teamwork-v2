@@ -354,6 +354,35 @@ describe("#663 P3 (B) ignored and skip-worktree WIP in a fresh member workspace 
     expect(existsSync(wsPath)).toBe(true);
     expect(readFileSync(seedPath, "utf8")).toBe("modified-then-skip-worktree\n");
   });
+
+  test("S12: sparse-checkout omission (skip-worktree + absent file) is clean for inherit; unexpected deletion stays dirty", () => {
+    const { xdg, project } = makeGitRepo("inherit-sparse", {
+      "seed.txt": "seed\n",
+      "sparse.txt": "sparse omitted\n",
+    });
+    const opts = { xdgDataHome: xdg };
+    const rec = createRun(project, { goal: "p3-coderabbit-sparse", ...opts });
+    addMember(
+      rec.runDir,
+      { name: "carol", role: "worker", parentMember: "coordinator", workspace: { mode: "inherit" } },
+      opts,
+    );
+    const sparsePath = join(project, "sparse.txt");
+    git(project, ["sparse-checkout", "set", "--no-cone", "/*", "!/sparse.txt"]);
+    git(project, ["update-index", "--skip-worktree", "sparse.txt"]);
+    expect(git(project, ["status", "--porcelain", "--untracked-files=all"])).toBe("");
+    expect(existsSync(sparsePath)).toBe(false);
+    expect(refreshMemberWorkspace(rec.runDir, "carol", opts).dirty).not.toBe(true);
+    expect(landMemberWorkspace(rec.runDir, "carol", opts)).toEqual({ landed: true, commitsAhead: 0 });
+
+    //Unexpected deletion of a present skip-worktree file remains dirty.
+    const seedPath = join(project, "seed.txt");
+    writeFileSync(seedPath, "modified then deleted\n");
+    git(project, ["update-index", "--skip-worktree", "seed.txt"]);
+    rmSync(seedPath);
+    expect(refreshMemberWorkspace(rec.runDir, "carol", opts).dirty).toBe(true);
+    expect(landMemberWorkspace(rec.runDir, "carol", opts)).toEqual({ landed: false, commitsAhead: 0 });
+  });
 });
 
 // ---------------------------------------------------------------------------

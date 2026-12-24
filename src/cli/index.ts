@@ -3364,6 +3364,12 @@ export async function main(
     if (helpIndex >= 0) {
       // #658(C): help must be the terminal token; trailing junk after a
       // recognized help token is malformed usage (exit 2), never ignored.
+      // #669 CR exception: doctor always exits 0 — malformed doctor
+      // invocations (incl. trailing help junk) run diagnostics, they do
+      // not route to usage.
+      if (command === "doctor" && helpIndex === 1 && normalizedArgv.length > 2) {
+        return runDoctor(io);
+      }
       if (helpIndex !== normalizedArgv.length - 1) {
         return flagErrorExit(
           io,

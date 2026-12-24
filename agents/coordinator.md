@@ -75,7 +75,7 @@ Swarm lifecycle usage (Tier 3D1/3E; all of these are live tools, not prose):
   and `landed !== true`) or a dirty workspace unless `force:true`; merged
   HEAD auto-lands, `opencode-teamwork land <runId> <member>` records
   landing for clean or dirty trees after cherry-pick/unmerged commit;
-  dirty share/branch edits veto non-force kill. Protocol: mark killed →
+  dirty edits veto non-force CLI kill (plugin: dirty share/branch only). Protocol: mark killed →
   interrupt, wait to settle → remove workspace and session → post
   `[killed] <name>`; repeat kills are idempotent. Killed names cannot be
   reused — add under a fresh name (`alpha-2`). Only you or the target's
@@ -294,7 +294,7 @@ board members (briefs, receipts, wake/kill, channels, table).
 (`state/role/workspace/lastReadSeq`); exits 1 on corrupt runs/boards/members.
 `opencode-teamwork monitor <runId> [--project <dir>]` prints `stall: none` (exit 0) or stall (exit 3).
 `opencode-teamwork kill <runId> <member> [--force] [--project <dir>]` sets only the cooperative flag (host kill needs a live plugin session; use `teamwork_swarm_kill`).
-`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty share/branch edits veto non-force kill.
+`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits veto non-force CLI kill (plugin: dirty share/branch only).
 `opencode-teamwork post <runId> <from> <text...> [--project <dir>]` appends board text (doorbell for parked `board_wait`).
 `opencode-teamwork wake <runId> <member> [--text <text>] [--project <dir>]` posts `@<member> wake` (parked members).
 `opencode-teamwork add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]` registers unbound member (exit 4; bind via `teamwork_swarm_add`).

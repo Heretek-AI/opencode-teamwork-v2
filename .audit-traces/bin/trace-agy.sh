@@ -86,18 +86,34 @@ QUIESCE_HARD_CAP_SECS=120
 # stays bounded too) and the per-snapshot find timeout fail closed with
 # the P1 INCOMPLETE marker instead. Env-overridable for deterministic
 # small-scale tests; invalid/zero values fall back to the defaults.
-SNAPSHOT_MAX_ENTRIES="${TRACE_SNAPSHOT_MAX_ENTRIES:-200000}"
-case "$SNAPSHOT_MAX_ENTRIES" in
-'' | *[!0-9]*) SNAPSHOT_MAX_ENTRIES=200000 ;;
+SNAPSHOT_MAX_ENTRIES_RAW="${TRACE_SNAPSHOT_MAX_ENTRIES:-200000}"
+case "$SNAPSHOT_MAX_ENTRIES_RAW" in
+'' | *[!0-9]*) SNAPSHOT_MAX_ENTRIES_RAW=200000 ;;
 esac
-if [ "$SNAPSHOT_MAX_ENTRIES" -eq 0 ]; then SNAPSHOT_MAX_ENTRIES=200000; fi
-if [ "$SNAPSHOT_MAX_ENTRIES" -gt 1000000 ]; then SNAPSHOT_MAX_ENTRIES=1000000; fi
-SNAPSHOT_TIMEOUT_SECS="${TRACE_SNAPSHOT_TIMEOUT_SECS:-30}"
-case "$SNAPSHOT_TIMEOUT_SECS" in
-'' | *[!0-9]*) SNAPSHOT_TIMEOUT_SECS=30 ;;
+# Normalize as decimal before Bash arithmetic: a leading zero is octal in
+# $((...)), and an unbounded digit string can overflow the later +1.
+SNAPSHOT_MAX_ENTRIES_RAW="$(printf '%s' "$SNAPSHOT_MAX_ENTRIES_RAW" | sed 's/^0*//')"
+if [ -z "$SNAPSHOT_MAX_ENTRIES_RAW" ]; then SNAPSHOT_MAX_ENTRIES_RAW=0; fi
+if [ "${#SNAPSHOT_MAX_ENTRIES_RAW}" -gt 7 ] || [ "$SNAPSHOT_MAX_ENTRIES_RAW" -gt 1000000 ]; then
+  SNAPSHOT_MAX_ENTRIES=1000000
+elif [ "$SNAPSHOT_MAX_ENTRIES_RAW" -eq 0 ]; then
+  SNAPSHOT_MAX_ENTRIES=200000
+else
+  SNAPSHOT_MAX_ENTRIES="$SNAPSHOT_MAX_ENTRIES_RAW"
+fi
+SNAPSHOT_TIMEOUT_SECS_RAW="${TRACE_SNAPSHOT_TIMEOUT_SECS:-30}"
+case "$SNAPSHOT_TIMEOUT_SECS_RAW" in
+'' | *[!0-9]*) SNAPSHOT_TIMEOUT_SECS_RAW=30 ;;
 esac
-if [ "$SNAPSHOT_TIMEOUT_SECS" -eq 0 ]; then SNAPSHOT_TIMEOUT_SECS=30; fi
-if [ "$SNAPSHOT_TIMEOUT_SECS" -gt 300 ]; then SNAPSHOT_TIMEOUT_SECS=300; fi
+SNAPSHOT_TIMEOUT_SECS_RAW="$(printf '%s' "$SNAPSHOT_TIMEOUT_SECS_RAW" | sed 's/^0*//')"
+if [ -z "$SNAPSHOT_TIMEOUT_SECS_RAW" ]; then SNAPSHOT_TIMEOUT_SECS_RAW=0; fi
+if [ "${#SNAPSHOT_TIMEOUT_SECS_RAW}" -gt 3 ] || [ "$SNAPSHOT_TIMEOUT_SECS_RAW" -gt 300 ]; then
+  SNAPSHOT_TIMEOUT_SECS=300
+elif [ "$SNAPSHOT_TIMEOUT_SECS_RAW" -eq 0 ]; then
+  SNAPSHOT_TIMEOUT_SECS=30
+else
+  SNAPSHOT_TIMEOUT_SECS="$SNAPSHOT_TIMEOUT_SECS_RAW"
+fi
 ALLOW_ANY_HELIUM_TIER=0
 TIMEOUT_SECS=600
 WORKSPACE=""
@@ -206,7 +222,6 @@ patterns = [
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
@@ -237,6 +252,12 @@ patterns = [
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    # Single-pass fallback for an unterminated PRIVATE KEY block: find
+    # headers with a bounded-label scan and truncate at the first one,
+    # instead of rescanning the tail for every unmatched BEGIN header.
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 try:
     text = open(src, "rb").read().decode("utf-8", "replace")
 except OSError:
@@ -245,6 +266,7 @@ except OSError:
     text = ""
 for pat, repl in patterns:
     text = re.sub(pat, repl, text)
+text = _redact_pem_private_key(text)
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 PYEOF
@@ -279,7 +301,7 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
       set -o pipefail
       cd "$dir" && timeout "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>/dev/null | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
     ) || rc=$?
-    entries="$(awk '!/^#/ {n++} END {print n + 0}' "$out" 2>/dev/null || echo 0)"
+    entries="$(awk '{n++} END {print n + 0}' "$out" 2>/dev/null || echo 0)"
     case "$entries" in
     '' | *[!0-9]*) entries=0 ;;
     esac
@@ -427,7 +449,6 @@ _argv_patterns = [
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
@@ -454,10 +475,13 @@ _argv_patterns = [
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 def _scrub_argv_element(part):
     for _pat, _repl in _argv_patterns:
         part = re.sub(_pat, _repl, part)
-    return part
+    return _redact_pem_private_key(part)
 try:
     root = int(sys.argv[1])
 except ValueError:
@@ -666,7 +690,6 @@ _redact_patterns = [
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
     (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
@@ -697,12 +720,15 @@ _redact_patterns = [
     (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
 ]
+def _redact_pem_private_key(text):
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    return text if match is None else text[:match.start()] + "[REDACTED]"
 def _redact_text(s):
     if not isinstance(s, str):
         return s
     for _pat, _repl in _redact_patterns:
         s = re.sub(_pat, _repl, s)
-    return s
+    return _redact_pem_private_key(s)
 argv = [_redact_text(a) for a in argv]
 note = _redact_text(note)
 reason = _redact_text(reason)

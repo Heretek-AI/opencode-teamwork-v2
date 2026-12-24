@@ -184,6 +184,7 @@ import {
   resolveRunDir,
   RunError,
   saveWorkflowSessionDepth,
+  setWorkflowSessionDepthActive,
   setRunTitle,
   subscribeMember,
   unsubscribeMember,
@@ -1017,7 +1018,12 @@ function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: st
   return `${runDir} ${memberName} ${sessionID} ${briefSeq}`;
 }
 
-function registerBoundSessionID(sessionID: unknown): void {
+function registerBoundSessionID(sessionID: unknown, memberName?: string): void {
+  // Coordinator bindings are never cached as denied members: the trusted
+  // coordinator record keeps spawn/run_create authority, and caching its
+  // session would make assertNotBoundMemberSession / the spawn gate
+  // reject it as an ordinary bound member (#669 CR).
+  if (memberName === "coordinator") return;
   if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
 }
 
@@ -1091,7 +1097,7 @@ function applyFirstTouchBinding(
   }
   if (member.sessionID === null) {
     const bound = bindMemberSession(runDir, member.name, sessionID, callAgentName(callCtx));
-    registerBoundSessionID(bound.sessionID);
+    registerBoundSessionID(bound.sessionID, bound.name);
     return { member: bound, killed: false };
   }
   if (member.sessionID !== sessionID) {
@@ -1103,13 +1109,13 @@ function applyFirstTouchBinding(
     const agent = callAgentName(callCtx);
     if (agent !== undefined) {
       const refreshed = bindMemberSession(runDir, member.name, sessionID, agent);
-      registerBoundSessionID(refreshed.sessionID);
+      registerBoundSessionID(refreshed.sessionID, refreshed.name);
       return { member: refreshed, killed: false };
     }
   }
   // Already-bound session verified by this process: remember it for
   // the #243-residual spawn denial even though no bind write was needed.
-  registerBoundSessionID(sessionID);
+  registerBoundSessionID(sessionID, member.name);
   return { member, killed: false };
 }
 
@@ -1828,8 +1834,19 @@ function effectiveBoundMember(runDir: string, callCtx: unknown, projectDir: stri
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return null;
   const foreign = boundMemberInAnyRun(projectDir, sessionID);
-  if (foreign !== null) registerBoundSessionID(foreign.sessionID);
+  if (foreign !== null) registerBoundSessionID(foreign.sessionID, foreign.name);
   return foreign;
+}
+
+/**
+ * Parent-authority binding (#669 CR): parentMember grants are scoped to
+ * the TARGET run — a session bound to a same-named member in another run
+ * must never inherit this run's parent authority by name collision.
+ * Project-wide effective binding (above) is only for vetoing claimed
+ * coordinator authority; grants come from here.
+ */
+function targetRunBoundMember(runDir: string, callCtx: unknown): MemberRecord | null {
+  return callerBoundMember(runDir, callCtx);
 }
 
 /**
@@ -1844,7 +1861,7 @@ function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean 
   try {
     const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
     if (found !== null) {
-      registerBoundSessionID(found.sessionID);
+      registerBoundSessionID(found.sessionID, found.name);
       return true;
     }
   } catch (error) {
@@ -1956,7 +1973,7 @@ function assertSpawnAllowed(
       // callerBoundMember above).
       const foreign = boundMemberInAnyRun(projectDir, sessionID);
       if (foreign !== null) {
-        registerBoundSessionID(foreign.sessionID);
+        registerBoundSessionID(foreign.sessionID, foreign.name);
         if (foreign.name !== "coordinator") {
           throw new InputError(
             `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
@@ -2634,7 +2651,7 @@ function snapshotWorkflowArgs(value: unknown): unknown {
         if (Object.getOwnPropertyNames(obj).length !== keys.length) {
           notSerializable(frame.path, "non-enumerable properties");
         }
-        const out: Record<string, unknown> = {};
+        const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
         frame.assign(out);
         ancestors.add(obj);
         stack.push({ kind: "exit", value: obj });
@@ -2830,6 +2847,19 @@ function provenanceProtectedSessionIDs(extra: readonly string[] = []): Set<strin
     if (id !== "") protectedIDs.add(id);
   }
   return protectedIDs;
+}
+
+/** Persist/release the cross-process liveness marker for a depth entry. */
+function setWorkflowDepthActiveBestEffort(projectDir: string, sessionID: string, active: boolean): void {
+  try {
+    setWorkflowSessionDepthActive(projectDir, sessionID, active);
+  } catch (error) {
+    loudSignal(
+      undefined,
+      "warn",
+      `[teamwork] WARN: workflow depth active marker ${active ? "set" : "clear"} failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
 }
 
 /**
@@ -3700,6 +3730,22 @@ function cancelWorkflowsForUnload(): number {
       });
     }
   }
+  for (const projectDir of new Set([...workflowRecords.values()].flatMap((record) => {
+    const dirs: string[] = [];
+    if (record.runtime !== undefined) dirs.push(record.runtime.setupLocationDir);
+    return dirs;
+  }))) {
+    const activeIDs = new Set<string>();
+    for (const record of workflowRecords.values()) {
+      if (record.runtime?.setupLocationDir !== projectDir) continue;
+      for (const id of record.sessions) activeIDs.add(id);
+      for (const id of record.createdSessions) activeIDs.add(id);
+      for (const id of record.inFlight) activeIDs.add(id);
+      for (const id of record.pendingSessionRemovals) activeIDs.add(id);
+    }
+    for (const id of workflowSessionDepths.keys()) activeIDs.add(id);
+    for (const id of activeIDs) setWorkflowDepthActiveBestEffort(projectDir, id, false);
+  }
   workflowRecords.clear();
   boundMemberSessionIDs.clear();
   workflowSessionDepths.clear();
@@ -3788,6 +3834,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
           if (sid !== null) {
             boundMemberSessionIDs.delete(sid);
             workflowSessionDepths.delete(sid);
+            setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
           }
           record.pendingEphemeralReaps.delete(memberName);
         } catch (error) {
@@ -3808,6 +3855,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         if (sid !== null) {
           unregisterBoundSessionID(sid);
           workflowSessionDepths.delete(sid);
+          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
         }
         record.pendingSwarmReaps.delete(key);
       } catch (error) {
@@ -4373,6 +4421,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // #557: persist per-project spawn-depth provenance before commit/prompt;
       // a durable write failure is fail-closed (remove the created session).
       const nextDepth = rt.callerDepth + 1;
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, true);
       try {
         saveWorkflowSessionDepth(
           rt.setupLocationDir,
@@ -4387,6 +4436,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           slotReservation = null;
         }
         await discardWorkflowSession(rt.hostCtx, record, createdID, "depth persistence failed cleanup");
+        setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, false);
         throw new WorkflowError(
           `workflow depth persistence failed for session ${boundedEcho(createdID)}: ${detailText(error)}`,
         );
@@ -4404,6 +4454,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // #322: account this child's spawn depth so a depth-budget caller
       // session cannot reset depth by spawning parentless grandchildren.
       workflowSessionDepths.set(sessionID, nextDepth);
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, true);
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
         try {
@@ -4413,7 +4464,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
             `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(sessionID);
+        registerBoundSessionID(sessionID, resolved.ephemeralMember);
       }
     }
     assertBudgetScopeActive();
@@ -6794,6 +6845,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // #557: persist spawn-depth provenance before committing/binding/
           // prompting; a write failure is fail-closed (remove created session).
           const persistedDepth = callerSpawnDepth + 1;
+          setWorkflowDepthActiveBestEffort(projectDir, sessionID, true);
           try {
             saveWorkflowSessionDepth(
               projectDir,
@@ -6806,6 +6858,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             );
           } catch (error) {
             await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed", runDir);
+            setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
             throw new WorkflowError(
               `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
@@ -6824,6 +6877,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // best-effort and drop it from workflow session tracking before
             // returning the bind-step error.
             await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed", runDir);
+            setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
             if (activeWorkflow !== undefined) {
               for (const owner of workflowChain(activeWorkflow)) {
                 owner.sessions.delete(sessionID);
@@ -6834,7 +6888,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
           }
-          registerBoundSessionID(sessionID);
+          registerBoundSessionID(sessionID, memberName);
           workflowSessionDepths.set(sessionID, persistedDepth);
           // #657: recheck before the board post; a tripped workflow discards
           // the just-bound session instead of posting/prompting it.
@@ -7048,22 +7102,25 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError("swarm_kill denied: the coordinator cannot be killed");
         }
         const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
         // #655: binding over claim — a bound non-coordinator member's
         // claimed coordinator agent contributes no authority here; its
         // parentMember authority below is unaffected. #655 P3: a killed
         // parent's parentMember authority lapses with its state (as on
-        // board post/spawn); coordinator paths are unaffected.
+        // board post/spawn); coordinator paths are unaffected. #669 CR:
+        // the parent grant is target-run-scoped (parentCaller), while the
+        // coordinator-claim veto stays project-wide (callerMember).
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
         const killedParentClaim =
-          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const authorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!authorized) {
           throw new InputError(
-            killedParentClaim && callerMember !== null
-              ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+            killedParentClaim && parentCaller !== null
+              ? `swarm_kill denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
               : coordinatorClaimVetoed && callerMember !== null
                 ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
                 : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
@@ -7240,6 +7297,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // #325: forget the killed session locally (registry scan
             // remains the cross-process authority for its record).
             unregisterBoundSessionID(sid);
+            setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
           }
           try {
             const noticeText = `@coordinator [killed] ${rec.name}`;
@@ -7313,20 +7371,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
         // #655: binding over claim (see swarm_kill) — parentMember
         // authority is unaffected by the coordinator-claim veto.
         // #655 P3: a killed parent's authority lapses with its state.
+        // #669 CR: parent grant is target-run-scoped (parentCaller).
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
         const killedParentClaim =
-          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const authorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!authorized) {
           throw new InputError(
-            killedParentClaim && callerMember !== null
-              ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
+            killedParentClaim && parentCaller !== null
+              ? `swarm_prompt denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
               : coordinatorClaimVetoed && callerMember !== null
                 ? `swarm_prompt denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not prompt ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`
                 : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
@@ -7340,7 +7400,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(target.sessionID);
+        registerBoundSessionID(target.sessionID, target.name);
         // Best-effort receipt: the prompt already landed, so a registry
         // write failure never fails the revival (board/session are truth).
         const receiptFailures: string[] = [];
@@ -7392,7 +7452,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // self-switch branch or the named-target gate by claiming the
         // coordinator agent — see the named-target check below.
         const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
-        const targetName = nameOpt ?? callerMember?.name;
+        const parentCaller = targetRunBoundMember(runDir, callCtx);
+        const targetName = nameOpt ?? parentCaller?.name;
         if (targetName === undefined) {
           if (!isCoordinatorAgent(callCtx)) {
             throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
@@ -7441,15 +7502,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #655 P3: a killed parent's parentMember authority lapses with
         // its state; the coordinator-record leg above is unaffected.
         const killedParentClaim =
-          callerMember !== null && callerMember.state === "killed" && target.parentMember === callerMember.name;
+          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
         const modelAuthorized =
           (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          callerMember?.name === "coordinator" ||
-          (callerMember !== null && callerMember.state !== "killed" && target.parentMember === callerMember.name);
+          parentCaller?.name === "coordinator" ||
+          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
         if (!modelAuthorized) {
           throw new InputError(
-            killedParentClaim && callerMember !== null
-              ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+            killedParentClaim && parentCaller !== null
+              ? `swarm_model denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
               : coordinatorClaimVetoed && callerMember !== null
                 ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
                 : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,

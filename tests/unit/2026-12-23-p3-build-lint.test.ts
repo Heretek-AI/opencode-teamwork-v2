@@ -136,6 +136,36 @@ describe("lint CLI noop-call catch gate (#666 B)", () => {
   });
 });
 
+describe("lint noop declarations per-scope + shadowed wrappers (#669 CR)", () => {
+  test("same-named noop declarations in separate scopes each count (both catches flagged)", () => {
+    const run = runLintFixture((root) => {
+      writeFixtureFile(
+        root,
+        "src/p3.ts",
+        "function a(p) { function h() {} p.catch(h); }\nfunction b(p) { function h() {} p.catch(h); }\n",
+      );
+    });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("src/p3.ts");
+  });
+
+  test("wrapper calling a shadowed (parameter) name is NOT classified noop (no false positive)", () => {
+    expect(
+      hasEmptyCatch(
+        "function h() {}\nfunction use(p, h) { const handler = () => h(); p.catch(handler); }",
+      ),
+    ).toBe(false);
+  });
+
+  test("wrapper calling an unshadowed noop still classifies (true positive preserved)", () => {
+    expect(
+      hasEmptyCatch(
+        "function h() {}\nfunction use(p) { const handler = () => h(); p.catch(handler); }",
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("AGENTS.md lint-enforcement claim (#666 B)", () => {
   test("rule 2 qualifies the lint claim as a documented heuristic", () => {
     const agents = readFileSync(join(repoRoot, "AGENTS.md"), "utf8");
