@@ -264,9 +264,10 @@ except OSError:
     # Vanished/unreadable source: empty payload (the #355 final pass
     # then records it copy-missing) instead of a traceback.
     text = ""
-for pat, repl in patterns:
-    text = re.sub(pat, repl, text)
+text = re.sub(patterns[0][0], patterns[0][1], text)
 text = _redact_pem_private_key(text)
+for pat, repl in patterns[1:]:
+    text = re.sub(pat, repl, text)
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 PYEOF
@@ -479,9 +480,11 @@ def _redact_pem_private_key(text):
     match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
 def _scrub_argv_element(part):
-    for _pat, _repl in _argv_patterns:
+    part = re.sub(_argv_patterns[0][0], _argv_patterns[0][1], part)
+    part = _redact_pem_private_key(part)
+    for _pat, _repl in _argv_patterns[1:]:
         part = re.sub(_pat, _repl, part)
-    return _redact_pem_private_key(part)
+    return part
 try:
     root = int(sys.argv[1])
 except ValueError:
@@ -726,9 +729,11 @@ def _redact_pem_private_key(text):
 def _redact_text(s):
     if not isinstance(s, str):
         return s
-    for _pat, _repl in _redact_patterns:
+    s = re.sub(_redact_patterns[0][0], _redact_patterns[0][1], s)
+    s = _redact_pem_private_key(s)
+    for _pat, _repl in _redact_patterns[1:]:
         s = re.sub(_pat, _repl, s)
-    return _redact_pem_private_key(s)
+    return s
 argv = [_redact_text(a) for a in argv]
 note = _redact_text(note)
 reason = _redact_text(reason)

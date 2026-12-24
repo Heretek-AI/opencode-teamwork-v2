@@ -45,6 +45,22 @@ describe("lint hasFocusedOrSkippedTest aliased bindings (#666)", () => {
     expect(hasFocusedOrSkippedTest('const o = test["on" + "ly"]; o("x", () => {});')).toBe(true);
   });
 
+  test("flags static bracket namespace members (bt[\"test\"].only) (#669 CR)", () => {
+    expect(
+      hasFocusedOrSkippedTest('import * as bt from "bun:test"; const focused = bt["test"].only; focused("focused", () => {});'),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest('import * as bt from "bun:test"; bt["test"].only("focused", () => {});'),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest('import * as bt from "bun:test"; const { only } = bt["test"]; only("focused", () => {});'),
+    ).toBe(true);
+    // Dynamic keys stay unclassified (no false positive).
+    expect(
+      hasFocusedOrSkippedTest('import * as bt from "bun:test"; const focused = bt[key].only; focused("focused", () => {});'),
+    ).toBe(false);
+  });
+
   test("flags chained modifier bindings and aliases of the test object", () => {
     expect(hasFocusedOrSkippedTest('const f = test.only.concurrent; f("x", () => {});')).toBe(true);
     expect(hasFocusedOrSkippedTest('const t = test; const o = t.only; o("x", () => {});')).toBe(true);

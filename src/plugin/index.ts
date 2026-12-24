@@ -388,7 +388,7 @@ function safeErrorName(error: unknown): string {
  */
 function capErrorText(message: unknown): string {
   const text = typeof message === "string" ? message : "unknown error";
-  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  const escaped = text.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
@@ -2944,6 +2944,12 @@ async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
  * failures are queued durably in the run store (`runDir`) so a later
  * setup retries them instead of orphaning the host session silently.
  */
+/** Clear a depth-active marker when removal is confirmed or durably queued (#669 CR). */
+function clearDepthActiveMarker(hostCtx: unknown, projectDir: string | undefined, sessionID: string): void {
+  if (projectDir === undefined) return;
+  setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
+}
+
 async function discardWorkflowSession(
   hostCtx: unknown,
   record: WorkflowRecord | undefined,
@@ -2967,6 +2973,9 @@ async function discardWorkflowSession(
         );
         return;
       }
+      // Durable pending record recorded: core protects the ID via the
+      // pending-removal scan, so the active marker may clear (#669 CR).
+      clearDepthActiveMarker(hostCtx, resolveCwd(hostCtx), sessionID);
     }
     loudSignal(
       hostCtx,
@@ -2983,6 +2992,13 @@ async function discardWorkflowSession(
   } catch (error) {
     logFailure(detailText(error));
     return;
+  }
+  // Confirmed removal (#669 CR): if this session was workflow-owned it is
+  // no longer pending anywhere on this record — clear its active marker.
+  // (Record-owned pending entries are cleared by cleanupWorkflowInner's
+  // loop, which also clears markers on confirmed removal.)
+  if (record !== undefined && !record.pendingSessionRemovals.has(sessionID)) {
+    clearDepthActiveMarker(hostCtx, record.runtime?.setupLocationDir, sessionID);
   }
   if (record === undefined && runDir !== undefined) {
     try {
@@ -3054,7 +3070,7 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
     const bKeys = Object.keys(b);
     return (
       aKeys.length === bKeys.length &&
-      aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && jsonValueEqual(a[key], b[key]))
+      aKeys.every((key) => Object.hasOwn(b, key) && jsonValueEqual(a[key], b[key]))
     );
   }
   return false;
@@ -3744,7 +3760,14 @@ function cancelWorkflowsForUnload(): number {
       for (const id of record.pendingSessionRemovals) activeIDs.add(id);
     }
     for (const id of workflowSessionDepths.keys()) activeIDs.add(id);
-    for (const id of activeIDs) setWorkflowDepthActiveBestEffort(projectDir, id, false);
+    const pendingIDs = new Set<string>();
+    for (const record of workflowRecords.values()) {
+      if (record.runtime?.setupLocationDir !== projectDir) continue;
+      for (const id of record.pendingSessionRemovals) pendingIDs.add(id);
+    }
+    for (const id of activeIDs) {
+      if (!pendingIDs.has(id)) setWorkflowDepthActiveBestEffort(projectDir, id, false);
+    }
   }
   workflowRecords.clear();
   boundMemberSessionIDs.clear();
@@ -3811,6 +3834,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         try {
           await removeFn({ sessionID });
           record.pendingSessionRemovals.delete(sessionID);
+          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, false);
         } catch (error) {
           reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
         }
@@ -3834,7 +3858,9 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
           if (sid !== null) {
             boundMemberSessionIDs.delete(sid);
             workflowSessionDepths.delete(sid);
-            setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+            if (!record.pendingSessionRemovals.has(sid)) {
+              setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+            }
           }
           record.pendingEphemeralReaps.delete(memberName);
         } catch (error) {
@@ -3855,7 +3881,9 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         if (sid !== null) {
           unregisterBoundSessionID(sid);
           workflowSessionDepths.delete(sid);
-          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+          if (!record.pendingSessionRemovals.has(sid)) {
+            setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+          }
         }
         record.pendingSwarmReaps.delete(key);
       } catch (error) {
@@ -4436,7 +4464,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           slotReservation = null;
         }
         await discardWorkflowSession(rt.hostCtx, record, createdID, "depth persistence failed cleanup");
-        setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, false);
         throw new WorkflowError(
           `workflow depth persistence failed for session ${boundedEcho(createdID)}: ${detailText(error)}`,
         );
@@ -6858,7 +6885,6 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             );
           } catch (error) {
             await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed", runDir);
-            setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
             throw new WorkflowError(
               `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
@@ -6877,7 +6903,6 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // best-effort and drop it from workflow session tracking before
             // returning the bind-step error.
             await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed", runDir);
-            setWorkflowDepthActiveBestEffort(projectDir, sessionID, false);
             if (activeWorkflow !== undefined) {
               for (const owner of workflowChain(activeWorkflow)) {
                 owner.sessions.delete(sessionID);
@@ -7285,11 +7310,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const sid = stopped.sessionID;
           if (sid !== null) {
             const removeFn = hostFn(ctx, "session", "remove");
+            let sessionRemoved = false;
             if (removeFn === undefined) {
               details.push(`${prefix}session.remove: host session API unavailable`);
             } else {
               try {
                 await removeFn({ sessionID: sid });
+                sessionRemoved = true;
               } catch (error) {
                 details.push(`${prefix}session.remove: ${detailText(error)}`);
               }
@@ -7297,7 +7324,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // #325: forget the killed session locally (registry scan
             // remains the cross-process authority for its record).
             unregisterBoundSessionID(sid);
-            setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
+            if (sessionRemoved) {
+              setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
+            }
           }
           try {
             const noticeText = `@coordinator [killed] ${rec.name}`;
@@ -7455,6 +7484,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const parentCaller = targetRunBoundMember(runDir, callCtx);
         const targetName = nameOpt ?? parentCaller?.name;
         if (targetName === undefined) {
+          // #669 CR: bound-member veto applies here too — a session bound
+          // to a non-coordinator member in ANY run may not self-switch by
+          // claiming the coordinator agent (mirrors the named-target gate).
+          if (callerMember !== null && callerMember.name !== "coordinator") {
+            throw new InputError(
+              `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch its own model as coordinator; the binding is the authority — a bound member may not switch its own or others' model`,
+            );
+          }
           if (!isCoordinatorAgent(callCtx)) {
             throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
           }

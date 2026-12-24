@@ -94,22 +94,22 @@ const BARE_BUILTIN_SPECIFIERS = new Set(
  * @param {string} file bundle path inside dist/
  */
 function normalizeBuiltinSpecifiers(file) {
-  const pattern = /\b(from|import|require)(\s*\(?\s*)(["'])([A-Za-z0-9_/.-]+)\3/g;
+  const pattern = /(?:from|import|require)\s*\(?\s*(["'])([A-Za-z0-9_/.-]+)\1/g;
   const text = readFileSync(file, "utf8");
   let rewritten = "";
   let lastIndex = 0;
   for (const match of text.matchAll(pattern)) {
-    const specifier = match[4] ?? "";
+    const specifier = match[2] ?? "";
     if (!BARE_BUILTIN_SPECIFIERS.has(specifier)) continue;
-    const quote = match[3] ?? '"';
+    const quote = match[1] ?? '"';
     rewritten += text.slice(lastIndex, match.index);
-    rewritten += `${match[1] ?? ""}${match[2] ?? ""}${quote}node:${specifier}${quote}`;
+    rewritten += match[0].replace(quote, `${quote}node:`);
     lastIndex = match.index + match[0].length;
   }
   rewritten += text.slice(lastIndex);
   if (rewritten !== text) writeFileSync(file, rewritten);
   for (const match of rewritten.matchAll(pattern)) {
-    const specifier = match[4] ?? "";
+    const specifier = match[2] ?? "";
     if (BARE_BUILTIN_SPECIFIERS.has(specifier)) {
       fail(`bundle ${file} still references bare builtin specifier "${specifier}" (node:-only claim)`);
     }

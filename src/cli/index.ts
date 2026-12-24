@@ -2126,8 +2126,12 @@ interface ProjectFlagResult {
  * (`--text=-3pm`, `--brief=-dash`) is a genuine value. Shared by every
  * value-taking flag parser so `--project` agrees with the rest.
  */
-function isFlagLikeValue(value: string, inline: boolean): boolean {
-  return inline ? value.startsWith("--") : value.startsWith("-");
+function isInlineFlagLikeValue(value: string): boolean {
+  return value.startsWith("--");
+}
+
+function isSpacedFlagLikeValue(value: string): boolean {
+  return value.startsWith("-");
 }
 
 /**
@@ -2154,7 +2158,7 @@ function takeProjectFlag(args: string[]): ProjectFlagResult {
       let value: string | undefined;
       if (arg === "--project") {
         const next = args[i + 1];
-        if (next === undefined || next.trim().length === 0 || isFlagLikeValue(next, false)) {
+        if (next === undefined || next.trim().length === 0 || isSpacedFlagLikeValue(next)) {
           return {
             projectDir,
             rest,
@@ -2165,7 +2169,7 @@ function takeProjectFlag(args: string[]): ProjectFlagResult {
         i += 1;
       } else {
         value = arg.slice("--project=".length);
-        if (value.trim().length === 0 || isFlagLikeValue(value, true)) {
+        if (value.trim().length === 0 || isInlineFlagLikeValue(value)) {
           return {
             projectDir,
             rest,
@@ -2519,7 +2523,7 @@ function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | 
   // positionals. The space form refuses any '-'-led token; the inline form
   // (--member=-alice, #658(D)) is unambiguous and only a '--'-led value is
   // flag-like.
-  if (value === undefined || value.trim().length === 0 || isFlagLikeValue(value, arg.startsWith("--member="))) {
+  if (value === undefined || value.trim().length === 0 || (arg.startsWith("--member=") ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
     return { status: "error" };
   }
   return { status: "ok", member: value };
@@ -2890,7 +2894,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--text" || token.startsWith("--text=")) {
       if (text !== undefined) return flagErrorExit(io, "--text given more than once");
       const value = token === "--text" ? rest[i + 1] : token.slice("--text=".length);
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, token !== "--text")) {
+      if (value === undefined || value.trim() === "" || (token !== "--text" ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return flagErrorExit(io, "--text requires a value (a flag-like token is not a value)");
       }
       text = value;
@@ -2963,14 +2967,14 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     if (token === "--brief" || inlineValue("--brief") !== undefined) {
       if (brief !== undefined) return flagErrorExit(io, "--brief given more than once");
       const value = takeValue("--brief");
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--brief") !== undefined)) {
+      if (value === undefined || value.trim() === "" || (inlineValue("--brief") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return flagErrorExit(io, "--brief requires a value (a flag-like token is not a value)");
       }
       brief = value;
     } else if (token === "--role" || inlineValue("--role") !== undefined) {
       if (role !== undefined) return flagErrorExit(io, "--role given more than once");
       const value = takeValue("--role");
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--role") !== undefined)) {
+      if (value === undefined || value.trim() === "" || (inlineValue("--role") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return flagErrorExit(io, "--role requires a value (a flag-like token is not a value)");
       }
       if (!ROLE_PATTERN.test(value)) {
@@ -2980,7 +2984,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     } else if (token === "--workspace" || inlineValue("--workspace") !== undefined) {
       if (workspaceMode !== undefined) return flagErrorExit(io, "--workspace given more than once");
       const value = takeValue("--workspace");
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--workspace") !== undefined)) {
+      if (value === undefined || value.trim() === "" || (inlineValue("--workspace") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return flagErrorExit(io, "--workspace requires a value (a flag-like token is not a value)");
       }
       if (value !== "inherit" && value !== "share" && value !== "branch") {
@@ -2990,7 +2994,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     } else if (token === "--model" || inlineValue("--model") !== undefined) {
       if (model !== undefined) return flagErrorExit(io, "--model given more than once");
       const value = takeValue("--model");
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, inlineValue("--model") !== undefined)) {
+      if (value === undefined || value.trim() === "" || (inlineValue("--model") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return flagErrorExit(io, "--model requires a value (a flag-like token is not a value)");
       }
       const parsed = parseTierModelSpec(value);
@@ -3197,7 +3201,7 @@ function parseTiersArgs(args: string[]): TiersArgsParse {
       } else {
         value = token.slice("--clear=".length);
       }
-      if (value === undefined || value.trim() === "" || isFlagLikeValue(value, token.startsWith("--clear="))) {
+      if (value === undefined || value.trim() === "" || (token.startsWith("--clear=") ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
         return { ok: false, message: "--clear requires a tier name" };
       }
       clearTier = value;

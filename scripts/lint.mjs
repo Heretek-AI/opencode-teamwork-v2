@@ -800,7 +800,7 @@ function isSimpleOperand(raw) {
  * @returns {boolean}
  */
 function callCalleesUnambiguous(body, noopNames, bindingCounts) {
-  if (noopNames === undefined || noopNames.size === 0) return true;
+  if (!noopNames?.size) return true;
   for (const name of noopNames) {
     if ((bindingCounts.get(name) ?? 0) !== 1) {
       // Only matters when actually called in this body.
@@ -2619,7 +2619,9 @@ function collectTestishNames(original, masked) {
           ok = false;
           break;
         }
-        if (firstSeg === undefined) firstSeg = null;
+        // #669 CR: a static bracket member decodes like a dotted segment
+        // (`bt["test"].only`); a dynamic key stays unclassified (null).
+        if (firstSeg === undefined) firstSeg = br.content;
         p = br.end;
         continue;
       }
@@ -2646,12 +2648,13 @@ function collectTestishNames(original, masked) {
  * chain; report the root start when the receiver is a test/describe/it
  * name (or `ns.test`-style namespace access). Call-result receivers
  * (`foo().only`) are unknown and never testish.
+ * @param {string} original
  * @param {string} masked
  * @param {number} accessPos
  * @param {{names: Set<string>, namespaces: Set<string>}} testish
  * @returns {{start: number} | undefined}
  */
-function testishReceiverAt(masked, accessPos, testish) {
+function testishReceiverAt(original, masked, accessPos, testish) {
   /** @type {Array<string | null>} */
   const segments = [];
   let pos = accessPos;
@@ -2673,7 +2676,10 @@ function testishReceiverAt(masked, accessPos, testish) {
     if (ch === "]") {
       const open = findMatchingBackward(masked, at, "[", "]");
       if (open < 0) return undefined;
-      segments.unshift(null);
+      // #669 CR: decode a static bracket member (`bt["test"]`) so the
+      // namespace check sees "test"; dynamic keys stay null (unknown).
+      const br = bracketString(original, masked, open) ?? bracketComputedString(original, masked, open);
+      segments.unshift(br === undefined ? null : br.content);
       pos = open;
       continue;
     }
@@ -2715,7 +2721,7 @@ function testishReceiverAt(masked, accessPos, testish) {
  * @returns {boolean}
  */
 function isTestishModifierValue(original, masked, accessPos, modifierEnd, testish) {
-  const info = testishReceiverAt(masked, accessPos, testish);
+  const info = testishReceiverAt(original, masked, accessPos, testish);
   if (info === undefined) return false;
   const before = wordEndingAt(masked, info.start);
   if (before !== undefined && before.value === "typeof") return false;
@@ -2861,6 +2867,9 @@ function hasTestishDestructuredModifier(original, masked, testish) {
       if (masked[j] === ".") {
         const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
         if (id !== undefined && TEST_RECEIVER_WORDS.has(id.value)) srcTestish = true;
+      } else if (masked[j] === "[") {
+        const br = bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
+        if (br !== undefined && TEST_RECEIVER_WORDS.has(br.content)) srcTestish = true;
       }
     }
     if (!srcTestish) continue;
@@ -3866,7 +3875,7 @@ function startsWithIgnoreCaseAt(text, i, lowerNeedle) {
   if (i + lowerNeedle.length > text.length) return false;
   for (let k = 0; k < lowerNeedle.length; k += 1) {
     const ch = text[i + k] ?? "";
-    const lowered = ch >= "A" && ch <= "Z" ? String.fromCharCode(ch.charCodeAt(0) + 32) : ch;
+    const lowered = ch >= "A" && ch <= "Z" ? String.fromCodePoint((ch.codePointAt(0) ?? 0) + 32) : ch;
     if (lowered !== lowerNeedle[k]) return false;
   }
   return true;

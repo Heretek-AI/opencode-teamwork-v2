@@ -383,6 +383,41 @@ describe("#663 P3 (B) ignored and skip-worktree WIP in a fresh member workspace 
     expect(refreshMemberWorkspace(rec.runDir, "carol", opts).dirty).toBe(true);
     expect(landMemberWorkspace(rec.runDir, "carol", opts)).toEqual({ landed: false, commitsAhead: 0 });
   });
+
+  test("S13: sparse patterns are inert when sparse checkout is disabled (deletion stays dirty); adversarial pattern stays bounded", () => {
+    const { xdg, project } = makeGitRepo("inherit-sparse-off", {
+      "seed.txt": "seed\n",
+      "sparse.txt": "sparse omitted\n",
+      ["a".repeat(48)]: "adversarial name\n",
+    });
+    const opts = { xdgDataHome: xdg };
+    const rec = createRun(project, { goal: "p3-coderabbit-sparse-off", ...opts });
+    addMember(
+      rec.runDir,
+      { name: "carol", role: "worker", parentMember: "coordinator", workspace: { mode: "inherit" } },
+      opts,
+    );
+    git(project, ["sparse-checkout", "set", "--no-cone", "/*", "!/sparse.txt", "!/" + "*a".repeat(12) + "b"]);
+    git(project, ["sparse-checkout", "disable"]);
+    git(project, ["update-index", "--skip-worktree", "sparse.txt"]);
+    rmSync(join(project, "sparse.txt"));
+    // Disabled: retained exclusion must not launder the deletion.
+    const started = Date.now();
+    expect(refreshMemberWorkspace(rec.runDir, "carol", opts).dirty).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
+    // Re-enabled: omission is clean again, and the `*a…b` pattern cannot
+    // hang the survey (bounded matcher, no regex backtracking).
+    git(project, ["sparse-checkout", "set", "--no-cone", "/*", "!/sparse.txt", "!/" + "*a".repeat(12) + "b"]);
+    git(project, ["update-index", "--skip-worktree", "a".repeat(48)]);
+    rmSync(join(project, "a".repeat(48)));
+    const started2 = Date.now();
+    const dirty = refreshMemberWorkspace(rec.runDir, "carol", opts).dirty;
+    expect(Date.now() - started2).toBeLessThan(5000);
+    // sparse.txt omission is clean (excluded); the adversarial-name
+    // deletion is dirty: `*a…b` does not match all-a's (no trailing b)
+    // and `/*` includes it. Survey completed bounded either way.
+    expect(dirty).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -1219,7 +1219,7 @@ function saveWorkflowDepthActiveIDs(
   if (active.size > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
     fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap`);
   }
-  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort() }, null, 2)}\n`;
+  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) }, null, 2)}\n`;
   if (byteLength(serialized) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
     fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap`);
   }
@@ -1233,6 +1233,31 @@ function saveWorkflowDepthActiveIDs(
  * tracked. A second process pruning at cap protects marked IDs even
  * when the session has no registry member binding (inherit workflows).
  */
+/**
+ * Project-wide lock serializing activity-marker load→modify→save across
+ * plugin processes (#669 CR): a dedicated lock file beside the marker,
+ * using the same acquire/release primitive as board locks. The marker
+ * directory is ensured first (the lock file lives inside it).
+ */
+function withWorkflowDepthActiveLock<T>(
+  projectDir: string,
+  options: StoreOptions | undefined,
+  operation: () => T,
+): T {
+  const base = storeRootPath(options);
+  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  const lockPath = `${filePath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
 export function setWorkflowSessionDepthActive(
   projectDir: string,
   sessionID: string,
@@ -1241,10 +1266,12 @@ export function setWorkflowSessionDepthActive(
 ): void {
   const filePath = workflowDepthActiveFilePath(projectDir, options);
   const validated = validateWorkflowDepthEntry(sessionID, 0, filePath, "invalid_input");
-  const current = loadWorkflowDepthActiveIDs(projectDir, options);
-  if (active) current.add(validated.sessionID);
-  else current.delete(validated.sessionID);
-  saveWorkflowDepthActiveIDs(projectDir, current, options);
+  withWorkflowDepthActiveLock(projectDir, options, () => {
+    const current = loadWorkflowDepthActiveIDs(projectDir, options);
+    if (active) current.add(validated.sessionID);
+    else current.delete(validated.sessionID);
+    saveWorkflowDepthActiveIDs(projectDir, current, options);
+  });
 }
 
 /** Persist a complete workflow session-depth map for a project (atomic, owner-only). */
@@ -5811,7 +5838,7 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
 /** C0 controls + DEL: never valid inside a persisted registry string (#412). */
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
+    const code = value.codePointAt(index) ?? 0;
     if (code < 32 || code === 127) return true;
   }
   return false;
@@ -7227,7 +7254,66 @@ function ignoredPresent(cwd: string, action: string): boolean {
  * trailing `/` matches a directory prefix, `*`/`?`/`[...]` via glob
  * translation per path segment (no `**` crossing unless written).
  */
+/**
+ * Bounded glob matcher for one path segment (never regex): classic
+ * two-pointer wildcard match with `*`/`?` backtracking to the last star
+ * only — O(n·m) worst case on segment lengths, no catastrophic
+ * backtracking regardless of pattern (`*a*a*…b` vs 48×`a` stays linear-
+ * ish). `**` is treated as consecutive stars within the segment.
+ */
+function globSegmentMatches(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let starP = -1;
+  let starT = -1;
+  while (t < text.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      p += 1;
+      t += 1;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starP = p;
+      starT = t;
+      p += 1;
+    } else if (starP !== -1) {
+      p = starP + 1;
+      starT += 1;
+      t = starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p += 1;
+  return p === pattern.length;
+}
+
+/** Segment-wise glob match of `pattern` against `subject` (both `/`-joined). `**` segments span zero+ whole segments. */
+function globPathMatches(pattern: string, subject: string): boolean {
+  const pSegs = pattern.split("/");
+  const sSegs = subject.split("/");
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === pSegs.length) return si === sSegs.length;
+    const seg = pSegs[pi] as string;
+    if (seg === "**") {
+      for (let skip = si; skip <= sSegs.length; skip += 1) {
+        if (matchFrom(pi + 1, skip)) return true;
+      }
+      return false;
+    }
+    if (si >= sSegs.length) return false;
+    if (!globSegmentMatches(seg, sSegs[si] as string)) return false;
+    return matchFrom(pi + 1, si + 1);
+  };
+  return matchFrom(0, 0);
+}
+
 function sparsePatternExcludes(cwd: string, path: string): boolean {
+  // #669 CR: retained patterns are inert when sparse checkout is
+  // disabled (`git sparse-checkout disable` keeps the file) — only an
+  // effectively-enabled sparse checkout can make an omission clean.
+  const enabled = runGit(["-C", cwd, "config", "--get", "core.sparseCheckout"]);
+  if (!gitOk(enabled)) return false;
+  const flag = gitFirstLine(enabled).trim().toLowerCase();
+  if (flag !== "true" && flag !== "1" && flag !== "yes" && flag !== "on") return false;
   const gitDirResult = runGit(["-C", cwd, "rev-parse", "--git-dir"]);
   if (!gitOk(gitDirResult)) return false;
   const gitDirRaw = gitFirstLine(gitDirResult);
@@ -7253,38 +7339,10 @@ function sparsePatternExcludes(cwd: string, path: string): boolean {
     const subjects = dirOnly
       ? path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))
       : [path];
-    const globToRegExp = (glob: string): RegExp => {
-      let source = "^";
-      for (let i = 0; i < glob.length; i += 1) {
-        const ch = glob[i] as string;
-        if (ch === "*") {
-          if (glob[i + 1] === "*") {
-            source += ".*";
-            i += 1;
-          } else {
-            source += "[^/]*";
-          }
-        } else if (ch === "?") {
-          source += "[^/]";
-        } else if (ch === "[") {
-          const close = glob.indexOf("]", i + 1);
-          if (close === -1) {
-            source += "\\[";
-          } else {
-            source += glob.slice(i, close + 1);
-            i = close;
-          }
-        } else {
-          source += ch.replace(/[.+^${}()|\\]/g, "\\$&");
-        }
-      }
-      return new RegExp(`${source}$`);
-    };
-    const regex = globToRegExp(patCore);
     const matched = subjects.some(
       (subject) =>
-        regex.test(subject) ||
-        (!anchored && regex.test(subject.split("/").pop() ?? subject)),
+        globPathMatches(patCore, subject) ||
+        (!anchored && globSegmentMatches(patCore, subject.split("/").pop() ?? subject)),
     );
     // Sparse-checkout polarity is INVERTED vs .gitignore: a plain
     // pattern INCLUDES, a `!` pattern EXCLUDES. Last match wins.
