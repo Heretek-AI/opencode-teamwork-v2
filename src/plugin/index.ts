@@ -178,6 +178,7 @@ import {
   markMemberKilled,
   memberBySession,
   mentionsFromText,
+  persistedJsonStringBytes,
   messagesFor,
   nextMonitorAlert,
   readBoard,
@@ -6438,11 +6439,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // payload cap BEFORE first-touch binding or any other side effect.
         const persistedText =
           kind === "done" && !text.startsWith("[done]") ? `[done] ${text}` : text;
-        const persistedBytes = new TextEncoder().encode(persistedText).length;
+        const persistedBytes = persistedJsonStringBytes(persistedText);
         if (persistedBytes > MAX_BOARD_TEXT_BYTES) {
           const label = kind === "done" ? "done message text" : "message text";
           throw new InputError(
-            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${persistedBytes})`,
+            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${persistedBytes})`,
           );
         }
         assertBoardPostIdentity(from, callCtx);
@@ -8163,10 +8164,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // was saved to run.json and only the board append failed, leaving a
         // partial mutation. Boundary (prefix included) is inclusive.
         const boardText = `[title] ${title}`;
-        const boardTextBytes = new TextEncoder().encode(boardText).length;
+        const boardTextBytes = persistedJsonStringBytes(boardText);
         if (boardTextBytes > MAX_BOARD_TEXT_BYTES) {
           throw new InputError(
-            `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} bytes incl. the "[title] " prefix)`,
+            `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} persisted JSON string bytes incl. the "[title] " prefix)`,
           );
         }
         // #698: preflight core's aggregate mention/channel caps of the exact
@@ -8226,10 +8227,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const presentTopic = optionalString(record, "topic") as string;
           // #696: enforce the declared topic byte cap for EVERY op when the
           // field is present, matching createChannel's UTF-8 byte rule.
-          const topicBytes = new TextEncoder().encode(presentTopic).length;
+          const topicBytes = persistedJsonStringBytes(presentTopic);
           if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
             throw new InputError(
-              `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+              `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
             );
           }
         }
@@ -8250,6 +8251,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const coordinatorClaimVetoed =
           coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
         const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
+        // #793 review: membership grants (subscribe/unsubscribe) must come
+        // from the TARGET run's binding, not a same-named member bound in
+        // another run; keep project-wide effectiveBoundMember above only for
+        // the coordinator-claim veto.
+        const targetBoundCaller = targetRunBoundMember(runDir, callCtx);
         const channelName = requireNonEmptyString(record, "name");
         if (!CHANNEL_PATTERN.test(channelName)) {
           throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
@@ -8283,18 +8289,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (targetMember === undefined) {
             throw new InputError(`swarm_channel ${op} denied: member is required`);
           }
-        } else if (boundCaller !== null) {
-          targetMember = memberOpt ?? boundCaller.name;
-          if (targetMember !== boundCaller.name) {
+        } else if (targetBoundCaller !== null) {
+          targetMember = memberOpt ?? targetBoundCaller.name;
+          if (targetMember !== targetBoundCaller.name) {
             if (coordinatorClaimVetoed) {
               throw new InputError(
-                `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
+                `swarm_channel ${op} denied: bound member ${targetBoundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
               );
             }
             throw new InputError(
-              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${boundCaller.name})`,
+              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${targetBoundCaller.name})`,
             );
           }
+        } else if (coordinatorClaimVetoed && boundCaller !== null) {
+          throw new InputError(
+            `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} as coordinator; the binding is the authority`,
+          );
         } else {
           throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
         }
@@ -9620,7 +9630,7 @@ function verifierReadArithmeticExpansion(
       continue;
     }
     if (ch === "'") {
-      index = verifierReadSingleQuotedFrame(command, index);
+      index += 1;
       continue;
     }
     if (ch === '"') {
@@ -11684,10 +11694,10 @@ function assertBoardPostMentionAndChannelCaps(
  * channel caps) before any member/workspace/session/binding side effect.
  */
 function assertSwarmBriefBoardPostCaps(memberName: string, briefPostText: string): void {
-  const briefPostBytes = new TextEncoder().encode(briefPostText).length;
+  const briefPostBytes = persistedJsonStringBytes(briefPostText);
   if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
     throw new InputError(
-      `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
+      `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} persisted JSON string bytes incl. the @name prefix)`,
     );
   }
   assertBoardPostMentionAndChannelCaps(briefPostText, {

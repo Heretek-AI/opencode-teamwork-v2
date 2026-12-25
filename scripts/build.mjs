@@ -36,7 +36,7 @@
  * `build: ...` on stderr and exit 1.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,6 +88,12 @@ const BARE_BUILTIN_SPECIFIERS = new Set(
 const REGEX_ALLOWED_WORDS = new Set([
   "return", "throw", "typeof", "case", "delete", "void", "in", "of",
   "instanceof", "yield", "await", "else", "do", "new", "default",
+]);
+
+/** Keywords whose following `{` starts an object literal expression. */
+const OBJECT_EXPR_KEYWORDS = new Set([
+  "return", "throw", "case", "delete", "void", "typeof", "yield", "await",
+  "in", "of", "instanceof", "new",
 ]);
 
 /** Control-flow keywords whose `(...)` condition ends statement position. */
@@ -342,8 +348,12 @@ function collectSpecifierLiterals(text) {
   let lastToken = "none";
   let lastKeyword = "";
   let inModuleClause = false;
-  /** @type {boolean[]} */
+  /** @type {Array<string | null>} */
   const parenContext = [];
+  /** @type {boolean[]} */
+  const braceContext = [];
+  let lastClosedControl = false;
+  let lastWasArrow = false;
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -387,6 +397,10 @@ function collectSpecifierLiterals(text) {
       if (i < n) i += 2;
       continue;
     }
+    const afterControlParen = lastClosedControl;
+    lastClosedControl = false;
+    const afterArrow = lastWasArrow;
+    lastWasArrow = false;
     if (ch === "/" && isRegexAllowed(lastToken, lastKeyword)) {
       const end = scanRegexLiteral(text, i);
       if (end !== -1) {
@@ -421,6 +435,9 @@ function collectSpecifierLiterals(text) {
       const word = text.slice(start, i);
       /** @type {boolean} */
       const afterDot = lastToken === "dot";
+      const inForHeader =
+        parenContext.length > 0 &&
+        parenContext[parenContext.length - 1] === "for";
       if (word === "require" && !afterDot) {
         let k = skipTrivia(text, i);
         if (text[k] === "?" && text[k + 1] === ".") k = skipTrivia(text, k + 2);
@@ -431,6 +448,7 @@ function collectSpecifierLiterals(text) {
             const after = skipTrivia(text, lit.end);
             if (text[after] === "," || text[after] === ")") {
               specifiers.push(lit);
+              parenContext.push(null);
               i = lit.end;
               lastToken = "value";
               lastKeyword = "";
@@ -459,6 +477,7 @@ function collectSpecifierLiterals(text) {
             const after = skipTrivia(text, lit.end);
             if (text[after] === ")" || text[after] === ",") {
               specifiers.push(lit);
+              parenContext.push(null);
               i = lit.end;
               lastToken = "value";
               lastKeyword = "";
@@ -512,7 +531,14 @@ function collectSpecifierLiterals(text) {
         // condition `)` restores statement position after it.
         continue;
       }
-      lastToken = REGEX_ALLOWED_WORDS.has(word) && !afterDot ? "keyword" : "value";
+      // `of` is a regex-allowed keyword only inside a for...of header; in
+      // expressions (`of / require("fs") / 2`) it is an identifier operand.
+      /** @type {boolean} */
+      const regexKeyword =
+        (word !== "of" || inForHeader) &&
+        REGEX_ALLOWED_WORDS.has(word) &&
+        !afterDot;
+      lastToken = regexKeyword ? "keyword" : "value";
       lastKeyword = afterDot ? "" : word;
       continue;
     }
@@ -565,7 +591,7 @@ function collectSpecifierLiterals(text) {
       const control =
         (lastToken === "keyword" || lastToken === "value") &&
         CONTROL_FLOW_PAREN_WORDS.has(lastKeyword);
-      parenContext.push(control);
+      parenContext.push(control ? lastKeyword : null);
       i += 1;
       lastToken = "punct";
       lastKeyword = "";
@@ -576,7 +602,9 @@ function collectSpecifierLiterals(text) {
       // `)` ending a control-flow condition (`if (x) /re/`) returns to
       // statement position, where `/` starts a regex; a call/group `)`
       // still ends an operand (`(a) / b` is division) (#776).
-      const control = parenContext.pop() === true;
+      const closedKeyword = parenContext.pop();
+      const control = closedKeyword !== undefined && closedKeyword !== null;
+      lastClosedControl = control;
       i += 1;
       lastToken = control ? "punct" : "value";
       lastKeyword = "";
@@ -590,10 +618,41 @@ function collectSpecifierLiterals(text) {
       if (inModuleClause) inModuleClause = false;
       continue;
     }
-    if (ch === "}" || ch === "{") {
+    if (ch === "{") {
+      // Object-literal braces end an expression operand (following `/` is
+      // division); statement blocks end at statement position (following
+      // `/` starts a regex) (#776).
+      const objectBrace =
+        !afterControlParen &&
+        !afterArrow &&
+        (lastToken === "punct" ||
+          (lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(lastKeyword)));
+      braceContext.push(objectBrace);
       i += 1;
       lastToken = "punct";
       lastKeyword = "";
+      continue;
+    }
+    if (ch === "}") {
+      const objectBrace = braceContext.pop() === true;
+      i += 1;
+      lastToken = objectBrace ? "value" : "punct";
+      lastKeyword = "";
+      continue;
+    }
+    if (ch === ";") {
+      i += 1;
+      lastToken = "none";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "=" && text[i + 1] === ">") {
+      i += 2;
+      lastToken = "punct";
+      lastKeyword = "";
+      lastWasArrow = true;
+      if (inModuleClause) inModuleClause = false;
       continue;
     }
     if (ch === "*" || ch === ",") {
@@ -712,9 +771,30 @@ function main() {
   console.error("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");
 }
 
-const isDirectScriptRun =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+/**
+ * Compare canonical real paths so invoking build.mjs through a symlink still
+ * triggers the direct-run build, while ordinary imports stay side-effect-free.
+ * @param {string | undefined} entryPath
+ * @param {string} moduleUrl
+ * @returns {boolean}
+ */
+export function isDirectRunPath(entryPath, moduleUrl) {
+  if (entryPath === undefined) return false;
+  /**
+   * @param {string} filePath
+   * @returns {string}
+   */
+  const canonical = (filePath) => {
+    try {
+      return realpathSync(filePath);
+    } catch {
+      return resolve(filePath);
+    }
+  };
+  return canonical(entryPath) === canonical(fileURLToPath(moduleUrl));
+}
+
+const isDirectScriptRun = isDirectRunPath(process.argv[1], import.meta.url);
 if (isDirectScriptRun) {
   try {
     main();

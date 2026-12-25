@@ -736,6 +736,10 @@ describe("#456/#588 canonical prompt contract budget", () => {
         expect(text).toContain(
           "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions;",
         );
+        expect(
+          text,
+          "monitor.md must state the all-channel roster coordinator/narrator/monitor and verifier exclusion (#790)",
+        ).toContain("all-channel: coordinator/narrator/monitor; `verifier` excluded;");
         expect(text).toContain("`\"*\"` all");
         expect(text).toMatch(/sees all channels/i);
       } else {

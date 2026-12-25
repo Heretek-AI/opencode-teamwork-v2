@@ -18,8 +18,9 @@ All notable changes documented here (Keep a Changelog, Semver).
   gates; trace-harness redaction/timeout/model-lock/symlink/quiescence/
   count fixes; lint focused/skip/noop-catch guards, build scanner and
   packaging-gate hardening; agent prompt/README/frontmatter sync plus
-  release labels/CODEOWNERS. See `docs/NOTES.md` cycle/seam entries and
-  Phase-5 sabotage proofs.
+  release labels/CODEOWNERS. See
+  [\`docs/NOTES.md\`](https://github.com/Heretek-AI/opencode-teamwork-v2/blob/main/docs/NOTES.md)
+  cycle/seam entries and Phase-5 sabotage proofs.
 
 ## [1.1.0] - 2026-12-24 — Tier 3 completion + 2026-12-23 audit remediation
 

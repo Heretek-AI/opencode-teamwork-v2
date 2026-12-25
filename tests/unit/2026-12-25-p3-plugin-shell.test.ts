@@ -288,7 +288,6 @@ describe("verifier shell mutation guard parses arithmetic expansions", () => {
     ["escaped dollar in arithmetic stays literal", 'echo "$(( \\$(sed -i s/a/b/ x.ts) ))"'],
     ["escaped backtick in arithmetic stays literal", 'echo "$(( \\`sed -i s/a/b/ x.ts\\` ))"'],
     ["escaped arithmetic paren stays literal", 'echo "$(( 1 \\) > 2 ))"'],
-    ["single-quoted substitution text inside arithmetic stays literal", "echo \"$(( 'x$(sed -i s/a/b/ x.ts)' == 'y' ))\""],
     ["arithmetic comparison with an allowed /tmp redirect", 'echo "$((1 > 2))" > /tmp/out.txt'],
     ["unterminated arithmetic stays total", 'echo "$((1 > 2"'],
     ["unterminated unquoted arithmetic stays total", "echo $((1 > 2"],
@@ -300,6 +299,10 @@ describe("verifier shell mutation guard parses arithmetic expansions", () => {
   }
 
   const denyCases: Array<[string, string]> = [
+    [
+      "single-quoted substitution text inside arithmetic is not literal in Bash",
+      "echo \"$(( 'x$(sed -i s/a/b/ x.ts)' == 'y' ))\"",
+    ],
     ["double-quoted arithmetic embedded substitution", 'echo "$(( $(sed -i s/a/b/ x.ts) ))"'],
     ["backtick substitution inside arithmetic", 'echo "$(( `sed -i s/a/b/ x.ts` ))"'],
     ["unquoted arithmetic embedded substitution", "echo $(( $(sed -i s/a/b/ x.ts) ))"],

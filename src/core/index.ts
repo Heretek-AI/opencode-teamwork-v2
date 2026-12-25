@@ -4754,7 +4754,7 @@ function readBoardSnapshot(boardPath: string, noFollow: number): BoardAppendSnap
         mtimeMs: after.mtimeMs,
         ctimeMs: after.ctimeMs,
       };
-      content = decodeBoardTextOrFail(buffer, boardPath);
+      content = decodeBoardSnapshotText(buffer, boardPath);
     } catch (error) {
       if (error instanceof RunError) throw error;
       fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
@@ -6439,6 +6439,46 @@ export function addMember(
     if (validated.quotaRemaining !== undefined) record.quotaRemaining = validated.quotaRemaining;
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
+  }, options);
+}
+
+function stableValueKey(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
+  if (Array.isArray(value)) return `[${value.map(stableValueKey).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableValueKey(record[key])}`)
+    .join(",")}}`;
+}
+
+/**
+ * Roll back one just-added member registration under the registry lock
+ * (#726 CLI `add --brief` atomic rollback): remove only when the stored
+ * record still matches `expected` exactly. Unrelated concurrent registry
+ * changes are preserved; a concurrently bound/modified record fails closed
+ * (`invalid_member`) instead of overwriting another writer's accepted state.
+ * Returns true when removed, false when already absent.
+ */
+export function removeAddedMember(
+  runDir: string,
+  expected: MemberRecord,
+  options?: MembersOptions,
+): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  const expectedKey = stableValueKey(expected);
+  return mutateMembers(dir, (registry) => {
+    const index = registry.members.findIndex((member) => member.name === expected.name);
+    if (index < 0) return { value: false, changed: false };
+    const current = registry.members[index] as MemberRecord;
+    if (stableValueKey(current) !== expectedKey) {
+      return failInvalidMember(
+        `cannot roll back member ${expected.name}: registry record changed after add`,
+      );
+    }
+    registry.members.splice(index, 1);
+    return { value: true, changed: true };
   }, options);
 }
 
@@ -8475,6 +8515,9 @@ function parseGlobClass(
 
 function tokenizeGlobSegment(pattern: string): GlobToken[] {
   const tokens: GlobToken[] = [];
+  // Once past the last `]` no later `[` can begin a closed class; avoid
+  // rescanning the remaining suffix for every unclosed `[` (quadratic DoS).
+  const lastClosingBracket = pattern.lastIndexOf("]");
   let index = 0;
   while (index < pattern.length) {
     const ch = pattern[index] as string;
@@ -8486,7 +8529,8 @@ function tokenizeGlobSegment(pattern: string): GlobToken[] {
       tokens.push({ kind: "any" });
       index += 1;
     } else if (ch === "[") {
-      const parsed = parseGlobClass(pattern, index);
+      const parsed =
+        index >= lastClosingBracket ? null : parseGlobClass(pattern, index);
       if (parsed === null) {
         tokens.push({ kind: "literal", value: pattern.charCodeAt(index) });
         index += 1;
@@ -8622,8 +8666,8 @@ function filterSafetyConfigArgs(
     const scope = tokens[index] as string;
     const record = tokens[index + 1] as string;
     const newline = record.indexOf("\n");
-    if (newline <= 0) return { ok: false, result: invalidGitConfigSurvey() };
-    const key = record.slice(0, newline);
+    const key = newline === -1 ? record : record.slice(0, newline);
+    if (key === "") return { ok: false, result: invalidGitConfigSurvey() };
     if (!key.startsWith("filter.")) continue;
     const lastDot = key.lastIndexOf(".");
     if (lastDot <= "filter.".length) continue;
@@ -8632,7 +8676,12 @@ function filterSafetyConfigArgs(
     if (!GIT_FILTER_CONFIG_VARS.has(variable)) continue;
     if (scope === "system") {
       const values = trustedSystem.get(filterName) ?? new Map<string, string>();
-      values.set(variable, record.slice(newline + 1));
+      // Git's valueless config records are implicit boolean true for
+      // boolean keys (`required`) and empty strings otherwise; absent
+      // separator is valid (`[fetch]\nprune`), never an EINVAL survey error.
+      const value =
+        newline === -1 ? (variable === "required" ? "true" : "") : record.slice(newline + 1);
+      values.set(variable, value);
       trustedSystem.set(filterName, values);
     } else {
       const variables = untrustedKeys.get(filterName) ?? new Set<string>();
@@ -10316,13 +10365,42 @@ function decodeBoardTextOrFail(bytes: Uint8Array, boardPath: string): string {
 }
 
 /**
+ * Snapshot decode for whole-board prevalidation (#748): newline-terminated
+ * lines decode strictly (invalid fails closed); an invalid unterminated final
+ * line (torn UTF-8 suffix) is replaced with a parse-failing placeholder so it
+ * reaches scanBoardContent's torn-tail handling (`reusable=false` after valid
+ * posts, fail-closed garbage-only), preserving readBoardTail's truncate-heal.
+ */
+function decodeBoardSnapshotText(bytes: Uint8Array, boardPath: string): string {
+  const parts: string[] = [];
+  let start = 0;
+  let lineNumber = 1;
+  for (;;) {
+    const nl = bytes.indexOf(0x0a, start);
+    if (nl === -1) break;
+    const decoded = decodeUtf8Strict(bytes.subarray(start, nl));
+    if (decoded === null) {
+      fail("invalid_board_message", `invalid UTF-8 on board line ${lineNumber} of ${boardPath}`);
+    }
+    parts.push(decoded, "\n");
+    start = nl + 1;
+    lineNumber += 1;
+  }
+  if (start < bytes.length) {
+    const decoded = decodeUtf8Strict(bytes.subarray(start));
+    parts.push(decoded ?? "\u0000");
+  }
+  return parts.join("");
+}
+
+/**
  * Persisted JSON-string payload ceiling measure (#752): UTF-8 bytes of the
  * JSON.stringify-escaped string CONTENT (without the surrounding quotes),
  * via the hoisted exact {@link jsonStringByteLength}. Escaping expansion
  * (`\u00XX`, quotes/backslashes, lone surrogates) counts toward persisted
  * caps, so an accepted string's serialized form stays within the cap.
  */
-function persistedJsonStringBytes(content: string): number {
+export function persistedJsonStringBytes(content: string): number {
   return jsonStringByteLength(content) - 2;
 }
 

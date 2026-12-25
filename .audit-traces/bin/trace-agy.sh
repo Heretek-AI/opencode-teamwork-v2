@@ -255,9 +255,9 @@ patterns = [
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
     (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -271,7 +271,7 @@ patterns = [
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
     (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
@@ -526,9 +526,9 @@ _argv_patterns = [
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -542,7 +542,7 @@ _argv_patterns = [
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
     (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
@@ -777,9 +777,9 @@ _redact_patterns = [
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
     (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
@@ -793,7 +793,7 @@ _redact_patterns = [
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
     (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):

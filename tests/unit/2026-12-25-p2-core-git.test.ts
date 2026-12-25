@@ -137,13 +137,28 @@ function makeFilterRepo(label: string): FilterRepoFixture {
   const cleanMarker = join(root, "clean-marker");
   const smudgeMarker = join(root, "smudge-marker");
   initRepo(project);
-  git(project, ["config", "filter.evil.clean", `sh -c 'echo clean-ran >> ${cleanMarker}; cat'`]);
-  git(project, ["config", "filter.evil.smudge", `sh -c 'echo smudge-ran >> ${smudgeMarker}; cat'`]);
+  const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+  git(project, [
+    "config",
+    "filter.evil.clean",
+    `sh -c 'echo clean-ran >> ${shellQuote(cleanMarker)}; cat'`,
+  ]);
+  git(project, [
+    "config",
+    "filter.evil.smudge",
+    `sh -c 'echo smudge-ran >> ${shellQuote(smudgeMarker)}; cat'`,
+  ]);
   git(project, ["config", "filter.evil.required", "true"]);
   writeFileSync(join(project, ".gitattributes"), "*.txt filter=evil\n");
   writeFileSync(join(project, "seed.txt"), "seed\n");
   git(project, ["add", ".gitattributes", "seed.txt"]);
   git(project, [...GIT_ID, "commit", "-qm", "seed"]);
+  // Fixture sanity: both filter legs must really have fired in this path
+  // (even when the temp directory contains spaces) before removing markers.
+  if (!existsSync(cleanMarker)) throw new Error("fixture: filter clean marker was not created");
+  rmSync(join(project, "seed.txt"));
+  git(project, ["checkout", "--", "seed.txt"]);
+  if (!existsSync(smudgeMarker)) throw new Error("fixture: filter smudge marker was not created");
   rmSync(cleanMarker, { force: true });
   rmSync(smudgeMarker, { force: true });
   // Dirty tracked file with the filter attribute: status/snapshot ops would

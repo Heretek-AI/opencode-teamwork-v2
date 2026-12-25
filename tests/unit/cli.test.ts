@@ -2869,6 +2869,10 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
           text.includes("`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions;"),
           "monitor.md must keep the member annotates wakes / own-view contract (#399/#588)",
         ).toBe(true);
+        expect(
+          text,
+          "monitor.md must state the all-channel roster coordinator/narrator/monitor and verifier exclusion (#790)",
+        ).toContain("all-channel: coordinator/narrator/monitor; `verifier` excluded;");
         expect(text.includes("`\"*\"` all"), "monitor.md must keep the wildcard all view (#399/#588)").toBe(true);
         expect(text, "monitor.md must keep its all-channels scope statement").toMatch(/sees all channels/i);
       } else {

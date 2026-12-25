@@ -2124,7 +2124,19 @@ function collectNoopHandlerNames(masked) {
           }
         }
         const init = masked.slice(initStart, end);
-        const trimmed = trimWhitespace(init);
+        // Redundant grouping around an identifier (`const h = (noop)`) must
+        // go through the same source-binding checks as a bare identifier;
+        // otherwise a shadowed parameter alias is classified as its noop.
+        let trimmed = trimWhitespace(init);
+        while (
+          trimmed.length >= 2 &&
+          trimmed[0] === "(" &&
+          findMatching(trimmed, 0, "(", ")") === trimmed.length - 1
+        ) {
+          const inner = trimWhitespace(trimmed.slice(1, -1));
+          if (inner === "") break;
+          trimmed = inner;
+        }
         // CR #488 (alias/shadow): an alias is only as noop as its SOURCE
         // binding. If the source name has any other lexical binding in the
         // file (parameter, second declaration, ...), the identifier here
@@ -2734,6 +2746,24 @@ function parseReferenceChain(original, masked, start, depth) {
     }
     break;
   }
+  // TypeScript assertion suffixes on alias RHS (`test as typeof test`,
+  // `test satisfies T`) preserve the reference root and must be consumed
+  // before the exact-end check; otherwise aliases are missed (#774 review).
+  for (let guard = 0; guard < 8; guard += 1) {
+    const kwAt = skipWhitespace(masked, i);
+    let kwLength = 0;
+    if (startsWithWord(masked, kwAt, "as")) kwLength = 2;
+    else if (startsWithWord(masked, kwAt, "satisfies")) kwLength = 9;
+    if (kwLength === 0) break;
+    const typeStart = skipWhitespace(masked, kwAt + kwLength);
+    if (kwLength === 2 && startsWithWord(masked, typeStart, "const")) {
+      i = typeStart + "const".length;
+      continue;
+    }
+    const typeEnd = skipTypeAt(masked, typeStart);
+    if (typeEnd === -1) return undefined;
+    i = typeEnd;
+  }
   const next = skipWhitespace(masked, i);
   if (masked[next] === "(") return undefined;
   return { root, firstSeg, end: i };
@@ -3337,6 +3367,10 @@ function hasFocusedOrSkippedInMasked(original, masked) {
       from = at + word.length;
       if (isIdChar(masked[at - 1])) continue;
       if (!startsWithWord(masked, at, word)) continue;
+      // Property-name references (`worker.run()`) are not bare skipped
+      // callables (#773 review).
+      const memberOwner = prevNonWhitespaceIndex(masked, at);
+      if (memberOwner >= 0 && masked[memberOwner] === ".") continue;
       if (masked[skipWhitespace(masked, at + word.length)] === "(") return true;
       let prevAt = prevNonWhitespaceIndex(masked, at);
       for (let guard = 0; guard < 16 && prevAt >= 0 && masked[prevAt] === "("; guard += 1) {

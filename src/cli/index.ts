@@ -51,14 +51,14 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
-  fchmodSync, fstatSync, fsyncSync,
+  fstatSync,
   lstatSync,
   mkdtempSync,
   openSync,
-  readFileSync, renameSync,
+  readFileSync,
   rmSync,
   statSync,
-  writeFileSync, writeSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -76,6 +76,7 @@ import {
   isValidRunId,
   mentionsFromText,
   messagesFor,
+  persistedJsonStringBytes,
   resolveTrustedExecutable,
   wakesMember,
   storeRootPath,
@@ -907,6 +908,8 @@ export interface CoreSeam {
     },
     input: RunDirInput,
   ) => unknown;
+  /** #726: roll back a just-added member iff its stored record is unchanged. */
+  removeAddedMember?: (runDir: string, expected: unknown, input: RunDirInput) => unknown;
   writeView?: (runId: string, view: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
   writePlan?: (runId: string, plan: unknown, input: { projectDir: string; env: EnvMap }) => unknown;
   /** #448: stored-artifact validators for status (absent = undefined, corrupt throws). */
@@ -945,6 +948,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ...passThrough("setWorkflowTier"),
       ...passThrough("appendBoardMessage"),
       ...passThrough("addMember"),
+      ...passThrough("removeAddedMember"),
       ...passThrough("loadView"),
       ...passThrough("loadPlan"),
       readBoard: injected["readBoard"] as CoreSeam["readBoard"],
@@ -1064,6 +1068,14 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const addMemberT =
     typeof mod["addMember"] === "function"
       ? (mod["addMember"] as (runDir: string, member: Record<string, unknown>, options?: StoreOptions) => unknown)
+      : undefined;
+  const removeAddedMemberT =
+    typeof mod["removeAddedMember"] === "function"
+      ? (mod["removeAddedMember"] as (
+          runDir: string,
+          expected: unknown,
+          options?: StoreOptions,
+        ) => unknown)
       : undefined;
   // #448 stored-artifact validators (status corruption surface).
   const loadViewT =
@@ -1205,6 +1217,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
             },
             input: RunDirInput,
           ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOpts(input.env)),
+        }
+      : {}),
+    ...(removeAddedMemberT !== undefined
+      ? {
+          removeAddedMember: (runDir: string, expected: unknown, input: RunDirInput) =>
+            removeAddedMemberT(runDir, expected, storeOpts(input.env)),
         }
       : {}),
     ...(loadViewT !== undefined
@@ -3011,12 +3029,6 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
-interface MembersSnapshot {
-  path: string;
-  bytes: Buffer;
-  mode: number;
-}
-
 /** Close an fd while reporting (never swallowing) any close failure. */
 function closeFdReporting(fd: number): string | undefined {
   try {
@@ -3056,18 +3068,6 @@ function containedRunChildPath(runDir: string, fileName: string): string {
   return candidate;
 }
 
-/** Complete-write loop for rollback bytes (writeSync may return short counts). */
-function writeAllBytesCli(fd: number, bytes: Buffer): void {
-  let offset = 0;
-  while (offset < bytes.length) {
-    const written = writeSync(fd, bytes, offset, bytes.length - offset);
-    if (written <= 0) {
-      throw new Error(`write returned ${written} at offset ${offset}`);
-    }
-    offset += written;
-  }
-}
-
 /**
  * #726: prove board.jsonl can be opened for append BEFORE addMember mutates
  * members.json. O_NOFOLLOW|O_APPEND open (no O_CREAT; createRun owns the
@@ -3104,103 +3104,6 @@ function assertBoardAppendable(runDir: string): void {
     if (closeError !== undefined) {
       throw new Error(`cannot append to board ${boardPath}: close failed: ${closeError}`);
     }
-  }
-}
-
-/**
- * #726: byte-exact snapshot of members.json (regular file, O_NOFOLLOW read)
- * taken before add --brief registers the member so a failed brief append can
- * roll the registry back atomically.
- */
-function snapshotMembersFile(runDir: string): MembersSnapshot {
-  const path = containedRunChildPath(runDir, "members.json");
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
-    const opened = fstatSync(fd);
-    if (!opened.isFile()) {
-      throw new Error(`members.json is not a regular file: ${path}`);
-    }
-    const bytes = readFileSync(fd);
-    const mode = opened.mode & 0o777;
-    const closeError = closeFdReporting(fd);
-    fd = undefined;
-    if (closeError !== undefined) {
-      throw new Error(`close failed: ${closeError}`);
-    }
-    return { path, bytes, mode };
-  } catch (error) {
-    const detail = errorMessageOf(error);
-    if (fd !== undefined) {
-      const closeError = closeFdReporting(fd);
-      fd = undefined;
-      if (closeError !== undefined) {
-        throw new Error(
-          `cannot snapshot members.json before add: ${detail}; close failed: ${closeError}`,
-        );
-      }
-    }
-    throw new Error(`cannot snapshot members.json before add: ${detail}`);
-  }
-}
-
-let rollbackTempSequence = 0;
-
-/**
- * #726: atomically restore members.json from its pre-add snapshot via a temp
- * file in the same dir + rename (target/tmp checked and opened O_NOFOLLOW).
- * Throws on any failure so the caller can surface the rollback error instead
- * of swallowing it.
- */
-function restoreMembersFile(snapshot: MembersSnapshot): void {
-  const target = snapshot.path;
-  const parent = dirname(target);
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  rollbackTempSequence += 1;
-  const tmpPath = join(
-    parent,
-    `.members.json.rollback-${process.pid}-${Date.now()}-${rollbackTempSequence}`,
-  );
-  let fd: number | undefined;
-  try {
-    const info = lstatSync(target);
-    if (info.isSymbolicLink()) {
-      throw new Error(`refusing symlinked members.json: ${target}`);
-    }
-    if (!info.isFile()) {
-      throw new Error(`members.json is not a regular file: ${target}`);
-    }
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
-      snapshot.mode,
-    );
-    writeAllBytesCli(fd, snapshot.bytes);
-    fchmodSync(fd, snapshot.mode);
-    fsyncSync(fd);
-    const closingFd = fd;
-    fd = undefined;
-    closeSync(closingFd);
-    renameSync(tmpPath, target);
-  } catch (error) {
-    const detail = errorMessageOf(error);
-    let closeDetail: string | undefined;
-    if (fd !== undefined) {
-      closeDetail = closeFdReporting(fd);
-      fd = undefined;
-    }
-    let cleanupDetail: string | undefined;
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch (cleanupError) {
-      cleanupDetail = errorMessageOf(cleanupError);
-    }
-    const extras: string[] = [];
-    if (closeDetail !== undefined) extras.push(`close failed: ${closeDetail}`);
-    if (cleanupDetail !== undefined) extras.push(`cleanup failed: ${cleanupDetail}`);
-    const suffix = extras.length > 0 ? `; ${extras.join("; ")}` : "";
-    throw new Error(`cannot restore members.json ${target}: ${detail}${suffix}`);
   }
 }
 
@@ -3296,24 +3199,20 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   // mutation before any member or brief write.
   await core.readBoard(runId, { projectDir, env: io.env });
   const briefText = brief !== undefined ? `@${name} ${brief}` : undefined;
-  // #538: validate the exact brief board post (UTF-8 cap) and the board
-  // precondition BEFORE addMember mutates members.json, so a rejected add
-  // --brief leaves no partial member/board state and the name stays reusable.
-  // #726: also prove board.jsonl is appendable and snapshot members.json so
-  // an append failure after addMember rolls the registration back atomically.
-  let membersSnapshot: MembersSnapshot | undefined;
+  // #726: prove board.jsonl is appendable before addMember mutates it; on a
+  // later append failure, roll back only this command's registration via the
+  // core lock-guarded conditional remove (preserving concurrent writers).
   if (briefText !== undefined) {
-    const briefBytes = new TextEncoder().encode(briefText).length;
+    const briefBytes = persistedJsonStringBytes(briefText);
     if (briefBytes > MAX_BOARD_TEXT_BYTES) {
       throw new Error(
-        `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${briefBytes})`,
+        `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${briefBytes})`,
       );
     }
     assertBoardAppendable(runDir);
-    membersSnapshot = snapshotMembersFile(runDir);
   }
   const addFn = seamRequired(core.addMember, "addMember");
-  await addFn(
+  const createdMember = await addFn(
     runDir,
     {
       name,
@@ -3333,14 +3232,16 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
       if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
       briefSeq = message.seq;
     } catch (error) {
-      if (membersSnapshot !== undefined) {
-        try {
-          restoreMembersFile(membersSnapshot);
-        } catch (rollbackError) {
-          throw new Error(
-            `add --brief failed (${errorMessageOf(error)}); rollback of members.json failed: ${errorMessageOf(rollbackError)}`,
-          );
+      try {
+        const removeFn = seamRequired(core.removeAddedMember, "removeAddedMember");
+        const removed = await removeFn(runDir, createdMember, { projectDir, env: io.env });
+        if (removed !== true) {
+          throw new Error("core seam: removeAddedMember returned no removal for the added member");
         }
+      } catch (rollbackError) {
+        throw new Error(
+          `add --brief failed (${errorMessageOf(error)}); rollback of member registration failed: ${errorMessageOf(rollbackError)}`,
+        );
       }
       throw error;
     }
