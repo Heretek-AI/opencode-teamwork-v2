@@ -814,12 +814,12 @@ function scrubbedGitEnv(): Record<string, string | undefined> {
 }
 
 /**
- * Config hardening prepended to EVERY core git spawn (#528): repo-local
- * `.git/config` can otherwise point core.hooksPath/core.fsmonitor at
- * scripts executed by routine pin/survey/workspace ops. `-c` overrides
- * repo/global config for this process only. Deliberately no
- * `protocol.allow=never`: local clone/worktree flows need the `file`
- * transport (#527).
+ * Config hardening prepended to EVERY core git spawn (#528/#708):
+ * repo-local `.git/config` can point hooksPath/fsmonitor at scripts or
+ * declare filter.*.clean/smudge/process commands. `-c` overrides for
+ * this process only; no protocol.allow=never (clone/worktree need file,
+ * #527). Repo-local filter commands are neutralized per repo in
+ * filterSafetyConfigArgs (#708), keeping trusted system filters intact.
  */
 const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "-c",
@@ -838,9 +838,8 @@ function runGit(
     return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOENT" };
   }
   const env = scrubbedGitEnv();
-  // Internal-only extra env (#526 temp seed index): callers may pass the
-  // single literal GIT_INDEX_FILE with an absolute path; any other key is
-  // rejected fail-closed so this seam never widens ambient env trust.
+  // Internal-only extra env (#526): only literal GIT_INDEX_FILE
+  // (absolute) is accepted; any other key fails closed.
   if (extraEnv !== undefined) {
     for (const key of Object.keys(extraEnv)) {
       if (key !== "GIT_INDEX_FILE") {
@@ -855,20 +854,21 @@ function runGit(
       env["GIT_INDEX_FILE"] = indexFile;
     }
   }
-  // Overall operation deadline (#432): once the compound budget is
-  // spent, later calls (including best-effort cleanup legs) fail closed
-  // as ETIMEDOUT without spawning at all.
+  // Overall deadline (#432) is checked after the config survey so survey
+  // time counts against the compound budget; a spent budget fails closed
+  // as ETIMEDOUT without spawning. The survey itself runs through the
+  // same deadline via runGit's normal timeout path.
+  const safety = filterSafetyConfigArgs(args, cwd);
+  if (!safety.ok) return safety.result;
   let timeoutMs = GIT_TIMEOUT_MS;
   if (activeGitDeadlineMs !== null) {
     const remainingMs = activeGitDeadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
-    }
+    if (remainingMs <= 0) return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
     timeoutMs = Math.min(timeoutMs, remainingMs);
   }
   let result: ReturnType<typeof spawnSync>;
   try {
-    result = spawnSync(gitPath, [...GIT_SAFETY_CONFIG_ARGS, ...args], {
+    result = spawnSync(gitPath, [...safety.args, ...args], {
       cwd,
       env,
       timeout: timeoutMs,
@@ -7093,7 +7093,7 @@ function shareBranchSafeToDelete(
   // baseHead/ancestor checks so new unmerged commits preserve the branch.
   if (landed === true && landedHead !== undefined && tip.sha === landedHead.toLowerCase()) return true;
   if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip.sha === baseHead.toLowerCase()) return true;
-  const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", branch, "HEAD"]);
+  const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", `refs/heads/${branch}`, "HEAD"]);
   return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
 }
 
@@ -7232,14 +7232,14 @@ function ignoredPresent(cwd: string, action: string): boolean {
 }
 
 /**
- * Whether any skip-worktree file's worktree content differs from its
- * index blob (#663 P3, S11). Skip-worktree bits are deliberate git
- * invisibility — `git status`/`ls-files --modified` hide the change —
+ * Whether any skip-worktree or assume-unchanged file's worktree content
+ * differs from its index blob (#663 P3, S11; #709). Those bits are
+ * deliberate git invisibility — `git status`/`ls-files` hide the edit —
  * so compare content directly: `ls-files -v -s -z` tags each entry
- * (`S ` = skip-worktree) with its index sha; a missing/unreadable file
- * or a sha mismatch is changed sole-copy content. Spawn/signal/timeout
- * failures fail closed (io); a plain hash-object failure (deleted
- * file) counts as modified.
+ * with its index sha and flag (`S` = skip-worktree; lowercase =
+ * assume-unchanged: `h` assume-unchanged, `s` both). A missing/unreadable
+ * file or sha mismatch is changed sole-copy content (except skip-worktree
+ * sparse omissions below); spawn/timeout faults fail closed (io).
  */
 /**
  * Whether `path` is excluded by the repo's sparse-checkout patterns
@@ -7355,8 +7355,11 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
   const result = runGit(["-C", cwd, "ls-files", "-v", "-s", "-z"]);
   if (!gitOk(result)) return failGitIo(action, result);
   for (const entry of result.stdout.split("\0")) {
-    if (!entry.startsWith("S ")) continue;
-    // Entry shape: `S <mode> <index-sha> <stage>\t<path>` (-z: unquoted).
+    if (entry === "") continue;
+    const tag = entry[0] as string;
+    const skipWorktree = tag === "S" || tag === "s";
+    if (!skipWorktree && !(tag >= "a" && tag <= "z")) continue;
+    // Entry shape: `<tag> <mode> <index-sha> <stage>\t<path>` (-z: unquoted).
     const tab = entry.indexOf("\t");
     if (tab < 0) return true;
     const indexSha = entry.slice(2, tab).split(" ")[1]?.toLowerCase() ?? "";
@@ -7366,20 +7369,17 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
     if (!gitOk(hash)) {
       // A sparse-checkout omission is also skip-worktree but deliberately
-      // absent from the worktree (`ls-files --sparse` still lists it, as
-      // it does for a deleted skip-worktree file — probe output alone
-      // cannot distinguish them). The sparse-checkout pattern file is
-      // the authority: a path excluded by the last matching pattern was
-      // intentionally omitted (clean); a path the patterns include that
-      // is missing was deleted (modified). Non-sparse repos have no
-      // exclusion, so every hash failure there stays modified.
+      // absent from the worktree; the sparse pattern file is the authority
+      // for missing entries (excluded -> clean; included/missing -> deleted).
+      // Assume-unchanged-only (`h`) entries have no sparse omission excuse.
+      // Non-sparse repos have no exclusion, so hash failures stay modified.
       let present = true;
       try {
         lstatSync(join(cwd, path));
       } catch {
         present = false;
       }
-      if (!present && sparsePatternExcludes(cwd, path)) continue;
+      if (!present && skipWorktree && sparsePatternExcludes(cwd, path)) continue;
       return true;
     }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
@@ -8047,7 +8047,7 @@ function refreshMemberWorkspaceInner(
           "rev-list",
           "--count",
           `${baseHead}..HEAD`,
-          `${baseHead}..${derivedBranch}`,
+          `${baseHead}..refs/heads/${derivedBranch}`,
         ]);
         if (!gitOk(unionResult)) {
           return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
@@ -8343,6 +8343,78 @@ function removeMemberWorkspaceInner(
     }
   }
   replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
+}
+
+let filterSurveyDepth = 0;
+const GIT_FILTER_CONFIG_VARS: ReadonlySet<string> = new Set(["clean", "smudge", "process", "required"]);
+function invalidGitConfigSurvey(): GitRunResult {
+  return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
+}
+/**
+ * Build the `-c` safety prefix for one core git spawn (#528/#708): survey
+ * config scopes through runGit (never runs filters), then override each
+ * non-system filter key with the trusted system value or a neutral one.
+ */
+function filterSafetyConfigArgs(
+  args: readonly string[],
+  cwd: string | undefined,
+): { ok: true; args: readonly string[] } | { ok: false; result: GitRunResult } {
+  if (filterSurveyDepth > 0) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+  const dirArgs: string[] = [];
+  for (let index = 0; index + 1 < args.length && args[index] === "-C"; index += 2) {
+    dirArgs.push(args[index] as string, args[index + 1] as string);
+  }
+  if (dirArgs.length === 0 && cwd === undefined) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+  let probe: GitRunResult;
+  filterSurveyDepth += 1;
+  try {
+    probe = runGit([...dirArgs, "config", "--list", "--show-scope", "-z"], cwd);
+  } finally {
+    filterSurveyDepth -= 1;
+  }
+  if (probe.spawnErrorCode !== undefined || probe.signal !== null || probe.status !== 0) {
+    return { ok: false, result: probe };
+  }
+  // -z shape: <scope>\0<key>\n<value>\0 repeated; reject surprises fail-closed.
+  const tokens = probe.stdout.split("\0");
+  if (tokens.at(-1) !== "" || (tokens.length - 1) % 2 !== 0) {
+    return { ok: false, result: invalidGitConfigSurvey() };
+  }
+  const trustedSystem = new Map<string, Map<string, string>>();
+  const untrustedKeys = new Map<string, Set<string>>();
+  for (let index = 0; index + 1 < tokens.length; index += 2) {
+    const scope = tokens[index] as string;
+    const record = tokens[index + 1] as string;
+    const newline = record.indexOf("\n");
+    if (newline <= 0) return { ok: false, result: invalidGitConfigSurvey() };
+    const key = record.slice(0, newline);
+    if (!key.startsWith("filter.")) continue;
+    const lastDot = key.lastIndexOf(".");
+    if (lastDot <= "filter.".length) continue;
+    const filterName = key.slice("filter.".length, lastDot);
+    const variable = key.slice(lastDot + 1).toLowerCase();
+    if (!GIT_FILTER_CONFIG_VARS.has(variable)) continue;
+    if (scope === "system") {
+      const values = trustedSystem.get(filterName) ?? new Map<string, string>();
+      values.set(variable, record.slice(newline + 1));
+      trustedSystem.set(filterName, values);
+    } else {
+      const variables = untrustedKeys.get(filterName) ?? new Set<string>();
+      variables.add(variable);
+      untrustedKeys.set(filterName, variables);
+    }
+  }
+  const safetyArgs: string[] = [...GIT_SAFETY_CONFIG_ARGS];
+  for (const [filterName, variables] of untrustedKeys) {
+    const trusted = trustedSystem.get(filterName);
+    for (const variable of variables) {
+      const trustedValue = trusted?.get(variable);
+      const replacement =
+        trustedValue !== undefined ? trustedValue : variable === "required" ? "false" : "";
+      safetyArgs.push("-c", `filter.${filterName}.${variable}=${replacement}`);
+    }
+  }
+  return { ok: true, args: safetyArgs };
 }
 
 // ---------------------------------------------------------------------------
