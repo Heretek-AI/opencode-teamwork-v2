@@ -523,8 +523,8 @@ function optionalString(input: Record<string, unknown>, field: string): string |
 
 function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): number {
   const value = input[field];
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw new InputError(`${field} must be a non-negative integer`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new InputError(`${field} must be a non-negative safe integer: ${boundedEcho(value)}`);
   }
   return value;
 }
@@ -3028,6 +3028,7 @@ async function discardWorkflowSession(
     clearDepthActiveMarker(hostCtx, record.runtime?.setupLocationDir, sessionID);
   }
   if (record === undefined && runDir !== undefined) {
+    clearDepthActiveMarker(hostCtx, resolveCwd(hostCtx), sessionID); // #718: direct confirmed removal releases its active marker
     try {
       clearPendingSessionRemoval(runDir, sessionID);
     } catch (error) {
@@ -5711,7 +5712,7 @@ function memberSchema(description: string): ToolInputSchema {
 }
 
 function sinceSeqSchema(description: string): ToolInputSchema {
-  return { type: "integer", minimum: 0, description };
+  return { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description };
 }
 
 function viewEnumFields(): Record<string, ToolInputSchema> {
@@ -5926,8 +5927,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
         assertNotBoundMemberSession("ping", callCtx, resolveCwd(ctx));
         const message = optionalString(record, "message");
-        if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
-          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
+        if (message !== undefined && unicodeCodePointLength(message) > MAX_PING_MESSAGE_CHARS) {
+          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${unicodeCodePointLength(message)})`);
         }
         return textResult(message ? `pong:${message}` : "pong");
       }),
@@ -5989,7 +5990,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       type: "object",
       properties: {
         runId: runIdSchema(),
-        from: { type: "string", minLength: 1, maxLength: 64, description: "Author member name." },
+        from: { type: "string", pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 24, description: "Author member name." },
         text: {
           type: "string",
           minLength: 1,
@@ -6015,7 +6016,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel"]);
         const runId = requireRunId(record);
-        const from = requireNonEmptyString(record, "from");
+        const from = requireValidMemberName(requireNonEmptyString(record, "from"), "from");
         const text = requireNonEmptyString(record, "text");
         const kind = optionalString(record, "kind");
         const homeChannel = optionalHomeChannel(record);
@@ -6038,17 +6039,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
         assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
+        // #588: absent channel defaults to the author member's first/home
+        // channel (member.channels[0]); coordinator/system or members with
+        // no channels land in "main". Explicit channel wins unchanged.
+        const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
         // bind/verify against this execute session BEFORE the append —
         // a different live session or a killed member is a hard ERROR
         // here and nothing is appended. Unregistered authors (incl. the
         // reserved coordinator name) keep legacy behavior.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
-        // #588: absent channel defaults to the author member's first/home
-        // channel (member.channels[0]); coordinator/system or members with
-        // no channels land in "main". Explicit channel wins unchanged.
-        const authorEntry = registryMemberEntry(runDir, from);
-        const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding run before either append). Both message and
@@ -6559,7 +6559,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         const brief = requireNonEmptyString(record, "brief");
         const roleOpt = optionalString(record, "role");
-        if (roleOpt !== undefined && !ROLE_NAME_PATTERN.test(roleOpt)) {
+        if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
           throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
         }
         const modelRef = optionalModelRef(record);
@@ -7371,7 +7371,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES,
-          description: "Prompt text delivered to the bound session.",
+          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
         },
       },
       required: ["runId", "name", "text"],
@@ -7386,8 +7386,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const name = requireNonEmptyString(record, "name");
         requireValidMemberName(name, "name");
         const text = requireNonEmptyString(record, "text");
-        if (new TextEncoder().encode(text).length > MAX_BOARD_TEXT_BYTES) {
-          throw new InputError(`text exceeds the ${MAX_BOARD_TEXT_BYTES}-byte cap`);
+        // #715: keep the exact UTF-8 byte cap, reported with accurate bytes
+        // semantics matching the schema description.
+        const textBytes = new TextEncoder().encode(text).length;
+        if (textBytes > MAX_BOARD_TEXT_BYTES) {
+          throw new InputError(
+            `text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
+          );
         }
         const runDir = runDirFor(ctx, runId);
         const target = getMember(runDir, name);
@@ -7747,6 +7752,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} bytes incl. the "[title] " prefix)`,
           );
         }
+        // #698: preflight core's aggregate mention/channel caps of the exact
+        // persisted `[title] <title>` post BEFORE setRunTitle so a rejected
+        // title never leaves a partial run.json mutation with no board post.
+        assertBoardPostMentionAndChannelCaps(boardText);
         // #334: persist first (fails closed on a corrupt run) so the title
         // is queryable state; the [title] post remains for board readers.
         setRunTitle(runDir, title);
@@ -7797,7 +7806,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
         }
         if (record["topic"] !== undefined) {
-          optionalString(record, "topic");
+          const presentTopic = optionalString(record, "topic") as string;
+          // #696: enforce the declared topic byte cap for EVERY op when the
+          // field is present, matching createChannel's UTF-8 byte rule.
+          const topicBytes = new TextEncoder().encode(presentTopic).length;
+          if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+            throw new InputError(
+              `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+            );
+          }
         }
         if (record["member"] !== undefined) {
           const presentMember = optionalString(record, "member") as string;
@@ -8125,9 +8142,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #402: description is capped like every other echoed/stored
         // payload (args already share the 256KiB script ceiling, #408).
         const workflowDescription = requireNonEmptyString(recordIn, "description");
-        if (workflowDescription.length > MAX_WORKFLOW_DESCRIPTION_CHARS) {
+        const workflowDescriptionChars = unicodeCodePointLength(workflowDescription);
+        if (workflowDescriptionChars > MAX_WORKFLOW_DESCRIPTION_CHARS) {
           throw new InputError(
-            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescription.length})`,
+            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescriptionChars})`,
           );
         }
         // #424: deprecated allowCode is validated BEFORE any script read
@@ -9177,6 +9195,72 @@ function assertViewWriteBindingVeto(
   );
 }
 
+/** #715: Unicode code point count (matches JSON Schema maxLength "characters"). */
+function unicodeCodePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * #690: board_post preflight of the FULL persisted post before first-touch
+ * binding or any other side effect — resolve the author's home channel (or
+ * explicit channel), enforce #634 existence/archived checks, and enforce
+ * core's aggregate mention/channel caps (#623). Reads only; no writes.
+ */
+function preflightBoardPost(
+  runDir: string,
+  from: string,
+  homeChannel: string | undefined,
+  persistedText: string,
+  isDone: boolean,
+): { authorEntry: ReturnType<typeof registryMemberEntry>; resolvedHomeChannel: string } {
+  const authorEntry = registryMemberEntry(runDir, from);
+  const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
+  if (resolvedHomeChannel !== "main") {
+    const channelRecord = authorEntry.channels.find((entry) => entry.name === resolvedHomeChannel);
+    if (channelRecord === undefined) {
+      throw new InputError(`unknown channel: ${resolvedHomeChannel}`);
+    }
+    if (channelRecord.archived) {
+      throw new InputError(`channel is archived: ${resolvedHomeChannel}`);
+    }
+  }
+  assertBoardPostMentionAndChannelCaps(
+    persistedText,
+    isDone ? { explicitMentions: ["coordinator"] } : {},
+  );
+  return { authorEntry, resolvedHomeChannel };
+}
+
+/**
+ * #690/#698: preflight the aggregate mention/channel caps core enforces on
+ * append (#623) against the exact persisted post text before any side effect.
+ * `explicitMentions` accounts for structured entries like core doneMessage's
+ * `["coordinator"]` (unioned with the text mentions).
+ */
+function assertBoardPostMentionAndChannelCaps(
+  text: string,
+  options: { explicitMentions?: readonly string[]; prefix?: string } = {},
+): void {
+  const prefix = options.prefix ?? "";
+  const mentionKeys = new Set<string>();
+  for (const mention of options.explicitMentions ?? []) {
+    const normalized = mention.trim().replace(/^@+/, "").toLowerCase();
+    if (normalized !== "") mentionKeys.add(normalized);
+  }
+  for (const mention of mentionsFromText(text)) mentionKeys.add(mention);
+  if (mentionKeys.size > MAX_BOARD_MENTIONS) {
+    throw new InputError(
+      `${prefix}mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+    );
+  }
+  const channelCount = channelsFromText(text).length;
+  if (channelCount > MAX_BOARD_CHANNELS) {
+    throw new InputError(
+      `${prefix}message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries`,
+    );
+  }
+}
+
 /**
  * #689: swarm_add preflights the exact board post `@name brief` against the
  * same caps core enforces on append (UTF-8 byte cap, distinct mention and
@@ -9189,18 +9273,9 @@ function assertSwarmBriefBoardPostCaps(memberName: string, briefPostText: string
       `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
     );
   }
-  const briefPostMentions = mentionsFromText(briefPostText).length;
-  if (briefPostMentions > MAX_BOARD_MENTIONS) {
-    throw new InputError(
-      `brief for member ${memberName} as a board post: mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries (got ${briefPostMentions})`,
-    );
-  }
-  const briefPostChannels = channelsFromText(briefPostText).length;
-  if (briefPostChannels > MAX_BOARD_CHANNELS) {
-    throw new InputError(
-      `brief for member ${memberName} as a board post: message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries (got ${briefPostChannels})`,
-    );
-  }
+  assertBoardPostMentionAndChannelCaps(briefPostText, {
+    prefix: `brief for member ${memberName} as a board post: `,
+  });
 }
 
 interface ResolvedSwarmAddPlan {
@@ -9375,9 +9450,16 @@ const plugin = {
     const cumulativeRegistered = new Set<string>();
     let transformAccepted = false;
     let transformFired = false;
+    // #782: a thenable transform registration that rejects is a settled
+    // degraded registration, not an unfired callback — suppress the
+    // watchdog/cleanup never-fired signals for it.
+    let transformRejected = false;
     let neverFiredWarned = false;
     let neverFiredNoted = false;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    let cleanupCalled = false;
+    let retainedRegistrationDispose: (() => unknown) | undefined;
+    let registrationDisposeInvoked = false;
     const clearWatchdog = (): void => {
       if (watchdogTimer !== undefined) {
         clearTimeout(watchdogTimer);
@@ -9406,12 +9488,36 @@ const plugin = {
         loudSignal(hostCtx, "info", `[teamwork] registered ${count} tools`);
       }
     };
+    const reportRegistrationDisposeFailure = (error: unknown): void => {
+      const message = `tool registration dispose failed: ${errorMessage(error)}`;
+      notes.push(message);
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: ${message}`);
+    };
+    const invokeRegistrationDisposeOnce = (): void => {
+      if (registrationDisposeInvoked || retainedRegistrationDispose === undefined) return;
+      registrationDisposeInvoked = true;
+      const dispose = retainedRegistrationDispose;
+      try {
+        const result = dispose();
+        if (
+          result !== null &&
+          (typeof result === "object" || typeof result === "function") &&
+          typeof safeGet(result, "then") === "function"
+        ) {
+          void Promise.resolve(result).catch((error: unknown) => {
+            reportRegistrationDisposeFailure(error);
+          });
+        }
+      } catch (error) {
+        reportRegistrationDisposeFailure(error);
+      }
+    };
     try {
       const toolObj = safeGet(hostCtx, "tool");
       const transform = safeGet(toolObj, "transform");
       if (typeof transform === "function") {
         try {
-          (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
+          const transformResult = (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
             toolObj,
             (editor: ToolEditor) => {
               transformFired = true;
@@ -9501,7 +9607,7 @@ const plugin = {
             const watchdogMs = transformWatchdogMs();
             watchdogTimer = setTimeout(() => {
               watchdogTimer = undefined;
-              if (transformFired || neverFiredWarned) return;
+              if (transformFired || transformRejected || neverFiredWarned) return;
               neverFiredWarned = true;
               loudSignal(
                 hostCtx,
@@ -9515,6 +9621,32 @@ const plugin = {
             if (typeof timerObj?.unref === "function") {
               (timerObj.unref as () => unknown).call(timerObj);
             }
+          }
+          // #782: the v2.6.7 transform registrar returns Promise<Registration>;
+          // handle it so an async rejection never becomes an unhandled
+          // rejection, degrades loudly, and a resolved dispose is retained.
+          if (typeof safeGet(transformResult, "then") === "function") {
+            Promise.resolve(transformResult).then(
+              (registration: unknown) => {
+                const dispose = safeGet(registration, "dispose");
+                if (typeof dispose === "function") {
+                  retainedRegistrationDispose = () => (dispose as () => unknown).call(registration);
+                }
+                if (cleanupCalled) invokeRegistrationDisposeOnce();
+              },
+              (error: unknown) => {
+                transformRejected = true;
+                toolSignalEmitted = true;
+                clearWatchdog();
+                const message = `tool.transform failed: ${errorMessage(error)}`;
+                recordToolsFailure(message);
+                loudSignal(
+                  hostCtx,
+                  "warn",
+                  `[teamwork] WARN: tool registration degraded: ${message} (registered ${cumulativeRegistered.size} tools)`,
+                );
+              },
+            );
           }
         } catch (error) {
           const message = `tool.transform failed: ${errorMessage(error)}`;
@@ -9551,8 +9683,9 @@ const plugin = {
     });
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
+        cleanupCalled = true;
         clearWatchdog();
-        if (transformAccepted && !transformFired) {
+        if (transformAccepted && !transformFired && !transformRejected) {
           if (!neverFiredNoted) {
             neverFiredNoted = true;
             recordToolsFailure("tool.transform callback never fired before unload; no tools registered");
@@ -9566,6 +9699,7 @@ const plugin = {
             );
           }
         }
+        invokeRegistrationDisposeOnce();
         const cancelledOnUnload = cancelWorkflowsForUnload();
         notes.push("cleanup: plugin unloaded");
         if (cancelledOnUnload > 0) {
