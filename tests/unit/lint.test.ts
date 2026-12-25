@@ -418,7 +418,8 @@ describe("docs agy env-gate inventory (#570)", () => {
     },
     { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x93e3329"], count: 1 },
     { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x93caede"], count: 1 },
-    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES", offsets: ["0x93ef67f"], count: 1 },
+    // #738: real 32-byte singular literal (trailing S is the adjacent Server exited string)
+    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILE", offsets: ["0x93ef67f"], count: 1 },
     { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x93bd2f8"], count: 1 },
     { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x93e426b"], count: 1 },
     { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x937fce2"], count: 1 },

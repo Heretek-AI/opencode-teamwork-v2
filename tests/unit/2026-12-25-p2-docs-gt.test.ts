@@ -406,7 +406,8 @@ const EXISTING_ENV_GATES: readonly EnvGateSpec[] = [
     count: 1,
   },
   {
-    name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES",
+    // #738: singular literal (trailing S is the adjacent Server exited string)
+    name: "AGY_CLI_MODEL_EXPERIMENT_PROFILE",
     offsets: ["0x93ef67f"],
     count: 1,
   },

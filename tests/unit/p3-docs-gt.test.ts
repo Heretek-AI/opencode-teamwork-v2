@@ -562,7 +562,8 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
       "AGY_LLM_GATEWAY_EXTRA_MODELS",
       "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS",
       "AGY_CLI_MODEL_API_MAX_RETRIES",
-      "AGY_CLI_MODEL_EXPERIMENT_PROFILES",
+      // #738: singular literal (trailing S is the adjacent Server exited string)
+      "AGY_CLI_MODEL_EXPERIMENT_PROFILE",
       "AGY_CLI_INTERACTIVE_HEADLESS",
       "AGY_CLI_NONINTERACTIVE_HEADLESS",
       "AGY_REMOTE_AGENT_BACKEND",
