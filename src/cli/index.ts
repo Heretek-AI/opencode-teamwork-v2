@@ -3103,6 +3103,13 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
   // Unknown member throws here -> main ERROR exit 1 (never flagged).
   const record = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
+  // #702: the coordinator is the permanent trusted identity (created with
+  // every run, cannot be re-registered) and can never be killed; key off the
+  // resolved record so normalized aliases are refused too. Matches CLI wake
+  // (#658B) and plugin swarm_kill, before already-killed/land/mark.
+  if (record !== null && record["name"] === "coordinator") {
+    throw new Error("cannot kill coordinator: the trusted coordinator record cannot be killed");
+  }
   if (record !== null && record["state"] === "killed") {
     io.stdout(`already killed ${member}`);
     return 0;
