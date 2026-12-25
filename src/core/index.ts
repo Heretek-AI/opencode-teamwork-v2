@@ -7133,12 +7133,14 @@ function runIdFromRunDir(dir: string): string {
 }
 
 /**
- * Canonical worktree roots known to the trusted run repository (#534):
- * the canonical run projectDir plus every path listed by
- * `git worktree list --porcelain` run in that trusted projectDir (never in
- * the untrusted persisted rootDir).
+ * Canonical worktree roots known to the trusted run repository (#534, #771):
+ * the canonical run projectDir plus every listed worktree that independently
+ * re-verifies as a worktree of the same repository (forged/stale entries are
+ * excluded; probe spawn/signal faults fail closed).
  */
 function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string): string[] {
+  const projectCommonDir = gitCommonDirFor(canonicalRunProject);
+  if (projectCommonDir === null) return [canonicalRunProject];
   const result = runGit(["-C", canonicalRunProject, "worktree", "list", "--porcelain"]);
   if (!gitOk(result)) {
     return failGitIo(`cannot list project worktrees to validate workspace root for member ${memberName}`, result);
@@ -7148,7 +7150,27 @@ function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string
     if (!rawLine.startsWith("worktree ")) continue;
     const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
     if (listed === "" || !isAbsolute(listed)) continue;
-    roots.add(canonicalIfExists(listed));
+    let canonicalListed: string;
+    try { canonicalListed = canonicalIfExists(listed); } catch (error) {
+      if (error instanceof RunError) continue;
+      throw error;
+    }
+    const top = runGit(["-C", canonicalListed, "rev-parse", "--show-toplevel"]);
+    if (top.spawnErrorCode !== undefined || top.signal !== null) {
+      return failGitIo(`cannot verify listed project worktree for member ${memberName}`, top);
+    }
+    if (!gitOk(top)) continue;
+    const topRaw = gitFirstLine(top);
+    if (topRaw === "") continue;
+    let canonicalTop: string;
+    try { canonicalTop = canonicalIfExists(topRaw); } catch (error) {
+      if (error instanceof RunError) continue;
+      throw error;
+    }
+    if (canonicalTop !== canonicalListed) continue;
+    const listedCommonDir = gitCommonDirFor(canonicalListed);
+    if (listedCommonDir === null || listedCommonDir !== projectCommonDir) continue;
+    roots.add(canonicalListed);
   }
   return [...roots];
 }
@@ -7171,6 +7193,7 @@ function validatedWorkspaceRoot(member: MemberRecord, canonicalRunProject: strin
     );
   }
   const canonicalRoot = canonicalIfExists(rawRoot);
+  if (canonicalRoot === canonicalRunProject) return canonicalRoot;
   const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
   if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalRoot, root))) {
     return failInvalidMember(
@@ -7216,106 +7239,22 @@ function storedWorkspacePath(member: MemberRecord, runId: string, validatedRoot:
   return expected;
 }
 
-function porcelainDirty(cwd: string, action: string): boolean {
-  // Bare project (#338): no work tree exists to be dirty, and worktree
-  // add / isolated clone from a bare root remain valid sources.
-  if (isBareRepository(cwd, action)) return false;
-  // #530: override repo-local status.showUntrackedFiles=no so untracked
-  // WIP cannot be hidden from the #332 dirty-work land/kill guards.
-  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all"]);
-  if (!gitOk(result)) return failGitIo(action, result);
-  return result.stdout.trim() !== "";
-}
-
-/**
- * Whether any ignored file is present in `cwd` (#663 P3, S10): the
- * porcelain survey shows clean for `!!` ignored paths, so sole-copy WIP
- * in an ignored path (e.g. a member's only copy of a `*.log` data file
- * in a branch clone) was destroyed by an ordinary non-force kill.
- * `--ignored=matching` collapses ignored directories to one line, so
- * the answer is an existence check, not a full enumeration.
- */
-function ignoredPresent(cwd: string, action: string): boolean {
-  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
-  if (!gitOk(result)) return failGitIo(action, result);
-  return result.stdout.split("\n").some((line) => line.startsWith("!! "));
-}
-
-/**
- * Whether any skip-worktree or assume-unchanged file's worktree content
- * differs from its index blob (#663 P3, S11; #709). Those bits are
- * deliberate git invisibility — `git status`/`ls-files` hide the edit —
- * so compare content directly: `ls-files -v -s -z` tags each entry
- * with its index sha and flag (`S` = skip-worktree; lowercase =
- * assume-unchanged: `h` assume-unchanged, `s` both). A missing/unreadable
- * file or sha mismatch is changed sole-copy content (except skip-worktree
- * sparse omissions below); spawn/timeout faults fail closed (io).
- */
 /**
  * Whether `path` is excluded by the repo's sparse-checkout patterns
- * (last matching pattern wins; `!` negates). Reads
- * `<gitDir>/info/sparse-checkout` via `rev-parse --git-dir` (worktree
- * aware through the common dir would need `--git-common-dir`; the
- * per-worktree info file is the one git itself consults for sparse
- * patterns in linked worktrees). Missing/unreadable pattern file or a
- * git probe failure fails closed as "not excluded" — callers treat
- * that as modified, never clean. Pattern matching is the subset sparse
- * checkout uses in practice: optional leading `/` anchors at the root,
- * trailing `/` matches a directory prefix, `*`/`?`/`[...]` via glob
- * translation per path segment (no `**` crossing unless written).
+ * (#749: last matching pattern wins; a plain pattern INCLUDES and `!`
+ * EXCLUDES; unmatched paths default to excluded/omitted while sparse
+ * checkout is enabled). Reads `<gitDir>/info/sparse-checkout` via
+ * `rev-parse --git-dir` (worktree aware through the common dir would need
+ * `--git-common-dir`; the per-worktree info file is the one git itself
+ * consults for sparse patterns in linked worktrees). Missing/unreadable
+ * pattern file or a git probe failure fails closed as "not excluded" —
+ * callers treat that as modified, never clean. Pattern matching follows
+ * gitignore-like sparse semantics: leading `/` or a middle `/` anchors at
+ * the root, otherwise single-segment patterns match basenames at any depth;
+ * trailing `/` matches only ancestor directories (never the file itself);
+ * non-dirOnly patterns matching an ancestor directory apply to descendants;
+ * `*`/`?`/`[...]` use the bounded per-segment matcher.
  */
-/**
- * Bounded glob matcher for one path segment (never regex): classic
- * two-pointer wildcard match with `*`/`?` backtracking to the last star
- * only — O(n·m) worst case on segment lengths, no catastrophic
- * backtracking regardless of pattern (`*a*a*…b` vs 48×`a` stays linear-
- * ish). `**` is treated as consecutive stars within the segment.
- */
-function globSegmentMatches(pattern: string, text: string): boolean {
-  let p = 0;
-  let t = 0;
-  let starP = -1;
-  let starT = -1;
-  while (t < text.length) {
-    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
-      p += 1;
-      t += 1;
-    } else if (p < pattern.length && pattern[p] === "*") {
-      starP = p;
-      starT = t;
-      p += 1;
-    } else if (starP !== -1) {
-      p = starP + 1;
-      starT += 1;
-      t = starT;
-    } else {
-      return false;
-    }
-  }
-  while (p < pattern.length && pattern[p] === "*") p += 1;
-  return p === pattern.length;
-}
-
-/** Segment-wise glob match of `pattern` against `subject` (both `/`-joined). `**` segments span zero+ whole segments. */
-function globPathMatches(pattern: string, subject: string): boolean {
-  const pSegs = pattern.split("/");
-  const sSegs = subject.split("/");
-  const matchFrom = (pi: number, si: number): boolean => {
-    if (pi === pSegs.length) return si === sSegs.length;
-    const seg = pSegs[pi] as string;
-    if (seg === "**") {
-      for (let skip = si; skip <= sSegs.length; skip += 1) {
-        if (matchFrom(pi + 1, skip)) return true;
-      }
-      return false;
-    }
-    if (si >= sSegs.length) return false;
-    if (!globSegmentMatches(seg, sSegs[si] as string)) return false;
-    return matchFrom(pi + 1, si + 1);
-  };
-  return matchFrom(0, 0);
-}
-
 function sparsePatternExcludes(cwd: string, path: string): boolean {
   // #669 CR: retained patterns are inert when sparse checkout is
   // disabled (`git sparse-checkout disable` keeps the file) — only an
@@ -7335,32 +7274,73 @@ function sparsePatternExcludes(cwd: string, path: string): boolean {
   } catch {
     return false;
   }
-  let excluded = false;
+  const patterns: Array<{
+    negated: boolean;
+    pat: string;
+    anchored: boolean;
+    dirOnly: boolean;
+  }> = [];
   for (const rawLine of content.split("\n")) {
     const line = rawLine.trim();
     if (line === "" || line.startsWith("#")) continue;
     const negated = line.startsWith("!");
     const pattern = (negated ? line.slice(1) : line).trim();
     if (pattern === "") continue;
-    const anchored = pattern.startsWith("/");
-    const pat = anchored ? pattern.slice(1) : pattern;
-    const dirOnly = pat.endsWith("/");
-    const patCore = dirOnly ? pat.slice(0, -1) : pat;
-    const subjects = dirOnly
-      ? path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))
-      : [path];
-    const matched = subjects.some(
-      (subject) =>
-        globPathMatches(patCore, subject) ||
-        (!anchored && globSegmentMatches(patCore, subject.split("/").pop() ?? subject)),
-    );
-    // Sparse-checkout polarity is INVERTED vs .gitignore: a plain
-    // pattern INCLUDES, a `!` pattern EXCLUDES. Last match wins.
-    if (matched) excluded = negated;
+    const leadingSlash = pattern.startsWith("/");
+    const trimmed = leadingSlash ? pattern.slice(1) : pattern;
+    const dirOnly = trimmed.endsWith("/");
+    const patCore = dirOnly ? trimmed.slice(0, -1) : trimmed;
+    if (patCore === "") continue;
+    patterns.push({
+      negated,
+      pat: patCore,
+      anchored: leadingSlash || patCore.includes("/"),
+      dirOnly,
+    });
+  }
+  // Fail closed when sparse checkout is enabled but no readable pattern
+  // rules exist: never launder an omission without an include rule.
+  if (patterns.length === 0) return false;
+  // Sparse-checkout polarity is inverted vs .gitignore: paths unmatched by
+  // any pattern are excluded/omitted while sparse checkout is enabled.
+  let excluded = true;
+  const segments = path.split("/");
+  const ancestorDirs: string[] = [];
+  for (let end = 1; end < segments.length; end += 1) {
+    ancestorDirs.push(segments.slice(0, end).join("/"));
+  }
+  const subjectMatches = (
+    pattern: { pat: string; anchored: boolean },
+    subject: string,
+  ): boolean => {
+    if (pattern.anchored) return globPathMatches(pattern.pat, subject);
+    const subjectSegments = subject.split("/");
+    const base = subjectSegments[subjectSegments.length - 1] ?? subject;
+    return globSegmentMatches(pattern.pat, base);
+  };
+  for (const pattern of patterns) {
+    // A trailing-`/` pattern matches only directory prefixes (never the
+    // file path itself); other patterns match the file or any ancestor
+    // directory so a directory match applies to all descendants.
+    const subjects = pattern.dirOnly ? ancestorDirs : [path, ...ancestorDirs];
+    const matched = subjects.some((subject) => subjectMatches(pattern, subject));
+    // Plain pattern INCLUDES (excluded=false), `!` pattern EXCLUDES
+    // (excluded=true). Last match wins.
+    if (matched) excluded = pattern.negated;
   }
   return excluded;
 }
 
+/**
+ * Whether any skip-worktree or assume-unchanged file's worktree content
+ * differs from its index blob (#663 P3, S11; #709). Those bits are
+ * deliberate git invisibility — `git status`/`ls-files` hide the edit —
+ * so compare content directly: `ls-files -v -s -z` tags each entry
+ * with its index sha and flag (`S` = skip-worktree; lowercase =
+ * assume-unchanged: `h` assume-unchanged, `s` both). A missing/unreadable
+ * file or sha mismatch is changed sole-copy content (except skip-worktree
+ * sparse omissions below); spawn/timeout faults fail closed (io).
+ */
 function skipWorktreeModified(cwd: string, action: string): boolean {
   const result = runGit(["-C", cwd, "ls-files", "-v", "-s", "-z"]);
   if (!gitOk(result)) return failGitIo(action, result);
@@ -7372,9 +7352,23 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     // Entry shape: `<tag> <mode> <index-sha> <stage>\t<path>` (-z: unquoted).
     const tab = entry.indexOf("\t");
     if (tab < 0) return true;
-    const indexSha = entry.slice(2, tab).split(" ")[1]?.toLowerCase() ?? "";
+    const fields = entry.slice(2, tab).split(" ");
+    const indexMode = fields[0] ?? "";
+    const indexSha = (fields[1] ?? "").toLowerCase();
     const path = entry.slice(tab + 1);
     if (path === "" || !GIT_SHA_PATTERN.test(indexSha)) return true;
+    let stats: ReturnType<typeof lstatSync> | null = null;
+    try {
+      stats = lstatSync(join(cwd, path));
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return fail(
+          "io",
+          `${action}: cannot inspect workspace path ${boundedEcho(path)}: ${errorMessage(error)}`,
+        );
+      }
+    }
     const hash = runGit(["-C", cwd, "hash-object", "--", path]);
     if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
     if (!gitOk(hash)) {
@@ -7383,14 +7377,16 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
       // for missing entries (excluded -> clean; included/missing -> deleted).
       // Assume-unchanged-only (`h`) entries have no sparse omission excuse.
       // Non-sparse repos have no exclusion, so hash failures stay modified.
-      let present = true;
-      try {
-        lstatSync(join(cwd, path));
-      } catch {
-        present = false;
-      }
-      if (!present && skipWorktree && sparsePatternExcludes(cwd, path)) continue;
+      if (stats === null && skipWorktree && sparsePatternExcludes(cwd, path)) continue;
       return true;
+    }
+    if (stats === null) return true;
+    // #713: compare the tracked index mode against the worktree owner-exec
+    // bit even when core.fileMode=false hides chmod-only changes from
+    // porcelain (skip-worktree/assume-unchanged entries especially).
+    if (indexMode === "100644" || indexMode === "100755") {
+      const worktreeExecutable = (stats.mode & 0o100) !== 0;
+      if (worktreeExecutable !== (indexMode === "100755")) return true;
     }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
   }
@@ -7682,29 +7678,31 @@ function createMemberWorkspaceInner(
     mode === "inherit" ? canonicalProject : join(wsRootParent, member.name);
   const existingPath = member.workspace.path;
   if (existingPath !== undefined) {
-    // Idempotent return also matches a workspace persisted under its
-    // owning checkout (rootDir) when this caller resolved a different
-    // linked checkout of the same repo.
-    const existingRoot =
-      member.workspace.rootDir !== undefined ? canonicalIfExists(member.workspace.rootDir) : canonicalProject;
-    const existingExpected =
-      mode === "inherit" ? existingRoot : join(existingRoot, ".teamwork-workspaces", runId, member.name);
-    if (member.workspace.mode === mode && (existingPath === expectedPath || existingPath === existingExpected)) {
+    if (member.workspace.mode !== mode) {
+      return failInvalidMember(
+        `member ${member.name} already has a workspace (mode ${member.workspace.mode}); refusing different mode/path`,
+      );
+    }
+    // #712: validate persisted owner root and stored path like refresh/remove
+    // before the idempotent return (symlinked/foreign paths fail
+    // invalid_member); legitimate workspaces under an owning checkout still return.
+    const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
+    if (mode === "inherit") {
+      validatedInheritWorkspacePath(member, validatedRoot);
+    } else {
+      storedWorkspacePath(member, runId, validatedRoot);
       // #663 (P2): a path-present share/branch record without baseHead has
       // an unknown ahead-count; returning it as-is would let refresh/land
       // report commitsAhead=0 and launder sole-copy commits into a kill.
       // Fail closed (io), mirroring refresh.
-      if (mode !== "inherit" && member.workspace.baseHead === undefined) {
+      if (member.workspace.baseHead === undefined) {
         return fail(
           "io",
           `cannot create workspace for member ${member.name}: existing workspace record has a path but no baseHead`,
         );
       }
-      return { ...member.workspace };
     }
-    return failInvalidMember(
-      `member ${member.name} already has a workspace (mode ${member.workspace.mode}); refusing different mode/path`,
-    );
+    return { ...member.workspace };
   }
   if (mode === "inherit") {
     const updated = updateMember(
@@ -7951,11 +7949,11 @@ function createMemberWorkspaceInner(
  * must never read as 0/landed, #663 P2 cf. #525; a
  * recorded-but-unreachable baseHead fails `io`). A
  * clean workspace whose HEAD is already an ancestor of the project HEAD
- * auto-sets `landed` (#524). In branch mode the count is the union over
- * HEAD and the member branch tip (`teamwork/<runId>/<member>` inside the
- * clone), and landed revalidation/auto-land require the branch tip
- * contained too — detaching HEAD or switching branches must not hide
- * sole-copy branch commits from the land guard (#663). Persists via
+ * auto-sets `landed` (#524). In branch and share modes the count is the
+ * union over HEAD and the member branch tip (`teamwork/<runId>/<member>`),
+ * and landed revalidation/auto-land require the branch tip contained too —
+ * detaching HEAD or switching branches must not hide sole-copy branch
+ * commits from the land guard (#663/#711). Persists via
  * `updateMember` and returns the workspace record. For `inherit` the
  * project tree is surveyed for dirty edits instead (#658; ignored files
  * excluded) and a clean, previously-unsurveyed inherit record returns
@@ -8000,7 +7998,12 @@ function refreshMemberWorkspaceInner(
       `cannot survey project status for inherit member ${member.name}`,
       false,
     );
-    if (!dirty && member.workspace.dirty !== true) return { ...member.workspace };
+    if (!dirty && member.workspace.dirty !== true) {
+      // Pathless inherit records stay untouched on disk but report clean.
+      return member.workspace.path === undefined
+        ? { ...member.workspace, dirty: false }
+        : { ...member.workspace };
+    }
     const surveyed: MemberWorkspace = { ...member.workspace, dirty };
     if (dirty) surveyed.landed = false;
     // #552: killed members refuse registry patches — return the fresh
@@ -8038,36 +8041,33 @@ function refreshMemberWorkspaceInner(
       return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
     }
     commitsAhead = Number(text);
-    if (member.workspace.mode === "branch") {
-      // #663: in branch mode the member branch lives only inside the clone,
-      // so a detached/switched HEAD must not hide its commits. Count the
-      // union of baseHead..HEAD and baseHead..<member branch>; a failed tip
-      // probe fails closed (io), an absent branch falls back to HEAD-only.
-      const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
-      const tip = shareBranchTip(wsDir, derivedBranch);
-      if (tip.state === "failed") {
-        return fail("io", `cannot read member branch tip to refresh workspace for member ${member.name}`);
+    // #663/#711: in branch and share modes the member branch tip must not be
+    // hidden by a detached/switched HEAD (share reaches the shared ref via the
+    // linked common dir). Union baseHead..HEAD and baseHead..<branch>; failed probe -> io.
+    const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
+    const tip = shareBranchTip(wsDir, derivedBranch);
+    if (tip.state === "failed") {
+      return fail("io", `cannot read member branch tip to refresh workspace for member ${member.name}`);
+    }
+    if (tip.state === "present") {
+      branchTipSha = tip.sha;
+      branchRef = derivedBranch;
+      const unionResult = runGit([
+        "-C",
+        wsDir,
+        "rev-list",
+        "--count",
+        `${baseHead}..HEAD`,
+        `${baseHead}..refs/heads/${derivedBranch}`,
+      ]);
+      if (!gitOk(unionResult)) {
+        return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
       }
-      if (tip.state === "present") {
-        branchTipSha = tip.sha;
-        branchRef = derivedBranch;
-        const unionResult = runGit([
-          "-C",
-          wsDir,
-          "rev-list",
-          "--count",
-          `${baseHead}..HEAD`,
-          `${baseHead}..refs/heads/${derivedBranch}`,
-        ]);
-        if (!gitOk(unionResult)) {
-          return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
-        }
-        const unionText = gitFirstLine(unionResult);
-        if (!/^[0-9]+$/.test(unionText)) {
-          return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(unionText)}`);
-        }
-        commitsAhead = Number(unionText);
+      const unionText = gitFirstLine(unionResult);
+      if (!/^[0-9]+$/.test(unionText)) {
+        return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(unionText)}`);
       }
+      commitsAhead = Number(unionText);
     }
   } else {
     // #663 (P2): a path-present share/branch record without baseHead has
@@ -8101,10 +8101,11 @@ function refreshMemberWorkspaceInner(
       `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
     );
     if (branchTipSha !== undefined && branchRef !== undefined) {
-      // #663 branch mode: the explicit-land pin is the member branch tip.
-      // Landed holds only while the tip still equals the pin AND HEAD has
-      // no commits beyond the tip (detaching to an ancestor is fine; a new
-      // divergent commit on detached HEAD reopens the guard).
+      // #663/#711 branch and share modes: the explicit-land pin is the
+      // member branch tip. Landed holds only while the tip still equals the
+      // pin AND HEAD has no commits beyond the tip (detaching to an
+      // ancestor is fine; a new divergent commit on detached HEAD reopens
+      // the guard).
       const beyond = runGit(["-C", wsDir, "merge-base", "--is-ancestor", "HEAD", `refs/heads/${branchRef}`]);
       if (beyond.spawnErrorCode !== undefined || beyond.signal !== null) {
         return failGitIo(`cannot revalidate land state for member ${member.name}`, beyond);
@@ -8117,8 +8118,10 @@ function refreshMemberWorkspaceInner(
   if (!dirty && !landed && commitsAhead > 0) {
     landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
     if (landed && branchTipSha !== undefined) {
-      // #663: a detached HEAD at baseHead is trivially contained; the
-      // member branch tip must be contained in the project too.
+      // #663/#711: a detached HEAD at baseHead is trivially contained; the
+      // member branch tip must be contained in the project too (share mode
+      // included — a clean share workspace with an unmerged branch tip must
+      // not auto-land).
       landed = shaContainedInProject(dir, branchTipSha, member.name, options);
     }
   }
@@ -8170,16 +8173,13 @@ export function markWorkspaceLanded(
   options?: WorkspaceOptions,
 ): MemberWorkspace {
   const refreshed = refreshMemberWorkspace(runDir, memberName, options);
-  // #525: bind landed:true to the workspace HEAD sha at marking time so a
-  // later unmerged commit reopens the land guard on refresh/remove. Inherit
-  // and pathless records have no workspace branch to pin; mark them without
-  // a marker (refresh returns them unchanged). #663 branch mode: pin the
-  // member branch tip instead of HEAD — marking while HEAD is detached at
-  // baseHead must not launder sole-copy branch commits, and refresh
-  // revalidates against that same tip.
+  // #525: bind landed:true to the workspace HEAD sha so later unmerged commits
+  // reopen the guard. #663/#711 branch and share modes pin the member branch
+  // tip instead — marking while HEAD is detached at baseHead must not launder
+  // sole-copy branch commits, and refresh revalidates against that same tip.
   let landedHead: string | undefined;
   if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
-    if (refreshed.mode === "branch" && refreshed.branch !== undefined) {
+    if (refreshed.branch !== undefined) {
       const tip = shareBranchTip(refreshed.path, refreshed.branch);
       if (tip.state === "failed") {
         return fail("io", `cannot read member branch tip to mark landed for member ${memberName}`);
@@ -8353,6 +8353,232 @@ function removeMemberWorkspaceInner(
     }
   }
   replaceMemberWorkspace(dir, member.name, { mode: member.workspace.mode }, options);
+}
+
+/**
+ * Verify an inherit workspace path against its validated root (#712):
+ * inherit records point at the checkout itself (`path` canonicalizes exactly
+ * to the validated repository root whose `rootDir` re-verified), so a
+ * symlinked/foreign stored path fails `invalid_member` before the idempotent
+ * create return.
+ */
+function validatedInheritWorkspacePath(member: MemberRecord, validatedRoot: string): string {
+  const stored = member.workspace.path;
+  if (stored === undefined) {
+    return failInvalidMember(`member ${member.name} has no workspace path`);
+  }
+  if (!isAbsolute(stored)) {
+    return failInvalidMember(
+      `member ${member.name} workspace path is not absolute: ${boundedEcho(stored)}`,
+    );
+  }
+  if (resolve(stored) !== validatedRoot || canonicalIfExists(stored) !== validatedRoot) {
+    return failInvalidMember(
+      `member ${member.name} workspace path escapes its root or is symlinked: ${boundedEcho(stored)}`,
+    );
+  }
+  return validatedRoot;
+}
+
+function porcelainDirty(cwd: string, action: string): boolean {
+  // Bare project (#338): no work tree exists to be dirty, and worktree
+  // add / isolated clone from a bare root remain valid sources.
+  if (isBareRepository(cwd, action)) return false;
+  // #530: override repo-local status.showUntrackedFiles=no so untracked
+  // WIP cannot be hidden from the #332 dirty-work land/kill guards.
+  // #713: override repo-local core.fileMode=false so chmod-only WIP is
+  // visible to the dirty survey instead of being hidden from land/kill.
+  const result = runGit([
+    "-C",
+    cwd,
+    "-c",
+    "core.fileMode=true",
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+  ]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.trim() !== "";
+}
+
+/**
+ * Whether any ignored file is present in `cwd` (#663 P3, S10): the
+ * porcelain survey shows clean for `!!` ignored paths, so sole-copy WIP
+ * in an ignored path (e.g. a member's only copy of a `*.log` data file
+ * in a branch clone) was destroyed by an ordinary non-force kill.
+ * `--ignored=matching` collapses ignored directories to one line, so
+ * the answer is an existence check, not a full enumeration.
+ */
+function ignoredPresent(cwd: string, action: string): boolean {
+  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+  if (!gitOk(result)) return failGitIo(action, result);
+  return result.stdout.split("\n").some((line) => line.startsWith("!! "));
+}
+
+interface GlobClassToken {
+  kind: "class";
+  negated: boolean;
+  ranges: Array<readonly [number, number]>;
+  chars: number[];
+}
+
+type GlobToken =
+  | { kind: "star" }
+  | { kind: "any" }
+  | { kind: "literal"; value: number }
+  | GlobClassToken;
+
+/**
+ * Parse one bounded `[...]` character class starting at `start` (never
+ * regex). Supports `[!...]`/`[^...]` negation, `a-z` ranges, and a literal
+ * leading `]`. Returns null for an unclosed class so the caller treats `[`
+ * as a literal character. Linear in the pattern length.
+ */
+function parseGlobClass(
+  pattern: string,
+  start: number,
+): { token: GlobClassToken; next: number } | null {
+  let index = start + 1;
+  let negated = false;
+  if (index < pattern.length && (pattern[index] === "!" || pattern[index] === "^")) {
+    negated = true;
+    index += 1;
+  }
+  const ranges: Array<readonly [number, number]> = [];
+  const chars: number[] = [];
+  let hasMembers = false;
+  while (index < pattern.length) {
+    const ch = pattern[index] as string;
+    if (ch === "]" && hasMembers) {
+      return { token: { kind: "class", negated, ranges, chars }, next: index + 1 };
+    }
+    hasMembers = true;
+    const rangeEnd = index + 2;
+    if (
+      pattern[index + 1] === "-" &&
+      rangeEnd < pattern.length &&
+      pattern[rangeEnd] !== "]"
+    ) {
+      const startCode = pattern.charCodeAt(index);
+      const endCode = pattern.charCodeAt(rangeEnd);
+      if (startCode <= endCode) {
+        ranges.push([startCode, endCode]);
+        index = rangeEnd + 1;
+        continue;
+      }
+    }
+    chars.push(pattern.charCodeAt(index));
+    index += 1;
+  }
+  return null;
+}
+
+function tokenizeGlobSegment(pattern: string): GlobToken[] {
+  const tokens: GlobToken[] = [];
+  let index = 0;
+  while (index < pattern.length) {
+    const ch = pattern[index] as string;
+    if (ch === "*") {
+      // Collapse consecutive stars within one segment.
+      if (tokens.at(-1)?.kind !== "star") tokens.push({ kind: "star" });
+      index += 1;
+    } else if (ch === "?") {
+      tokens.push({ kind: "any" });
+      index += 1;
+    } else if (ch === "[") {
+      const parsed = parseGlobClass(pattern, index);
+      if (parsed === null) {
+        tokens.push({ kind: "literal", value: pattern.charCodeAt(index) });
+        index += 1;
+      } else {
+        tokens.push(parsed.token);
+        index = parsed.next;
+      }
+    } else {
+      tokens.push({ kind: "literal", value: pattern.charCodeAt(index) });
+      index += 1;
+    }
+  }
+  return tokens;
+}
+
+function globClassMatches(token: GlobClassToken, code: number): boolean {
+  let matched = false;
+  for (const range of token.ranges) {
+    if (code >= range[0] && code <= range[1]) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    for (const literal of token.chars) {
+      if (code === literal) {
+        matched = true;
+        break;
+      }
+    }
+  }
+  return token.negated ? !matched : matched;
+}
+
+/**
+ * Bounded glob matcher for one path segment (never regex): tokenized
+ * two-pointer wildcard match with `*`/`?`/`[...]` backtracking to the last
+ * star only — O(n·m) worst case on segment lengths, no catastrophic
+ * backtracking regardless of pattern (`*a*a*…b` vs 48×`a` stays linear-
+ * ish). `**` is treated as consecutive stars within the segment.
+ */
+function globSegmentMatches(pattern: string, text: string): boolean {
+  const tokens = tokenizeGlobSegment(pattern);
+  let p = 0;
+  let t = 0;
+  let starP = -1;
+  let starT = -1;
+  while (t < text.length) {
+    const token = tokens[p];
+    const code = text.charCodeAt(t);
+    if (token !== undefined && token.kind === "star") {
+      starP = p;
+      starT = t;
+      p += 1;
+    } else if (
+      token !== undefined &&
+      (token.kind === "any" ||
+        (token.kind === "literal" && token.value === code) ||
+        (token.kind === "class" && globClassMatches(token, code)))
+    ) {
+      p += 1;
+      t += 1;
+    } else if (starP !== -1) {
+      p = starP + 1;
+      starT += 1;
+      t = starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < tokens.length && tokens[p]?.kind === "star") p += 1;
+  return p === tokens.length;
+}
+
+/** Segment-wise glob match of `pattern` against `subject` (both `/`-joined). `**` segments span zero+ whole segments. */
+function globPathMatches(pattern: string, subject: string): boolean {
+  const pSegs = pattern.split("/");
+  const sSegs = subject.split("/");
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === pSegs.length) return si === sSegs.length;
+    const seg = pSegs[pi] as string;
+    if (seg === "**") {
+      for (let skip = si; skip <= sSegs.length; skip += 1) {
+        if (matchFrom(pi + 1, skip)) return true;
+      }
+      return false;
+    }
+    if (si >= sSegs.length) return false;
+    if (!globSegmentMatches(seg, sSegs[si] as string)) return false;
+    return matchFrom(pi + 1, si + 1);
+  };
+  return matchFrom(0, 0);
 }
 
 let filterSurveyDepth = 0;
