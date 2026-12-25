@@ -48,10 +48,40 @@ jobs:
           const missing = expected.filter((n) => !paths.includes(n));
           const extra = paths.filter((n) => !expected.includes(n));
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          const deps = Object.keys(pkg.dependencies ?? {});
+          const runtimeFields = ["dependencies", "optionalDependencies", "peerDependencies", "bundledDependencies", "bundleDependencies"];
+          const runtimeProblems = [];
+          for (const field of runtimeFields) {
+            const value = pkg[field];
+            if (value === undefined) continue;
+            if (Array.isArray(value)) {
+              if (value.length !== 0) runtimeProblems.push(field + " must stay empty: " + JSON.stringify(value));
+              continue;
+            }
+            if (value === null || typeof value !== "object") {
+              runtimeProblems.push(field + " must stay empty: " + JSON.stringify(value));
+              continue;
+            }
+            const keys = Object.keys(value);
+            if (keys.length !== 0) runtimeProblems.push(field + " must stay empty: " + keys.join(", "));
+          }
+          const expectedDev = { "@types/bun": "1.4.4", "typescript": "7.1.2" };
+          const devProblems = [];
+          const dev = pkg.devDependencies;
+          if (dev === null || typeof dev !== "object" || Array.isArray(dev)) {
+            devProblems.push("devDependencies must match the pinned set: " + JSON.stringify(expectedDev));
+          } else {
+            for (const name of Object.keys(expectedDev)) {
+              if (!Object.prototype.hasOwnProperty.call(dev, name)) devProblems.push("missing devDependency " + name);
+              else if (dev[name] !== expectedDev[name]) devProblems.push("devDependency " + name + " must be " + expectedDev[name] + ", got " + JSON.stringify(dev[name]));
+            }
+            for (const name of Object.keys(dev)) {
+              if (!Object.prototype.hasOwnProperty.call(expectedDev, name)) devProblems.push("unexpected devDependency " + name);
+            }
+          }
           console.log("packed files: " + paths.length);
           if (missing.length) console.error("missing required paths:\n" + missing.join("\n"));
           if (extra.length) console.error("unexpected paths:\n" + extra.join("\n"));
-          if (deps.length) console.error("root dependencies must stay empty:\n" + deps.join("\n"));
-          process.exit(missing.length + extra.length + deps.length ? 1 : 0);
+          for (const problem of runtimeProblems) console.error("root runtime dependencies must stay empty: " + problem);
+          for (const problem of devProblems) console.error("devDependencies must match the pinned set: " + problem);
+          process.exit(missing.length + extra.length + runtimeProblems.length + devProblems.length ? 1 : 0);
           '
