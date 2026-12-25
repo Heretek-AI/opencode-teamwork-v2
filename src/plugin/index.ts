@@ -137,7 +137,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve as resolvePath } from "node:path";
+import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -3910,11 +3910,10 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
 }
 
 /**
- * Budget checks (§3.4b): "start" (before creating an agent) enforces
- * max_agents (created-count pre-check) and the wall-clock deadline;
- * "complete" (after an agent/turn finishes, and at `with_budget` exit)
- * enforces max_tokens (cumulative snapshots), max_agents, and deadline.
- * A breach interrupts in-flight sessions and throws `BudgetExceeded`.
+ * Budget checks (§3.4b): "start" enforces max_agents and deadline; "complete"
+ * enforces max_tokens, max_agents, and deadline. Every record on `workflowChain(record)`
+ * enforces its own budget against chain-accumulated counts/snapshots (#725); a breach
+ * throws `BudgetExceeded` after interrupting in-flight sessions.
  */
 async function checkBudgets(
   rt: WorkflowRuntime,
@@ -3923,25 +3922,26 @@ async function checkBudgets(
   options?: { skipAgentCap?: boolean },
 ): Promise<void> {
   const breaches: string[] = [];
-  for (const budget of record.budgets) {
-    if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
-      breaches.push("max_seconds deadline exceeded");
-    }
-    if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
-      const created = record.createdSessions.size;
-      // Start-mode cap counts live reservations too, so parallel agent()
-      // calls cannot both pass the check before either creates a session.
-      const counted = mode === "start" ? created + record.reservedSessions : created;
-      if (mode === "start" && counted >= budget.maxAgents) {
-        breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
+  for (const owner of workflowChain(record)) {
+    for (const budget of owner.budgets) {
+      if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
+        breaches.push("max_seconds deadline exceeded");
       }
-      if (mode === "complete" && created > budget.maxAgents) {
-        breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
+      if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
+        const created = owner.createdSessions.size;
+        // Start-mode cap counts live reservations so parallel calls cannot double-pass.
+        const counted = mode === "start" ? created + owner.reservedSessions : created;
+        if (mode === "start" && counted >= budget.maxAgents) {
+          breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
+        }
+        if (mode === "complete" && created > budget.maxAgents) {
+          breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
+        }
       }
-    }
-    if (mode === "complete" && budget.maxTokens !== undefined) {
-      const used = recordTokensTotal(record);
-      if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
+      if (mode === "complete" && budget.maxTokens !== undefined) {
+        const used = recordTokensTotal(owner);
+        if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
+      }
     }
   }
   if (breaches.length > 0) {
@@ -4923,7 +4923,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       if (hostText.startsWith("ERROR:")) {
         throw classifyToolFailure(hostText);
       }
-      return hostText;
+      return checkedWorkflowToolText(name, bareName, hostText);
     }
     const executeFn = toolExecuteRegistry.get(bareName);
     if (executeFn === undefined) {
@@ -4939,7 +4939,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (text.startsWith("ERROR:")) {
       throw classifyToolFailure(text);
     }
-    return text;
+    return checkedWorkflowToolText(name, bareName, text);
   };
 
   const wfSleep = (msArg: unknown): Promise<void> => {
@@ -7804,18 +7804,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           requireValidMemberName(presentMember, "member");
         }
         const runDir = runDirFor(ctx, runId);
-        const coordinator = isCoordinatorAgent(callCtx);
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const coordinatorClaim = isCoordinatorAgent(callCtx);
         if (op === "list") {
           const channels = loadMembers(runDir).channels.map((channel) => ({ ...channel }));
           return jsonResult({ channels });
         }
+        // #724: binding over claimed coordinator — resolve the effective
+        // bound caller (claimed run then project-wide registry scan) and
+        // veto coordinator authority for any non-coordinator member record.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const coordinatorClaimVetoed =
+          coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
+        const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
         const channelName = requireNonEmptyString(record, "name");
         if (!CHANNEL_PATTERN.test(channelName)) {
           throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
         }
         if (op === "create" || op === "archive") {
           if (!coordinator) {
+            if (coordinatorClaimVetoed && boundCaller !== null) {
+              throw new InputError(
+                `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} channels as coordinator; the binding is the authority, only the coordinator may manage channels`,
+              );
+            }
             throw new InputError(`swarm_channel ${op} denied: coordinator only`);
           }
           if (op === "create") {
@@ -7838,11 +7849,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (targetMember === undefined) {
             throw new InputError(`swarm_channel ${op} denied: member is required`);
           }
-        } else if (callerMember !== null) {
-          targetMember = memberOpt ?? callerMember.name;
-          if (targetMember !== callerMember.name) {
+        } else if (boundCaller !== null) {
+          targetMember = memberOpt ?? boundCaller.name;
+          if (targetMember !== boundCaller.name) {
+            if (coordinatorClaimVetoed) {
+              throw new InputError(
+                `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
+              );
+            }
             throw new InputError(
-              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${callerMember.name})`,
+              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${boundCaller.name})`,
             );
           }
         } else {
@@ -7890,6 +7906,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
+        // #724: binding over claimed authority — a session bound to a
+        // non-coordinator member may not post standing-role monitor alerts
+        // by claiming coordinator; only a bound monitor-role member may run
+        // the tick as monitor. No state/quota scan/board post before denial.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          const boundMemberIsMonitor = agentTokens(boundCaller.role).some((token) => token === "monitor");
+          if (agent !== "monitor" || !boundMemberIsMonitor) {
+            throw new InputError(
+              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
+            );
+          }
+        }
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
         const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
@@ -8356,19 +8385,32 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           callCtx,
           cancel === true ? new Set<string>() : SWARM_SUBAGENT_ROLES,
         );
+        // #740: effective binding is registry-backed for no-runId workflows
+        // too — the claimed run's registry when present, else the
+        // project-wide bound-member scan (corrupt registry fails closed via
+        // guard). A bound coordinator record is not vetoed.
+        const resolveStatusBoundMember = (): MemberRecord | null => {
+          const runtimeRunDir = record.runtime?.runDir;
+          if (runtimeRunDir !== undefined) {
+            return effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx));
+          }
+          const sid = callSessionID(callCtx);
+          if (sid === null) return null;
+          const found = boundMemberInAnyRun(resolveCwd(ctx), sid);
+          if (found !== null && found.name !== "coordinator") {
+            registerBoundSessionID(found.sessionID, found.name);
+          }
+          return found;
+        };
+        const boundCaller = resolveStatusBoundMember();
         if (cancel === true) {
           const sessionID = callSessionID(callCtx);
-          const runtimeRunDir = record.runtime?.runDir;
-          const boundCaller =
-            runtimeRunDir !== undefined
-              ? effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx))
-              : null;
           if (boundCaller !== null && boundCaller.name !== "coordinator") {
             throw new InputError(
               `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
           }
-          if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+          if (boundCaller === null && sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
             throw new InputError(
               `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
@@ -8389,19 +8431,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
             );
           }
-        } else if (record.runtime?.runDir !== undefined) {
+        } else if (
+          boundCaller !== null &&
+          boundCaller.name !== "coordinator" &&
+          agentTokens(boundCaller.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
+        ) {
           // Read gate bound veto: a denied-role bound member claiming a
           // permitted agent gains nothing (#655).
-          const boundReader = effectiveBoundMember(record.runtime.runDir, callCtx, resolveCwd(ctx));
-          if (
-            boundReader !== null &&
-            boundReader.name !== "coordinator" &&
-            agentTokens(boundReader.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
-          ) {
-            throw new InputError(
-              `workflow_status denied: bound member ${boundReader.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
-            );
-          }
+          throw new InputError(
+            `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
+          );
         }
         if (cancel === true) {
           let didCancel = false;
@@ -8422,14 +8461,40 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
 }
 
 /**
+ * #722: a nested `workflow_run` reports its own BudgetExceeded as a
+ * failed-workflow JSON payload (not ERROR: text); surface that breach to
+ * the enclosing workflow as typed BudgetExceeded with the child message.
+ * Other nested failure JSON and unparseable/non-workflow text stay normal
+ * call_tool values (no propagation).
+ */
+function checkedWorkflowToolText(name: string, bareName: string, toolText: string): string {
+  if (bareName !== "workflow_run") return toolText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(toolText) as unknown;
+  } catch {
+    return toolText;
+  }
+  if (!isRecord(parsed) || safeGet(parsed, "status") !== "failed") return toolText;
+  const nestedError = safeGet(parsed, "error");
+  if (!isRecord(nestedError) || safeGet(nestedError, "name") !== "BudgetExceeded") return toolText;
+  const nestedMessage = safeGet(nestedError, "message");
+  const detail = typeof nestedMessage === "string" ? nestedMessage : toolText;
+  throw new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${boundedEcho(detail)}`);
+}
+
+/**
  * #385: verifier never-edit backstop for shell. The `edit` tool is denied
  * by frontmatter, but shell runs tests — so blanket shell denial would
  * break verification. Instead deny only obvious in-place mutations in the
  * command resources (the live §9 B1 shape carries the command string):
- * redirection/`tee` into worktree files (outside /tmp, /dev/null),
- * `sed -i`/`perl -i*`, formatter `--write`/`--fix`, `gofmt -w`,
- * `clang-format -i`. NOT airtight by design (e.g. `cp`, interpreter
- * writes) — the prompt pairs this with a before/after `git status` check.
+ * redirection (`>`, `>>`, `>|` clobber, `>&` with fd duplication/close
+ * forms `N>&M`/`>&-` still allowed) or `tee` into worktree files (outside
+ * normalized /tmp, /var/tmp, /dev/null; `..` traversal resolves before the
+ * check), `sed -i`/`perl -i*` and GNU `--in-place[=SUFFIX]`, formatter
+ * `--write`/`--fix`, `gofmt -w`, `clang-format -i`. NOT airtight by design
+ * (e.g. `cp`, interpreter writes) — the prompt pairs this with a
+ * before/after `git status` check.
  * Returns a short pattern label, or null when no mutation is visible.
  */
 function verifierShellMutation(event: unknown): string | null {
@@ -8460,15 +8525,23 @@ function verifierShellMutation(event: unknown): string | null {
   const cmd = parts.join(" ");
   if (cmd.trim() === "") return null;
   const allowedTarget = (target: string): boolean => {
-    const t = target.replace(/^["']|["']$/g, "");
-    return t.startsWith("&") || t === "/dev/null" || t === "/tmp" || t.startsWith("/tmp/") || t.startsWith("/var/tmp/");
+    const t = normalize(target.replace(/^["']|["']$/g, ""));
+    return (
+      t === "/dev/null" ||
+      t === "/tmp" ||
+      t.startsWith("/tmp/") ||
+      t === "/var/tmp" ||
+      t.startsWith("/var/tmp/")
+    );
   };
-  // #488 #16: redirection detection is quote/escape-aware. Operators inside
-  // quotes or backslash-escaped are operands (`grep -n '=>'`, `"a > b"`,
-  // `a \> b`); a real operator's target is unquoted (`> "out.txt"`) before
-  // allowedTarget classifies /dev/null, /tmp and &fd duplications.
-  const redirectTargets = (command: string): string[] => {
-    const targets: string[] = [];
+  // #488 #16, #780: redirection detection is quote/escape-aware. Operators
+  // inside quotes or backslash-escaped are operands (`grep -n '=>'`,
+  // `"a > b"`, `a \> b`); a real operator's target is unquoted
+  // (`> "out.txt"`) before allowedTarget classifies /dev/null and normalized
+  // /tmp paths; `>&` marks fdDup so `2>&1`, `>&2`, `2>&-` stay allowed
+  // while `>&file` writes are denied like other redirections.
+  const redirectTargets = (command: string): Array<{ target: string; fdDup: boolean }> => {
+    const targets: Array<{ target: string; fdDup: boolean }> = [];
     let index = 0;
     while (index < command.length) {
       const ch = command.charAt(index);
@@ -8495,7 +8568,16 @@ function verifierShellMutation(event: unknown): string | null {
         index += 1;
         continue;
       }
-      index += command.charAt(index + 1) === ">" ? 2 : 1;
+      let fdDup = false;
+      const next = command.charAt(index + 1);
+      if (next === ">" || next === "|") {
+        index += 2;
+      } else if (next === "&") {
+        fdDup = true;
+        index += 2;
+      } else {
+        index += 1;
+      }
       while (index < command.length && /\s/.test(command.charAt(index))) index += 1;
       let target = "";
       while (index < command.length) {
@@ -8525,21 +8607,17 @@ function verifierShellMutation(event: unknown): string | null {
           continue;
         }
         if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "&" || c === "|") {
-          if (c === "&" && target === "") {
-            target += c;
-            index += 1;
-            continue;
-          }
           break;
         }
         target += c;
         index += 1;
       }
-      if (target !== "") targets.push(target);
+      if (target !== "") targets.push({ target, fdDup });
     }
     return targets;
   };
-  for (const target of redirectTargets(cmd)) {
+  for (const { target, fdDup } of redirectTargets(cmd)) {
+    if (fdDup && (/^\d+$/.test(target) || target === "-")) continue;
     if (!allowedTarget(target)) return "output redirection into a file";
   }
   for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
@@ -8548,6 +8626,7 @@ function verifierShellMutation(event: unknown): string | null {
   }
   const patterns: Array<[RegExp, string]> = [
     [/\b(?:sed|perl)\b[^;&|]*\s-[a-zA-Z]*i(?:[\s.]|$)/, "in-place editor (sed/perl -i)"],
+    [/\b(?:sed|perl)\b[^;&|]*\s--in-place(?:=|\s|$)/, "in-place editor (sed/perl --in-place)"],
     [/\s--(?:write|fix)(?:\s|=|$)/, "formatter write flag (--write/--fix)"],
     [/\bgofmt\b[^;&|]*\s-w(?:\s|$)/, "gofmt -w"],
     [/\bclang-format\b[^;&|]*\s-i(?:\s|$)/, "clang-format -i"],
