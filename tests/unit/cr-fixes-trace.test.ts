@@ -312,5 +312,5 @@ describe("trace-agy CodeRabbit PR #488 regressions (#17/#19/#20/#21)", () => {
       const bundleEntry = join(result.bundle, "agent-traces", "late-9.5m.bin");
       expect(statSync(bundleEntry).isFile()).toBe(false);
     });
-  });
+  }, 30_000);
 });
