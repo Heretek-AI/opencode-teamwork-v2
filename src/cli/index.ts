@@ -880,8 +880,13 @@ export interface CoreSeam {
   markMemberKilled?: (runDir: string, name: string, input: RunDirInput) => unknown;
   /** Tier 3E: load run.json (workflowTiers surface for `tiers --list`). */
   loadRun?: (runDir: string, input: RunDirInput) => unknown;
-  /** Tier 3E-A contract: detectStall({members, board, doneSeq}, options?) -> StallReport. */
-  detectStall?: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) => unknown;
+  /** Tier 3E-A contract: detectStall({members, board, doneSeq, channels?}, options?) -> StallReport. */
+  detectStall?: (input: {
+    members: unknown[];
+    board: unknown[];
+    doneSeq: number | null;
+    channels?: readonly { name: string; archived?: boolean }[];
+  }) => unknown;
   /** Tier 3E-A contract: setWorkflowTier(runDir, tier, ref|null, options?) -> ref|null. */
   setWorkflowTier?: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) => unknown;
   /** #350: append a board message by runDir (post/wake). */
@@ -1029,7 +1034,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   const detectStallT =
     typeof mod["detectStall"] === "function"
       ? (mod["detectStall"] as (
-          input: { members: unknown[]; board: unknown[]; doneSeq: number | null },
+          input: {
+            members: unknown[];
+            board: unknown[];
+            doneSeq: number | null;
+            channels?: readonly { name: string; archived?: boolean }[];
+          },
           options?: StoreOptions & { now?: string },
         ) => unknown)
       : undefined;
@@ -1159,8 +1169,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     ...(detectStallT !== undefined
       ? {
           // #344: pass now so aged-working (hung) members stall here too.
-          detectStall: (input: { members: unknown[]; board: unknown[]; doneSeq: number | null }) =>
-            detectStallT(input, { now: new Date().toISOString() }),
+          detectStall: (input: {
+            members: unknown[];
+            board: unknown[];
+            doneSeq: number | null;
+            channels?: readonly { name: string; archived?: boolean }[];
+          }) => detectStallT(input, { now: new Date().toISOString() }),
         }
       : {}),
     ...(setWorkflowTierT !== undefined
@@ -2786,6 +2800,23 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   const detectStallFn = seamRequired(core.detectStall, "detectStall");
   const members = normalizeMemberRecords(await listMembersFn(runDir, { projectDir, env: io.env }));
   const board = normalizeBoardMessages(await core.readBoard(runId, { projectDir, env: io.env }));
+  // #747 seam: forward registry channel records so unknown/archived
+  // @#channel addresses follow real wake semantics in detectStall.
+  let channels: Array<{ name: string; archived: boolean }> | undefined;
+  if (typeof core.loadMembers === "function") {
+    const loaded = await core.loadMembers(runDir, { projectDir, env: io.env });
+    const loadedChannels = asRecord(loaded)?.["channels"];
+    if (Array.isArray(loadedChannels)) {
+      channels = [];
+      for (const entry of loadedChannels) {
+        const rec = asRecord(entry);
+        const name = rec === null ? undefined : pickString(rec, ["name"]);
+        if (name !== undefined) {
+          channels.push({ name, archived: rec?.["archived"] === true });
+        }
+      }
+    }
+  }
   // #593: doneSeq: last seq with a normalized coordinator author
   // (trim/strip-all-@/lowercase, matching the plugin's monitorDoneSeq) and
   // kind==="done" (null if none).
@@ -2794,7 +2825,14 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
     const author = message.from.trim().replace(/^@+/, "").toLowerCase();
     if (author === "coordinator" && message.kind === "done") doneSeq = message.seq;
   }
-  const report = normalizeStallReport(await detectStallFn({ members, board, doneSeq }));
+  const stallInput: {
+    members: unknown[];
+    board: unknown[];
+    doneSeq: number | null;
+    channels?: readonly { name: string; archived?: boolean }[];
+  } = { members, board, doneSeq };
+  if (channels !== undefined) stallInput.channels = channels;
+  const report = normalizeStallReport(await detectStallFn(stallInput));
   if (!report.stalled) {
     io.stdout("stall: none");
     return 0;

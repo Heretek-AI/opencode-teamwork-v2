@@ -8361,11 +8361,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         for (;;) {
           // --- one slice: load, detect, dormant checks, quota scan, alert gate.
           const board = readBoard(runDir, 0);
-          const members = loadMembers(runDir).members;
+          const registry = loadMembers(runDir);
+          const members = registry.members;
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
           // #344: pass now so stale-working (hung) members stop masking stalls.
-          const report = detectStall({ members, board, doneSeq }, { now: new Date().toISOString() });
+          // #747 seam: forward registry channel records so unknown/archived
+          // @#channel addresses follow real messagesFor wake semantics.
+          const report = detectStall(
+            { members, board, doneSeq, channels: registry.channels },
+            { now: new Date().toISOString() },
+          );
           lastReport = report;
           // #565: host abort wins before any slice side effect (quota scan,
           // alert post, dormancy state) — return aborted with the report.
@@ -8413,7 +8419,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           // or quiet-tick decision so a stale pre-scan [stall] can never push
           // the board head past [done], and external churn is judged fresh.
           const freshBoard = readBoard(runDir, 0);
-          const freshMembers = loadMembers(runDir).members;
+          const freshRegistry = loadMembers(runDir);
+          const freshMembers = freshRegistry.members;
           const freshHeadSeq =
             freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
           const freshDoneSeq = monitorDoneSeq(freshBoard);
@@ -8433,7 +8440,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           let sliceHeadSeq = headSeq;
           if (externalBoardMove) {
             sliceReport = detectStall(
-              { members: freshMembers, board: freshBoard, doneSeq: freshDoneSeq },
+              {
+                members: freshMembers,
+                board: freshBoard,
+                doneSeq: freshDoneSeq,
+                channels: freshRegistry.channels,
+              },
               { now: new Date().toISOString() },
             );
             sliceMembers = freshMembers;
@@ -8532,11 +8544,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (Date.now() >= callDeadline) {
             // Fresh report for the timeout return (no extra tick, no alert past the deadline).
             const freshBoard = readBoard(runDir, 0);
+            const freshRegistry = loadMembers(runDir);
             const freshReport = detectStall(
               {
-                members: loadMembers(runDir).members,
+                members: freshRegistry.members,
                 board: freshBoard,
                 doneSeq: monitorDoneSeq(freshBoard),
+                channels: freshRegistry.channels,
               },
               { now: new Date().toISOString() },
             );
@@ -8550,7 +8564,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): every agent call and every non-empty agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session (an empty-items agentMany returns [] without invoking the gate); with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
