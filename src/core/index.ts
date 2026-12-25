@@ -20,11 +20,11 @@
  * `^[a-z0-9-]{1,40}$`. Tier 3B v2 (#183): inside a git checkout the same
  * slug+hash rule is applied to the canonical git common dir's parent (the
  * main checkout path), so main checkouts and linked worktrees share one
- * store key; non-repos keep the canonical-dir rule. Listing/resolve
- * dual-read the legacy stores (v1 checkout-dir and v2 git-parent keys, both
- * with the old 31-char slug + 8-hex suffix) while new writes use the wide
- * key; {@link listRunsDetailed} also flags a run whose record `projectDir`
- * does not key back to the store segment it was found under. Runs also pin HEAD/branch/dirty into
+ * store key; non-repos keep the canonical-dir rule. Listing/resolve dual-read the legacy stores
+ * (v1 checkout-dir and v2 git-parent keys, both old 31-char slug + 8-hex suffix; #750 in a repo
+ * the v1 key set also covers every linked worktree listed by the repository) while new writes use
+ * the wide key; {@link listRunsDetailed} also flags a run whose record `projectDir` does not key
+ * back to the store segment it was found under. Runs also pin HEAD/branch/dirty into
  * `run.json` at creation and on {@link pinRunHead} (#186).
  *
  * Containment: a run dir must be exactly
@@ -93,9 +93,9 @@ export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
  * <64KB) and measures the WRITTEN pretty serialization in both
  * validateView and writeView (#423); `MAX_PLAN_BYTES` is an INCLUSIVE
  * maximum on the same WRITTEN pretty serialization in both validatePlan
- * and writePlan (#614), and the other two are INCLUSIVE maxima on UTF-8
- * byte length (board `text`, `run_create` goal). Exactly-at-cap is
- * accepted and cap+1 is refused. Core enforcement is the invariant;
+ * and writePlan (#614). `MAX_BOARD_TEXT_BYTES`/`MAX_GOAL_BYTES` are INCLUSIVE maxima on
+ * persisted JSON-escaped string bytes (#752: JSON.stringify UTF-8 content without quotes, escapes
+ * count); cap+1 refused. Core enforcement is the invariant;
  * plugin/CLI schemas only mirror them.
  */
 export const VIEW_MAX_BYTES = 64 * 1024;
@@ -120,9 +120,9 @@ export const MAX_BOARD_CHANNELS = 64;
  * payload caps above: every other persisted payload is byte-capped, so
  * `members.json` fields are too — they are re-parsed on hot paths
  * (wake derivation, status) for the run's whole lifetime. String caps
- * are INCLUSIVE maxima on UTF-8 byte length; name patterns carry their
- * own length bounds (24 chars, the MEMBER_PATTERN / CHANNEL_PATTERN
- * agy 1.6.3 parity bound).
+ * are INCLUSIVE maxima on persisted JSON-escaped string bytes (#752, like
+ * MAX_BOARD_TEXT_BYTES/MAX_GOAL_BYTES); name patterns carry their own 24-char
+ * length bounds (MEMBER_PATTERN / CHANNEL_PATTERN agy 1.6.3 parity bound).
  */
 export const MAX_REGISTRY_STRING_BYTES = 1024;
 export const MAX_CHANNEL_TOPIC_BYTES = 1024;
@@ -1515,14 +1515,21 @@ export function saveWorkflowSessionDepth(
  * v2 (git-parent, 31+8) and v1 (checkout-dir, 31+8) keys, de-duplicated.
  * Listing/resolve enumerate every entry; creation writes only to the first
  * and refuses runIds already present under any key.
+ * #750: inside a git repo, the legacy v1 key set also covers every linked
+ * worktree listed by the repository (repositoryLegacyV1Keys, deterministic
+ * sorted order), so a v1 store keyed on a linked worktree path stays
+ * visible and unshadowable from the main checkout. Genuine non-repos keep
+ * the historical [wide v3, legacy v2, legacy v1] derivation; broken git
+ * probes fail closed io before any key is returned. The write key is always
+ * first for createRun; legacy keys are read/collision-check only.
  */
 function projectStoreKeys(projectDir: string): string[] {
-  const keyInput = projectKeyInputFor(projectDir);
-  const keys = [
-    wideProjectKeyFromCanonical(keyInput),
-    projectKeyFromCanonical(keyInput),
-    legacyProjectKeyForProjectDir(projectDir),
-  ];
+  if (typeof projectDir !== "string" || projectDir.trim() === "") fail("invalid_project_dir", "projectDir must be a non-empty string");
+  const canonical = canonicalIfExists(projectDir);
+  const commonDir = gitCommonDirFor(canonical);
+  if (commonDir === null) return [...new Set([wideProjectKeyFromCanonical(canonical), projectKeyFromCanonical(canonical), legacyProjectKeyForProjectDir(projectDir)])];
+  const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+  const keys = [wideProjectKeyFromCanonical(keyInput), projectKeyFromCanonical(keyInput), ...repositoryLegacyV1Keys(canonical, keyInput)];
   return [...new Set(keys)];
 }
 
@@ -1673,10 +1680,7 @@ export function resolveRunDir(
   for (const key of keys) {
     const candidate = join(base, "opencode", "teamwork", key, runId);
     if (v2RunDir === "") v2RunDir = candidate;
-    if (pathExistsLstat(candidate)) {
-      assertNoSymlinkComponents(base, candidate);
-      return candidate;
-    }
+    if (pathExistsLstat(candidate) && runCandidateIsDirectory(base, candidate)) return candidate;
   }
   assertNoSymlinkComponents(base, v2RunDir);
   return v2RunDir;
@@ -1850,17 +1854,17 @@ function openRegularFileNoFollow(filePath: string): number {
   return fd;
 }
 
-/** Read a whole utf8 file through an `O_NOFOLLOW` fd (#165); never re-opens by path. */
-function readTextNoFollow(filePath: string): string {
+/** Read a whole utf8 file through an `O_NOFOLLOW` fd (#165); never re-opens by path (#748 strict UTF-8). */
+function readTextNoFollow(filePath: string, invalidUtf8Code: RunErrorCode = "invalid_json"): string {
   const fd = openRegularFileNoFollow(filePath);
   try {
-    return readFileSync(fd, "utf8");
+    return decodeUtf8TextOrFail(readFileSync(fd), invalidUtf8Code, filePath);
   } catch (error) {
+    if (error instanceof RunError) throw error;
     if (errorCode(error) === "ENOENT") fail("not_found", `file does not exist: ${filePath}`);
     return fail("io", `cannot read ${filePath}: ${errorMessage(error)}`);
   } finally {
-    // #442: the read outcome (content or primary error) is already
-    // determined; a close failure must not mask either.
+    // #442: outcome already determined; close failure must not mask it.
     closeSyncGuarded(fd);
   }
 }
@@ -2376,11 +2380,11 @@ function validateGoalOption(options?: CreateRunOptions): void {
     fail("invalid_input", "goal must be a string when provided");
   }
   if (options?.goal !== undefined) {
-    // #153: the goal is persisted in run.json and echoed by run_list, so it
-    // is capped like every other persistent payload (UTF-8 bytes, inclusive).
-    const goalBytes = byteLength(options.goal);
+    // #153/#752: goal payload cap on persisted JSON-escaped string bytes.
+    // The goal is persisted in run.json and echoed by run_list (inclusive).
+    const goalBytes = persistedJsonStringBytes(options.goal);
     if (goalBytes > MAX_GOAL_BYTES) {
-      fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (UTF-8, got ${goalBytes})`);
+      fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (persisted JSON string bytes, got ${goalBytes})`);
     }
   }
 }
@@ -3262,13 +3266,16 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
 function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunListing {
   const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
-  // Dual-read (#183, widened #310): enumerate the wide write-key store
-  // first, then the legacy v2/v1 stores (identical keys enumerated once).
-  // Collision rule (deterministic): when the same runId exists in several
-  // stores, the write-key entry wins and later copies surface as corrupt
-  // entries with code "duplicate_store" — never silently dropped, never
-  // double-listed as a run. A loaded record whose projectDir does not key
-  // back to its store segment surfaces as "project_mismatch" (#310).
+  // Dual-read (#183, widened #310, linked worktrees #750): enumerate the
+  // wide write-key store first, then the legacy v2/v1 stores (identical
+  // keys enumerated once). Collision rule (deterministic): when the same
+  // runId exists in several stores, the write-key entry wins and later
+  // copies surface as corrupt entries with code "duplicate_store" — never
+  // silently dropped, never double-listed as a run. A valid-runId
+  // non-directory entry surfaces corrupt (invalid_input) without entering
+  // the seen set, so it cannot hide a valid legacy run (#746). A loaded
+  // record whose projectDir does not key back to its store segment
+  // surfaces as "project_mismatch" (#310).
   const keys = projectStoreKeys(canonicalProject);
   const runs: RunHandle[] = [];
   const corrupt: CorruptRun[] = [];
@@ -3286,27 +3293,7 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
   const storeKeysForRecord = (recordProjectDir: string): string[] | null => {
     const cached = recordKeyCache.get(recordProjectDir);
     if (cached !== undefined) return cached;
-    // #9: a recorded projectDir that no longer exists (for example a
-    // removed linked checkout) has no observable repository identity —
-    // treat it as unknown and skip the mismatch check rather than keying
-    // it as a foreign path and misclassifying the run. Present dirs
-    // (including plain dirs) still go through the real key computation.
-    try {
-      lstatSync(recordProjectDir);
-    } catch (error) {
-      const code = errorCode(error);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        recordKeyCache.set(recordProjectDir, null);
-        return null;
-      }
-    }
-    let computed: string[] | null;
-    try {
-      computed = projectStoreKeys(recordProjectDir);
-    } catch (error) {
-      if (error instanceof RunError) computed = null;
-      else throw error;
-    }
+    const computed = recordProjectStoreKeys(recordProjectDir);
     recordKeyCache.set(recordProjectDir, computed);
     return computed;
   };
@@ -3338,8 +3325,8 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
         });
         continue;
       }
-      seenRunIds.add(entry.name);
       if (entry.isSymbolicLink()) {
+        seenRunIds.add(entry.name);
         corrupt.push({
           runDir: candidate,
           runId: entry.name,
@@ -3348,7 +3335,20 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
         });
         continue;
       }
-      if (!entry.isDirectory()) continue;
+      // #746: a stray non-directory entry (e.g. regular file) is corrupt
+      // state in its own right and must surface as such; it must NOT enter
+      // seenRunIds, or it would falsely mark a valid legacy run with the
+      // same runId as duplicate_store and silently hide it.
+      if (!entry.isDirectory()) {
+        corrupt.push({
+          runDir: candidate,
+          runId: entry.name,
+          code: "invalid_input",
+          error: `run entry is not a directory: ${candidate}`,
+        });
+        continue;
+      }
+      seenRunIds.add(entry.name);
       try {
         const handle = loadRun(candidate, options);
         const recordKeys = storeKeysForRecord(handle.projectDir);
@@ -3706,12 +3706,13 @@ export function doneMessage(text: string, from = "coordinator", channel?: string
   }
   const author = requireMemberName(from, "done message author");
   const body = text.startsWith("[done]") ? text : `[done] ${text}`;
-  // #153: same persistent-payload ceiling as any board post (UTF-8 bytes).
-  const bodyBytes = byteLength(body);
+  // #153/#752: same persistent-payload ceiling as any board post (inclusive
+  // cap on persisted JSON-escaped string bytes).
+  const bodyBytes = persistedJsonStringBytes(body);
   if (bodyBytes > MAX_BOARD_TEXT_BYTES) {
     fail(
       "invalid_board_message",
-      `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${bodyBytes})`,
+      `done message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${bodyBytes})`,
     );
   }
   // #318: an explicit home channel rides along (validated like any write);
@@ -3823,12 +3824,13 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input.text !== "string" || input.text.trim() === "") {
     fail("invalid_board_message", "message text must be a non-empty string");
   }
-  // #153: bound the persisted payload by UTF-8 bytes (not chars), inclusive.
-  const textBytes = byteLength(input.text);
+  // #153/#752: bound the persisted payload by persisted JSON-escaped string
+  // bytes (inclusive), so JSON escaping cannot exceed the cap.
+  const textBytes = persistedJsonStringBytes(input.text);
   if (textBytes > MAX_BOARD_TEXT_BYTES) {
     fail(
       "invalid_board_message",
-      `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
+      `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${textBytes})`,
     );
   }
   // #415: only an ABSENT kind defaults; null/non-string kinds fail closed
@@ -4461,6 +4463,7 @@ interface BoardTailSegment {
   byteStart: number;
   terminated: boolean;
   index: number;
+  utf8Valid: boolean; // false only for unterminated invalid-UTF-8 final segment (#748)
 }
 
 /** Count '\n' bytes in `[0, byteOffset)`; only used to correct line numbers on the fail-closed error path. */
@@ -4513,11 +4516,17 @@ function parseTailSegment(
  * needs a `\n` separator before the next append (#226); an unterminated
  * final line that is invalid JSON is a torn partial append to truncate
  * under lock, with seq from the previous line. A newline-terminated
- * invalid final line fails closed. Whole-board validation also gates
+ * invalid final line fails closed. #748: segments are decoded strictly per
+ * line; a terminated invalid-UTF-8 line fails `invalid_board_message`, an
+ * unterminated invalid-UTF-8 tail is torn-truncated (never kept as a
+ * U+FFFD message). Whole-board validation also gates
  * every append (#306) but runs OUTSIDE the board lock via
  * `validateBoardForAppend` (#572); under lock the append verifies this
  * file identity/tail and any valid extension, so the lock is never held
  * across an O(n) whole-board parse.
+ * #748 strictness: decodeBoardTailWindow decodes complete in-window raw
+ * segments (partial head discarded so split multibyte cannot false-fail);
+ * terminated invalid UTF-8 fails closed, only unterminated invalid is torn.
  */
 function readBoardTail(boardPath: string, noFollow: number): BoardTail {
   // Single open + fd fstat (#165, CodeQL js/file-system-race): O_NOFOLLOW
@@ -4559,33 +4568,9 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
         read += n;
       }
       const windowBuf = buf.subarray(0, read);
-      const all: BoardTailSegment[] = [];
-      let segStart = 0;
-      let ordinal = 0;
-      for (let i = 0; i < windowBuf.length; i += 1) {
-        if (windowBuf[i] === 10) {
-          all.push({
-            text: windowBuf.subarray(segStart, i).toString("utf8"),
-            byteStart: start + segStart,
-            terminated: true,
-            index: ordinal,
-          });
-          ordinal += 1;
-          segStart = i + 1;
-        }
-      }
-      if (segStart < windowBuf.length) {
-        all.push({
-          text: windowBuf.subarray(segStart).toString("utf8"),
-          byteStart: start + segStart,
-          terminated: false,
-          index: ordinal,
-        });
-      }
       // The first in-window segment is partial when the window starts
-      // mid-file; complete segments are the ones after the first '\n'.
-      const complete = start > 0 ? all.slice(1) : all;
-      segments = complete.filter((segment) => segment.text.trim() !== "");
+      // mid-file; decode only complete segments (#748).
+      segments = decodeBoardTailWindow(fd, windowBuf, start, boardPath);
       if (start === 0 || segments.length >= 2) break;
       windowBytes *= 2;
     }
@@ -4593,6 +4578,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
     const last = segments.at(-1);
     const prev = segments.at(-2);
     if (last === undefined) return { seq: 0, needsSeparator: false, ...identity };
+    if (!last.utf8Valid) return invalidUtf8TornTail(fd, boardPath, prev, last, identity);
     if (last.terminated) {
       const message = parseTailSegment(fd, boardPath, last, 0);
       return { seq: message.seq, needsSeparator: false, ...identity };
@@ -4736,7 +4722,11 @@ function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendS
   return { lastSeq, newlineCount, endsWithNewline, reusable };
 }
 
-/** Read + whole-board-validate the board OUTSIDE the board lock (#572). */
+/**
+ * Read + whole-board-validate the board OUTSIDE the board lock (#572).
+ * #748: raw bytes are strictly UTF-8 decoded via decodeBoardTextOrFail;
+ * invalid UTF-8 fails closed invalid_board_message (never lossy U+FFFD).
+ */
 function readBoardSnapshot(boardPath: string, noFollow: number): BoardAppendSnapshot {
   let fd: number;
   try {
@@ -4761,7 +4751,7 @@ function readBoardSnapshot(boardPath: string, noFollow: number): BoardAppendSnap
         mtimeMs: after.mtimeMs,
         ctimeMs: after.ctimeMs,
       };
-      content = buffer.toString("utf8");
+      content = decodeBoardTextOrFail(buffer, boardPath);
     } catch (error) {
       if (error instanceof RunError) throw error;
       fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
@@ -4806,7 +4796,10 @@ function validateBoardForAppend(
   }
 }
 
-/** Read a validated board extension range through O_NOFOLLOW, or null if the file identity changed. */
+/**
+ * Read a validated board extension range through O_NOFOLLOW, or null if the
+ * file identity changed. #748: strict UTF-8 decode, invalid fails closed.
+ */
 function readBoardExtension(
   boardPath: string,
   start: number,
@@ -4842,7 +4835,7 @@ function readBoardExtension(
       if (error instanceof RunError) throw error;
       fail("io", `cannot read board ${boardPath}: ${errorMessage(error)}`);
     }
-    return buffer.toString("utf8");
+    return decodeBoardTextOrFail(buffer, boardPath);
   } finally {
     closeSyncGuarded(fd);
   }
@@ -5095,7 +5088,7 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
   const boardPath = join(dir, "board.jsonl");
   let content: string;
   try {
-    content = readTextNoFollow(boardPath);
+    content = readTextNoFollow(boardPath, "invalid_board_message");
   } catch (error) {
     // A symlinked or swapped board fails closed through the O_NOFOLLOW
     // fd read (#165); a missing board is damage, not an empty board (#160).
@@ -5121,13 +5114,17 @@ export interface BoardRepairResult {
  * the lines that parse as strictly-increasing board messages — in their
  * original bytes and order, seq gaps preserved — and quarantine every
  * dropped line (invalid JSON, non-object, non-increasing seq, invalid
- * fields, torn tail) verbatim into a sibling
+ * fields, torn tail, or invalid UTF-8 #748) verbatim into a sibling
  * `board.jsonl.quarantine-<pid>-<rand>.log` written atomically BEFORE the
  * board rewrite. A healthy board is left byte-identical (no rewrite, no
  * quarantine file). Readers and appends fail closed on corruption until
  * this runs; after it, the board reads and appends normally, with seq
  * allocation continuing from the last kept seq. This is the ONLY heal
  * path — appends never silently drop lines.
+ * #748: lines are decoded strictly per line; an invalid-UTF-8 line is
+ * dropped (never kept as U+FFFD) and quarantined with its original bytes
+ * and terminator, while healthy lines remain byte-verbatim in the rewrite.
+ * A valid board therefore never contains invalid UTF-8 after repair.
  */
 export function repairBoard(runDir: string, options?: StoreOptions): BoardRepairResult {
   const dir = assertContainedRunDir(runDir, options);
@@ -5177,8 +5174,8 @@ export function repairBoard(runDir: string, options?: StoreOptions): BoardRepair
     const droppedLines: RawBoardLine[] = [];
     let previousSeq = 0;
     for (const rawLine of rawLines) {
-      const line = rawLine.bytes.toString("utf8");
-      if (line.trim() === "") continue;
+      const line = decodeUtf8Strict(rawLine.bytes);
+      if (line === null) { droppedLines.push(rawLine); continue; } else if (line.trim() === "") continue;
       try {
         const record = boardLineRecord(
           parseBoardLine(line, rawLine.index, boardPath),
@@ -5242,21 +5239,25 @@ export interface RunRepairResult {
 
 /**
  * Heal a corrupt `run.json` (#307, the repairBoard-pattern surface for the
- * run record): under the board lock, quarantine the corrupt bytes
- * verbatim to a sibling `run.json.quarantine-<pid>-<rand>.log` written
- * atomically BEFORE the replacement, then publish a rebuilt record
- * (`runId` from the directory segment, `projectDir`/`createdAt`/`goal`
- * from the operator input — the original values are unrecoverable from
- * corrupt bytes, which is exactly why they are quarantined, not edited).
- * A healthy record is left untouched (`restored: false`). A MISSING
+ * run record): under the board lock, quarantine the corrupt bytes verbatim
+ * to `run.json.quarantine-<pid>-<rand>.log` atomically BEFORE replacement,
+ * then publish a rebuilt record (`runId` from the directory segment,
+ * `projectDir`/`createdAt`/`goal` from the operator input — the originals
+ * are unrecoverable from corrupt bytes, which is why they are quarantined).
+ * A healthy record is left untouched (`restored: false`).
+ * #753: a parseable record whose `projectDir` does not key back to the
+ * store segment it lives under is corrupt (`project_mismatch`, same rule as
+ * {@link listRunsDetailed}); a recorded projectDir that no longer exists
+ * (ENOENT/ENOTDIR, e.g. a removed linked checkout) or whose key probe fails
+ * is treated as unknown/healthy per #9 and left untouched. A mismatched
+ * record heals via this same quarantine-raw-bytes + rebuild path. A MISSING
  * `run.json` fails `not_found`: only an unpublished mid-create orphan
  * (initialization files with a proven dead creator marker, or an empty
  * dir, #308) is adopted by {@link reapOrphanRunDir} + `createRun`; a
- * published run with board/members history is NOT reapable (#573) and
- * its `run.json` must be restored cautiously, never by inventing a
- * record here or routing it into the destructive reap path.
- * Symlink/io corruption fails closed without quarantining.
- * Repair the run before {@link repairMembers} (which gates on loadRun).
+ * published run with board/members history is NOT reapable (#573) and its
+ * `run.json` must be restored cautiously, never by inventing a record here
+ * or routing it into the destructive reap path. Symlink/io corruption
+ * fails closed without quarantining; repair via repairMembers after loadRun.
  */
 export function repairRun(
   runDir: string,
@@ -5284,8 +5285,7 @@ export function repairRun(
   const runPath = join(dir, "run.json");
   return withBoardLock(dir, (lock, lockPath) => {
     try {
-      parseRunRecord(readJsonFile(runPath), dir);
-      return { restored: false, quarantinePath: null };
+      if (runRecordKeysMatchStore(runPath, dir, storeKey)) return { restored: false, quarantinePath: null };
     } catch (error) {
       if (error instanceof RunError && error.code === "not_found") {
         fail(
@@ -5860,11 +5860,11 @@ function registryStringFailure(raw: unknown, what: string): string | null {
   if (hasControlChars(raw)) {
     return `${what} must not contain control characters: ${boundedEcho(raw)}`;
   }
-  // #410: registry strings persist in members.json and are re-parsed on
-  // hot paths — cap them like every other persisted payload.
-  const bytes = byteLength(raw);
+  // #410/#752: registry strings persist JSON-escaped in members.json and are
+  // re-parsed on hot paths — cap them by persisted JSON-escaped string bytes.
+  const bytes = persistedJsonStringBytes(raw);
   if (bytes > MAX_REGISTRY_STRING_BYTES) {
-    return `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
+    return `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`;
   }
   return null;
 }
@@ -6044,10 +6044,10 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(raw["name"], `${what}.name`);
   if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
-  const topicBytes = byteLength(raw["topic"]);
+  const topicBytes = persistedJsonStringBytes(raw["topic"]);
   if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
     return failInvalidMember(
-      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
     );
   }
   const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
@@ -6130,14 +6130,14 @@ function loadMembersUnlocked(dir: string): MembersFile {
 }
 
 /**
- * Locked load-modify-write: acquire the board lock, run the unlocked
- * mutator, write atomically iff it reports a change, always release.
- * Mutators must not call exported mutating members ops (deadlock).
+ * Locked load-modify-write: gate `run.json` first (#744, invalid_json/not_found refuse before members load), then acquire the board lock, run the unlocked mutator, write atomically iff changed; mutators must not call exported mutating members ops.
  */
 function mutateMembers<T>(
   dir: string,
   mutator: (registry: MembersFile) => { value: T; changed: boolean },
+  options?: MembersOptions,
 ): T {
+  gateRegistryMutation(dir, options);
   const boardPath = join(dir, "board.jsonl");
   const lockPath = `${boardPath}.lock`;
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
@@ -6429,7 +6429,7 @@ export function addMember(
     if (validated.quotaRemaining !== undefined) record.quotaRemaining = validated.quotaRemaining;
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
-  });
+  }, options);
 }
 
 /**
@@ -6489,7 +6489,7 @@ export function bindMemberSession(
     if (boundRole !== undefined) member.role = boundRole;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  });
+  }, options);
 }
 
 interface ValidatedMemberPatch {
@@ -6592,7 +6592,7 @@ export function updateMember(
     if (member.state === "killed" && member.killedAt === undefined) member.killedAt = now;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  });
+  }, options);
 }
 
 /**
@@ -6615,7 +6615,7 @@ export function markMemberKilled(
     member.killedAt = now;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  });
+  }, options);
 }
 
 /** Create a channel; `"main"` (always pre-created) and duplicates refuse. */
@@ -6631,10 +6631,10 @@ export function createChannel(
   const name = requireRegistryChannelName(input.name, "channel name");
   const topic = input.topic === undefined ? "" : (() => {
     if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
-    const topicBytes = byteLength(input.topic);
+    const topicBytes = persistedJsonStringBytes(input.topic);
     if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
       return failInvalidMember(
-        `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
+        `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
       );
     }
     return input.topic;
@@ -6654,7 +6654,7 @@ export function createChannel(
     const record: ChannelRecord = { name, topic, creator, archived: false };
     registry.channels.push(record);
     return { value: { ...record }, changed: true };
-  });
+  }, options);
 }
 
 /** Archive a channel; `"main"` refuses, unknown channels refuse. Repeat archive is a no-op. */
@@ -6668,7 +6668,7 @@ export function archiveChannel(runDir: string, name: string, options?: MembersOp
     if (channel.archived) return { value: undefined, changed: false };
     channel.archived = true;
     return { value: undefined, changed: true };
-  });
+  }, options);
 }
 
 /**
@@ -6703,7 +6703,7 @@ export function subscribeMember(
     member.channels.push(channelName);
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  });
+  }, options);
 }
 
 /**
@@ -6734,7 +6734,7 @@ export function unsubscribeMember(
     member.channels = member.channels.filter((entry) => entry !== channelName);
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  });
+  }, options);
 }
 
 /**
@@ -9439,12 +9439,22 @@ export function assertModelAvailable(input: ModelAvailabilityInput): void {
 // Monitor stall detection + workflow tiers (Tier 3E-A, §3.5/Q7/R6)
 // ---------------------------------------------------------------------------
 
-/** Pure stall-detection input (§3.5): the registry members, the whole board, and the last coordinator `[done]` seq. */
+/**
+ * Pure stall-detection input (§3.5): the registry members, the whole board,
+ * the last coordinator `[done]` seq, and optionally the registry channel
+ * records (#747). `channels` mirrors `registry.channels` from members.json
+ * so the pure wake probe applies the #587/#634 channel existence/archive
+ * rules; absent means no non-main channel is known open (fail-closed:
+ * unknown/archived `@#channel` addresses wake nobody, as `messagesFor`
+ * with an empty registry channel list).
+ */
 export interface StallContext {
   members: MemberRecord[];
   board: BoardMessage[];
   /** Last seq with `from === "coordinator"` and `kind === "done"`, or null when none was posted. */
   doneSeq: number | null;
+  /** Registry channel records (#587/#634) for addressed-channel wake checks; absent = only `main` known open. */
+  channels?: readonly { name: string; archived?: boolean }[];
 }
 
 export type StallCause = "unaddressed-result" | "unanswered-mention" | "chain" | "idle" | "hung";
@@ -9477,19 +9487,37 @@ export type MonitorAlertReason = "changed" | "three-ticks" | "not-stalled" | "al
 
 const STALLED_WATCHER_STATES: ReadonlySet<MemberState> = new Set(["waiting", "stopped", "error"]);
 
-/** Wake options for one watcher, derived from its registry record (same derivation as `messagesFor`). */
-function stallWakeOptions(member: MemberRecord): WakesMemberOptions {
+/**
+ * Wake options for one watcher, derived from its registry record plus the
+ * registry channel records (#587/#634/#747): same derivation as
+ * `messagesFor`. `channels` defaults fail-closed to an empty registry
+ * channel list (only `main` known open) so unknown/archived `@#channel`
+ * addresses never count as wakes.
+ */
+function stallWakeOptions(
+  member: MemberRecord,
+  channels: readonly { name: string; archived?: boolean }[] = [],
+): WakesMemberOptions {
   const subscribedChannels = ["main"];
   for (const channel of member.channels) {
     if (channel !== "main" && !subscribedChannels.includes(channel)) subscribedChannels.push(channel);
   }
-  return { mentionsOnly: member.mentionsOnly, subscribedChannels, allChannels: isAllChannelMember(member) };
+  return {
+    mentionsOnly: member.mentionsOnly,
+    subscribedChannels,
+    allChannels: isAllChannelMember(member),
+    channels,
+  };
 }
 
 /** Total `wakesMember` probe for the pure scan: a blank/unusual member name simply never wakes. */
-function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
+function stallWakes(
+  message: BoardMessage,
+  member: MemberRecord,
+  channels: readonly { name: string; archived?: boolean }[] = [],
+): boolean {
   try {
-    return wakesMember(message, member.name, stallWakeOptions(member));
+    return wakesMember(message, member.name, stallWakeOptions(member, channels));
   } catch {
     return false;
   }
@@ -9519,6 +9547,8 @@ function stallWakes(message: BoardMessage, member: MemberRecord): boolean {
  * 1. `chain` — conservative wait-graph heuristic: two watchers whose EACH
  *    latest window post wakes the other (A's last post addresses B and B's
  *    last post addresses A, neither having posted since that post).
+ *    Addresses follow {@link wakesMember} with the registry channel state
+ *    from `input.channels` (#747).
  *    Cites both seqs; `waitingOn` = the pair.
  * 2. `unanswered-mention` — a post waking a `waiting|stopped` watcher
  *    with no later post FROM that watcher. Cites each such watcher's
@@ -9545,6 +9575,7 @@ export function detectStall(
 ): StallReport {
   const members = input.members ?? [];
   const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
+  const channels = input.channels ?? [];
   const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
   const doneSeq = input.doneSeq ?? null;
   const finished = doneSeq !== null && headSeq === doneSeq;
@@ -9636,7 +9667,7 @@ export function detectStall(
       const lastA = latestPostByAuthor.get(normalizeWakeIdentity(a.name));
       const lastB = latestPostByAuthor.get(normalizeWakeIdentity(b.name));
       if (lastA === undefined || lastB === undefined) continue;
-      if (stallWakes(lastA, b) && stallWakes(lastB, a)) {
+      if (stallWakes(lastA, b, channels) && stallWakes(lastB, a, channels)) {
         const citeSeqs = [lastA.seq, lastB.seq].sort((x, y) => x - y);
         return finish(
           "chain",
@@ -9655,7 +9686,7 @@ export function detectStall(
     const lastOwnSeq = lastPostSeqByAuthor.get(normalizeWakeIdentity(watcher.name)) ?? -1;
     let latest: number | null = null;
     for (const message of windowPosts) {
-      if (message.seq > lastOwnSeq && stallWakes(message, watcher)) latest = message.seq;
+      if (message.seq > lastOwnSeq && stallWakes(message, watcher, channels)) latest = message.seq;
     }
     if (latest !== null) unanswered.push({ member: watcher, seq: latest });
   }
@@ -9676,7 +9707,7 @@ export function detectStall(
   for (let index = windowPosts.length - 1; index >= 0; index -= 1) {
     const message = windowPosts[index];
     if (message === undefined) continue;
-    if (watchers.some((watcher) => stallWakes(message, watcher))) break;
+    if (watchers.some((watcher) => stallWakes(message, watcher, channels))) break;
     tail.unshift(message);
   }
   const lagging = watchers.filter((watcher) => watcher.lastReadSeq < headSeq);
@@ -9961,4 +9992,211 @@ export function setBoardLockOwnershipCheckHookForTest(
   hook: ((lockPath: string, stage: "before-seq" | "before-write") => void) | null,
 ): void {
   boardLockOwnershipCheckHookForTest = hook;
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers appended at EOF to keep doc-cited line anchors stable
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical legacy v1 keys for a git repo's worktrees (#750): the queried
+ * canonical checkout plus every `worktree <path>` entry listed by
+ * `git -C <canonical> worktree list --porcelain` (argv only; the key
+ * material path is included too for bare repos). Canonicalized and sorted
+ * so main and linked-worktree queries produce the same deterministic key
+ * order. Broken probes fail closed io via {@link failGitIo}.
+ */
+function repositoryLegacyV1Keys(canonical: string, keyInput: string): string[] {
+  const result = runGit(["-C", canonical, "worktree", "list", "--porcelain"]);
+  if (!gitOk(result)) {
+    return failGitIo(`git worktree list --porcelain failed in ${boundedEcho(canonical)}`, result);
+  }
+  const paths = new Set<string>([canonical, keyInput]);
+  for (const rawLine of result.stdout.split("\n")) {
+    if (!rawLine.startsWith("worktree ")) continue;
+    const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
+    if (listed === "" || !isAbsolute(listed)) continue;
+    paths.add(canonicalIfExists(listed));
+  }
+  return [...paths]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((worktreePath) => projectKeyFromCanonical(worktreePath, 31, 8));
+}
+
+/** True only for an existing directory run entry; symlinks refuse, stray files/resolve-skip (#746). */
+function runCandidateIsDirectory(base: string, candidate: string): boolean {
+  assertNoSymlinkComponents(base, candidate);
+  try {
+    return lstatSync(candidate).isDirectory();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    return fail("io", `cannot inspect run dir ${boundedEcho(candidate)}: ${errorMessage(error)}`);
+  }
+}
+
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Strict UTF-8 decode (#748): returns null for any invalid byte sequence
+ * (overlongs, lone surrogates, truncated sequences) instead of substituting
+ * U+FFFD. `ignoreBOM: true` preserves a leading BOM like
+ * `Buffer#toString("utf8")`, so valid persisted payloads decode identically.
+ */
+function decodeUtf8Strict(bytes: Uint8Array): string | null {
+  try {
+    return strictUtf8Decoder.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/** Strict text decode through a coded fail-closed RunError (#748). */
+function decodeUtf8TextOrFail(
+  bytes: Uint8Array,
+  invalidUtf8Code: RunErrorCode,
+  filePath: string,
+): string {
+  const content = decodeUtf8Strict(bytes);
+  if (content === null) fail(invalidUtf8Code, `invalid UTF-8 in ${filePath}`);
+  return content;
+}
+
+/** Strict board text decode: invalid UTF-8 fails `invalid_board_message` (#748). */
+function decodeBoardTextOrFail(bytes: Uint8Array, boardPath: string): string {
+  return decodeUtf8TextOrFail(bytes, "invalid_board_message", boardPath);
+}
+
+/**
+ * Persisted JSON-string payload ceiling measure (#752): UTF-8 bytes of the
+ * JSON.stringify-escaped string CONTENT (without the surrounding quotes),
+ * via the hoisted exact {@link jsonStringByteLength}. Escaping expansion
+ * (`\u00XX`, quotes/backslashes, lone surrogates) counts toward persisted
+ * caps, so an accepted string's serialized form stays within the cap.
+ */
+function persistedJsonStringBytes(content: string): number {
+  return jsonStringByteLength(content) - 2;
+}
+
+/**
+ * Store keys for a persisted run record's `projectDir`, or null when the
+ * mismatch check cannot observe an identity (#9/#310): a recorded project
+ * dir that no longer exists (ENOENT/ENOTDIR, e.g. a removed linked checkout)
+ * is treated as unknown, and a key computation that fails with a coded
+ * RunError (broken git probe) is likewise null rather than hiding an
+ * otherwise-loadable run. Shared by {@link listRunsDetailed} and
+ * {@link repairRun} (#753).
+ */
+function recordProjectStoreKeys(recordProjectDir: string): string[] | null {
+  try {
+    lstatSync(recordProjectDir);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+  }
+  try {
+    return projectStoreKeys(recordProjectDir);
+  } catch (error) {
+    if (error instanceof RunError) return null;
+    throw error;
+  }
+}
+
+/** True when the stored run record is healthy for this store segment (#753; parse errors propagate). */
+function runRecordKeysMatchStore(runPath: string, dir: string, storeKey: string): boolean {
+  const existing = parseRunRecord(readJsonFile(runPath), dir);
+  const recordKeys = recordProjectStoreKeys(existing.projectDir);
+  return recordKeys === null || recordKeys.includes(storeKey);
+}
+
+/**
+ * Decode complete in-window tail segments strictly per line (#748): the
+ * partial head when the window starts mid-file is discarded before decode
+ * so a split multibyte sequence cannot false-fail; terminated invalid UTF-8
+ * fails closed, an unterminated invalid final segment is returned marked
+ * `utf8Valid: false` for torn-tail truncation, and blank lines are skipped.
+ */
+function decodeBoardTailWindow(
+  fd: number,
+  windowBuf: Buffer,
+  start: number,
+  boardPath: string,
+): BoardTailSegment[] {
+  const rawPieces: Array<{
+    bytes: Buffer;
+    byteStart: number;
+    terminated: boolean;
+    index: number;
+  }> = [];
+  let segStart = 0;
+  let ordinal = 0;
+  for (let i = 0; i < windowBuf.length; i += 1) {
+    if (windowBuf[i] === 10) {
+      rawPieces.push({
+        bytes: windowBuf.subarray(segStart, i),
+        byteStart: start + segStart,
+        terminated: true,
+        index: ordinal,
+      });
+      ordinal += 1;
+      segStart = i + 1;
+    }
+  }
+  if (segStart < windowBuf.length) {
+    rawPieces.push({
+      bytes: windowBuf.subarray(segStart),
+      byteStart: start + segStart,
+      terminated: false,
+      index: ordinal,
+    });
+  }
+  const completeRaw = start > 0 ? rawPieces.slice(1) : rawPieces;
+  const segments: BoardTailSegment[] = [];
+  for (const raw of completeRaw) {
+    const decoded = decodeUtf8Strict(raw.bytes);
+    if (decoded === null) {
+      if (raw.terminated) {
+        const lineNumber = countNewlinesBefore(fd, raw.byteStart) + 1;
+        fail("invalid_board_message", `invalid UTF-8 on board line ${lineNumber} of ${boardPath}`);
+      }
+      segments.push({
+        text: "",
+        byteStart: raw.byteStart,
+        terminated: raw.terminated,
+        index: raw.index,
+        utf8Valid: false,
+      });
+      continue;
+    }
+    if (decoded.trim() === "") continue;
+    segments.push({
+      text: decoded,
+      byteStart: raw.byteStart,
+      terminated: raw.terminated,
+      index: raw.index,
+      utf8Valid: true,
+    });
+  }
+  return segments;
+}
+
+/** Torn-tail result for an unterminated invalid-UTF-8 final line (#748). */
+function invalidUtf8TornTail(
+  fd: number,
+  boardPath: string,
+  prev: BoardTailSegment | undefined,
+  last: BoardTailSegment,
+  identity: BoardFileIdentity,
+): BoardTail {
+  let prevSeq = 0;
+  if (prev !== undefined) prevSeq = parseTailSegment(fd, boardPath, prev, 0).seq;
+  return { seq: prevSeq, needsSeparator: false, truncateTo: last.byteStart, ...identity };
+}
+
+/** #744 publication gate for registry mutations: corrupt/missing run.json refuses before members.json. */
+function gateRegistryMutation(dir: string, options?: MembersOptions): void {
+  if (options !== undefined) {
+    loadRun(dir, options);
+  } else {
+    parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
+  }
 }
