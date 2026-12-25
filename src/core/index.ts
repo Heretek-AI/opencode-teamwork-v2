@@ -10372,6 +10372,10 @@ function decodeBoardTextOrFail(bytes: Uint8Array, boardPath: string): string {
  * posts, fail-closed garbage-only), preserving readBoardTail's truncate-heal.
  */
 function decodeBoardSnapshotText(bytes: Uint8Array, boardPath: string): string {
+  // Fast path: valid UTF-8 decodes once (large-board validation stays O(n)
+  // with one decoder call); only corrupt-byte fallback walks lines.
+  const whole = decodeUtf8Strict(bytes);
+  if (whole !== null) return whole;
   const parts: string[] = [];
   let start = 0;
   let lineNumber = 1;
