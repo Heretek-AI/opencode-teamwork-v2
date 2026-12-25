@@ -1072,15 +1072,15 @@ const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
 const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
 
 function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): string {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(projectDir);
-  return join(base, key, "workflow-depths.json");
+  return join(base, "opencode", "teamwork", key, "workflow-depths.json");
 }
 
 function workflowDepthActiveFilePath(projectDir: string, options?: StoreOptions): string {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(projectDir);
-  return join(base, key, WORKFLOW_DEPTH_ACTIVE_FILE);
+  return join(base, "opencode", "teamwork", key, WORKFLOW_DEPTH_ACTIVE_FILE);
 }
 
 function validateWorkflowDepthEntry(
@@ -1113,7 +1113,7 @@ export function loadWorkflowSessionDepths(
   projectDir: string,
   options?: StoreOptions,
 ): Record<string, number> {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthsFilePath(projectDir, options);
   assertNoSymlinkComponents(base, filePath);
   let content: string;
@@ -1170,7 +1170,7 @@ function loadWorkflowDepthActiveIDs(
   projectDir: string,
   options?: StoreOptions,
 ): Set<string> {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthActiveFilePath(projectDir, options);
   assertNoSymlinkComponents(base, filePath);
   let content: string;
@@ -1212,7 +1212,7 @@ function saveWorkflowDepthActiveIDs(
   active: ReadonlySet<string>,
   options?: StoreOptions,
 ): void {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthActiveFilePath(projectDir, options);
   ensureDirectoryWithin(base, dirname(filePath));
   assertNoSymlinkComponents(base, filePath);
@@ -1244,7 +1244,7 @@ function withWorkflowDepthActiveLock<T>(
   options: StoreOptions | undefined,
   operation: () => T,
 ): T {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthActiveFilePath(projectDir, options);
   ensureDirectoryWithin(base, dirname(filePath));
   assertNoSymlinkComponents(base, filePath);
@@ -1280,16 +1280,16 @@ export function saveWorkflowSessionDepths(
   depths: ReadonlyMap<string, number> | Record<string, number>,
   options?: StoreOptions,
 ): void {
-  const base = storeRootPath(options);
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthsFilePath(projectDir, options);
-  ensureDirectoryWithin(base, dirname(filePath));
-  assertNoSymlinkComponents(base, filePath);
   const normalized = normalizeWorkflowDepthsForWrite(depths, filePath);
   const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
   if (byteLength(serialized) > MAX_WORKFLOW_DEPTHS_BYTES) {
     fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap`);
   }
-  writeJsonAtomic(filePath, normalized);
+  withWorkflowDepthsLockAt(base, filePath, () => {
+    writeWorkflowDepthsFileUnlocked(base, filePath, normalized);
+  });
 }
 
 /**
@@ -1467,12 +1467,12 @@ function workflowDepthProtectedSessionIDs(
 }
 
 /**
- * Record one created session's spawn depth (read-modify-write, fail-closed).
- * At the entry cap, provably-dead entries (not bound to a live member, not
- * pending removal, not caller-protected) are pruned first (#657 P3);
- * entries for bound/pending sessions are never pruned. When no dead
- * entries exist the write still refuses, now naming the store file and
- * the remedy instead of bricking every later spawn silently.
+ * Record one created session's spawn depth (read-modify-write, fail-closed),
+ * serialized under the per-project workflow-depths lock (#720) so concurrent
+ * writers never lose entries. At the entry cap, provably-dead entries (not
+ * bound to a live member, not pending removal, not protected) are pruned
+ * first (#657 P3); bound/pending sessions are never pruned. When no dead
+ * entries exist the write still refuses, naming the store file and remedy.
  */
 export function saveWorkflowSessionDepth(
   projectDir: string,
@@ -1481,33 +1481,33 @@ export function saveWorkflowSessionDepth(
   options?: StoreOptions,
   protectedSessionIDs?: Iterable<string>,
 ): void {
+  const base = canonicalIfExists(xdgDataHome(options));
   const filePath = workflowDepthsFilePath(projectDir, options);
   const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
-  const current = loadWorkflowSessionDepths(projectDir, options);
-  const isNew = !(validated.sessionID in current);
-  if (isNew && Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
-    let protectedIDs: Set<string>;
-    try {
-      protectedIDs = workflowDepthProtectedSessionIDs(projectDir, options, protectedSessionIDs);
-    } catch (error) {
-      fail(
-        "invalid_input",
-        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and dead entries could not be proven prunable (${errorMessage(error)}); remedy: repair or remove the corrupt runs in the project store, or remove ${filePath} manually`,
-      );
+  withWorkflowDepthsLockAt(base, filePath, () => {
+    const current = loadWorkflowSessionDepths(projectDir, options);
+    const isNew = !(validated.sessionID in current);
+    if (isNew && Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+      let protectedIDs: Set<string>; try {
+        protectedIDs = workflowDepthProtectedSessionIDs(projectDir, options, protectedSessionIDs);
+      } catch (error) {
+        fail(
+          "invalid_input",
+          `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and dead entries could not be proven prunable (${errorMessage(error)}); remedy: repair or remove the corrupt runs in the project store, or remove ${filePath} manually`,
+        );
+      }
+      protectedIDs.add(validated.sessionID);
+      for (const id of Object.keys(current)) if (!protectedIDs.has(id)) delete current[id];
+      if (Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
+        fail(
+          "invalid_input",
+          `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and every remaining entry is bound to a live member or pending removal; remedy: kill bound members (swarm_kill) or let pending removals drain, or remove ${filePath} manually`,
+        );
+      }
     }
-    protectedIDs.add(validated.sessionID);
-    for (const id of Object.keys(current)) {
-      if (!protectedIDs.has(id)) delete current[id];
-    }
-    if (Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
-      fail(
-        "invalid_input",
-        `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTH_ENTRIES}-entry cap and every remaining entry is bound to a live member or pending removal; remedy: kill bound members (swarm_kill) or let pending removals drain, or remove ${filePath} manually`,
-      );
-    }
-  }
-  current[validated.sessionID] = validated.depth;
-  saveWorkflowSessionDepths(projectDir, current, options);
+    current[validated.sessionID] = validated.depth;
+    writeWorkflowDepthsFileUnlocked(base, filePath, prepareWorkflowDepthsForWrite(current, filePath));
+  });
 }
 
 /**
@@ -2423,10 +2423,10 @@ function refuseExistingRunDir(runDir: string): never {
 
 /**
  * Creator marker for mid-create orphans (#308): written into the fresh
- * run dir immediately after mkdir and removed once `run.json` publishes
- * (the run is then discoverable and no longer an orphan). A SIGKILLed
- * creator leaves `{pid}:{hex}` behind, letting a later reap prove the
- * creator dead instead of guessing from age alone.
+ * run dir immediately after mkdir and removed immediately before
+ * `run.json` publishes (#743). A SIGKILLed creator leaves `{pid}:{hex}`
+ * behind, letting a later reap prove the creator dead instead of
+ * guessing from age alone.
  */
 const CREATE_OWNER_FILE = "create-owner";
 const CREATE_ORPHAN_GRACE_MS = 60_000;
@@ -2460,6 +2460,7 @@ interface OrphanSnapshot {
   mtimeMs: number;
   entries: string[];
   marker: string | null;
+  history: boolean;
 }
 
 /**
@@ -2490,7 +2491,7 @@ function orphanSnapshot(runDir: string): OrphanSnapshot | null {
       else return null;
     }
   }
-  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker };
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker, history: orphanHasPublishedHistory(runDir) };
 }
 
 /**
@@ -2498,8 +2499,8 @@ function orphanSnapshot(runDir: string): OrphanSnapshot | null {
  * published `run.json`; anything else (operator files, a live run) is
  * not reapable. Allowlisted names are necessary, never sufficient: the
  * caller still requires proven orphanhood (a valid dead creator marker,
- * or an empty marker-less dir) so a published run missing `run.json`
- * with board/members history is preserved (#573).
+ * or an empty marker-less dir) AND no published history (#743), so a
+ * published run missing `run.json` is preserved (#573).
  */
 function orphanEntriesReapable(entries: readonly string[]): boolean {
   return entries.every(
@@ -2532,28 +2533,27 @@ export function setOrphanReapAfterRenameHookForTest(
 
 /**
  * Reap a SIGKILL-mid-create orphan dir (#308) iff orphanhood is proven:
- * no `run.json`, only initialization files (or nothing), AND either:
- * - a present creator marker parses as a complete `<pid>:<hex>` token
- *   whose pid is proven dead (`kill(pid, 0)` ESRCH — our own pid, a live
- *   pid, EPERM, or a malformed/ambiguous marker is never reaped), or
- * - no marker exists at all AND the dir is empty, aged past
- *   {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck (the only
- *   window is a kill between mkdir and the marker write).
- * A marker-less or malformed-marker dir holding board/members history is
- * NOT an orphan (#573): it could be a published run whose `run.json` went
- * missing, so age alone never destroys it. Race-safe like stale-lock
- * reclaim (#224): the dir is renamed aside and re-verified before
- * deletion; on mismatch it is renamed back, and when the path was
- * reoccupied meanwhile the moved copy is preserved (never recursively
- * deleted, #8), marked `.preserve` (or renamed to `.preserved-`) so
- * listing sweeps keep it, and the reap fails closed (`io`) naming it —
- * never split-brain: unpublished dirs hold no posts, creator files stay.
- * Caller must have containment-verified `runDir` already (no symlinked
- * components); new callers must run `assertNoSymlinkComponents` first.
+ * no `run.json`, only initialization files (or nothing), no published
+ * history (empty board, coordinator-only/absent members, #743), AND either:
+ * - a present creator marker is a complete `<pid>:<hex>` token whose pid
+ *   is proven dead (`kill(pid, 0)` ESRCH — own/live pid, EPERM, malformed
+ *   or ambiguous markers are never reaped), or
+ * - no marker exists AND the dir is empty, aged past
+ *   {@link CREATE_ORPHAN_GRACE_MS} and stable across a recheck (a kill
+ *   between mkdir and marker write).
+ * A valid dead marker never authorizes deleting published history (#743);
+ * a marker-less/malformed dir with board/members history is not an orphan
+ * (#573). Race-safe (#224): renamed aside and re-verified incl. history
+ * before deletion; on mismatch renamed back, reoccupied paths preserve the
+ * moved copy (never recursively deleted, #8) as `.preserve`/`.preserved-`
+ * so listings keep it, and the reap fails closed (`io`) naming it — never
+ * split-brain: unpublished dirs hold no posts, creator files stay. Caller
+ * has containment-verified `runDir`; new callers assertNoSymlinkComponents
+ * first.
  */
 function tryReapOrphanRunDir(runDir: string): boolean {
   const snap1 = orphanSnapshot(runDir);
-  if (snap1 === null || !orphanEntriesReapable(snap1.entries)) return false;
+  if (snap1 === null || !orphanEntriesReapable(snap1.entries) || snap1.history) return false;
   const markerPresent = snap1.entries.includes(CREATE_OWNER_FILE);
   let markerToken: string | null = null;
   if (markerPresent) {
@@ -2598,7 +2598,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
   const moved = orphanSnapshot(trashPath);
   const matches =
     moved !== null &&
-    orphanEntriesReapable(moved.entries) &&
+    orphanEntriesReapable(moved.entries) && moved.history === snap1.history &&
     moved.entries.join("\n") === snap1.entries.join("\n") &&
     (markerToken === null || moved.marker === markerToken);
   if (matches) {
@@ -2622,14 +2622,13 @@ function tryReapOrphanRunDir(runDir: string): boolean {
 }
 
 /**
- * Reap a proven mid-create orphan for a contained run dir (#308):
- * returns true iff an orphan (no `run.json`, initialization files only,
- * either a valid dead creator marker or an empty marker-less dir aged +
- * stable) was removed. Published runs (including one whose `run.json`
- * went missing but still holds board history/members, #573), live or
- * malformed markers, symlinks, and dirs holding unknown files return
- * false untouched. After a reap, `createRun` with the same id succeeds
- * instead of failing `already_exists` forever.
+ * Reap a proven mid-create orphan for a contained run dir (#308): returns
+ * true iff an orphan (no `run.json`, initialization files only, no
+ * published history — empty board, coordinator-only/absent members, #743 —
+ * dead marker or empty marker-less dir aged + stable) was removed. Published
+ * runs (incl. missing `run.json` with history, #573), live/malformed
+ * markers, symlinks, and dirs holding unknown files return false untouched.
+ * After a reap, `createRun` with the same id succeeds (no `already_exists`).
  */
 export function reapOrphanRunDir(runDir: string, options?: StoreOptions): boolean {
   const dir = assertContainedRunDir(runDir, options);
@@ -2666,6 +2665,7 @@ interface CreateDirOwnership {
   dev: number;
   ino: number;
   markerToken: string | null;
+  markerRemoved: boolean;
 }
 
 /**
@@ -2692,7 +2692,7 @@ function claimFreshRunDir(runDir: string): CreateDirOwnership {
   if (entries.length > 0) {
     fail("already_exists", `run dir ${runDir} was replaced by another creator during creation`);
   }
-  return { dev: stats.dev, ino: stats.ino, markerToken: null };
+  return { dev: stats.dev, ino: stats.ino, markerToken: null, markerRemoved: false };
 }
 
 function runDirIdentityMatches(runDir: string, ownership: CreateDirOwnership): boolean {
@@ -2817,10 +2817,9 @@ function assertRunDirOwnedForPublish(runDir: string, ownership: CreateDirOwnersh
 
 /**
  * #580: failure cleanup removes the run dir only when dev+ino identity
- * matches AND our marker token matches (or the pre-marker fresh state).
- * If identity differs but our token-verified marker landed in the foreign
- * dir, remove only that marker file; never touch the successor's dir or
- * files.
+ * matches our marker token (or pre-marker fresh state, or #743 marker
+ * already removed before publish). If identity differs, remove only our
+ * token-verified marker; never touch a foreign dir, run.json, or unknown entries.
  */
 function removeOwnedCreateDir(
   runDir: string,
@@ -2829,7 +2828,7 @@ function removeOwnedCreateDir(
 ): boolean {
   if (runDirIdentityMatches(runDir, ownership)) {
     let ours = true;
-    if (ownership.markerToken !== null) {
+    if (!ownership.markerRemoved && ownership.markerToken !== null) {
       try {
         ours =
           readTextNoFollow(join(runDir, CREATE_OWNER_FILE)) === ownership.markerToken;
@@ -2854,11 +2853,12 @@ function removeOwnedCreateDir(
             !createArtifacts.has(name) &&
             !/\.tmp-[0-9]+-[0-9a-f]+$/.test(name),
         ) ||
-        entries.includes("run.json")
+        entries.includes("run.json") ||
+        (ownership.markerRemoved && entries.includes(CREATE_OWNER_FILE))
       ) {
         ours = false;
       }
-      if (ownership.markerToken === null && entries.some((name) => name !== CREATE_OWNER_FILE)) {
+      if (ownership.markerToken === null && !ownership.markerRemoved && entries.some((name) => name !== CREATE_OWNER_FILE)) {
         ours = false;
       }
     }
@@ -2874,7 +2874,7 @@ function removeOwnedCreateDir(
       }
     }
   }
-  if (ownership.markerToken !== null) {
+  if (ownership.markerToken !== null && !ownership.markerRemoved) {
     removeOwnedMarkerIfToken(runDir, ownership.markerToken);
   }
   return false;
@@ -2999,9 +2999,9 @@ function createRunAttempt(
     // token-verified marker if one raced into the foreign dir.
     assertRunDirIdentity(runDir, ownership, "before writing create-owner marker");
     assertRunDirOnlyEntries(runDir, [], "before writing create-owner marker");
-    // #308+#446 combined: owner marker first (orphan reaping evidence),
-    // board/members init WITHOUT run.json, survey, then the single
-    // atomic publish last; the marker drops only after publish.
+    // #308+#446+#743 combined: owner marker first (orphan reaping evidence),
+    // board/members init WITHOUT run.json, survey, remove verified marker,
+    // then atomic publish last (never a dead marker on a published run).
     ownership.markerToken = writeCreateOwnerMarker(runDir);
     assertRunDirIdentity(runDir, ownership, "before initializing run dir");
     assertRunDirOnlyEntries(
@@ -3023,13 +3023,13 @@ function createRunAttempt(
       if (survey.branch !== undefined) record.branch = survey.branch;
       if (survey.dirty !== undefined) record.dirty = survey.dirty;
     }
-    // #580: re-verify dev+ino ownership, our marker token, and that no
-    // run.json appeared before publishing.
+    // #580: re-verify dev+ino ownership/marker token/no published run.json.
     assertRunDirOwnedForPublish(runDir, ownership);
+    const markerToken = ownership.markerToken;
+    // #743: remove verified marker before publish; fail closed if not ours.
+    if (markerToken === null || !removeOwnedMarkerIfToken(runDir, markerToken)) fail("io", `cannot remove create-owner marker during creation of ${runDir}: marker not confirmed as ours`);
+    ownership.markerRemoved = true;
     writeJsonAtomicExclusive(join(runDir, "run.json"), record);
-    // run.json is published: no longer an orphan, drop the marker only if
-    // it is still our token (never delete a foreign marker).
-    removeOwnedMarkerIfToken(runDir, ownership.markerToken);
   } catch (error) {
     if (ownership !== null) {
       removeOwnedCreateDir(runDir, ownership, error);
@@ -4960,9 +4960,9 @@ function appendUnderLock(
   lockPath: string,
   noFollow: number,
 ): BoardMessage | null {
-  // Re-verify ownership immediately before allocating the seq and writing:
-  // if the lock file was removed/replaced while we waited, fail closed
-  // instead of racing the successor (CodeRabbit #111 Major).
+  // Re-verify ownership before allocating seq/writing: fail closed if the
+  // lock was removed/replaced while we waited (CodeRabbit #111 Major).
+  boardLockOwnershipCheckHookForTest?.(lockPath, "before-seq");
   assertBoardLockOwned(lock, lockPath);
   // #312: registry enforcement at the core seam, under the same lock as
   // registry mutations (so a kill cannot race the check). Unregistered
@@ -5014,8 +5014,8 @@ function appendUnderLock(
   };
   // Ownership re-verification (token + inode) immediately before the
   // write, after the tail read: fixes #225's duplicate-seq window as far
-  // as pathname locks allow (see the lock protocol comment for the
-  // residual check-to-write race).
+  // as pathname locks allow (residual check-to-write race documented above).
+  boardLockOwnershipCheckHookForTest?.(lockPath, "before-write");
   assertBoardLockOwned(lock, lockPath);
   appendMessageToBoard(boardPath, message, tail, noFollow);
   return message;
@@ -9787,4 +9787,106 @@ function orphanTrashPreserveCheck(
     }
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// P2 core-store helpers (#720, #743, #768, #793) appended after cited ranges
+// ---------------------------------------------------------------------------
+
+/**
+ * Project-wide lock serializing workflow-depth map writes across plugin
+ * processes (#720): a dedicated lock file beside workflow-depths.json using
+ * the same acquire/release primitive as board locks. Mirrors
+ * withWorkflowDepthActiveLock: directory + symlink containment are enforced
+ * from the canonical XDG base before the lock file is created.
+ */
+function withWorkflowDepthsLockAt<T>(
+  base: string,
+  filePath: string,
+  operation: () => T,
+): T {
+  ensureDirectoryWithin(base, dirname(filePath));
+  assertNoSymlinkComponents(base, filePath);
+  const lockPath = `${filePath}.lock`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    return operation();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+function prepareWorkflowDepthsForWrite(
+  depths: ReadonlyMap<string, number> | Record<string, number>,
+  filePath: string,
+): Record<string, number> {
+  const normalized = normalizeWorkflowDepthsForWrite(depths, filePath);
+  const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
+  if (byteLength(serialized) > MAX_WORKFLOW_DEPTHS_BYTES) {
+    fail("invalid_input", `workflow depth map exceeds the ${MAX_WORKFLOW_DEPTHS_BYTES}-byte cap`);
+  }
+  return normalized;
+}
+
+function writeWorkflowDepthsFileUnlocked(
+  base: string,
+  filePath: string,
+  normalized: Record<string, number>,
+): void {
+  assertNoSymlinkComponents(base, filePath);
+  writeJsonAtomic(filePath, normalized);
+}
+
+/**
+ * #743: true when `runDir` holds published history that a dead creator
+ * marker must never authorize deleting — a non-empty (or non-regular /
+ * unreadable) `board.jsonl`, or a `members.json` that is unreadable/corrupt
+ * or lists any member beyond the single coordinator. Absent/empty board and
+ * absent/coordinator-only members are the fresh mid-create orphan shape.
+ */
+function orphanHasPublishedHistory(runDir: string): boolean {
+  const boardPath = join(runDir, "board.jsonl");
+  let boardFd: number | undefined;
+  try {
+    boardFd = openSync(
+      boardPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") return true;
+  }
+  if (boardFd !== undefined) {
+    const fd = boardFd;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile() || stats.size > 0) return true;
+    } catch {
+      return true;
+    } finally {
+      closeSyncGuarded(fd);
+    }
+  }
+  try {
+    const registry = loadMembersUnlocked(runDir);
+    return registry.members.length !== 1 || registry.members[0]?.name !== "coordinator";
+  } catch (error) {
+    return !(error instanceof RunError && error.code === "not_found");
+  }
+}
+
+/** In-process-only test hook fired immediately before each board-lock ownership check. */
+let boardLockOwnershipCheckHookForTest: ((lockPath: string, stage: "before-seq" | "before-write") => void) | null = null;
+
+/**
+ * Test seam: invoked immediately before appendUnderLock's board-lock
+ * ownership verification (`"before-seq"` before the pre-seq check,
+ * `"before-write"` before the pre-write check after tail read/seq
+ * computation). In-process only — never reachable from ambient env or
+ * project files. Pass `null` to reset; tests must restore it in `finally`.
+ */
+export function setBoardLockOwnershipCheckHookForTest(
+  hook: ((lockPath: string, stage: "before-seq" | "before-write") => void) | null,
+): void {
+  boardLockOwnershipCheckHookForTest = hook;
 }
