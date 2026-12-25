@@ -846,3 +846,136 @@ describe("trace-agy 2026-12-25 P3 (769) escaped JSON, unsigned JWT, PGP, ASIA", 
     expectPatternCases(cases);
   });
 });
+
+// CI portability: strace (default -s 32) truncates argv strings and escapes
+// embedded quotes, so credential values can be cut before the redaction
+// patterns see a complete value. A deterministic fake strace checks both the
+// explicit -s capture size and the truncated escaped-value redaction; the
+// fake honours `-s` (like real strace) unless FAKE_STRACE_LIMIT opts into a
+// hard truncation boundary for the truncation test.
+describe("trace-agy 2026-12-25 CI (strace capture redaction)", () => {
+  const fakeStrace = String.raw`#!/usr/bin/env python3
+import os, sys
+argv = sys.argv[1:]
+out = None
+limit = 32
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "-f":
+        i += 1
+    elif a == "-e":
+        i += 2
+    elif a == "-o":
+        out = argv[i + 1]
+        i += 2
+    elif a == "-s":
+        limit = int(argv[i + 1])
+        i += 2
+    elif a == "--":
+        i += 1
+        break
+    elif a.startswith("-"):
+        i += 1
+    else:
+        break
+cmd = argv[i:]
+override = int(os.environ.get("FAKE_STRACE_LIMIT", "0"))
+if override > 0:
+    limit = min(limit, override)
+def q(s):
+    b = s.encode("utf-8", "replace")
+    trunc = len(b) > limit
+    if trunc:
+        b = b[:limit]
+    t = b.decode("utf-8", "ignore")
+    e = ""
+    for c in t:
+        if c == "\\":
+            e += "\\\\"
+        elif c == '"':
+            e += '\\"'
+        elif c == "\n":
+            e += "\\n"
+        elif c == "\r":
+            e += "\\r"
+        elif c == "\t":
+            e += "\\t"
+        else:
+            e += c
+    return '"' + e + ('"...' if trunc else '"')
+line = "4242 execve(%s, [%s], 0x0 /* 10 vars */) = 0\n" % (q(cmd[0]), ", ".join(q(x) for x in cmd))
+if out is not None:
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(line)
+os.execvp(cmd[0], cmd)
+`;
+
+  test("escaped and strace-truncated credential forms are redacted by all three synced lists", () => {
+    expectPatternCases([
+      {
+        name: "escaped-complete-auth",
+        input: '{"\\"auth\\":\\"Bearer CANARY_AUTH_COMPLETE\\"}',
+        absent: ["CANARY_AUTH_COMPLETE"],
+        present: ["[REDACTED]"],
+      },
+      {
+        name: "escaped-truncated-password",
+        input: '--print={\\"password\\": \\"CANARY_TRUNC_SECRET_\\"...]',
+        absent: ["CANARY_TRUNC"],
+        present: ["[REDACTED]"],
+      },
+      {
+        name: "escaped-truncated-auth",
+        input: '--print={\\"auth\\":\\"B"...]',
+        absent: ['\\"B"'],
+        present: ["[REDACTED]"],
+      },
+    ]);
+  });
+
+  test("long prompt credentials beyond 32 bytes are captured with -s and redacted", () => {
+    const canary = "CANARY_STRACE_SECRET_98765";
+    const prefix = "benign-prefix-".repeat(4);
+    withFixture(
+      "printf 'fake-ok\\n'",
+      (fixture) => {
+        const result = runHarness(fixture, [
+          "--model",
+          LOCKED_MODEL,
+          `--print=${prefix} {"password":"${canary}"}`,
+        ]);
+        expect(result.status).toBe(0);
+        expect(result.spawned).toBe(true);
+        expect(result.subprocessesLog).toContain("# strace: present");
+        expect(result.subprocessesLog).toContain("execve(");
+        expect(result.subprocessesLog).not.toContain(canary);
+        expect(result.subprocessesLog).toContain("[REDACTED]");
+        expectManifestStrict(result.bundle);
+      },
+      { extraBin: { strace: fakeStrace } },
+    );
+  }, 30_000);
+
+  test("strace truncation inside an escaped credential value still redacts the prefix", () => {
+    const canary = "CANARY_STRACEPART_LONGVALUE";
+    withFixture(
+      "printf 'fake-ok\\n'",
+      (fixture) => {
+        const result = runHarness(
+          fixture,
+          ["--model", LOCKED_MODEL, `--print={"password":"${canary}"}`],
+          { extraEnv: { FAKE_STRACE_LIMIT: "32" } },
+        );
+        expect(result.status).toBe(0);
+        expect(result.spawned).toBe(true);
+        expect(result.subprocessesLog).toContain("# strace: present");
+        expect(result.subprocessesLog).toContain("execve(");
+        expect(result.subprocessesLog).not.toContain("CANARY_");
+        expect(result.subprocessesLog).toContain("[REDACTED]");
+        expectManifestStrict(result.bundle);
+      },
+      { extraBin: { strace: fakeStrace } },
+    );
+  }, 30_000);
+});

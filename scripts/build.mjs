@@ -650,7 +650,7 @@ export function normalizeBuiltinSpecifierText(text) {
  */
 function normalizeBuiltinSpecifiers(file) {
   const text = readFileSync(file, "utf8");
-  let rewritten = text;
+  let rewritten;
   try {
     rewritten = normalizeBuiltinSpecifierText(text);
   } catch (error) {

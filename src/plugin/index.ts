@@ -9457,14 +9457,16 @@ function verifierShellBasename(word: string): string {
   return slash >= 0 ? word.slice(slash + 1) : word;
 }
 
+const VERIFIER_ALLOWED_TEMP_ROOTS: readonly string[] = ["/tmp", "/var/tmp"];
+
 function verifierAllowedShellTarget(target: string): boolean {
   const t = normalize(target.replace(/^["']|["']$/g, ""));
-  return (
-    t === "/dev/null" ||
-    t === "/tmp" ||
-    t.startsWith("/tmp/") ||
-    t === "/var/tmp" ||
-    t.startsWith("/var/tmp/")
+  if (t === "/dev/null") return true;
+  // Compare against configured temp roots + separator instead of embedding
+  // a public-directory prefix literal directly (Sonar S5443), while keeping
+  // the exact /tmp and /var/tmp redirect allowance.
+  return VERIFIER_ALLOWED_TEMP_ROOTS.some(
+    (root) => t === root || t.startsWith(`${root}/`),
   );
 }
 

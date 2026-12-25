@@ -17,7 +17,6 @@ const REPO_ROOT = join(import.meta.dir, "..", "..");
 const PIN_PREFIX = "043f28fe";
 const PIN_SHA =
   "043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9";
-const OLD_PIN_PREFIX = "a62a01d4";
 
 function readRepo(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), "utf8");
@@ -238,8 +237,6 @@ const NEW_HIDDEN_FLAG_NAMES = LIVE_HIDDEN_FLAGS.filter(
   (flag) => flag.name !== "disable-memory",
 ).map((flag) => flag.name);
 
-const HIDDEN_FLAG_SECTION = GT_S2;
-
 const HIDDEN_FLAG_TOKEN_PATTERN = new RegExp(
   `\\b(?:${LIVE_HIDDEN_FLAGS.map((flag) => escapeRegex(flag.name))
     .sort((a, b) => b.length - a.length)
@@ -427,20 +424,6 @@ const EXISTING_ENV_GATES: readonly EnvGateSpec[] = [
     name: "AGY_BUSINESS_PAYGO_TIER",
     offsets: ["0x937d444", "0x966cf2a"],
     count: 2,
-  },
-];
-
-// The wildcard substring AGY_LLM_GATEWAY_TIER_ occurs ×3 on 043f28fe… at the
-// three distinct tier literals: PRO @0x9380ada, FLASH @0x93a0cb9,
-// FLASH_LITE @0x93e4762. FLASH's byte-substring count is 2 because
-// 0x93e4762 is also the FLASH_LITE prefix; the distinct FLASH gate is @0x93a0cb9.
-const LIVE_TIER_LITERALS: readonly EnvGateSpec[] = [
-  { name: "AGY_LLM_GATEWAY_TIER_PRO", offsets: ["0x9380ada"], count: 1 },
-  { name: "AGY_LLM_GATEWAY_TIER_FLASH", offsets: ["0x93a0cb9"], count: 1 },
-  {
-    name: "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
-    offsets: ["0x93e4762"],
-    count: 1,
   },
 ];
 
@@ -665,7 +648,7 @@ describe("2026-12-25 P2 docs-gt #716 hidden root flags guards", () => {
       ["NOTES", NOTES],
     ];
     let deltaOk = false;
-    for (const [label, text] of deltaSources) {
+    for (const [, text] of deltaSources) {
       const windows = windowsAround(text, "enable_cli_builtin_browser", 600);
       if (
         windows.some(

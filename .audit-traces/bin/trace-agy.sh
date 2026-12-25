@@ -245,7 +245,8 @@ patterns = [
     (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\\"\1\\"\2\\"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
@@ -519,7 +520,8 @@ _argv_patterns = [
     (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\\"\1\\"\2\\"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
@@ -765,7 +767,8 @@ _redact_patterns = [
     (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
     (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*\\"', r'\\"\1\\"\2\\"[REDACTED]\\"'),
+    (r'(?i)\\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))\\"(\s*:\s*)\\"(?:[^"\\]|\\[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\\"\1\\"\2\\"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
@@ -942,7 +945,11 @@ git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-before.txt" 2>/dev/n
 (
   cd "$WORKSPACE" || exit 126
   if command -v strace >/dev/null 2>&1; then
-    timeout -- "$TIMEOUT_SECS" strace -f -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
+    # `-s 65536`: default strace -s 32 truncates argv strings mid-credential,
+    # so redaction cannot see/close the value (CI #731/#769 leak). The
+    # truncated-form redaction patterns above also scrub any remaining
+    # strace truncation delimiter defensively.
+    timeout -- "$TIMEOUT_SECS" strace -f -s 65536 -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
       "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw"
   else
     timeout -- "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
@@ -1491,17 +1498,17 @@ fi
   -type f -size -10485760c \
   \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
   -print0 2>/dev/null) | while IFS= read -r -d '' f; do
-  dst="$BUNDLE/agent-traces/$f"
-  rel="${f#./}"
-  if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
-    continue
-  fi
-  if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
-    continue
-  fi
-  [ -f "$dst" ] && rm -f "$dst"
-  printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
-done
+    dst="$BUNDLE/agent-traces/$f"
+    rel="${f#./}"
+    if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
+      continue
+    fi
+    if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
+      continue
+    fi
+    [ -f "$dst" ] && rm -f "$dst"
+    printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
+  done
 sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure final-missing "$?"
 echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
 # #732: workspace skipped count must include the copy-missing entries just

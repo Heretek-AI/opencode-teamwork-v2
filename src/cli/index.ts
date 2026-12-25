@@ -3078,13 +3078,6 @@ function assertBoardAppendable(runDir: string): void {
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   let fd: number | undefined;
   try {
-    const info = lstatSync(boardPath);
-    if (info.isSymbolicLink()) {
-      throw new Error(`refusing symlinked board file: ${boardPath}`);
-    }
-    if (!info.isFile()) {
-      throw new Error(`board is not a regular file: ${boardPath}`);
-    }
     fd = openSync(
       boardPath,
       fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow | (fsConstants.O_NONBLOCK ?? 0),
@@ -3124,13 +3117,6 @@ function snapshotMembersFile(runDir: string): MembersSnapshot {
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   let fd: number | undefined;
   try {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) {
-      throw new Error(`refusing symlinked members.json: ${path}`);
-    }
-    if (!info.isFile()) {
-      throw new Error(`members.json is not a regular file: ${path}`);
-    }
     fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
     const opened = fstatSync(fd);
     if (!opened.isFile()) {
