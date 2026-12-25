@@ -451,10 +451,10 @@ describe("shipped dist entries load standalone (#394)", () => {
     expect(build.stderr).toContain("build: ok");
   }, 120_000);
 
-  // #505: the exact packaging guard from .github/workflows/ci.yml must see
-  // pure JSON on stdout, the exact 21-file tarball set, and empty root
-  // dependencies.
-  test("#505: npm pack --dry-run --json emits pure JSON with the exact 21-file set and empty root dependencies", () => {
+  // #505/#779: the exact packaging guard from .github/workflows/ci.yml
+  // must see pure JSON on stdout, the exact 21-file tarball set, every
+  // runtime dependency field empty/absent, and the pinned devDependencies.
+  test("#505: npm pack --dry-run --json emits pure JSON with the exact 21-file set, empty runtime dependency fields and pinned devDependencies", () => {
     const pack = runCaptured(["npm", "pack", "--dry-run", "--json"], { cwd: REPO_ROOT });
     expectRunOk(pack, "npm pack --dry-run --json (#505)");
     const parsed = JSON.parse(pack.stdout) as Array<{ files?: Array<{ path: string }> }>;
@@ -485,9 +485,29 @@ describe("shipped dist entries load standalone (#394)", () => {
     ].sort();
     expect(expected).toHaveLength(21);
     expect(paths).toEqual(expected);
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
-      dependencies?: Record<string, string>;
-    };
-    expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    for (const field of [
+      "dependencies",
+      "optionalDependencies",
+      "peerDependencies",
+      "bundledDependencies",
+      "bundleDependencies",
+    ] as const) {
+      const value = pkg[field];
+      if (Array.isArray(value)) {
+        expect(value, `${field} must be empty`).toHaveLength(0);
+      } else {
+        expect(Object.keys((value ?? {}) as Record<string, unknown>), `${field} must be empty or absent`).toEqual(
+          [],
+        );
+      }
+    }
+    expect(pkg["devDependencies"]).toEqual({
+      "@types/bun": "1.4.4",
+      "typescript": "7.1.2",
+    });
   }, 180_000);
 });
