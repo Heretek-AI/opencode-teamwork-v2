@@ -590,3 +590,36 @@ Eleven disjoint P3 clusters were remediated in parallel sibling worktrees from m
 - **`#747` detectStall seam:** core `detectStall` now takes optional registry channels fail-closed; Depth-0 threaded `registry.channels` through the shipped callers (`plugin monitor_wait` all three detect sites and `cli monitor` via `loadMembers`), with behavioral guards in `tests/unit/2026-12-25-p3-seams.test.ts`.
 - **Docs/guards seam:** `p3-docs-gt` updated GT §4.1/§8/§11, SECURITY, package description, CODEOWNERS and guards; after all source merges, shifted `#517` source citations in `docs/GROUND_TRUTH.md`/`docs/NOTES.md` were refreshed to post-merge lines (`src/core/index.ts:8238-8257`/`:8257`, `src/core/index.ts:6068-6073`, `src/plugin/index.ts:7711`). `p3-agents-prompts` updated agent prompts/README and stale prompt-test expectations; `p3-trace`, `p3-lint-build-ci` and `p3-cli` stayed in their owned files.
 - Wave P3 gate run on merged `remediation/2026-12-25` (`bun run check`, `bun run test:e2e`, `npm pack --dry-run --json`).
+
+## Phase 5 — sabotage spot-check and closeout hygiene (2026-12-25, Epic #800)
+
+Top-impact fixes (P0 none; P1 #687 docs-only, so highest-impact P1/P2 fixes) were
+sabotaged one at a time in disposable sibling worktree
+`../opencode-teamwork-v2-wt/2026-12-25-sabotage` (source-only revert, regression
+tests kept; removed after checks):
+
+- **#702 CLI coordinator-kill guard** — removed the resolved-record coordinator
+  refusal in `src/cli/index.ts`: targeted
+  `bun test tests/unit/2026-12-25-p2-cli.test.ts` → `1 pass / 3 fail`
+  (`Expected: 1 Received: 4` on kill/alias legs, `Expected: 3 Received: 0` on
+  monitor stall leg); full `bun run check` → `1584 pass / 3 fail`, 1587 tests.
+  Restore → targeted `4 pass / 0 fail`.
+- **#708 repo-local git filter neutralization** — bypassed
+  `filterSafetyConfigArgs` survey (`filterSurveyDepth > -1`): targeted
+  `bun test tests/unit/2026-12-25-p2-core-git.test.ts` → `3 pass / 2 fail`
+  (`createRun pin survey does not execute repo-local filter.evil.clean/smudge`,
+  `share workspace creation does not execute repo-local filters and still seeds
+  project WIP`); full `bun run check` → `1585 pass / 2 fail`, 1587 tests.
+  Restore → targeted `5 pass / 0 fail`.
+- **#743 published-history reap guard** — removed `|| snap1.history` from
+  `tryReapOrphanRunDir`: targeted
+  `bun test tests/unit/2026-12-25-p2-core-store.test.ts` → `6 pass / 2 fail`
+  (`dead create-owner marker cannot reap published board and member history
+  (#743)`, `dead create-owner marker cannot reap members-only history beyond the
+  coordinator (#743)`); full `bun run check` → `1585 pass / 2 fail`, 1587 tests.
+  Restore → targeted `8 pass / 0 fail`.
+
+Hygiene at closeout: `git worktree list` shows only the main checkout; no
+`.scratch/remediation-quarantine/`; ignored `.scratch/` and per-team
+`.audit-traces/<team>/<run>/` bundles are untracked/ignored; only
+`.audit-traces/bin/trace-agy.sh` is tracked under `.audit-traces/`.

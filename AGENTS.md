@@ -7,7 +7,7 @@ nothing under the old layout exists anymore; do not resurrect it.
 ## Layout
 
 - `src/core/index.ts` — domain: XDG run store (`<data>/opencode/teamwork/<key>/<runId>/`),
-  board messages with §4.1 wake rules (@all/@exact/@prefix, own posts excluded),
+  board messages with §4.1 wake rules (@all/@exact/@prefix/@#channel, mentionsOnly:false, own posts excluded),
   `view.json`/`plan.json` validation, lstat/realpath containment (fail-closed).
 - `src/plugin/index.ts` — OpenCode v2 plugin: plain-object `{id, setup(ctx)}`
   (callable default exports fail validation silently — see GROUND_TRUTH §9),
