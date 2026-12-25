@@ -5753,7 +5753,7 @@ function viewSchema(): ToolInputSchema {
     ],
     properties: {
       version: { description: "Non-empty string or finite number." },
-      as_of_seq: { type: "integer", minimum: 0 },
+      as_of_seq: { type: "integer", minimum: 0, maximum: 9007199254740991 },
       updated_at: { type: "string", minLength: 1 },
       headline: { type: "string", minLength: 1 },
       phase: {
@@ -5804,7 +5804,7 @@ function viewSchema(): ToolInputSchema {
         required: ["through_seq", "text"],
         additionalProperties: false,
         properties: {
-          through_seq: { type: "integer", minimum: 0 },
+          through_seq: { type: "integer", minimum: 0, maximum: 9007199254740991 },
           text: { type: "string", minLength: 1 },
         },
       },

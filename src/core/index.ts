@@ -2386,14 +2386,14 @@ function validateGoalOption(options?: CreateRunOptions): void {
 }
 
 function resolveCreatedAt(options?: CreateRunOptions): string {
+  if (options?.now instanceof Date && !Number.isFinite(options.now.getTime())) fail("invalid_input", "now must be a valid Date or non-empty string");
   const createdAt =
     options?.now instanceof Date ? options.now.toISOString() : (options?.now ?? new Date().toISOString());
   if (typeof createdAt !== "string" || createdAt.trim() === "") {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
-  // #10: clocks persist verbatim into run.json/members.json, so validate
-  // them with the same registry-string rules as every other persisted
-  // string (non-empty, single-line, bounded) before anything is written.
+  // #10/#756: clocks persist verbatim into run.json/members.json, so validate
+  // them with the same registry-string rules as every other persisted string.
   const failure = registryStringFailure(createdAt, "now");
   if (failure !== null) fail("invalid_input", failure);
   return createdAt;
@@ -3031,10 +3031,10 @@ function createRunAttempt(
     ownership.markerRemoved = true;
     writeJsonAtomicExclusive(join(runDir, "run.json"), record);
   } catch (error) {
-    if (ownership !== null) {
-      removeOwnedCreateDir(runDir, ownership, error);
-    }
-    if (error instanceof RunError) throw error;
+    const removed = ownership !== null && removeOwnedCreateDir(runDir, ownership, error);
+    // #758: rolled-back intermediate artifact fsync errors no longer claim
+    // published=true; cleanup failures from removeOwnedCreateDir throw above.
+    if (error instanceof RunError) throw error.published && (removed || !pathExistsLstat(join(runDir, "run.json"))) ? new RunError(error.code, error.message, false) : error;
     return fail("io", `cannot initialize run ${runDir}: ${errorMessage(error)}`);
   }
 
@@ -3651,6 +3651,7 @@ function parseBoardMessage(
   };
 }
 
+const isBlankBoardLine = (line: string): boolean => /^[ \t\r]*$/.test(line); // #755: JSON whitespace only (NBSP/U+2028/U+FEFF stay torn-tail)
 function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   const messages: BoardMessage[] = [];
   let previousSeq = 0;
@@ -3666,7 +3667,7 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
   const terminated = content === "" || content.endsWith("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
-    if (line.trim() === "") continue;
+    if (isBlankBoardLine(line)) continue;
     const isUnterminatedFinalLine = !terminated && index === lines.length - 1;
     try {
       const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
@@ -4585,7 +4586,7 @@ function readBoardTail(boardPath: string, noFollow: number): BoardTail {
       // The first in-window segment is partial when the window starts
       // mid-file; complete segments are the ones after the first '\n'.
       const complete = start > 0 ? all.slice(1) : all;
-      segments = complete.filter((segment) => segment.text.trim() !== "");
+      segments = complete.filter((segment) => !isBlankBoardLine(segment.text));
       if (start === 0 || segments.length >= 2) break;
       windowBytes *= 2;
     }
@@ -4710,7 +4711,7 @@ function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendS
     const nl = content.indexOf("\n", chunkStart);
     const line = nl === -1 ? content.slice(chunkStart) : content.slice(chunkStart, nl);
     const isUnterminatedFinalLine = nl === -1 && !endsWithNewline;
-    if (line.trim() !== "") {
+    if (!isBlankBoardLine(line)) {
       try {
         const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
         const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
@@ -4873,7 +4874,7 @@ function validateBoardExtension(
     const nl = text.indexOf("\n", start);
     if (nl === -1) break;
     const line = text.slice(start, nl);
-    if (line.trim() !== "") {
+    if (!isBlankBoardLine(line)) {
       const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
       const message = parseBoardMessage(record, lineIndex, boardPath, previousSeq);
       previousSeq = message.seq;
@@ -5178,7 +5179,7 @@ export function repairBoard(runDir: string, options?: StoreOptions): BoardRepair
     let previousSeq = 0;
     for (const rawLine of rawLines) {
       const line = rawLine.bytes.toString("utf8");
-      if (line.trim() === "") continue;
+      if (isBlankBoardLine(line)) continue;
       try {
         const record = boardLineRecord(
           parseBoardLine(line, rawLine.index, boardPath),
@@ -6043,14 +6044,13 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   const what = `channels[${index}] in ${path}`;
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(raw["name"], `${what}.name`);
+  if (isReservedChannelName(name) && name !== "main") return failInvalidMember(`${what}.name "${name}" is reserved`); // #757
   if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  if (hasControlChars(raw["topic"])) return failInvalidMember(`${what}.topic must not contain control characters`);
   const topicBytes = byteLength(raw["topic"]);
-  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
-    return failInvalidMember(
-      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`,
-    );
-  }
-  const creator = requireRegistryChannelName(raw["creator"], `${what}.creator`);
+  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) return failInvalidMember(`${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicBytes})`);
+  const creator = requireRegistryMemberName(raw["creator"], `${what}.creator`); // #751: member rules, not channel rules
+  if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`${what}.creator "${creator}" is reserved`);
   if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
   return { name, topic: raw["topic"], creator, archived: raw["archived"] };
 }
@@ -6631,6 +6631,7 @@ export function createChannel(
   const name = requireRegistryChannelName(input.name, "channel name");
   const topic = input.topic === undefined ? "" : (() => {
     if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
+    if (hasControlChars(input.topic)) return failInvalidMember("channel topic must not contain control characters");
     const topicBytes = byteLength(input.topic);
     if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
       return failInvalidMember(
@@ -6640,14 +6641,13 @@ export function createChannel(
     return input.topic;
   })();
   const creator =
-    input.creator === undefined ? "coordinator" : requireRegistryChannelName(input.creator, "channel creator");
+    input.creator === undefined ? "coordinator" : requireRegistryMemberName(input.creator, "channel creator");
   return mutateMembers(dir, (registry) => {
-    if (registry.channels.some((channel) => channel.name === name)) {
-      return failInvalidMember(`channel already exists: ${name}`);
-    }
-    if (isReservedChannelName(name)) {
-      return failInvalidMember(`channel name "${name}" is reserved`);
-    }
+    // #751: creator must be a registered member (reserved names only match trusted coordinator).
+    if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`channel creator "${creator}" is reserved`);
+    if (!registry.members.some((member) => member.name === creator)) return failInvalidMember(`channel creator is not a registered member: ${creator}`);
+    if (registry.channels.some((channel) => channel.name === name)) return failInvalidMember(`channel already exists: ${name}`);
+    if (isReservedChannelName(name)) return failInvalidMember(`channel name "${name}" is reserved`);
     if (registry.channels.length >= MAX_REGISTRY_CHANNELS) {
       return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_CHANNELS} channels`);
     }
@@ -8895,8 +8895,8 @@ function validateViewVersion(view: Record<string, unknown>): void {
 function validateViewScalars(view: Record<string, unknown>): void {
   validateViewVersion(view);
   const asOfSeq = view["as_of_seq"];
-  if (typeof asOfSeq !== "number" || !Number.isInteger(asOfSeq) || asOfSeq < 0) {
-    fail("invalid_view", "view.as_of_seq must be a non-negative integer");
+  if (typeof asOfSeq !== "number" || !Number.isSafeInteger(asOfSeq) || asOfSeq < 0) {
+    fail("invalid_view", "view.as_of_seq must be a non-negative safe integer");
   }
   requireString("invalid_view", view["updated_at"], "view.updated_at", true);
   requireString("invalid_view", view["headline"], "view.headline", true);
@@ -8996,8 +8996,8 @@ function validateViewFeedbackAck(view: Record<string, unknown>): void {
   if (!isRecord(ack)) fail("invalid_view", "view.feedback_ack must be an object");
   requireExactKeys("invalid_view", ack, ["through_seq", "text"], "view.feedback_ack");
   const throughSeq = ack["through_seq"];
-  if (typeof throughSeq !== "number" || !Number.isInteger(throughSeq) || throughSeq < 0) {
-    fail("invalid_view", "view.feedback_ack.through_seq must be a non-negative integer");
+  if (typeof throughSeq !== "number" || !Number.isSafeInteger(throughSeq) || throughSeq < 0) {
+    fail("invalid_view", "view.feedback_ack.through_seq must be a non-negative safe integer");
   }
   requireString("invalid_view", ack["text"], "view.feedback_ack.text", true);
 }
