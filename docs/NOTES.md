@@ -559,3 +559,12 @@ Old `a62a01d4…` (1.6.3) → live `043f28fe…` (1.6.4) literal-first / hidden-
 | `AGY_CLI_EMBEDDED` | `0x92173dc` | `0x92d84ca` | ×1 |
 
 Tier wildcard split: old `a62a01d4…` wildcard `AGY_LLM_GATEWAY_TIER_*` ×3 @`0x92bf3a4` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x92bf3a4`, `AGY_LLM_GATEWAY_TIER_FLASH` @`0x92df45b` (×1 distinct; substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x9322e71`; live `043f28fe…` wildcard ×3 @`0x9380ada` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x9380ada`, `AGY_LLM_GATEWAY_TIER_FLASH` distinct ×1 @`0x93a0cb9` (substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x93e4762`. Existing #485/#570 env-gate offsets/counts remain accurate on `043f28fe…` (no changes in this static recount). All #717 entries are presence only — no execution, gate effects unproven.
+
+## Wave P2 remediation — cross-cluster seam record (2026-12-25, cycle #800)
+
+Eight disjoint P2 clusters were remediated in parallel sibling worktrees and merged into `remediation/2026-12-25` (P1 #687 base `5d9dbff`; docs cluster branched from it, remaining clusters from `9209f38`):
+
+- **plugin seam (`src/plugin/index.ts`):** `p2-plugin-authz-add` owned the shared binding-helper region (~1900+) and added optional `projectDir` to `assertNotBoundMemberSession` + `boundMemberOwnsStandingRole`; `p2-plugin-workflow-guard` reused existing `effectiveBoundMember`/`boundMemberInAnyRun`/`registerBoundSessionID` helpers and placed new helpers after `registerTools` to preserve the GT §9 line pin. Branches auto-merged clean; combined new plugin suites (18 tests) pass on merged HEAD.
+- **core seam (`src/core/index.ts`):** `p2-core-store` (workflow-depth/store/reap/board-lock) and `p2-core-git` (git safety/survey/workspace) kept disjoint ranges; auto-merged clean with no semantic overlap.
+- **docs/guards seam:** `p2-docs-gt` updated GT §2/§8 + `tests/unit/lint.test.ts` from the P1 1.6.4 pin; no other cluster touched docs or that guard. `p2-trace` touched only `trace-agy.sh`, its new test, and the `cr-fixes-trace` explicit timeout; `p2-cli` and `p2-lint-ci` stayed in their own files.
+- **Cross-cluster verification:** wave gate run on merged `remediation/2026-12-25` (`bun run check`, `bun run test:e2e`, `npm pack --dry-run --json`).
