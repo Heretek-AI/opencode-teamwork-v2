@@ -7034,29 +7034,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const board = readBoard(runDir, 0);
         const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
         const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
-        const getFn = hostFn(ctx, "session", "get");
-        let boundCount = 0;
-        let killedCount = 0;
+        // #719/#664: bound-member session.get runs in parallel under ONE shared
+        // host-call budget, abort-aware (#565); failures surface below; API absence -> no lookups.
+        const getFn = hostFn(ctx, "session", "get", hostCallTimeoutMs("get"));
+        const boundCount = members.filter((member) => member.sessionID !== null).length;
+        const killedCount = members.filter((member) => member.state === "killed").length;
         const lines: string[] = [];
-        // #664: session.get failures are collected and surfaced (WARN via
-        // reportBestEffortFailures + a per-line sessionLookup=failed marker)
-        // instead of silently degrading to registry values indistinguishable
-        // from a successful no-tokens read.
         const sessionGetFailures: string[] = [];
-        for (const member of members) {
-          if (member.sessionID !== null) boundCount += 1;
-          if (member.state === "killed") killedCount += 1;
-          let parsedGet: ParsedSessionGet | null = null;
-          let sessionLookupFailed = false;
-          if (member.sessionID !== null && getFn !== undefined) {
-            try {
-              parsedGet = parseSessionGet(await getFn({ sessionID: member.sessionID }));
-            } catch (error) {
-              parsedGet = null;
-              sessionLookupFailed = true;
-              sessionGetFailures.push(`${member.name}: session.get failed: ${detailText(error)}`);
-            }
+        const abortedAtStart = callAborted(callCtx);
+        const lookups = await Promise.all(members.map(async (member) => {
+          if (member.sessionID === null || getFn === undefined) return { parsedGet: null, failure: null };
+          const abortFailure = { parsedGet: null, failure: `${member.name}: session.get failed: call aborted` };
+          if (abortedAtStart || callAborted(callCtx)) return abortFailure;
+          try {
+            const rawGet: unknown = await getFn({ sessionID: member.sessionID });
+            return callAborted(callCtx) ? abortFailure : { parsedGet: parseSessionGet(rawGet), failure: null };
+          } catch (error) {
+            return callAborted(callCtx) ? abortFailure : { parsedGet: null, failure: `${member.name}: session.get failed: ${detailText(error)}` };
           }
+        }));
+        for (const [index, member] of members.entries()) {
+          const { parsedGet, failure } = lookups[index] ?? { parsedGet: null, failure: null };
+          const sessionLookupFailed = failure !== null;
+          if (failure !== null) sessionGetFailures.push(failure);
           let derivedState: string = member.state;
           if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
             derivedState = "working";
