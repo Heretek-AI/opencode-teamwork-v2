@@ -2,7 +2,7 @@
 /**
  * Zero-dependency lint for the greenfield tree (M2):
  *  1. no imports/refs into legacy_quarantine/ from src/ or tests/
- *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe,
+ *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe/xtest,
  *     incl. spaces/newlines/comments after the dot, bracketed, chained
  *     and unicode/hex-escaped call forms; #506/#507) in src/ or tests/
  *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
@@ -60,7 +60,9 @@
  *    `\xXX` and escaped identifiers such as `.\u0073kip` are decoded,
  *    #506), each followed — after optional whitespace/comments and
  *    optional further `.member`/`[...]` chain segments — by a call `(`.
- *    `xit`/`xdescribe` likewise allow whitespace before `(`.
+ *    `xit`/`xdescribe`/`xtest` likewise allow whitespace before `(`, and
+ *    renamed test-runner imports/aliases of bare skipped callables are
+ *    tracked (#773).
  *  - #666: a modifier obtained as a value on a test/describe/it receiver
  *    (incl. import/assignment aliases of it) is flagged even without a
  *    following call — `const o = test.only`, `const { only } = test` —
@@ -2325,6 +2327,8 @@ function isModifierCall(original, masked, pos) {
 
 /** Bare test-runner function names whose modifiers focus/skip (#666). */
 const TEST_RECEIVER_WORDS = new Set(["test", "describe", "it", "suite"]);
+/** Bare skipped-test callable names, including bun:test `xtest` (#666/#773). */
+const SKIPPED_CALLABLE_WORDS = new Set(["xdescribe", "xit", "xtest"]);
 
 /**
  * @param {string} masked
@@ -2481,17 +2485,22 @@ function isTestModuleSpecifier(specifier) {
  * Names in this file that denote a test/describe/it function (#666):
  * the bare words, names imported (possibly renamed) from a test-runner
  * module, and simple assignment aliases of those (`const t = test`).
+ * `skipped` tracks the bare skipped-test callables
+ * (`xdescribe`/`xit`/`xtest`) plus renamed test-runner imports and
+ * simple assignment aliases of those (#773).
  * Namespace imports (`import * as bt from "bun:test"`) are tracked
  * separately — `bt.test` is a test receiver, `bt.expect` is not.
  * @param {string} original
  * @param {string} masked
- * @returns {{names: Set<string>, namespaces: Set<string>}}
+ * @returns {{names: Set<string>, namespaces: Set<string>, skipped: Set<string>}}
  */
 function collectTestishNames(original, masked) {
   /** @type {Set<string>} */
   const names = new Set(TEST_RECEIVER_WORDS);
   /** @type {Set<string>} */
   const namespaces = new Set();
+  /** @type {Set<string>} */
+  const skipped = new Set(SKIPPED_CALLABLE_WORDS);
   // Import bindings from test-runner modules.
   let from = 0;
   for (;;) {
@@ -2549,7 +2558,10 @@ function collectTestishNames(original, masked) {
           orig = words[1];
           local = words[1];
         }
-        if (orig !== undefined && TEST_RECEIVER_WORDS.has(orig) && local !== undefined) names.add(local);
+        if (orig !== undefined && local !== undefined) {
+          if (TEST_RECEIVER_WORDS.has(orig)) names.add(local);
+          else if (SKIPPED_CALLABLE_WORDS.has(orig)) skipped.add(local);
+        }
       }
     }
     // Default import: first binding word before `{`/`*`.
@@ -2633,14 +2645,23 @@ function collectTestishNames(original, masked) {
   for (let pass = 0; changed && pass < 64; pass += 1) {
     changed = false;
     for (const [lhs, rhsRoot, firstSeg] of edges) {
-      if (names.has(lhs)) continue;
-      if (names.has(rhsRoot) || (namespaces.has(rhsRoot) && firstSeg !== undefined && TEST_RECEIVER_WORDS.has(firstSeg))) {
+      if (
+        !names.has(lhs) &&
+        (names.has(rhsRoot) || (namespaces.has(rhsRoot) && firstSeg !== undefined && TEST_RECEIVER_WORDS.has(firstSeg)))
+      ) {
         names.add(lhs);
+        changed = true;
+      }
+      if (
+        !skipped.has(lhs) &&
+        (skipped.has(rhsRoot) || (namespaces.has(rhsRoot) && firstSeg !== undefined && SKIPPED_CALLABLE_WORDS.has(firstSeg)))
+      ) {
+        skipped.add(lhs);
         changed = true;
       }
     }
   }
-  return { names, namespaces };
+  return { names, namespaces, skipped };
 }
 
 /**
@@ -2926,9 +2947,10 @@ function hasFocusedOrSkippedInMasked(original, masked) {
       return true;
     }
   }
-  // Bare forms: `xit (`, `xdescribe\n(`, plus binding the bare skipped
-  // callable to a name (`const f = xit`, #666; plain `=` RHS only).
-  for (const word of ["xdescribe", "xit"]) {
+  // Bare forms: `xit (`, `xdescribe\n(`, `xtest(`, renamed test-runner
+  // import aliases, plus binding the skipped callable to a name
+  // (`const f = xit`, #666/#773; plain `=` RHS only).
+  for (const word of testish.skipped) {
     from = 0;
     for (;;) {
       const at = masked.indexOf(word, from);
@@ -3681,7 +3703,7 @@ function check(path) {
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
   const { masked, comments } = scanNonCode(text);
-  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe)`);
+  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe/xtest)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
   if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked, comments)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck/@ts-expect-error (no-suppression gate, #281)`);
 }
