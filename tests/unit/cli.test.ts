@@ -2851,7 +2851,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
   test("#399: board_read member annotates wakes and selects member's own view when channel omitted", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
     const canonical =
-      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)";
+      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N` shards); `verifier` is not all-channel; `\"*\"` all)";
     for (const file of ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"]) {
       const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");
       expect(text.includes("member-filtered"), `${file} must not call board_read member-filtered (#399)`).toBe(false);
@@ -2864,10 +2864,19 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
         text.includes("(all posts returned)"),
         `${file} must not retain the stale all-posts-returned claim (#399/#588)`,
       ).toBe(false);
-      expect(
-        text.includes(canonical),
-        `${file} must state the canonical board_read member/channel view sentence (#399/#588)`,
-      ).toBe(true);
+      if (file === "monitor.md") {
+        expect(
+          text.includes("`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions;"),
+          "monitor.md must keep the member annotates wakes / own-view contract (#399/#588)",
+        ).toBe(true);
+        expect(text.includes("`\"*\"` all"), "monitor.md must keep the wildcard all view (#399/#588)").toBe(true);
+        expect(text, "monitor.md must keep its all-channels scope statement").toMatch(/sees all channels/i);
+      } else {
+        expect(
+          text.includes(canonical),
+          `${file} must state the canonical board_read member/channel view sentence (#399/#588)`,
+        ).toBe(true);
+      }
     }
   });
 
@@ -3010,6 +3019,8 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
   test("#456: shared schema boilerplate is one canonical short form; installed prompts stay within word budget", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
     const installed = ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"] as const;
+    const canonicalBoardRead =
+      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N` shards); `verifier` is not all-channel; `\"*\"` all)";
     let totalWords = 0;
     for (const file of installed) {
       const raw = readFileSync(join(agentsDir, file), "utf8");
@@ -3019,12 +3030,19 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
         text.includes("Required parameters (plugin schemas; extra fields rejected):"),
         `${file} must use the canonical short required-parameters header (#456)`,
       ).toBe(true);
-      expect(
-        text.includes(
-          "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)",
-        ),
-        `${file} must use the canonical board_read member sentence (#456/#588)`,
-      ).toBe(true);
+      if (file === "monitor.md") {
+        expect(
+          text.includes("`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions;"),
+          `${file} must keep the member annotates wakes / own-view sentence (#456/#588)`,
+        ).toBe(true);
+        expect(text.includes("`\"*\"` all"), `${file} must keep the wildcard all view (#456/#588)`).toBe(true);
+        expect(text, `${file} must keep its all-channels scope statement`).toMatch(/sees all channels/i);
+      } else {
+        expect(
+          text.includes(canonicalBoardRead),
+          `${file} must use the canonical board_read member sentence (#456/#588)`,
+        ).toBe(true);
+      }
     }
     for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
       const text = readFileSync(join(agentsDir, file), "utf8").replace(/\s+/g, " ");

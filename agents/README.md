@@ -20,13 +20,19 @@ Verified read-only against the installed host before writing these files:
 - `~/.config/opencode/agent(s)/`: none present on this host (names only
   checked; no secrets read).
 
-Files here use exactly that proven shape: YAML frontmatter
-(`name`/`description`/`mode`), body = system prompt. Install **only the
-five agent files** — `coordinator.md`, `worker.md`, `narrator.md`,
-`monitor.md`, `verifier.md` — into `.opencode/agents/` (copy them by
-name, never a `*.md` glob: this `README.md` is not an agent definition
-and installing it registers a bogus agent). The agent id is the `name`
-field (fallback: filename).
+Files here use YAML frontmatter plus body = system prompt. All five carry
+`name`/`description`/`mode`; worker, narrator, monitor, and verifier also
+carry a `permissions:` block (layer 2 of 2 role enforcement) listing
+`action`/`resource`/`effect` rules whose effect is `allow`, `deny`, or
+`ask`; coordinator has no permissions block (only those three keys).
+All-channel roles are only `coordinator`, `narrator` (incl. `narrator-N`
+shards), and `monitor` (incl. `monitor-N` shards); `verifier` is not
+all-channel — its default view is `main`+subscriptions unless
+`channel:"*"`. Install **only the five agent files** — `coordinator.md`,
+`worker.md`, `narrator.md`, `monitor.md`, `verifier.md` — into
+`.opencode/agents/` (copy them by name, never a `*.md` glob: this
+`README.md` is not an agent definition and installing it registers a
+bogus agent). The agent id is the `name` field (fallback: filename).
 
 ## Index
 
@@ -36,7 +42,7 @@ field (fallback: filename).
 | `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
 | `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members, coordinator included, `waiting\|stopped\|error` — or `working` with stale registry receipts older than 600000ms (10 minutes), classed `hung` — with the job unfinished; dormant on coordinator `[done]` at head, 5 quiet ticks only when nobody is `working` (a working member keeps it ticking, #603), or every non-monitor member killed incl. coordinator (`no-live-members` — needs the coordinator record killed too, see monitor.md). | §4.1 |
 | `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
-| `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (`@#channel` wakes from any home channel for subscribed channels; `main` implicit; `@#main` refused; standing roles see every channel); posts structured `kind:"done"` `[done] brief=#<N>`. | §4.1, §8 |
+| `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (`@#channel` wakes from any home channel for subscribed channels; `main` implicit; `@#main` refused; only coordinator/narrator/monitor are all-channel (incl. `narrator-N`/`monitor-N` shards), `verifier` is not); posts structured `kind:"done"` `[done] brief=#<N>`. | §4.1, §8 |
 
 ## Tool ids (plugin contract, `codemode:false`)
 

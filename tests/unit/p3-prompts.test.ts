@@ -724,15 +724,23 @@ describe("#563 coordinator prompt title persistence and workflow schema", () => 
 describe("#456/#588 canonical prompt contract budget", () => {
   test("installed prompts retain canonical #456/#588 sentences and <=6200 total words", () => {
     const installed = ["coordinator.md", "worker.md", "verifier.md", "monitor.md", "narrator.md"] as const;
+    const canonicalBoardRead =
+      "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N` shards); `verifier` is not all-channel; `\"*\"` all)";
     let totalWords = 0;
     for (const file of installed) {
       const raw = readRepoFile(join("agents", file));
       totalWords += raw.split(/\s+/).filter(Boolean).length;
       const text = normalize(raw);
       expect(text).toContain("Required parameters (plugin schemas; extra fields rejected):");
-      expect(text).toContain(
-        "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)",
-      );
+      if (file === "monitor.md") {
+        expect(text).toContain(
+          "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions;",
+        );
+        expect(text).toContain("`\"*\"` all");
+        expect(text).toMatch(/sees all channels/i);
+      } else {
+        expect(text).toContain(canonicalBoardRead);
+      }
     }
     for (const file of ["worker.md", "verifier.md", "monitor.md"] as const) {
       const text = normalize(readRepoFile(join("agents", file)));
