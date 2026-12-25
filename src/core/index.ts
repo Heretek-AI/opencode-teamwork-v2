@@ -6448,7 +6448,7 @@ function stableValueKey(value: unknown): string {
   const record = value as Record<string, unknown>;
   return `{${Object.keys(record)
     .filter((key) => record[key] !== undefined)
-    .sort()
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
     .map((key) => `${JSON.stringify(key)}:${stableValueKey(record[key])}`)
     .join(",")}}`;
 }
