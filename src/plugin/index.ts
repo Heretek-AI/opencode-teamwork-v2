@@ -451,6 +451,17 @@ function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): 
 
 function requireInputObject(input: unknown): Record<string, unknown> {
   if (!isRecord(input)) throw new InputError("input must be an object");
+  // #699: tool inputs are plain JSON-shaped records only; records with a
+  // custom prototype can expose inherited fields past additionalProperties.
+  let proto: unknown;
+  try {
+    proto = Object.getPrototypeOf(input);
+  } catch {
+    throw new InputError("input must be a plain object");
+  }
+  if (proto !== Object.prototype && proto !== null) {
+    throw new InputError("input must be a plain object");
+  }
   return input;
 }
 
@@ -467,7 +478,7 @@ function requireRunId(input: Record<string, unknown>): string {
 }
 
 function requireNonEmptyString(input: Record<string, unknown>, field: string): string {
-  const value = input[field];
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
   if (typeof value !== "string" || value.trim() === "") {
     throw new InputError(`${field} must be a non-empty string`);
   }
@@ -515,6 +526,7 @@ function requireValidMemberName(value: string, field: string): string {
 }
 
 function optionalString(input: Record<string, unknown>, field: string): string | undefined {
+  if (!Object.hasOwn(input, field)) return undefined;
   const value = input[field];
   if (value === undefined) return undefined;
   if (typeof value !== "string") throw new InputError(`${field} must be a string`);
@@ -522,7 +534,7 @@ function optionalString(input: Record<string, unknown>, field: string): string |
 }
 
 function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): number {
-  const value = input[field];
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
     throw new InputError(`${field} must be a non-negative integer`);
   }
@@ -530,12 +542,12 @@ function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): nu
 }
 
 function optionalSinceSeq(input: Record<string, unknown>): number | undefined {
-  if (input["sinceSeq"] === undefined) return undefined;
+  if (!Object.hasOwn(input, "sinceSeq") || input["sinceSeq"] === undefined) return undefined;
   return requireSinceSeq(input);
 }
 
 function requireObjectField(input: Record<string, unknown>, field: string): Record<string, unknown> {
-  const value = input[field];
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
   if (!isRecord(value)) throw new InputError(`${field} must be an object`);
   return value;
 }
@@ -1264,6 +1276,11 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
  * #565: the scan is abort-aware — an aborted call stops before starting
  * host reads and again before posting any scan result, so a cancelled
  * monitor tick never mutates the board.
+ *
+ * #739: the scan is also done-aware — if a coordinator `[done]` lands at the
+ * board head while the parallel `session.get` calls are awaited, no quota or
+ * error notice is posted and no member error state is written, so monitor's
+ * own post can never move the head past `doneSeq` and break dormant(done).
  */
 async function monitorQuotaScan(
   ctx: unknown,
@@ -1317,6 +1334,20 @@ async function monitorQuotaScan(
     }),
   );
   if (callAborted(callCtx)) return;
+  // #739: the awaited scan reads may have raced a coordinator [done] landing
+  // at the board head. Stop before any notice post or member error-state
+  // update (surface collected get failures), so the monitor never pushes the
+  // head past doneSeq and dormant(done) remains reachable.
+  const freshBoard = readBoard(runDir, 0);
+  const freshHeadSeq = freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
+  const freshDoneSeq = monitorDoneSeq(freshBoard);
+  if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+    for (const result of scanResults) {
+      if (result.failure !== null) failures.push(result.failure);
+    }
+    reportBestEffortFailures(ctx, "monitor quota/error scan", failures);
+    return;
+  }
   for (const result of scanResults) {
     if (callAborted(callCtx)) return;
     if (result.failure !== null) {
@@ -2704,6 +2735,54 @@ function snapshotWorkflowArgs(value: unknown): unknown {
   }
   return cloned;
 }
+
+/**
+ * #701: find the first non-finite number in a JSON-shaped value so
+ * JSON.parse overflow (`1e309` -> Infinity) and script-derived numbers are
+ * refused loudly instead of being silently rewritten to null by JSON.stringify.
+ * Iterative with cycle protection; returns a bounded-able `$.key[0]` path or
+ * null when every number is finite.
+ */
+function findNonFiniteJsonNumber(value: unknown, rootPath = "$"): string | null {
+  type Frame = { value: unknown; path: string };
+  const stack: Frame[] = [{ value, path: rootPath }];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const frame = stack.pop() as Frame;
+    const current = frame.value;
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) return frame.path;
+      continue;
+    }
+    if (Array.isArray(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (let index = current.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: current[index], path: `${frame.path}[${index}]` });
+      }
+      continue;
+    }
+    if (isRecord(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const keys = Object.keys(current);
+      for (let index = keys.length - 1; index >= 0; index -= 1) {
+        const key = keys[index] as string;
+        stack.push({ value: current[key], path: workflowArgsPath(frame.path, key) });
+      }
+    }
+  }
+  return null;
+}
+
+/** #701: throw a coded WorkflowError when a JSON-shaped value has non-finite numbers. */
+function assertFiniteJsonNumbers(value: unknown, label: string, rootPath = "$"): void {
+  const badPath = findNonFiniteJsonNumber(value, rootPath);
+  if (badPath !== null) {
+    throw new WorkflowError(`${label} contains a non-finite number at ${boundedEcho(badPath)}`);
+  }
+}
+
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -3103,6 +3182,197 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+const JSON_SCHEMA_TYPE_NAMES: ReadonlySet<string> = new Set([
+  "null",
+  "boolean",
+  "object",
+  "array",
+  "number",
+  "integer",
+  "string",
+]);
+
+/**
+ * #700: static keyword-shape validation independent of the reply value.
+ * Malformed keyword values (`required: "n"`, `type: 5`, `allOf: []`,
+ * `minLength: "3"`, `items: 7`, invalid regexes, non-schema entries, …)
+ * must fail the finish gate loudly even when the reply's type would skip
+ * the corresponding validation branch. Every known subschema position is
+ * walked; booleans are valid schemas (`true` accepts, `false` rejects).
+ */
+function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
+  const errors: string[] = [];
+  const seen = new Set<object>();
+  const failAt = (at: string, message: string): void => {
+    errors.push(`${at}: ${message}`);
+  };
+  function checkSubschema(sub: unknown, at: string, label: string): void {
+    if (sub === true || sub === false) return;
+    if (!isRecord(sub)) {
+      failAt(at, `invalid ${label} schema`);
+      return;
+    }
+    walk(sub, at);
+  }
+  function walk(node: Record<string, unknown>, at: string): void {
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Object.hasOwn(node, "type")) {
+      const rawType = node["type"];
+      if (typeof rawType === "string") {
+        if (!JSON_SCHEMA_TYPE_NAMES.has(rawType)) failAt(at, "type must be a valid JSON type name");
+      } else if (Array.isArray(rawType)) {
+        if (
+          rawType.length === 0 ||
+          !rawType.every((entry) => typeof entry === "string" && JSON_SCHEMA_TYPE_NAMES.has(entry))
+        ) {
+          failAt(at, "type must be a non-empty array of valid JSON type names");
+        }
+      } else {
+        failAt(at, "type must be a string or non-empty array of valid JSON type names");
+      }
+    }
+    if (Object.hasOwn(node, "enum")) {
+      const enumValues = node["enum"];
+      if (!Array.isArray(enumValues) || enumValues.length === 0) {
+        failAt(at, "enum must be a non-empty array");
+      }
+    }
+    if (Object.hasOwn(node, "required")) {
+      const required = node["required"];
+      if (!Array.isArray(required) || !required.every((entry) => typeof entry === "string")) {
+        failAt(at, "required must be an array of strings");
+      }
+    }
+    for (const keyword of ["allOf", "anyOf", "oneOf"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const branches = node[keyword];
+      if (!Array.isArray(branches) || branches.length === 0) {
+        failAt(at, `${keyword} must be a non-empty array of schemas`);
+        continue;
+      }
+      branches.forEach((sub, index) => checkSubschema(sub, `${at}.${keyword}[${index}]`, keyword));
+    }
+    if (Object.hasOwn(node, "pattern")) {
+      const pattern = node["pattern"];
+      if (typeof pattern !== "string") {
+        failAt(at, "pattern must be a string");
+      } else {
+        try {
+          new RegExp(pattern);
+        } catch {
+          failAt(at, `invalid pattern ${boundedEcho(pattern)}`);
+        }
+      }
+    }
+    for (const keyword of [
+      "minLength",
+      "maxLength",
+      "minItems",
+      "maxItems",
+      "minProperties",
+      "maxProperties",
+      "minContains",
+      "maxContains",
+    ]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "number" || !Number.isInteger(bound) || bound < 0) {
+        failAt(at, `${keyword} must be a non-negative integer`);
+      }
+    }
+    for (const keyword of ["minimum", "maximum"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "number" || !Number.isFinite(bound)) {
+        failAt(at, `${keyword} must be a finite number`);
+      }
+    }
+    if (Object.hasOwn(node, "multipleOf")) {
+      const multipleOf = node["multipleOf"];
+      if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
+        failAt(at, "multipleOf must be a positive number");
+      }
+    }
+    for (const keyword of ["exclusiveMinimum", "exclusiveMaximum"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "boolean" && (typeof bound !== "number" || !Number.isFinite(bound))) {
+        failAt(at, `${keyword} must be a finite number or boolean`);
+      }
+    }
+    if (Object.hasOwn(node, "items")) {
+      const items = node["items"];
+      if (Array.isArray(items)) {
+        items.forEach((sub, index) => checkSubschema(sub, `${at}.items[${index}]`, "items"));
+      } else if (items === true || items === false) {
+        // boolean schema accepts/rejects uniformly
+      } else if (isRecord(items)) {
+        walk(items, `${at}.items`);
+      } else {
+        failAt(at, "items must be a schema or array of schemas");
+      }
+    }
+    if (Object.hasOwn(node, "prefixItems")) {
+      const prefixItems = node["prefixItems"];
+      if (!Array.isArray(prefixItems)) {
+        failAt(at, "prefixItems must be an array of schemas");
+      } else {
+        prefixItems.forEach((sub, index) => checkSubschema(sub, `${at}.prefixItems[${index}]`, "prefixItems"));
+      }
+    }
+    for (const keyword of [
+      "additionalItems",
+      "contains",
+      "not",
+      "if",
+      "then",
+      "else",
+      "propertyNames",
+      "additionalProperties",
+    ]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const candidate = node[keyword];
+      if (candidate === true || candidate === false) continue;
+      if (!isRecord(candidate)) {
+        failAt(at, `${keyword} must be a boolean or schema`);
+      } else {
+        walk(candidate, `${at}.${keyword}`);
+      }
+    }
+    if (Object.hasOwn(node, "properties")) {
+      const properties = node["properties"];
+      if (!isRecord(properties)) {
+        failAt(at, "properties must be an object of schemas");
+      } else {
+        for (const [key, sub] of Object.entries(properties)) {
+          checkSubschema(sub, `${at}.properties.${key}`, `properties.${key}`);
+        }
+      }
+    }
+    if (Object.hasOwn(node, "patternProperties")) {
+      const patternProperties = node["patternProperties"];
+      if (!isRecord(patternProperties)) {
+        failAt(at, "patternProperties must be an object of schemas");
+      } else {
+        for (const [pattern, sub] of Object.entries(patternProperties)) {
+          try {
+            new RegExp(pattern);
+          } catch {
+            failAt(at, `invalid patternProperties pattern ${boundedEcho(pattern)}`);
+          }
+          checkSubschema(sub, `${at}.patternProperties[${JSON.stringify(pattern)}]`, "patternProperties");
+        }
+      }
+    }
+    if (Object.hasOwn(node, "uniqueItems")) {
+      if (typeof node["uniqueItems"] !== "boolean") failAt(at, "uniqueItems must be a boolean");
+    }
+  }
+  checkSubschema(schema, rootPath, "root");
+  return errors;
+}
+
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
  * const, required, properties, patternProperties, propertyNames,
@@ -3121,8 +3391,13 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
  * (title, format, ...) stay inert. Returns violation messages (empty =
  * valid).
  */
-function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
-  const errors: string[] = [];
+function validateJsonSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  path: string,
+  shapeChecked = false,
+): string[] {
+  const errors: string[] = shapeChecked ? [] : validateJsonSchemaShape(schema, path);
   const failAt = (message: string): void => {
     errors.push(`${path}: ${message}`);
   };
@@ -3138,7 +3413,7 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   ): string[] => {
     if (subSchema === true) return [];
     if (subSchema === false) return [`${subPath}: rejected by ${label} false schema`];
-    if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath);
+    if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath, true);
     return [`${subPath}: invalid ${label} schema`];
   };
   const typeOf = (candidate: unknown): string => {
@@ -3234,9 +3509,20 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   }
   if (typeof value === "string") {
     const minLength = schema["minLength"];
-    if (typeof minLength === "number" && value.length < minLength) failAt(`shorter than minLength ${minLength}`);
     const maxLength = schema["maxLength"];
-    if (typeof maxLength === "number" && value.length > maxLength) failAt(`longer than maxLength ${maxLength}`);
+    if (
+      (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0) ||
+      (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0)
+    ) {
+      // #721: JSON Schema length counts Unicode code points, not UTF-16 code units.
+      const codePointLength = Array.from(value).length;
+      if (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0 && codePointLength < minLength) {
+        failAt(`shorter than minLength ${minLength}`);
+      }
+      if (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0 && codePointLength > maxLength) {
+        failAt(`longer than maxLength ${maxLength}`);
+      }
+    }
     if (patternRegex !== undefined && patternText !== undefined && !patternRegex.test(value)) {
       failAt(`does not match pattern ${boundedEcho(patternText)}`);
     }
@@ -3485,6 +3771,9 @@ function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined 
       throw new WorkflowError("agent schema string is not valid JSON");
     }
     if (!isRecord(parsed)) throw new WorkflowError("agent schema must be a JSON Schema object");
+    if (findNonFiniteJsonNumber(parsed) !== null) {
+      throw new WorkflowError("agent schema contains a non-finite number");
+    }
     return parsed;
   }
   if (!isRecord(raw)) throw new WorkflowError("agent schema must be a JSON Schema object or JSON string");
@@ -3684,6 +3973,52 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
       timer = setTimeout(tick, Math.min(remaining, 60_000));
     };
     tick();
+  });
+}
+
+/**
+ * #737: race a pending workflow primitive (e.g. `call_tool` parked in
+ * `board_wait`) against record cancellation and the active budget-scope
+ * deadline, mirroring sleepWorkflow (#555). Cancellation rejects promptly so
+ * the run's finally-cleanup removes tracked sessions without waiting out the
+ * nested tool's own timeout; listeners are always removed on settle.
+ */
+function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Promise<T> | T): Promise<T> {
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const scope = workflowBudgetScope.getStore();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      record.cancelWaiters.delete(onRecordCancel);
+      if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+    };
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      settle();
+    };
+    const onRecordCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow cancelled")));
+    };
+    const onScopeCancel = (): void => {
+      finish(() =>
+        reject(
+          new BudgetExceeded(
+            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+          ),
+        ),
+      );
+    };
+    record.cancelWaiters.add(onRecordCancel);
+    if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => finish(() => resolve(value)),
+        (error: unknown) => finish(() => reject(error)),
+      );
   });
 }
 
@@ -4193,14 +4528,32 @@ function isAssistantMessage(message: unknown): boolean {
   return true;
 }
 
-/** Last non-empty assistant text in a `context()` messages array (finish gate source). */
+/** User message test for current-turn extraction (#723). */
+function isUserMessage(message: unknown): boolean {
+  if (!isRecord(message)) return false;
+  const role = safeGet(message, "role");
+  if (typeof role === "string") return role.toLowerCase() === "user";
+  const type = safeGet(message, "type");
+  if (typeof type === "string") {
+    const lowered = type.toLowerCase();
+    return lowered === "user" || lowered.startsWith("user_");
+  }
+  return false;
+}
+
+/**
+ * Current-turn assistant text in a `context()` messages array (#723): scans
+ * backward only to the most recent user message, returning the first
+ * assistant message's text even when empty (never a stale earlier turn in a
+ * reused session); non-assistant/non-user records are skipped defensively.
+ */
 function extractLastAssistantText(rawContext: unknown): string {
   if (!Array.isArray(rawContext)) return "";
   for (let index = rawContext.length - 1; index >= 0; index -= 1) {
     const message = rawContext[index];
+    if (isUserMessage(message)) return "";
     if (!isAssistantMessage(message)) continue;
-    const text = contextMessageText(message);
-    if (text.trim() !== "") return text;
+    return contextMessageText(message);
   }
   return "";
 }
@@ -4223,6 +4576,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   }
   const out: AgentOpts = {};
   const stringField = (key: string): string | undefined => {
+    if (!Object.hasOwn(raw, key)) return undefined;
     const value = raw[key];
     if (value === undefined) return undefined;
     if (typeof value !== "string" || value.trim() === "") {
@@ -4238,7 +4592,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   if (workspace !== undefined) out.workspace = workspace;
   const sessionID = stringField("sessionID");
   if (sessionID !== undefined) out.sessionID = sessionID;
-  if (raw["model"] !== undefined) out.model = raw["model"];
+  if (Object.hasOwn(raw, "model") && raw["model"] !== undefined) out.model = raw["model"];
   return out;
 }
 
@@ -4364,8 +4718,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // carries only opts fields (no schema keywords).
     if (optsRaw === undefined && isRecord(schemaRaw)) {
       const candidate: Record<string, unknown> = schemaRaw;
-      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) => key in candidate);
-      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) => key in candidate);
+      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) =>
+        Object.hasOwn(candidate, key),
+      );
+      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) =>
+        Object.hasOwn(candidate, key),
+      );
       if (hasOptsKey && !hasSchemaKey) {
         optsRaw = candidate;
         schemaRaw = undefined;
@@ -4607,6 +4965,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch {
         throw new WorkflowError(
           `agent reply is not valid JSON (finish gate, session ${boundedEcho(sessionID)}): ${boundedEcho(text)}`,
+        );
+      }
+      // #701: syntactically valid JSON numbers that overflow JS to ±Infinity
+      // (e.g. 1e309) are not JSON values and must fail the finish gate,
+      // never validate as `number` and silently serialize to null.
+      if (findNonFiniteJsonNumber(parsed) !== null) {
+        throw new WorkflowError(
+          `agent reply contains a non-finite number (finish gate, session ${boundedEcho(sessionID)})`,
         );
       }
       const violations = validateJsonSchema(parsed, schema, "$");
@@ -4923,18 +5289,29 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
         // bound it with the same control-plane deadline.
+        // #737: race it against workflow cancellation/budget deadline so a
+        // cancelled workflow unwinds and cleans up without waiting out the
+        // nested tool's own timeout timer.
         raw = await runAtNestedDepth(() =>
-          withHostTimeout(
-            () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-              hostTool,
-              hostName,
-              callArgs,
+          raceWorkflowCancellation(record, () =>
+            withHostTimeout(
+              () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+                hostTool,
+                hostName,
+                callArgs,
+              ),
+              `host tool.call ${name}`,
+              hostCallTimeoutMs("call"),
             ),
-            `host tool.call ${name}`,
-            hostCallTimeoutMs("call"),
           ),
         );
       } catch (hostError) {
+        if (
+          hostError instanceof BudgetExceeded ||
+          (hostError instanceof WorkflowError && hostError.message === "workflow cancelled")
+        ) {
+          throw hostError;
+        }
         // #398 no re-execution + #346/#600 typed denial on explicit
         // policy-denial failure shapes only (EACCES stays WorkflowError).
         const failureText = errorMessage(hostError);
@@ -4958,8 +5335,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     let result: ToolResult;
     try {
-      result = await runAtNestedDepth(() => executeFn(callArgs, rt.callCtx as ToolCallContext));
+      result = await runAtNestedDepth(() =>
+        raceWorkflowCancellation(record, () => executeFn(callArgs, rt.callCtx as ToolCallContext)),
+      );
     } catch (error) {
+      if (
+        error instanceof BudgetExceeded ||
+        (error instanceof WorkflowError && error.message === "workflow cancelled")
+      ) {
+        throw error;
+      }
       throw classifyToolFailure(errorMessage(error));
     }
     const text = result.content.map((item) => item.text).join("\n");
@@ -5042,11 +5427,26 @@ async function runWorkflowSpec(
   const steps = spec["steps"];
   if (!Array.isArray(steps)) throw new WorkflowError("workflow spec.steps must be an array");
   if (steps.length > 512) throw new WorkflowError("workflow spec.steps exceeds the 512-step cap");
-  const env: Record<string, unknown> = {};
+  const env: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let last: unknown = undefined;
   let result: unknown = undefined;
   let hasResult = false;
   const trace: unknown[] = [];
+  const AGENT_FIELDS = ["prompt", "schema", "opts"] as const;
+  const AGENT_MANY_FIELDS = ["items", "prompt", "schema", "opts", "mode"] as const;
+  const assertStepFields = (
+    record: Record<string, unknown>,
+    label: string,
+    allowed: readonly string[],
+  ): void => {
+    for (const key of Object.keys(record)) {
+      if (!allowed.includes(key)) {
+        throw new WorkflowError(`${label}: unknown field ${boundedEcho(key)} (allowed: ${allowed.join(", ")})`);
+      }
+    }
+  };
+  const ownRead = (container: Record<string, unknown> | unknown[], key: string): unknown =>
+    Object.hasOwn(container, key) ? (container as Record<string, unknown>)[key] : undefined;
   // Per-item context for agentMany templates ($template {{item}}/{{index}}),
   // carried in AsyncLocalStorage so parallel items never share it (a plain
   // module variable corrupts concurrent runOne invocations).
@@ -5067,7 +5467,7 @@ async function runWorkflowSpec(
       if (key === "$var") {
         const name = expr["$var"];
         if (typeof name !== "string" || name === "") throw new WorkflowError("$var requires a non-empty string name");
-        return env[name];
+        return ownRead(env, name);
       }
       if (key === "$get") {
         const pair = expr["$get"];
@@ -5075,7 +5475,7 @@ async function runWorkflowSpec(
           throw new WorkflowError('$get requires [expr, "key"]');
         }
         const base = await evalExpr(pair[0]);
-        return isRecord(base) || Array.isArray(base) ? (base as Record<string, unknown>)[pair[1] as string] : undefined;
+        return isRecord(base) || Array.isArray(base) ? ownRead(base, pair[1] as string) : undefined;
       }
       if (key === "$template") {
         const tpl = expr["$template"];
@@ -5098,9 +5498,9 @@ async function runWorkflowSpec(
           let value: unknown =
             path[0] === "item" && activeItem !== undefined ? activeItem.item :
             path[0] === "index" && activeItem !== undefined ? activeItem.index :
-            env[path[0] as string];
+            ownRead(env, path[0] as string);
           for (let i = 1; i < path.length; i += 1) {
-            value = isRecord(value) || Array.isArray(value) ? (value as Record<string, unknown>)[path[i] as string] : undefined;
+            value = isRecord(value) || Array.isArray(value) ? ownRead(value, path[i] as string) : undefined;
           }
           out += value === undefined ? "" : typeof value === "string" ? value : boundedEcho(toolResultText(value));
           rest = rest.slice(close + 2);
@@ -5110,9 +5510,10 @@ async function runWorkflowSpec(
       if (key === "$agent") {
         const call = expr["$agent"];
         if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
-        const prompt = await evalExpr(call["prompt"]);
-        const schema = "schema" in call ? await evalExpr(call["schema"]) : undefined;
-        const opts = "opts" in call ? await evalExpr(call["opts"]) : undefined;
+        assertStepFields(call, "$agent", AGENT_FIELDS);
+        const prompt = await evalExpr(ownRead(call, "prompt"));
+        const schema = Object.hasOwn(call, "schema") ? await evalExpr(call["schema"]) : undefined;
+        const opts = Object.hasOwn(call, "opts") ? await evalExpr(call["opts"]) : undefined;
         return primitives.agent(prompt, schema, opts);
       }
       if (key === "$call") {
@@ -5126,8 +5527,10 @@ async function runWorkflowSpec(
       if (key === "$trajectory") return primitives.trajectory(await evalExpr(expr["$trajectory"]));
       if (key === "$sleep") return primitives.sleep(await evalExpr(expr["$sleep"]));
     }
-    // Plain object literal: evaluate each value.
-    const out: Record<string, unknown> = {};
+    // Plain object literal: evaluate each value into a null-prototype record
+    // (#699) so a JSON "__proto__" key becomes an own data field (rejected by
+    // closed-shape/allowlist validators) instead of mutating the prototype.
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(expr)) out[k] = await evalExpr(v);
     return out;
   };
@@ -5160,10 +5563,12 @@ async function runWorkflowSpec(
       }
       case "agent": {
         if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
+        assertStepFields(body, "agent step", AGENT_FIELDS);
         return { value: await evalExpr({ $agent: body }), returned: false };
       }
       case "agentMany": {
         if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
+        assertStepFields(body, "agentMany step", AGENT_MANY_FIELDS);
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         // #408: agentMany fan-out (parallel AND pipeline) is capped per
@@ -5179,8 +5584,8 @@ async function runWorkflowSpec(
           itemContext.run({ item, index }, async () => {
             const promptValue = await evalExpr(body["prompt"]);
             if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
-            const schema = "schema" in body ? await evalExpr(body["schema"]) : undefined;
-            const opts = "opts" in body ? await evalExpr(body["opts"]) : undefined;
+            const schema = Object.hasOwn(body, "schema") ? await evalExpr(body["schema"]) : undefined;
+            const opts = Object.hasOwn(body, "opts") ? await evalExpr(body["opts"]) : undefined;
             return primitives.agent(promptValue, schema, opts);
           });
         const value =
@@ -5236,6 +5641,7 @@ async function runWorkflowSpec(
   for (const step of steps) {
     const r = await runStep(step);
     last = r.value;
+    if (r.value !== undefined) assertFiniteJsonNumbers(r.value, "workflow step result");
     trace.push(r.value === undefined ? null : (JSON.parse(JSON.stringify(r.value)) as unknown));
     if (trace.length > 512) trace.shift();
     record.logs.push(boundedEcho(`step: ${toolResultText(r.value)}`));
@@ -5246,7 +5652,7 @@ async function runWorkflowSpec(
       break;
     }
   }
-  if ("result" in spec) return evalExpr(spec["result"]);
+  if (Object.hasOwn(spec, "result")) return evalExpr(spec["result"]);
   return hasResult ? result : last === undefined ? null : last;
 }
 
@@ -5280,6 +5686,9 @@ async function runWorkflowScript(
     );
   }
   if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
+  if (findNonFiniteJsonNumber(spec) !== null) {
+    throw new WorkflowError("workflow script contains a non-finite number (not a valid JSON value)");
+  }
   return runWorkflowSpec(rt, record, primitives, spec, argsValue);
 }
 
@@ -6300,6 +6709,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         let suppressedAllEpisode = false;
         for (;;) {
           if (callAborted(callCtx)) {
+            reportReceipts();
+            return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
+          }
+          // #737: a workflow parked here via call_tool must wake promptly when
+          // its owning record is cancelled (or its budget scope expires), not
+          // wait out the full park timeout before cleanup can remove sessions.
+          const activeWorkflow = currentWorkflowRecord();
+          if (activeWorkflow?.cancelled === true || budgetScopeCancelled()) {
             reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
@@ -7973,7 +8390,40 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (timeoutMs > 0 && Date.now() >= callDeadline) {
             return jsonResult({ outcome: "timeout", report });
           }
-          if (!report.stalled) {
+          // #739: the quota/error scan awaits host calls; the board or member
+          // registry may have changed meanwhile (a coordinator [done] landing
+          // at the head, or any external post). Re-read before any alert post
+          // or quiet-tick decision so a stale pre-scan [stall] can never push
+          // the board head past [done], and external churn is judged fresh.
+          const freshBoard = readBoard(runDir, 0);
+          const freshMembers = loadMembers(runDir).members;
+          const freshHeadSeq =
+            freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
+          const freshDoneSeq = monitorDoneSeq(freshBoard);
+          if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+            state.quietStreak = 0;
+            state.quietSignature = null;
+            return jsonResult({ outcome: "dormant", reason: "done" });
+          }
+          // Own scan posts (quota/error) and their member-state side effects
+          // are excluded from same-slice re-evaluation (preserving #344);
+          // another author's board move invalidates the pre-scan report.
+          const externalBoardMove = freshBoard.some(
+            (message) => message.seq > headSeq && message.from !== "monitor",
+          );
+          let sliceReport = report;
+          let sliceMembers = members;
+          let sliceHeadSeq = headSeq;
+          if (externalBoardMove) {
+            sliceReport = detectStall(
+              { members: freshMembers, board: freshBoard, doneSeq: freshDoneSeq },
+              { now: new Date().toISOString() },
+            );
+            sliceMembers = freshMembers;
+            sliceHeadSeq = freshHeadSeq;
+            lastReport = sliceReport;
+          }
+          if (!sliceReport.stalled) {
             state.ticksSinceAlert += 1;
             state.alertsForStall = 0;
             state.lastSummary = "";
@@ -7981,7 +8431,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // ticking — quiet slices must never park the monitor dormant
             // mid-task, or a later failed turn would have no watcher left.
             // Only nobody-working quiet slices count toward dormancy.
-            const anyWorking = members.some(
+            const anyWorking = sliceMembers.some(
               (member) => member.state === "working" && member.role.trim().toLowerCase() !== "monitor",
             );
             if (anyWorking) {
@@ -7996,7 +8446,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               // of counting the broken slice as a full quiet tick. A truly
               // idle run (signature stable across slices) still goes
               // dormant after MONITOR_QUIET_TICKS slices.
-              const signature = monitorSignature(members, headSeq);
+              const signature = monitorSignature(sliceMembers, sliceHeadSeq);
               if (state.quietSignature !== signature) {
                 state.quietSignature = signature;
                 state.quietStreak = 0;
@@ -8012,10 +8462,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           } else {
             state.quietStreak = 0;
             state.quietSignature = null;
-            const changed = report.summary !== state.lastSummary;
+            const changed = sliceReport.summary !== state.lastSummary;
             if (changed) state.alertsForStall = 0;
             const decision = nextMonitorAlert({
-              report,
+              report: sliceReport,
               ticksSinceAlert: state.ticksSinceAlert,
               alertsForStall: state.alertsForStall,
               changed,
@@ -8025,22 +8475,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               // coordinator is parked in board_wait and only a
               // @coordinator doorbell wakes it; waitingOn members are
               // cited in the text (plain names, no extra doorbells).
-              const waitingOn = report.waitingOn ?? [];
-              const cites = (report.citeSeqs.length > 0 ? report.citeSeqs : [headSeq]).join(",");
+              const waitingOn = sliceReport.waitingOn ?? [];
+              const cites = (sliceReport.citeSeqs.length > 0 ? sliceReport.citeSeqs : [sliceHeadSeq]).join(",");
               const posted = appendBoardMessage(runDir, {
                 from: "monitor",
-                text: `@coordinator [stall] ${report.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
+                text: `@coordinator [stall] ${sliceReport.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
               });
               state.alertsForStall += 1;
               state.ticksSinceAlert = 0;
-              state.lastSummary = report.summary;
-              return jsonResult({ outcome: "alerted", report, seq: posted.seq });
+              state.lastSummary = sliceReport.summary;
+              return jsonResult({ outcome: "alerted", report: sliceReport, seq: posted.seq });
             }
             state.ticksSinceAlert += 1;
-            state.lastSummary = report.summary;
+            state.lastSummary = sliceReport.summary;
           }
-          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report });
-          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report });
+          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report: sliceReport });
+          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report: sliceReport });
           // --- sleep the remainder of the slice, breaking early on input change.
           // The change baseline is re-read after the quota scan so our own
           // monitor posts do not masquerade as external changes.
@@ -8289,6 +8739,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
+            assertFiniteJsonNumbers(finalResult, "workflow result");
             try {
               JSON.stringify(finalResult);
             } catch (serializeError) {
