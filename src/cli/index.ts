@@ -51,17 +51,17 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
-  fstatSync,
+  fchmodSync, fstatSync, fsyncSync,
   lstatSync,
   mkdtempSync,
   openSync,
-  readFileSync,
+  readFileSync, renameSync,
   rmSync,
   statSync,
-  writeFileSync,
+  writeFileSync, writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -72,7 +72,7 @@ import {
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
-  isAllChannelMember,
+  isAllChannelMember, isReservedMemberName,
   isValidRunId,
   mentionsFromText,
   messagesFor,
@@ -2015,6 +2015,12 @@ export function normalizeStallReport(raw: unknown): StallReportSummary {
 // Single source of truth (#339): the CLI gate is the core pattern, so a
 // name the CLI accepts can never be rejected by core as runtime exit 1.
 const TIER_NAME_PATTERN = WORKFLOW_TIER_PATTERN;
+// #727: reserved caller-session model alias; shadowed by resolveTier in the
+// plugin, so declaring it as a workflow tier is rejected as a usage error.
+const RESERVED_TIER_ALIAS = "inherit";
+function reservedTierMessage(tier: string): string {
+  return `tier name is reserved: ${boundedEcho(tier)} (inherit is the caller-session model alias and cannot be declared)`;
+}
 
 export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error: string };
 
@@ -2523,7 +2529,14 @@ function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | 
   // positionals. The space form refuses any '-'-led token; the inline form
   // (--member=-alice, #658(D)) is unambiguous and only a '--'-led value is
   // flag-like.
-  if (value === undefined || value.trim().length === 0 || (arg.startsWith("--member=") ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
+  // #706: values that normalize blank under core identity normalization
+  // (trim + strip all leading '@', e.g. '@', '@@') are missing values too.
+  if (
+    value === undefined ||
+    value.trim().length === 0 ||
+    value.trim().replace(/^@+/, "") === "" ||
+    (arg.startsWith("--member=") ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))
+  ) {
     return { status: "error" };
   }
   return { status: "ok", member: value };
@@ -2716,13 +2729,23 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   } else if (since !== undefined) {
     messages = messages.filter((m) => m.seq > since);
   }
-  // #318: CLI-side home-channel filter (composes after since/member);
-  // "*" reads every channel. Normalized messages carry `channel`.
+  // #318/#754: CLI-side home-channel filter (composes after since/member);
+  // "*" reads every channel. Normalized messages carry `channel`; compare
+  // with core's normalizeChannelForCompare (trim, strip @#/<@#> prefix,
+  // lowercase) so legacy/tolerated stored channels match core reads.
   if (channel !== undefined && channel !== "*") {
-    messages = messages.filter((m) => (m.channel ?? "main").toLowerCase() === channel);
+    const wanted = normalizeChannelForCompare(channel);
+    messages = messages.filter(
+      (m) => normalizeChannelForCompare(m.channel ?? "main") === wanted,
+    );
   }
   for (const m of messages) io.stdout(escapeControlChars(`#${m.seq} ${m.from}: ${m.text}`));
   return 0;
+}
+
+/** #754: exact core `normalizeChannelForCompare` behavior (core helper is unexported). */
+function normalizeChannelForCompare(raw: string): string {
+  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
 /** Resolve a runId through the seam; a missing seam op is a runtime ERROR (exit 1 via main). */
@@ -2864,7 +2887,17 @@ async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const from = rest[0];
   const text = rest.slice(1).join(" ");
-  if (from === undefined || from.trim() === "" || from.startsWith("-") || text.trim() === "") {
+  if (from === undefined || from.trim() === "" || from.startsWith("-")) {
+    return usageExit(io);
+  }
+  // #728: statically malformed authors are usage errors before any core call
+  // (core normalizes with trim + strip all leading '@', without lowercasing).
+  // Registration/killed-author refusals remain runtime errors in core.
+  const normalizedFrom = from.trim().replace(/^@+/, "");
+  if (!MEMBER_PATTERN.test(normalizedFrom)) {
+    return flagErrorExit(io, `message author is not a valid member name: ${safeBoundedEcho(from)}`);
+  }
+  if (text.trim() === "") {
     return usageExit(io);
   }
   const projectDir = effectiveProjectDir(io, flagProject);
@@ -2912,25 +2945,239 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   // Unknown member throws here -> main ERROR exit 1 (no doorbell posted).
   const getMemberFn = seamRequired(core.getMember, "getMember");
   const memberRecord = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
+  // #704: getMember resolves normalized aliases (trim, strip all '@',
+  // lowercase); key every guard and the doorbell off the resolved canonical
+  // member name, never the raw argv.
+  const canonical = memberRecord === null ? undefined : pickString(memberRecord, ["name"]);
+  if (canonical === undefined) {
+    throw new Error(`core seam: getMember returned no member record for: ${safeBoundedEcho(member)}`);
+  }
   // #658(B): a doorbell to a killed member wakes nobody (seq wasted), and
   // wake authors as coordinator, so waking coordinator itself is a
   // self-doorbell. Both are runtime refusals (exit 1 via main), no post.
-  if (member === "coordinator") {
+  if (canonical === "coordinator") {
     throw new Error("cannot wake coordinator: coordinator authors the wake doorbell");
   }
   if (memberRecord !== null && memberRecord["state"] === "killed") {
-    throw new Error(`cannot wake killed member: ${member}`);
+    throw new Error(`cannot wake killed member: ${canonical}`);
   }
   const doorbell =
     text === undefined
-      ? `@${member} wake`
-      : text === `@${member}` ||
-          text.startsWith(`@${member} `) ||
-          text.startsWith(`@${member}\t`)
+      ? `@${canonical} wake`
+      : text === `@${canonical}` ||
+          text.startsWith(`@${canonical} `) ||
+          text.startsWith(`@${canonical}\t`)
         ? text
-        : `@${member} ${text}`;
+        : `@${canonical} ${text}`;
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
+}
+
+interface MembersSnapshot {
+  path: string;
+  bytes: Buffer;
+  mode: number;
+}
+
+/** Close an fd while reporting (never swallowing) any close failure. */
+function closeFdReporting(fd: number): string | undefined {
+  try {
+    closeSync(fd);
+    return undefined;
+  } catch (error) {
+    return errorMessageOf(error);
+  }
+}
+
+/**
+ * Exact child path under a contained run dir: lexical boundary check plus
+ * lstat of the run dir (must be a real directory, not a symlink).
+ */
+function containedRunChildPath(runDir: string, fileName: string): string {
+  const root = resolve(runDir);
+  const candidate = resolve(root, fileName);
+  const rel = relative(root, candidate);
+  if (
+    rel === "" ||
+    rel !== fileName ||
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    isAbsolute(rel)
+  ) {
+    throw new Error(`path escapes run directory: ${safeBoundedEcho(candidate)}`);
+  }
+  let rootInfo;
+  try {
+    rootInfo = lstatSync(root);
+  } catch (error) {
+    throw new Error(`cannot inspect run directory ${safeBoundedEcho(root)}: ${errorMessageOf(error)}`);
+  }
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new Error(`run directory is not a real directory: ${safeBoundedEcho(root)}`);
+  }
+  return candidate;
+}
+
+/** Complete-write loop for rollback bytes (writeSync may return short counts). */
+function writeAllBytesCli(fd: number, bytes: Buffer): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (written <= 0) {
+      throw new Error(`write returned ${written} at offset ${offset}`);
+    }
+    offset += written;
+  }
+}
+
+/**
+ * #726: prove board.jsonl can be opened for append BEFORE addMember mutates
+ * members.json. O_NOFOLLOW|O_APPEND open (no O_CREAT; createRun owns the
+ * board file), fstat regular-file check, close without writing anything.
+ */
+function assertBoardAppendable(runDir: string): void {
+  const boardPath = containedRunChildPath(runDir, "board.jsonl");
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | undefined;
+  try {
+    const info = lstatSync(boardPath);
+    if (info.isSymbolicLink()) {
+      throw new Error(`refusing symlinked board file: ${boardPath}`);
+    }
+    if (!info.isFile()) {
+      throw new Error(`board is not a regular file: ${boardPath}`);
+    }
+    fd = openSync(
+      boardPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow | (fsConstants.O_NONBLOCK ?? 0),
+    );
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
+      throw new Error(`board is not a regular file: ${boardPath}`);
+    }
+  } catch (error) {
+    const detail = errorMessageOf(error);
+    if (fd !== undefined) {
+      const closeError = closeFdReporting(fd);
+      fd = undefined;
+      if (closeError !== undefined) {
+        throw new Error(
+          `cannot append to board ${boardPath}: ${detail}; close failed: ${closeError}`,
+        );
+      }
+    }
+    throw new Error(`cannot append to board ${boardPath}: ${detail}`);
+  }
+  if (fd !== undefined) {
+    const closeError = closeFdReporting(fd);
+    if (closeError !== undefined) {
+      throw new Error(`cannot append to board ${boardPath}: close failed: ${closeError}`);
+    }
+  }
+}
+
+/**
+ * #726: byte-exact snapshot of members.json (regular file, O_NOFOLLOW read)
+ * taken before add --brief registers the member so a failed brief append can
+ * roll the registry back atomically.
+ */
+function snapshotMembersFile(runDir: string): MembersSnapshot {
+  const path = containedRunChildPath(runDir, "members.json");
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | undefined;
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) {
+      throw new Error(`refusing symlinked members.json: ${path}`);
+    }
+    if (!info.isFile()) {
+      throw new Error(`members.json is not a regular file: ${path}`);
+    }
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
+      throw new Error(`members.json is not a regular file: ${path}`);
+    }
+    const bytes = readFileSync(fd);
+    const mode = opened.mode & 0o777;
+    const closeError = closeFdReporting(fd);
+    fd = undefined;
+    if (closeError !== undefined) {
+      throw new Error(`close failed: ${closeError}`);
+    }
+    return { path, bytes, mode };
+  } catch (error) {
+    const detail = errorMessageOf(error);
+    if (fd !== undefined) {
+      const closeError = closeFdReporting(fd);
+      fd = undefined;
+      if (closeError !== undefined) {
+        throw new Error(
+          `cannot snapshot members.json before add: ${detail}; close failed: ${closeError}`,
+        );
+      }
+    }
+    throw new Error(`cannot snapshot members.json before add: ${detail}`);
+  }
+}
+
+let rollbackTempSequence = 0;
+
+/**
+ * #726: atomically restore members.json from its pre-add snapshot via a temp
+ * file in the same dir + rename (target/tmp checked and opened O_NOFOLLOW).
+ * Throws on any failure so the caller can surface the rollback error instead
+ * of swallowing it.
+ */
+function restoreMembersFile(snapshot: MembersSnapshot): void {
+  const target = snapshot.path;
+  const parent = dirname(target);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  rollbackTempSequence += 1;
+  const tmpPath = join(
+    parent,
+    `.members.json.rollback-${process.pid}-${Date.now()}-${rollbackTempSequence}`,
+  );
+  let fd: number | undefined;
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) {
+      throw new Error(`refusing symlinked members.json: ${target}`);
+    }
+    if (!info.isFile()) {
+      throw new Error(`members.json is not a regular file: ${target}`);
+    }
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      snapshot.mode,
+    );
+    writeAllBytesCli(fd, snapshot.bytes);
+    fchmodSync(fd, snapshot.mode);
+    fsyncSync(fd);
+    const closingFd = fd;
+    fd = undefined;
+    closeSync(closingFd);
+    renameSync(tmpPath, target);
+  } catch (error) {
+    const detail = errorMessageOf(error);
+    let closeDetail: string | undefined;
+    if (fd !== undefined) {
+      closeDetail = closeFdReporting(fd);
+      fd = undefined;
+    }
+    let cleanupDetail: string | undefined;
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      cleanupDetail = errorMessageOf(cleanupError);
+    }
+    const extras: string[] = [];
+    if (closeDetail !== undefined) extras.push(`close failed: ${closeDetail}`);
+    if (cleanupDetail !== undefined) extras.push(`cleanup failed: ${cleanupDetail}`);
+    const suffix = extras.length > 0 ? `; ${extras.join("; ")}` : "";
+    throw new Error(`cannot restore members.json ${target}: ${detail}${suffix}`);
+  }
 }
 
 async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
@@ -2948,6 +3195,11 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (!MEMBER_PATTERN.test(name)) {
     return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
+  }
+  // #705: reserved registration names (all/coordinator/coordinator-*) are
+  // statically invalid; reject at the CLI layer as usage errors (#544 class).
+  if (isReservedMemberName(name)) {
+    return flagErrorExit(io, `member name is reserved: ${safeBoundedEcho(name)}`);
   }
   let brief: string | undefined;
   let role: string | undefined;
@@ -3015,10 +3267,17 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   // surfaced as ERROR exit 1 via main.
   const loadRunFn = seamRequired(core.loadRun, "loadRun");
   await loadRunFn(runDir, { projectDir, env: io.env });
+  // #745: board health gate applies to every add (not only --brief), matching
+  // status/board/monitor/post/kill/tiers: missing/corrupt board.jsonl refuses
+  // mutation before any member or brief write.
+  await core.readBoard(runId, { projectDir, env: io.env });
   const briefText = brief !== undefined ? `@${name} ${brief}` : undefined;
   // #538: validate the exact brief board post (UTF-8 cap) and the board
   // precondition BEFORE addMember mutates members.json, so a rejected add
   // --brief leaves no partial member/board state and the name stays reusable.
+  // #726: also prove board.jsonl is appendable and snapshot members.json so
+  // an append failure after addMember rolls the registration back atomically.
+  let membersSnapshot: MembersSnapshot | undefined;
   if (briefText !== undefined) {
     const briefBytes = new TextEncoder().encode(briefText).length;
     if (briefBytes > MAX_BOARD_TEXT_BYTES) {
@@ -3026,7 +3285,8 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
         `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${briefBytes})`,
       );
     }
-    await core.readBoard(runId, { projectDir, env: io.env });
+    assertBoardAppendable(runDir);
+    membersSnapshot = snapshotMembersFile(runDir);
   }
   const addFn = seamRequired(core.addMember, "addMember");
   await addFn(
@@ -3042,11 +3302,24 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   );
   let briefSeq: number | undefined;
   if (briefText !== undefined) {
-    const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
-    const raw = await appendFn(runDir, { from: "coordinator", text: briefText }, { projectDir, env: io.env });
-    const message = normalizeBoardMessages([raw])[0];
-    if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
-    briefSeq = message.seq;
+    try {
+      const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
+      const raw = await appendFn(runDir, { from: "coordinator", text: briefText }, { projectDir, env: io.env });
+      const message = normalizeBoardMessages([raw])[0];
+      if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
+      briefSeq = message.seq;
+    } catch (error) {
+      if (membersSnapshot !== undefined) {
+        try {
+          restoreMembersFile(membersSnapshot);
+        } catch (rollbackError) {
+          throw new Error(
+            `add --brief failed (${errorMessageOf(error)}); rollback of members.json failed: ${errorMessageOf(rollbackError)}`,
+          );
+        }
+      }
+      throw error;
+    }
   }
   io.stdout(
     `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
@@ -3165,6 +3438,9 @@ async function runLand(args: string[], io: ResolvedIO): Promise<number> {
   // run.json before mutating members.json.
   const loadRunFn = seamRequired(core.loadRun, "loadRun");
   await loadRunFn(runDir, { projectDir, env: io.env });
+  // #745: fail closed when board.jsonl is missing/corrupt before marking
+  // landed, mirroring kill's #547 gate so split-brain runs cannot mutate.
+  await core.readBoard(runId, { projectDir, env: io.env });
   const markLandedFn = seamRequired(core.markWorkspaceLanded, "markWorkspaceLanded");
   const workspace = asRecord(await markLandedFn(runDir, member, { projectDir, env: io.env })) ?? {};
   const commitsAhead =
@@ -3226,6 +3502,7 @@ function parseTiersArgs(args: string[]): TiersArgsParse {
   }
   if (clearTier !== undefined) {
     if (!TIER_NAME_PATTERN.test(clearTier)) return { ok: false, message: `--clear tier name is invalid: ${boundedEcho(clearTier)}` };
+    if (clearTier === RESERVED_TIER_ALIAS) return { ok: false, message: reservedTierMessage(clearTier) };
     return { ok: true, parsed: { runId, projectDir, mode: "clear", tier: clearTier } };
   }
   if (positionals.length === 0) {
@@ -3240,6 +3517,7 @@ function parseTiersArgs(args: string[]): TiersArgsParse {
   const tier = positionals[0] as string;
   const spec = positionals[1] as string;
   if (!TIER_NAME_PATTERN.test(tier)) return { ok: false, message: `tier name is invalid: ${boundedEcho(tier)}` };
+  if (tier === RESERVED_TIER_ALIAS) return { ok: false, message: reservedTierMessage(tier) };
   const parsed = parseTierModelSpec(spec);
   if (!parsed.ok) return { ok: false, message: parsed.error };
   return { ok: true, parsed: { runId, projectDir, mode: "set", tier, ref: parsed.ref } };

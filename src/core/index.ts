@@ -9129,6 +9129,8 @@ export function writeView(runDir: string, view: unknown, options?: StoreOptions)
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
+  // #745: fail closed when board.jsonl is missing/corrupt before writing view.json.
+  readBoard(dir, 0, options);
   const viewPath = join(dir, "view.json");
   return withBoardLock(dir, (lock, lockPath) => {
     const storedSeq = readStoredViewSeq(viewPath);
@@ -9327,6 +9329,8 @@ export function writePlan(runDir: string, plan: unknown, options?: WritePlanOpti
   // #575: same published-run gate as board appends/reads — refuse corrupt
   // or unpublished orphan dirs before taking the board lock or writing.
   loadRun(dir, options);
+  // #745: fail closed when board.jsonl is missing/corrupt before writing plan.json.
+  readBoard(dir, 0, options);
   const planPath = join(dir, "plan.json");
   return withBoardLock(dir, (lock, lockPath) => {
     if (options?.expectedPlan !== undefined) {
@@ -9750,6 +9754,15 @@ export function setWorkflowTier(
 ): MemberModelRef | null {
   if (typeof tier !== "string" || !WORKFLOW_TIER_PATTERN.test(tier)) {
     fail("invalid_member", `workflow tier is not a valid tier name: ${boundedEcho(tier)}`);
+  }
+  // #727: "inherit" is the reserved caller-session model alias resolved
+  // before workflowTiers lookup in the plugin, so declaring it would create
+  // an unreachable, silently shadowed tier entry.
+  if (tier === "inherit") {
+    fail(
+      "invalid_member",
+      `workflow tier name "inherit" is reserved: inherit is the caller-session model alias and cannot be declared`,
+    );
   }
   let stored: MemberModelRef | null = null;
   if (ref !== null) {
