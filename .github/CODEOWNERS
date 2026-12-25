@@ -10,13 +10,18 @@
 # default owner changes.
 
 # Workflow definitions run with repository privileges: a change here can alter
-# what the OIDC-bearing publish job executes.
+# what CI, release and packaging checks execute.
 /.github/workflows/ @BillyOutlast
 /.github/CODEOWNERS @BillyOutlast
 
 # Live release, build and lint guards: a weakened guard must not merge
 # unreviewed.
 /scripts/ @BillyOutlast
+/package.json @BillyOutlast
+/tsconfig.json @BillyOutlast
+/tsconfig.build.json @BillyOutlast
+/bun.lock @BillyOutlast
+/lefthook.yml @BillyOutlast
 
 # Privilege and trust boundaries in the shipped core, plugin and CLI source.
 /src/ @BillyOutlast

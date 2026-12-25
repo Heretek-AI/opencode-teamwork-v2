@@ -588,7 +588,8 @@ describe("2026-12-25 P1 docs-gt #687 pin re-audit guards", () => {
         count: 1,
       },
       {
-        name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES",
+        // #738: singular literal (trailing S is the adjacent Server exited string)
+        name: "AGY_CLI_MODEL_EXPERIMENT_PROFILE",
         offsets: ["0x93ef67f"],
         count: 1,
       },
