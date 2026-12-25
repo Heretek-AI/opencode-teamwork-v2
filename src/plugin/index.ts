@@ -8952,16 +8952,2068 @@ function checkedWorkflowToolText(name: string, bareName: string, toolText: strin
   throw new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${boundedEcho(detail)}`);
 }
 
+interface VerifierShellRedirect {
+  target: string;
+  fdDup: boolean;
+}
+
+interface VerifierShellSegment {
+  words: string[];
+  redirects: VerifierShellRedirect[];
+  substitutions: string[];
+}
+
+interface VerifierShellWordToken {
+  kind: "word";
+  value: string;
+  quoted: boolean;
+  start: number;
+  end: number;
+  substitutions: string[];
+}
+
+interface VerifierShellRedirToken {
+  kind: "redir";
+  fdDup: boolean;
+  output: boolean;
+  start: number;
+}
+
+interface VerifierShellSepToken {
+  kind: "sep";
+}
+
+type VerifierShellToken = VerifierShellWordToken | VerifierShellRedirToken | VerifierShellSepToken;
+
+interface VerifierShellLexedWord {
+  value: string;
+  quoted: boolean;
+  end: number;
+  sawContent: boolean;
+  substitutions: string[];
+}
+
+interface VerifierShellSubstitutionScan {
+  body: string;
+  next: number;
+}
+
+interface VerifierShellArithmeticScan {
+  substitutions: string[];
+  next: number;
+}
+
+interface VerifierShellDoubleQuotedScan {
+  substitutions: string[];
+  next: number;
+}
+
+interface VerifierOptionScanConfig {
+  longValue: ReadonlySet<string>;
+  shortValue: string;
+  longScript?: ReadonlySet<string>;
+  shortScript?: string;
+  longValueIf?: (name: string, next: string | undefined) => boolean;
+  consumeBooleanLiterals?: boolean;
+  shellModeLong?: ReadonlySet<string>;
+  shellModeShort?: string;
+}
+
+interface VerifierOptionScan {
+  index: number;
+  scriptSeen: boolean;
+  script: string | null;
+  shellMode: boolean;
+}
+
+interface VerifierShortOptionValueScan {
+  option: string;
+  attached: boolean;
+  value: string;
+}
+
+type VerifierPackageRunnerMode = "npm" | "pnpm" | "yarn" | "bun";
+
+type VerifierShellResolution =
+  | { kind: "none" }
+  | { kind: "command"; words: string[] }
+  | { kind: "script"; script: string };
+
+const VERIFIER_SHELL_MAX_DEPTH = 6;
+const VERIFIER_SHELL_DEPTH_LABEL = "nested shell command depth limit";
+const VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING = 64;
+const VERIFIER_SHELL_INTERPRETERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const VERIFIER_SHELL_RESERVED_PREFIXES: ReadonlySet<string> = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "while",
+  "until",
+  "do",
+  "done",
+  "for",
+  "in",
+  "case",
+  "esac",
+  "select",
+  "{",
+  "}",
+  "!",
+  "coproc",
+]);
+const VERIFIER_SUDO_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-C",
+  "-D",
+  "-g",
+  "-h",
+  "-p",
+  "-R",
+  "-r",
+  "-T",
+  "-t",
+  "-U",
+  "-u",
+  "--close-from",
+  "--chdir",
+  "--group",
+  "--host",
+  "--prompt",
+  "--chroot",
+  "--role",
+  "--command-timeout",
+  "--type",
+  "--other-user",
+  "--user",
+]);
+const VERIFIER_XARGS_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-I",
+  "-n",
+  "-P",
+  "-s",
+  "-d",
+  "-a",
+  "-E",
+  "-L",
+  "--replace",
+  "--max-args",
+  "--max-procs",
+  "--max-chars",
+  "--delimiter",
+  "--arg-file",
+  "--eof",
+  "--max-lines",
+  "--process-slot-var",
+]);
+const VERIFIER_FIND_EXEC_MARKERS: ReadonlySet<string> = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+]);
+const VERIFIER_FORMATTER_COMMANDS: ReadonlySet<string> = new Set([
+  "prettier",
+  "eslint",
+  "stylelint",
+  "biome",
+  "oxlint",
+  "ruff",
+  "standard",
+  "ts-standard",
+  "eslint_d",
+  "dprint",
+]);
+const VERIFIER_ENV_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "argv0",
+  "env0-from",
+  "unset",
+  "chdir",
+]);
+const VERIFIER_NPM_CONFIG_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "_auth",
+  "access",
+  "allow-directory",
+  "allow-file",
+  "allow-git",
+  "allow-remote",
+  "allow-scripts",
+  "also",
+  "audit-level",
+  "auth-type",
+  "before",
+  "ca",
+  "cache",
+  "cache-max",
+  "cache-min",
+  "cafile",
+  "call",
+  "cert",
+  "cidr",
+  "cpu",
+  "depth",
+  "diff",
+  "diff-dst-prefix",
+  "diff-src-prefix",
+  "diff-unified",
+  "editor",
+  "expect-result-count",
+  "expires",
+  "fetch-retries",
+  "fetch-retry-factor",
+  "fetch-retry-maxtimeout",
+  "fetch-retry-mintimeout",
+  "fetch-timeout",
+  "git",
+  "globalconfig",
+  "heading",
+  "https-proxy",
+  "include",
+  "init-author-email",
+  "init-author-name",
+  "init-author-url",
+  "init-license",
+  "init-module",
+  "init-type",
+  "init-version",
+  "init.author.email",
+  "init.author.name",
+  "init.author.url",
+  "init.license",
+  "init.module",
+  "init.version",
+  "install-strategy",
+  "key",
+  "libc",
+  "local-address",
+  "location",
+  "lockfile-version",
+  "loglevel",
+  "logs-dir",
+  "logs-max",
+  "name",
+  "maxsockets",
+  "message",
+  "min-release-age",
+  "min-release-age-exclude",
+  "node-gyp",
+  "node-options",
+  "noproxy",
+  "omit",
+  "only",
+  "orgs",
+  "os",
+  "otp",
+  "package",
+  "pack-destination",
+  "packages",
+  "prefix",
+  "preid",
+  "provenance-file",
+  "proxy",
+  "registry",
+  "replace-registry-host",
+  "save-prefix",
+  "sbom-format",
+  "sbom-type",
+  "scope",
+  "scopes",
+  "packages-and-scopes-permission",
+  "orgs-permission",
+  "password",
+  "token-description",
+  "script-shell",
+  "searchexclude",
+  "searchlimit",
+  "searchopts",
+  "searchstaleness",
+  "shell",
+  "tag",
+  "tag-version-prefix",
+  "umask",
+  "user-agent",
+  "userconfig",
+  "viewer",
+  "which",
+  "workspace",
+  "reg",
+  "enjoy-by",
+]);
+const VERIFIER_NPM_WRAPPER_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  ...VERIFIER_NPM_CONFIG_VALUE_OPTIONS,
+  "browser",
+]);
+const VERIFIER_PNPM_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "env-file",
+  "dir",
+  "store-dir",
+  "state-dir",
+  "npmrc-auth-file",
+  "userconfig",
+  "workspace-packages",
+  "registry",
+  "https-proxy",
+  "http-proxy",
+  "no-proxy",
+  "reporter",
+  "loglevel",
+  "filter",
+  "filter-prod",
+  "test-pattern",
+  "changed-files-ignore-pattern",
+  "workspace-concurrency",
+  "location",
+  "cache-dir",
+  "allow-build",
+  "package",
+  "cpu",
+  "os",
+  "libc",
+]);
+const VERIFIER_YARN_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "cwd",
+  "registry",
+  "modules-folder",
+  "cache-folder",
+  "preferred-cache-folder",
+  "global-folder",
+  "link-folder",
+  "prefix",
+  "network-timeout",
+  "network-concurrency",
+  "mutex",
+  "proxy",
+  "https-proxy",
+  "no-proxy",
+  "use-yarnrc",
+  "cache-key",
+  "mode",
+  "package",
+  "command-name",
+]);
+const VERIFIER_BUN_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "elide-lines",
+  "filter",
+  "shell",
+  "watch-kill-signal",
+  "preload",
+  "require",
+  "import",
+  "inspect",
+  "inspect-wait",
+  "inspect-brk",
+  "cpu-prof-name",
+  "cpu-prof-dir",
+  "cpu-prof-interval",
+  "heap-prof-name",
+  "heap-prof-dir",
+  "heap-prof-interval",
+  "install",
+  "eval",
+  "print",
+  "port",
+  "conditions",
+  "fetch-preconnect",
+  "max-http-header-size",
+  "dns-result-order",
+  "redirect-warnings",
+  "disable-warning",
+  "title",
+  "unhandled-rejections",
+  "console-depth",
+  "user-agent",
+  "cron-title",
+  "cron-period",
+  "main-fields",
+  "extension-order",
+  "tsconfig-override",
+  "define",
+  "drop",
+  "feature",
+  "loader",
+  "jsx-factory",
+  "jsx-fragment",
+  "jsx-import-source",
+  "jsx-runtime",
+  "env-file",
+  "cwd",
+  "config",
+  "package",
+  "minimum-release-age",
+  "registry",
+  "ca",
+  "cafile",
+]);
+
+function verifierNpmColorValue(name: string, next: string | undefined): boolean {
+  return name === "color" && (next === "always" || next === "true" || next === "false");
+}
+
+function verifierPnpmConfigValue(name: string): boolean {
+  return name.startsWith("config.");
+}
+
+const VERIFIER_NPM_WRAPPER_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_WRAPPER_VALUE_OPTIONS,
+  shortValue: "LmCw",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+  consumeBooleanLiterals: true,
+};
+const VERIFIER_NPM_EXEC_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_WRAPPER_VALUE_OPTIONS,
+  shortValue: "pCwLm",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+  consumeBooleanLiterals: true,
+};
+const VERIFIER_NPM_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_CONFIG_VALUE_OPTIONS,
+  shortValue: "pCwLm",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+};
+const VERIFIER_PNPM_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_PNPM_VALUE_OPTIONS,
+  shortValue: "CF",
+  longValueIf: verifierPnpmConfigValue,
+  shellModeLong: new Set(["shell-mode"]),
+  shellModeShort: "c",
+};
+const VERIFIER_PNPM_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_PNPM_VALUE_OPTIONS,
+  shortValue: "CFp",
+  longValueIf: verifierPnpmConfigValue,
+  shellModeLong: new Set(["shell-mode"]),
+  shellModeShort: "c",
+};
+const VERIFIER_YARN_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_YARN_VALUE_OPTIONS,
+  shortValue: "C",
+};
+const VERIFIER_YARN_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_YARN_VALUE_OPTIONS,
+  shortValue: "Cp",
+};
+const VERIFIER_BUN_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_BUN_VALUE_OPTIONS,
+  shortValue: "Frepdlc",
+};
+const VERIFIER_BUN_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_BUN_VALUE_OPTIONS,
+  shortValue: "p",
+};
+
+function verifierIsDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+function verifierIsShellAssignment(word: string): boolean {
+  const equals = word.indexOf("=");
+  if (equals <= 0) return false;
+  let nameEnd = equals;
+  if (word.charAt(nameEnd - 1) === "+") nameEnd -= 1;
+  if (nameEnd <= 0) return false;
+  const first = word.charCodeAt(0);
+  const firstValid =
+    (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first === 95;
+  if (!firstValid) return false;
+  for (let index = 1; index < nameEnd; index += 1) {
+    const code = word.charCodeAt(index);
+    const valid =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 95;
+    if (!valid) return false;
+  }
+  return true;
+}
+
+function verifierShellBasename(word: string): string {
+  const slash = word.lastIndexOf("/");
+  return slash >= 0 ? word.slice(slash + 1) : word;
+}
+
+function verifierAllowedShellTarget(target: string): boolean {
+  const t = normalize(target.replace(/^["']|["']$/g, ""));
+  return (
+    t === "/dev/null" ||
+    t === "/tmp" ||
+    t.startsWith("/tmp/") ||
+    t === "/var/tmp" ||
+    t.startsWith("/var/tmp/")
+  );
+}
+
+function verifierHexDigit(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function verifierDecodeAnsiCEscape(command: string, index: number): { value: string; next: number } {
+  const escaped = command.charAt(index + 1);
+  if (escaped === "") return { value: "", next: index + 1 };
+  if (escaped === "\n") return { value: "", next: index + 2 };
+  if (escaped === "n") return { value: "\n", next: index + 2 };
+  if (escaped === "t") return { value: "\t", next: index + 2 };
+  if (escaped === "r") return { value: "\r", next: index + 2 };
+  if (escaped === "a") return { value: "\x07", next: index + 2 };
+  if (escaped === "b") return { value: "\b", next: index + 2 };
+  if (escaped === "f") return { value: "\f", next: index + 2 };
+  if (escaped === "v") return { value: "\v", next: index + 2 };
+  if (escaped === "e" || escaped === "E") return { value: "\x1b", next: index + 2 };
+  if (escaped === "\\" || escaped === "'" || escaped === '"' || escaped === "?") {
+    return { value: escaped, next: index + 2 };
+  }
+  if (escaped === "x" || escaped === "u" || escaped === "U") {
+    const maxDigits = escaped === "x" ? 2 : escaped === "u" ? 4 : 8;
+    let digits = 0;
+    let codePoint = 0;
+    let position = index + 2;
+    while (digits < maxDigits) {
+      const digit = verifierHexDigit(command.charAt(position));
+      if (digit < 0) break;
+      codePoint = codePoint * 16 + digit;
+      digits += 1;
+      position += 1;
+    }
+    if (digits === 0) return { value: escaped, next: index + 2 };
+    if (codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      return { value: String.fromCodePoint(codePoint), next: position };
+    }
+    return { value: "", next: position };
+  }
+  if (escaped >= "0" && escaped <= "7") {
+    let digits = 0;
+    let codePoint = 0;
+    let position = index + 1;
+    while (digits < 3) {
+      const ch = command.charAt(position);
+      if (ch < "0" || ch > "7") break;
+      codePoint = codePoint * 8 + (ch.charCodeAt(0) - 48);
+      digits += 1;
+      position += 1;
+    }
+    return { value: String.fromCharCode(codePoint & 0xff), next: position };
+  }
+  return { value: escaped, next: index + 2 };
+}
+
+function verifierReadSingleQuotedFrame(command: string, start: number): number {
+  let index = start + 1;
+  while (index < command.length && command.charAt(index) !== "'") index += 1;
+  return index < command.length ? index + 1 : index;
+}
+
+/** Scan a backtick substitution body (escaped backticks stay nested). */
+function verifierReadBacktick(command: string, start: number): VerifierShellSubstitutionScan {
+  let index = start + 1;
+  let body = "";
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && index + 1 < command.length) {
+      const escaped = command.charAt(index + 1);
+      if (escaped === "`" || escaped === "$" || escaped === "\\") {
+        body += escaped;
+      } else {
+        body += ch;
+        body += escaped;
+      }
+      index += 2;
+      continue;
+    }
+    if (ch === "`") return { body, next: index + 1 };
+    body += ch;
+    index += 1;
+  }
+  return { body, next: command.length };
+}
+
+function verifierReadDoubleQuoted(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellDoubleQuotedScan {
+  const substitutions: string[] = [];
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { substitutions: [command.slice(start + 1)], next: command.length };
+  }
+  let index = start + 1;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\") {
+      index += index + 1 < command.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      if (command.charAt(index + 2) === "(") {
+        const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+        for (const substitution of scan.substitutions) substitutions.push(substitution);
+        index = scan.next;
+      } else {
+        const scan = verifierReadDollarParen(command, index, nesting + 1);
+        substitutions.push(scan.body);
+        index = scan.next;
+      }
+      continue;
+    }
+    if (ch === '"') return { substitutions, next: index + 1 };
+    index += 1;
+  }
+  return { substitutions, next: command.length };
+}
+
+function verifierSkipDoubleQuoted(command: string, start: number, nesting: number): number {
+  return verifierReadDoubleQuoted(command, start, nesting).next;
+}
+
+/** Scan `$((...))` arithmetic as one word frame; collect embedded `$(...)`/backtick bodies. */
+function verifierReadArithmeticExpansion(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellArithmeticScan {
+  const substitutions: string[] = [];
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { substitutions: [command.slice(start)], next: command.length };
+  }
+  let index = start + 3;
+  let depth = 2;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\") {
+      index += index + 1 < command.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "'") {
+      index = verifierReadSingleQuotedFrame(command, index);
+      continue;
+    }
+    if (ch === '"') {
+      const scan = verifierReadDoubleQuoted(command, index, nesting + 1);
+      for (const substitution of scan.substitutions) substitutions.push(substitution);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      if (command.charAt(index + 2) === "(") {
+        // Nested `$((` is arithmetic too: both opens extend the paren frame.
+        depth += 2;
+        index += 3;
+        continue;
+      }
+      const scan = verifierReadDollarParen(command, index, nesting + 1);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      index += 1;
+      if (depth === 0) return { substitutions, next: index };
+      continue;
+    }
+    index += 1;
+  }
+  return { substitutions, next: command.length };
+}
+
+/** Scan a balanced `$(...)` body, tolerating quotes, escapes, nesting, EOF. */
+function verifierReadDollarParen(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellSubstitutionScan {
+  let index = start + 2;
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { body: command.slice(index), next: command.length };
+  }
+  let depth = 1;
+  let body = "";
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && index + 1 < command.length) {
+      body += ch;
+      body += command.charAt(index + 1);
+      index += 2;
+      continue;
+    }
+    if (ch === "'") {
+      const end = verifierReadSingleQuotedFrame(command, index);
+      body += command.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (ch === '"') {
+      const end = verifierSkipDoubleQuoted(command, index, nesting + 1);
+      body += command.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(" && command.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      const scan = verifierReadDollarParen(command, index, nesting + 1);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      body += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { body, next: index + 1 };
+      body += ch;
+      index += 1;
+      continue;
+    }
+    body += ch;
+    index += 1;
+  }
+  return { body, next: command.length };
+}
+
+/** Quote/escape-aware word lexer for the verifier shell guard (#781/#792). */
+function verifierLexShellWord(command: string, start: number): VerifierShellLexedWord {
+  let index = start;
+  let value = "";
+  let quoted = false;
+  let sawContent = false;
+  const substitutions: string[] = [];
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "<" ||
+      ch === ">"
+    ) {
+      break;
+    }
+    if (ch === "'") {
+      quoted = true;
+      sawContent = true;
+      index += 1;
+      while (index < command.length && command.charAt(index) !== "'") {
+        value += command.charAt(index);
+        index += 1;
+      }
+      if (index < command.length) index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true;
+      sawContent = true;
+      index += 1;
+      while (index < command.length && command.charAt(index) !== '"') {
+        const inner = command.charAt(index);
+        if (inner === "\\" && index + 1 < command.length) {
+          const escaped = command.charAt(index + 1);
+          if (escaped === "\n") {
+            index += 2;
+            continue;
+          }
+          if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+            value += escaped;
+            index += 2;
+            continue;
+          }
+          value += inner;
+          value += escaped;
+          index += 2;
+          continue;
+        }
+        if (inner === "$" && command.charAt(index + 1) === "(") {
+          if (command.charAt(index + 2) === "(") {
+            const scan = verifierReadArithmeticExpansion(command, index, 0);
+            for (const substitution of scan.substitutions) substitutions.push(substitution);
+            value += command.slice(index, scan.next);
+            index = scan.next;
+            continue;
+          }
+          const scan = verifierReadDollarParen(command, index, 0);
+          substitutions.push(scan.body);
+          value += command.slice(index, scan.next);
+          index = scan.next;
+          continue;
+        }
+        if (inner === "`") {
+          const scan = verifierReadBacktick(command, index);
+          substitutions.push(scan.body);
+          value += command.slice(index, scan.next);
+          index = scan.next;
+          continue;
+        }
+        value += inner;
+        index += 1;
+      }
+      if (index < command.length) index += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < command.length) {
+        const escaped = command.charAt(index + 1);
+        if (escaped === "\n") {
+          index += 2;
+          continue;
+        }
+        value += escaped;
+        quoted = true;
+        sawContent = true;
+        index += 2;
+      } else {
+        value += "\\";
+        sawContent = true;
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const next = command.charAt(index + 1);
+      if (next === "(") {
+        if (command.charAt(index + 2) === "(") {
+          const scan = verifierReadArithmeticExpansion(command, index, 0);
+          for (const substitution of scan.substitutions) substitutions.push(substitution);
+          value += command.slice(index, scan.next);
+          sawContent = true;
+          index = scan.next;
+          continue;
+        }
+        const scan = verifierReadDollarParen(command, index, 0);
+        substitutions.push(scan.body);
+        value += command.slice(index, scan.next);
+        sawContent = true;
+        index = scan.next;
+        continue;
+      }
+      if (next === "'") {
+        quoted = true;
+        sawContent = true;
+        index += 2;
+        while (index < command.length && command.charAt(index) !== "'") {
+          if (command.charAt(index) === "\\" && index + 1 < command.length) {
+            const decoded = verifierDecodeAnsiCEscape(command, index);
+            value += decoded.value;
+            index = decoded.next;
+            continue;
+          }
+          value += command.charAt(index);
+          index += 1;
+        }
+        if (index < command.length) index += 1;
+        continue;
+      }
+      if (next === '"') {
+        quoted = true;
+        sawContent = true;
+        index += 1;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      value += command.slice(index, scan.next);
+      sawContent = true;
+      index = scan.next;
+      continue;
+    }
+    value += ch;
+    sawContent = true;
+    index += 1;
+  }
+  return { value, quoted, end: index, sawContent, substitutions };
+}
+
+/** Tokenize into shell words, redirections, and command separators (#781). */
+function verifierTokenizeShell(command: string): VerifierShellToken[] {
+  const tokens: VerifierShellToken[] = [];
+  let index = 0;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && command.charAt(index + 1) === "\n") {
+      index += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      index += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      tokens.push({ kind: "sep" });
+      index += 1;
+      continue;
+    }
+    if (ch === "#") {
+      while (index < command.length && command.charAt(index) !== "\n") index += 1;
+      continue;
+    }
+    if (command.startsWith("&>>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("&>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<<<", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("<<-", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("<<", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<&", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 2;
+      continue;
+    }
+    if (ch === "<") {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 1;
+      continue;
+    }
+    if (command.startsWith(">>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith(">|", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith(">&", index)) {
+      tokens.push({ kind: "redir", fdDup: true, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (ch === ">") {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 1;
+      continue;
+    }
+    if (
+      command.startsWith("&&", index) ||
+      command.startsWith("||", index) ||
+      command.startsWith("|&", index)
+    ) {
+      tokens.push({ kind: "sep" });
+      index += 2;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")") {
+      tokens.push({ kind: "sep" });
+      index += 1;
+      continue;
+    }
+    const word = verifierLexShellWord(command, index);
+    if (word.end <= index) {
+      index += 1;
+      continue;
+    }
+    if (word.sawContent) {
+      tokens.push({
+        kind: "word",
+        value: word.value,
+        quoted: word.quoted,
+        start: index,
+        end: word.end,
+        substitutions: word.substitutions,
+      });
+    }
+    index = word.end;
+  }
+  return tokens;
+}
+
+/** Parse shell tokens into simple command segments with output redirect targets (#780). */
+function verifierParseShell(command: string): VerifierShellSegment[] {
+  const tokens = verifierTokenizeShell(command);
+  const segments: VerifierShellSegment[] = [];
+  let pendingWords: VerifierShellWordToken[] = [];
+  let pendingSubstitutions: string[] = [];
+  let redirects: VerifierShellRedirect[] = [];
+  const flush = (): void => {
+    if (pendingWords.length > 0 || redirects.length > 0 || pendingSubstitutions.length > 0) {
+      segments.push({
+        words: pendingWords.map((word) => word.value),
+        redirects,
+        substitutions: pendingSubstitutions,
+      });
+    }
+    pendingWords = [];
+    pendingSubstitutions = [];
+    redirects = [];
+  };
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token === undefined) break;
+    if (token.kind === "sep") {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (token.kind === "word") {
+      pendingWords.push(token);
+      for (const substitution of token.substitutions) pendingSubstitutions.push(substitution);
+      index += 1;
+      continue;
+    }
+    const previous = pendingWords[pendingWords.length - 1];
+    if (
+      previous !== undefined &&
+      !previous.quoted &&
+      previous.end === token.start &&
+      verifierIsDigits(previous.value)
+    ) {
+      pendingWords.pop();
+    }
+    const next = tokens[index + 1];
+    let target = "";
+    if (next !== undefined && next.kind === "word") {
+      target = next.value;
+      for (const substitution of next.substitutions) pendingSubstitutions.push(substitution);
+      index += 2;
+    } else {
+      index += 1;
+    }
+    if (token.output) {
+      redirects.push({ target, fdDup: token.fdDup });
+    }
+  }
+  flush();
+  return segments;
+}
+
+function verifierSedPerlShortFlag(command: string, arg: string): "in-place" | "skip-next" | "done" {
+  let index = 1;
+  while (index < arg.length) {
+    const option = arg.charAt(index);
+    if (option === "i") return "in-place";
+    if (command === "sed") {
+      if (option === "e" || option === "f" || option === "l") {
+        return index === arg.length - 1 ? "skip-next" : "done";
+      }
+      index += 1;
+      continue;
+    }
+    if (option === "e" || option === "E") {
+      return index === arg.length - 1 ? "skip-next" : "done";
+    }
+    if (
+      option === "I" ||
+      option === "M" ||
+      option === "m" ||
+      option === "F" ||
+      option === "0" ||
+      option === "C" ||
+      option === "D" ||
+      option === "K"
+    ) {
+      return "done";
+    }
+    index += 1;
+  }
+  return "done";
+}
+
+function verifierSedPerlMutation(command: string, args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") break;
+    if (arg === "--in-place" || arg.startsWith("--in-place=")) {
+      return "in-place editor (sed/perl --in-place)";
+    }
+    if (command === "sed" && (arg === "--expression" || arg === "--file" || arg === "--line-length")) {
+      index += 2;
+      continue;
+    }
+    if (
+      command === "sed" &&
+      (arg.startsWith("--expression=") || arg.startsWith("--file=") || arg.startsWith("--line-length="))
+    ) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+      const verdict = verifierSedPerlShortFlag(command, arg);
+      if (verdict === "in-place") return "in-place editor (sed/perl -i)";
+      if (verdict === "skip-next") {
+        index += 2;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return null;
+}
+
+function verifierTeeMutation(args: string[]): string | null {
+  let optionsDone = false;
+  for (const arg of args) {
+    if (!optionsDone) {
+      if (arg === "--") {
+        optionsDone = true;
+        continue;
+      }
+      if (arg.startsWith("-") && arg.length > 1) continue;
+    }
+    if (!verifierAllowedShellTarget(arg)) return "tee into a file";
+  }
+  return null;
+}
+
+function verifierGofmtMutation(args: string[]): string | null {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-w" || arg === "--w" || arg.startsWith("-w=") || arg.startsWith("--w=")) {
+      return "gofmt -w";
+    }
+  }
+  return null;
+}
+
+function verifierClangFormatMutation(args: string[]): string | null {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=")) {
+      return "clang-format -i";
+    }
+  }
+  return null;
+}
+
+function verifierFormatterMutation(command: string, args: string[]): string | null {
+  if (!VERIFIER_FORMATTER_COMMANDS.has(command)) return null;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "--write" || arg === "--fix" || arg.startsWith("--write=") || arg.startsWith("--fix=")) {
+      return "formatter write flag (--write/--fix)";
+    }
+  }
+  return null;
+}
+
+function verifierCommandResolution(words: string[]): VerifierShellResolution {
+  return words.length > 0 ? { kind: "command", words } : { kind: "none" };
+}
+
+function verifierRunnerCommandResolution(words: string[]): VerifierShellResolution {
+  const first = words[0];
+  if (first === undefined) return { kind: "none" };
+  if (!first.startsWith("-") && !first.startsWith("/") && !first.startsWith(".")) {
+    const at = first.lastIndexOf("@");
+    if (at > 0) {
+      const stripped = first.slice(0, at);
+      if (stripped !== "") return { kind: "command", words: [stripped, ...words.slice(1)] };
+    }
+  }
+  return { kind: "command", words };
+}
+
+function verifierOptionValueConsumesNext(args: string[], index: number): number {
+  const next = args[index + 1];
+  if (next === undefined) return 1;
+  if (next === "--") return 1;
+  if (next.startsWith("-") && next.length > 1) return 1;
+  return 2;
+}
+
+function verifierShortOptionValueScan(
+  arg: string,
+  valueLetters: string,
+): VerifierShortOptionValueScan | null {
+  if (!arg.startsWith("-") || arg.startsWith("--") || arg.length < 2) return null;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (valueLetters.includes(option)) {
+      if (position === arg.length - 1) return { option, attached: false, value: "" };
+      return { option, attached: true, value: arg.slice(position + 1) };
+    }
+  }
+  return null;
+}
+
+function verifierShortFlagPresent(
+  arg: string,
+  flags: string,
+  valueLetters: string,
+): boolean {
+  if (!arg.startsWith("-") || arg.startsWith("--") || arg.length < 2) return false;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (flags.includes(option)) return true;
+    if (valueLetters.includes(option)) return false;
+  }
+  return false;
+}
+
+function verifierScanOptionPrefix(
+  args: string[],
+  config: VerifierOptionScanConfig,
+): VerifierOptionScan {
+  const shortLetters = config.shortValue + (config.shortScript ?? "");
+  let shellMode = false;
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const equals = arg.indexOf("=");
+      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+      const next = args[index + 1];
+      if (config.shellModeLong?.has(name) === true) {
+        shellMode = equals < 0 || arg.slice(equals + 1) !== "false";
+      }
+      if (config.longScript?.has(name) === true) {
+        if (equals >= 0) {
+          return {
+            index: index + 1,
+            scriptSeen: true,
+            script: arg.slice(equals + 1),
+            shellMode,
+          };
+        }
+        return { index: index + 2, scriptSeen: true, script: next ?? null, shellMode };
+      }
+      if (equals >= 0) {
+        index += 1;
+        continue;
+      }
+      if (config.longValue.has(name) || config.longValueIf?.(name, next) === true) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+        index += 2;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (
+        config.shellModeShort !== undefined &&
+        config.shellModeShort.length > 0 &&
+        verifierShortFlagPresent(arg, config.shellModeShort, config.shortValue)
+      ) {
+        shellMode = true;
+      }
+      const scan = verifierShortOptionValueScan(arg, shortLetters);
+      if (scan === null) {
+        const next = args[index + 1];
+        if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+          index += 2;
+          continue;
+        }
+        index += 1;
+        continue;
+      }
+      if (config.shortScript?.includes(scan.option) === true) {
+        if (scan.attached) {
+          return { index: index + 1, scriptSeen: true, script: scan.value, shellMode };
+        }
+        const script = args[index + 1];
+        return { index: index + 2, scriptSeen: true, script: script ?? null, shellMode };
+      }
+      if (scan.attached) {
+        index += 1;
+        continue;
+      }
+      index += verifierOptionValueConsumesNext(args, index);
+      continue;
+    }
+    break;
+  }
+  return { index, scriptSeen: false, script: null, shellMode };
+}
+
+function verifierResolveEnvWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-") {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const equals = arg.indexOf("=");
+      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+      if (name === "split-string") {
+        if (equals >= 0) return { kind: "script", script: arg.slice(equals + 1) };
+        const script = args[index + 1];
+        return script === undefined ? { kind: "none" } : { kind: "script", script };
+      }
+      if (equals >= 0) {
+        index += 1;
+        continue;
+      }
+      if (VERIFIER_ENV_VALUE_OPTIONS.has(name)) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const scan = verifierShortOptionValueScan(arg, "auCS");
+      if (scan !== null && scan.option === "S") {
+        if (scan.attached) return { kind: "script", script: scan.value };
+        const script = args[index + 1];
+        return script === undefined ? { kind: "none" } : { kind: "script", script };
+      }
+      if (scan !== null && !scan.attached) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (verifierIsShellAssignment(arg)) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveCommandWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-v" || arg === "-V" || arg === "--describe") return { kind: "none" };
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (!arg.startsWith("--") && (arg.includes("v") || arg.includes("V"))) {
+        return { kind: "none" };
+      }
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveExecWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-a") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveNoHupWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveTimeWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-f" || arg === "--format" || arg === "-o" || arg === "--output") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierNpxLikeScanConfig(mode: VerifierPackageRunnerMode): VerifierOptionScanConfig {
+  if (mode === "npm") return VERIFIER_NPM_NPX_SCAN;
+  if (mode === "pnpm") return VERIFIER_PNPM_NPX_SCAN;
+  if (mode === "yarn") return VERIFIER_YARN_NPX_SCAN;
+  return VERIFIER_BUN_NPX_SCAN;
+}
+
+function verifierResolveNpxLike(
+  args: string[],
+  mode: VerifierPackageRunnerMode,
+): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, verifierNpxLikeScanConfig(mode));
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  if (scan.shellMode) {
+    const script = args.slice(scan.index).join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return verifierRunnerCommandResolution(args.slice(scan.index));
+}
+
+function verifierPackageExecScanConfig(mode: VerifierPackageRunnerMode): VerifierOptionScanConfig {
+  if (mode === "npm") return VERIFIER_NPM_EXEC_SCAN;
+  if (mode === "pnpm") return VERIFIER_PNPM_SCAN;
+  if (mode === "yarn") return VERIFIER_YARN_SCAN;
+  return VERIFIER_BUN_SCAN;
+}
+
+function verifierResolvePackageExec(
+  args: string[],
+  mode: VerifierPackageRunnerMode,
+): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, verifierPackageExecScanConfig(mode));
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  if (scan.shellMode) {
+    const script = args.slice(scan.index).join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return verifierRunnerCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveNpmWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_NPM_WRAPPER_SCAN);
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  const subcommand = args[scan.index];
+  if (subcommand === "exec" || subcommand === "x") {
+    return verifierResolvePackageExec(args.slice(scan.index + 1), "npm");
+  }
+  return { kind: "none" };
+}
+
+function verifierResolvePnpmWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_PNPM_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "exec" || subcommand === "x") {
+    return verifierResolvePackageExec(args.slice(scan.index + 1), "pnpm");
+  }
+  if (subcommand === "dlx") return verifierResolveNpxLike(args.slice(scan.index + 1), "pnpm");
+  return verifierCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveYarnWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_YARN_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "exec") return verifierResolvePackageExec(args.slice(scan.index + 1), "yarn");
+  if (subcommand === "dlx") return verifierResolveNpxLike(args.slice(scan.index + 1), "yarn");
+  return verifierCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveBunWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_BUN_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "x") return verifierResolveNpxLike(args.slice(scan.index + 1), "bun");
+  if (subcommand === "exec") {
+    const scriptArgs = args.slice(scan.index + 1);
+    if (scriptArgs[0] === "--") scriptArgs.shift();
+    const script = scriptArgs.join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return { kind: "none" };
+}
+
+function verifierShortOptionTakesNext(
+  arg: string,
+  valueLetters: string,
+): "none" | "next" | "attached" {
+  const scan = verifierShortOptionValueScan(arg, valueLetters);
+  if (scan === null) return "none";
+  return scan.attached ? "attached" : "next";
+}
+
+function verifierResolveSudoWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (VERIFIER_SUDO_VALUE_OPTIONS.has(arg)) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "CDghpRrTtUu");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveNiceWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-n" || arg === "--adjustment") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--adjustment=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "n");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveIoniceWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-c" ||
+      arg === "-n" ||
+      arg === "-p" ||
+      arg === "-P" ||
+      arg === "-u" ||
+      arg === "--class" ||
+      arg === "--classdata" ||
+      arg === "--pid" ||
+      arg === "--pgid" ||
+      arg === "--uid"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "cnpPu");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveTimeoutWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  let sawDuration = false;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      continue;
+    }
+    if (arg === "-s" || arg === "--signal" || arg === "-k" || arg === "--kill-after") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--signal=") || arg.startsWith("--kill-after=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "sk");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    if (!sawDuration) {
+      sawDuration = true;
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveStdbufWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-i" ||
+      arg === "-o" ||
+      arg === "-e" ||
+      arg === "--input" ||
+      arg === "--output" ||
+      arg === "--error"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "ioe");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveSetsidWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveWatchWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-n" ||
+      arg === "--interval" ||
+      arg === "-q" ||
+      arg === "--equexit" ||
+      arg === "-s" ||
+      arg === "--shotsdir"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (
+      arg.startsWith("--interval=") ||
+      arg.startsWith("--equexit=") ||
+      arg.startsWith("--shotsdir=")
+    ) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "nqs");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  const commandWords = args.slice(index);
+  if (commandWords.length === 0) return { kind: "none" };
+  return { kind: "script", script: commandWords.join(" ") };
+}
+
+function verifierResolveBusyboxWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveXargsWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (VERIFIER_XARGS_VALUE_OPTIONS.has(arg)) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "InPsdaEL");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierFindExecMutation(args: string[], depth: number): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const marker = args[index] ?? "";
+    if (!VERIFIER_FIND_EXEC_MARKERS.has(marker)) {
+      index += 1;
+      continue;
+    }
+    index += 1;
+    const commandWords: string[] = [];
+    while (index < args.length) {
+      const word = args[index] ?? "";
+      if (word === ";" || word === "+") break;
+      commandWords.push(word);
+      index += 1;
+    }
+    if (index < args.length) index += 1;
+    if (commandWords.length > 0) {
+      const label = verifierContinueInspection({ kind: "command", words: commandWords }, depth);
+      if (label !== null) return label;
+    }
+  }
+  return null;
+}
+
+function verifierShellScriptFromArgs(args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") return null;
+    if (arg === "-o" || arg === "+o" || arg === "-O" || arg === "+O") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("+") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      if (arg === "--rcfile" || arg === "--init-file") index += 2;
+      else index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      let foundC = false;
+      let takesNextArg = false;
+      for (let charIndex = 1; charIndex < arg.length; charIndex += 1) {
+        const option = arg.charAt(charIndex);
+        if (option === "c") {
+          foundC = true;
+          break;
+        }
+        if (option === "o" || option === "O") {
+          takesNextArg = true;
+          break;
+        }
+      }
+      if (foundC) {
+        let scriptIndex = index + 1;
+        if (args[scriptIndex] === "--") scriptIndex += 1;
+        const script = args[scriptIndex];
+        return script === undefined ? null : script;
+      }
+      index += takesNextArg ? 2 : 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function verifierContinueInspection(resolution: VerifierShellResolution, depth: number): string | null {
+  if (resolution.kind === "none") return null;
+  if (depth >= VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  if (resolution.kind === "script") {
+    return verifierAnalyzeShellScript(resolution.script, depth + 1);
+  }
+  return verifierInspectCommand(resolution.words, depth + 1);
+}
+
+function verifierStripCommandPrefix(words: string[]): number {
+  let index = 0;
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (verifierIsShellAssignment(word) || VERIFIER_SHELL_RESERVED_PREFIXES.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (word === "function") {
+      index += 1;
+      const name = words[index];
+      if (
+        name !== undefined &&
+        name !== "{" &&
+        !VERIFIER_SHELL_RESERVED_PREFIXES.has(name) &&
+        !verifierIsShellAssignment(name)
+      ) {
+        index += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function verifierInspectCommand(words: string[], depth: number): string | null {
+  if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  const index = verifierStripCommandPrefix(words);
+  if (index >= words.length) return null;
+  const commandWord = words[index] ?? "";
+  const command = verifierShellBasename(commandWord);
+  const args = words.slice(index + 1);
+
+  if (command === "env") return verifierContinueInspection(verifierResolveEnvWrapper(args), depth);
+  if (command === "command") {
+    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth);
+  }
+  if (command === "exec") {
+    return verifierContinueInspection(verifierResolveExecWrapper(args), depth);
+  }
+  if (command === "nohup") {
+    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth);
+  }
+  if (command === "time") {
+    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth);
+  }
+  if (command === "sudo" || command === "doas") {
+    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth);
+  }
+  if (command === "nice") {
+    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth);
+  }
+  if (command === "ionice") {
+    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth);
+  }
+  if (command === "timeout") {
+    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth);
+  }
+  if (command === "stdbuf") {
+    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth);
+  }
+  if (command === "setsid") {
+    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth);
+  }
+  if (command === "watch") {
+    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth);
+  }
+  if (command === "busybox") {
+    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth);
+  }
+  if (command === "xargs") {
+    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth);
+  }
+  if (command === "find") return verifierFindExecMutation(args, depth);
+  if (command === "npx") {
+    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth);
+  }
+  if (command === "bunx") {
+    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth);
+  }
+  if (command === "bun") {
+    return verifierContinueInspection(verifierResolveBunWrapper(args), depth);
+  }
+  if (command === "npm") {
+    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth);
+  }
+  if (command === "pnpm") {
+    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth);
+  }
+  if (command === "yarn") {
+    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth);
+  }
+  if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
+    const script = verifierShellScriptFromArgs(args);
+    if (script === null) return null;
+    return verifierContinueInspection({ kind: "script", script }, depth);
+  }
+  if (command === "eval") {
+    const script = args.join(" ");
+    if (script.trim() === "") return null;
+    return verifierContinueInspection({ kind: "script", script }, depth);
+  }
+  if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
+  if (command === "tee") return verifierTeeMutation(args);
+  if (command === "gofmt") return verifierGofmtMutation(args);
+  if (command === "clang-format") return verifierClangFormatMutation(args);
+  return verifierFormatterMutation(command, args);
+}
+
+function verifierAnalyzeShellSegment(segment: VerifierShellSegment, depth: number): string | null {
+  for (const redirect of segment.redirects) {
+    if (redirect.fdDup && (verifierIsDigits(redirect.target) || redirect.target === "-")) continue;
+    if (!verifierAllowedShellTarget(redirect.target)) return "output redirection into a file";
+  }
+  for (const substitution of segment.substitutions) {
+    if (substitution.trim() === "") continue;
+    const label = verifierContinueInspection({ kind: "script", script: substitution }, depth);
+    if (label !== null) return label;
+  }
+  return verifierInspectCommand(segment.words, depth);
+}
+
+function verifierAnalyzeShellScript(script: string, depth: number): string | null {
+  if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  const segments = verifierParseShell(script);
+  for (const segment of segments) {
+    const label = verifierAnalyzeShellSegment(segment, depth);
+    if (label !== null) return label;
+  }
+  return null;
+}
+
 /**
  * #385: verifier never-edit backstop for shell. The `edit` tool is denied
  * by frontmatter, but shell runs tests — so blanket shell denial would
  * break verification. Instead deny only obvious in-place mutations in the
  * command resources (the live §9 B1 shape carries the command string):
- * redirection (`>`, `>>`, `>|` clobber, `>&` with fd duplication/close
- * forms `N>&M`/`>&-` still allowed) or `tee` into worktree files (outside
- * normalized /tmp, /var/tmp, /dev/null; `..` traversal resolves before the
- * check), `sed -i`/`perl -i*` and GNU `--in-place[=SUFFIX]`, formatter
- * `--write`/`--fix`, `gofmt -w`, `clang-format -i`. NOT airtight by design
+ * redirection (`>`, `>>`, `>|` clobber, `<>`, `&>`, `>&` with fd
+ * duplication/close forms `N>&M`/`>&-` still allowed) or `tee` into
+ * worktree files (outside normalized /tmp, /var/tmp, /dev/null; `..`
+ * traversal resolves before the check), `sed -i`/`perl -i*` and GNU
+ * `--in-place[=SUFFIX]`, formatter `--write`/`--fix` on formatter
+ * commands (including runner wrappers), `gofmt -w`, `clang-format -i`.
+ * Parsing is quote/escape-aware into simple shell command segments so
+ * quoted data operands (`grep -n "gofmt -w "`, `bun test -t "sed -i"`)
+ * stay allowed; wrapper prefixes (`env`, `command`, `exec`, `nohup`,
+ * `time`, package runners) and nested shell `-c`/`eval` scripts are
+ * inspected with a small depth cap (#781/#792). NOT airtight by design
  * (e.g. `cp`, interpreter writes) — the prompt pairs this with a
  * before/after `git status` check.
  * Returns a short pattern label, or null when no mutation is visible.
@@ -8991,117 +11043,15 @@ function verifierShellMutation(event: unknown): string | null {
   } catch {
     return "unreadable shell resources";
   }
-  const cmd = parts.join(" ");
-  if (cmd.trim() === "") return null;
-  const allowedTarget = (target: string): boolean => {
-    const t = normalize(target.replace(/^["']|["']$/g, ""));
-    return (
-      t === "/dev/null" ||
-      t === "/tmp" ||
-      t.startsWith("/tmp/") ||
-      t === "/var/tmp" ||
-      t.startsWith("/var/tmp/")
-    );
-  };
-  // #488 #16, #780: redirection detection is quote/escape-aware. Operators
-  // inside quotes or backslash-escaped are operands (`grep -n '=>'`,
-  // `"a > b"`, `a \> b`); a real operator's target is unquoted
-  // (`> "out.txt"`) before allowedTarget classifies /dev/null and normalized
-  // /tmp paths; `>&` marks fdDup so `2>&1`, `>&2`, `2>&-` stay allowed
-  // while `>&file` writes are denied like other redirections.
-  const redirectTargets = (command: string): Array<{ target: string; fdDup: boolean }> => {
-    const targets: Array<{ target: string; fdDup: boolean }> = [];
-    let index = 0;
-    while (index < command.length) {
-      const ch = command.charAt(index);
-      if (ch === "'") {
-        index += 1;
-        while (index < command.length && command.charAt(index) !== "'") index += 1;
-        if (index < command.length) index += 1;
-        continue;
-      }
-      if (ch === '"') {
-        index += 1;
-        while (index < command.length && command.charAt(index) !== '"') {
-          if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
-          index += 1;
-        }
-        if (index < command.length) index += 1;
-        continue;
-      }
-      if (ch === "\\") {
-        index += 2;
-        continue;
-      }
-      if (ch !== ">") {
-        index += 1;
-        continue;
-      }
-      let fdDup = false;
-      const next = command.charAt(index + 1);
-      if (next === ">" || next === "|") {
-        index += 2;
-      } else if (next === "&") {
-        fdDup = true;
-        index += 2;
-      } else {
-        index += 1;
-      }
-      while (index < command.length && /\s/.test(command.charAt(index))) index += 1;
-      let target = "";
-      while (index < command.length) {
-        const c = command.charAt(index);
-        if (c === "'") {
-          index += 1;
-          while (index < command.length && command.charAt(index) !== "'") {
-            target += command.charAt(index);
-            index += 1;
-          }
-          if (index < command.length) index += 1;
-          continue;
-        }
-        if (c === '"') {
-          index += 1;
-          while (index < command.length && command.charAt(index) !== '"') {
-            if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
-            target += command.charAt(index);
-            index += 1;
-          }
-          if (index < command.length) index += 1;
-          continue;
-        }
-        if (c === "\\") {
-          if (index + 1 < command.length) target += command.charAt(index + 1);
-          index += 2;
-          continue;
-        }
-        if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "&" || c === "|") {
-          break;
-        }
-        target += c;
-        index += 1;
-      }
-      if (target !== "") targets.push({ target, fdDup });
-    }
-    return targets;
-  };
-  for (const { target, fdDup } of redirectTargets(cmd)) {
-    if (fdDup && (/^\d+$/.test(target) || target === "-")) continue;
-    if (!allowedTarget(target)) return "output redirection into a file";
+  const joined = parts.join(" ");
+  if (joined.trim() !== "") {
+    const mutation = verifierAnalyzeShellScript(joined, 0);
+    if (mutation !== null) return mutation;
   }
-  for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
-    const target = m[1];
-    if (target !== undefined && !allowedTarget(target)) return "tee into a file";
-  }
-  const patterns: Array<[RegExp, string]> = [
-    [/\b(?:sed|perl)\b[^;&|]*\s-[a-zA-Z]*i(?:[\s.]|$)/, "in-place editor (sed/perl -i)"],
-    [/\b(?:sed|perl)\b[^;&|]*\s--in-place(?:=|\s|$)/, "in-place editor (sed/perl --in-place)"],
-    [/\s--(?:write|fix)(?:\s|=|$)/, "formatter write flag (--write/--fix)"],
-    [/\bgofmt\b[^;&|]*\s-w(?:\s|$)/, "gofmt -w"],
-    [/\bclang-format\b[^;&|]*\s-i(?:\s|$)/, "clang-format -i"],
-  ];
-  for (const [pattern, label] of patterns) {
-    if (pattern.test(cmd)) return label;
+  for (const part of parts) {
+    if (part.trim() === "") continue;
+    const mutation = verifierAnalyzeShellScript(part, 0);
+    if (mutation !== null) return mutation;
   }
   return null;
 }
