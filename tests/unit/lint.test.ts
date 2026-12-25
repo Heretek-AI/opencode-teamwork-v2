@@ -392,25 +392,25 @@ describe("docs agy env-gate inventory (#570)", () => {
     section.find((line) => line.includes("Undocumented env gates")) ?? "";
 
   const expectedGates = [
-    { name: "AGY_CLI_DISABLE_SAFETY_FILTERING", offsets: ["0x932ea74"], count: 1 },
-    { name: "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX", offsets: ["0x93ac4f7"], count: 1 },
-    { name: "AGY_LLM_GATEWAY_API_KEY", offsets: ["0x92ae8ab"], count: 1 },
-    { name: "AGY_LLM_GATEWAY_URL", offsets: ["0x92574f4"], count: 1 },
+    { name: "AGY_CLI_DISABLE_SAFETY_FILTERING", offsets: ["0x93f03df"], count: 1 },
+    { name: "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX", offsets: ["0x946e20a"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_API_KEY", offsets: ["0x936ff11"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_URL", offsets: ["0x93187f3"], count: 1 },
     {
       name: "AGY_LLM_GATEWAY_EXTRA_MODELS",
-      offsets: ["0x92fc012", "0x9445e11"],
+      offsets: ["0x93bd838", "0x950833c"],
       count: 2,
     },
-    { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x9321a38"], count: 1 },
-    { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x9309684"], count: 1 },
-    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES", offsets: ["0x932dcd4"], count: 1 },
-    { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x92fbad2"], count: 1 },
-    { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x932297a"], count: 1 },
-    { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x92be5c4"], count: 1 },
-    { name: "AGY_ALLOWED_DOMAINS", offsets: ["0x9257a98"], count: 1 },
+    { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x93e3329"], count: 1 },
+    { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x93caede"], count: 1 },
+    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES", offsets: ["0x93ef67f"], count: 1 },
+    { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x93bd2f8"], count: 1 },
+    { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x93e426b"], count: 1 },
+    { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x937fce2"], count: 1 },
+    { name: "AGY_ALLOWED_DOMAINS", offsets: ["0x9318daa"], count: 1 },
     {
       name: "AGY_BUSINESS_PAYGO_TIER",
-      offsets: ["0x92bbd6b", "0x95a406a"],
+      offsets: ["0x937d444", "0x966cf2a"],
       count: 2,
     },
   ] as const;
@@ -426,11 +426,11 @@ describe("docs agy env-gate inventory (#570)", () => {
     ).toContain("presence only");
     expect(
       inventoryLine,
-      "§8 env-gate inventory must cite the §1 pin short prefix a62a01d4…",
-    ).toMatch(/a62a01d4(?:…|\.\.\.)/);
+      "§8 env-gate inventory must cite the §1 pin short prefix 043f28fe…",
+    ).toMatch(/043f28fe(?:…|\.\.\.)/);
   });
 
-  test("GT §8 env-gate inventory lists all 13 agy 1.6.3 gates with offsets and counts", () => {
+  test("GT §8 env-gate inventory lists all 13 agy 1.6.4 gates with offsets and counts", () => {
     expect(
       inventoryLine,
       "docs/GROUND_TRUTH.md §8 must keep a bullet line containing 'Undocumented env gates'",

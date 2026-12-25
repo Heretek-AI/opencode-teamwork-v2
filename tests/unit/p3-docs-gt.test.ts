@@ -14,9 +14,9 @@ import { join } from "node:path";
  */
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
-const PIN_PREFIX = "a62a01d4";
+const PIN_PREFIX = "043f28fe";
 const PIN_SHA =
-  "a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb";
+  "043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9";
 
 function readRepo(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), "utf8");
@@ -136,19 +136,19 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
     }
     problems.push(
       ...offsetPinProblems(section, [
-        "0x95038c3",
-        "0x95039d1",
-        "0x9503a8b",
+        "0x95c95e7",
+        "0x95c96f5",
+        "0x95c97af",
       ]),
     );
-    const joinEvidenceWithPin = ["0x950c188", "0x94f7a2f"].some((offset) =>
+    const joinEvidenceWithPin = ["0x95d1eac", "0x95bd093"].some((offset) =>
       section
         .split("\n")
         .some((line) => line.includes(offset) && line.includes(PIN_PREFIX)),
     );
     if (!joinEvidenceWithPin) {
       problems.push(
-        "GT §4.1 lacks join description/skill offset (0x94f7a2f/0x950c188) with pin prefix",
+        "GT §4.1 lacks join description/skill offset (0x95bd093/0x95d1eac) with pin prefix",
       );
     }
     expect(
@@ -161,7 +161,7 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
     const contexts = [
       ...windowsAround(GT_S41, "join", 300),
       ...windowsAround(GT_S41, "brief_seq", 300),
-      ...windowsAround(GT_S41, "0x95038c3", 300),
+      ...windowsAround(GT_S41, "0x95c95e7", 300),
       ...windowsAround(NOTES, "join", 300),
       ...windowsAround(NOTES, "brief_seq", 300),
     ];
@@ -188,16 +188,16 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
       problems.push("GT §2 omits --disable-memory");
     }
     problems.push(
-      ...offsetPinProblems(section, ["0x91e8b20", "0x9363c2b"]),
+      ...offsetPinProblems(section, ["0x92a9aeb", "0x94257d9"]),
     );
     const registrationLines = section
       .split("\n")
-      .filter((line) => /0xfbe5[0-9a-f]{3}/i.test(line));
+      .filter((line) => /0xfd40[0-9a-f]{3}/i.test(line));
     if (
       !registrationLines.some((line) => line.includes(PIN_PREFIX))
     ) {
       problems.push(
-        "GT §2 lacks registration/hidden-mark offset in 0xfbe55e2-0xfbe564b range with pin prefix",
+        "GT §2 lacks registration/hidden-mark offset in 0xfd404a2-0xfd40510 range with pin prefix",
       );
     }
     const usageWindows = windowsAround(
@@ -353,7 +353,7 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
     ).toEqual([]);
   });
 
-  test("#564 GT §3/§4 records binary subagent tool surface and nesting depth default 10 with offsets", () => {
+  test("#564 GT §3/§4 records binary subagent tool surface and nesting depth default 5 with offsets", () => {
     const problems: string[] = [];
     const text = `${GT_S3}\n${GT_S4}`;
     for (const tool of [
@@ -373,17 +373,30 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
     ) {
       problems.push("GT §3/§4 does not record Subagents[].Count bounded 1..10");
     }
-    const depthWindows = windowsAround(text, "nesting depth", 320);
-    if (
-      !depthWindows.some(
-        (window) =>
-          /\b10\b/.test(window) &&
-          /maximum|max/i.test(window) &&
-          /fallback|default|unset|cmove/i.test(window),
-      )
-    ) {
+    const depthWindows = windowsAround(text, "nesting depth", 340);
+    const currentFallback5 = depthWindows.some(
+      (window) =>
+        /maximum|max/i.test(window) &&
+        /fallback|default|unset|cmove/i.test(window) &&
+        (/mov\s+\$0x5\b/i.test(window) ||
+          /fallback[^.\n]{0,40}\b5\b|max(?:imum)?\s+nesting\s+depth\s+5\b/i.test(
+            window,
+          )) &&
+        /cmove|mov\s+\$0x5\b/i.test(window),
+    );
+    if (!currentFallback5) {
       problems.push(
-        "GT §3/§4 does not record max subagent nesting depth fallback/default 10",
+        "GT §3/§4 does not record max subagent nesting depth fallback/default 5 (mov $0x5/cmove)",
+      );
+    }
+    const staleFallback10 = depthWindows.some((window) =>
+      /mov\s+\$0xa\b|max(?:imum)?\s+nesting\s+depth\s+10\b|fallback[^.\n]{0,40}\b10\b/i.test(
+        window,
+      ),
+    );
+    if (staleFallback10) {
+      problems.push(
+        "GT §3/§4 retains stale max subagent nesting depth fallback 10 / mov $0xa",
       );
     }
     if (!text.includes("invoke-subagent-config")) {
@@ -404,13 +417,13 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
       );
     }
     problems.push(
-      ...offsetPinProblems(text, ["0x93a9ed3", "0x93aab5f", "0x12be2631"]),
+      ...offsetPinProblems(text, ["0x946bc42", "0x946c926", "0x12d7cb22"]),
     );
     const codeOffsetWithPin = [
-      "0xce132f4",
-      "0xce13314",
-      "0xeda9bcb",
-      "0xeda9bee",
+      "0xcf318b4",
+      "0xcf318d4",
+      "0xeec3bcb",
+      "0xeec3bee",
     ].some((offset) =>
       text
         .split("\n")
@@ -418,12 +431,12 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
     );
     if (!codeOffsetWithPin) {
       problems.push(
-        "GT §3/§4 lacks the subagent nesting code offsets (0xce132f4/0xeda9bcb/...) with pin prefix",
+        "GT §3/§4 lacks the subagent nesting code offsets (0xcf318b4/0xeec3bcb/...) with pin prefix",
       );
     }
     expect(
       problems,
-      "GT §3/§4 must record binary subagent tools, Count 1..10 and max nesting fallback 10 with offsets",
+      "GT §3/§4 must record binary subagent tools, Count 1..10 and max nesting fallback 5 with offsets",
     ).toEqual([]);
   });
 
@@ -540,7 +553,7 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
       "GT §8 must keep a line containing 'Undocumented env gates'",
     ).not.toBe("");
     expect(line).toContain("presence only");
-    expect(line).toMatch(/a62a01d4(?:…|\.\.\.)/);
+    expect(line).toMatch(/043f28fe(?:…|\.\.\.)/);
     const gates = [
       "AGY_CLI_DISABLE_SAFETY_FILTERING",
       "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX",
@@ -650,7 +663,7 @@ describe("P3 docs-gt regressions (#635/#571/#569/#568/#567/#564/#522/#521/#520/#
       problems.push("GT §2/§7 does not identify webm_encoder as an ELF binary");
     }
     problems.push(
-      ...offsetPinProblems(text, ["0x9332fb4", "0x93236cc", "0x9346b23"]),
+      ...offsetPinProblems(text, ["0x93f495f", "0x93e4fbd", "0x94085b8"]),
     );
     expect(
       problems,

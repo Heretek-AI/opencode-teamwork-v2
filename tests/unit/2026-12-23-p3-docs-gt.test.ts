@@ -14,7 +14,7 @@ import { join } from "node:path";
  */
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
-const PIN_PREFIX = "a62a01d4";
+const PIN_PREFIX = "043f28fe";
 // GitHub release asset digest for opencode v2.6.7 linux-x64 tarball
 // (linux tarball digest published with the v2.6.7 release).
 const OPCODE_267_SHA256 =
@@ -115,7 +115,7 @@ describe("2026-12-23 P3 docs-gt (#660 §3 handler notation, #667 host-drift pin)
     }
     // Code ranges and the mov/cmove fallback stay, with pin prefix
     // on the same line (existing #564 contract).
-    for (const offset of ["0xce132f4", "0xeda9bcb"]) {
+    for (const offset of ["0xcf318b4", "0xeec3bcb"]) {
       const ok = GT_S3.split("\n").some(
         (line) => line.includes(offset) && line.includes(PIN_PREFIX),
       );
@@ -125,8 +125,8 @@ describe("2026-12-23 P3 docs-gt (#660 §3 handler notation, #667 host-drift pin)
         );
       }
     }
-    if (!GT_S3.includes("mov $0xa") || !GT_S3.includes("cmove")) {
-      problems.push("GT §3 omits mov $0xa/cmove fallback evidence");
+    if (!GT_S3.includes("mov $0x5") || !GT_S3.includes("cmove")) {
+      problems.push("GT §3 omits mov $0x5/cmove fallback evidence");
     }
     expect(
       problems,

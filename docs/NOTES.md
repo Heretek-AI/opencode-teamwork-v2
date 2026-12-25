@@ -374,3 +374,110 @@ Audit Epic #125 Wave-2 verification at HEAD `17b59db` filed 142 new verified fin
 - **Seams resolved at Depth-0 merge:** doc-citation tokens rebased after each plugin/core shift (final: core `7976-7995`/`:8255`, `3450-3452`, `3513-3514`, `5495-5538`, `5933-5939`; plugin `:7212`); #658 inherit dirty veto scoped by surface (see seam entry above — CLI/core survey veto retained, plugin inherit kill proceeds since it deletes nothing); minimal lines-removed tightening in coordinator prompt kept word budget (6189/6200).
 - **Phase-5 sabotage spot-check (disposable detached worktree, removed after):** (1) branch-union land guard disabled (`mode==="branch"`→never) → `2026-12-23-p1-git-workspaces.test.ts` **1 pass/5 fail**; restored green. (2) snapshot subshell `pipefail` removed → sort-death tests still passed (sort is last stage) exposing the find-death leg unpinned; added find-death pin (commit `b05182a`) → sabotaged **3 pass/1 fail** (find-death RED), restored green (4 pass). (3) `effectiveBoundMember` forced null → `2026-12-23-p2-plugin-authz.test.ts` **0 pass/3 fail**; restored green.
 - **Flakes adjudicated:** one transient trace bundle-scan timeout (pre-existing test, green on re-runs and at every wave gate) and one host `debug agents` registration-truncation in e2e (documented fresh-cwd quirk, green on re-run) — neither reproduced at a gate.
+
+## #687 — agy pin superseded: a62a01d4… → 043f28fe… (2026-12-25)
+
+Static re-audit of the live binary only (2026-12-25): read-only byte searches on `~/.local/bin/agy` (sha256 below) via `sha256sum`/`stat`/`readelf`/python byte-search. No `agy` execution, no model turn, no `--help`/`--version` invocation on the new pin; `~/.local/bin/agy` was read as bytes. Issue #687 reported the silent auto-update to `043f28fe…` (static version attribution 1.6.4, embedded changelog top `## 1.6.3`); the dated pre-swap trace `.audit-traces/preflight/20261225T113053Z-286528` (issue-reported, MANIFEST rc=0, `--version` stdout `1.6.3`) recorded the old pin at 11:30:53Z before the 06:34:21 -0500 (11:34:21Z) file mtime swap. Older live-observation bundles captured on d44ab3fb… and a62a01d4… remain dated historical provenance and were not re-executed or re-run on the new pin; older historical NOTES sections above are retained unchanged (not rewritten or deleted).
+
+Read-only identity evidence (`~/.local/bin` paths only — no machine-local path in this repo file):
+
+```text
+$ (cd ~/.local/bin && sha256sum agy agy.*.old && stat -c '%s %y %n' agy agy.*.old)
+043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9  agy
+a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb  agy.1798198457780161992.old
+377484264 2026-12-25 06:34:21.091983704 -0500 agy
+375415784 2026-12-23 02:43:12.097648237 -0500 agy.1798198457780161992.old
+$ readelf -n ~/.local/bin/agy | grep -i 'Build ID'
+  Build ID: 0126f00704f1aedf9f2f981c2bc42a18
+$ readelf -n ~/.local/bin/agy.1798198457780161992.old | grep -i 'Build ID'
+  Build ID: 6499625b34a19c1f0b7415431ed20842
+```
+
+- **Old pin (superseded, now preserved only as `~/.local/bin/agy.1798198457780161992.old`):** `a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb`, 375415784 B, mtime `2026-12-23 02:43:12.097648237 -0500`, BuildID `6499625b34a19c1f0b7415431ed20842`; version attribution 1.6.3 rested on dated team-10 bundle `20261223T075623Z-3526260` (`--version` stdout `1.6.3`, exit 0, sha `a62a01d4…`, MANIFEST ok — not re-executed on the new pin); embedded changelog top `## 1.6.2` @`0x9da061c`.
+- **New pin (live `~/.local/bin/agy`):** `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9`, 377484264 B, mtime `2026-12-25 06:34:21.091983704 -0500`, BuildID `0126f00704f1aedf9f2f981c2bc42a18`. **Version attribution 1.6.4 is static only** (no live `agy` bundle exists on this pin yet): static literal `b'1.6.4\n'` ×1 @`0x12be245f`; embedded changelog top `## 1.6.3` ×1 @`0x9e68e58`, then `## 1.6.2` ×1 @`0x9e6a5ff`, `## 1.6.1` ×1 @`0x9e6dabf`, `## 1.5.0` ×1 @`0x9ea00b9`.
+- **Backups and size deltas:** the earlier `~/.local/bin/agy.1797953600316158471.old` (original `93a2c733…` pin) is gone; only `agy` and the new `agy.1798198457780161992.old` remain on disk. Size deltas for the new pin: +2068480 B vs `a62a01d4…`; +2514944 B vs `d44ab3fb…` (374969320 B, 1.6.2 issue-reported, BuildID `92d7ed5faebbd7b7125ba013555e3948`, dated #457/#479, absent from disk); +7524352 B vs original `93a2c733…` (369959912 B).
+- **Semantic binary drift on the new pin:** subagent nesting fallback when unset changed from `mov $0xa`/10 to `mov $0x5`/5 (`ba 05 00 00 00 0f 44 ca` = `mov edx,0x5`; `cmove ecx,edx` at `0xcf318d4`/`0xeec3bee` inside ranges `0xcf318b4`–`0xcf318f7`/`0xeec3bcb`–`0xeec3c0d`), while `Subagents[%d].Count` remains bounded 1..10 (live `cmp r15,0x9` after count-1). New static embedded 1.6.3 changelog items: plugin metadata/MCP config comments/trailing commas @`0x9e6a236`; nested-untracked-repo worktree skip for subagents/`/swarm` workers/`run_workflow` agents @`0x9e6a3ad`; startup-race admin/remote-permission precedence @`0x9e69359` (all static embedded-changelog evidence only, no runtime semantics claimed).
+
+### Recount table (old `a62a01d4…` → new `043f28fe…`; static byte-searches, 2026-12-25)
+
+| string / count | a62a01d4… (old) | 043f28fe… (new, 2026-12-25) |
+|---|---|---|
+| `--settings must be a JSON object of settings.json keys` | ×1 @`0x9400db0` | ×1 @`0x94c2c4e` |
+| `--model %s conflicts with --effort=%s` | ×1 @`0x9364a55` | ×1 @`0x9426672` |
+| `--remote-agent does not support --print yet` | ×1 @`0x939c5a2` | ×1 @`0x945e33e` |
+| `--remote-agent does not support --disable-memory` | ×1 @`0x93c2b59` | ×1 @`0x9484924` |
+| `--print and --prompt-interactive are mutually exclusive` | ×1 @`0x93f0df9` | ×1 @`0x94b2d78` |
+| `--input-format %s requires --output-format %s` | ×2 @`0x93af986` | ×2 @`0x9471699` (second `0x94a57df`) |
+| `## 1.5.0` | ×1 @`0x9dd60d6` | ×1 @`0x9ea00b9` |
+| `## 1.6.1` | ×1 @`0x9da3adc` | ×1 @`0x9e6dabf` |
+| `## 1.6.2` | ×1 @`0x9da061c` | ×1 @`0x9e6a5ff` |
+| `## 1.6.3` | absent (×0) | ×1 @`0x9e68e58` |
+| version literal (`b'1.6.3\n'` old / `b'1.6.4\n'` new) | ×1 @`0x12a4811f` | ×1 @`0x12be245f` |
+| flag literal `disable-memory` (first) | @`0x91e8b20` | @`0x92a9aeb` |
+| `Disable agent memory for this session` | @`0x9363c2b` | @`0x94257d9` |
+| `--disable-memory` registration range | `0xfbe55e2`–`0xfbe5650` | `0xfd404a2`–`0xfd40510` |
+| hidden mark `movb $0x1,0x50(%rdx)` bytes `c6 42 50 01` | @`0xfbe564b` | @`0xfd4050b` |
+| `Disabled for this session by --disable-memory.` | @`0x93b7550` | @`0x947928f` |
+| `Overridden for this session by --disable-memory; changes apply to other sessions.` | @`0x9462eff` | @`0x9525d70` |
+| `--disable-memory is %w` | @`0x9298734` | @`0x9359ca6` |
+| companion `Usage: agentapi <command> [args]` | @`0x9332fb4` | @`0x93f495f` |
+| `failed to write agentapi script` | @`0x93236cc` | @`0x93e4fbd` |
+| shim template `#!/bin/sh\nexec "%s" agentapi "$@"\n` | @`0x9346b23` | @`0x94085b8` (agentapi 57 B shim, webm_encoder 16,863,523 B ELF unchanged) |
+| `Subagents[%d].Count must be between 1 and %d` | ×1 @`0x93aab5f` (1..10) | ×1 @`0x946c926` (1..10) |
+| `maximum subagent nesting depth (%d) exceeded` | ×1 @`0x93a9ed3` | ×1 @`0x946bc42` |
+| `tools.(*InvokeSubagentTool).Execute` | @`0x30fde9d` | @`0x3146a2b` |
+| `handlers.(*InvokeSubagentHandler).Handle` | @`0x44c6afa` | @`0x452c95a` (first of 2) |
+| subagent nesting fallback (unset) | `mov $0xa`/cmove => max nesting depth 10; ranges `0xce132f4`–`0xce13337` & `0xeda9bcb`–`0xeda9c0d` | `mov $0x5`/cmove => max nesting depth 5; ranges `0xcf318b4`–`0xcf318f7` & `0xeec3bcb`–`0xeec3c0d`; `mov edx,0x5` @`0xcf318d4`/`0xeec3bee` |
+| default blob `invoke-subagent-config` (`enabled: true`, `always_inherit_model: false`, no `max_nesting_depth`) | ×1 @`0x12be2631` | ×1 @`0x12d7cb22` |
+| §4.1 swarm skill tool list / join description | @`0x950c188` / @`0x94f7a2f` | @`0x95d1eac` / @`0x95bd093` |
+| §4.1 `"backend"` / `"brief_seq"` / `"swarm"` schema | @`0x95038c3` / @`0x95039d1` / @`0x9503a8b` | @`0x95c95e7` / @`0x95c96f5` / @`0x95c97af` |
+| `gemini-helium-low` | ×1 @`0x922d5cc` | ×1 @`0x92ee75a` |
+| `gemini-helium-medium` | ×1 @`0x926b840` | ×1 @`0x932cbea` |
+| `gemini-helium-high` | ×1 @`0x924290f` | ×1 @`0x9303b36` |
+| `gemini-helium-xhigh` | ×1 @`0x92576bc` | ×1 @`0x93189bb` |
+| binary-only model extras (`gemini-4-argon-{low,medium,high}`, `claude-opus-5-5-max`, `claude-sonnet-5-5-max`, `gemini-pro-orchestrator-{argon,g1-pro,voice}`) | ×1 each | ×1 each |
+| `gemini-4-carbon-xhigh` | ×0 | ×0 |
+| `FeatureFlag` | ×43 | ×42 |
+| `TryAcquire` / `Gate.TryAcquire` | ×9 / ×0 | ×9 / ×0 |
+| superseded 1.6.1 spec-hooks sentence | @`0x9da3c03` | @`0x9e6dbe6` |
+| `/hooks` Agent Plugins read-only sentence | @`0x9da11f7` | @`0x9e6b1da` |
+| `UserPromptSubmit` | ×18 first @`0x441a3be` | ×18 first @`0x447fc12` |
+| `Agent Plugins 1.1.0` | ×4 first @`0x9473414` | ×4 first @`0x9536704` |
+| `BeforeTool` / `BeforeAgent` | ×0 / ×0 | ×0 / ×0 |
+| 1.6.2 allow/ask permission sentence | @`0x9da0890` | @`0x9e6a873` |
+| 1.6.3 startup-race admin/remote-permission sentence | absent | @`0x9e69359` |
+| 1.6.3 plugin metadata/MCP comments/trailing commas sentence | absent | @`0x9e6a236` |
+| 1.6.3 nested-untracked-repo worktree sentence | absent | @`0x9e6a3ad` |
+| 1.6.2 `/plugin` review-step sentence | @`0x9da06e9` | @`0x9e6a6cc` |
+| `needs review` | ×2 first @`0x921add0` | ×2 first @`0x92dbf1e` |
+| `needs_review` | ×1 @`0x91b5ad4` | ×1 @`0x92769e8` |
+| 1.6.2 auto-update sentence | @`0x9da37e5` | @`0x9e6d7c8` |
+| `AGY_CLI_DISABLE_AUTO_UPDATE` | ×2 first @`0x92ee030` | ×2 first @`0x93af858` |
+| `AGY_CLI_SWARM_BEE` | ×1 @`0x92316cf` | ×1 @`0x92f28c3` |
+| `JETSKI_SWARM_BACKEND` | ×1 @`0x9271880` | ×1 @`0x9332cf2` |
+| `JETSKI_SWARM_NODE_LABEL` | ×1 @`0x92b3212` | ×1 @`0x93749d1` |
+| `AGY_ENABLE_SHARED_SERVER` | ×1 @`0x92be2dc` | ×1 @`0x937f9fa` |
+| `AGY_LLM_GATEWAY_MODELS` | ×2 first @`0x92984e2` | ×2 first @`0x9359a54` |
+| `AGY_LLM_GATEWAY_TIER_*` | ×3 first @`0x92bf3a4` | ×3 first @`0x9380ada` |
+| `AGY_CLI_VERSION_OVERRIDE` | ×1 @`0x92be2c4` | ×1 @`0x937f9e2` |
+| distinct `enable-*` substrings | 282 | 278 |
+| `ANTIGRAVITY_LS_ADDRESS` | ×26 first @`0x9298b80` | ×26 first @`0x935a11e` |
+| `AGY_MODEL` | ×0 | ×0 |
+| `AGY_CLI_DISABLE_SAFETY_FILTERING` | ×1 @`0x932ea74` | ×1 @`0x93f03df` |
+| `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` | ×1 @`0x93ac4f7` | ×1 @`0x946e20a` |
+| `AGY_LLM_GATEWAY_API_KEY` | ×1 @`0x92ae8ab` | ×1 @`0x936ff11` |
+| `AGY_LLM_GATEWAY_URL` | ×1 @`0x92574f4` | ×1 @`0x93187f3` |
+| `AGY_LLM_GATEWAY_EXTRA_MODELS` | ×2 @`0x92fc012`, `0x9445e11` | ×2 @`0x93bd838`, `0x950833c` |
+| `AGY_CLI_MODEL_MAX_OUTPUT_TOKENS` | ×1 @`0x9321a38` | ×1 @`0x93e3329` |
+| `AGY_CLI_MODEL_API_MAX_RETRIES` | ×1 @`0x9309684` | ×1 @`0x93caede` |
+| `AGY_CLI_MODEL_EXPERIMENT_PROFILES` | ×1 @`0x932dcd4` | ×1 @`0x93ef67f` |
+| `AGY_CLI_INTERACTIVE_HEADLESS` | ×1 @`0x92fbad2` | ×1 @`0x93bd2f8` |
+| `AGY_CLI_NONINTERACTIVE_HEADLESS` | ×1 @`0x932297a` | ×1 @`0x93e426b` |
+| `AGY_REMOTE_AGENT_BACKEND` | ×1 @`0x92be5c4` | ×1 @`0x937fce2` |
+| `AGY_ALLOWED_DOMAINS` | ×1 @`0x9257a98` | ×1 @`0x9318daa` |
+| `AGY_BUSINESS_PAYGO_TIER` | ×2 @`0x92bbd6b`, `0x95a406a` | ×2 @`0x937d444`, `0x966cf2a` |
+| Go toolchain `go1.28-20261214-RC00` → `go1.28-20261220-RC00` | ×2 first @`0x9e96ba0` | ×2 first @`0x9f608c0` |
+| path `google3/third_party/jetski/cmd/cli/cli` | ×2 first @`0x9ea74d5` | ×2 first @`0x9f711d5` |
+| tags `external,include_agyhub_bundle,jlsgo` | ×2 first @`0x9ea7545` | ×2 first @`0x9f71245` |
+
+- **Docs rebound:** `docs/GROUND_TRUTH.md` §§1/2/3/4.1/5/6/7/8/10 updated to the re-audited live values on `043f28fe…` (2026-12-25), with §3 max-nesting fallback corrected 10→5 and a new §6 static embedded-1.6.3 changelog bullet; `README.md` `agy` attribution updated 1.6.3→1.6.4; this NOTES #687 recount added; regression tests updated to the re-audited values (new `tests/unit/2026-12-25-p1-docs-gt.test.ts` plus updated `tests/unit/p3-docs-gt.test.ts`, `tests/unit/lint.test.ts`, `tests/unit/2026-12-23-p3-docs-gt.test.ts`). No `src/` or `agents/` code change; `CHANGELOG.md` untouched per the #515 docs-pin convention (commit `2e0203f` touched README/GT/NOTES/tests only). Older live-observation bundles on `d44ab3fb…`/`a62a01d4…` remain dated historical provenance and were not re-executed on `043f28fe…`. Verification: targeted docs-gt guard suites and `bun run check` run green after the edits (details in the worker report / commit message).
