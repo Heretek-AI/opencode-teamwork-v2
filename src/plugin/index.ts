@@ -141,6 +141,8 @@ import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
+  MAX_BOARD_CHANNELS,
+  MAX_BOARD_MENTIONS,
   MAX_BOARD_TEXT_BYTES,
   MAX_CHANNEL_TOPIC_BYTES,
   MAX_GOAL_BYTES,
@@ -156,6 +158,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  channelsFromText,
   clearPendingSessionRemoval,
   createChannel,
   createMemberWorkspace,
@@ -174,6 +177,7 @@ import {
   loadWorkflowSessionDepths,
   markMemberKilled,
   memberBySession,
+  mentionsFromText,
   messagesFor,
   nextMonitorAlert,
   readBoard,
@@ -1903,14 +1907,37 @@ function assertNotDeniedByFrontmatter(
   }
 }
 
+/** True when a bound member legitimately owns a standing role (#655/#766). */
+function boundMemberOwnsStandingRole(member: MemberRecord, role: string): boolean {
+  if (role === "coordinator") return member.name === "coordinator";
+  if (role !== "monitor" && role !== "verifier" && role !== "narrator") return false;
+  if (new RegExp(`^${role}(-\\d+)?$`).test(member.name)) return true;
+  return agentTokens(member.role).includes(role);
+}
+
 /**
- * Bound-session veto for the no-runDir tools (#659/#655): a session this
- * process bound to a (non-coordinator) swarm member gains nothing by
- * claiming a permitted agent name — the binding is the authority.
+ * Bound-session veto for the no-runDir tools (#659/#655/#742): a session
+ * this process bound to a (non-coordinator) swarm member gains nothing by
+ * claiming a permitted agent name — the binding is the authority. The
+ * process-local set is the fast path; on a cache miss with a projectDir
+ * the project registries are scanned (#325/#550 precedent) so a binding
+ * made by another process (or before plugin reload) still denies. Scan
+ * failures propagate as ERROR (fail closed); a trusted coordinator-record
+ * binding keeps authority.
  */
-function assertNotBoundMemberSession(toolName: string, callCtx: unknown): void {
+function assertNotBoundMemberSession(toolName: string, callCtx: unknown, projectDir?: string): void {
   const sessionID = callSessionID(callCtx);
-  if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+  if (sessionID === null) return;
+  if (boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
+    );
+  }
+  if (projectDir === undefined) return;
+  const found = boundMemberInAnyRun(projectDir, sessionID);
+  if (found === null) return;
+  registerBoundSessionID(found.sessionID, found.name);
+  if (found.name !== "coordinator") {
     throw new InputError(
       `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
     );
@@ -5897,7 +5924,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("ping", callCtx);
+        assertNotBoundMemberSession("ping", callCtx, resolveCwd(ctx));
         const message = optionalString(record, "message");
         if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
           throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
@@ -5927,7 +5954,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["goal"]);
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_create", callCtx);
+        assertNotBoundMemberSession("run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
         const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
         return jsonResult({ runId: handle.runId, path: handle.runDir });
@@ -5949,7 +5976,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("run_list", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_list", callCtx);
+        assertNotBoundMemberSession("run_list", callCtx, resolveCwd(ctx));
         return jsonResult(listRunsDetailed(resolveCwd(ctx)));
       }),
   });
@@ -6010,19 +6037,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
-        // #655: a session bound to a non-coordinator member (the binding
-        // is the authority, as in assertSpawnAllowed) must not post as
-        // coordinator on a claimed coordinator agent — that forges
-        // from:"coordinator" past the #113 anti-spoof binding. A bound
-        // coordinator record is not vetoed; posting as itself is untouched.
-        if (from.trim().replace(/^@+/, "").toLowerCase() === "coordinator" && isCoordinatorAgent(callCtx)) {
-          const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
-          if (boundCaller !== null && boundCaller.name !== "coordinator") {
-            throw new InputError(
-              `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as coordinator; the binding is the authority, only the coordinator may post as coordinator`,
-            );
-          }
-        }
+        assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
         // bind/verify against this execute session BEFORE the append —
         // a different live session or a killed member is a hard ERROR
@@ -6107,6 +6122,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
         const memberEntry = registryMemberEntry(runDir, member);
+        assertCoordinatorReceiptBindingVeto(runDir, member, callCtx, resolveCwd(ctx));
         const messages = readBoardForMemberView(runDir, channelFilter, sinceSeq, memberEntry.member);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
@@ -6405,7 +6421,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `view_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
           );
         }
-        writeView(runDirFor(ctx, runId), view);
+        const runDir = runDirFor(ctx, runId);
+        assertViewWriteBindingVeto(runDir, agent, callCtx, resolveCwd(ctx));
+        writeView(runDir, view);
         return jsonResult({ ok: true, runId });
       }),
   });
@@ -6546,6 +6564,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         const modelRef = optionalModelRef(record);
         const effort = optionalEffort(record);
+        const workspaceProvided = record["workspace"] !== undefined;
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
         // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
@@ -6583,12 +6602,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // already created and bound, burning the name with an unprompted
         // live session.
         for (const plan of memberPlans) {
-          const briefPostBytes = new TextEncoder().encode(`@${plan.name} ${plan.brief}`).length;
-          if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
-            throw new InputError(
-              `brief for member ${plan.name} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
-            );
-          }
+          assertSwarmBriefBoardPostCaps(plan.name, `@${plan.name} ${plan.brief}`);
         }
         // Fork resolution BEFORE creating anything for any member (§R4):
         // the source context tail is fetched first, so an unresolvable
@@ -6646,27 +6660,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           unregisterBoundSessionID(lateSessionID);
           return throwSwarmAddWorkflowTripped();
         };
-        // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
-        // any member is created (a miss/conflict fails with zero side
-        // effects, like the fork preflight above). With no explicit model
-        // the caller/coordinator model (#330) is the base, then the host
-        // default; with neither, effort is an ERROR (never silently dropped).
-        let effectiveModelRef = modelRef;
-        // #330: omitted model inherits the coordinator/caller session's
-        // model at add-time (agy parity) — resolved once before the loop.
-        const inheritedModelRef = effectiveModelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
-        if (effort !== undefined) {
-          const baseRef = modelRef ?? inheritedModelRef ?? (await defaultModelRef(ctx));
-          if (baseRef === null) {
-            throw new InputError(
-              "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
-            );
-          }
-          const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
-          effectiveModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
-        } else if (inheritedModelRef !== null) {
-          effectiveModelRef = inheritedModelRef;
-        }
+        const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, modelRef, effort, workspaceProvided, workspaceMode);
         // #322/#377: the spawn gate + coordinator authorization above
         // already refused bound-member and non-coordinator callers, so
         // every member created here is a coordinator child and the
@@ -6674,10 +6668,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];
-        for (const plan of memberPlans) {
+        for (const plan of resolvedPlans) {
           const memberName = plan.name;
           const memberBrief = plan.brief;
-          const existing = registryMember(runDir, memberName);
+          const existing = plan.existing;
           if (existing !== null && existing.state === "killed") {
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
@@ -6797,8 +6791,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
                 name: memberName,
                 role: roleOpt ?? "worker",
                 parentMember,
-                workspace: { mode: workspaceMode },
-                ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+                // #772: store the default inherit placeholder; the
+                // resolved mode/path is persisted by createMemberWorkspace
+                // on success. A failed workspace step leaves the placeholder
+                // for an omitted/override resume retry.
+                workspace: { mode: "inherit" },
+                ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
                 ...(channels !== undefined ? { channels } : {}),
                 ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
               });
@@ -6818,10 +6816,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             }
           }
           // Resume with a resolved model (effort #235 or inherited #330):
-          // re-declare it so the registry matches the session about to be created.
-          if (existing !== null && effectiveModelRef !== undefined) {
+          // re-declare it only when the stored record has no pin yet, or
+          // when effort actually changed the model (#772 — never overwrite
+          // an unchanged stored CLI/registry pin).
+          if (existing !== null && plan.updateModel && plan.effectiveModelRef !== undefined) {
             try {
-              updateMember(runDir, memberName, { model: effectiveModelRef });
+              updateMember(runDir, memberName, { model: plan.effectiveModelRef });
             } catch (error) {
               throw new InputError(
                 `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
@@ -6839,7 +6839,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const roleAgent = roleAgentForRole(effectiveRole);
           let workspace: MemberWorkspace;
           try {
-            workspace = createMemberWorkspace(runDir, projectDir, memberName, workspaceMode);
+            workspace = createMemberWorkspace(runDir, projectDir, memberName, plan.effectiveWorkspaceMode);
           } catch (error) {
             throw new InputError(
               `swarm_add workspace step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
@@ -6851,7 +6851,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const created = await createFn({
               agent: roleAgent,
               location: { directory: wsPath },
-              ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+              ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
             });
             const createdID = createdSessionID(created);
             if (createdID === null) throw new Error("session.create returned no session id");
@@ -6973,12 +6973,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             name: memberName,
             sessionID,
             workspace: wsPath,
-            workspaceMode: workspace.mode,
+            workspaceMode: plan.effectiveWorkspaceMode,
             role: effectiveRole,
             createdSeq: briefMessage.seq,
             // #330: resolved model (agy returns it on add) — absent only
             // when no model was resolvable and the host default applies.
-            ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+            ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
           });
           } catch (error) {
             if (workflowSlot !== null) {
@@ -7621,7 +7621,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("swarm_models", callCtx);
+        assertNotBoundMemberSession("swarm_models", callCtx, resolveCwd(ctx));
         const listFn = requireHostModelFn(ctx, "list");
         let rawList: unknown;
         try {
@@ -9095,6 +9095,258 @@ function transformWatchdogMs(): number {
 /** Exported for tests only (#294): process-local workflow record count. Kept off the shipped plugin object, whose shape is exactly `{id, setup}` per the host contract (GROUND_TRUTH §9) — the #404 exported-for-test module precedent (`assertInside` in core). */
 export function workflowRecordCountForTest(): number {
   return workflowRecords.size;
+}
+
+/** Exact model-pin equality (#772): id, providerID and variant must all match. */
+function sameMemberModelRef(a: MemberModelRef, b: MemberModelRef): boolean {
+  return a.id === b.id && a.providerID === b.providerID && a.variant === b.variant;
+}
+
+/** Human-readable model ref for conflict errors (`providerID/id#variant`). */
+function memberModelRefLabel(ref: MemberModelRef): string {
+  return `${ref.providerID}/${ref.id}${ref.variant !== undefined ? `#${ref.variant}` : ""}`;
+}
+
+/**
+ * #655/#766: standing-role authorship is binding-over-claim. A session bound
+ * to a member that does not own the standing role it claims must not post as
+ * that role (coordinator exact-name-only; monitor/verifier by role member
+ * name or role token) — the binding is the authority, as in
+ * assertSpawnAllowed/plan_write. Unbound standing-role sessions stay allowed;
+ * posting as a non-standing member (or as oneself) is untouched.
+ */
+function assertBoardPostStandingRoleBinding(
+  runDir: string,
+  from: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const authorKey = from.trim().replace(/^@+/, "").toLowerCase();
+  const authorRole = standingRoleOfAuthor(authorKey);
+  if (authorRole === null) return;
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller !== null && !boundMemberOwnsStandingRole(boundCaller, authorRole)) {
+    throw new InputError(
+      `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as ${authorRole}; the binding is the authority, only the ${authorRole} may post as ${authorRole}`,
+    );
+  }
+}
+
+/**
+ * #741: binding-over-claim on the coordinator receipt path — a session bound
+ * to a non-coordinator member must not gain coordinator authority by
+ * claiming `agent:"coordinator"` and reading as `member:"coordinator"`.
+ * Throws before the best-effort receipt try/catch so the call returns ERROR
+ * and lastReadSeq is untouched. Unbound coordinators, bound coordinator
+ * records and ordinary member reads keep their behavior.
+ */
+function assertCoordinatorReceiptBindingVeto(
+  runDir: string,
+  member: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
+  if (memberKey !== "coordinator" || !isCoordinatorAgent(callCtx)) return;
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller !== null && boundCaller.name !== "coordinator") {
+    throw new InputError(
+      `board_read denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not read as coordinator; the binding is the authority, only the coordinator may read as member "coordinator"`,
+    );
+  }
+}
+
+/**
+ * #741: view_write binding-over-claim — a session bound to a non-coordinator,
+ * non-narrator member must not write view.json by claiming
+ * coordinator/narrator (the binding is the authority, as in
+ * plan_write/swarm_title). Unbound callers and bound coordinator/narrator
+ * role members keep their write right.
+ */
+function assertViewWriteBindingVeto(
+  runDir: string,
+  agent: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller === null) return;
+  if (boundCaller.name === "coordinator" || boundMemberOwnsStandingRole(boundCaller, "narrator")) return;
+  throw new InputError(
+    `view_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write view as ${boundedEcho(agent)}; the binding is the authority, only the coordinator or a narrator-role member may write view.json`,
+  );
+}
+
+/**
+ * #689: swarm_add preflights the exact board post `@name brief` against the
+ * same caps core enforces on append (UTF-8 byte cap, distinct mention and
+ * channel caps) before any member/workspace/session/binding side effect.
+ */
+function assertSwarmBriefBoardPostCaps(memberName: string, briefPostText: string): void {
+  const briefPostBytes = new TextEncoder().encode(briefPostText).length;
+  if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
+    throw new InputError(
+      `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
+    );
+  }
+  const briefPostMentions = mentionsFromText(briefPostText).length;
+  if (briefPostMentions > MAX_BOARD_MENTIONS) {
+    throw new InputError(
+      `brief for member ${memberName} as a board post: mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries (got ${briefPostMentions})`,
+    );
+  }
+  const briefPostChannels = channelsFromText(briefPostText).length;
+  if (briefPostChannels > MAX_BOARD_CHANNELS) {
+    throw new InputError(
+      `brief for member ${memberName} as a board post: message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries (got ${briefPostChannels})`,
+    );
+  }
+}
+
+interface ResolvedSwarmAddPlan {
+  name: string;
+  brief: string;
+  existing: MemberRecord | null;
+  effectiveModelRef: MemberModelRef | undefined;
+  effectiveWorkspaceMode: WorkspaceMode;
+  updateModel: boolean;
+}
+
+/**
+ * #772/#235/#330: resolve every swarm_add member's effective model and
+ * workspace BEFORE any member/workspace/session/binding/board side effect.
+ * CLI `add --model/--workspace` declarations persist a pin and mode on the
+ * unbound member; stored pins/modes are honored when fields are omitted or
+ * match, and a conflicting explicit request fails loudly. Effort resolution
+ * mirrors the historical caller-model/default fallback for unpinned/new
+ * members and bases on the stored pin when one exists.
+ */
+async function resolveSwarmAddPlans(
+  ctx: unknown,
+  runDir: string,
+  memberPlans: Array<{ name: string; brief: string }>,
+  callCtx: unknown,
+  modelRef: MemberModelRef | undefined,
+  effort: string | undefined,
+  workspaceProvided: boolean,
+  workspaceMode: WorkspaceMode,
+): Promise<ResolvedSwarmAddPlan[]> {
+  // Tier 3E-A effort → variant (#235): resolved and verified BEFORE any
+  // member is created (a miss/conflict fails with zero side effects, like
+  // the fork preflight). With no explicit model the caller/coordinator
+  // model (#330) is the base, then the host default; with neither, effort
+  // is an ERROR (never silently dropped). Omitted model inherits the
+  // coordinator/caller session's model at add-time (agy parity).
+  const inheritedModelRef = modelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
+  let fallbackModelResolved = false;
+  let fallbackModelRef: MemberModelRef | undefined;
+  let defaultModelResolved = false;
+  let defaultModelCache: MemberModelRef | null = null;
+  const resolveFallbackModel = async (): Promise<MemberModelRef | undefined> => {
+    if (fallbackModelResolved) return fallbackModelRef;
+    if (effort !== undefined) {
+      let baseRef: MemberModelRef | null;
+      if (modelRef !== undefined) {
+        baseRef = modelRef;
+      } else if (inheritedModelRef !== null) {
+        baseRef = inheritedModelRef;
+      } else {
+        if (!defaultModelResolved) {
+          defaultModelCache = await defaultModelRef(ctx);
+          defaultModelResolved = true;
+        }
+        baseRef = defaultModelCache;
+      }
+      if (baseRef === null) {
+        throw new InputError(
+          "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+        );
+      }
+      const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
+      fallbackModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
+    } else if (inheritedModelRef !== null) {
+      fallbackModelRef = inheritedModelRef;
+    } else {
+      fallbackModelRef = modelRef;
+    }
+    fallbackModelResolved = true;
+    return fallbackModelRef;
+  };
+  const resolvedPlans: ResolvedSwarmAddPlan[] = [];
+  for (const plan of memberPlans) {
+    const existing = registryMember(runDir, plan.name);
+    if (existing !== null && existing.state === "killed") {
+      resolvedPlans.push({
+        name: plan.name,
+        brief: plan.brief,
+        existing,
+        effectiveModelRef: existing.model ?? modelRef,
+        effectiveWorkspaceMode: existing.workspace.mode,
+        updateModel: false,
+      });
+      continue;
+    }
+    let planModelRef: MemberModelRef | undefined;
+    let updateModel = false;
+    if (existing !== null && existing.model !== null) {
+      if (modelRef !== undefined && !sameMemberModelRef(modelRef, existing.model)) {
+        throw new InputError(
+          `swarm_add model conflict for member ${plan.name}: stored model ${memberModelRefLabel(existing.model)} differs from requested model ${memberModelRefLabel(modelRef)}; the stored model pin is authoritative`,
+        );
+      }
+      if (effort !== undefined) {
+        planModelRef = await applyEffortVariant(ctx, effortBaseRef(existing.model, true), effort, "swarm_add");
+      } else {
+        planModelRef = existing.model;
+      }
+      updateModel =
+        existing.sessionID === null &&
+        planModelRef !== undefined &&
+        !sameMemberModelRef(planModelRef, existing.model);
+    } else {
+      planModelRef = await resolveFallbackModel();
+      updateModel =
+        existing !== null &&
+        existing.sessionID === null &&
+        existing.model === null &&
+        planModelRef !== undefined;
+    }
+    let planWorkspaceMode: WorkspaceMode;
+    if (existing === null) {
+      planWorkspaceMode = workspaceMode;
+    } else if (existing.sessionID !== null) {
+      if (workspaceProvided && workspaceMode !== existing.workspace.mode) {
+        throw new InputError(
+          `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${workspaceMode}; the binding and stored workspace are authoritative`,
+        );
+      }
+      planWorkspaceMode = existing.workspace.mode;
+    } else {
+      const storedMode = existing.workspace.mode;
+      if (!workspaceProvided) {
+        planWorkspaceMode = storedMode;
+      } else if (workspaceMode === storedMode) {
+        planWorkspaceMode = workspaceMode;
+      } else if (storedMode === "inherit" && existing.workspace.path === undefined) {
+        // Default/placeholder inherit may be overridden explicitly (e.g.
+        // retry after a failed share workspace left the record).
+        planWorkspaceMode = workspaceMode;
+      } else {
+        throw new InputError(
+          `swarm_add workspace conflict for member ${plan.name}: stored workspace mode ${storedMode}${existing.workspace.path !== undefined ? " (workspace path already recorded)" : ""} differs from requested mode ${workspaceMode}; the stored workspace declaration is authoritative`,
+        );
+      }
+    }
+    resolvedPlans.push({
+      name: plan.name,
+      brief: plan.brief,
+      existing,
+      effectiveModelRef: planModelRef,
+      effectiveWorkspaceMode: planWorkspaceMode,
+      updateModel,
+    });
+  }
+  return resolvedPlans;
 }
 
 const plugin = {
