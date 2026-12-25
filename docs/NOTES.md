@@ -481,3 +481,81 @@ $ readelf -n ~/.local/bin/agy.1798198457780161992.old | grep -i 'Build ID'
 | tags `external,include_agyhub_bundle,jlsgo` | ×2 first @`0x9ea7545` | ×2 first @`0x9f71245` |
 
 - **Docs rebound:** `docs/GROUND_TRUTH.md` §§1/2/3/4.1/5/6/7/8/10 updated to the re-audited live values on `043f28fe…` (2026-12-25), with §3 max-nesting fallback corrected 10→5 and a new §6 static embedded-1.6.3 changelog bullet; `README.md` `agy` attribution updated 1.6.3→1.6.4; this NOTES #687 recount added; regression tests updated to the re-audited values (new `tests/unit/2026-12-25-p1-docs-gt.test.ts` plus updated `tests/unit/p3-docs-gt.test.ts`, `tests/unit/lint.test.ts`, `tests/unit/2026-12-23-p3-docs-gt.test.ts`). No `src/` or `agents/` code change; `CHANGELOG.md` untouched per the #515 docs-pin convention (commit `2e0203f` touched README/GT/NOTES/tests only). Older live-observation bundles on `d44ab3fb…`/`a62a01d4…` remain dated historical provenance and were not re-executed on `043f28fe…`. Verification: targeted docs-gt guard suites and `bun run check` run green after the edits (details in the worker report / commit message).
+
+## #716/#717 — hidden root flags and additional env-gate inventory recount (2026-12-25)
+
+Static, read-only byte-search on the live binary `~/.local/bin/agy` sha256 `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9` (377484264 B, BuildID `0126f00704f1aedf9f2f981c2bc42a18`, 1.6.4) — no `agy` execution, no model turn, no `--help` probe on this pin. Predecessor `~/.local/bin/agy.1798198457780161992.old` sha256 `a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb` (375415784 B, BuildID `6499625b34a19c1f0b7415431ed20842`, 1.6.3) supplies old→new delta offsets only. Historical NOTES sections above are retained unchanged; old evidence remains dated provenance and was not re-executed on `043f28fe…`.
+
+### #716 hidden root flags (12 live final-hidden flags)
+
+All 12 are root flags omitted from `--help` (0 matches in the dated 4247 B stderr bundle captured on `a62a01d4…`, not re-probed on the live pin) and carry hidden mark `movb $0x1,0x50(%rdx)` bytes `c6 42 50 01`; root flag init function `0xfd3fe40`–`0xfd40c3a` live (`a62a01d4…` old `0xfbe4f80`–`0xfbe5dd5`). Shared hidden helper `0xfd296c0`–`0xfd29965` marks 8 flags (`app_data_dir`, `gemini_dir`, `bg-updater`, `release_base_url`, `csrf_token`, `host_bridge_url`, `read_host_bridge_token_from_stdin`, `use_host_auth`); `remote-control-name` uses helper `0xfd38dc0`–`0xfd38f18`; `enable_product_api` marks inline; `use_local_chrome` marks in retired-flag wrapper; `disable-memory` marks inline in the init function.
+
+| flag | live 1.6.4 literal (first, count) | live usage @offset | live registration @offset | live hidden mark @offset |
+|---|---|---|---|---|
+| `disable-memory` | ×6 first @`0x92a9aeb` | `Disable agent memory for this session` @`0x94257d9` | block `0xfd404a2`–`0xfd40510` | @`0xfd4050b` |
+| `app_data_dir` | ×21 first @`0x9275cc8` | `Path where application data is stored, relative to GeminiDir` @`0x94cddd0` | block start `0xfd4089e` (call `0xfd408b7`) | @`0xfd29716` (lookup LEA `0xfd29702`) |
+| `gemini_dir` | ×5 first @`0x923cdbf` | `Path where Gemini files are stored. If absolute path, will set directly. If relative path, will be resolved relative to HomeDir.` @`0x955eb6c` | block start `0xfd40903` (call `0xfd40920`) | @`0xfd2975e` (lookup LEA `0xfd2974a`) |
+| `bg-updater` | ×2 first @`0x923cdb5` | `Run as background update worker` @`0x93e3348` | block start `0xfd40942` (call `0xfd40960`) | @`0xfd297ab` (lookup LEA `0xfd29797`) |
+| `use_local_chrome` | ×4 first @`0x92d848a` | `retired flag` @`0x9276bf8` (wrapper `0xfc94240`–`0xfc942f6`, registry lookup `0xfc942e9`) | call-site block `0xfd40998`–`0xfd409a9` (call wrapper `0xfd409a4`) | @`0xfc942f1` (shared helper-level mark inside `0xfc94240`, also used for `local_chrome_headless` caller `0xfd40993`) |
+| `release_base_url` | ×2 first @`0x92d843a` | `Base URL of the release server for the auto-updater` @`0x9498800` | block start `0xfd409e9` (call `0xfd40a02`) | @`0xfd297f3` (lookup LEA `0xfd297df`) |
+| `csrf_token` | ×4 first @`0x923cdc9` | `CSRF token for language server` @`0x93d70b9` | block start `0xfd40aa6` (call `0xfd40ac0`) | @`0xfd2983d` (lookup LEA `0xfd29829`) |
+| `host_bridge_url` | ×3 first @`0x92c11ea` | `Loopback base URL of a host that serves HostBridgeService. If unset, no host is asked about itself.` @`0x9541216` | block start `0xfd40b06` (call `0xfd40b20`) | @`0xfd29888` (lookup LEA `0xfd29871`) |
+| `read_host_bridge_token_from_stdin` | ×1 @`0x93fae5f` | `Read bearer token for the host bridge from stdin` @`0x9483664` | block start `0xfd40b42` (call `0xfd40b60`) | @`0xfd298d0` (lookup LEA `0xfd298bc`) |
+| `use_host_auth` | ×2 first @`0x9290623` | `Use HostAuthProvider via HostBridgeService for OAuth authentication` @`0x94f203d` | block start `0xfd40b82` (call `0xfd40ba0`) | @`0xfd29918` (lookup LEA `0xfd29904`) |
+| `enable_product_api` | ×1 @`0x9303a4c` | `Whether to serve the Product API.` @`0x93faf88` | block start `0xfd40bc2` (call `0xfd40be0`; inline hide lookup `0xfd40c17`, call `0xfd40c23`) | @`0xfd40c2b` (inline; combined block `0xfd40bc2`–`0xfd40c2f`) |
+| `remote-control-name` | ×1 @`0x931883f` | `Instance name for remote control mode` @`0x9425823` | block start `0xfd40806` (call `0xfd40820`; hide-helper call `0xfd4082c`→`0xfd38dc0`) | @`0xfd38f13` (helper lookup LEA `0xfd38eff`) |
+
+Old `a62a01d4…` (1.6.3) → live `043f28fe…` (1.6.4) literal-first / hidden-mark delta:
+
+| flag | old a62a01d4… literal first / mark | live 043f28fe… literal first (×count) / mark |
+|---|---|---|
+| `disable-memory` | `0x91e8b20` / `0xfbe564b` | `0x92a9aeb` (×6) / `0xfd4050b` |
+| `app_data_dir` | `0x91b4da8` / `0xfbce556` | `0x9275cc8` (×21) / `0xfd29716` |
+| `gemini_dir` | `0x917beb5` / `0xfbce59e` | `0x923cdbf` (×5) / `0xfd2975e` |
+| `bg-updater` | `0x917beab` / `0xfbce5eb` | `0x923cdb5` (×2) / `0xfd297ab` |
+| `use_local_chrome` | `0x921734c` / `0xfbce633` | `0x92d848a` (×4) / `0xfc942f1` |
+| `release_base_url` | `0x921735c` / `0xfbce67d` | `0x92d843a` (×2) / `0xfd297f3` |
+| `csrf_token` | `0x917bebf` / `0xfbce6c8` | `0x923cdc9` (×4) / `0xfd2983d` |
+| `host_bridge_url` | `0x92001a1` / `0xfbce710` | `0x92c11ea` (×3) / `0xfd29888` |
+| `read_host_bridge_token_from_stdin` | `0x93394b4` / `0xfbce758` | `0x93fae5f` (×1) / `0xfd298d0` |
+| `use_host_auth` | `0x91cf71b` / `0xfbce7a0` | `0x9290623` (×2) / `0xfd29918` |
+| `enable_product_api` | `0x9242825` / `0xfbe5d8b` | `0x9303a4c` (×1) / `0xfd40c2b` |
+| `enable_cli_builtin_browser` | `0x92de129` (×2, second `0x92facf0`) / `0xfbce7eb` | absent (×0) |
+| `remote-control-name` | `0x9257540` / `0xfbdde73` | `0x931883f` (×1) / `0xfd38f13` |
+
+- **`use_local_chrome` retired-flag change:** live 1.6.4 registers via shared wrapper `0xfc94240`–`0xfc942f6` with usage `retired flag` @`0x9276bf8` and helper-level mark @`0xfc942f1`; old 1.6.3 registered usage `Whether to use local chrome` @`0x92ecd85` with literal @`0x921734c` and mark @`0xfbce633`.
+- **`enable_cli_builtin_browser` delta:** present on old 1.6.3 `a62a01d4…` (literal ×2 first @`0x92de129`, second @`0x92facf0`; usage `Run the built-in browser subagent on a headless Chrome (Linux only)` @`0x942ffa8`; old hidden mark @`0xfbce7eb`), absent (×0) on current live `043f28fe…` (1.6.4) — no literal, usage, registration or hidden mark remains.
+- **`remote-control` unhidden:** marked then explicitly unhidden on live `043f28fe…` (`c6 42 50 00` @`0xfd29960`; old @`0xfbce833`) so it is excluded from the 12 final-hidden flags.
+
+### #717 additional env gates (26) and tier wildcard split
+
+| env gate | old a62a01d4… offset(s) | live 043f28fe… offset(s) | count |
+|---|---|---|---|
+| `JETSKI_ALLOW_SANDBOX` | `0x926c77c` | `0x932db3a` | ×1 |
+| `JETSKI_DEV_FORCE_ADMIN_CONTROLS` | `0x93219db` | `0x93e32cc` | ×1 |
+| `JETSKI_DEV_PRIVILEGED_PLUGINS` | `0x930a521` | `0x93cbd98` | ×1 |
+| `JETSKI_ENABLE_RPC_SANDBOX_PROXY` | `0x93259ea` | `0x93e72db` | ×1 |
+| `JETSKI_RPC_AUDIT` | `0x921a1bc` | `0x92db2ca` | ×1 |
+| `JETSKI_NONAUTO` | `0x91ff82a` | `0x92c0857` | ×1 |
+| `AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS` | `0x93ac87b`, `0x9df220c` | `0x946e58e`, `0x9ebc1ef` | ×2 |
+| `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` | `0x932de54` | `0x93ef7ff` | ×1 |
+| `AGY_CLI_EXPERIMENTAL_RENDERING` | `0x9316d1c` | `0x93d853b` | ×1 |
+| `AGY_CLI_DISABLE_INPUT_MODE_REASSERT` | `0x9350861` | `0x941235d` | ×1 |
+| `AGY_LLM_GATEWAY_CLIENT_KEY` | `0x92df441` | `0x93a0c9f` | ×1 |
+| `AGY_LLM_GATEWAY_CLIENT_CERT` | `0x92ee09c` | `0x93af8c4` | ×1 |
+| `AGY_LLM_GATEWAY_CA_CERT` | `0x92a9cee` | `0x936b326` | ×1 |
+| `AGY_LLM_GATEWAY_PROXY_URL` | `0x92ce70f` | `0x938fed5` | ×1 |
+| `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | `0x9309cbf` | `0x93cb519` | ×1 |
+| `AGY_LLM_GATEWAY_HEADERS` | `0x92ae8c2` | `0x936ff28` | ×1 |
+| `AGY_PROXY_STRICT_SSL` | `0x926baac` | `0x932ce56` | ×1 |
+| `AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP` | `0x936dd1d` | `0x942f9a8` | ×1 |
+| `AGY_CUA_SUBAGENT_THINKING_LEVEL` | `0x93247df` | `0x93e610e` | ×1 |
+| `AGY_REMOTE_CONTROL_VERSION_OVERRIDE` | `0x9352a6c` | `0x9414545` | ×1 |
+| `AGY_DISABLE_IMG_SRC_CSP` | `0x92aa3ab` | `0x936b9fa` | ×1 |
+| `AGY_PLUGIN_AUTH_CALLBACK_PORT` | `0x9308d91` | `0x93ca608` | ×1 |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `0x9309e38`, `0x93a7969`, `0x9442540`, `0x9dabce1`, `0x9daf96b`, `0x9dc4d00` | `0x93cb692`, `0x9469730`, `0x9504904`, `0x9e75cc4`, `0x9e7994e`, `0x9e8ece3` | ×6 |
+| `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS` | `0x9393228` | `0x945506f` | ×1 |
+| `AGY_CLI_FAST_PROMPT_EDITOR` | `0x92df38b` | `0x93a0be9` | ×1 |
+| `AGY_CLI_EMBEDDED` | `0x92173dc` | `0x92d84ca` | ×1 |
+
+Tier wildcard split: old `a62a01d4…` wildcard `AGY_LLM_GATEWAY_TIER_*` ×3 @`0x92bf3a4` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x92bf3a4`, `AGY_LLM_GATEWAY_TIER_FLASH` @`0x92df45b` (×1 distinct; substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x9322e71`; live `043f28fe…` wildcard ×3 @`0x9380ada` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x9380ada`, `AGY_LLM_GATEWAY_TIER_FLASH` distinct ×1 @`0x93a0cb9` (substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x93e4762`. Existing #485/#570 env-gate offsets/counts remain accurate on `043f28fe…` (no changes in this static recount). All #717 entries are presence only — no execution, gate effects unproven.
