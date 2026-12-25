@@ -957,6 +957,59 @@ os.execvp(cmd[0], cmd)
     );
   }, 30_000);
 
+  test("strace-escaped plain and pre-escaped credential fields redact without swallowing later fields", () => {
+    const plainCanary = "CANARY_STRACE_PLAIN_" + "AUTH";
+    const envCanary = "CANARY_STRACE_ENV_" + "VALUE";
+    const escCanary = "CANARY_STRACE_ESC_" + "PASSWORD";
+    const shortAkia = "AKIA" + "IOSFODNN7";
+    const benignJson = '{"max_tokens":4096,"token_count":17,"password_policy":"strict"}';
+    const prompt = [
+      `{"auth":"Bearer ${plainCanary}"}`,
+      `OPENAI_API_KEY=${envCanary}`,
+      '{\\"password\\": \\"' + escCanary + '\\"}',
+      benignJson,
+      shortAkia,
+    ].join(" | ");
+    withFixture(
+      "printf 'fake-ok\\n'",
+      (fixture) => {
+        const result = runHarness(fixture, [
+          "--model",
+          LOCKED_MODEL,
+          `--print=${prompt}`,
+        ]);
+        expect(result.status).toBe(0);
+        expect(result.spawned).toBe(true);
+        expect(result.subprocessesLog).toContain("# strace: present");
+        expect(result.subprocessesLog).toContain("execve(");
+        for (const canary of [plainCanary, envCanary, escCanary]) {
+          expect(
+            result.subprocessesLog,
+            `subprocesses.log must not contain ${canary}`,
+          ).not.toContain(canary);
+        }
+        expect(result.subprocessesLog).toContain("[REDACTED]");
+        expect(result.subprocessesLog).toContain("OPENAI_API_KEY=[REDACTED]");
+        for (const fragment of [
+          "max_tokens",
+          "4096",
+          "token_count",
+          "17",
+          "password_policy",
+          "strict",
+          shortAkia,
+        ]) {
+          expect(
+            result.subprocessesLog,
+            `subprocesses.log must preserve benign ${fragment}`,
+          ).toContain(fragment);
+        }
+        expectManifestStrict(result.bundle);
+      },
+      { extraBin: { strace: fakeStrace } },
+    );
+  }, 30_000);
+
   test("strace truncation inside an escaped credential value still redacts the prefix", () => {
     const canary = "CANARY_STRACEPART_LONGVALUE";
     withFixture(
