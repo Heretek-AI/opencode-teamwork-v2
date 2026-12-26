@@ -1471,6 +1471,9 @@ function workflowDepthProtectedSessionIDs(
   for (const run of listing.runs) {
     for (const member of listMembers(run.runDir, options)) {
       if (member.state !== "killed" && member.sessionID !== null) {
+        // Preserve legacy raw depth keys as well as normalized keys until the
+        // depth map itself is migrated to trimmed session IDs.
+        protectedIDs.add(member.sessionID);
         protectedIDs.add(member.sessionID.trim());
       }
     }

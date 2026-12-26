@@ -252,13 +252,14 @@ patterns = [
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
     # partially consume them and leak the trailing response=... parameters.
-    # #836/CR: handle quoted and JSON-encoded header values before the
-    # unstructured fallback; stop before closing/escaped quote boundaries
+    # #836/CR: handle empty, quoted and JSON-encoded header values before
+    # the unstructured fallback; stop before closing/escaped quote boundaries
     # followed by record delimiters or line ends so stream-json stays valid
-    # while plain multi-cookie values still redact to end-of-line.
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"', r'\1\2"[REDACTED]"'),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'", r"\1\2'[REDACTED]'"),
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"', r'\1\2\3"[REDACTED]\4"'),
+    # while plain multi-cookie values (incl. pairs after quoted values) redact.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?=(?:\\?[\"'])?[ \t]*(?:[,}\]]|(?:\r|\n|$)))", r"\1\2[REDACTED]"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2"[REDACTED]"'),
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2'[REDACTED]'"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2\3"[REDACTED]\4"'),
     (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*[\"\'\\])(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
@@ -545,13 +546,14 @@ _argv_patterns = [
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
     # partially consume them and leak the trailing response=... parameters.
-    # #836/CR: handle quoted and JSON-encoded header values before the
-    # unstructured fallback; stop before closing/escaped quote boundaries
+    # #836/CR: handle empty, quoted and JSON-encoded header values before
+    # the unstructured fallback; stop before closing/escaped quote boundaries
     # followed by record delimiters or line ends so stream-json stays valid
-    # while plain multi-cookie values still redact to end-of-line.
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"', r'\1\2"[REDACTED]"'),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'", r"\1\2'[REDACTED]'"),
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"', r'\1\2\3"[REDACTED]\4"'),
+    # while plain multi-cookie values (incl. pairs after quoted values) redact.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?=(?:\\?[\"'])?[ \t]*(?:[,}\]]|(?:\r|\n|$)))", r"\1\2[REDACTED]"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2"[REDACTED]"'),
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2'[REDACTED]'"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2\3"[REDACTED]\4"'),
     (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*[\"\'\\])(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
@@ -878,13 +880,14 @@ _redact_patterns = [
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
     # partially consume them and leak the trailing response=... parameters.
-    # #836/CR: handle quoted and JSON-encoded header values before the
-    # unstructured fallback; stop before closing/escaped quote boundaries
+    # #836/CR: handle empty, quoted and JSON-encoded header values before
+    # the unstructured fallback; stop before closing/escaped quote boundaries
     # followed by record delimiters or line ends so stream-json stays valid
-    # while plain multi-cookie values still redact to end-of-line.
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"', r'\1\2"[REDACTED]"'),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'", r"\1\2'[REDACTED]'"),
-    (r'(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"', r'\1\2\3"[REDACTED]\4"'),
+    # while plain multi-cookie values (incl. pairs after quoted values) redact.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?=(?:\\?[\"'])?[ \t]*(?:[,}\]]|(?:\r|\n|$)))", r"\1\2[REDACTED]"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)"(?:[^"\\]|\\[\s\S])*"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2"[REDACTED]"'),
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)'(?:[^'\\]|\\[\s\S])*'(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2'[REDACTED]'"),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(\\+)"(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*''', r'\1\2\3"[REDACTED]\4"'),
     (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*[\"\'\\])(?:(?!\\?[\"'](?=\s*(?:[,}\]]|(?:\r|\n|$)))|[\r\n])[\s\S])*", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),

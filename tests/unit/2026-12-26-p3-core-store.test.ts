@@ -1178,3 +1178,35 @@ describe("#884 detectStall monitor shard-name parity", () => {
     expect(normal.citeSeqs).toEqual([1]);
   });
 });
+
+describe("PR #888 legacy padded session depth protection", () => {
+  test("legacy padded bound session protects both raw and trimmed depth keys at the cap", () => {
+    const base = makeBase("888-depth-protect");
+    const run = createRun(base.project, { runId: "run-888-depth", ...base.opts });
+    core.addMember(
+      run.runDir,
+      { name: "legacy", role: "worker", workspace: { mode: "inherit" } },
+      base.opts,
+    );
+    const rawID = " ses_legacy_depth ";
+    const trimmedID = "ses_legacy_depth";
+    const membersPath = join(run.runDir, "members.json");
+    const registry = JSON.parse(readFileSync(membersPath, "utf8")) as {
+      members: Array<{ name: string; sessionID: string | null }>;
+    };
+    const legacy = registry.members.find((member) => member.name === "legacy");
+    if (!legacy) throw new Error("legacy member missing");
+    legacy.sessionID = rawID;
+    writeFileSync(membersPath, `${JSON.stringify(registry, null, 2)}\n`);
+
+    const seeded: Record<string, number> = { [rawID]: 1, [trimmedID]: 1 };
+    for (let i = 0; i < 4094; i += 1) seeded[`ses_legacy_dead_${i}`] = 1;
+    expect(Object.keys(seeded)).toHaveLength(4096);
+    core.saveWorkflowSessionDepths(base.project, seeded, base.opts);
+    core.saveWorkflowSessionDepth(base.project, "ses_legacy_new", 1, base.opts);
+    const depths = core.loadWorkflowSessionDepths(base.project, base.opts);
+    expect(depths[rawID]).toBe(1);
+    expect(depths[trimmedID]).toBe(1);
+    expect(depths["ses_legacy_new"]).toBe(1);
+  });
+});
