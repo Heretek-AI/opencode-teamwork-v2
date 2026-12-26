@@ -2631,15 +2631,17 @@ function workflowArgsPath(path: string, key: string): string {
  * cyclic or non-plain objects, symbol-keyed/non-enumerable properties,
  * sparse arrays) is refused up front with the offending arg path, instead
  * of being rewritten to `null`/dropped or failing late mid-workflow. The
- * iterative single walk reads each property once and builds a plain clone,
- * so the value handed to the workflow is the validated snapshot itself.
+ * iterative single walk reads each property once, builds the validated
+ * snapshot itself (the value handed to the workflow), and #846 charges exact
+ * compact-JSON bytes while walking so `maxBytes` aborts oversized DAGs.
  */
-function snapshotWorkflowArgs(value: unknown): unknown {
+function snapshotWorkflowArgs(value: unknown, maxBytes: number): unknown {
   const notSerializable = (path: string, detail: string): never => {
     throw new InputError(`args must be a JSON-serializable value at ${path}: ${detail}`);
   };
   let cloned: unknown;
   let currentPath = "args";
+  const budget = { used: 0, maxBytes };
   try {
     const ancestors = new Set<object>();
     type ArgsFrame =
@@ -2663,12 +2665,9 @@ function snapshotWorkflowArgs(value: unknown): unknown {
       }
       currentPath = frame.path;
       const current = frame.value;
-      if (current === null || typeof current === "string" || typeof current === "boolean") {
-        frame.assign(current);
-        continue;
-      }
-      if (typeof current === "number") {
-        if (!Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
+      if (current === null || typeof current === "string" || typeof current === "boolean" || typeof current === "number") {
+        if (typeof current === "number" && !Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
+        chargeWorkflowArgsBytes(budget, workflowArgsScalarBytes(current));
         frame.assign(current);
         continue;
       }
@@ -2685,6 +2684,7 @@ function snapshotWorkflowArgs(value: unknown): unknown {
             notSerializable(frame.path, "array with non-index properties");
           }
         }
+        chargeWorkflowArgsBytes(budget, 2 + (current.length > 0 ? current.length - 1 : 0));
         const out: unknown[] = [];
         frame.assign(out);
         ancestors.add(obj);
@@ -2710,6 +2710,7 @@ function snapshotWorkflowArgs(value: unknown): unknown {
         if (Object.getOwnPropertyNames(obj).length !== keys.length) {
           notSerializable(frame.path, "non-enumerable properties");
         }
+        chargeWorkflowArgsBytes(budget, workflowArgsObjectOverhead(keys));
         const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
         frame.assign(out);
         ancestors.add(obj);
@@ -3287,8 +3288,8 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
     ]) {
       if (!Object.hasOwn(node, keyword)) continue;
       const bound = node[keyword];
-      if (typeof bound !== "number" || !Number.isInteger(bound) || bound < 0) {
-        failAt(at, `${keyword} must be a non-negative integer`);
+      if (typeof bound !== "number" || !Number.isSafeInteger(bound) || bound < 0) {
+        failAt(at, `${keyword} must be a non-negative safe integer`);
       }
     }
     for (const keyword of ["minimum", "maximum"]) {
@@ -3498,13 +3499,10 @@ function validateJsonSchema(
     }
     const multipleOf = schema["multipleOf"];
     if (multipleOf !== undefined) {
-      if (typeof multipleOf !== "number" || !(multipleOf > 0)) {
+      if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || !(multipleOf > 0)) {
         failAt("multipleOf must be a positive number");
-      } else {
-        const quotient = value / multipleOf;
-        if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9) {
-          failAt(`not a multiple of ${multipleOf}`);
-        }
+      } else if (!isExactMultipleOf(value, multipleOf)) {
+        failAt(`not a multiple of ${multipleOf}`);
       }
     }
   }
@@ -7433,14 +7431,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runId = requireRunId(record);
         assertNotDeniedByFrontmatter("swarm_status", callCtx, SWARM_STATUS_DENIED_ROLES);
         const runDir = runDirFor(ctx, runId);
-        // #659/#655: a session bound to a denied-role member gains nothing
-        // by claiming a permitted agent — the binding is the authority.
-        // A bound verifier (or coordinator record) is not vetoed.
+        // #659/#655/#834: a session bound to a non-coordinator member gains
+        // nothing by claiming a permitted agent — the binding is the authority
+        // regardless of the member's role, including custom non-standing roles
+        // that are absent from the standing-role deny sets.
+        // A bound standing-role verifier (or coordinator record) is not vetoed.
         const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
         if (
           boundCaller !== null &&
           boundCaller.name !== "coordinator" &&
-          agentTokens(boundCaller.role).some((token) => SWARM_STATUS_DENIED_ROLES.has(token))
+          !boundMemberOwnsStandingRole(boundCaller, "verifier")
         ) {
           throw new InputError(
             `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
@@ -8079,7 +8079,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               }
             }
           }
-          return `${providerID}/${id} variants=${variantIDs.length > 0 ? variantIDs.join(",") : "-"} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
+          // #883: escape/reject raw control characters from host metadata at
+          // the single-line render sink so they cannot forge extra lines.
+          const providerText = escapeControlChars(providerID);
+          const modelText = escapeControlChars(id);
+          const variantsText =
+            variantIDs.length > 0
+              ? variantIDs.map((variantID) => escapeControlChars(variantID)).join(",")
+              : "-";
+          return `${providerText}/${modelText} variants=${variantsText} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
         };
         const lines: string[] = [];
         for (const entry of entries) {
@@ -8101,7 +8109,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               const providerID = safeGet(recordDefault, "providerID");
               const id = safeGet(recordDefault, "id") ?? safeGet(recordDefault, "modelID");
               if (typeof providerID === "string" && typeof id === "string" && providerID.trim() !== "" && id.trim() !== "") {
-                defaultText = `${providerID}/${id}`;
+                defaultText = `${escapeControlChars(providerID)}/${escapeControlChars(id)}`;
               }
             }
           } catch {
@@ -8227,6 +8235,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (Object.hasOwn(record, "topic")) {
           const presentTopic = optionalString(record, "topic");
           if (presentTopic !== undefined) {
+            // #847: reject control characters (CR/LF/DEL/C0) for EVERY op when
+            // the field is present, matching createChannel/parseStoredChannel.
+            if (hasControlChars(presentTopic)) {
+              throw new InputError(
+                `topic must not contain control characters: ${boundedEcho(presentTopic)}`,
+              );
+            }
             // #696: enforce the declared topic byte cap for EVERY op when the
             // field is present, matching createChannel's UTF-8 byte rule.
             const topicBytes = persistedJsonStringBytes(presentTopic);
@@ -8784,7 +8799,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // allowCode was rejected at the top of execute (#424), before the
         // script read and before any record could be stored (a stored
         // record would linger in "running" forever for a rejected call).
-        // #408 args byte cap — also BEFORE storing any record (same
+        // #408/#846 args byte cap — enforced during the snapshot walk itself
+        // (exact compact-JSON byte budget, aborting before cloning/stringifying
+        // unbounded shared-reference DAGs) and BEFORE storing any record (same
         // lingering-running-record hazard as allowCode above). Serialized
         // size is the bound that matters for fan-out via {$args:true}.
         // #654: presence is own-key based (explicit `args: undefined` is
@@ -8799,16 +8816,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           } catch (readError) {
             throw new InputError(`args must be a JSON-serializable value at args: ${detailText(readError)}`);
           }
-          argsSnapshot = snapshotWorkflowArgs(rawArgs);
-          let serializedArgs: string;
-          try {
-            serializedArgs = JSON.stringify(argsSnapshot) as string;
-          } catch (serializeError) {
-            throw new InputError(`args must be a JSON-serializable value: ${detailText(serializeError)}`);
-          }
-          if (workflowScriptByteLength(serializedArgs) > MAX_WORKFLOW_ARGS_BYTES) {
-            throw new InputError(`args exceeds the ${MAX_WORKFLOW_ARGS_BYTES}-byte cap`);
-          }
+          argsSnapshot = snapshotWorkflowArgs(rawArgs, MAX_WORKFLOW_ARGS_BYTES);
         }
         workflowRecords.set(workflowId, record);
         if (parentWorkflow !== undefined) parentWorkflow.children.add(record);
@@ -8983,13 +8991,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
             );
           }
-        } else if (
-          boundCaller !== null &&
-          boundCaller.name !== "coordinator" &&
-          agentTokens(boundCaller.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
-        ) {
-          // Read gate bound veto: a denied-role bound member claiming a
-          // permitted agent gains nothing (#655).
+        } else if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          // Read gate bound veto: a bound non-coordinator member claiming a
+          // permitted agent gains nothing regardless of its role (#655/#834).
           throw new InputError(
             `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
           );
@@ -9010,6 +9014,71 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         return jsonResult(workflowStatusPayload(record));
       }),
   });
+}
+
+/** #846: compact JSON serialized bytes for a scalar workflow arg (`JSON.stringify` form). */
+function workflowArgsScalarBytes(value: null | string | boolean | number): number {
+  if (value === null) return 4;
+  if (typeof value === "string") return persistedJsonStringBytes(value) + 2;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  return JSON.stringify(value).length;
+}
+
+/** #846: charge compact JSON bytes during the args snapshot walk; fail closed at maxBytes. */
+function chargeWorkflowArgsBytes(budget: { used: number; maxBytes: number }, bytes: number): void {
+  budget.used += bytes;
+  if (budget.used > budget.maxBytes) {
+    throw new InputError(`args exceeds the ${budget.maxBytes}-byte cap`);
+  }
+}
+
+/** #846: braces + commas + colons + key literals for a plain-object JSON serialization. */
+function workflowArgsObjectOverhead(keys: string[]): number {
+  let bytes = 2 + (keys.length > 0 ? keys.length - 1 : 0) + keys.length;
+  for (const key of keys) bytes += persistedJsonStringBytes(key) + 2;
+  return bytes;
+}
+
+/**
+ * #848: exact decimal rational for a finite JS number using its shortest
+ * round-trip decimal spelling (`String(number)`): value = significand * 10^exponent.
+ * Returns null for non-finite values.
+ */
+function decimalRational(value: number): { significand: bigint; exponent: number } | null {
+  if (!Number.isFinite(value)) return null;
+  const text = String(value);
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (match === null) return null;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const integerPart = match[2] as string;
+  const fractionPart = match[3] ?? "";
+  const exponentPart = match[4] === undefined ? 0 : Number(match[4]);
+  if (!Number.isSafeInteger(exponentPart)) return null;
+  const significand = sign * BigInt(integerPart + fractionPart);
+  const exponent = exponentPart - fractionPart.length;
+  return { significand, exponent };
+}
+
+/**
+ * #848: exact `multipleOf` check in decimal arithmetic — no fixed quotient
+ * tolerance that accepts a true near-nonmultiple like 1.0000000005 for
+ * multipleOf 1, while still accepting JSON decimal multiples whose binary
+ * float quotient is inexact (0.3 / 0.1).
+ */
+function isExactMultipleOf(value: number, multipleOf: number): boolean {
+  const valueRational = decimalRational(value);
+  const divisorRational = decimalRational(multipleOf);
+  if (valueRational === null || divisorRational === null) return false;
+  if (divisorRational.significand === 0n) return false;
+  const exponentDiff = valueRational.exponent - divisorRational.exponent;
+  let numerator = valueRational.significand;
+  let denominator = divisorRational.significand;
+  if (exponentDiff > 0) {
+    numerator *= 10n ** BigInt(exponentDiff);
+  } else if (exponentDiff < 0) {
+    denominator *= 10n ** BigInt(-exponentDiff);
+  }
+  return numerator % denominator === 0n;
 }
 
 /** #699/#842: plain JSON-shaped records only (Object.prototype or null prototype). */
