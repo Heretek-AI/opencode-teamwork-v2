@@ -691,3 +691,15 @@ Hygiene at closeout: `git worktree list` shows only the main checkout; no `.scra
 - **plugin shell positional arguments (line 11201 thread):** `verifierShellScriptFromArgs` inspects only the script argument for single-string resources, preserving positional args as separate data; split-array resources keep the conservative #828 join via `splitArgv` threading. Regression controls cover quoted output/mutation-looking positional args (allow) while array-split bypass remains denied.
 - **GT §4.2/§11 with_budget max seconds (docs minor line 74):** both entries state `max_seconds`/`timeout` maximum 2147483.647 seconds (2,147,483,647 ms timer ceiling) alongside finite/non-negative validation; docs guard asserts both windows.
 - **Citation refresh:** #517/#835/#863 source citations updated after review edits (`core:3590-3594/3654-3655/5643-5682/6084-6090/8320-8327`, `plugin:7719`); docs/trace guards pass. Pre-fix red run at `fbe50df` with changed tests only: `55 pass / 6 fail` (each new regression failed before source edits).
+
+## Release 1.2.0 (2026-12-26)
+
+Cut from `main` at `4e53b6b` (PR #888 merge) on branch `release/1.2.0`:
+`package.json` + core `VERSION` → `1.2.0` (description version synced),
+`CHANGELOG.md` `[Unreleased]` → `[1.2.0] - 2026-12-26` covering the
+2026-12-25 (PR #801 / Epic #800) and 2026-12-26 (PR #888 / Epic #887)
+audit-remediation cycles, README current-release/history links updated, and
+`SECURITY.md` heading/provenance labels synced to `1.2.0`. Release-pin
+guards updated in `tests/unit/dist-packaging.test.ts` (5 CLI `--version`
+sites) and `tests/unit/2026-12-25-p3-docs-gt.test.ts` (#777). GitHub
+release only (no npm publish), matching `v1.1.0`.

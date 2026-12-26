@@ -1,11 +1,14 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-Current release: [`v1.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.1.0)
-(2026-12-24) — the full greenfield system (Tier 3 swarm completion plus the
-2026-12-23 audit remediation, [PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488)
-and [PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669)) on
-top of the [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
+Current release: [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.2.0)
+(2026-12-26) — the full greenfield system (Tier 3 swarm completion plus the
+2026-12-23, 2026-12-25 and 2026-12-26 audit remediation cycles:
+[PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
+[PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669),
+[PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/801) and
+[PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888)) on top of the
+[`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
 greenfield rebuild (PR #111).
 
 One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
@@ -194,7 +197,9 @@ History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,
 (PRs #120/#121), #115 (PR #116) — all closed. Tier 3 (3A–3E), Tier 2
 remediation, Tier 1 hardening, the merged #488 audit remediation, and the
 2026-12-23 cycle remediation ([PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669),
-Epic #668) shipped together as `v1.1.0`; keep Sonar's open
-cognitive-complexity follow-up
-[#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
+Epic #668) shipped together as `v1.1.0`; the 2026-12-25 and 2026-12-26
+cycle remediations ([PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/801),
+Epic #800; [PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888),
+Epic #887) shipped as `v1.2.0`. Keep Sonar's open cognitive-complexity
+follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.
