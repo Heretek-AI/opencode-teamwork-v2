@@ -248,6 +248,12 @@ patterns = [
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    # #836: multi-value Cookie/Set-Cookie header values are redacted through
+    # end-of-header-value (not just the first pair); Digest Authorization
+    # parameters are scrubbed before the generic Authorization rule can
+    # partially consume them and leak the trailing response=... parameters.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)[^\r\n]*", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
@@ -263,6 +269,11 @@ patterns = [
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
+    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
+    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
@@ -270,8 +281,8 @@ patterns = [
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
@@ -523,6 +534,12 @@ _argv_patterns = [
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    # #836: multi-value Cookie/Set-Cookie header values are redacted through
+    # end-of-header-value (not just the first pair); Digest Authorization
+    # parameters are scrubbed before the generic Authorization rule can
+    # partially consume them and leak the trailing response=... parameters.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)[^\r\n]*", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
@@ -534,6 +551,11 @@ _argv_patterns = [
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
+    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
+    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
@@ -541,8 +563,8 @@ _argv_patterns = [
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
@@ -619,7 +641,7 @@ LOCK_DECISION="accept"
 LOCK_REASON=""
 
 evaluate_model_lock() {
-  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0
+  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0 meta_flag="" arg=""
   MODEL=""
   MODEL_COUNT=0
   SEPARATED_PRINT=0
@@ -690,7 +712,23 @@ evaluate_model_lock() {
   first="${AGY_ARGS[0]:-}"
   case "$first" in
   --version | --help | -h | help | models | model | agent | agents | changelog | usage | conversations | plugin | plugins | install)
-    if [ -z "$MODEL" ] && [ "$MODEL_COUNT" -eq 0 ]; then LOCK_MODE="meta-no-model"; fi
+    # #832: meta commands take no model and never take a prompt. Continue
+    # scanning the FULL argv (past the first meta subcommand token) for any
+    # trailing --model/--print/prompt flag; reject fail-closed instead of
+    # granting meta-no-model while agy could parse the smuggled flags.
+    for arg in "${AGY_ARGS[@]}"; do
+      case "$arg" in
+      --model | --model=* | --print | --print=* | -p | -p* | --prompt | --prompt=* | --prompt-interactive | --prompt-interactive=* | -i | -i*)
+        meta_flag="$arg"
+        break
+        ;;
+      esac
+    done
+    if [ -n "$meta_flag" ]; then
+      LOCK_DECISION="reject"
+      LOCK_MODE="locked"
+      LOCK_REASON="meta command '$first' must not take model/prompt flag '$meta_flag'; meta invocations require lock_mode=meta-no-model"
+    elif [ -z "$MODEL" ] && [ "$MODEL_COUNT" -eq 0 ]; then LOCK_MODE="meta-no-model"; fi
     ;;
   esac
   if [ "$SEPARATED_PRINT" = "1" ]; then
@@ -739,6 +777,13 @@ evaluate_model_lock() {
       fi
     done
   fi
+  # #832: meta-command rejection stays final even when later model branches
+  # would otherwise rewrite mode/reason for a matching locked model token.
+  if [ -n "$meta_flag" ]; then
+    LOCK_DECISION="reject"
+    LOCK_MODE="locked"
+    LOCK_REASON="meta command '$first' must not take model/prompt flag '$meta_flag'; meta invocations require lock_mode=meta-no-model"
+  fi
 }
 evaluate_model_lock
 
@@ -770,6 +815,12 @@ _redact_patterns = [
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    # #836: multi-value Cookie/Set-Cookie header values are redacted through
+    # end-of-header-value (not just the first pair); Digest Authorization
+    # parameters are scrubbed before the generic Authorization rule can
+    # partially consume them and leak the trailing response=... parameters.
+    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)[^\r\n]*", r"\1\2[REDACTED]"),
+    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+(?:[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)[ \t]*,?[ \t]*)+", r"\1\2[REDACTED]"),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
@@ -785,6 +836,11 @@ _redact_patterns = [
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
+    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
+    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
     (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
@@ -792,8 +848,8 @@ _redact_patterns = [
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
@@ -1208,7 +1264,7 @@ PYEOF
 sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || note_sort_failure observed-ids-pre "$?"
 if [ -d "$GEM_BRAIN" ]; then
   python3 - "$GEM_BRAIN" "$MARKER" "$OBSERVED_IDS_FILE" <<'PYEOF' || true
-import os, re, sys
+import os, re, stat, sys
 brain, marker, ids_path = sys.argv[1:4]
 try:
     marker_mtime = os.stat(marker).st_mtime
@@ -1235,10 +1291,25 @@ for _ in range(5):
                 continue
             p = os.path.join(root, fn)
             try:
-                if os.path.getmtime(p) <= marker_mtime:
+                # #837: never follow symlinked swarm JSON (or non-regular
+                # entries) into foreign conversation ids; fail closed on
+                # lstat + O_NOFOLLOW + fstat regular-file checks.
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode):
                     continue
-                with open(p, "rb") as fh:
-                    text = fh.read().decode("utf-8", "replace")
+                if st.st_mtime <= marker_mtime:
+                    continue
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    with os.fdopen(fd, "rb") as fh:
+                        fd = -1
+                        text = fh.read().decode("utf-8", "replace")
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
             except OSError:
                 continue
             for m in pat.finditer(text):
