@@ -122,7 +122,7 @@ export const MAX_BOARD_CHANNELS = 64;
  * (wake derivation, status) for the run's whole lifetime. String caps
  * are INCLUSIVE maxima on persisted JSON-escaped string bytes (#752, like
  * MAX_BOARD_TEXT_BYTES/MAX_GOAL_BYTES); name patterns carry their own 24-char
- * length bounds (MEMBER_PATTERN / CHANNEL_PATTERN agy 1.6.3 parity bound).
+ * length bounds (MEMBER_PATTERN / CHANNEL_PATTERN agy 1.6.4 parity bound).
  */
 export const MAX_REGISTRY_STRING_BYTES = 1024;
 export const MAX_CHANNEL_TOPIC_BYTES = 1024;

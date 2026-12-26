@@ -27,8 +27,8 @@
 #   self-evident from the bundle instead of hidden by MANIFEST)
 # Logs and text workspace traces are redacted (tokens/keys/JWTs) before
 # they enter the bundle; oversized/binary workspace files are omitted and
-# logged, and raw captures live only in a mktemp dir that is shredded on
-# exit.
+# logged, and raw captures live only in a mktemp dir that is removed via
+# `rm -rf` on exit (trap 'rm -rf "$RAW_DIR"' EXIT).
 #
 # STATE MUTATION — BY DESIGN, BOUNDED (#470):
 # Running this harness is NOT read-only w.r.t. ~/.gemini. It spawns `agy`
@@ -635,15 +635,19 @@ PYEOF
 # matches argv exactly.
 MODEL=""
 MODEL_COUNT=0
+EFFORT=""
+EFFORT_COUNT=0
 SEPARATED_PRINT=0
 LOCK_MODE=""
 LOCK_DECISION="accept"
 LOCK_REASON=""
 
 evaluate_model_lock() {
-  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0 meta_flag="" arg=""
+  local first="" a="" i=0 v="" val="" required="" attached_print=0 trailing_after_print=0 meta_flag="" arg="" model_tier=""
   MODEL=""
   MODEL_COUNT=0
+  EFFORT=""
+  EFFORT_COUNT=0
   SEPARATED_PRINT=0
   LOCK_MODE=""
   LOCK_DECISION="accept"
@@ -682,7 +686,22 @@ evaluate_model_lock() {
       MODEL="${a#--model=}"
       i=$((i + 1))
       ;;
-    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
+    --effort)
+      EFFORT_COUNT=$((EFFORT_COUNT + 1))
+      if [ $((i + 1)) -lt "${#AGY_ARGS[@]}" ]; then
+        EFFORT="${AGY_ARGS[$((i + 1))]}"
+        i=$((i + 2))
+      else
+        EFFORT=""
+        i=$((i + 1))
+      fi
+      ;;
+    --effort=*)
+      EFFORT_COUNT=$((EFFORT_COUNT + 1))
+      EFFORT="${a#--effort=}"
+      i=$((i + 1))
+      ;;
+    --mode | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
       # Known flags taking a separated value: consume the value so it is
       # neither mistaken for a prompt nor scanned as a flag (#735 aliases:
       # --resume/-r, --prompt, --prompt-interactive/-i).
@@ -763,6 +782,32 @@ evaluate_model_lock() {
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
     LOCK_REASON="no --model given for a model-taking invocation; harness requires explicit --model $LOCKED_MODEL"
+  fi
+  # #838: a tier-suffixed --model conflicts with --effort unless the effort
+  # matches the model's suffix tier (GT §2 #482). Reject discordant or
+  # duplicate/empty --effort in pre-flight so agy is never spawned for it.
+  if [ "$LOCK_DECISION" = "accept" ] && [ -n "$MODEL" ] && [ "$EFFORT_COUNT" -gt 0 ]; then
+    if [ "$EFFORT_COUNT" -gt 1 ]; then
+      LOCK_DECISION="reject"
+      LOCK_MODE="locked"
+      LOCK_REASON="duplicate --effort ($EFFORT_COUNT occurrences in pre-prompt flag region); rejecting instead of last-wins (agy precedence unverified)"
+    elif [ -z "$EFFORT" ]; then
+      LOCK_DECISION="reject"
+      LOCK_MODE="locked"
+      LOCK_REASON="--effort given without a value in pre-prompt flag region"
+    else
+      model_tier=""
+      case "$MODEL" in
+      gemini-helium-low | gemini-helium-medium | gemini-helium-high | gemini-helium-xhigh)
+        model_tier="${MODEL##*-}"
+        ;;
+      esac
+      if [ -n "$model_tier" ] && [ "$EFFORT" != "$model_tier" ]; then
+        LOCK_DECISION="reject"
+        LOCK_MODE="locked"
+        LOCK_REASON="--model '$MODEL' tier '$model_tier' conflicts with --effort=$EFFORT (tier-suffixed --model requires matching --effort; fail closed)"
+      fi
+    fi
   fi
   # Env-var model overrides must not smuggle a different model.
   if [ "$LOCK_DECISION" = "accept" ]; then
