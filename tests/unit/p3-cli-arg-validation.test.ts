@@ -612,14 +612,42 @@ describe("#542 line-oriented CLI outputs escape CR/LF/control bytes", () => {
     const fx = makeRealRun("542-status");
     const title =
       "good\r\n  member forged state=killed role=worker workspace=inherit lastReadSeq=0\u001b[31m\u0001\u007f";
-    // #542/#613 seam: the API now refuses control-char titles, so persist a
-    // legacy/corrupt run.json directly to pin the CLI output escaping.
-    const runJsonPath = join(fx.handle.runDir, "run.json");
-    const runRecord = JSON.parse(readFileSync(runJsonPath, "utf8")) as Record<string, unknown>;
-    runRecord["title"] = title;
-    writeFileSync(runJsonPath, JSON.stringify(runRecord, null, 2));
+    // #542/#613/#872 seam: core now refuses control-char titles on read
+    // (loadRun invalid_json), so a legacy/corrupt title reaches the CLI
+    // through the listing seam to pin the status output escaping.
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [],
+      listRunsDetailed: () => ({
+        runs: [
+          {
+            runId: fx.handle.runId,
+            createdAt: fx.handle.createdAt,
+            title,
+            messages: 0,
+            runDir: fx.handle.runDir,
+          },
+        ],
+        corrupt: [],
+      }),
+      boardLockStatus: () => ({
+        state: "none",
+        lockPath: join(fx.handle.runDir, "board.jsonl.lock"),
+        ownerPid: null,
+      }),
+      listMembers: () => [
+        {
+          name: "coordinator",
+          state: "waiting",
+          role: "coordinator",
+          workspace: { mode: "inherit" },
+          lastReadSeq: 0,
+        },
+      ],
+    };
 
-    const cap = captureIO({ env: fx.env, projectDir: fx.project });
+    const cap = captureIO({ core });
     expect(await main(["status"], cap.io)).toBe(0);
     expectNoRawControlLines(cap.out, "status");
     const runLine = cap.out.find(

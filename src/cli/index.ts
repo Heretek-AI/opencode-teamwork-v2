@@ -137,10 +137,10 @@ export const HELP_LINES: readonly string[] = [
   "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
   "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
   "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
-  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} (max 32 chars, lowercase-led); spec splits variant at the last '#' and provider at the first '/')",
+  "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} (max 32 chars, lowercase-led); \"inherit\" is reserved and rejected exit 2; spec splits variant at the last '#' and provider at the first '/')",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
-  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; `--` stops --project extraction (takeProjectFlag) across commands, and on free-text commands (run create, post) ends option parsing so remaining tokens are literal free text (wake/add/board/tiers parsers still apply to their remaining tokens).",
+  "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; `--` stops --project extraction (takeProjectFlag) across commands, and on free-text commands (run create, post) ends option parsing so remaining tokens are literal free text (wake/add/board/monitor/kill/land/tiers parsers still apply to their remaining tokens).",
 ];
 
 export interface ExperimentalConfig {
@@ -450,14 +450,14 @@ export function doctorLines(info: DoctorInfo): string[] {
         ? info.opencode
         : undefined;
   if (opencodeVersionText !== undefined) {
-    const triple = parseVersionTriple(opencodeVersionText);
-    const baseline = parseVersionTriple(VERIFIED_OPENCODE_VERSION);
+    const parsedVersion = parseVersionToken(opencodeVersionText);
+    const baselineVersion = parseVersionToken(VERIFIED_OPENCODE_VERSION);
+    // #861: a prerelease/build suffix is not the stable verified baseline.
     const matchesBaseline =
-      triple !== null &&
-      baseline !== null &&
-      triple[0] === baseline[0] &&
-      triple[1] === baseline[1] &&
-      triple[2] === baseline[2];
+      parsedVersion !== null &&
+      baselineVersion !== null &&
+      parsedVersion.suffix === baselineVersion.suffix &&
+      parsedVersion.triple.join(".") === baselineVersion.triple.join(".");
     if (!matchesBaseline) {
       lines.push(
         `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
@@ -574,13 +574,13 @@ const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
  * direct child printed its version and exited; a plain `spawnSync`
  * waits for EOF, burns the full timeout, and discards the good version.
  * The supervisor does not inherit into the grandchild (the grandchild
- * inherits only the target's pipes), and it exits as soon as the target
- * exits (+ a short drain grace for already-buffered pipe data), so the
- * parent `spawnSync` returns promptly with the captured output. The
- * supervisor enforces the same timeout SIGKILL (#152) and per-stream
- * byte cap (#431, overflow kills the target) and reports one JSON line.
- * Written to a fresh 0600 temp dir per probe and removed afterwards;
- * if it cannot run, the caller falls back to the direct spawnSync path.
+ * inherits only the target's pipes), exits as soon as the target exits
+ * (+ a short drain grace), and returns promptly with captured output.
+ * It enforces the same timeout SIGKILL (#152) and per-stream byte cap
+ * (#431, overflow kills the target), reporting one JSON line with base64
+ * streams (#852: JSON escaping expands 16MiB NUL to ~96MiB > maxBuffer).
+ * Written to a fresh 0600 temp dir per probe, removed afterwards; if it
+ * cannot run, the caller falls back to the direct spawnSync path.
  */
 const PROBE_SUPERVISOR_SOURCE = `
 import { spawn } from "node:child_process";
@@ -589,8 +589,8 @@ const cmd = argv[0];
 const timeoutMs = Number(argv[1]);
 const maxBytes = Number(argv[2]);
 const args = argv.slice(3);
-let stdout = "";
-let stderr = "";
+const stdoutChunks = [];
+const stderrChunks = [];
 let outBytes = 0;
 let errBytes = 0;
 let overflow = false;
@@ -607,7 +607,7 @@ function finish(code, signal) {
   clearTimeout(timer);
   try { child.stdout.destroy(); } catch (destroyError) { void destroyError; }
   try { child.stderr.destroy(); } catch (destroyError) { void destroyError; }
-  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdout: stdout, stderr: stderr }) + "\\n");
+  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdoutBase64: Buffer.concat(stdoutChunks).toString("base64"), stderrBase64: Buffer.concat(stderrChunks).toString("base64") }) + "\\n");
 }
 let child;
 try {
@@ -627,12 +627,12 @@ child.on("error", function (err) {
 });
 child.stdout.on("data", function (chunk) {
   outBytes += chunk.length;
-  if (outBytes <= maxBytes) { stdout += chunk.toString("utf8"); }
+  if (outBytes <= maxBytes) { stdoutChunks.push(chunk); }
   else if (!overflow) { overflow = true; killTarget(); }
 });
 child.stderr.on("data", function (chunk) {
   errBytes += chunk.length;
-  if (errBytes <= maxBytes) { stderr += chunk.toString("utf8"); }
+  if (errBytes <= maxBytes) { stderrChunks.push(chunk); }
   else if (!overflow) { overflow = true; killTarget(); }
 });
 child.on("exit", function (code, signal) {
@@ -644,8 +644,8 @@ child.on("exit", function (code, signal) {
  * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
  * JSON report onto the discriminated probe result (same ordering as the
  * direct path: timeout > not_found > ENOBUFS > signal > error > exit
- * code > parse). Returns null when the supervisor could not run or its
- * report is unusable — the caller then falls back to direct spawnSync.
+ * code > parse). Returns null only when the supervisor could not run; transport
+ * ENOBUFS (#852) fails closed instead of falling back to direct spawnSync.
  */
 function probeViaSupervisor(
   resolvedCommand: string,
@@ -669,18 +669,18 @@ function probeViaSupervisor(
         shell: false,
       },
     );
+    const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    if (spawnErrCode === "ENOBUFS") return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
     const outText = typeof result.stdout === "string" ? result.stdout : "";
     const lastLine = outText.trim().split("\n").pop() ?? "";
     let report: unknown;
     try {
       report = JSON.parse(lastLine) as unknown;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
     if (typeof report !== "object" || report === null) return null;
     const rec = report as Record<string, unknown>;
-    const reportStdout = typeof rec["stdout"] === "string" ? rec["stdout"] : "";
-    const reportStderr = typeof rec["stderr"] === "string" ? rec["stderr"] : "";
+    const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
+    const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
     if (rec["timedOut"] === true) return { status: "timeout" };
     if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
     if (rec["overflow"] === true) {
@@ -1353,39 +1353,21 @@ type PluginCheck =
   | { state: "missing"; path: string }
   | { state: "invalid"; path: string; reason: string };
 
+// #851: 16 MiB read cap for plugin candidates (mirrors probe/git caps).
+const PLUGIN_CANDIDATE_MAX_BYTES = 16 * 1024 * 1024;
+
 /**
- * Parse-only syntax probe for a plugin candidate (#437): `doctor` must
- * not report a garbage/truncated file as "(found)", but it must also
- * never EXECUTE or import the candidate — doctor is a diagnostic, and
- * the candidate is operator-supplied code the host has not loaded.
- * `Bun.Transpiler.transformSync` parses/transpiles without executing
- * (the shipped runtime is Bun: `engines` + the `#!/usr/bin/env bun`
- * shebang + `--target=bun` dist bundles), so a syntax error is
- * reported invalid while valid JS/TS stays "found". Residual, stated
- * honestly: a syntactically valid file that is not a plugin still
- * reads "found" here — the load verdict belongs to the host, whose
- * "failed to load plugin" log is the backstop; this probe removes the
- * silent pass for files that cannot even parse. Without a Bun
- * transpiler the probe fails closed (invalid) rather than reverting
- * to the old stat-only pass.
+ * Parse-only syntax probe for a plugin candidate (#437): `doctor` must never
+ * EXECUTE or import the candidate; `Bun.Transpiler.transformSync` parses it
+ * without executing (shipped runtime is Bun; `--target=bun` bundles).
+ * Without a Bun transpiler the probe fails closed (invalid), never
+ * reverting to the old stat-only pass.
  */
-function pluginSyntaxError(path: string): string | null {
+function pluginSyntaxError(path: string, code: string): string | null {
   type TranspilerCtor = new (options: { loader: string }) => { transformSync: (code: string) => unknown };
   const transpilerCtor = (globalThis as { Bun?: { Transpiler?: unknown } }).Bun?.Transpiler;
   if (typeof transpilerCtor !== "function") return "parse probe unavailable (Bun runtime required)";
-  let code: string;
-  try {
-    code = readFileSync(path, "utf8");
-  } catch (error) {
-    return errorMessageOf(error);
-  }
-  const loader = path.endsWith(".tsx")
-    ? "tsx"
-    : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")
-      ? "ts"
-      : path.endsWith(".jsx")
-        ? "jsx"
-        : "js";
+  const loader = path.endsWith(".tsx") ? "tsx" : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts") ? "ts" : path.endsWith(".jsx") ? "jsx" : "js";
   try {
     new (transpilerCtor as TranspilerCtor)({ loader }).transformSync(code);
     return null;
@@ -1395,20 +1377,38 @@ function pluginSyntaxError(path: string): string | null {
 }
 
 function checkPluginCandidate(path: string): PluginCheck {
-  let stat;
+  // #851: single O_NOFOLLOW|O_NONBLOCK open, fstat on that fd, bounded read
+  // from the same fd (CodeQL js/file-system-race; #379 FIFO guard).
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number;
   try {
-    stat = statSync(path);
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { state: "missing", path };
+    if (code === "ELOOP") return { state: "invalid", path, reason: "is a symbolic link, not a regular file" };
     return { state: "invalid", path, reason: errorMessageOf(error) };
   }
-  if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
-  if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
-  if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
-  const syntaxError = pluginSyntaxError(path);
-  if (syntaxError !== null) return { state: "invalid", path, reason: syntaxError };
-  return { state: "ok", path };
+  let result: PluginCheck;
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isDirectory()) result = { state: "invalid", path, reason: "is a directory, not a file" };
+    else if (!stat.isFile()) result = { state: "invalid", path, reason: "is not a regular file" };
+    else if (stat.size === 0) result = { state: "invalid", path, reason: "empty file" };
+    else if (stat.size > PLUGIN_CANDIDATE_MAX_BYTES) result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
+    else {
+      const syntaxError = pluginSyntaxError(path, readFileSync(fd, "utf8"));
+      result = syntaxError === null ? { state: "ok", path } : { state: "invalid", path, reason: syntaxError };
+    }
+  } catch (error) {
+    result = { state: "invalid", path, reason: errorMessageOf(error) };
+  }
+  const closeError = closeFdReporting(fd);
+  if (closeError !== undefined) {
+    const base = result.state === "invalid" ? `${result.reason}; close failed: ${closeError}` : `close failed: ${closeError}`;
+    return { state: "invalid", path, reason: base };
+  }
+  return result;
 }
 
 /**
@@ -1421,7 +1421,7 @@ function checkPluginCandidate(path: string): PluginCheck {
  * `io.env` test seam keeps working without mutating `process.env`.
  */
 function resolveExecutableOnPath(name: string, env: EnvMap): string | null {
-  return resolveTrustedExecutable(name, env["PATH"]);
+  return resolveTrustedExecutable(name, typeof env["PATH"] === "string" ? env["PATH"] : "");
 }
 
 interface StoreProbe {
@@ -1440,8 +1440,8 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
   let storePath: string;
   try {
     const xdg = env["XDG_DATA_HOME"];
-    storePath =
-      typeof xdg === "string" && xdg.trim() !== "" ? storeRootPath({ xdgDataHome: xdg }) : storeRootPath();
+    const fallbackXdg = join(homedir(), ".local", "share");
+    storePath = storeRootPath({ xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg });
   } catch (error) {
     return { storeWritable: false, storeError: errorMessageOf(error) };
   }
@@ -2000,6 +2000,48 @@ export function normalizeMemberRecords(raw: unknown): Array<Record<string, unkno
   return out;
 }
 
+/** Registry channel records from a core `loadMembers` result (#747/#856). */
+function registryChannelRecords(loaded: unknown): Array<{ name: string; archived: boolean }> | undefined {
+  const loadedChannels = asRecord(loaded)?.["channels"];
+  if (!Array.isArray(loadedChannels)) return undefined;
+  const out: Array<{ name: string; archived: boolean }> = [];
+  for (const entry of loadedChannels) {
+    const rec = asRecord(entry);
+    const name = rec === null ? undefined : pickString(rec, ["name"]);
+    if (name !== undefined) out.push({ name, archived: rec?.["archived"] === true });
+  }
+  return out;
+}
+
+interface MemberSnapshot {
+  records: Array<Record<string, unknown>>;
+  channels?: Array<{ name: string; archived: boolean }>;
+}
+
+/**
+ * #856: prefer one `loadMembers` call for a consistent members+channels
+ * snapshot; fall back to legacy `listMembers` only when the seam lacks
+ * `loadMembers`. Throws when neither op exists (fail closed via main).
+ */
+async function loadMemberSnapshot(
+  core: CoreSeam,
+  runDir: string,
+  projectDir: string,
+  env: EnvMap,
+): Promise<MemberSnapshot> {
+  if (typeof core.loadMembers === "function") {
+    const loaded = await core.loadMembers(runDir, { projectDir, env });
+    const channels = registryChannelRecords(loaded);
+    return { records: normalizeMemberRecords(loaded), ...(channels !== undefined ? { channels } : {}) };
+  }
+  if (typeof core.listMembers === "function") {
+    return { records: normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env })) };
+  }
+  throw new Error(
+    "core seam: loadMembers/listMembers not available from the core module (Tier 3E-A pending integration)",
+  );
+}
+
 function memberWorkspaceText(rec: Record<string, unknown>): string {
   const ws = rec["workspace"];
   if (typeof ws === "string" && ws.trim() !== "") return ws;
@@ -2059,7 +2101,7 @@ export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) return true;
+    if (code < 32 || (code >= 0x80 && code <= 0x9f) || code === 127) return true;
   }
   return false;
 }
@@ -2068,9 +2110,12 @@ function validateModelRefField(field: string, value: string): string | undefined
   if (hasControlChars(value)) {
     return `model ref.${field} must not contain control characters: ${safeBoundedEcho(value)}`;
   }
-  const bytes = new TextEncoder().encode(value).length;
+  // #850: match core `registryStringFailure` (#410/#752): persisted model refs
+  // are JSON-escaped in run.json/members.json, so escaping expansion counts
+  // toward the 1024-byte cap (e.g. backslashes/quotes/lone surrogates).
+  const bytes = persistedJsonStringBytes(value);
   if (bytes > MAX_REGISTRY_STRING_BYTES) {
-    return `model ref.${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
+    return `model ref.${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`;
   }
   return undefined;
 }
@@ -2085,7 +2130,7 @@ function validateModelRefField(field: string, value: string): string | undefined
  */
 export function parseTierModelSpec(spec: string): TierSpecParse {
   if (typeof spec !== "string" || spec.trim() === "" || /\s/.test(spec)) {
-    return { ok: false, error: "-- tier model spec must be provider/model[#variant] (no whitespace)" };
+    return { ok: false, error: "tier model spec must be provider/model[#variant] (no whitespace)" };
   }
   let main = spec;
   let variant: string | undefined;
@@ -2711,9 +2756,13 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
           channels?: Array<{ name: string; archived: boolean }>;
         }
       | undefined;
-    if (typeof core.resolveRunDir === "function" && typeof core.listMembers === "function") {
+    if (
+      typeof core.resolveRunDir === "function" &&
+      (typeof core.loadMembers === "function" || typeof core.listMembers === "function")
+    ) {
       const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-      const records = normalizeMemberRecords(await core.listMembers(runDir, { projectDir, env: io.env }));
+      const snapshot = await loadMemberSnapshot(core, runDir, projectDir, io.env);
+      const records = snapshot.records;
       const key = member.trim().replace(/^@+/, "").toLowerCase();
       const found = records.find((rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key);
       if (found !== undefined) {
@@ -2726,24 +2775,7 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
             }
           }
         }
-        let registryChannels: Array<{ name: string; archived: boolean }> | undefined;
-        if (typeof core.loadMembers === "function") {
-          const loaded = await core.loadMembers(runDir, { projectDir, env: io.env });
-          const loadedChannels = asRecord(loaded)?.["channels"];
-          if (Array.isArray(loadedChannels)) {
-            registryChannels = [];
-            for (const entry of loadedChannels) {
-              const rec = asRecord(entry);
-              const name = rec === null ? undefined : pickString(rec, ["name"]);
-              if (name !== undefined) {
-                registryChannels.push({
-                  name,
-                  archived: rec?.["archived"] === true,
-                });
-              }
-            }
-          }
-        }
+        const registryChannels = snapshot.channels;
         const memberName = pickString(found, ["name"]) ?? key;
         const memberRole = pickString(found, ["role"]) ?? "worker";
         wakeOptions = {
@@ -2814,27 +2846,14 @@ async function runMonitor(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-  const listMembersFn = seamRequired(core.listMembers, "listMembers");
   const detectStallFn = seamRequired(core.detectStall, "detectStall");
-  const members = normalizeMemberRecords(await listMembersFn(runDir, { projectDir, env: io.env }));
+  const snapshot = await loadMemberSnapshot(core, runDir, projectDir, io.env);
+  const members = snapshot.records;
   const board = normalizeBoardMessages(await core.readBoard(runId, { projectDir, env: io.env }));
-  // #747 seam: forward registry channel records so unknown/archived
-  // @#channel addresses follow real wake semantics in detectStall.
-  let channels: Array<{ name: string; archived: boolean }> | undefined;
-  if (typeof core.loadMembers === "function") {
-    const loaded = await core.loadMembers(runDir, { projectDir, env: io.env });
-    const loadedChannels = asRecord(loaded)?.["channels"];
-    if (Array.isArray(loadedChannels)) {
-      channels = [];
-      for (const entry of loadedChannels) {
-        const rec = asRecord(entry);
-        const name = rec === null ? undefined : pickString(rec, ["name"]);
-        if (name !== undefined) {
-          channels.push({ name, archived: rec?.["archived"] === true });
-        }
-      }
-    }
-  }
+  // #747/#856 seam: forward registry channel records from the same single
+  // loadMembers snapshot so unknown/archived @#channel addresses follow real
+  // wake semantics in detectStall.
+  const channels = snapshot.channels;
   // #593: doneSeq: last seq with a normalized coordinator author
   // (trim/strip-all-@/lowercase, matching the plugin's monitorDoneSeq) and
   // kind==="done" (null if none).
@@ -2975,6 +2994,8 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
+  const memberError = memberArgShapeError(member);
+  if (memberError !== undefined) return flagErrorExit(io, memberError);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   let text: string | undefined;
@@ -3001,20 +3022,17 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   // Unknown member throws here -> main ERROR exit 1 (no doorbell posted).
   const getMemberFn = seamRequired(core.getMember, "getMember");
   const memberRecord = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
-  // #704: getMember resolves normalized aliases (trim, strip all '@',
-  // lowercase); key every guard and the doorbell off the resolved canonical
-  // member name, never the raw argv.
-  const canonical = memberRecord === null ? undefined : pickString(memberRecord, ["name"]);
-  if (canonical === undefined) {
-    throw new Error(`core seam: getMember returned no member record for: ${safeBoundedEcho(member)}`);
-  }
+  // #704/#855/#858: getMember resolves normalized aliases (trim, strip all
+  // '@', lowercase); key every guard and output off the resolved canonical
+  // member name, failing closed on null/missing records, never raw argv.
+  const canonical = canonicalMemberFromRecord(memberRecord, member);
   // #658(B): a doorbell to a killed member wakes nobody (seq wasted), and
   // wake authors as coordinator, so waking coordinator itself is a
   // self-doorbell. Both are runtime refusals (exit 1 via main), no post.
   if (canonical === "coordinator") {
     throw new Error("cannot wake coordinator: coordinator authors the wake doorbell");
   }
-  if (memberRecord !== null && memberRecord["state"] === "killed") {
+  if (memberRecord?.["state"] === "killed") {
     throw new Error(`cannot wake killed member: ${canonical}`);
   }
   const doorbell =
@@ -3267,6 +3285,8 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
+  const memberError = memberArgShapeError(member);
+  if (memberError !== undefined) return flagErrorExit(io, memberError);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   let force = false;
@@ -3301,19 +3321,20 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   const markFn = seamRequired(core.markMemberKilled, "markMemberKilled");
   // Unknown member throws here -> main ERROR exit 1 (never flagged).
   const record = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
-  // #702: the coordinator is the permanent trusted identity (created with
-  // every run, cannot be re-registered) and can never be killed; key off the
-  // resolved record so normalized aliases are refused too. Matches CLI wake
-  // (#658B) and plugin swarm_kill, before already-killed/land/mark.
-  if (record !== null && record["name"] === "coordinator") {
+  // #702/#855: resolve the canonical member identity from the returned record
+  // (trim, strip all leading '@', lowercase; fail closed when missing/null).
+  // Key coordinator refusal, already-killed, land/mark calls and output off
+  // canonical — never raw argv or an unnormalized seam record.
+  const canonical = canonicalMemberFromRecord(record, member);
+  if (canonical === "coordinator") {
     throw new Error("cannot kill coordinator: the trusted coordinator record cannot be killed");
   }
-  if (record !== null && record["state"] === "killed") {
-    io.stdout(`already killed ${member}`);
+  if (record?.["state"] === "killed") {
+    io.stdout(`already killed ${canonical}`);
     return 0;
   }
   if (!force) {
-    const land = asRecord(await landFn(runDir, member, { projectDir, env: io.env })) ?? {};
+    const land = asRecord(await landFn(runDir, canonical, { projectDir, env: io.env })) ?? {};
     const commitsAhead =
       typeof land["commitsAhead"] === "number" && Number.isFinite(land["commitsAhead"])
         ? Math.trunc(land["commitsAhead"] as number)
@@ -3322,17 +3343,23 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     // when commitsAhead is 0; only an explicit landed:true may proceed.
     const landed = land["landed"] === true;
     if (!landed) {
+      // #859: land cannot clear a dirty commitsAhead=0 veto, so never advise
+      // it there; only committed-but-unmerged work needs `land` first.
+      const hint =
+        commitsAhead === 0
+          ? "commit or discard the uncommitted/dirty changes first, or re-run with --force"
+          : "land its workspace first, or re-run with --force";
       throw new Error(
-        `member ${member} has unlanded work (commitsAhead=${commitsAhead}${commitsAhead === 0 ? "; uncommitted/dirty workspace" : ""}): land its workspace first, or re-run with --force`,
+        `member ${canonical} has unlanded work (commitsAhead=${commitsAhead}${commitsAhead === 0 ? "; uncommitted/dirty workspace" : ""}): ${hint}`,
       );
     }
   }
-  await markFn(runDir, member, { projectDir, env: io.env });
+  await markFn(runDir, canonical, { projectDir, env: io.env });
   // #350: exit 0 would claim the member is dead; CLI can only set the
   // cooperative flag. Exit 4 = flag set, NOT confirmed dead (already-killed
   // above exits 0; a parked board_wait will observe the flag and stop).
   io.stdout(
-    `flagged ${member} killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)`,
+    `flagged ${canonical} killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)`,
   );
   return 4;
 }
@@ -3348,6 +3375,8 @@ async function runLand(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
+  const memberError = memberArgShapeError(member);
+  if (memberError !== undefined) return flagErrorExit(io, memberError);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (rest.length > 0) {
@@ -3366,13 +3395,22 @@ async function runLand(args: string[], io: ResolvedIO): Promise<number> {
   // #745: fail closed when board.jsonl is missing/corrupt before marking
   // landed, mirroring kill's #547 gate so split-brain runs cannot mutate.
   await core.readBoard(runId, { projectDir, env: io.env });
+  // #858: resolve the canonical identity before mutating; the permanent
+  // trusted coordinator record cannot be landed (mirroring kill/wake), and
+  // the echoed name must be canonical, never raw argv.
+  const getMemberFn = seamRequired(core.getMember, "getMember");
+  const record = asRecord(await getMemberFn(runDir, member, { projectDir, env: io.env }));
+  const canonical = canonicalMemberFromRecord(record, member);
+  if (canonical === "coordinator") {
+    throw new Error("cannot land coordinator: the trusted coordinator record cannot be landed");
+  }
   const markLandedFn = seamRequired(core.markWorkspaceLanded, "markWorkspaceLanded");
-  const workspace = asRecord(await markLandedFn(runDir, member, { projectDir, env: io.env })) ?? {};
+  const workspace = asRecord(await markLandedFn(runDir, canonical, { projectDir, env: io.env })) ?? {};
   const commitsAhead =
     typeof workspace["commitsAhead"] === "number" && Number.isFinite(workspace["commitsAhead"])
       ? Math.trunc(workspace["commitsAhead"] as number)
       : 0;
-  io.stdout(`marked ${member} landed (commitsAhead=${commitsAhead})`);
+  io.stdout(`marked ${canonical} landed (commitsAhead=${commitsAhead})`);
   return 0;
 }
 
@@ -3630,6 +3668,50 @@ export async function main(
     io.stderr(`ERROR: ${errorMessageOf(error)}`);
     return 1;
   }
+}
+
+interface ParsedVersionToken {
+  triple: readonly [number, number, number];
+  suffix: string | undefined;
+}
+
+function parseVersionToken(text: string): ParsedVersionToken | null {
+  const match = /(\d+)\.(\d+)\.(\d+)([-+][0-9A-Za-z.-]*)?/.exec(text);
+  if (match === null) return null;
+  return {
+    triple: [Number(match[1]), Number(match[2]), Number(match[3])],
+    suffix: match[4],
+  };
+}
+
+/**
+ * Static member-positional shape check (#854): normalize like core's member
+ * lookup (trim, strip all leading '@', lowercase) then require MEMBER_PATTERN.
+ * Blanks such as "@" and names like "Bad Name" are usage errors before any
+ * core call; coordinator aliases still pass to the runtime refusal guard.
+ */
+function memberArgShapeError(member: string): string | undefined {
+  const key = member.trim().replace(/^@+/, "").toLowerCase();
+  if (key === "" || !MEMBER_PATTERN.test(key)) {
+    return `member name is not a valid member name: ${safeBoundedEcho(member)}`;
+  }
+  return undefined;
+}
+
+/**
+ * Canonical resolved member identity from a getMember record (#704/#855/#858):
+ * trim, strip all leading '@', lowercase; fail closed on null/missing/blank.
+ */
+function canonicalMemberFromRecord(record: unknown, memberArg: string): string {
+  const rec = asRecord(record);
+  const raw = rec === null ? undefined : pickString(rec, ["name"]);
+  const canonical = raw?.trim().replace(/^@+/, "").toLowerCase();
+  if (canonical === undefined || canonical === "") {
+    throw new Error(
+      `core seam: getMember returned no member record for: ${safeBoundedEcho(memberArg)}`,
+    );
+  }
+  return canonical;
 }
 
 if (import.meta.main) {

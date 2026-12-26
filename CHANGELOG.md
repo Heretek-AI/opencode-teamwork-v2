@@ -4,6 +4,21 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Audit remediation cycle 2026-12-26 (#802 → #887)**: all 69 Wave-2
+  verified findings for the teams that ran (Teams 01–06; Wave-1 batches 3–5
+  skipped per operator instruction) fixed in strict severity waves (P1 2,
+  P2 27, P3 40; P0 vacuous): per-setup plugin tool execute registry isolation,
+  killed-session rebind/standing-role lapse and exact role/coordinator gates,
+  prototype-pollution own-key validation across plugin/core with null-prototype
+  parsed records, bounded workflow args/schema/multipleOf/control-char
+  validation, hook disposer lifecycle/nested getter fail-closed/shell guard
+  closures, monitor/workflow cancellation and nested cleanup/session-removal
+  propagation, core safe-integer/C1/torn-tail/orphan-reap/lock/board/plan/stall
+  hardening, CLI injected-env isolation/member validation/narrator post
+  refusal/land/help/prerelease fixes, trace redaction/meta/effort/symlink lock
+  fixes, and GT §3/§4.1/§4.2/§8/§9/§11 OpenCode v2.6.7 + agy 1.6.4 doc sync.
+  See `docs/NOTES.md` cycle/seam entries and Phase-5 sabotage proofs.
+
 - **Audit remediation cycle 2026-12-25 (#671 → #800)**: all 108 Wave-2
   verified findings fixed in strict severity waves (P1 1, P2 28, P3 79;
   P0 vacuous): `agy` 1.6.4 pin/offset re-audit and GT §2/§4.1/§8/§11
