@@ -68,7 +68,8 @@ Identity gates (fail-closed, #113): `view_write` accepts exact
 `plan_write` exact `coordinator`; standing-role
 sessions (`coordinator`/`narrator`/`monitor`/`verifier`) must post to the
 board as themselves — worker sessions post under their instance member
-name; the narrator's `board_post` is denied in the tool body.
+name; the narrator's `board_post` is denied in the tool body (CLI `post` and
+core `appendBoardMessage` refuse narrator/narrator-N authors too, #857).
 `swarm_kill` is coordinator/parent-only behind the land guard,
 `swarm_model` refuses busy members, `swarm_title` is coordinator-only.
 A `permission.evaluate` hook denies `shell` for narrator/monitor.
