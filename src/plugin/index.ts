@@ -9055,10 +9055,23 @@ function monitorCallAborted(callCtx: unknown): boolean {
   return activeWorkflow?.cancelled === true || budgetScopeCancelled();
 }
 
-/** #881: a confirmed session.remove is chain-wide truth (clear pending, skip re-removal; keep createdSessions for #553 budgets). */
+/** #881: a confirmed session.remove is global truth — every record tracking the ID clears pending/inFlight/provenance without losing createdSessions budget counts (#553). */
 function markWorkflowSessionRemoved(record: WorkflowRecord, sessionID: string): void {
-  for (const owner of workflowChain(record)) {
+  unregisterBoundSessionID(sessionID);
+  const owners = new Set<WorkflowRecord>([record]);
+  for (const candidate of workflowRecords.values()) {
+    if (
+      candidate.createdSessions.has(sessionID) ||
+      candidate.pendingSessionRemovals.has(sessionID) ||
+      candidate.sessions.has(sessionID) ||
+      candidate.inFlight.has(sessionID)
+    ) {
+      owners.add(candidate);
+    }
+  }
+  for (const owner of owners) {
     owner.pendingSessionRemovals.delete(sessionID);
+    owner.inFlight.delete(sessionID);
     owner.removedSessions.add(sessionID);
   }
 }

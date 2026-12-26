@@ -36,8 +36,10 @@ const {
   createRun,
   getMember,
   listPendingSessionRemovals,
+  loadWorkflowSessionDepths,
   readBoard,
   recordPendingSessionRemoval,
+  saveWorkflowSessionDepths,
 } = core;
 
 afterAll(() => {
@@ -515,15 +517,22 @@ describe("#881 nested workflow cleanup removes child-created sessions once", () 
     }
   });
 
-  test("control: a failed child removal is retried by parent cleanup and then stops retrying", async () => {
+  test("transient child failure + parent retry success clears descendant pending/provenance so unload never re-removes", async () => {
     const projectDir = freshProjectDir("881-retry");
     const fixture = setupFixture(projectDir);
+    let cleaned = false;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      fixture.cleanup();
+    };
     try {
       let removeCount = 0;
       let failFirst = true;
+      let nextCreateID = "nest-retry-1";
       fixture.session["create"] = async () => {
-        fixture.live.add("nest-retry-1");
-        return { id: "nest-retry-1" };
+        fixture.live.add(nextCreateID);
+        return { id: nextCreateID };
       };
       fixture.session["remove"] = async (arg?: unknown) => {
         removeCount += 1;
@@ -531,6 +540,9 @@ describe("#881 nested workflow cleanup removes child-created sessions once", () 
         if (failFirst) {
           failFirst = false;
           throw new Error("transient remove failure");
+        }
+        if (!fixture.live.has(sessionID)) {
+          throw new Error(`404 Not Found: ${sessionID}`);
         }
         fixture.live.delete(sessionID);
         return {};
@@ -549,19 +561,67 @@ describe("#881 nested workflow cleanup removes child-created sessions once", () 
       expect(runOut["status"], `expected completed: ${JSON.stringify(runOut)}`).toBe("completed");
       expect(removeCount).toBe(2);
       expect(fixture.live.has("nest-retry-1")).toBe(false);
-      expect(fixture.warnings.some((warning) => warning.includes("cleanup remove"))).toBe(true);
-      const warningCount = fixture.warnings.length;
-      const retryOut = parseJson(
-        await toolByName(fixture.tools, "workflow_status").execute(
-          { workflowId: runOut["workflowId"], cancel: true },
+      expect(
+        fixture.warnings.some((warning) =>
+          warning.includes("cleanup remove nest-retry-1 failed: transient remove failure"),
+        ),
+      ).toBe(true);
+      expect(fixture.warnings.some((warning) => warning.includes("404"))).toBe(false);
+
+      // Descendant provenance protection must be cleared: seed the depth store
+      // at cap including the removed session and an unrelated durably-pending
+      // session, then persist a later workflow session in the same project. A
+      // still-protected removed ID survives pruning; a cleared one is pruned
+      // as dead while the unrelated protected ID stays.
+      const run = createRun(projectDir, { goal: "p3-881-unrelated-protection" });
+      recordPendingSessionRemoval(run.runDir, "ses_881_unrelated");
+      const seeded: Record<string, number> = { "nest-retry-1": 1, "ses_881_unrelated": 1 };
+      for (let index = 0; index < 4094; index += 1) {
+        seeded[`ses_881_dead_${index}`] = 1;
+      }
+      saveWorkflowSessionDepths(projectDir, seeded);
+      nextCreateID = "ses_881_after";
+      const afterOut = parseJson(
+        await toolByName(fixture.tools, "workflow_run").execute(
+          {
+            description: "after-retry",
+            script: JSON.stringify({
+              steps: [{ agent: { prompt: "after", schema: { type: "object" } } }],
+            }),
+          },
           coordCtx,
         ),
       );
-      expect(retryOut["cancelled"]).toBe(false);
-      expect(removeCount).toBe(2);
-      expect(fixture.warnings.length).toBe(warningCount);
+      expect(afterOut["status"], `expected completed: ${JSON.stringify(afterOut)}`).toBe("completed");
+      expect(removeCount).toBe(3);
+
+      // Unload sweep must not retry the child's cleared pending removal.
+      const warningsBeforeUnload = fixture.warnings.length;
+      const removeCountBeforeUnload = removeCount;
+      cleanup();
+      await sleep(100);
+      expect(
+        removeCount,
+        `unload retried child pending removal (warnings: ${JSON.stringify(fixture.warnings)})`,
+      ).toBe(removeCountBeforeUnload);
+      expect(
+        fixture.warnings
+          .slice(warningsBeforeUnload)
+          .some((warning) => warning.includes("cleanup remove") || warning.includes("404")),
+      ).toBe(false);
+
+      // Descendant provenance protection must be cleared: the at-cap depth
+      // store persisted via the later workflow must have pruned the removed
+      // session (a still-protected dead ID survives pruning).
+      const depths = loadWorkflowSessionDepths(projectDir);
+      expect(depths["ses_881_after"]).toBeDefined();
+      expect(depths["ses_881_unrelated"]).toBe(1);
+      expect(
+        depths["nest-retry-1"],
+        `removed child session remained provenance-protected: ${JSON.stringify(depths)}`,
+      ).toBeUndefined();
     } finally {
-      fixture.cleanup();
+      cleanup();
     }
   });
 });
