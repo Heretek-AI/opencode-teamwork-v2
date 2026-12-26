@@ -11335,13 +11335,18 @@ function assertHookEventFieldsReadable(event: Record<string, unknown>): void {
   const probeAgentRecord = (value: unknown): void => {
     if (isRecord(value)) read(value, ["name", "id", "agent"]);
   };
+  const probeToolRecord = (value: unknown): void => {
+    if (isRecord(value)) read(value, ["name", "id"]);
+  };
   read(event, ["agent", "agentName", "action", "tool", "name", "sessionID", "session", "info"]);
   probeAgentRecord(event["agent"]);
   probeAgentRecord(event["agentName"]);
+  probeToolRecord(event["tool"]);
   const info = event["info"];
   if (isRecord(info)) {
     read(info, ["agent", "name", "tool", "id", "sessionID", "session"]);
     probeAgentRecord(info["agent"]);
+    probeToolRecord(info["tool"]);
   }
   const session = event["session"];
   if (isRecord(session)) read(session, ["id", "sessionID"]);

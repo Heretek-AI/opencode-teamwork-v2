@@ -90,6 +90,37 @@ function setupPermissionCapture(projectDir: string): {
   return { handler: captured, cleanup };
 }
 
+function setupBothHookCapture(projectDir: string): {
+  permission: HookHandler;
+  toolBefore: HookHandler;
+  cleanup: SetupCleanup;
+} {
+  let permission: HookHandler | undefined;
+  let toolBefore: HookHandler | undefined;
+  const ctx = {
+    location: { directory: projectDir },
+    tool: {
+      transform: syncTransform,
+      hook: (name: string, handler: HookHandler) => {
+        if (name === "execute.before") toolBefore = handler;
+      },
+    },
+    permission: {
+      hook: (name: string, handler: HookHandler) => {
+        if (name === "evaluate") permission = handler;
+      },
+    },
+  };
+  let cleanup: SetupCleanup | undefined;
+  captureWarnLines(() => {
+    cleanup = plugin.setup(asCtx(ctx));
+  });
+  if (permission === undefined) throw new Error("permission evaluate handler not captured");
+  if (toolBefore === undefined) throw new Error("tool execute.before handler not captured");
+  if (cleanup === undefined) throw new Error("setup returned no cleanup");
+  return { permission, toolBefore, cleanup };
+}
+
 describe("#819 registerHooks retains async dispose registrations and ignores post-cleanup fallout", () => {
   test("retains/invokes tool hook dispose at cleanup and suppresses fallback + notes after cleanup", async () => {
     const projectDir = freshDir("819-reject");
@@ -355,6 +386,153 @@ describe("#821 permission.evaluate fails closed on throwing agent/action/tool/se
       expect(throwingResources["effect"]).toBe("deny");
       expect(throwingResources["denied"]).toBe(true);
       void resourceLines;
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("throwing getters on nested tool.name/tool.id deny both handlers with a loud WARN", () => {
+    const projectDir = freshDir("821-nested-tool");
+    const { permission, toolBefore, cleanup } = setupBothHookCapture(projectDir);
+    try {
+      const throwingToolName = (): Record<string, unknown> => {
+        const tool: Record<string, unknown> = {};
+        Object.defineProperty(tool, "name", {
+          enumerable: true,
+          get() {
+            throw new Error("nested tool.name boom");
+          },
+        });
+        return tool;
+      };
+      const throwingToolId = (): Record<string, unknown> => {
+        const tool: Record<string, unknown> = {};
+        Object.defineProperty(tool, "id", {
+          enumerable: true,
+          get() {
+            throw new Error("nested tool.id boom");
+          },
+        });
+        return tool;
+      };
+
+      const permNarrator: Record<string, unknown> = {
+        agent: "narrator",
+        action: "invoke",
+        tool: throwingToolName(),
+        effect: "allow",
+      };
+      const permVerifier: Record<string, unknown> = {
+        agent: "verifier",
+        action: "invoke",
+        tool: throwingToolName(),
+        resources: "sed -i s/a/b/ f",
+        effect: "allow",
+      };
+      const beforeNarrator: Record<string, unknown> = {
+        agent: "narrator",
+        action: "tool",
+        tool: throwingToolName(),
+        effect: "allow",
+      };
+      const permNestedId: Record<string, unknown> = {
+        agent: "narrator",
+        action: "shell",
+        tool: throwingToolId(),
+        effect: "allow",
+      };
+      const permInfoTool: Record<string, unknown> = {
+        agent: "narrator",
+        action: "shell",
+        tool: "bash",
+        effect: "allow",
+      };
+      Object.defineProperty(permInfoTool, "info", {
+        enumerable: true,
+        value: { tool: throwingToolName() },
+      });
+
+      for (const [label, handler, event, surface] of [
+        ["permission narrator nested tool.name", permission, permNarrator, "permission.evaluate"],
+        ["permission verifier mutation nested tool.name", permission, permVerifier, "permission.evaluate"],
+        ["tool.execute.before narrator nested tool.name", toolBefore, beforeNarrator, "tool.execute.before"],
+        ["permission narrator nested tool.id", permission, permNestedId, "permission.evaluate"],
+        ["permission narrator nested info.tool.name", permission, permInfoTool, "permission.evaluate"],
+      ] as Array<[string, HookHandler, Record<string, unknown>, string]>) {
+        const lines = captureWarnLines(() => {
+          expect(() => handler(event), label).not.toThrow();
+        });
+        expect(event["effect"], label).toBe("deny");
+        expect(event["denied"], label).toBe(true);
+        expect(lines.join("\n"), label).toContain(`[teamwork] WARN: ${surface} handler failed`);
+        expect(lines.join("\n"), label).toContain("denying fail-closed (#664)");
+      }
+
+      // Positive controls: normal string/record tool fields keep existing behavior.
+      const normalToolEvents: Array<[string, HookHandler, Record<string, unknown>, "allow" | "deny"]> = [
+        [
+          "narrator string tool",
+          permission,
+          { agent: "narrator", action: "invoke", tool: "bash", effect: "allow" },
+          "deny",
+        ],
+        [
+          "narrator record tool name",
+          permission,
+          { agent: "narrator", action: "invoke", tool: { name: "bash" }, effect: "allow" },
+          "deny",
+        ],
+        [
+          "verifier record tool shell with mutation resources",
+          permission,
+          {
+            agent: "verifier",
+            action: "invoke",
+            tool: { name: "shell" },
+            resources: "sed -i s/a/b/ f",
+            effect: "allow",
+          },
+          "deny",
+        ],
+        [
+          "verifier record tool shell benign resources",
+          permission,
+          {
+            agent: "verifier",
+            action: "invoke",
+            tool: { name: "shell" },
+            resources: "bun test",
+            effect: "allow",
+          },
+          "allow",
+        ],
+        [
+          "tool.execute.before narrator string board_post",
+          toolBefore,
+          { agent: "narrator", action: "tool", tool: "board_post", effect: "allow" },
+          "deny",
+        ],
+        [
+          "tool.execute.before narrator record board_post",
+          toolBefore,
+          { agent: "narrator", action: "tool", tool: { name: "board_post" }, effect: "allow" },
+          "deny",
+        ],
+        [
+          "tool.execute.before alice record tool",
+          toolBefore,
+          { agent: "alice", action: "tool", tool: { name: "read_file" }, effect: "allow" },
+          "allow",
+        ],
+      ];
+      for (const [label, handler, event, expected] of normalToolEvents) {
+        const lines = captureWarnLines(() => {
+          expect(() => handler(event), label).not.toThrow();
+        });
+        expect(event["effect"], label).toBe(expected);
+        expect(lines.join("\n"), label).not.toContain("handler failed");
+        expect(lines.join("\n"), label).not.toContain("denying fail-closed (#664)");
+      }
     } finally {
       cleanup();
     }
