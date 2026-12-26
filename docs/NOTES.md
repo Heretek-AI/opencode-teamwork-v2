@@ -623,3 +623,11 @@ Hygiene at closeout: `git worktree list` shows only the main checkout; no
 `.scratch/remediation-quarantine/`; ignored `.scratch/` and per-team
 `.audit-traces/<team>/<run>/` bundles are untracked/ignored; only
 `.audit-traces/bin/trace-agy.sh` is tracked under `.audit-traces/`.
+
+## Wave P1 remediation — seam record and gate (2026-12-26, Epic #887 / Audit #802)
+
+- **#818** (`34b6fd1`, merge `e050ab7`): replaced the module-global `toolExecuteRegistry` with a per-setup registry passed through `registerTools` into each `WorkflowRuntime`; `call_tool` host alias resolution and fallback dispatch use the owning setup's registry; cleanup clears only that setup's map. Regression suite `tests/unit/2026-12-26-p1-plugin-registry.test.ts` (6 pass; 5 fail on base sabotage).
+- **#831** (`e7a9a12`, merge `0c7b9bf`): `bindMemberSession` session-uniqueness now counts killed tombstones; `assertBoardPostStandingRoleBinding` fails closed for a killed bound caller before first-touch binding. Regression suite `tests/unit/2026-12-26-p1-binding-authz.test.ts` (4 pass; 3 fail on base sabotage).
+- **Cross-cluster seam:** both squads touched `src/plugin/index.ts` in disjoint regions (tool registry/workflow/setup vs binding helpers/standing-role check); auto-merged clean with no conflict. No seam regression pin needed because the contracts do not intersect. `tests/unit/p3-docs-gt.test.ts` #517 citation pins pass; `agents/coordinator.md` 2757 words (within 6200 budget).
+- **Wave P1 gate:** `bun run check` PASS (typecheck ok, lint ok, 1614 pass / 0 fail / 11381 expect() calls across 81 files, build ok). `bun run test:e2e` 10 pass / 1 fail — known host/model JSON-compliance flake in `Tier 3D2 workflow: workflow_run background continuation (R1 probe) survives the tool return on the real host` (`agent reply is not valid JSON`), reproduced on unmodified base `e726a0b` by both independent verifiers; not weakened/skipped.
+- **Residual observations (beyond #831 scope, recorded for honesty):** pre-existing already-hijacked registries with dual session bindings are not migrated/cleaned up; cross-run non-standing-role first-touch binding remains governed by the existing per-run uniqueness model (live bindings can span runs too), while standing roles are blocked cross-run via project-wide effective binding.
