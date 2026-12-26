@@ -6172,8 +6172,8 @@ function viewSchema(): ToolInputSchema {
         additionalProperties: false,
         properties: {
           label: { type: "string", minLength: 1 },
-          index: { type: "integer", minimum: 0 },
-          total: { type: "integer", minimum: 1 },
+          index: { type: "integer", minimum: 0, maximum: 9007199254740991 },
+          total: { type: "integer", minimum: 1, maximum: 9007199254740991 },
         },
       },
       attention: itemList(),

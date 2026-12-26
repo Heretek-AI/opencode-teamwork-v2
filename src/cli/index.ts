@@ -2059,7 +2059,7 @@ export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) return true;
+    if (code < 32 || (code >= 0x80 && code <= 0x9f) || code === 127) return true;
   }
   return false;
 }
