@@ -11557,8 +11557,10 @@ function memberModelRefLabel(ref: MemberModelRef): string {
  * to a member that does not own the standing role it claims must not post as
  * that role (coordinator exact-name-only; monitor/verifier by role member
  * name or role token) — the binding is the authority, as in
- * assertSpawnAllowed/plan_write. Unbound standing-role sessions stay allowed;
- * posting as a non-standing member (or as oneself) is untouched.
+ * assertSpawnAllowed/plan_write. A killed bound caller retains no standing-role
+ * authority (#831) and is refused before any first-touch binding side effect.
+ * Unbound standing-role sessions stay allowed; posting as a non-standing
+ * member (or as oneself) is untouched.
  */
 function assertBoardPostStandingRoleBinding(
   runDir: string,
@@ -11570,7 +11572,13 @@ function assertBoardPostStandingRoleBinding(
   const authorRole = standingRoleOfAuthor(authorKey);
   if (authorRole === null) return;
   const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
-  if (boundCaller !== null && !boundMemberOwnsStandingRole(boundCaller, authorRole)) {
+  if (boundCaller === null) return;
+  if (boundCaller.state === "killed") {
+    throw new InputError(
+      `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority and may not post as ${authorRole}`,
+    );
+  }
+  if (!boundMemberOwnsStandingRole(boundCaller, authorRole)) {
     throw new InputError(
       `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as ${authorRole}; the binding is the authority, only the ${authorRole} may post as ${authorRole}`,
     );

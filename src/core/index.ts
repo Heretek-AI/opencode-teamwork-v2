@@ -6498,8 +6498,9 @@ export function removeAddedMember(
  * Bind a member to a host session (first-touch or coordinator-declared).
  * Idempotent for the same sessionID (and any same agent/role options); a
  * live member bound to a different sessionID refuses rebind, as does a
- * killed member. An optional `options.role` updates the registry role in
- * the same atomic write (#586), validated against the role pattern.
+ * killed member. A session already bound to any other member record (including a
+ * killed tombstone, #831) refuses binding. An optional `options.role` updates the
+ * registry role in the same atomic write (#586), validated against the role pattern.
  */
 export function bindMemberSession(
   runDir: string,
@@ -6533,8 +6534,7 @@ export function bindMemberSession(
     if (
       member.sessionID === null &&
       registry.members.some(
-        (other) =>
-          other.name !== member.name && other.sessionID === boundSessionID && other.state !== "killed",
+        (other) => other.name !== member.name && other.sessionID === boundSessionID,
       )
     ) {
       return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
