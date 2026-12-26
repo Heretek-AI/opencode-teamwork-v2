@@ -3120,8 +3120,8 @@ async function discardWorkflowSession(
     }
   }
 }
-/** Tool registry for `call_tool` fallback dispatch: bare name → execute fn. */
-const toolExecuteRegistry = new Map<string, ToolDefinition["execute"]>();
+/** Per-setup tool execute registry (#818) for `call_tool`: bare name → execute fn. */
+type ToolExecuteRegistry = Map<string, ToolDefinition["execute"]>;
 
 /**
  * Bare tool name from every host-accepted teamwork alias (#624/#625):
@@ -3144,6 +3144,7 @@ interface WorkflowRuntime {
   /** Plugin-accounted spawn depth of the workflow caller (#322). */
   callerDepth: number;
   setupLocationDir: string;
+  toolExecuteRegistry: ReadonlyMap<string, ToolDefinition["execute"]>; // #818 owning setup's registry
   cwdOpt?: string;
   runId?: string;
   runDir?: string;
@@ -5286,7 +5287,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // namespaced id (`teamwork_<name>`), so resolve bare and dotted
       // aliases of plugin-registered tools to that id. Non-teamwork /
       // arbitrary external bare names stay unchanged for host dispatch.
-      const hostName = toolExecuteRegistry.has(bareName) ? `teamwork_${bareName}` : name;
+      const hostName = rt.toolExecuteRegistry.has(bareName) ? `teamwork_${bareName}` : name;
       let raw: unknown;
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
@@ -5331,7 +5332,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       return checkedWorkflowToolText(name, bareName, hostText);
     }
-    const executeFn = toolExecuteRegistry.get(bareName);
+    const executeFn = rt.toolExecuteRegistry.get(bareName);
     if (executeFn === undefined) {
       throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
     }
@@ -6278,7 +6279,7 @@ function planSchema(): ToolInputSchema {
   };
 }
 
-function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<string> = new Set()): void {
+function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<string> = new Set(), toolExecuteRegistry: ToolExecuteRegistry = new Map()): void {
   editor.namespace({
     name: "teamwork",
     description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
@@ -6286,18 +6287,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   // Setup-captured caller location for workflow `inherit` workspaces
   // (§3.4b): `ctx.location.project.directory`/`directory` at registration.
   const setupLocationDir = resolveCwd(ctx);
-  // #295: remember the execute fn for workflow `call_tool` dispatch ONLY
+  // #295/#818: remember the execute fn for workflow `call_tool` dispatch ONLY
   // after the host editor accepts the definition. The setup safeEditor
   // signals rejection by returning `false` (it already recorded the loud
-  // failure); a raw editor may instead throw. Either way the tool must
-  // not stay callable — and a stale entry from an earlier setup in this
-  // process is pruned — UNLESS this same setup already registered it on
-  // an earlier transform fire (#293 duplicate-rejecting re-fire), in
-  // which case the host catalog still holds fire #1's tool.
-  // Residual (#295): a host that silently skips an invalid def while
-  // `add()` returns normally gives no signal on the void API, so that
-  // path remains undetectable here (binary log only) — not claimed fixed.
-  // Re-fired transforms overwrite the same entries (idempotent, R7).
+  // failure); a raw editor may instead throw. Either way the tool must not
+  // stay callable in this setup's registry — UNLESS this same setup already
+  // registered it on an earlier transform fire (#293 duplicate-rejecting
+  // re-fire), in which case the host catalog still holds fire #1's tool.
+  // Registries are per setup (#818): a rejection never prunes another setup's
+  // handlers. Residual (#295): a host that silently skips an invalid def while
+  // `add()` returns normally gives no signal on the void API, so that path
+  // remains undetectable here (binary log only) — not claimed fixed. Re-fired transforms overwrite the same entries (idempotent, R7).
   const addAndRegister = (def: ToolDefinition): void => {
     let accepted: unknown;
     try {
@@ -8765,6 +8765,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           callerAgent: callAgentName(callCtx),
           callerDepth,
           setupLocationDir,
+          toolExecuteRegistry,
           ...(cwdOpt !== undefined ? { cwdOpt } : {}),
           ...(runId !== undefined ? { runId } : {}),
           ...(runDir !== undefined ? { runDir } : {}),
@@ -11875,6 +11876,10 @@ const plugin = {
     // this setup — per-fire counters alone false-degrade on a
     // duplicate-rejecting re-fire while fire #1's tools stand.
     const cumulativeRegistered = new Set<string>();
+    // #818: this setup's own execute registry for workflow `call_tool`
+    // dispatch and host bare-name alias resolution — never shared across
+    // setups, and released by this setup's cleanup on unload.
+    const toolExecuteRegistry: ToolExecuteRegistry = new Map();
     let transformAccepted = false;
     let transformFired = false;
     // #782: a thenable transform registration that rejects is a settled
@@ -12005,7 +12010,7 @@ const plugin = {
                 },
               };
               try {
-                registerTools(hostCtx, safeEditor, cumulativeRegistered);
+                registerTools(hostCtx, safeEditor, cumulativeRegistered, toolExecuteRegistry);
               } catch (error) {
                 localOtherFailure = true;
                 fail(`registerTools failed: ${errorMessage(error)}`);
@@ -12128,6 +12133,9 @@ const plugin = {
         }
         invokeRegistrationDisposeOnce();
         const cancelledOnUnload = cancelWorkflowsForUnload();
+        // #818: release this setup's execute closures on unload; other setups
+        // in the same process keep their own isolated registries.
+        toolExecuteRegistry.clear();
         notes.push("cleanup: plugin unloaded");
         if (cancelledOnUnload > 0) {
           notes.push(`cleanup: cancelled ${cancelledOnUnload} running workflow(s) on unload (#333)`);
