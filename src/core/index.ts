@@ -1692,9 +1692,9 @@ export function resolveRunDir(
   for (const key of keys) {
     const candidate = join(base, "opencode", "teamwork", key, runId);
     if (v2RunDir === "") v2RunDir = candidate;
+    assertNoSymlinkComponents(base, candidate); // #574/#864: refuse before any existence probe
     if (pathExistsLstat(candidate) && runCandidateIsDirectory(base, candidate)) return candidate;
   }
-  assertNoSymlinkComponents(base, v2RunDir);
   return v2RunDir;
 }
 
@@ -2507,7 +2507,7 @@ function orphanSnapshot(runDir: string): OrphanSnapshot | null {
       else return null;
     }
   }
-  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker, history: orphanHasPublishedHistory(runDir) };
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, entries, marker, history: orphanHasPublishedHistory(runDir, entries) };
 }
 
 /**
@@ -2569,7 +2569,7 @@ export function setOrphanReapAfterRenameHookForTest(
  */
 function tryReapOrphanRunDir(runDir: string): boolean {
   const snap1 = orphanSnapshot(runDir);
-  if (snap1 === null || !orphanEntriesReapable(snap1.entries) || snap1.history) return false;
+  if (snap1 === null || !orphanEntriesReapable(snap1.entries) || snap1.history || !orphanLockReapable(runDir)) return false;
   const markerPresent = snap1.entries.includes(CREATE_OWNER_FILE);
   let markerToken: string | null = null;
   if (markerPresent) {
@@ -2614,7 +2614,7 @@ function tryReapOrphanRunDir(runDir: string): boolean {
   const moved = orphanSnapshot(trashPath);
   const matches =
     moved !== null &&
-    orphanEntriesReapable(moved.entries) && moved.history === snap1.history &&
+    orphanEntriesReapable(moved.entries) && moved.history === snap1.history && orphanLockReapable(trashPath) &&
     moved.entries.join("\n") === snap1.entries.join("\n") &&
     (markerToken === null || moved.marker === markerToken);
   if (matches) {
@@ -3954,7 +3954,7 @@ interface LockSnapshot {
 
 /**
  * Token+inode snapshot of a lock file, or null when missing, symlinked,
- * non-regular, unreadable, or carrying no complete `pid:hex` token. A
+ * non-regular, oversized, unreadable, or carrying no complete token. A
  * non-null snapshot is necessary (never sufficient) for stale proof.
  */
 function readLockSnapshot(lockPath: string): LockSnapshot | null {
@@ -3967,7 +3967,7 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
   }
   try {
     const stats = fstatSync(fd);
-    const token = readFileSync(fd, "utf8").trim();
+    const token = readBoundedLockToken(fd, stats.isFile(), stats.size);
     const pid = parseLockTokenPid(token);
     if (pid === null) return null;
     return { token, pid, dev: stats.dev, ino: stats.ino };
@@ -5103,7 +5103,7 @@ export function readBoard(runDir: string, sinceSeq = 0, options?: StoreOptions):
   const boardPath = join(dir, "board.jsonl");
   let content: string;
   try {
-    content = readTextNoFollow(boardPath, "invalid_board_message");
+    content = decodeBoardSnapshotText(readBytesNoFollow(boardPath), boardPath);
   } catch (error) {
     // A symlinked or swapped board fails closed through the O_NOFOLLOW
     // fd read (#165); a missing board is damage, not an empty board (#160).
@@ -9877,7 +9877,17 @@ export function detectStall(
   const members = input.members ?? [];
   const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
   const channels = input.channels ?? [];
-  const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
+  const memberByNormName = new Map<string, MemberRecord>();
+  for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
+  const isMonitorPost = (message: BoardMessage): boolean => {
+    const author = normalizeWakeIdentity(message.from);
+    if (author === "monitor") return true;
+    return memberByNormName.get(author)?.role.trim().toLowerCase() === "monitor";
+  };
+  // #868: monitor posts are never stall evidence, so they must not move the
+  // head used for [done] detection, lagging receipts, or idle citation.
+  const nonMonitorBoard = board.filter((message) => !isMonitorPost(message));
+  const headSeq = nonMonitorBoard.length > 0 ? (nonMonitorBoard[nonMonitorBoard.length - 1]?.seq ?? 0) : 0;
   const doneSeq = input.doneSeq ?? null;
   const finished = doneSeq !== null && headSeq === doneSeq;
 
@@ -9919,14 +9929,7 @@ export function detectStall(
     };
   }
 
-  const memberByNormName = new Map<string, MemberRecord>();
-  for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
-  const isMonitorPost = (message: BoardMessage): boolean => {
-    const author = normalizeWakeIdentity(message.from);
-    if (author === "monitor") return true;
-    return memberByNormName.get(author)?.role.trim().toLowerCase() === "monitor";
-  };
-  const windowPosts = board.filter((message) => message.seq > (doneSeq ?? 0) && !isMonitorPost(message));
+  const windowPosts = nonMonitorBoard.filter((message) => message.seq > (doneSeq ?? 0));
 
   const latestPostByAuthor = new Map<string, BoardMessage>();
   const lastPostSeqByAuthor = new Map<string, number>();
@@ -10129,8 +10132,14 @@ export function setRunTitle(runDir: string, title: string | null, options?: Stor
   if (title !== null && hasControlChars(title)) {
     fail("invalid_input", `run title must not contain control characters: ${boundedEcho(title)}`);
   }
-  if (title !== null && byteLength(title) > MAX_GOAL_BYTES) {
-    fail("invalid_input", `run title must be at most ${MAX_GOAL_BYTES} bytes`);
+  if (title !== null) {
+    const titleBytes = persistedJsonStringBytes(title);
+    if (titleBytes > MAX_GOAL_BYTES) {
+      fail(
+        "invalid_input",
+        `run title must be at most ${MAX_GOAL_BYTES} bytes (persisted JSON string bytes, got ${titleBytes})`,
+      );
+    }
   }
   const dir = assertContainedRunDir(runDir, options);
   loadRun(dir, options);
@@ -10251,14 +10260,58 @@ function writeWorkflowDepthsFileUnlocked(
   writeJsonAtomic(filePath, normalized);
 }
 
+/** True only while the coordinator record matches the fresh createRun shape. */
+function coordinatorIsInitialRecord(member: MemberRecord | undefined): boolean {
+  if (member === undefined) return false;
+  const expected = coordinatorMemberRecord(member.createdAt);
+  return (
+    member.name === expected.name &&
+    member.role === expected.role &&
+    member.parentMember === expected.parentMember &&
+    member.state === expected.state &&
+    member.sessionID === expected.sessionID &&
+    member.agent === expected.agent &&
+    member.model === expected.model &&
+    Object.keys(member.workspace).length === 1 &&
+    member.workspace.mode === expected.workspace.mode &&
+    member.channels.length === 0 &&
+    member.mentionsOnly === expected.mentionsOnly &&
+    member.createdSeq === expected.createdSeq &&
+    member.lastReadSeq === expected.lastReadSeq &&
+    member.lastPostSeq === expected.lastPostSeq &&
+    member.parkedSinceSeq === expected.parkedSinceSeq &&
+    member.updatedAt === expected.updatedAt &&
+    member.killedAt === undefined &&
+    member.quotaRemaining === undefined
+  );
+}
+
+/** True only while the channel registry equals the fresh createRun main-only shape. */
+function channelsAreInitial(channels: readonly ChannelRecord[]): boolean {
+  if (channels.length !== 1) return false;
+  const only = channels[0];
+  const main = mainChannelRecord();
+  return (
+    only !== undefined &&
+    only.name === main.name &&
+    only.topic === main.topic &&
+    only.creator === main.creator &&
+    only.archived === main.archived
+  );
+}
+
 /**
- * #743: true when `runDir` holds published history that a dead creator
- * marker must never authorize deleting — a non-empty (or non-regular /
- * unreadable) `board.jsonl`, or a `members.json` that is unreadable/corrupt
- * or lists any member beyond the single coordinator. Absent/empty board and
- * absent/coordinator-only members are the fresh mid-create orphan shape.
+ * #743/#865: true when `runDir` holds published history that a dead creator
+ * marker must never authorize deleting — any `board.jsonl.quarantine-*`
+ * file, a non-empty (or non-regular/unreadable) `board.jsonl`, or a
+ * `members.json` that is unreadable/corrupt, has channels beyond the default
+ * unarchived `main` channel, differs from the fresh coordinator record, or
+ * lists any member beyond that coordinator. Absent/empty board, absent
+ * registry, and the initial coordinator+main registry are the fresh
+ * mid-create orphan shape.
  */
-function orphanHasPublishedHistory(runDir: string): boolean {
+function orphanHasPublishedHistory(runDir: string, entries: readonly string[]): boolean {
+  if (entries.some((name) => name.startsWith("board.jsonl.quarantine-"))) return true;
   const boardPath = join(runDir, "board.jsonl");
   let boardFd: number | undefined;
   try {
@@ -10282,7 +10335,11 @@ function orphanHasPublishedHistory(runDir: string): boolean {
   }
   try {
     const registry = loadMembersUnlocked(runDir);
-    return registry.members.length !== 1 || registry.members[0]?.name !== "coordinator";
+    return (
+      registry.members.length !== 1 ||
+      !coordinatorIsInitialRecord(registry.members[0]) ||
+      !channelsAreInitial(registry.channels)
+    );
   } catch (error) {
     return !(error instanceof RunError && error.code === "not_found");
   }
@@ -10377,11 +10434,12 @@ function decodeBoardTextOrFail(bytes: Uint8Array, boardPath: string): string {
 }
 
 /**
- * Snapshot decode for whole-board prevalidation (#748): newline-terminated
- * lines decode strictly (invalid fails closed); an invalid unterminated final
- * line (torn UTF-8 suffix) is replaced with a parse-failing placeholder so it
- * reaches scanBoardContent's torn-tail handling (`reusable=false` after valid
- * posts, fail-closed garbage-only), preserving readBoardTail's truncate-heal.
+ * Snapshot decode for whole-board prevalidation and readBoard (#748/#867):
+ * newline-terminated lines decode strictly (invalid fails closed); an invalid
+ * unterminated final line (torn UTF-8 suffix) is replaced with a parse-failing
+ * placeholder so it reaches torn-tail tolerance (`reusable=false` after valid
+ * posts, fail-closed garbage-only), matching readBoard's torn-tail handling
+ * and preserving readBoardTail's truncate-heal.
  */
 function decodeBoardSnapshotText(bytes: Uint8Array, boardPath: string): string {
   // Fast path: valid UTF-8 decodes once (large-board validation stays O(n)
@@ -10542,4 +10600,19 @@ function gateRegistryMutation(dir: string, options?: MembersOptions): void {
   } else {
     parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
   }
+}
+
+/**
+ * True when a candidate orphan holds no board lock or only a proven stale one.
+ * A live holder (or any unproven/unknown lock state) vetoes the reap (#866).
+ */
+function orphanLockReapable(runDir: string): boolean {
+  const status = lockStatusByPath(join(runDir, "board.jsonl.lock"));
+  return status.state === "none" || status.state === "stale";
+}
+
+/** Bounded lock token read (#869): oversized/non-regular lock files never parse as a token. */
+function readBoundedLockToken(fd: number, isFile: boolean, size: number): string {
+  if (!isFile || size > 4096) return "";
+  return readFileSync(fd, "utf8").trim();
 }
