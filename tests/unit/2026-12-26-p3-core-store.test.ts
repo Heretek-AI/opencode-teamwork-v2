@@ -20,9 +20,11 @@ import type {
 import type { CliIO } from "../../src/cli/index.ts";
 import type {
   PluginContext,
+  SetupCleanup,
   ToolDefinition,
   ToolEditor,
   ToolInputSchema,
+  ToolResult,
 } from "../../src/plugin/index.ts";
 
 // Wave P3 core-store regression tests for #844, #845, #860, #870, #871,
@@ -41,6 +43,7 @@ const {
   MAX_GOAL_BYTES,
   RunError,
   addMember,
+  bindMemberSession,
   channelsFromText,
   createChannel,
   createRun,
@@ -163,6 +166,128 @@ function pluginTools(projectDir: string): ToolDefinition[] {
   };
   plugin.setup(ctx);
   return tools;
+}
+
+interface PluginHostCall {
+  api: "session" | "model";
+  method: string;
+  arg: unknown;
+}
+
+interface PluginRuntimeFixture {
+  tools: ToolDefinition[];
+  calls: PluginHostCall[];
+  cleanup: SetupCleanup;
+}
+
+let pluginSessionSeq = 0;
+
+function pluginRuntime(
+  projectDir: string,
+  options: {
+    assistantReply?: string;
+    defaultModel?: { id: string; providerID: string };
+    variants?: string[];
+  } = {},
+): PluginRuntimeFixture {
+  const tools: ToolDefinition[] = [];
+  const calls: PluginHostCall[] = [];
+  const record = (api: "session" | "model", method: string, arg: unknown): void => {
+    calls.push({ api, method, arg });
+  };
+  const session: Record<string, (arg?: unknown) => Promise<unknown>> = {
+    create: async (arg?: unknown) => {
+      record("session", "create", arg);
+      pluginSessionSeq += 1;
+      return { id: `ses_p3cs_${pluginSessionSeq}` };
+    },
+    prompt: async (arg?: unknown) => {
+      record("session", "prompt", arg);
+      return { id: "msg_p3cs" };
+    },
+    wait: async (arg?: unknown) => {
+      record("session", "wait", arg);
+      return {};
+    },
+    get: async (arg?: unknown) => {
+      record("session", "get", arg);
+      const input = typeof arg === "object" && arg !== null ? (arg as Record<string, unknown>) : {};
+      return {
+        id: typeof input["sessionID"] === "string" ? input["sessionID"] : "",
+        agent: "worker",
+        model: { id: "m", providerID: "p" },
+        tokens: { input: 1, output: 1, reasoning: 0 },
+        outcome: "succeeded",
+        time: { idle: 1 },
+      };
+    },
+    context: async (arg?: unknown) => {
+      record("session", "context", arg);
+      return [{ role: "assistant", content: options.assistantReply ?? "{}" }];
+    },
+    interrupt: async (arg?: unknown) => {
+      record("session", "interrupt", arg);
+      return { interrupted: true };
+    },
+    remove: async (arg?: unknown) => {
+      record("session", "remove", arg);
+      return {};
+    },
+    switchModel: async (arg?: unknown) => {
+      record("session", "switchModel", arg);
+      return {};
+    },
+  };
+  const model: Record<string, (arg?: unknown) => Promise<unknown>> = {
+    list: async (arg?: unknown) => {
+      record("model", "list", arg);
+      return {
+        data: [
+          {
+            id: "m",
+            providerID: "p",
+            variants: options.variants ?? ["fast", "high"],
+          },
+        ],
+      };
+    },
+    default: async (arg?: unknown) => {
+      record("model", "default", arg);
+      return { data: options.defaultModel ?? { id: "m", providerID: "p" } };
+    },
+  };
+  const ctx: PluginContext = {
+    location: { directory: projectDir },
+    tool: {
+      transform: (fn) => {
+        const editor: ToolEditor = {
+          namespace: () => {},
+          add: (tool) => {
+            tools.push(tool);
+          },
+        };
+        fn(editor);
+      },
+      hook: () => {},
+      execute: { before: () => {} },
+    },
+    permission: { hook: () => {} },
+    log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    session,
+    model,
+  };
+  const cleanup = plugin.setup(ctx);
+  return { tools, calls, cleanup };
+}
+
+function toolByName(tools: ToolDefinition[], name: string): ToolDefinition {
+  const found = tools.find((tool) => tool.name === name);
+  if (found === undefined) throw new Error(`tool missing: ${name}`);
+  return found;
+}
+
+function resultText(result: ToolResult): string {
+  return result.content.map((item) => item.text).join("\n");
 }
 
 function captureIO(extra: CliIO): { io: CliIO; out: string[]; err: string[] } {
@@ -434,6 +559,241 @@ describe("#860 C1 control characters in persisted model specs", () => {
       base.opts,
     );
     expect(added.model).toEqual({ id: "model", providerID: "prov" });
+  });
+});
+
+describe("#860 plugin C1 control-character rejection", () => {
+  test("swarm_model rejects C1 id/providerID/variant for coordinator-self and bound targets with zero host calls", async () => {
+    const base = makeBase("860-plugin-model");
+    const run = createRun(base.project, { runId: "run-860-plugin-model", goal: "c1" });
+    addMember(run.runDir, { name: "alice" });
+    bindMemberSession(run.runDir, "alice", "ses_bound_860", "worker");
+    const runtime = pluginRuntime(base.project);
+    try {
+      const cases: Array<{ label: string; target?: string; model: Record<string, unknown> }> = [
+        { label: "self id", model: { id: "model\u009b", providerID: "prov" } },
+        { label: "self providerID", model: { id: "model", providerID: "pr\u0085ov" } },
+        { label: "self variant", model: { id: "model", providerID: "prov", variant: "var\u009b" } },
+        { label: "bound id", target: "alice", model: { id: "model\u0085", providerID: "prov" } },
+        { label: "bound providerID", target: "alice", model: { id: "model", providerID: "prov\u009b" } },
+        { label: "bound variant", target: "alice", model: { id: "model", providerID: "prov", variant: "fast\u0085" } },
+      ];
+      for (const entry of cases) {
+        runtime.calls.length = 0;
+        const result = await toolByName(runtime.tools, "swarm_model").execute(
+          {
+            runId: run.runId,
+            ...(entry.target !== undefined ? { name: entry.target } : {}),
+            model: entry.model,
+          },
+          { agent: "coordinator", sessionID: "ses_coord_860_model" },
+        );
+        const text = resultText(result);
+        expect(text, entry.label).toStartWith("ERROR:");
+        expect(text, entry.label).toContain("must not contain control characters");
+        expect(runtime.calls, entry.label).toEqual([]);
+      }
+      expect(getMember(run.runDir, "alice").model).toBeNull();
+
+      runtime.calls.length = 0;
+      const benignModel = { id: "modèle-λ", providerID: "pröv", variant: "fast" };
+      const benign = await toolByName(runtime.tools, "swarm_model").execute(
+        { runId: run.runId, model: benignModel },
+        { agent: "coordinator", sessionID: "ses_coord_860_model" },
+      );
+      const benignText = resultText(benign);
+      expect(benignText.startsWith("ERROR:")).toBe(false);
+      expect(JSON.parse(benignText)).toEqual({
+        switched: "coordinator-self",
+        model: benignModel,
+      });
+      expect(
+        runtime.calls
+          .filter((call) => call.api === "session" && call.method === "switchModel")
+          .map((call) => call.arg),
+      ).toEqual([{ sessionID: "ses_coord_860_model", model: benignModel }]);
+    } finally {
+      runtime.cleanup();
+    }
+  });
+
+  test("swarm_add rejects C1 model refs at preflight with no session.create or core mutation", async () => {
+    const base = makeBase("860-plugin-add");
+    const run = createRun(base.project, { runId: "run-860-plugin-add", goal: "c1" });
+    const runtime = pluginRuntime(base.project);
+    try {
+      const cases: Array<{ label: string; memberName: string; field: string; model: Record<string, unknown> }> = [
+        { label: "id", memberName: "c1id", field: "id", model: { id: "model\u009b", providerID: "prov" } },
+        { label: "providerID", memberName: "c1prov", field: "providerID", model: { id: "model", providerID: "pr\u0085ov" } },
+        { label: "variant", memberName: "c1var", field: "variant", model: { id: "model", providerID: "prov", variant: "hi\u009b" } },
+      ];
+      for (const entry of cases) {
+        runtime.calls.length = 0;
+        const result = await toolByName(runtime.tools, "swarm_add").execute(
+          {
+            runId: run.runId,
+            name: entry.memberName,
+            brief: "do the task",
+            model: entry.model,
+          },
+          { agent: "coordinator", sessionID: "ses_coord_860_add" },
+        );
+        const text = resultText(result);
+        expect(text, entry.label).toStartWith("ERROR: model.");
+        expect(text, entry.label).toContain(`model.${entry.field} must not contain control characters`);
+        expect(text, entry.label).not.toContain("addMember step failed");
+        expect(runtime.calls, entry.label).toEqual([]);
+        expect(
+          loadMembers(run.runDir).members.some((member) => member.name === entry.memberName),
+        ).toBe(false);
+      }
+
+      runtime.calls.length = 0;
+      const benignModel = { id: "modèle-λ", providerID: "pröv" };
+      const benign = await toolByName(runtime.tools, "swarm_add").execute(
+        {
+          runId: run.runId,
+          name: "unicode-worker",
+          brief: "do the task",
+          model: benignModel,
+        },
+        { agent: "coordinator", sessionID: "ses_coord_860_add" },
+      );
+      expect(resultText(benign).startsWith("ERROR:")).toBe(false);
+      const createCall = runtime.calls.find(
+        (call) => call.api === "session" && call.method === "create",
+      );
+      expect(createCall).toBeDefined();
+      expect(createCall?.arg).toMatchObject({ model: benignModel });
+      expect(getMember(run.runDir, "unicode-worker").model).toEqual(benignModel);
+    } finally {
+      runtime.cleanup();
+    }
+  });
+
+  test("workflow_run rejects C1 model refs and stored C1 tiers before session.create; benign Unicode model accepted", async () => {
+    const base = makeBase("860-plugin-workflow");
+    const run = createRun(base.project, { runId: "run-860-plugin-workflow", goal: "c1" });
+    const runtime = pluginRuntime(base.project, { assistantReply: "{}" });
+    try {
+      const cases: Array<{ label: string; model: Record<string, unknown> }> = [
+        { label: "id", model: { id: "model\u009b", providerID: "prov" } },
+        { label: "providerID", model: { id: "model", providerID: "pr\u0085ov" } },
+        { label: "variant", model: { id: "model", providerID: "prov", variant: "fast\u009b" } },
+      ];
+      for (const entry of cases) {
+        runtime.calls.length = 0;
+        const script = JSON.stringify({
+          steps: [
+            {
+              agent: {
+                prompt: "p",
+                schema: { type: "object" },
+                opts: { model: entry.model },
+              },
+            },
+          ],
+        });
+        const result = await toolByName(runtime.tools, "workflow_run").execute(
+          { description: `c1-${entry.label}`, script, runId: run.runId },
+          { agent: "coordinator", sessionID: "ses_coord_860_wf" },
+        );
+        const parsed = JSON.parse(resultText(result)) as Record<string, unknown>;
+        expect(parsed["status"], entry.label).toBe("failed");
+        const error = parsed["error"] as Record<string, unknown> | undefined;
+        expect(error?.["name"], entry.label).toBe("WorkflowError");
+        expect(String(error?.["message"]), entry.label).toContain("control characters");
+        expect(
+          runtime.calls.filter((call) => call.api === "session" && call.method === "create"),
+          entry.label,
+        ).toEqual([]);
+      }
+
+      const tierNameScript = JSON.stringify({
+        steps: [
+          {
+            agent: {
+              prompt: "p",
+              schema: { type: "object" },
+              opts: { model: "fast\u009b" },
+            },
+          },
+        ],
+      });
+      runtime.calls.length = 0;
+      const tierNameResult = await toolByName(runtime.tools, "workflow_run").execute(
+        { description: "c1-tier-name", script: tierNameScript, runId: run.runId },
+        { agent: "coordinator", sessionID: "ses_coord_860_wf" },
+      );
+      const tierNameParsed = JSON.parse(resultText(tierNameResult)) as Record<string, unknown>;
+      expect(tierNameParsed["status"]).toBe("failed");
+      const tierNameError = tierNameParsed["error"] as Record<string, unknown> | undefined;
+      expect(tierNameError?.["name"]).toBe("WorkflowError");
+      expect(String(tierNameError?.["message"])).toContain("control characters");
+      expect(
+        runtime.calls.filter((call) => call.api === "session" && call.method === "create"),
+      ).toEqual([]);
+
+      const tierRun = createRun(base.project, { runId: "run-860-plugin-tier", goal: "c1-tier" });
+      const tierDoc = readRecord(join(tierRun.runDir, "run.json"));
+      tierDoc["workflowTiers"] = { fast: { id: "model\u009b", providerID: "prov" } };
+      writeRecord(join(tierRun.runDir, "run.json"), tierDoc);
+      runtime.calls.length = 0;
+      const tierScript = JSON.stringify({
+        steps: [
+          {
+            agent: {
+              prompt: "p",
+              schema: { type: "object" },
+              opts: { model: "fast" },
+            },
+          },
+        ],
+      });
+      const tierResult = await toolByName(runtime.tools, "workflow_run").execute(
+        { description: "c1-tier", script: tierScript, runId: tierRun.runId },
+        { agent: "coordinator", sessionID: "ses_coord_860_wf" },
+      );
+      const tierText = resultText(tierResult);
+      expect(tierText).toContain("control characters");
+      if (!tierText.startsWith("ERROR:")) {
+        const tierParsed = JSON.parse(tierText) as Record<string, unknown>;
+        expect(tierParsed["status"]).toBe("failed");
+        const tierError = tierParsed["error"] as Record<string, unknown> | undefined;
+        expect(tierError?.["name"]).toBe("WorkflowError");
+        expect(String(tierError?.["message"])).toContain("control characters");
+      }
+      expect(
+        runtime.calls.filter((call) => call.api === "session" && call.method === "create"),
+      ).toEqual([]);
+
+      runtime.calls.length = 0;
+      const benignModel = { id: "modèle-λ", providerID: "pröv", variant: "fast" };
+      const benignScript = JSON.stringify({
+        steps: [
+          {
+            agent: {
+              prompt: "p",
+              schema: { type: "object" },
+              opts: { model: benignModel },
+            },
+          },
+        ],
+      });
+      const benignResult = await toolByName(runtime.tools, "workflow_run").execute(
+        { description: "benign-unicode", script: benignScript, runId: run.runId },
+        { agent: "coordinator", sessionID: "ses_coord_860_wf" },
+      );
+      const benignParsed = JSON.parse(resultText(benignResult)) as Record<string, unknown>;
+      expect(benignParsed["status"]).toBe("completed");
+      const createCall = runtime.calls.find(
+        (call) => call.api === "session" && call.method === "create",
+      );
+      expect(createCall).toBeDefined();
+      expect(createCall?.arg).toMatchObject({ model: benignModel });
+    } finally {
+      runtime.cleanup();
+    }
   });
 });
 
