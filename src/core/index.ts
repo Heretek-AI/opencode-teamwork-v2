@@ -1071,16 +1071,29 @@ const MAX_WORKFLOW_DEPTH_ACTIVE_BYTES = 256 * 1024;
 const MAX_WORKFLOW_DEPTH_KEY_BYTES = 1024;
 const MAX_WORKFLOW_DEPTH_VALUE = 1_000_000;
 
-function workflowDepthsFilePath(projectDir: string, options?: StoreOptions): string {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const key = projectKeyForProjectDir(projectDir);
-  return join(base, "opencode", "teamwork", key, "workflow-depths.json");
+interface WorkflowStoreFile {
+  base: string;
+  filePath: string;
 }
 
-function workflowDepthActiveFilePath(projectDir: string, options?: StoreOptions): string {
+/**
+ * Resolve the canonical store base and a per-project workflow artifact path
+ * once. `projectKeyForProjectDir` probes git, so callers must not recompute
+ * the path (or canonicalize the base) repeatedly inside one operation: a
+ * workflow session's depth/active writes would spawn git several times per
+ * created session.
+ */
+function workflowStoreFile(
+  projectDir: string,
+  fileName: string,
+  options?: StoreOptions,
+): WorkflowStoreFile {
   const base = canonicalIfExists(xdgDataHome(options));
   const key = projectKeyForProjectDir(projectDir);
-  return join(base, "opencode", "teamwork", key, WORKFLOW_DEPTH_ACTIVE_FILE);
+  return {
+    base,
+    filePath: join(base, "opencode", "teamwork", key, fileName),
+  };
 }
 
 function validateWorkflowDepthEntry(
@@ -1113,8 +1126,14 @@ export function loadWorkflowSessionDepths(
   projectDir: string,
   options?: StoreOptions,
 ): Record<string, number> {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthsFilePath(projectDir, options);
+  const { base, filePath } = workflowStoreFile(projectDir, "workflow-depths.json", options);
+  return loadWorkflowSessionDepthsAt(base, filePath);
+}
+
+function loadWorkflowSessionDepthsAt(
+  base: string,
+  filePath: string,
+): Record<string, number> {
   assertNoSymlinkComponents(base, filePath);
   let content: string;
   try {
@@ -1166,12 +1185,10 @@ function normalizeWorkflowDepthsForWrite(
   return out;
 }
 
-function loadWorkflowDepthActiveIDs(
-  projectDir: string,
-  options?: StoreOptions,
+function loadWorkflowDepthActiveIDsAt(
+  base: string,
+  filePath: string,
 ): Set<string> {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthActiveFilePath(projectDir, options);
   assertNoSymlinkComponents(base, filePath);
   let content: string;
   try {
@@ -1207,13 +1224,11 @@ function loadWorkflowDepthActiveIDs(
   return out;
 }
 
-function saveWorkflowDepthActiveIDs(
-  projectDir: string,
+function saveWorkflowDepthActiveIDsAt(
+  base: string,
+  filePath: string,
   active: ReadonlySet<string>,
-  options?: StoreOptions,
 ): void {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthActiveFilePath(projectDir, options);
   ensureDirectoryWithin(base, dirname(filePath));
   assertNoSymlinkComponents(base, filePath);
   if (active.size > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
@@ -1239,13 +1254,11 @@ function saveWorkflowDepthActiveIDs(
  * using the same acquire/release primitive as board locks. The marker
  * directory is ensured first (the lock file lives inside it).
  */
-function withWorkflowDepthActiveLock<T>(
-  projectDir: string,
-  options: StoreOptions | undefined,
+function withWorkflowDepthActiveLockAt<T>(
+  base: string,
+  filePath: string,
   operation: () => T,
 ): T {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthActiveFilePath(projectDir, options);
   ensureDirectoryWithin(base, dirname(filePath));
   assertNoSymlinkComponents(base, filePath);
   const lockPath = `${filePath}.lock`;
@@ -1264,13 +1277,13 @@ export function setWorkflowSessionDepthActive(
   active: boolean,
   options?: StoreOptions,
 ): void {
-  const filePath = workflowDepthActiveFilePath(projectDir, options);
+  const { base, filePath } = workflowStoreFile(projectDir, WORKFLOW_DEPTH_ACTIVE_FILE, options);
   const validated = validateWorkflowDepthEntry(sessionID, 0, filePath, "invalid_input");
-  withWorkflowDepthActiveLock(projectDir, options, () => {
-    const current = loadWorkflowDepthActiveIDs(projectDir, options);
+  withWorkflowDepthActiveLockAt(base, filePath, () => {
+    const current = loadWorkflowDepthActiveIDsAt(base, filePath);
     if (active) current.add(validated.sessionID);
     else current.delete(validated.sessionID);
-    saveWorkflowDepthActiveIDs(projectDir, current, options);
+    saveWorkflowDepthActiveIDsAt(base, filePath, current);
   });
 }
 
@@ -1280,8 +1293,7 @@ export function saveWorkflowSessionDepths(
   depths: ReadonlyMap<string, number> | Record<string, number>,
   options?: StoreOptions,
 ): void {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthsFilePath(projectDir, options);
+  const { base, filePath } = workflowStoreFile(projectDir, "workflow-depths.json", options);
   const normalized = normalizeWorkflowDepthsForWrite(depths, filePath);
   const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
   if (byteLength(serialized) > MAX_WORKFLOW_DEPTHS_BYTES) {
@@ -1454,7 +1466,8 @@ function workflowDepthProtectedSessionIDs(
   for (const id of extraProtected ?? []) {
     if (typeof id === "string" && id !== "") protectedIDs.add(id);
   }
-  for (const id of loadWorkflowDepthActiveIDs(projectDir, options)) protectedIDs.add(id);
+  const activeFile = workflowStoreFile(projectDir, WORKFLOW_DEPTH_ACTIVE_FILE, options);
+  for (const id of loadWorkflowDepthActiveIDsAt(activeFile.base, activeFile.filePath)) protectedIDs.add(id);
   for (const run of listing.runs) {
     for (const member of listMembers(run.runDir, options)) {
       if (member.state !== "killed" && member.sessionID !== null) {
@@ -1481,11 +1494,10 @@ export function saveWorkflowSessionDepth(
   options?: StoreOptions,
   protectedSessionIDs?: Iterable<string>,
 ): void {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const filePath = workflowDepthsFilePath(projectDir, options);
+  const { base, filePath } = workflowStoreFile(projectDir, "workflow-depths.json", options);
   const validated = validateWorkflowDepthEntry(sessionID, depth, filePath, "invalid_input");
   withWorkflowDepthsLockAt(base, filePath, () => {
-    const current = loadWorkflowSessionDepths(projectDir, options);
+    const current = loadWorkflowSessionDepthsAt(base, filePath);
     const isNew = !(validated.sessionID in current);
     if (isNew && Object.keys(current).length >= MAX_WORKFLOW_DEPTH_ENTRIES) {
       let protectedIDs: Set<string>; try {
@@ -10198,7 +10210,7 @@ function orphanTrashPreserveCheck(
  * Project-wide lock serializing workflow-depth map writes across plugin
  * processes (#720): a dedicated lock file beside workflow-depths.json using
  * the same acquire/release primitive as board locks. Mirrors
- * withWorkflowDepthActiveLock: directory + symlink containment are enforced
+ * withWorkflowDepthActiveLockAt: directory + symlink containment are enforced
  * from the canonical XDG base before the lock file is created.
  */
 function withWorkflowDepthsLockAt<T>(
