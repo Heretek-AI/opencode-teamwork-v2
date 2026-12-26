@@ -9038,6 +9038,7 @@ interface VerifierShellSegment {
   words: string[];
   redirects: VerifierShellRedirect[];
   substitutions: string[];
+  stdinScripts: string[];
 }
 
 interface VerifierShellWordToken {
@@ -9054,6 +9055,7 @@ interface VerifierShellRedirToken {
   fdDup: boolean;
   output: boolean;
   start: number;
+  hereString?: boolean;
 }
 
 interface VerifierShellSepToken {
@@ -9139,6 +9141,7 @@ const VERIFIER_SHELL_RESERVED_PREFIXES: ReadonlySet<string> = new Set([
   "}",
   "!",
   "coproc",
+  "builtin",
 ]);
 const VERIFIER_SUDO_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "-C",
@@ -9188,6 +9191,51 @@ const VERIFIER_FIND_EXEC_MARKERS: ReadonlySet<string> = new Set([
   "-execdir",
   "-ok",
   "-okdir",
+]);
+const VERIFIER_FIND_WRITE_MARKERS: ReadonlySet<string> = new Set([
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+const VERIFIER_FIND_VALUE_PREDICATES: ReadonlySet<string> = new Set([
+  "-name",
+  "-iname",
+  "-path",
+  "-ipath",
+  "-regex",
+  "-iregex",
+  "-lname",
+  "-ilname",
+  "-wholename",
+  "-iwholename",
+  "-newer",
+  "-anewer",
+  "-cnewer",
+  "-mtime",
+  "-atime",
+  "-ctime",
+  "-mmin",
+  "-amin",
+  "-cmin",
+  "-size",
+  "-type",
+  "-xtype",
+  "-user",
+  "-group",
+  "-perm",
+  "-uid",
+  "-gid",
+  "-links",
+  "-inum",
+  "-samefile",
+  "-fstype",
+  "-maxdepth",
+  "-mindepth",
+  "-printf",
+  "-regextype",
+  "-used",
+  "-context",
 ]);
 const VERIFIER_FORMATTER_COMMANDS: ReadonlySet<string> = new Set([
   "prettier",
@@ -9988,7 +10036,7 @@ function verifierTokenizeShell(command: string): VerifierShellToken[] {
       continue;
     }
     if (command.startsWith("<<<", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index, hereString: true });
       index += 3;
       continue;
     }
@@ -10077,17 +10125,25 @@ function verifierParseShell(command: string): VerifierShellSegment[] {
   const segments: VerifierShellSegment[] = [];
   let pendingWords: VerifierShellWordToken[] = [];
   let pendingSubstitutions: string[] = [];
+  let pendingStdinScripts: string[] = [];
   let redirects: VerifierShellRedirect[] = [];
   const flush = (): void => {
-    if (pendingWords.length > 0 || redirects.length > 0 || pendingSubstitutions.length > 0) {
+    if (
+      pendingWords.length > 0 ||
+      redirects.length > 0 ||
+      pendingSubstitutions.length > 0 ||
+      pendingStdinScripts.length > 0
+    ) {
       segments.push({
         words: pendingWords.map((word) => word.value),
         redirects,
         substitutions: pendingSubstitutions,
+        stdinScripts: pendingStdinScripts,
       });
     }
     pendingWords = [];
     pendingSubstitutions = [];
+    pendingStdinScripts = [];
     redirects = [];
   };
   let index = 0;
@@ -10119,6 +10175,7 @@ function verifierParseShell(command: string): VerifierShellSegment[] {
     if (next !== undefined && next.kind === "word") {
       target = next.value;
       for (const substitution of next.substitutions) pendingSubstitutions.push(substitution);
+      if (token.hereString) pendingStdinScripts.push(next.value);
       index += 2;
     } else {
       index += 1;
@@ -10146,12 +10203,23 @@ function verifierSedPerlShortFlag(command: string, arg: string): "in-place" | "s
     if (option === "e" || option === "E") {
       return index === arg.length - 1 ? "skip-next" : "done";
     }
+    if (option === "0") {
+      // Perl accepts an optional octal record-separator value directly
+      // after -0 (e.g. -0777i, -00i, -0i); keep scanning the bundle so a
+      // trailing in-place flag is not skipped (#828).
+      index += 1;
+      while (index < arg.length) {
+        const digit = arg.charAt(index);
+        if (digit < "0" || digit > "7") break;
+        index += 1;
+      }
+      continue;
+    }
     if (
       option === "I" ||
       option === "M" ||
       option === "m" ||
       option === "F" ||
-      option === "0" ||
       option === "C" ||
       option === "D" ||
       option === "K"
@@ -10491,6 +10559,55 @@ function verifierResolveNoHupWrapper(args: string[]): VerifierShellResolution {
   return verifierCommandResolution(args.slice(index));
 }
 
+function verifierTimeOutputMutation(args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") return null;
+    if (arg === "-o" || arg === "--output") {
+      const target = args[index + 1];
+      if (target !== undefined && !verifierAllowedShellTarget(target)) {
+        return "time output file write (-o/--output)";
+      }
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--output=")) {
+      const target = arg.slice("--output=".length);
+      if (!verifierAllowedShellTarget(target)) return "time output file write (-o/--output)";
+      index += 1;
+      continue;
+    }
+    if (arg === "-f" || arg === "--format") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--format=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+      const scan = verifierShortOptionValueScan(arg, "of");
+      if (scan?.option === "o") {
+        const target = scan.attached ? scan.value : args[index + 1];
+        if (target !== undefined && !verifierAllowedShellTarget(target)) {
+          return "time output file write (-o/--output)";
+        }
+        index += scan.attached ? 1 : 2;
+        continue;
+      }
+      if (scan?.option === "f" && !scan.attached) {
+        index += 2;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
 function verifierResolveTimeWrapper(args: string[]): VerifierShellResolution {
   let index = 0;
   while (index < args.length) {
@@ -10503,8 +10620,13 @@ function verifierResolveTimeWrapper(args: string[]): VerifierShellResolution {
       index += 2;
       continue;
     }
-    if (arg.startsWith("-") && arg.length > 1) {
+    if (arg.startsWith("--format=") || arg.startsWith("--output=")) {
       index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "of");
+      index += short === "next" ? 2 : 1;
       continue;
     }
     break;
@@ -10868,6 +10990,19 @@ function verifierFindExecMutation(args: string[], depth: number): string | null 
   let index = 0;
   while (index < args.length) {
     const marker = args[index] ?? "";
+    if (marker === "-delete") return "find -delete";
+    if (VERIFIER_FIND_WRITE_MARKERS.has(marker)) {
+      const target = args[index + 1];
+      if (target !== undefined && !verifierAllowedShellTarget(target)) {
+        return `find ${marker} writes a file`;
+      }
+      index += marker === "-fprintf" ? 3 : 2;
+      continue;
+    }
+    if (VERIFIER_FIND_VALUE_PREDICATES.has(marker)) {
+      index += 2;
+      continue;
+    }
     if (!VERIFIER_FIND_EXEC_MARKERS.has(marker)) {
       index += 1;
       continue;
@@ -10924,8 +11059,12 @@ function verifierShellScriptFromArgs(args: string[]): string | null {
       if (foundC) {
         let scriptIndex = index + 1;
         if (args[scriptIndex] === "--") scriptIndex += 1;
-        const script = args[scriptIndex];
-        return script === undefined ? null : script;
+        const scriptWords = args.slice(scriptIndex);
+        if (scriptWords.length === 0) return null;
+        // #828: resources arrays lose argv quoting; inspect every trailing
+        // word after an unquoted -c as part of the script instead of only
+        // the first token.
+        return scriptWords.join(" ");
       }
       index += takesNextArg ? 2 : 1;
       continue;
@@ -10935,13 +11074,58 @@ function verifierShellScriptFromArgs(args: string[]): string | null {
   return null;
 }
 
-function verifierContinueInspection(resolution: VerifierShellResolution, depth: number): string | null {
+function verifierShellReadsScriptFromStdin(args: string[]): boolean {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") return index + 1 >= args.length;
+    if (arg === "-o" || arg === "+o" || arg === "-O" || arg === "+O") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("+") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      if (arg === "--rcfile" || arg === "--init-file") index += 2;
+      else index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      let hasScriptFlag = false;
+      let takesNextArg = false;
+      for (let charIndex = 1; charIndex < arg.length; charIndex += 1) {
+        const option = arg.charAt(charIndex);
+        if (option === "c") {
+          hasScriptFlag = true;
+          break;
+        }
+        if (option === "o" || option === "O") {
+          takesNextArg = true;
+          break;
+        }
+      }
+      if (hasScriptFlag) return false;
+      index += takesNextArg ? 2 : 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function verifierContinueInspection(
+  resolution: VerifierShellResolution,
+  depth: number,
+  stdinScripts: string[] = [],
+): string | null {
   if (resolution.kind === "none") return null;
   if (depth >= VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   if (resolution.kind === "script") {
     return verifierAnalyzeShellScript(resolution.script, depth + 1);
   }
-  return verifierInspectCommand(resolution.words, depth + 1);
+  return verifierInspectCommand(resolution.words, depth + 1, stdinScripts);
 }
 
 function verifierStripCommandPrefix(words: string[]): number {
@@ -10970,7 +11154,11 @@ function verifierStripCommandPrefix(words: string[]): number {
   return index;
 }
 
-function verifierInspectCommand(words: string[], depth: number): string | null {
+function verifierInspectCommand(
+  words: string[],
+  depth: number,
+  stdinScripts: string[] = [],
+): string | null {
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   const index = verifierStripCommandPrefix(words);
   if (index >= words.length) return null;
@@ -10978,69 +11166,81 @@ function verifierInspectCommand(words: string[], depth: number): string | null {
   const command = verifierShellBasename(commandWord);
   const args = words.slice(index + 1);
 
-  if (command === "env") return verifierContinueInspection(verifierResolveEnvWrapper(args), depth);
+  if (command === "env") {
+    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts);
+  }
   if (command === "command") {
-    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts);
   }
   if (command === "exec") {
-    return verifierContinueInspection(verifierResolveExecWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts);
   }
   if (command === "nohup") {
-    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth, stdinScripts);
   }
   if (command === "time") {
-    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth);
+    const outputMutation = verifierTimeOutputMutation(args);
+    if (outputMutation !== null) return outputMutation;
+    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts);
   }
   if (command === "sudo" || command === "doas") {
-    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts);
   }
   if (command === "nice") {
-    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts);
   }
   if (command === "ionice") {
-    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts);
   }
   if (command === "timeout") {
-    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts);
   }
   if (command === "stdbuf") {
-    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts);
   }
   if (command === "setsid") {
-    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth, stdinScripts);
   }
   if (command === "watch") {
-    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts);
   }
   if (command === "busybox") {
-    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth, stdinScripts);
   }
   if (command === "xargs") {
-    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts);
   }
   if (command === "find") return verifierFindExecMutation(args, depth);
   if (command === "npx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts);
   }
   if (command === "bunx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts);
   }
   if (command === "bun") {
-    return verifierContinueInspection(verifierResolveBunWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts);
   }
   if (command === "npm") {
-    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts);
   }
   if (command === "pnpm") {
-    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth);
+    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts);
   }
   if (command === "yarn") {
-    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth);
+    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts);
   }
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
     const script = verifierShellScriptFromArgs(args);
-    if (script === null) return null;
-    return verifierContinueInspection({ kind: "script", script }, depth);
+    if (script !== null) {
+      return verifierContinueInspection({ kind: "script", script }, depth);
+    }
+    if (!verifierShellReadsScriptFromStdin(args)) return null;
+    for (const stdinScript of stdinScripts) {
+      if (stdinScript.trim() === "") continue;
+      const label = verifierContinueInspection({ kind: "script", script: stdinScript }, depth);
+      if (label !== null) return label;
+    }
+    return null;
   }
   if (command === "eval") {
     const script = args.join(" ");
@@ -11064,7 +11264,7 @@ function verifierAnalyzeShellSegment(segment: VerifierShellSegment, depth: numbe
     const label = verifierContinueInspection({ kind: "script", script: substitution }, depth);
     if (label !== null) return label;
   }
-  return verifierInspectCommand(segment.words, depth);
+  return verifierInspectCommand(segment.words, depth, segment.stdinScripts);
 }
 
 function verifierAnalyzeShellScript(script: string, depth: number): string | null {
@@ -11113,7 +11313,12 @@ function verifierShellMutation(event: unknown): string | null {
   const parts: string[] = [];
   try {
     if (Array.isArray(resources)) {
-      for (const r of resources) if (typeof r === "string") parts.push(r);
+      for (const r of resources) {
+        // #820: a non-string element means the shell command cannot be
+        // fully inspected (matching the scalar non-string fail-closed path).
+        if (typeof r !== "string") return "unreadable shell resources";
+        parts.push(r);
+      }
     } else if (typeof resources === "string") {
       parts.push(resources);
     } else if (resources !== undefined) {
@@ -11160,17 +11365,58 @@ function hookSpawnDepthDenial(hostCtx: unknown, sessionID: string | null, suffix
     loudSignal(hostCtx, "warn", `[teamwork] WARN: ${reason}`);
     return reason;
   }
-  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth);
+  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth, inheritedWorkflowDepth());
   if (depth >= budget) {
     return `subagent spawn denied: session ${boundedEcho(sessionID ?? "<unknown>")} at workflow depth ${depth} reached host subagent_depth budget (${budget}) ${suffix}`;
   }
   return null;
 }
 
+/**
+ * #821: `safeGet` deliberately converts throwing host getters to undefined so
+ * handlers never throw into the host (#150/#163), but that made unreadable
+ * security-relevant event fields indistinguishable from absent properties on
+ * permission decisions. Strictly probe the decision fields inside the handler
+ * try so a throwing getter reaches the #664 fail-closed catch (loud WARN +
+ * deny) instead of silently allowing; absent properties still read undefined.
+ */
+function assertHookEventFieldsReadable(event: Record<string, unknown>): void {
+  const read = (source: Record<string, unknown>, keys: readonly string[]): void => {
+    for (const key of keys) void source[key];
+  };
+  const probeAgentRecord = (value: unknown): void => {
+    if (isRecord(value)) read(value, ["name", "id", "agent"]);
+  };
+  const probeToolRecord = (value: unknown): void => {
+    if (isRecord(value)) read(value, ["name", "id"]);
+  };
+  read(event, ["agent", "agentName", "action", "tool", "name", "sessionID", "session", "info"]);
+  probeAgentRecord(event["agent"]);
+  probeAgentRecord(event["agentName"]);
+  probeToolRecord(event["tool"]);
+  const info = event["info"];
+  if (isRecord(info)) {
+    read(info, ["agent", "name", "tool", "id", "sessionID", "session"]);
+    probeAgentRecord(info["agent"]);
+    probeToolRecord(info["tool"]);
+  }
+  const session = event["session"];
+  if (isRecord(session)) read(session, ["id", "sessionID"]);
+  const infoSession = isRecord(info) ? info["session"] : undefined;
+  if (isRecord(infoSession)) read(infoSession, ["id", "sessionID"]);
+}
+
 function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
+    let eventFieldsUnreadable = false;
     try {
-      if (!isRecord(event)) return;
+      try {
+        if (!isRecord(event)) return;
+        assertHookEventFieldsReadable(event);
+      } catch (error) {
+        eventFieldsUnreadable = true;
+        throw error;
+      }
       const agent = agentOf(event);
       const display = boundedEcho(agent === "" ? (agentNameCandidates(event)[0] ?? "<unknown>") : agent);
       const action = asString(safeGet(event, "action"));
@@ -11228,7 +11474,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
       // any spawn evaluation, were being decided for denial — markDenied.
       // Genuinely allowed evaluations keep their allow, but the failure is
       // always loud, never notes-only.
-      let denyCandidate = false;
+      let denyCandidate = eventFieldsUnreadable;
       try {
         const tokens = agentTokensForDeny(event);
         const shellHint =
@@ -11237,11 +11483,12 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
           tokens.length === 0 ||
           tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
         denyCandidate =
+          denyCandidate ||
           (shellHint && gatedShellAgent) ||
           isSpawnTool(asString(safeGet(event, "action"))) ||
           isSpawnTool(toolNameOf(event));
       } catch {
-        denyCandidate = false;
+        denyCandidate = eventFieldsUnreadable;
       }
       if (denyCandidate) {
         markDenied(
@@ -11269,8 +11516,15 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
 
 function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandler {
   return (event) => {
+    let eventFieldsUnreadable = false;
     try {
-      if (!isRecord(event)) return;
+      try {
+        if (!isRecord(event)) return;
+        assertHookEventFieldsReadable(event);
+      } catch (error) {
+        eventFieldsUnreadable = true;
+        throw error;
+      }
       const toolName = toolNameOf(event);
       const agent = agentOf(event);
       const display = boundedEcho(agent === "" ? "<unknown>" : agent);
@@ -11335,17 +11589,18 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
       // with the safe helpers and deny evaluations this handler was
       // deciding for denial (narrator board ops, view/plan write gates,
       // spawn); other evaluations keep their allow, always loudly.
-      let denyCandidate = false;
+      let denyCandidate = eventFieldsUnreadable;
       try {
         const candidateTool = toolNameOf(event);
         const candidateAgent = agentOf(event);
         denyCandidate =
+          denyCandidate ||
           ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) && eventIsNarrator(event)) ||
           (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
           (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
           isSpawnTool(candidateTool);
       } catch {
-        denyCandidate = false;
+        denyCandidate = eventFieldsUnreadable;
       }
       if (denyCandidate) {
         markDenied(
@@ -11384,8 +11639,18 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
  * Every host property read goes through `safeGet`, and each attempt is
  * isolated: a throwing/missing registrar only records a note and never
  * breaks `setup` (never-throw invariant, #149/#150/#163/#199).
+ * #819: resolved `{dispose}` registrations are retained and invoked once on
+ * cleanup (or immediately if they settle after cleanup), and late async
+ * settlement never logs success, mutates notes, or advances fallbacks.
  */
-function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandler> {
+function registerHooks(
+  ctx: unknown,
+  notes: string[],
+  lifecycle: {
+    cleanupCalled: () => boolean;
+    retainDispose: (label: string, dispose: () => unknown) => void;
+  },
+): Record<string, HookHandler> {
   const permissionEvaluate = permissionEvaluateHandler(notes, ctx);
   const toolExecuteBefore = toolExecuteBeforeHandler(notes, ctx);
   const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => unknown }> = [];
@@ -11487,7 +11752,14 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   // never recorded as registered.
   let permissionRegistered = false;
   let toolRegistered = false;
-  let executedAttempts = 0;
+  const retainResolvedRegistration = (label: string, registration: unknown): void => {
+    const dispose = safeGet(registration, "dispose");
+    if (typeof dispose === "function") {
+      lifecycle.retainDispose(`hook registration (${label})`, () =>
+        (dispose as () => unknown).call(registration),
+      );
+    }
+  };
   const runKindAttempts = (
     kindAttempts: typeof attempts,
     markRegistered: () => void,
@@ -11495,33 +11767,41 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
   ): void => {
     let index = 0;
     function step(): void {
+      if (lifecycle.cleanupCalled()) return;
       while (index < kindAttempts.length) {
         if (isRegistered()) return;
+        if (lifecycle.cleanupCalled()) return;
         const attempt = kindAttempts[index];
         if (attempt === undefined) return;
         index += 1;
-        executedAttempts += 1;
         let result: unknown;
         try {
           result = attempt.run();
         } catch (error) {
+          if (lifecycle.cleanupCalled()) return;
           recordRegistrationFailure(attempt.label, error);
           continue;
         }
         if (typeof safeGet(result, "then") === "function") {
           Promise.resolve(result).then(
-            () => {
-              if (isRegistered()) return;
+            (registration: unknown) => {
+              // #819: late settlement after cleanup must not signal
+              // success or mutate notes; still dispose the stale handle.
+              retainResolvedRegistration(attempt.label, registration);
+              if (lifecycle.cleanupCalled() || isRegistered()) return;
               markRegistered();
               recordRegistrationSuccess(attempt.label);
             },
             (error: unknown) => {
+              if (lifecycle.cleanupCalled()) return;
               recordRegistrationFailure(attempt.label, error);
               step();
             },
           );
           return;
         }
+        retainResolvedRegistration(attempt.label, result);
+        if (lifecycle.cleanupCalled()) return;
         markRegistered();
         recordRegistrationSuccess(attempt.label);
         return;
@@ -11529,27 +11809,49 @@ function registerHooks(ctx: unknown, notes: string[]): Record<string, HookHandle
     }
     step();
   };
+  const permissionAttempts = attempts.filter((attempt) => attempt.kind === "permission");
+  const toolAttempts = attempts.filter((attempt) => attempt.kind === "tool");
   runKindAttempts(
-    attempts.filter((attempt) => attempt.kind === "permission"),
+    permissionAttempts,
     () => {
       permissionRegistered = true;
     },
     () => permissionRegistered,
   );
   runKindAttempts(
-    attempts.filter((attempt) => attempt.kind === "tool"),
+    toolAttempts,
     () => {
       toolRegistered = true;
     },
     () => toolRegistered,
   );
-  if (executedAttempts === 0) {
+  if (permissionAttempts.length === 0 && toolAttempts.length === 0) {
     notes.push("hook registration degraded: no hook registrar available");
     loudSignal(
       ctx,
       "warn",
       "[teamwork] WARN: hook registration degraded: no hook registrar available on host context (permission/tool hooks not registered)",
     );
+  } else {
+    // #822: each hook kind is a separate live-enforcement surface; partial
+    // registrar absence (only permission.hook or only tool.hook) must warn
+    // loudly per missing kind instead of degrading silently.
+    if (permissionAttempts.length === 0) {
+      notes.push("hook registration degraded: no permission hook registrar available");
+      loudSignal(
+        ctx,
+        "warn",
+        "[teamwork] WARN: hook registration degraded: no permission hook registrar available on host context (permission.evaluate not registered)",
+      );
+    }
+    if (toolAttempts.length === 0) {
+      notes.push("hook registration degraded: no tool hook registrar available");
+      loudSignal(
+        ctx,
+        "warn",
+        "[teamwork] WARN: hook registration degraded: no tool hook registrar available on host context (tool.execute.before not registered)",
+      );
+    }
   }
 
   // Test seam only (#289): v2.6.6 never reads this record. SHORT
@@ -11971,8 +12273,7 @@ const plugin = {
     let neverFiredNoted = false;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
     let cleanupCalled = false;
-    let retainedRegistrationDispose: (() => unknown) | undefined;
-    let registrationDisposeInvoked = false;
+    const retainedRegistrationDisposes: Array<() => void> = [];
     const clearWatchdog = (): void => {
       if (watchdogTimer !== undefined) {
         clearTimeout(watchdogTimer);
@@ -12001,15 +12302,12 @@ const plugin = {
         loudSignal(hostCtx, "info", `[teamwork] registered ${count} tools`);
       }
     };
-    const reportRegistrationDisposeFailure = (error: unknown): void => {
-      const message = `tool registration dispose failed: ${errorMessage(error)}`;
+    const reportRegistrationDisposeFailure = (label: string, error: unknown): void => {
+      const message = `${label} dispose failed: ${errorMessage(error)}`;
       notes.push(message);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: ${message}`);
     };
-    const invokeRegistrationDisposeOnce = (): void => {
-      if (registrationDisposeInvoked || retainedRegistrationDispose === undefined) return;
-      registrationDisposeInvoked = true;
-      const dispose = retainedRegistrationDispose;
+    const invokeRegistrationDispose = (label: string, dispose: () => unknown): void => {
       try {
         const result = dispose();
         if (
@@ -12018,12 +12316,28 @@ const plugin = {
           typeof safeGet(result, "then") === "function"
         ) {
           void Promise.resolve(result).catch((error: unknown) => {
-            reportRegistrationDisposeFailure(error);
+            reportRegistrationDisposeFailure(label, error);
           });
         }
       } catch (error) {
-        reportRegistrationDisposeFailure(error);
+        reportRegistrationDisposeFailure(label, error);
       }
+    };
+    const retainRegistrationDispose = (label: string, dispose: () => unknown): void => {
+      let invoked = false;
+      const disposeOnce = (): void => {
+        if (invoked) return;
+        invoked = true;
+        invokeRegistrationDispose(label, dispose);
+      };
+      if (cleanupCalled) {
+        disposeOnce();
+        return;
+      }
+      retainedRegistrationDisposes.push(disposeOnce);
+    };
+    const invokeRetainedRegistrationDisposes = (): void => {
+      for (const dispose of retainedRegistrationDisposes.splice(0)) dispose();
     };
     try {
       const toolObj = safeGet(hostCtx, "tool");
@@ -12143,9 +12457,10 @@ const plugin = {
               (registration: unknown) => {
                 const dispose = safeGet(registration, "dispose");
                 if (typeof dispose === "function") {
-                  retainedRegistrationDispose = () => (dispose as () => unknown).call(registration);
+                  retainRegistrationDispose("tool registration", () =>
+                    (dispose as () => unknown).call(registration),
+                  );
                 }
-                if (cleanupCalled) invokeRegistrationDisposeOnce();
               },
               (error: unknown) => {
                 transformRejected = true;
@@ -12179,7 +12494,10 @@ const plugin = {
     // Hooks section (isolated per attempt inside registerHooks).
     let hooks: Record<string, HookHandler> = {};
     try {
-      hooks = registerHooks(hostCtx, notes);
+      hooks = registerHooks(hostCtx, notes, {
+        cleanupCalled: () => cleanupCalled,
+        retainDispose: retainRegistrationDispose,
+      });
     } catch (error) {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
@@ -12212,7 +12530,7 @@ const plugin = {
             );
           }
         }
-        invokeRegistrationDisposeOnce();
+        invokeRetainedRegistrationDisposes();
         const cancelledOnUnload = cancelWorkflowsForUnload();
         // #818: release this setup's execute closures on unload; other setups
         // in the same process keep their own isolated registries.
