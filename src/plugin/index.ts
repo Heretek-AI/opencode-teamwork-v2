@@ -454,13 +454,7 @@ function requireInputObject(input: unknown): Record<string, unknown> {
   if (!isRecord(input)) throw new InputError("input must be an object");
   // #699: tool inputs are plain JSON-shaped records only; records with a
   // custom prototype can expose inherited fields past additionalProperties.
-  let proto: unknown;
-  try {
-    proto = Object.getPrototypeOf(input);
-  } catch {
-    throw new InputError("input must be a plain object");
-  }
-  if (proto !== Object.prototype && proto !== null) {
+  if (!isPlainObjectPrototype(input)) {
     throw new InputError("input must be a plain object");
   }
   return input;
@@ -473,7 +467,7 @@ function assertAllowedKeys(input: Record<string, unknown>, allowed: readonly str
 }
 
 function requireRunId(input: Record<string, unknown>): string {
-  const runId = input["runId"];
+  const runId = Object.hasOwn(input, "runId") ? input["runId"] : undefined;
   if (!isValidRunId(runId)) throw new InputError(`invalid runId: ${boundedEcho(runId)}`);
   return runId;
 }
@@ -1138,7 +1132,7 @@ function applyFirstTouchBinding(
 
 /** `board_wait` timeout: absent = the 25s default; otherwise an integer in [0, 55000]. */
 function optionalTimeoutMs(input: Record<string, unknown>): number {
-  const value = input["timeoutMs"];
+  const value = Object.hasOwn(input, "timeoutMs") ? input["timeoutMs"] : undefined;
   if (value === undefined) return BOARD_WAIT_DEFAULT_TIMEOUT_MS;
   if (
     typeof value !== "number" ||
@@ -1417,7 +1411,7 @@ interface QuotaGateInput {
  */
 function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
   const out: QuotaGateInput = {};
-  const remaining = record["quotaRemaining"];
+  const remaining = Object.hasOwn(record, "quotaRemaining") ? record["quotaRemaining"] : undefined;
   if (remaining !== undefined) {
     if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
       throw new InputError(`quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
@@ -1431,7 +1425,7 @@ function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
     out.quotaRemaining = remaining;
   }
   for (const key of ["useCredits", "creditsAvailable"] as const) {
-    const value = record[key];
+    const value = Object.hasOwn(record, key) ? record[key] : undefined;
     if (value !== undefined) {
       if (typeof value !== "boolean") throw new InputError(`${key} must be a boolean: ${boundedEcho(value)}`);
       out[key] = value;
@@ -1442,13 +1436,13 @@ function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
 
 /** Apply the caller-supplied quota gate via core `assertModelAvailable` (#337). */
 function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
-  if (gate.quotaRemaining === undefined) return;
+  const quotaRemaining = Object.hasOwn(gate, "quotaRemaining") ? gate.quotaRemaining : undefined;
+  // Own-property reads: polluted Object.prototype must not leak into the gate.
+  if (quotaRemaining === undefined) return;
+  const useCredits = Object.hasOwn(gate, "useCredits") && gate.useCredits === true;
+  const creditsAvailable = Object.hasOwn(gate, "creditsAvailable") && gate.creditsAvailable === true;
   try {
-    assertModelAvailable({
-      quotaRemaining: gate.quotaRemaining,
-      ...(gate.useCredits !== undefined ? { useCredits: gate.useCredits } : {}),
-      ...(gate.creditsAvailable !== undefined ? { creditsAvailable: gate.creditsAvailable } : {}),
-    });
+    assertModelAvailable({ quotaRemaining, useCredits, creditsAvailable });
   } catch (error) {
     throw new InputError(`${toolName} refused: ${detailText(error)} (host quota surface unavailable — remaining allowance is caller-supplied only, #337)`);
   }
@@ -1456,7 +1450,7 @@ function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
 
 /** `effort` input: absent = undefined; otherwise a trimmed non-empty string (`swarm_add`/`swarm_model`, #235). */
 function optionalEffort(input: Record<string, unknown>): string | undefined {
-  if (input["effort"] === undefined) return undefined;
+  if (!Object.hasOwn(input, "effort") || input["effort"] === undefined) return undefined;
   const effort = requireNonEmptyString(input, "effort").trim();
   // #412: effort becomes a model variant — control chars (incl. CR/LF)
   // would forge swarm_status lines and leak into host session calls.
@@ -2080,20 +2074,23 @@ function assertSpawnAllowed(
 /** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
 function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
+  // #842: nested typed objects enforce the same plain-prototype boundary as
+  // top-level tool inputs (#699).
+  if (!isPlainObjectPrototype(value)) throw new InputError(`${field} must be a plain object`);
   assertAllowedKeys(value, ["id", "providerID", "variant"]);
   // #412: id/providerID/variant render into single-line swarm_status
   // output and flow to host session.create — CR/LF/control chars refused.
-  // #621: mirror core requireRegistryString's UTF-8 byte cap (#410) so an
-  // oversized ref is rejected before host session.switchModel/create runs.
+  // #621/#839: mirror core requireRegistryString's persisted JSON string
+  // byte cap (#410/#752) so an oversized escaped ref fails before host calls.
   const cleanField = (name: string): string => {
     const text = requireNonEmptyString(value, name);
     if (hasControlChars(text)) {
       throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
     }
-    const bytes = new TextEncoder().encode(text).length;
+    const bytes = persistedJsonStringBytes(text);
     if (bytes > MAX_REGISTRY_STRING_BYTES) {
       throw new InputError(
-        `${field}.${name} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`,
+        `${field}.${name} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`,
       );
     }
     return text;
@@ -2101,12 +2098,12 @@ function validateModelRef(value: unknown, field = "model"): MemberModelRef {
   const id = cleanField("id");
   const providerID = cleanField("providerID");
   const out: MemberModelRef = { id, providerID };
-  if (value["variant"] !== undefined) out.variant = cleanField("variant");
+  if (Object.hasOwn(value, "variant") && value["variant"] !== undefined) out.variant = cleanField("variant");
   return out;
 }
 
 function optionalModelRef(input: Record<string, unknown>): MemberModelRef | undefined {
-  if (input["model"] === undefined) return undefined;
+  if (!Object.hasOwn(input, "model") || input["model"] === undefined) return undefined;
   return validateModelRef(input["model"]);
 }
 
@@ -2117,8 +2114,11 @@ function parseWorkspaceMode(value: unknown): WorkspaceMode {
   if (typeof value === "string") {
     rawMode = value;
   } else if (isRecord(value)) {
+    // #842: a custom prototype could expose an inherited mode past
+    // assertAllowedKeys (own-key check); read `mode` own-key only.
+    if (!isPlainObjectPrototype(value)) throw new InputError("workspace must be a plain object");
     assertAllowedKeys(value, ["mode"]);
-    rawMode = safeGet(value, "mode");
+    rawMode = Object.hasOwn(value, "mode") ? value["mode"] : undefined;
   } else {
     // null/number/boolean/array are input errors, never a silent default.
     throw new InputError(`workspace must be a mode string or a {mode} object: ${boundedEcho(value)}`);
@@ -2129,7 +2129,7 @@ function parseWorkspaceMode(value: unknown): WorkspaceMode {
 }
 
 function optionalChannels(input: Record<string, unknown>): string[] | undefined {
-  const value = input["channels"];
+  const value = Object.hasOwn(input, "channels") ? input["channels"] : undefined;
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new InputError("channels must be an array of channel names");
   const out: string[] = [];
@@ -2222,7 +2222,7 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   let count = 1;
   let seen = false;
   let slices: string[] | null = null;
-  const rawTasks = input["tasks"];
+  const rawTasks = Object.hasOwn(input, "tasks") ? input["tasks"] : undefined;
   if (rawTasks !== undefined) {
     if (Array.isArray(rawTasks)) {
       if (rawTasks.length < 1 || rawTasks.length > 16) {
@@ -2248,7 +2248,7 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
       seen = true;
     }
   }
-  const rawN = input["n"];
+  const rawN = Object.hasOwn(input, "n") ? input["n"] : undefined;
   if (rawN !== undefined) {
     if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
       throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
@@ -3195,6 +3195,9 @@ const JSON_SCHEMA_TYPE_NAMES: ReadonlySet<string> = new Set([
   "string",
 ]);
 
+/** #425/#615/#700/#841: unsupported assertion keywords fail loudly at every walked subschema node. */
+const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties"];
+
 /**
  * #700: static keyword-shape validation independent of the reply value.
  * Malformed keyword values (`required: "n"`, `type: 5`, `allOf: []`,
@@ -3220,6 +3223,10 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
   function walk(node: Record<string, unknown>, at: string): void {
     if (seen.has(node)) return;
     seen.add(node);
+    // #841: unsupported assertion keywords fail loudly in every walked subschema.
+    for (const keyword of UNSUPPORTED_JSON_SCHEMA_KEYWORDS) {
+      if (Object.hasOwn(node, keyword)) failAt(at, `unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
+    }
     if (Object.hasOwn(node, "type")) {
       const rawType = node["type"];
       if (typeof rawType === "string") {
@@ -3425,18 +3432,9 @@ function validateJsonSchema(
     if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
     return typeof candidate;
   };
-  // #425: assertion keywords this subset does not implement fail the gate
-  // loudly — silently ignoring them let replies pass schemas they violate.
-  for (const keyword of [
-    "$ref",
-    "dependencies",
-    "dependentRequired",
-    "dependentSchemas",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-  ]) {
-    if (Object.hasOwn(schema, keyword)) failAt(`unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
-  }
+  // #425/#841: unsupported assertion keywords are rejected for every node by
+  // the root validateJsonSchemaShape walk above (exercised or not), so the
+  // runtime evaluator does not duplicate the check here.
   const expectedType = schema["type"];
   if (typeof expectedType === "string" || Array.isArray(expectedType)) {
     const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
@@ -6622,7 +6620,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
-        const mentionsOnlyInput = record["mentionsOnly"];
+        const mentionsOnlyInput = Object.hasOwn(record, "mentionsOnly") ? record["mentionsOnly"] : undefined;
         if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
           throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
         }
@@ -6982,14 +6980,15 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         const modelRef = optionalModelRef(record);
         const effort = optionalEffort(record);
-        const workspaceProvided = record["workspace"] !== undefined;
-        const workspaceMode = parseWorkspaceMode(record["workspace"]);
+        const workspaceRaw = Object.hasOwn(record, "workspace") ? record["workspace"] : undefined;
+        const workspaceProvided = workspaceRaw !== undefined;
+        const workspaceMode = parseWorkspaceMode(workspaceRaw);
         const channels = optionalChannels(record);
         // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
         // mirror), validated before any member is created.
         let quotaRemaining: number | undefined;
-        if (record["quotaRemaining"] !== undefined) {
-          const quotaRaw = record["quotaRemaining"];
+        const quotaRaw = Object.hasOwn(record, "quotaRemaining") ? record["quotaRemaining"] : undefined;
+        if (quotaRaw !== undefined) {
           if (typeof quotaRaw !== "number" || !Number.isFinite(quotaRaw) || quotaRaw < 0) {
             throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(quotaRaw)}`);
           }
@@ -7026,8 +7025,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // the source context tail is fetched first, so an unresolvable
         // source fails with zero side effects.
         let forkPrefix = "";
-        if (record["fork"] !== undefined) {
-          forkPrefix = await resolveForkPrefix(record["fork"], runDir, callCtx, ctx);
+        const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
+        if (forkRaw !== undefined) {
+          forkPrefix = await resolveForkPrefix(forkRaw, runDir, callCtx, ctx);
         }
         // Preflight the session functions before any member is created:
         // absence fails clean, while a mid-sequence create *failure*
@@ -7533,7 +7533,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
         requireValidMemberName(name, "name");
-        const force = record["force"];
+        const force = Object.hasOwn(record, "force") ? record["force"] : undefined;
         if (force !== undefined && typeof force !== "boolean") {
           throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
         }
@@ -7887,7 +7887,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const effort = optionalEffort(record);
-        const explicitRef = record["model"] === undefined ? undefined : validateModelRef(record["model"]);
+        const explicitModelRaw = Object.hasOwn(record, "model") ? record["model"] : undefined;
+        const explicitRef = explicitModelRaw === undefined ? undefined : validateModelRef(explicitModelRaw);
         if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
         // #337 quota gate (caller-supplied only) before any switch/read.
         assertQuotaGate(optionalQuotaGate(record), "swarm_model");
@@ -8217,26 +8218,28 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // silently succeed when the host schema is bypassed (direct
         // execute / workflow call_tool dispatch). Required-ness per op
         // stays in the branches below.
-        if (record["name"] !== undefined) {
-          const presentName = optionalString(record, "name") as string;
-          if (!CHANNEL_PATTERN.test(presentName)) {
+        if (Object.hasOwn(record, "name")) {
+          const presentName = optionalString(record, "name");
+          if (presentName !== undefined && !CHANNEL_PATTERN.test(presentName)) {
             throw new InputError(`name is not a valid channel name: ${boundedEcho(presentName)}`);
           }
         }
-        if (record["topic"] !== undefined) {
-          const presentTopic = optionalString(record, "topic") as string;
-          // #696: enforce the declared topic byte cap for EVERY op when the
-          // field is present, matching createChannel's UTF-8 byte rule.
-          const topicBytes = persistedJsonStringBytes(presentTopic);
-          if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
-            throw new InputError(
-              `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
-            );
+        if (Object.hasOwn(record, "topic")) {
+          const presentTopic = optionalString(record, "topic");
+          if (presentTopic !== undefined) {
+            // #696: enforce the declared topic byte cap for EVERY op when the
+            // field is present, matching createChannel's UTF-8 byte rule.
+            const topicBytes = persistedJsonStringBytes(presentTopic);
+            if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+              throw new InputError(
+                `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
+              );
+            }
           }
         }
-        if (record["member"] !== undefined) {
-          const presentMember = optionalString(record, "member") as string;
-          requireValidMemberName(presentMember, "member");
+        if (Object.hasOwn(record, "member")) {
+          const presentMember = optionalString(record, "member");
+          if (presentMember !== undefined) requireValidMemberName(presentMember, "member");
         }
         const runDir = runDirFor(ctx, runId);
         const coordinatorClaim = isCoordinatorAgent(callCtx);
@@ -8675,19 +8678,20 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // is refused loudly — checking only `=== true` silently executed
         // stale callers that believed they had toggled code mode. Boolean
         // true keeps the designed loud rejection; false/omitted proceed.
-        if (recordIn["allowCode"] !== undefined && typeof recordIn["allowCode"] !== "boolean") {
+        const allowCodeRaw = Object.hasOwn(recordIn, "allowCode") ? recordIn["allowCode"] : undefined;
+        if (allowCodeRaw !== undefined && typeof allowCodeRaw !== "boolean") {
           throw new InputError(
-            `workflow_run allowCode must be a boolean when present: ${boundedEcho(recordIn["allowCode"])} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
+            `workflow_run allowCode must be a boolean when present: ${boundedEcho(allowCodeRaw)} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
           );
         }
-        if (recordIn["allowCode"] === true) {
+        if (allowCodeRaw === true) {
           throw new InputError(
             "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
           );
         }
         const allowCode = false;
-        const hasScript = recordIn["script"] !== undefined;
-        const hasScriptPath = recordIn["scriptPath"] !== undefined;
+        const hasScript = Object.hasOwn(recordIn, "script") && recordIn["script"] !== undefined;
+        const hasScriptPath = Object.hasOwn(recordIn, "scriptPath") && recordIn["scriptPath"] !== undefined;
         if (hasScript && hasScriptPath) {
           throw new InputError("workflow_run: script and scriptPath are mutually exclusive (provide exactly one)");
         }
@@ -8695,14 +8699,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError("workflow_run requires exactly one of script or scriptPath");
         }
         let waitMs = 0;
-        if (recordIn["waitMsBeforeAsync"] !== undefined) {
-          const value = recordIn["waitMsBeforeAsync"];
-          if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_WORKFLOW_WAIT_MS) {
+        const waitMsRaw = Object.hasOwn(recordIn, "waitMsBeforeAsync")
+          ? recordIn["waitMsBeforeAsync"]
+          : undefined;
+        if (waitMsRaw !== undefined) {
+          if (typeof waitMsRaw !== "number" || !Number.isInteger(waitMsRaw) || waitMsRaw < 0 || waitMsRaw > MAX_WORKFLOW_WAIT_MS) {
             throw new InputError(
-              `waitMsBeforeAsync must be an integer between 0 and ${MAX_WORKFLOW_WAIT_MS}: ${boundedEcho(value)}`,
+              `waitMsBeforeAsync must be an integer between 0 and ${MAX_WORKFLOW_WAIT_MS}: ${boundedEcho(waitMsRaw)}`,
             );
           }
-          waitMs = value;
+          waitMs = waitMsRaw;
         }
         const cwdOpt = optionalString(recordIn, "cwd");
         if (cwdOpt !== undefined) {
@@ -8718,7 +8724,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         let runId: string | undefined;
         let runDir: string | undefined;
-        if (recordIn["runId"] !== undefined) {
+        if (Object.hasOwn(recordIn, "runId") && recordIn["runId"] !== undefined) {
           runId = requireRunId(recordIn);
           // Fail fast on an unresolvable run (tier/workspace ops need it).
           runDir = runDirFor(ctx, runId);
@@ -8904,7 +8910,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const recordIn = requireInputObject(input);
         assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
         const workflowId = requireNonEmptyString(recordIn, "workflowId");
-        const cancel = recordIn["cancel"];
+        const cancel = Object.hasOwn(recordIn, "cancel") ? recordIn["cancel"] : undefined;
         if (cancel !== undefined && typeof cancel !== "boolean") {
           throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
         }
@@ -9004,6 +9010,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         return jsonResult(workflowStatusPayload(record));
       }),
   });
+}
+
+/** #699/#842: plain JSON-shaped records only (Object.prototype or null prototype). */
+function isPlainObjectPrototype(value: object): boolean {
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
 }
 
 /**
