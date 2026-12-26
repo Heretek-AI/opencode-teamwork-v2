@@ -710,7 +710,7 @@ describe("2026-12-25 P3 docs-gt guards (#688/#738/#759/#760/#761/#762/#777/#778)
     ).toEqual([]);
   });
 
-  test("#777 package.json description and SECURITY.md version labels match v1.1.0 reality", () => {
+  test("#777 package.json description and SECURITY.md version labels match v1.2.0 reality", () => {
     const problems: string[] = [];
     let pkg: { version?: unknown; description?: unknown } = {};
     try {
@@ -730,9 +730,9 @@ describe("2026-12-25 P3 docs-gt guards (#688/#738/#759/#760/#761/#762/#777/#778)
       problems.push(`package.json is not valid JSON: ${message}`);
     }
     const version = typeof pkg.version === "string" ? pkg.version : "";
-    if (version !== "1.1.0") {
+    if (version !== "1.2.0") {
       problems.push(
-        `package.json version is ${version || "(missing)"}, expected 1.1.0`,
+        `package.json version is ${version || "(missing)"}, expected 1.2.0`,
       );
     }
     const description =
@@ -783,7 +783,7 @@ describe("2026-12-25 P3 docs-gt guards (#688/#738/#759/#760/#761/#762/#777/#778)
     }
     expect(
       problems,
-      "package.json description and SECURITY.md must match v1.1.0 reality with no M2-scaffold/0.1.0 labels",
+      "package.json description and SECURITY.md must match v1.2.0 reality with no M2-scaffold/0.1.0 labels",
     ).toEqual([]);
   });
 

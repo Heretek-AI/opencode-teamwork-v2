@@ -2,7 +2,7 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-26 — Audit remediation cycles 2026-12-25 + 2026-12-26
 
 - **Audit remediation cycle 2026-12-26 (#802 → #887)**: all 69 Wave-2
   verified findings for the teams that ran (Teams 01–06; Wave-1 batches 3–5
@@ -17,7 +17,10 @@ All notable changes documented here (Keep a Changelog, Semver).
   hardening, CLI injected-env isolation/member validation/narrator post
   refusal/land/help/prerelease fixes, trace redaction/meta/effort/symlink lock
   fixes, and GT §3/§4.1/§4.2/§8/§9/§11 OpenCode v2.6.7 + agy 1.6.4 doc sync.
-  See `docs/NOTES.md` cycle/seam entries and Phase-5 sabotage proofs.
+  PR #888 review follow-ups add Cookie/JSON redaction boundary/escape fixes,
+  multiline explicit-credential masking, legacy title byte tolerance,
+  session-ID normalization compatibility and shell positional-argument
+  handling. See `docs/NOTES.md` cycle/seam entries and Phase-5 sabotage proofs.
 
 - **Audit remediation cycle 2026-12-25 (#671 → #800)**: all 108 Wave-2
   verified findings fixed in strict severity waves (P1 1, P2 28, P3 79;

@@ -82,7 +82,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 
 /** Run/thread ids per GROUND_TRUTH §8: `^[a-z0-9-]{1,40}$`. */
 export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
