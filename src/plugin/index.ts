@@ -480,22 +480,22 @@ function requireNonEmptyString(input: Record<string, unknown>, field: string): s
   return value;
 }
 
-/** C0 controls + DEL: never valid inside a model ref / effort string (#412). */
+/** C0 controls + DEL + C1 controls (U+0080-U+009F): never valid inside a model ref / effort string (#412/#860). */
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) return true;
+    if (code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f)) return true;
   }
   return false;
 }
 
-/** Single-line render for legacy persisted strings with control chars (#613); clean text is unchanged. */
+/** Single-line render for legacy persisted strings with control chars (#613/#860); clean text is unchanged. */
 function escapeControlChars(value: string): string {
   if (!hasControlChars(value)) return value;
   let out = "";
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    out += code < 32 || code === 127 ? `\\x${code.toString(16).padStart(2, "0")}` : value.charAt(index);
+    out += code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f) ? `\\x${code.toString(16).padStart(2, "0")}` : value.charAt(index);
   }
   return out;
 }
@@ -4433,8 +4433,7 @@ function extractModelRef(raw: unknown): MemberModelRef | null {
 
 /**
  * Tier resolution (§3.4b/R6): undefined/`"inherit"` = caller session's
- * model via `session.get` (loud failure when unavailable); a tier string
- * resolves through the run's operator-declared `workflowTiers` map
+ * model via `session.get` (loud failure when unavailable); a tier string resolves through the run's operator-declared `workflowTiers` map
  * (missing tier/runId = loud WorkflowError naming tier + remedy); a ref
  * object passes through validation. No tier id is ever hardcoded (GT §5).
  */
@@ -4481,6 +4480,7 @@ async function resolveTier(rt: WorkflowRuntime, model: unknown): Promise<MemberM
     );
   }
   if (typeof model === "string") {
+    if (hasControlChars(model)) throw new WorkflowError(`agent model tier ${boundedEcho(model)} must not contain control characters`);
     if (rt.runId === undefined) {
       throw new WorkflowError(
         `agent model tier ${boundedEcho(model)} requires runId on workflow_run (tiers resolve from the run's workflowTiers map); remedy: pass runId, declare workflowTiers.${model} in run.json (Tier 3E surface), or pass a model ref object`,
@@ -6170,8 +6170,8 @@ function viewSchema(): ToolInputSchema {
         additionalProperties: false,
         properties: {
           label: { type: "string", minLength: 1 },
-          index: { type: "integer", minimum: 0 },
-          total: { type: "integer", minimum: 1 },
+          index: { type: "integer", minimum: 0, maximum: 9007199254740991 },
+          total: { type: "integer", minimum: 1, maximum: 9007199254740991 },
         },
       },
       attention: itemList(),

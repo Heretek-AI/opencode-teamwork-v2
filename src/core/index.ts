@@ -2213,7 +2213,7 @@ function writeBytesAtomicExclusive(filePath: string, content: Buffer): void {
   try {
     rmSync(tmpPath, { force: true });
   } catch (error) {
-    fail("io", `cannot remove published temp ${tmpPath}: ${errorMessage(error)}`);
+    failPublished("io", `cannot remove published temp ${tmpPath}: ${errorMessage(error)}`);
   }
   fsyncDirectorySync(dirname(filePath));
 }
@@ -2303,12 +2303,12 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   const out: RunRecord = { runId, projectDir, createdAt: createdAt as string };
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
+    if (persistedJsonStringBytes(goal) > MAX_GOAL_BYTES) fail("invalid_json", `run.json goal exceeds the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`);
     out.goal = goal;
-  }
-  // #334 run title: absent is fine; present must be a string.
+  } // #334/#872: title absent is fine; present must match setRunTitle (#613).
   const title = record["title"];
   if (title !== undefined) {
-    if (typeof title !== "string") fail("invalid_json", `run.json title is invalid in ${runDir}`);
+    if (typeof title !== "string" || hasControlChars(title) || persistedJsonStringBytes(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a control-character-free string within the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`);
     out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
@@ -3506,9 +3506,9 @@ function requireChannelName(raw: unknown, what: string): string {
   return name;
 }
 
-/** Comparison form for a channel name (stored/subscribed values): trim, strip `@#`/`@`/`#`, lowercase. */
+/** Comparison form for a channel name (stored/subscribed values): trim, strip `@+#`/`@`/`#`, lowercase. */
 function normalizeChannelForCompare(raw: string): string {
-  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+  return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
 /**
@@ -3613,7 +3613,7 @@ function parseBoardMessage(
   const routedChannels: string[] = [];
   for (const mention of rawMentions as string[]) {
     const trimmed = mention.trim();
-    if (trimmed.startsWith("@#")) {
+    if (/^@+#/.test(trimmed)) {
       const channel = normalizeChannelForCompare(trimmed);
       if (channel !== "" && !routedChannels.includes(channel)) routedChannels.push(channel);
       continue;
@@ -3632,7 +3632,7 @@ function parseBoardMessage(
     channels = [];
     for (const channel of rawChannels as string[]) {
       const normalized = normalizeChannelForCompare(channel);
-      if (!channels.includes(normalized)) channels.push(normalized);
+      if (normalized !== "" && !channels.includes(normalized)) channels.push(normalized);
     }
   }
   for (const channel of routedChannels) {
@@ -5383,7 +5383,7 @@ export function wakesMember(
   const addressedChannels = new Set<string>();
   for (const mention of message.mentions ?? []) {
     const trimmed = mention.trim();
-    if (trimmed.startsWith("@#")) {
+    if (/^@+#/.test(trimmed)) {
       const channel = normalizeChannelForCompare(trimmed);
       if (channel !== "") addressedChannels.add(channel);
       continue;
@@ -5843,8 +5843,8 @@ function requireRegistryChannelName(raw: unknown, what: string): string {
 }
 
 function requireNonNegativeInt(raw: unknown, what: string): number {
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
-    return failInvalidMember(`${what} must be a non-negative integer: ${boundedEcho(raw)}`);
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    return failInvalidMember(`${what} must be a non-negative safe integer: ${boundedEcho(raw)}`);
   }
   return raw;
 }
@@ -5854,11 +5854,11 @@ function requireNullableSeq(raw: unknown, what: string): number | null {
   return requireNonNegativeInt(raw, what);
 }
 
-/** C0 controls + DEL: never valid inside a persisted registry string (#412). */
+/** C0 controls + DEL + C1 controls (U+0080-U+009F): never valid inside a persisted registry string (#412/#860). */
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.codePointAt(index) ?? 0;
-    if (code < 32 || code === 127) return true;
+    if (code < 32 || (code >= 0x80 && code <= 0x9f) || code === 127) return true;
   }
   return false;
 }
@@ -6705,8 +6705,8 @@ export function createChannel(
   const creator =
     input.creator === undefined ? "coordinator" : requireRegistryMemberName(input.creator, "channel creator");
   return mutateMembers(dir, (registry) => {
-    // #751: creator must be a registered member (reserved names only match trusted coordinator).
     if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`channel creator "${creator}" is reserved`);
+    if (registry.members.some((member) => member.name === creator && member.state === "killed")) return failInvalidMember(`killed member cannot create a channel: ${creator}`);
     if (!registry.members.some((member) => member.name === creator)) return failInvalidMember(`channel creator is not a registered member: ${creator}`);
     if (registry.channels.some((channel) => channel.name === name)) return failInvalidMember(`channel already exists: ${name}`);
     if (isReservedChannelName(name)) return failInvalidMember(`channel name "${name}" is reserved`);
@@ -9212,11 +9212,11 @@ function validateViewPhase(view: Record<string, unknown>): void {
   requireString("invalid_view", phase["label"], "view.phase.label", true);
   const phaseIndex = phase["index"];
   const phaseTotal = phase["total"];
-  if (typeof phaseIndex !== "number" || !Number.isInteger(phaseIndex) || phaseIndex < 0) {
-    fail("invalid_view", "view.phase.index must be a non-negative integer");
+  if (typeof phaseIndex !== "number" || !Number.isSafeInteger(phaseIndex) || phaseIndex < 0) {
+    fail("invalid_view", "view.phase.index must be a non-negative safe integer");
   }
-  if (typeof phaseTotal !== "number" || !Number.isInteger(phaseTotal) || phaseTotal < 1) {
-    fail("invalid_view", "view.phase.total must be an integer >= 1");
+  if (typeof phaseTotal !== "number" || !Number.isSafeInteger(phaseTotal) || phaseTotal < 1) {
+    fail("invalid_view", "view.phase.total must be a safe integer >= 1");
   }
   if (phaseIndex > phaseTotal) fail("invalid_view", "view.phase.index must not exceed view.phase.total");
 }
@@ -9388,7 +9388,7 @@ export function validateView(view: unknown): ViewArtifact {
 function readStoredViewSeq(viewPath: string): number | undefined {
   let content: string;
   try {
-    content = readTextNoFollow(viewPath);
+    content = readTextNoFollow(viewPath, "invalid_view");
   } catch (error) {
     if (error instanceof RunError && error.code === "not_found") return undefined;
     throw error;
@@ -9460,7 +9460,7 @@ export function loadView(runDir: string, options?: StoreOptions): ViewArtifact |
   const viewPath = join(dir, "view.json");
   let content: string;
   try {
-    content = readTextNoFollow(viewPath);
+    content = readTextNoFollow(viewPath, "invalid_view");
   } catch (error) {
     if (error instanceof RunError && error.code === "not_found") return undefined;
     throw error;
@@ -9644,7 +9644,7 @@ export function writePlan(runDir: string, plan: unknown, options?: WritePlanOpti
       ) as Plan;
       let storedRaw: unknown;
       try {
-        const storedContent = readTextNoFollow(planPath);
+        const storedContent = readTextNoFollow(planPath, "invalid_plan");
         try {
           storedRaw = JSON.parse(storedContent) as unknown;
         } catch {
@@ -9686,7 +9686,7 @@ export function loadPlan(runDir: string, options?: StoreOptions): Plan | undefin
   const planPath = join(dir, "plan.json");
   let content: string;
   try {
-    content = readTextNoFollow(planPath);
+    content = readTextNoFollow(planPath, "invalid_plan");
   } catch (error) {
     if (error instanceof RunError && error.code === "not_found") return undefined;
     throw error;
@@ -9883,10 +9883,14 @@ export function detectStall(
   const channels = input.channels ?? [];
   const memberByNormName = new Map<string, MemberRecord>();
   for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
+  const isMonitorIdentity = (name: string): boolean => name === "monitor" || /^monitor-\d+$/.test(name);
+  const isMonitorRecord = (member: Pick<MemberRecord, "name" | "role">): boolean =>
+    member.role.trim().toLowerCase() === "monitor" || isMonitorIdentity(member.name.trim().toLowerCase());
   const isMonitorPost = (message: BoardMessage): boolean => {
     const author = normalizeWakeIdentity(message.from);
-    if (author === "monitor") return true;
-    return memberByNormName.get(author)?.role.trim().toLowerCase() === "monitor";
+    if (isMonitorIdentity(author)) return true;
+    const member = memberByNormName.get(author);
+    return member !== undefined && isMonitorRecord(member);
   };
   // #868: monitor posts are never stall evidence, so they must not move the
   // head used for [done] detection, lagging receipts, or idle citation.
@@ -9896,7 +9900,7 @@ export function detectStall(
   const finished = doneSeq !== null && headSeq === doneSeq;
 
   const live = members.filter((member) => member.state !== "killed");
-  const watchers = live.filter((member) => member.role.trim().toLowerCase() !== "monitor");
+  const watchers = live.filter((member) => !isMonitorRecord(member));
 
   if (watchers.length === 0) {
     return { stalled: false, citeSeqs: [], sinceSeq: null, summary: "not stalled: no live non-monitor members" };
