@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -692,6 +692,65 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
     }
   });
 
+  test("board_wait ignores inherited mentionsOnly and still validates/honors own mentionsOnly", async () => {
+    const captured = setupPlugin();
+    const run = freshRun("mentions-pollution");
+    core.addMember(run.runDir, { name: "alice" });
+    core.markMemberKilled(run.runDir, "alice");
+    const callCtx: ToolCallContext = { agent: "worker", sessionID: "ses_alice_mentions" };
+    try {
+      await withPrototypePollution("mentionsOnly", "not-a-boolean", async () => {
+        const result = await toolByName(captured.tools, "board_wait").execute(
+          { runId: run.runId, member: "alice", sinceSeq: 0 },
+          callCtx,
+        );
+        expect(parseJsonResult(result)["outcome"]).toBe("killed");
+      });
+      const ownFalse = await toolByName(captured.tools, "board_wait").execute(
+        { runId: run.runId, member: "alice", sinceSeq: 0, mentionsOnly: false },
+        callCtx,
+      );
+      expect(parseJsonResult(ownFalse)["outcome"]).toBe("killed");
+      const ownInvalid = await toolByName(captured.tools, "board_wait").execute(
+        { runId: run.runId, member: "alice", sinceSeq: 0, mentionsOnly: "bad" },
+        callCtx,
+      );
+      expect(textOf(ownInvalid)).toContain("mentionsOnly must be a boolean");
+    } finally {
+      captured.cleanup();
+    }
+  });
+
+  test("swarm_kill ignores inherited force and still validates/honors own force", async () => {
+    const captured = setupPlugin();
+    const run = freshRun("kill-force-pollution");
+    core.addMember(run.runDir, { name: "killme" });
+    core.addMember(run.runDir, { name: "killown" });
+    try {
+      await withPrototypePollution("force", "not-a-boolean", async () => {
+        const result = await toolByName(captured.tools, "swarm_kill").execute(
+          { runId: run.runId, name: "killme" },
+          coordCtx,
+        );
+        expect(textOf(result).startsWith("ERROR:")).toBe(false);
+        expect(core.getMember(run.runDir, "killme").state).toBe("killed");
+      });
+      const ownInvalid = await toolByName(captured.tools, "swarm_kill").execute(
+        { runId: run.runId, name: "killown", force: "bad" },
+        coordCtx,
+      );
+      expect(textOf(ownInvalid)).toContain("force must be a boolean");
+      const ownTrue = await toolByName(captured.tools, "swarm_kill").execute(
+        { runId: run.runId, name: "killown", force: true },
+        coordCtx,
+      );
+      expect(textOf(ownTrue).startsWith("ERROR:")).toBe(false);
+      expect(core.getMember(run.runDir, "killown").state).toBe("killed");
+    } finally {
+      captured.cleanup();
+    }
+  });
+
   test("swarm_model ignores inherited effort/variant/model and keeps own-key validation", async () => {
     const options: HostOptions = { variants: ["low"], defaultModel: { id: "m", providerID: "p" } };
     const captured = setupPlugin(options);
@@ -735,15 +794,40 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
         model: { id: "m", providerID: "p", variant: "low" },
       });
 
-      // Unfixed optionalQuotaGate rejects the polluted value before any host call.
       await withPrototypePollution("quotaRemaining", "not-a-number", async () => {
+        captured.calls.length = 0;
         const result = await toolByName(captured.tools, "swarm_model").execute(
           { runId: run.runId, model: { id: "m", providerID: "p" } },
           coordCtx,
         );
-        const text = textOf(result);
-        expect(text.startsWith("ERROR: quotaRemaining must be a finite number")).toBe(false);
+        const payload = parseJsonResult(result);
+        expect(payload["switched"]).toBe("coordinator-self");
+        expect(payload["model"]).toEqual({ id: "m", providerID: "p" });
+        expect(switchCalls(captured)).toEqual([
+          { sessionID: coordCtx["sessionID"], model: { id: "m", providerID: "p" } },
+        ]);
+        // Explicit own quota-gate options are still honored under pollution.
+        const ownDenied = await toolByName(captured.tools, "swarm_model").execute(
+          { runId: run.runId, model: { id: "m", providerID: "p" }, quotaRemaining: 0 },
+          coordCtx,
+        );
+        expect(textOf(ownDenied)).toContain("model quota exhausted");
+        const ownCredit = await toolByName(captured.tools, "swarm_model").execute(
+          { runId: run.runId, model: { id: "m", providerID: "p" }, quotaRemaining: 0, useCredits: true },
+          coordCtx,
+        );
+        expect(parseJsonResult(ownCredit)["switched"]).toBe("coordinator-self");
       });
+
+      for (const key of ["useCredits", "creditsAvailable"] as const) {
+        await withPrototypePollution(key, true, async () => {
+          const result = await toolByName(captured.tools, "swarm_model").execute(
+            { runId: run.runId, model: { id: "m", providerID: "p" }, quotaRemaining: 0 },
+            coordCtx,
+          );
+          expect(textOf(result)).toContain("model quota exhausted");
+        });
+      }
 
       // Positive controls: own effort and own variant still resolve/validate.
       const ownEffort = await toolByName(captured.tools, "swarm_model").execute(
@@ -786,9 +870,22 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
     };
     try {
       await withPrototypePollution("model", { id: "polluted", providerID: "p" }, async () => {
-        const { result } = await add();
+        const { name, result } = await add();
         const payload = parseJsonResult(result);
         expect(firstMember(payload)["model"]).toEqual({ id: "m", providerID: "p" });
+        const raw = readFileSync(join(run.runDir, "members.json"), "utf8");
+        expect(raw).not.toContain("polluted");
+        expect(core.getMember(run.runDir, name).model).toEqual({ id: "m", providerID: "p" });
+      });
+
+      await withPrototypePollution("variant", "from-proto", async () => {
+        const { name, result } = await add({ model: { id: "m", providerID: "p" } });
+        const payload = parseJsonResult(result);
+        const member = firstMember(payload);
+        expect(member["model"]).toEqual({ id: "m", providerID: "p" });
+        const persisted = core.getMember(run.runDir, name);
+        expect(persisted.model).toEqual({ id: "m", providerID: "p" });
+        expect(isRecord(persisted.model) && Object.hasOwn(persisted.model, "variant")).toBe(false);
       });
 
       let workspaceName = "";
@@ -797,16 +894,19 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
         workspaceName = name;
         const payload = parseJsonResult(result);
         expect(firstMember(payload)["workspaceMode"]).toBe("inherit");
+        const persisted = core.getMember(run.runDir, name);
+        expect(persisted.workspace.mode).toBe("inherit");
+        expect(persisted.workspace.path).toBe(persisted.workspace.rootDir);
       });
       expect(core.getMember(run.runDir, workspaceName).workspace.mode).toBe("inherit");
 
-      // Core registry parsing also inherits ambient pollution, so the warning
-      // here is that the plugin's own preflight must not reject it first.
-      // Unfixed plugin: ERROR: quotaRemaining must be a finite number >= 0: ...
       await withPrototypePollution("quotaRemaining", "not-a-number", async () => {
-        const { result } = await add();
-        const text = textOf(result);
-        expect(text.startsWith("ERROR: quotaRemaining must be a finite number >= 0:")).toBe(false);
+        const { name, result } = await add();
+        const payload = parseJsonResult(result);
+        expect(firstMember(payload)["name"]).toBe(name);
+        const raw = readFileSync(join(run.runDir, "members.json"), "utf8");
+        expect(raw).not.toContain("not-a-number");
+        expect(core.getMember(run.runDir, name).quotaRemaining).toBeUndefined();
       });
 
       for (const key of ["useCredits", "creditsAvailable"] as const) {
@@ -816,6 +916,15 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
         });
       }
 
+      await withPrototypePollution("channels", ["bogus"], async () => {
+        const { name, result } = await add();
+        const payload = parseJsonResult(result);
+        expect(firstMember(payload)["name"]).toBe(name);
+        const raw = readFileSync(join(run.runDir, "members.json"), "utf8");
+        expect(raw).not.toContain("bogus");
+        expect(core.getMember(run.runDir, name).channels).toEqual([]);
+      });
+
       let forkName = "";
       await withPrototypePollution("fork", 123, async () => {
         const { name, result } = await add();
@@ -824,11 +933,21 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
       });
       expect(core.getMember(run.runDir, forkName).name).toBe(forkName);
 
-      // Positive control: own quotaRemaining/workspace/fork validation remains active.
+      // Positive control: own quotaRemaining/workspace/channels/fork validation remains active.
       const ownQuota = await add({ quotaRemaining: -1 });
       expect(textOf(ownQuota.result)).toContain("quotaRemaining must be a finite number >= 0");
       const ownWorkspace = await add({ workspace: Object.create({ mode: "branch" }) as Record<string, unknown> });
       expect(textOf(ownWorkspace.result)).toContain("workspace must be a plain object");
+      const createdChannel = await toolByName(captured.tools, "swarm_channel").execute(
+        { runId: run.runId, op: "create", name: "ops", topic: "ok" },
+        coordCtx,
+      );
+      parseJsonResult(createdChannel);
+      const ownChannels = await add({ channels: ["ops"] });
+      parseJsonResult(ownChannels.result);
+      expect(core.getMember(run.runDir, ownChannels.name).channels).toEqual(["ops"]);
+      const invalidChannels = await add({ channels: ["BAD"] });
+      expect(textOf(invalidChannels.result)).toContain("channels entries must match");
       const ownFork = await add({ fork: 123 });
       expect(textOf(ownFork.result)).toContain("fork must be a roster name string or an object");
     } finally {
@@ -836,8 +955,52 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
     }
   });
 
-  test("workflow_run ignores inherited allowCode/script/scriptPath/waitMsBeforeAsync", async () => {
+  test("swarm_add ignores inherited tasks/n fanout aliases and still honors own values", async () => {
     const captured = setupPlugin();
+    const run = freshRun("fanout-pollution");
+    let nameCounter = 0;
+    const add = async (extra: Record<string, unknown> = {}) => {
+      nameCounter += 1;
+      const name = `fan${nameCounter}`;
+      const result = await toolByName(captured.tools, "swarm_add").execute(
+        { runId: run.runId, name, brief: "t", ...extra },
+        coordCtx,
+      );
+      return { name, result };
+    };
+    const memberNames = (payload: Record<string, unknown>): string[] => {
+      const members = payload["members"];
+      if (!Array.isArray(members)) throw new Error("expected members array");
+      return members.map((member) => (isRecord(member) && typeof member["name"] === "string" ? member["name"] : ""));
+    };
+    try {
+      await withPrototypePollution("tasks", "not-a-number", async () => {
+        const { name, result } = await add();
+        expect(memberNames(parseJsonResult(result))).toEqual([name]);
+      });
+      await withPrototypePollution("n", "not-a-number", async () => {
+        const { name, result } = await add();
+        expect(memberNames(parseJsonResult(result))).toEqual([name]);
+      });
+
+      // Own values are still honored: n:2 fans out; invalid own values fail.
+      const ownN = await add({ n: 2 });
+      expect(memberNames(parseJsonResult(ownN.result))).toEqual([`${ownN.name}-1`, `${ownN.name}-2`]);
+      const ownTasks = await add({ tasks: ["first slice", "second slice"] });
+      expect(memberNames(parseJsonResult(ownTasks.result))).toEqual([
+        `${ownTasks.name}-1`,
+        `${ownTasks.name}-2`,
+      ]);
+      const ownInvalid = await add({ tasks: 99 });
+      expect(textOf(ownInvalid.result)).toContain("tasks must be an integer between 1 and 16");
+    } finally {
+      captured.cleanup();
+    }
+  });
+
+  test("workflow_run ignores inherited allowCode/script/scriptPath/waitMsBeforeAsync/runId", async () => {
+    const captured = setupPlugin();
+    const run = freshRun("wf-runid-pollution");
     const script = JSON.stringify({ steps: [] });
     const runWorkflow = async (description: string, extra: Record<string, unknown> = {}) =>
       toolByName(captured.tools, "workflow_run").execute(
@@ -870,6 +1033,19 @@ describe("#843 Object.prototype pollution does not leak into tool input readers"
         const text = textOf(result);
         expect(text.startsWith("ERROR:")).toBe(true);
         expect(text).toContain("requires exactly one of script or scriptPath");
+      });
+
+      await withPrototypePollution("runId", "not-a-run-id", async () => {
+        const result = await runWorkflow("p2-843-runid-polluted");
+        expect(workflowOutcome(result).status).toBe("completed");
+      });
+
+      // Own runId still wins over ambient pollution (valid accepted, invalid rejected).
+      await withPrototypePollution("runId", run.runId, async () => {
+        const ownInvalid = await runWorkflow("p2-843-runid-own-invalid", { runId: "BAD" });
+        expect(textOf(ownInvalid)).toContain("invalid runId");
+        const ownValid = await runWorkflow("p2-843-runid-own-valid", { runId: run.runId });
+        expect(workflowOutcome(ownValid).status).toBe("completed");
       });
 
       // Positive controls: own allowCode:true is still refused; script-only works.

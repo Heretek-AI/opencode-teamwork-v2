@@ -1436,13 +1436,13 @@ function optionalQuotaGate(record: Record<string, unknown>): QuotaGateInput {
 
 /** Apply the caller-supplied quota gate via core `assertModelAvailable` (#337). */
 function assertQuotaGate(gate: QuotaGateInput, toolName: string): void {
-  if (gate.quotaRemaining === undefined) return;
+  const quotaRemaining = Object.hasOwn(gate, "quotaRemaining") ? gate.quotaRemaining : undefined;
+  // Own-property reads: polluted Object.prototype must not leak into the gate.
+  if (quotaRemaining === undefined) return;
+  const useCredits = Object.hasOwn(gate, "useCredits") && gate.useCredits === true;
+  const creditsAvailable = Object.hasOwn(gate, "creditsAvailable") && gate.creditsAvailable === true;
   try {
-    assertModelAvailable({
-      quotaRemaining: gate.quotaRemaining,
-      ...(gate.useCredits !== undefined ? { useCredits: gate.useCredits } : {}),
-      ...(gate.creditsAvailable !== undefined ? { creditsAvailable: gate.creditsAvailable } : {}),
-    });
+    assertModelAvailable({ quotaRemaining, useCredits, creditsAvailable });
   } catch (error) {
     throw new InputError(`${toolName} refused: ${detailText(error)} (host quota surface unavailable — remaining allowance is caller-supplied only, #337)`);
   }
@@ -2129,7 +2129,7 @@ function parseWorkspaceMode(value: unknown): WorkspaceMode {
 }
 
 function optionalChannels(input: Record<string, unknown>): string[] | undefined {
-  const value = input["channels"];
+  const value = Object.hasOwn(input, "channels") ? input["channels"] : undefined;
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new InputError("channels must be an array of channel names");
   const out: string[] = [];
@@ -2222,7 +2222,7 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   let count = 1;
   let seen = false;
   let slices: string[] | null = null;
-  const rawTasks = input["tasks"];
+  const rawTasks = Object.hasOwn(input, "tasks") ? input["tasks"] : undefined;
   if (rawTasks !== undefined) {
     if (Array.isArray(rawTasks)) {
       if (rawTasks.length < 1 || rawTasks.length > 16) {
@@ -2248,7 +2248,7 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
       seen = true;
     }
   }
-  const rawN = input["n"];
+  const rawN = Object.hasOwn(input, "n") ? input["n"] : undefined;
   if (rawN !== undefined) {
     if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
       throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
@@ -6620,7 +6620,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const sinceSeq = requireSinceSeq(record);
         const timeoutMs = optionalTimeoutMs(record);
         const channelFilter = optionalChannelFilter(record);
-        const mentionsOnlyInput = record["mentionsOnly"];
+        const mentionsOnlyInput = Object.hasOwn(record, "mentionsOnly") ? record["mentionsOnly"] : undefined;
         if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
           throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
         }
@@ -7533,7 +7533,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
         requireValidMemberName(name, "name");
-        const force = record["force"];
+        const force = Object.hasOwn(record, "force") ? record["force"] : undefined;
         if (force !== undefined && typeof force !== "boolean") {
           throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
         }
@@ -8676,7 +8676,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         let runId: string | undefined;
         let runDir: string | undefined;
-        if (recordIn["runId"] !== undefined) {
+        if (Object.hasOwn(recordIn, "runId") && recordIn["runId"] !== undefined) {
           runId = requireRunId(recordIn);
           // Fail fast on an unresolvable run (tier/workspace ops need it).
           runDir = runDirFor(ctx, runId);

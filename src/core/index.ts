@@ -5897,10 +5897,10 @@ function requireRegistryString(raw: unknown, what: string): string {
 function parseModelRef(raw: unknown, what: string): MemberModelRef | null {
   if (raw === null) return null;
   if (!isRecord(raw)) return failInvalidMember(`${what} must be an object or null`);
-  const id = requireRegistryString(raw["id"], `${what}.id`);
-  const providerID = requireRegistryString(raw["providerID"], `${what}.providerID`);
-  const out: MemberModelRef = { id, providerID };
-  const variant = raw["variant"];
+  const id = requireRegistryString(ownField(raw, "id"), `${what}.id`);
+  const providerID = requireRegistryString(ownField(raw, "providerID"), `${what}.providerID`);
+  const out: MemberModelRef = Object.assign(Object.create(null) as object, { id, providerID }) as MemberModelRef;
+  const variant = ownField(raw, "variant");
   if (variant !== undefined) {
     out.variant = requireRegistryString(variant, `${what}.variant`);
   }
@@ -5911,46 +5911,46 @@ function parseWorkspacePresentFields(
   raw: Record<string, unknown>,
   what: string,
 ): Partial<MemberWorkspace> {
-  const out: Partial<MemberWorkspace> = {};
-  if (raw["mode"] !== undefined) {
-    out.mode = requireEnum<WorkspaceMode>("invalid_member", raw["mode"], WORKSPACE_MODES, `${what}.mode`);
+  const out: Partial<MemberWorkspace> = Object.create(null) as Partial<MemberWorkspace>;
+  if (ownField(raw, "mode") !== undefined) {
+    out.mode = requireEnum<WorkspaceMode>("invalid_member", ownField(raw, "mode"), WORKSPACE_MODES, `${what}.mode`);
   }
-  if (raw["path"] !== undefined) out.path = requireRegistryString(raw["path"], `${what}.path`);
-  if (raw["branch"] !== undefined) out.branch = requireRegistryString(raw["branch"], `${what}.branch`);
-  if (raw["baseHead"] !== undefined) out.baseHead = requireRegistryString(raw["baseHead"], `${what}.baseHead`);
-  if (raw["dirtyAtAdd"] !== undefined) {
-    if (typeof raw["dirtyAtAdd"] !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
-    out.dirtyAtAdd = raw["dirtyAtAdd"];
+  if (ownField(raw, "path") !== undefined) out.path = requireRegistryString(ownField(raw, "path"), `${what}.path`);
+  if (ownField(raw, "branch") !== undefined) out.branch = requireRegistryString(ownField(raw, "branch"), `${what}.branch`);
+  if (ownField(raw, "baseHead") !== undefined) out.baseHead = requireRegistryString(ownField(raw, "baseHead"), `${what}.baseHead`);
+  if (ownField(raw, "dirtyAtAdd") !== undefined) {
+    if (typeof ownField(raw, "dirtyAtAdd") !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
+    out.dirtyAtAdd = ownField(raw, "dirtyAtAdd") as boolean;
   }
-  if (raw["dirty"] !== undefined) {
-    if (typeof raw["dirty"] !== "boolean") return failInvalidMember(`${what}.dirty must be a boolean`);
-    out.dirty = raw["dirty"];
+  if (ownField(raw, "dirty") !== undefined) {
+    if (typeof ownField(raw, "dirty") !== "boolean") return failInvalidMember(`${what}.dirty must be a boolean`);
+    out.dirty = ownField(raw, "dirty") as boolean;
   }
-  if (raw["commitsAhead"] !== undefined) {
-    out.commitsAhead = requireNonNegativeInt(raw["commitsAhead"], `${what}.commitsAhead`);
+  if (ownField(raw, "commitsAhead") !== undefined) {
+    out.commitsAhead = requireNonNegativeInt(ownField(raw, "commitsAhead"), `${what}.commitsAhead`);
   }
-  if (raw["landed"] !== undefined) {
-    if (typeof raw["landed"] !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
-    out.landed = raw["landed"];
+  if (ownField(raw, "landed") !== undefined) {
+    if (typeof ownField(raw, "landed") !== "boolean") return failInvalidMember(`${what}.landed must be a boolean`);
+    out.landed = ownField(raw, "landed") as boolean;
   }
-  if (raw["landedHead"] !== undefined) {
-    out.landedHead = requireRegistryString(raw["landedHead"], `${what}.landedHead`);
+  if (ownField(raw, "landedHead") !== undefined) {
+    out.landedHead = requireRegistryString(ownField(raw, "landedHead"), `${what}.landedHead`);
   }
-  if (raw["rootDir"] !== undefined) out.rootDir = requireRegistryString(raw["rootDir"], `${what}.rootDir`);
+  if (ownField(raw, "rootDir") !== undefined) out.rootDir = requireRegistryString(ownField(raw, "rootDir"), `${what}.rootDir`);
   return out;
 }
 
 function parseWorkspaceInput(raw: unknown): MemberWorkspace {
-  if (raw === undefined) return { mode: "inherit" };
+  if (raw === undefined) return Object.assign(Object.create(null) as object, { mode: "inherit" }) as MemberWorkspace;
   if (!isRecord(raw)) return failInvalidMember("workspace must be an object");
-  return { mode: "inherit", ...parseWorkspacePresentFields(raw, "workspace") };
+  return Object.assign(Object.create(null) as object, { mode: "inherit", ...parseWorkspacePresentFields(raw, "workspace") }) as MemberWorkspace;
 }
 
 function parseStoredWorkspace(raw: unknown, what: string): MemberWorkspace {
   if (!isRecord(raw)) return failInvalidMember(`${what} must be an object`);
   const fields = parseWorkspacePresentFields(raw, what);
   if (fields.mode === undefined) return failInvalidMember(`${what}.mode is required`);
-  return fields as MemberWorkspace;
+  return Object.assign(Object.create(null) as object, fields) as MemberWorkspace;
 }
 
 function parseChannelList(raw: unknown, what: string): string[] {
@@ -5993,19 +5993,19 @@ function parseQuotaRemaining(raw: unknown, what: string): number {
 }
 
 function cloneMember(member: MemberRecord): MemberRecord {
-  return {
+  return Object.assign(Object.create(null) as object, {
     ...member,
-    model: member.model === null ? null : { ...member.model },
-    workspace: { ...member.workspace },
+    model: member.model === null ? null : (Object.assign(Object.create(null) as object, member.model) as MemberModelRef),
+    workspace: Object.assign(Object.create(null) as object, member.workspace) as MemberWorkspace,
     channels: [...member.channels],
-  };
+  }) as MemberRecord;
 }
 
 function parseStoredMember(raw: unknown, index: number, path: string): MemberRecord {
   const what = `members[${index}] in ${path}`;
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
-  const name = requireRegistryMemberName(raw["name"], `${what}.name`);
-  const roleRaw = raw["role"];
+  const name = requireRegistryMemberName(ownField(raw, "name"), `${what}.name`);
+  const roleRaw = ownField(raw, "role");
   // Trusted coordinator record (createRun registers it internally; see
   // coordinatorMemberRecord): the reserved name parses ONLY as the exact
   // coordinator/role-coordinator pair. Public addMember still refuses the
@@ -6017,18 +6017,18 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   if (typeof roleRaw !== "string" || !ROLE_PATTERN.test(roleRaw)) {
     return failInvalidMember(`${what}.role is not a valid role: ${boundedEcho(roleRaw)}`);
   }
-  const parentRaw = raw["parentMember"];
+  const parentRaw = ownField(raw, "parentMember");
   const parentMember =
     parentRaw === null ? null : requireRegistryMemberName(parentRaw, `${what}.parentMember`);
-  const state = requireEnum<MemberState>("invalid_member", raw["state"], MEMBER_STATES, `${what}.state`);
-  const sessionRaw = raw["sessionID"];
+  const state = requireEnum<MemberState>("invalid_member", ownField(raw, "state"), MEMBER_STATES, `${what}.state`);
+  const sessionRaw = ownField(raw, "sessionID");
   const sessionID = sessionRaw === null ? null : requireRegistryString(sessionRaw, `${what}.sessionID`);
-  const agentRaw = raw["agent"];
+  const agentRaw = ownField(raw, "agent");
   const agent = agentRaw === null ? null : requireRegistryString(agentRaw, `${what}.agent`);
-  const model = parseModelRef(raw["model"], `${what}.model`);
-  const workspace = parseStoredWorkspace(raw["workspace"], `${what}.workspace`);
-  const channels = parseChannelList(raw["channels"], `${what}.channels`);
-  if (typeof raw["mentionsOnly"] !== "boolean") {
+  const model = parseModelRef(ownField(raw, "model"), `${what}.model`);
+  const workspace = parseStoredWorkspace(ownField(raw, "workspace"), `${what}.workspace`);
+  const channels = parseChannelList(ownField(raw, "channels"), `${what}.channels`);
+  if (typeof ownField(raw, "mentionsOnly") !== "boolean") {
     return failInvalidMember(`${what}.mentionsOnly must be a boolean`);
   }
   const member: MemberRecord = {
@@ -6041,60 +6041,60 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
     model,
     workspace,
     channels,
-    mentionsOnly: raw["mentionsOnly"],
-    createdSeq: requireNonNegativeInt(raw["createdSeq"], `${what}.createdSeq`),
-    lastReadSeq: requireNonNegativeInt(raw["lastReadSeq"], `${what}.lastReadSeq`),
-    lastPostSeq: requireNullableSeq(raw["lastPostSeq"], `${what}.lastPostSeq`),
-    parkedSinceSeq: requireNullableSeq(raw["parkedSinceSeq"], `${what}.parkedSinceSeq`),
-    createdAt: requireRegistryString(raw["createdAt"], `${what}.createdAt`),
-    updatedAt: requireRegistryString(raw["updatedAt"], `${what}.updatedAt`),
+    mentionsOnly: ownField(raw, "mentionsOnly") as boolean,
+    createdSeq: requireNonNegativeInt(ownField(raw, "createdSeq"), `${what}.createdSeq`),
+    lastReadSeq: requireNonNegativeInt(ownField(raw, "lastReadSeq"), `${what}.lastReadSeq`),
+    lastPostSeq: requireNullableSeq(ownField(raw, "lastPostSeq"), `${what}.lastPostSeq`),
+    parkedSinceSeq: requireNullableSeq(ownField(raw, "parkedSinceSeq"), `${what}.parkedSinceSeq`),
+    createdAt: requireRegistryString(ownField(raw, "createdAt"), `${what}.createdAt`),
+    updatedAt: requireRegistryString(ownField(raw, "updatedAt"), `${what}.updatedAt`),
   };
-  if (raw["quotaRemaining"] !== undefined) {
-    member.quotaRemaining = parseQuotaRemaining(raw["quotaRemaining"], `${what}.quotaRemaining`);
+  if (ownField(raw, "quotaRemaining") !== undefined) {
+    member.quotaRemaining = parseQuotaRemaining(ownField(raw, "quotaRemaining"), `${what}.quotaRemaining`);
   }
-  if (raw["killedAt"] !== undefined) {
-    member.killedAt = requireRegistryString(raw["killedAt"], `${what}.killedAt`);
+  if (ownField(raw, "killedAt") !== undefined) {
+    member.killedAt = requireRegistryString(ownField(raw, "killedAt"), `${what}.killedAt`);
   }
-  return member;
+  return Object.assign(Object.create(null) as object, member) as MemberRecord;
 }
 
 function parseStoredChannel(raw: unknown, index: number, path: string): ChannelRecord {
   const what = `channels[${index}] in ${path}`;
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
-  const name = requireRegistryChannelName(raw["name"], `${what}.name`);
+  const name = requireRegistryChannelName(ownField(raw, "name"), `${what}.name`);
   if (isReservedChannelName(name) && name !== "main") return failInvalidMember(`${what}.name "${name}" is reserved`); // #757
-  if (typeof raw["topic"] !== "string") return failInvalidMember(`${what}.topic must be a string`);
-  if (hasControlChars(raw["topic"])) return failInvalidMember(`${what}.topic must not contain control characters`);
-  const topicBytes = persistedJsonStringBytes(raw["topic"]);
+  if (typeof ownField(raw, "topic") !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  if (hasControlChars(raw["topic"] as string)) return failInvalidMember(`${what}.topic must not contain control characters`);
+  const topicBytes = persistedJsonStringBytes(raw["topic"] as string);
   if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
     return failInvalidMember(
       `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
     );
   }
-  const creator = requireRegistryMemberName(raw["creator"], `${what}.creator`); // #751: member rules, not channel rules
+  const creator = requireRegistryMemberName(ownField(raw, "creator"), `${what}.creator`); // #751: member rules, not channel rules
   if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`${what}.creator "${creator}" is reserved`);
-  if (typeof raw["archived"] !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
-  return { name, topic: raw["topic"], creator, archived: raw["archived"] };
+  if (typeof ownField(raw, "archived") !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
+  return { name, topic: raw["topic"] as string, creator, archived: raw["archived"] as boolean };
 }
 
 function parseMembersFile(raw: unknown, path: string): MembersFile {
   if (!isRecord(raw)) return failInvalidMember(`members.json in ${path} is not an object`);
-  if (raw["version"] !== 1) {
-    return failInvalidMember(`members.json version must be 1 in ${path}: ${boundedEcho(raw["version"])}`);
+  if (ownField(raw, "version") !== 1) {
+    return failInvalidMember(`members.json version must be 1 in ${path}: ${boundedEcho(ownField(raw, "version"))}`);
   }
-  if (!Array.isArray(raw["members"])) return failInvalidMember(`members.json members must be an array in ${path}`);
-  if (!Array.isArray(raw["channels"])) return failInvalidMember(`members.json channels must be an array in ${path}`);
-  if (raw["members"].length > MAX_REGISTRY_MEMBERS) {
+  if (!Array.isArray(ownField(raw, "members"))) return failInvalidMember(`members.json members must be an array in ${path}`);
+  if (!Array.isArray(ownField(raw, "channels"))) return failInvalidMember(`members.json channels must be an array in ${path}`);
+  if ((ownField(raw, "members") as unknown[]).length > MAX_REGISTRY_MEMBERS) {
     return failInvalidMember(
-      `members.json must contain at most ${MAX_REGISTRY_MEMBERS} members in ${path} (got ${raw["members"].length})`,
+      `members.json must contain at most ${MAX_REGISTRY_MEMBERS} members in ${path} (got ${(ownField(raw, "members") as unknown[]).length})`,
     );
   }
-  if (raw["channels"].length > MAX_REGISTRY_CHANNELS) {
+  if ((ownField(raw, "channels") as unknown[]).length > MAX_REGISTRY_CHANNELS) {
     return failInvalidMember(
-      `members.json must contain at most ${MAX_REGISTRY_CHANNELS} channels in ${path} (got ${raw["channels"].length})`,
+      `members.json must contain at most ${MAX_REGISTRY_CHANNELS} channels in ${path} (got ${(ownField(raw, "channels") as unknown[]).length})`,
     );
   }
-  const members = raw["members"].map((entry, index) => parseStoredMember(entry, index, path));
+  const members = (ownField(raw, "members") as unknown[]).map((entry, index) => parseStoredMember(entry, index, path));
   const seenMembers = new Set<string>();
   const seenLiveSessions = new Set<string>();
   for (const member of members) {
@@ -6113,7 +6113,7 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
       seenLiveSessions.add(member.sessionID);
     }
   }
-  const channels = raw["channels"].map((entry, index) => parseStoredChannel(entry, index, path));
+  const channels = (ownField(raw, "channels") as unknown[]).map((entry, index) => parseStoredChannel(entry, index, path));
   const seenChannels = new Set<string>();
   for (const channel of channels) {
     if (seenChannels.has(channel.name)) {
@@ -6354,47 +6354,47 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     return failInvalidMember("member input must be an object");
   }
-  const name = requireRegistryMemberName(input.name, "member name");
+  const name = requireRegistryMemberName(ownField(input, "name"), "member name");
   if (isReservedMemberName(name)) {
     return failInvalidMember(`member name "${name}" is reserved`);
   }
   let role = "worker";
-  if (input.role !== undefined) {
+  if (ownField(input, "role") !== undefined) {
     if (typeof input.role !== "string" || !ROLE_PATTERN.test(input.role)) {
       return failInvalidMember(`member role is not valid: ${boundedEcho(input.role)}`);
     }
     role = input.role;
   }
   const parentMember =
-    input.parentMember === undefined || input.parentMember === null
+    ownField(input, "parentMember") === undefined || ownField(input, "parentMember") === null
       ? null
       : requireRegistryMemberName(input.parentMember, "parentMember");
   const sessionID =
-    input.sessionID === undefined || input.sessionID === null
+    ownField(input, "sessionID") === undefined || ownField(input, "sessionID") === null
       ? null
       : requireRegistryString(input.sessionID, "sessionID");
   const agent =
-    input.agent === undefined || input.agent === null ? null : requireRegistryString(input.agent, "agent");
+    ownField(input, "agent") === undefined || ownField(input, "agent") === null ? null : requireRegistryString(input.agent, "agent");
   const validated: ValidatedAddMemberInput = {
     name,
     role,
     parentMember,
-    model: input.model === undefined ? null : parseModelRef(input.model, "model"),
-    workspace: parseWorkspaceInput(input.workspace),
-    channels: input.channels === undefined ? [] : parseChannelList(input.channels, "channels"),
+    model: ownField(input, "model") === undefined ? null : parseModelRef(ownField(input, "model"), "model"),
+    workspace: parseWorkspaceInput(ownField(input, "workspace")),
+    channels: ownField(input, "channels") === undefined ? [] : parseChannelList(ownField(input, "channels"), "channels"),
     mentionsOnly: (() => {
-      if (input.mentionsOnly === undefined) return true;
-      if (typeof input.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
-      return input.mentionsOnly;
+      if (ownField(input, "mentionsOnly") === undefined) return true;
+      if (typeof ownField(input, "mentionsOnly") !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
+      return ownField(input, "mentionsOnly") as boolean;
     })(),
-    createdSeq: input.createdSeq === undefined ? 0 : requireNonNegativeInt(input.createdSeq, "createdSeq"),
+    createdSeq: ownField(input, "createdSeq") === undefined ? 0 : requireNonNegativeInt(ownField(input, "createdSeq"), "createdSeq"),
     sessionID,
     agent,
   };
-  if (input.quotaRemaining !== undefined) {
-    validated.quotaRemaining = parseQuotaRemaining(input.quotaRemaining, "quotaRemaining");
+  if (ownField(input, "quotaRemaining") !== undefined) {
+    validated.quotaRemaining = parseQuotaRemaining(ownField(input, "quotaRemaining"), "quotaRemaining");
   }
-  return validated;
+  return Object.assign(Object.create(null) as object, validated) as ValidatedAddMemberInput;
 }
 
 /**
@@ -6576,24 +6576,24 @@ function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
       return failInvalidMember(`unknown member patch field: ${boundedEcho(key)}`);
     }
   }
-  const out: ValidatedMemberPatch = {};
-  if (patch.state !== undefined) {
+  const out: ValidatedMemberPatch = Object.create(null) as ValidatedMemberPatch;
+  if (ownField(patch, "state") !== undefined) {
     out.state = requireEnum<MemberState>("invalid_member", patch.state, MEMBER_STATES, "state");
   }
-  if (patch.model !== undefined) out.model = parseModelRef(patch.model, "model");
-  if (patch.channels !== undefined) out.channels = parseChannelList(patch.channels, "channels");
-  if (patch.mentionsOnly !== undefined) {
+  if (ownField(patch, "model") !== undefined) out.model = parseModelRef(patch.model, "model");
+  if (ownField(patch, "channels") !== undefined) out.channels = parseChannelList(patch.channels, "channels");
+  if (ownField(patch, "mentionsOnly") !== undefined) {
     if (typeof patch.mentionsOnly !== "boolean") return failInvalidMember("mentionsOnly must be a boolean");
     out.mentionsOnly = patch.mentionsOnly;
   }
-  if (patch.lastReadSeq !== undefined) {
+  if (ownField(patch, "lastReadSeq") !== undefined) {
     out.lastReadSeq = requireNonNegativeInt(patch.lastReadSeq, "lastReadSeq");
   }
-  if (patch.lastPostSeq !== undefined) out.lastPostSeq = requireNullableSeq(patch.lastPostSeq, "lastPostSeq");
-  if (patch.parkedSinceSeq !== undefined) {
+  if (ownField(patch, "lastPostSeq") !== undefined) out.lastPostSeq = requireNullableSeq(patch.lastPostSeq, "lastPostSeq");
+  if (ownField(patch, "parkedSinceSeq") !== undefined) {
     out.parkedSinceSeq = requireNullableSeq(patch.parkedSinceSeq, "parkedSinceSeq");
   }
-  if (patch.workspace !== undefined) {
+  if (ownField(patch, "workspace") !== undefined) {
     if (!isRecord(patch.workspace)) return failInvalidMember("workspace must be an object");
     out.workspace = parseWorkspacePresentFields(patch.workspace, "workspace");
   }
@@ -8784,6 +8784,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasKey(record: Record<string, unknown>, key: string): boolean {
   return Object.hasOwn(record, key);
+}
+
+function ownField(record: object, key: string): unknown {
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
 }
 
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
