@@ -391,7 +391,8 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
     const lineFromKey = `{"Cookie":"a=${COOKIE_FIRST}; b=${COOKIE_SECOND}","type":"cookie"}`;
     const lineEmptyCookie = `{"text":"Cookie: ","type":"text"}`;
     const lineEmptySetCookie = `{"text":"Set-Cookie: ","type":"cookie"}`;
-    const stubBody = `printf '%s\\n' '${lineFromText}' '${lineFromKey}' '${lineEmptyCookie}' '${lineEmptySetCookie}'`;
+    const lineTrailingBackslash = String.raw`{"text": "Cookie: \"token=${COOKIE_FIRST}\"; path=C:\\", "type": "text"}`;
+    const stubBody = `printf '%s\\n' '${lineFromText}' '${lineFromKey}' '${lineEmptyCookie}' '${lineEmptySetCookie}' '${lineTrailingBackslash}'`;
     withFixture(stubBody, (fixture) => {
       const result = runHarness(fixture, [
         "--model",
@@ -404,7 +405,7 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
       expect(result.spawned).toBe(true);
       const stream = readIfExists(join(result.bundle, "stream.jsonl"));
       const lines = stream.trim().split("\n");
-      expect(lines).toHaveLength(4);
+      expect(lines).toHaveLength(5);
       const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(records[0]?.["type"]).toBe("text");
       expect(records[0]?.["text"]).toBe("Cookie: [REDACTED]");
@@ -414,6 +415,8 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
       expect(records[2]?.["text"]).toBe("Cookie: [REDACTED]");
       expect(records[3]?.["type"]).toBe("cookie");
       expect(records[3]?.["text"]).toBe("Set-Cookie: [REDACTED]");
+      expect(records[4]?.["type"]).toBe("text");
+      expect(records[4]?.["text"]).toBe("Cookie: [REDACTED]");
       expect(stream).not.toContain(COOKIE_FIRST);
       expect(stream).not.toContain(COOKIE_SECOND);
       expectManifestStrict(result.bundle);
@@ -482,34 +485,52 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
         present: ['"Set-Cookie: [REDACTED]"', '"type":"text"'],
       },
       {
-        name: "cookie-quoted-value-preserves-quotes",
+        name: "cookie-quoted-value-fully-redacted",
         input: `Cookie: "token=${COOKIE_FIRST}; session_id=${COOKIE_SECOND}"; trailing=${CSRF_CANARY}`,
         absent: [COOKIE_FIRST, COOKIE_SECOND, CSRF_CANARY],
-        present: ['Cookie: "[REDACTED]"'],
+        present: ["Cookie: [REDACTED]"],
       },
       {
         name: "cookie-quoted-trailing-pair",
         input: `Cookie: "token=${COOKIE_FIRST}"; session_id=${COOKIE_SECOND}`,
         absent: [COOKIE_FIRST, COOKIE_SECOND],
-        present: ['Cookie: "[REDACTED]"'],
+        present: ["Cookie: [REDACTED]"],
       },
       {
         name: "cookie-single-quoted-trailing-pair",
         input: `Cookie: 'token=${COOKIE_FIRST}'; session_id=${COOKIE_SECOND}`,
         absent: [COOKIE_FIRST, COOKIE_SECOND],
-        present: ["Cookie: '[REDACTED]'"],
+        present: ["Cookie: [REDACTED]"],
+      },
+      {
+        name: "cookie-quoted-delimiter-leading-secret",
+        input: `Cookie: ",token=${COOKIE_FIRST}"`,
+        absent: [COOKIE_FIRST],
+        present: ["Cookie: [REDACTED]"],
+      },
+      {
+        name: "cookie-quoted-close-brace-leading-secret",
+        input: `Cookie: "}token=${COOKIE_FIRST}"`,
+        absent: [COOKIE_FIRST],
+        present: ["Cookie: [REDACTED]"],
       },
       {
         name: "cookie-escaped-quoted-trailing-json",
         input: String.raw`{"text":"Cookie: \"token=${COOKIE_FIRST}\"; session_id=${COOKIE_SECOND}","type":"text"}`,
         absent: [COOKIE_FIRST, COOKIE_SECOND],
-        present: [String.raw`Cookie: \"[REDACTED]\"`, '"type":"text"'],
+        present: ['"Cookie: [REDACTED]"', '"type":"text"'],
+      },
+      {
+        name: "cookie-json-escaped-trailing-backslash",
+        input: String.raw`{"text": "Cookie: \"token=${COOKIE_FIRST}\"; path=C:\\", "type": "text"}`,
+        absent: [COOKIE_FIRST],
+        present: ['"Cookie: [REDACTED]"', '"type": "text"'],
       },
       {
         name: "cookie-escaped-json-boundary",
         input: String.raw`{"text":"Cookie: token=${COOKIE_FIRST}\",\"next\":2"}`,
         absent: [COOKIE_FIRST],
-        present: [String.raw`Cookie: [REDACTED]\",`],
+        present: ['"Cookie: [REDACTED]"'],
       },
       {
         name: "flag-password-newline",
