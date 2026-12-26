@@ -133,9 +133,78 @@ describe("lint focused/skipped guard paren/alias/dynamic-import/optional-bracket
     ).toBe(false);
     expect(
       hasFocusedOrSkippedTest('const t = cond\n ?? test; const o = t.only;'),
-    ).toBe(false);
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest('const t = cond\n || test; const o = t.only; o("x", () => {});'),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest('const t = cond\n && test; const o = t.only; o("x", () => {});'),
+    ).toBe(true);
     expect(
       hasFocusedOrSkippedTest('const t = cond\n ?.test; const o = t.only;'),
+    ).toBe(false);
+  });
+
+  test("flags short-circuit aliases in alias and destructured sources (#801 review)", () => {
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = test || test; const focused = t.only; focused("focused", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = ready && test; const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = cond ?? test; const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const { only } = test || test; only("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const { skip } = cond ?? describe; skip("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'import * as bt from "bun:test"; const t = bt?.test || bt?.test; const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = cfg || other; const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(false);
+    expect(
+      hasFocusedOrSkippedTest(
+        "const t = makeTest() || makeTest(); const o = t.only; o(\"x\", () => {});",
+      ),
+    ).toBe(false);
+    expect(
+      hasFocusedOrSkippedTest(
+        "const { only } = makeTest() || makeTest(); only(\"x\", () => {});",
+      ),
+    ).toBe(false);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = test && makeTest(); const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = makeTest() || test; const o = t.only; o("x", () => {});',
+      ),
+    ).toBe(true);
+    expect(
+      hasFocusedOrSkippedTest(
+        'const t = makeTest() && makeTest(); const o = t.only; o("x", () => {});',
+      ),
     ).toBe(false);
   });
 

@@ -2559,19 +2559,27 @@ function findRhsExprEnd(masked, start) {
         brace === 0 &&
         ternary === 0
       ) {
-        // Allow a conditional expression to continue on the next line
-        // (`const t = cond\n ? test\n : other`); look ahead only within
-        // the bounded scan and ignore optional chaining `?.` / `??` (#774).
+        // Allow a conditional or short-circuit expression to continue on
+        // the next line (`const t = cond\n ? test\n : other`,
+        // `const t = cond\n || test`); look ahead only within the bounded
+        // scan and ignore optional chaining `?.` (#774/#801).
         let next = i + 1;
         while (next < limit && isWhitespace(masked[next])) next += 1;
         const nextCh = next < limit ? (masked[next] ?? "") : "";
+        const shortCircuitContinuation =
+          next < limit &&
+          (((nextCh === "|" && masked[next + 1] === "|") ||
+            (nextCh === "&" && masked[next + 1] === "&") ||
+            (nextCh === "?" && masked[next + 1] === "?")) &&
+            masked[next + 2] !== "=");
         const conditionalContinuation =
           next < limit &&
-          ((nextCh === "?" &&
+          (((nextCh === "?" &&
             masked[next + 1] !== "." &&
             masked[next + 1] !== "?" &&
             masked[next - 1] !== "?") ||
-            nextCh === ":");
+            nextCh === ":") ||
+            shortCircuitContinuation);
         if (!conditionalContinuation) return i;
       }
       continue;
@@ -2624,7 +2632,8 @@ function findRhsExprEnd(masked, start) {
 
 /**
  * Locate a top-level conditional `? ... :` inside [lo, hi), ignoring
- * optional chaining `?.` and nullish coalescing `??` (#774).
+ * optional chaining `?.` and nullish coalescing `??` (#774; `??` is
+ * handled separately as a short-circuit alias in #801).
  * @param {string} masked
  * @param {number} lo
  * @param {number} hi
@@ -2675,6 +2684,60 @@ function findAliasTernary(masked, lo, hi) {
       ternary -= 1;
       if (ternary === 0) return { q: qAt, colon: i };
     }
+  }
+  return undefined;
+}
+
+/**
+ * Locate the first top-level short-circuit operator (`||`, `&&`, `??`)
+ * inside [lo, hi), ignoring grouping and assignment forms (`||=`, `&&=`,
+ * `??=`) and optional chaining (`?.`). #801 review: aliases such as
+ * `const t = test || test` must keep the test root.
+ * @param {string} masked
+ * @param {number} lo
+ * @param {number} hi
+ * @returns {{ opStart: number, opEnd: number } | undefined}
+ */
+function findAliasLogical(masked, lo, hi) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = lo; i < hi; i += 1) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") {
+      paren += 1;
+      continue;
+    }
+    if (ch === ")") {
+      paren = Math.max(0, paren - 1);
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracket = Math.max(0, bracket - 1);
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      continue;
+    }
+    if (ch === "}") {
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+    if (paren !== 0 || bracket !== 0 || brace !== 0) continue;
+    const next = masked[i + 1] ?? "";
+    const isLogical =
+      (ch === "|" && next === "|") ||
+      (ch === "&" && next === "&") ||
+      (ch === "?" && next === "?");
+    if (!isLogical) continue;
+    if (masked[i + 2] === "=") continue;
+    if (ch === "?" && masked[i - 1] === "?") continue;
+    return { opStart: i, opEnd: i + 2 };
   }
   return undefined;
 }
@@ -2836,6 +2899,21 @@ function parseAliasValue(original, masked, start, limit, depth) {
   if (ternary !== undefined) {
     const left = parseAliasValue(original, masked, ternary.q + 1, ternary.colon, depth + 1);
     const right = parseAliasValue(original, masked, ternary.colon + 1, hi, depth + 1);
+    if (left === undefined && right === undefined) return undefined;
+    /** @type {Array<{ root: string, firstSeg: string | undefined }>} */
+    const refs = [];
+    if (left !== undefined) refs.push(...left.refs);
+    if (right !== undefined) refs.push(...right.refs);
+    return {
+      refs,
+      namespace:
+        (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
+    };
+  }
+  const logical = findAliasLogical(masked, lo, hi);
+  if (logical !== undefined) {
+    const left = parseAliasValue(original, masked, lo, logical.opStart, depth + 1);
+    const right = parseAliasValue(original, masked, logical.opEnd, hi, depth + 1);
     if (left === undefined && right === undefined) return undefined;
     /** @type {Array<{ root: string, firstSeg: string | undefined }>} */
     const refs = [];
