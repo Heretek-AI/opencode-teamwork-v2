@@ -759,13 +759,13 @@ function callAborted(callCtx: unknown): boolean {
   return safeGet(signal, "aborted") === true;
 }
 
-/** Execute-ctx `sessionID` (proven field, §Q3); null when absent/misshapen. Never throws. */
+/** Execute-ctx `sessionID` (proven field, §Q3); trimmed, null when absent/misshapen. Never throws. */
 function callSessionID(callCtx: unknown): string | null {
   const direct = safeGet(callCtx, "sessionID");
-  if (typeof direct === "string" && direct.trim() !== "") return direct;
+  if (typeof direct === "string" && direct.trim() !== "") return direct.trim();
   const info = safeGet(callCtx, "info");
   const nested = safeGet(info, "sessionID");
-  return typeof nested === "string" && nested.trim() !== "" ? nested : null;
+  return typeof nested === "string" && nested.trim() !== "" ? nested.trim() : null;
 }
 
 /** Execute-ctx host agent name for binding records; undefined when unusable. Never throws. */
@@ -1035,7 +1035,7 @@ function registerBoundSessionID(sessionID: unknown, memberName?: string): void {
   // session would make assertNotBoundMemberSession / the spawn gate
   // reject it as an ordinary bound member (#669 CR).
   if (memberName === "coordinator") return;
-  if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID);
+  if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID.trim());
 }
 
 /**
@@ -1048,25 +1048,25 @@ function registerBoundSessionID(sessionID: unknown, memberName?: string): void {
  */
 function unregisterBoundSessionID(sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") {
-    boundMemberSessionIDs.delete(sessionID);
-    workflowSessionDepths.delete(sessionID);
+    boundMemberSessionIDs.delete(sessionID.trim());
+    workflowSessionDepths.delete(sessionID.trim());
   }
 }
 
-/** Execute-ctx sessionID for hook events (direct / `info` / nested `session` record shapes). Never throws. */
+/** Execute-ctx sessionID for hook events (direct / `info` / nested `session` record shapes); trimmed. Never throws. */
 function eventSessionID(event: unknown): string | null {
   const direct = callSessionID(event);
   if (direct !== null) return direct;
   const sessionObj = safeGet(event, "session");
   if (isRecord(sessionObj)) {
     const nested = safeGet(sessionObj, "id") ?? safeGet(sessionObj, "sessionID");
-    if (typeof nested === "string" && nested.trim() !== "") return nested;
+    if (typeof nested === "string" && nested.trim() !== "") return nested.trim();
   }
   const info = safeGet(event, "info");
   const infoSession = isRecord(info) ? safeGet(info, "session") : undefined;
   if (isRecord(infoSession)) {
     const nested = safeGet(infoSession, "id") ?? safeGet(infoSession, "sessionID");
-    if (typeof nested === "string" && nested.trim() !== "") return nested;
+    if (typeof nested === "string" && nested.trim() !== "") return nested.trim();
   }
   return null;
 }
@@ -12300,23 +12300,32 @@ const plugin = {
       if (toolsFailure === undefined) toolsFailure = message;
       notes.push(`tool registration degraded: ${message}`);
     };
-    // #653 (P3): the host fires transform 4-6x per setup; the operator
-    // signal is once per setup (catalog idempotence is unchanged). The
+    // #653 (P3): the host fires transform 4-6x per setup; repeated success
+    // lines are deduplicated per setup (catalog idempotence is unchanged).
+    // #293 keeps duplicate-only re-fires on the success path. #782/#824/#825:
+    // a new degraded signal on any fire (including a sync throw after a
+    // successful callback fire) must still warn loudly, and a recovery after
+    // an earlier degraded fire must still announce full registration. The
     // watchdog/cleanup never-fired WARNs are separate direct loudSignal
     // calls, so a late first fire still emits its signal after them.
-    let toolSignalEmitted = false;
+    let toolSuccessSignalEmitted = false;
+    const emittedToolDegradedSignals = new Set<string>();
     const emitToolSignal = (detail: string | undefined, count: number): void => {
-      if (toolSignalEmitted) return;
-      toolSignalEmitted = true;
-      if (detail !== undefined || count === 0) {
-        loudSignal(
-          hostCtx,
-          "warn",
-          `[teamwork] WARN: tool registration degraded: ${detail ?? "no tools registered"} (registered ${count} tools)`,
-        );
-      } else {
+      if (detail === undefined && count > 0) {
+        if (toolSuccessSignalEmitted) return;
+        toolSuccessSignalEmitted = true;
         loudSignal(hostCtx, "info", `[teamwork] registered ${count} tools`);
+        return;
       }
+      const degradedDetail = detail ?? "no tools registered";
+      const degradedKey = `${count}\u0000${degradedDetail}`;
+      if (emittedToolDegradedSignals.has(degradedKey)) return;
+      emittedToolDegradedSignals.add(degradedKey);
+      loudSignal(
+        hostCtx,
+        "warn",
+        `[teamwork] WARN: tool registration degraded: ${degradedDetail} (registered ${count} tools)`,
+      );
     };
     const reportRegistrationDisposeFailure = (label: string, error: unknown): void => {
       const message = `${label} dispose failed: ${errorMessage(error)}`;
@@ -12354,6 +12363,14 @@ const plugin = {
     };
     const invokeRetainedRegistrationDisposes = (): void => {
       for (const dispose of retainedRegistrationDisposes.splice(0)) dispose();
+    };
+    const retainTransformRegistrationDispose = (registration: unknown): void => {
+      const dispose = safeGet(registration, "dispose");
+      if (typeof dispose === "function") {
+        retainRegistrationDispose("tool registration", () =>
+          (dispose as () => unknown).call(registration),
+        );
+      }
     };
     try {
       const toolObj = safeGet(hostCtx, "tool");
@@ -12455,7 +12472,7 @@ const plugin = {
               loudSignal(
                 hostCtx,
                 "warn",
-                `[teamwork] WARN: tool registration degraded: tool.transform callback never fired within ${watchdogMs}ms (0 tools registered at watchdog; registration is deferred on v2.6.6, so it may still complete)`,
+                `[teamwork] WARN: tool registration degraded: tool.transform callback never fired within ${watchdogMs}ms (0 tools registered at watchdog; registration is deferred on v2.6.7, so it may still complete)`,
               );
             }, watchdogMs);
             // The watchdog must never keep a short-lived host process
@@ -12471,41 +12488,36 @@ const plugin = {
           if (typeof safeGet(transformResult, "then") === "function") {
             Promise.resolve(transformResult).then(
               (registration: unknown) => {
-                const dispose = safeGet(registration, "dispose");
-                if (typeof dispose === "function") {
-                  retainRegistrationDispose("tool registration", () =>
-                    (dispose as () => unknown).call(registration),
-                  );
-                }
+                retainTransformRegistrationDispose(registration);
               },
               (error: unknown) => {
                 transformRejected = true;
-                toolSignalEmitted = true;
                 clearWatchdog();
                 const message = `tool.transform failed: ${errorMessage(error)}`;
                 recordToolsFailure(message);
-                loudSignal(
-                  hostCtx,
-                  "warn",
-                  `[teamwork] WARN: tool registration degraded: ${message} (registered ${cumulativeRegistered.size} tools)`,
-                );
+                emitToolSignal(message, cumulativeRegistered.size);
+                toolSuccessSignalEmitted = true;
               },
             );
+          } else {
+            // #827: optional synchronous `{ dispose }` registration handles
+            // follow the same retained-dispose lifecycle as async ones (#782).
+            retainTransformRegistrationDispose(transformResult);
           }
         } catch (error) {
           const message = `tool.transform failed: ${errorMessage(error)}`;
           recordToolsFailure(message);
-          emitToolSignal(message, 0);
+          emitToolSignal(message, cumulativeRegistered.size);
         }
       } else {
         const message = "tool.transform unavailable; no tools registered";
         recordToolsFailure(message);
-        emitToolSignal(message, 0);
+        emitToolSignal(message, cumulativeRegistered.size);
       }
     } catch (error) {
       const message = `tool registration failed: ${errorMessage(error)}`;
       recordToolsFailure(message);
-      emitToolSignal(message, 0);
+      emitToolSignal(message, cumulativeRegistered.size);
     }
     // Hooks section (isolated per attempt inside registerHooks).
     let hooks: Record<string, HookHandler> = {};

@@ -457,7 +457,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect(toolByName(tools, "swarm_status").input.required).toEqual(["runId"]);
     expect(toolByName(tools, "swarm_kill").input.required).toEqual(["runId", "name"]);
     // Tier 3E-A: swarm_model's model is required only when effort is absent
-    // (enforced in execute); monitor_wait is the 18th tool.
+    // (enforced in execute); monitor_wait is the 17th of 19 registered tools.
     expect(toolByName(tools, "swarm_model").input.required).toEqual(["runId"]);
     expect(toolByName(tools, "monitor_wait").input.required).toEqual(["runId"]);
     expect(toolByName(tools, "swarm_models").input.required ?? []).toEqual([]);
