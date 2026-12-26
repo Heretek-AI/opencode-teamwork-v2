@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -234,6 +234,100 @@ describe("#823 callSessionID/eventSessionID normalize padded sessionIDs", () => 
       };
       beforeHandler(exactAfterPaddedBind);
       expect(exactAfterPaddedBind["effect"]).toBe("deny");
+    } finally {
+      cleanup?.();
+    }
+  });
+
+  test("legacy padded stored session binding stays matchable after caller normalization", async () => {
+    const projectDir = freshDir("823-legacy-padded");
+    const tools: ToolDefinition[] = [];
+    let permissionHandler: HookHandler | undefined;
+    let cleanup: SetupCleanup | undefined;
+    captureWarnLines(() => {
+      cleanup = plugin.setup(
+        asCtx({
+          location: { directory: projectDir },
+          tool: {
+            transform: (fn: (editor: ToolEditor) => void) =>
+              fn({
+                namespace: () => {},
+                add: (tool) => {
+                  tools.push(tool);
+                },
+              }),
+            hook: () => {},
+          },
+          permission: {
+            hook: (_name: string, handler: HookHandler) => {
+              permissionHandler = handler;
+            },
+          },
+        }),
+      );
+    });
+    try {
+      if (!cleanup) throw new Error("setup returned no cleanup");
+      if (!permissionHandler) throw new Error("permission evaluate handler not captured");
+      const run = core.createRun(projectDir, { goal: "legacy padded binding" });
+      core.addMember(run.runDir, { name: "carol", role: "worker", parentMember: "coordinator" });
+      core.addMember(run.runDir, { name: "dave", role: "worker", parentMember: "coordinator" });
+      const membersPath = join(run.runDir, "members.json");
+      const registry = JSON.parse(readFileSync(membersPath, "utf8")) as {
+        members: Array<{ name: string; sessionID: string | null }>;
+      };
+      const carol = registry.members.find((member) => member.name === "carol");
+      if (!carol) throw new Error("carol record missing");
+      carol.sessionID = " ses_legacy_padded ";
+      writeFileSync(membersPath, `${JSON.stringify(registry, null, 2)}\n`);
+
+      expect(core.memberBySession(run.runDir, "ses_legacy_padded")?.name).toBe("carol");
+      expect(core.memberBySession(run.runDir, " ses_legacy_padded ")?.name).toBe("carol");
+      let duplicateError: unknown;
+      try {
+        core.bindMemberSession(run.runDir, "dave", "ses_legacy_padded", "worker");
+      } catch (error) {
+        duplicateError = error;
+      }
+      expect(duplicateError).toBeInstanceOf(core.RunError);
+      expect((duplicateError as InstanceType<typeof core.RunError>).code).toBe("invalid_member");
+      expect(() =>
+        core.addMember(run.runDir, {
+          name: "erin",
+          parentMember: "coordinator",
+          sessionID: "ses_legacy_padded",
+        }),
+      ).toThrow();
+
+      const permission = (sessionID: string): Record<string, unknown> => {
+        const event: Record<string, unknown> = {
+          agent: "general",
+          action: "subagent",
+          sessionID,
+          effect: "allow",
+        };
+        permissionHandler?.(event);
+        return event;
+      };
+      expect(permission(" ses_legacy_padded ")["effect"]).toBe("deny");
+      expect(permission("ses_legacy_padded")["effect"]).toBe("deny");
+
+      const boardPost = toolByName(tools, "board_post");
+      const postedPadded = resultText(
+        await boardPost.execute(
+          { runId: run.runId, from: "carol", text: "legacy padded post" },
+          { agent: "worker", sessionID: " ses_legacy_padded " },
+        ),
+      );
+      expect(postedPadded.startsWith("ERROR:")).toBe(false);
+      const postedTrimmed = resultText(
+        await boardPost.execute(
+          { runId: run.runId, from: "carol", text: "trimmed post" },
+          { agent: "worker", sessionID: "ses_legacy_padded" },
+        ),
+      );
+      expect(postedTrimmed.startsWith("ERROR:")).toBe(false);
+      expect(core.readBoard(run.runDir, 0)).toHaveLength(2);
     } finally {
       cleanup?.();
     }

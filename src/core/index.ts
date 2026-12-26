@@ -1471,7 +1471,7 @@ function workflowDepthProtectedSessionIDs(
   for (const run of listing.runs) {
     for (const member of listMembers(run.runDir, options)) {
       if (member.state !== "killed" && member.sessionID !== null) {
-        protectedIDs.add(member.sessionID);
+        protectedIDs.add(member.sessionID.trim());
       }
     }
     for (const id of listPendingSessionRemovals(run.runDir, options)) protectedIDs.add(id);
@@ -2308,7 +2308,11 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   } // #334/#872: title absent is fine; present must match setRunTitle (#613).
   const title = record["title"];
   if (title !== undefined) {
-    if (typeof title !== "string" || hasControlChars(title) || persistedJsonStringBytes(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a control-character-free string within the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`);
+    // Legacy titles written before #840 measured raw UTF-8 bytes (so JSON
+    // escaping could push the persisted form past MAX_GOAL_BYTES). Keep the
+    // read-path bound compatible with both writers; new writes enforce the
+    // persisted-JSON byte cap in setRunTitle.
+    if (typeof title !== "string" || hasControlChars(title) || byteLength(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a control-character-free string within the ${MAX_GOAL_BYTES}-byte raw UTF-8 cap in ${runDir}`);
     out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
@@ -6105,12 +6109,13 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
     // #583: match addMember/bindMemberSession — a sessionID may be bound to
     // at most one LIVE member (killed tombstones may share it).
     if (member.state !== "killed" && member.sessionID !== null) {
-      if (seenLiveSessions.has(member.sessionID)) {
+      const normalizedSessionID = member.sessionID.trim();
+      if (seenLiveSessions.has(normalizedSessionID)) {
         return failInvalidMember(
           `members.json contains duplicate live sessionID binding "${member.sessionID}" in ${path}`,
         );
       }
-      seenLiveSessions.add(member.sessionID);
+      seenLiveSessions.add(normalizedSessionID);
     }
   }
   const channels = (ownField(raw, "channels") as unknown[]).map((entry, index) => parseStoredChannel(entry, index, path));
@@ -6331,8 +6336,11 @@ export function memberBySession(
 ): MemberRecord | null {
   if (typeof sessionID !== "string" || sessionID.trim() === "") return null;
   const registry = loadMembers(runDir, options);
-  const live = registry.members.find((member) => member.sessionID === sessionID && member.state !== "killed");
-  const found = live ?? registry.members.find((member) => member.sessionID === sessionID);
+  const target = sessionID.trim();
+  const matches = (member: MemberRecord): boolean =>
+    member.sessionID !== null && member.sessionID.trim() === target;
+  const live = registry.members.find((member) => matches(member) && member.state !== "killed");
+  const found = live ?? registry.members.find((member) => matches(member));
   return found === undefined ? null : cloneMember(found);
 }
 
@@ -6372,7 +6380,7 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
   const sessionID =
     ownField(input, "sessionID") === undefined || ownField(input, "sessionID") === null
       ? null
-      : requireRegistryString(input.sessionID, "sessionID");
+      : requireRegistryString(input.sessionID, "sessionID").trim();
   const agent =
     ownField(input, "agent") === undefined || ownField(input, "agent") === null ? null : requireRegistryString(input.agent, "agent");
   const validated: ValidatedAddMemberInput = {
@@ -6422,7 +6430,12 @@ export function addMember(
     }
     if (
       validated.sessionID !== null &&
-      registry.members.some((member) => member.sessionID === validated.sessionID && member.state !== "killed")
+      registry.members.some(
+        (member) =>
+          member.sessionID !== null &&
+          member.sessionID.trim() === validated.sessionID &&
+          member.state !== "killed",
+      )
     ) {
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
@@ -6510,7 +6523,7 @@ export function bindMemberSession(
   options?: BindMemberSessionOptions,
 ): MemberRecord {
   const dir = assertContainedRunDir(runDir, options);
-  const boundSessionID = requireRegistryString(sessionID, "sessionID");
+  const boundSessionID = requireRegistryString(sessionID, "sessionID").trim();
   let boundAgent: string | null | undefined;
   if (agent !== undefined) {
     boundAgent = agent === null ? null : requireRegistryString(agent, "agent");
@@ -6528,19 +6541,24 @@ export function bindMemberSession(
     if (member.state === "killed") {
       return failInvalidMember(`cannot bind a killed member: ${member.name}`);
     }
-    if (member.sessionID !== null && member.sessionID !== boundSessionID) {
+    const memberBoundSameSession =
+      member.sessionID !== null && member.sessionID.trim() === boundSessionID;
+    if (member.sessionID !== null && !memberBoundSameSession) {
       return failInvalidMember(`member ${member.name} is already bound to a different session`);
     }
     if (
       member.sessionID === null &&
       registry.members.some(
-        (other) => other.name !== member.name && other.sessionID === boundSessionID,
+        (other) =>
+          other.name !== member.name &&
+          other.sessionID !== null &&
+          other.sessionID.trim() === boundSessionID,
       )
     ) {
       return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
     }
     if (
-      member.sessionID === boundSessionID &&
+      memberBoundSameSession &&
       (boundAgent === undefined || boundAgent === member.agent) &&
       (boundRole === undefined || boundRole === member.role)
     ) {

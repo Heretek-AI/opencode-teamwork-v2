@@ -714,6 +714,14 @@ describe("#828 verifierShellMutation closes perl/builtin/here-string/time/find/a
         ["benign builtin printf", "builtin printf ok"],
         ["benign bash -c", "bash -c 'bun test'"],
         ["benign bash -c with positional arg", "bash -c 'echo hi' arg0"],
+        [
+          "benign bash -c positional output-like data",
+          `bash -c 'printf "%s\\n" "$1"' arg0 'a > report.txt'`,
+        ],
+        [
+          "benign bash -c positional mutation-like data",
+          "bash -c 'bun test' arg0 'sed -i s/a/b/ f'",
+        ],
         ["benign bash script file with here-string", "bash script.sh <<< 'sed -i s/a/b/ f'"],
         ["benign cat here-string", "cat <<< 'sed -i s/a/b/ f'"],
         ["benign time command", "time bun test"],

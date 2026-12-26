@@ -873,7 +873,7 @@ describe("#871 createChannel creator must be live", () => {
 });
 
 describe("#872 parseRunRecord read-path validation", () => {
-  test("loadRun rejects control chars in title and oversized goal/title; boundary values still load", () => {
+  test("loadRun rejects control chars in title and raw-oversized titles/goals; legacy escaped titles and boundary values still load", () => {
     const base = makeBase("872-read");
     const run = createRun(base.project, { runId: "run-872", ...base.opts });
     const runPath = join(run.runDir, "run.json");
@@ -897,6 +897,18 @@ describe("#872 parseRunRecord read-path validation", () => {
       title: "t".repeat(MAX_GOAL_BYTES + 1),
     });
     expectCode(() => loadRun(run.runDir, base.opts), "invalid_json");
+
+    // Legacy pre-#840 writer allowed raw UTF-8 bytes <= cap; escaped quotes
+    // can exceed persistedJsonStringBytes(MAX_GOAL_BYTES) while remaining
+    // readable and clearable.
+    const legacyEscapedTitle = '"'.repeat(32_769);
+    writeRecord(runPath, { ...original, title: legacyEscapedTitle });
+    const loadedLegacyTitle = loadRun(run.runDir, base.opts);
+    expect(loadedLegacyTitle.title).toBe(legacyEscapedTitle);
+    expectCode(() => setRunTitle(run.runDir, legacyEscapedTitle, base.opts), "invalid_input");
+    setRunTitle(run.runDir, null, base.opts);
+    expect(loadRun(run.runDir, base.opts).title).toBeUndefined();
+    writeRecord(runPath, original);
 
     const atCap = {
       ...original,

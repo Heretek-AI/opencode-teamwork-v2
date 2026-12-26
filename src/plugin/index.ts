@@ -768,6 +768,13 @@ function callSessionID(callCtx: unknown): string | null {
   return typeof nested === "string" && nested.trim() !== "" ? nested.trim() : null;
 }
 
+/** Compare session IDs after the same trim normalization callers apply (#823/CR). */
+function sameSessionID(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const normalizedLeft = left.trim();
+  return normalizedLeft !== "" && normalizedLeft === right.trim();
+}
+
 /** Execute-ctx host agent name for binding records; undefined when unusable. Never throws. */
 function callAgentName(callCtx: unknown): string | undefined {
   const agent = agentOf(callCtx);
@@ -1111,7 +1118,7 @@ function applyFirstTouchBinding(
     registerBoundSessionID(bound.sessionID, bound.name);
     return { member: bound, killed: false };
   }
-  if (member.sessionID !== sessionID) {
+  if (!sameSessionID(member.sessionID, sessionID)) {
     throw new InputError(
       `member ${member.name} is bound to a different session; revive the bound session or kill/re-add via coordinator (Tier 3D1)`,
     );
@@ -6543,7 +6550,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const sessionID = callSessionID(callCtx);
             const sessionMatches =
               current !== null &&
-              (current.sessionID === null || (sessionID !== null && sessionID === current.sessionID));
+              (current.sessionID === null || sameSessionID(sessionID, current.sessionID));
             // #381 (receipt side): the coordinator record never binds a
             // session, so "unbound" alone would let ANY session advance
             // the coordinator's lastReadSeq — a stall-detection input.
@@ -6553,7 +6560,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const coordinatorReceiptOk =
               memberKey !== "coordinator" ||
               isCoordinatorAgent(callCtx) ||
-              (current !== null && current.sessionID !== null && sessionID === current.sessionID);
+              (current !== null && sameSessionID(current.sessionID, sessionID));
             if (current !== null && sessionMatches && coordinatorReceiptOk) {
               const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
               bestEffortUpdateMember(
@@ -11120,7 +11127,7 @@ function verifierResolveXargsWrapper(args: string[]): VerifierShellResolution {
   return verifierCommandResolution(args.slice(index));
 }
 
-function verifierFindExecMutation(args: string[], depth: number): string | null {
+function verifierFindExecMutation(args: string[], depth: number, splitArgv = false): string | null {
   let index = 0;
   while (index < args.length) {
     const marker = args[index] ?? "";
@@ -11151,14 +11158,14 @@ function verifierFindExecMutation(args: string[], depth: number): string | null 
     }
     if (index < args.length) index += 1;
     if (commandWords.length > 0) {
-      const label = verifierContinueInspection({ kind: "command", words: commandWords }, depth);
+      const label = verifierContinueInspection({ kind: "command", words: commandWords }, depth, [], splitArgv);
       if (label !== null) return label;
     }
   }
   return null;
 }
 
-function verifierShellScriptFromArgs(args: string[]): string | null {
+function verifierShellScriptFromArgs(args: string[], splitArgv = false): string | null {
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
@@ -11193,12 +11200,13 @@ function verifierShellScriptFromArgs(args: string[]): string | null {
       if (foundC) {
         let scriptIndex = index + 1;
         if (args[scriptIndex] === "--") scriptIndex += 1;
-        const scriptWords = args.slice(scriptIndex);
-        if (scriptWords.length === 0) return null;
-        // #828: resources arrays lose argv quoting; inspect every trailing
-        // word after an unquoted -c as part of the script instead of only
-        // the first token.
-        return scriptWords.join(" ");
+        if (scriptIndex >= args.length) return null;
+        if (!splitArgv) return args[scriptIndex] ?? null;
+        // #828: split-array resources lose argv quoting; conservatively inspect
+        // every trailing word after an unquoted -c as part of the script instead
+        // of only the first token. Single-string resources preserve quoting, so
+        // positional arguments stay separate data and only the script is parsed.
+        return args.slice(scriptIndex).join(" ");
       }
       index += takesNextArg ? 2 : 1;
       continue;
@@ -11253,13 +11261,14 @@ function verifierContinueInspection(
   resolution: VerifierShellResolution,
   depth: number,
   stdinScripts: string[] = [],
+  splitArgv = false,
 ): string | null {
   if (resolution.kind === "none") return null;
   if (depth >= VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   if (resolution.kind === "script") {
-    return verifierAnalyzeShellScript(resolution.script, depth + 1);
+    return verifierAnalyzeShellScript(resolution.script, depth + 1, splitArgv);
   }
-  return verifierInspectCommand(resolution.words, depth + 1, stdinScripts);
+  return verifierInspectCommand(resolution.words, depth + 1, stdinScripts, splitArgv);
 }
 
 function verifierStripCommandPrefix(words: string[]): number {
@@ -11292,6 +11301,7 @@ function verifierInspectCommand(
   words: string[],
   depth: number,
   stdinScripts: string[] = [],
+  splitArgv = false,
 ): string | null {
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   const index = verifierStripCommandPrefix(words);
@@ -11301,77 +11311,77 @@ function verifierInspectCommand(
   const args = words.slice(index + 1);
 
   if (command === "env") {
-    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "command") {
-    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "exec") {
-    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "nohup") {
-    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "time") {
     const outputMutation = verifierTimeOutputMutation(args);
     if (outputMutation !== null) return outputMutation;
-    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "sudo" || command === "doas") {
-    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "nice") {
-    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "ionice") {
-    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "timeout") {
-    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "stdbuf") {
-    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "setsid") {
-    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "watch") {
-    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "busybox") {
-    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "xargs") {
-    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts, splitArgv);
   }
-  if (command === "find") return verifierFindExecMutation(args, depth);
+  if (command === "find") return verifierFindExecMutation(args, depth, splitArgv);
   if (command === "npx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts, splitArgv);
   }
   if (command === "bunx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts, splitArgv);
   }
   if (command === "bun") {
-    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "npm") {
-    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "pnpm") {
-    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (command === "yarn") {
-    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts);
+    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
-    const script = verifierShellScriptFromArgs(args);
+    const script = verifierShellScriptFromArgs(args, splitArgv);
     if (script !== null) {
-      return verifierContinueInspection({ kind: "script", script }, depth);
+      return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv);
     }
     if (!verifierShellReadsScriptFromStdin(args)) return null;
     for (const stdinScript of stdinScripts) {
       if (stdinScript.trim() === "") continue;
-      const label = verifierContinueInspection({ kind: "script", script: stdinScript }, depth);
+      const label = verifierContinueInspection({ kind: "script", script: stdinScript }, depth, [], splitArgv);
       if (label !== null) return label;
     }
     return null;
@@ -11379,7 +11389,7 @@ function verifierInspectCommand(
   if (command === "eval") {
     const script = args.join(" ");
     if (script.trim() === "") return null;
-    return verifierContinueInspection({ kind: "script", script }, depth);
+    return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv);
   }
   if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
   if (command === "tee") return verifierTeeMutation(args);
@@ -11388,24 +11398,28 @@ function verifierInspectCommand(
   return verifierFormatterMutation(command, args);
 }
 
-function verifierAnalyzeShellSegment(segment: VerifierShellSegment, depth: number): string | null {
+function verifierAnalyzeShellSegment(
+  segment: VerifierShellSegment,
+  depth: number,
+  splitArgv = false,
+): string | null {
   for (const redirect of segment.redirects) {
     if (redirect.fdDup && (verifierIsDigits(redirect.target) || redirect.target === "-")) continue;
     if (!verifierAllowedShellTarget(redirect.target)) return "output redirection into a file";
   }
   for (const substitution of segment.substitutions) {
     if (substitution.trim() === "") continue;
-    const label = verifierContinueInspection({ kind: "script", script: substitution }, depth);
+    const label = verifierContinueInspection({ kind: "script", script: substitution }, depth, [], splitArgv);
     if (label !== null) return label;
   }
-  return verifierInspectCommand(segment.words, depth, segment.stdinScripts);
+  return verifierInspectCommand(segment.words, depth, segment.stdinScripts, splitArgv);
 }
 
-function verifierAnalyzeShellScript(script: string, depth: number): string | null {
+function verifierAnalyzeShellScript(script: string, depth: number, splitArgv = false): string | null {
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   const segments = verifierParseShell(script);
   for (const segment of segments) {
-    const label = verifierAnalyzeShellSegment(segment, depth);
+    const label = verifierAnalyzeShellSegment(segment, depth, splitArgv);
     if (label !== null) return label;
   }
   return null;
@@ -11445,8 +11459,10 @@ function verifierShellMutation(event: unknown): string | null {
     return "unreadable shell resources";
   }
   const parts: string[] = [];
+  let splitArgv = false;
   try {
     if (Array.isArray(resources)) {
+      splitArgv = true;
       for (const r of resources) {
         // #820: a non-string element means the shell command cannot be
         // fully inspected (matching the scalar non-string fail-closed path).
@@ -11463,12 +11479,12 @@ function verifierShellMutation(event: unknown): string | null {
   }
   const joined = parts.join(" ");
   if (joined.trim() !== "") {
-    const mutation = verifierAnalyzeShellScript(joined, 0);
+    const mutation = verifierAnalyzeShellScript(joined, 0, splitArgv);
     if (mutation !== null) return mutation;
   }
   for (const part of parts) {
     if (part.trim() === "") continue;
-    const mutation = verifierAnalyzeShellScript(part, 0);
+    const mutation = verifierAnalyzeShellScript(part, 0, splitArgv);
     if (mutation !== null) return mutation;
   }
   return null;

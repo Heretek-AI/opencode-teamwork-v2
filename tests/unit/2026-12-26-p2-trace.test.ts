@@ -386,6 +386,34 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
     });
   }, 30_000);
 
+  test("stream-json Cookie redaction preserves valid JSON records", () => {
+    const lineFromText = `{"text":"Cookie: token=${COOKIE_FIRST}; session_id=${COOKIE_SECOND}","type":"text"}`;
+    const lineFromKey = `{"Cookie":"a=${COOKIE_FIRST}; b=${COOKIE_SECOND}","type":"cookie"}`;
+    const stubBody = `printf '%s\\n' '${lineFromText}' '${lineFromKey}'`;
+    withFixture(stubBody, (fixture) => {
+      const result = runHarness(fixture, [
+        "--model",
+        LOCKED_MODEL,
+        "--output-format",
+        "stream-json",
+        "--print=stream json cookie redaction test",
+      ]);
+      expect(result.status).toBe(0);
+      expect(result.spawned).toBe(true);
+      const stream = readIfExists(join(result.bundle, "stream.jsonl"));
+      const lines = stream.trim().split("\n");
+      expect(lines).toHaveLength(2);
+      const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(records[0]?.["type"]).toBe("text");
+      expect(records[0]?.["text"]).toBe("Cookie: [REDACTED]");
+      expect(records[1]?.["type"]).toBe("cookie");
+      expect(records[1]?.["Cookie"]).toBe("[REDACTED]");
+      expect(stream).not.toContain(COOKIE_FIRST);
+      expect(stream).not.toContain(COOKIE_SECOND);
+      expectManifestStrict(result.bundle);
+    });
+  }, 30_000);
+
   test("all three synced pattern lists are tuple-identical and redact every shape", () => {
     const source = readFileSync(HARNESS, "utf8");
     const blockRe = /(patterns|_argv_patterns|_redact_patterns) = \[([\s\S]*?)\n\]/g;
@@ -428,6 +456,30 @@ describe("trace-agy 2026-12-26 P2 (836) redaction leaks", () => {
         input: `cookie-hdr: 'Cookie: token=${COOKIE_FIRST}; csrf=${CSRF_CANARY}'`,
         absent: [COOKIE_FIRST, CSRF_CANARY],
         present: ["Cookie: [REDACTED]"],
+      },
+      {
+        name: "cookie-json-text-record-boundary",
+        input: `{"text":"Cookie: token=${COOKIE_FIRST}; session_id=${COOKIE_SECOND}","type":"text"}`,
+        absent: [COOKIE_FIRST, COOKIE_SECOND],
+        present: ['"Cookie: [REDACTED]"', '"type":"text"'],
+      },
+      {
+        name: "cookie-quoted-value-preserves-quotes",
+        input: `Cookie: "token=${COOKIE_FIRST}; session_id=${COOKIE_SECOND}"; other=x`,
+        absent: [COOKIE_FIRST, COOKIE_SECOND],
+        present: ['Cookie: "[REDACTED]"', "other=x"],
+      },
+      {
+        name: "cookie-escaped-json-boundary",
+        input: String.raw`{"text":"Cookie: token=${COOKIE_FIRST}\",\"next\":2"}`,
+        absent: [COOKIE_FIRST],
+        present: [String.raw`Cookie: [REDACTED]\",`],
+      },
+      {
+        name: "flag-password-newline",
+        input: "run --password\nFAKE_NEWLINE_CANARY end",
+        absent: ["FAKE_NEWLINE_CANARY"],
+        present: ["--password\n[REDACTED]"],
       },
       {
         name: "set-cookie-multi-value",

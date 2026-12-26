@@ -666,6 +666,11 @@ describe("2026-12-26 P3 #885 GT with_budget validation parity gap", () => {
     if (!s42.includes("0x9a68dd8")) {
       problems.push("GT §4.2 omits agy 1.6.4 with_budget anchor 0x9a68dd8");
     }
+    if (!s42.includes("2147483.647") || !s42.includes("2,147,483,647")) {
+      problems.push(
+        "GT §4.2 omits the 2147483.647-second (2,147,483,647 ms) max_seconds/timeout ceiling",
+      );
+    }
     if (!/positive integer|int[^\n]{0,30}>=?\s*1|≥\s*1/i.test(s42)) {
       problems.push(
         "GT §4.2 omits agy positive-integer requirement for max_tokens/max_agents",
@@ -680,6 +685,11 @@ describe("2026-12-26 P3 #885 GT with_budget validation parity gap", () => {
       problems.push("GT §11 omits the wfWithBudget shipped parity-gap note");
     }
     const s11 = s11Windows.join("\n");
+    if (!s11.includes("2147483.647") || !s11.includes("2,147,483,647")) {
+      problems.push(
+        "GT §11 omits the 2147483.647-second (2,147,483,647 ms) max_seconds/timeout ceiling",
+      );
+    }
     if (!/max_tokens:\s*0|0\b/.test(s11)) {
       problems.push("GT §11 omits zero-limit acceptance");
     }
