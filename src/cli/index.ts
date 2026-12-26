@@ -574,13 +574,13 @@ const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
  * direct child printed its version and exited; a plain `spawnSync`
  * waits for EOF, burns the full timeout, and discards the good version.
  * The supervisor does not inherit into the grandchild (the grandchild
- * inherits only the target's pipes), and it exits as soon as the target
- * exits (+ a short drain grace for already-buffered pipe data), so the
- * parent `spawnSync` returns promptly with the captured output. The
- * supervisor enforces the same timeout SIGKILL (#152) and per-stream
- * byte cap (#431, overflow kills the target) and reports one JSON line.
- * Written to a fresh 0600 temp dir per probe and removed afterwards;
- * if it cannot run, the caller falls back to the direct spawnSync path.
+ * inherits only the target's pipes), exits as soon as the target exits
+ * (+ a short drain grace), and returns promptly with captured output.
+ * It enforces the same timeout SIGKILL (#152) and per-stream byte cap
+ * (#431, overflow kills the target), reporting one JSON line with base64
+ * streams (#852: JSON escaping expands 16MiB NUL to ~96MiB > maxBuffer).
+ * Written to a fresh 0600 temp dir per probe, removed afterwards; if it
+ * cannot run, the caller falls back to the direct spawnSync path.
  */
 const PROBE_SUPERVISOR_SOURCE = `
 import { spawn } from "node:child_process";
@@ -589,8 +589,8 @@ const cmd = argv[0];
 const timeoutMs = Number(argv[1]);
 const maxBytes = Number(argv[2]);
 const args = argv.slice(3);
-let stdout = "";
-let stderr = "";
+const stdoutChunks = [];
+const stderrChunks = [];
 let outBytes = 0;
 let errBytes = 0;
 let overflow = false;
@@ -607,7 +607,7 @@ function finish(code, signal) {
   clearTimeout(timer);
   try { child.stdout.destroy(); } catch (destroyError) { void destroyError; }
   try { child.stderr.destroy(); } catch (destroyError) { void destroyError; }
-  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdout: stdout, stderr: stderr }) + "\\n");
+  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdoutBase64: Buffer.concat(stdoutChunks).toString("base64"), stderrBase64: Buffer.concat(stderrChunks).toString("base64") }) + "\\n");
 }
 let child;
 try {
@@ -627,12 +627,12 @@ child.on("error", function (err) {
 });
 child.stdout.on("data", function (chunk) {
   outBytes += chunk.length;
-  if (outBytes <= maxBytes) { stdout += chunk.toString("utf8"); }
+  if (outBytes <= maxBytes) { stdoutChunks.push(chunk); }
   else if (!overflow) { overflow = true; killTarget(); }
 });
 child.stderr.on("data", function (chunk) {
   errBytes += chunk.length;
-  if (errBytes <= maxBytes) { stderr += chunk.toString("utf8"); }
+  if (errBytes <= maxBytes) { stderrChunks.push(chunk); }
   else if (!overflow) { overflow = true; killTarget(); }
 });
 child.on("exit", function (code, signal) {
@@ -644,8 +644,8 @@ child.on("exit", function (code, signal) {
  * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
  * JSON report onto the discriminated probe result (same ordering as the
  * direct path: timeout > not_found > ENOBUFS > signal > error > exit
- * code > parse). Returns null when the supervisor could not run or its
- * report is unusable — the caller then falls back to direct spawnSync.
+ * code > parse). Returns null only when the supervisor could not run; transport
+ * ENOBUFS (#852) fails closed instead of falling back to direct spawnSync.
  */
 function probeViaSupervisor(
   resolvedCommand: string,
@@ -669,18 +669,18 @@ function probeViaSupervisor(
         shell: false,
       },
     );
+    const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    if (spawnErrCode === "ENOBUFS") return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
     const outText = typeof result.stdout === "string" ? result.stdout : "";
     const lastLine = outText.trim().split("\n").pop() ?? "";
     let report: unknown;
     try {
       report = JSON.parse(lastLine) as unknown;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
     if (typeof report !== "object" || report === null) return null;
     const rec = report as Record<string, unknown>;
-    const reportStdout = typeof rec["stdout"] === "string" ? rec["stdout"] : "";
-    const reportStderr = typeof rec["stderr"] === "string" ? rec["stderr"] : "";
+    const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
+    const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
     if (rec["timedOut"] === true) return { status: "timeout" };
     if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
     if (rec["overflow"] === true) {
@@ -1353,39 +1353,21 @@ type PluginCheck =
   | { state: "missing"; path: string }
   | { state: "invalid"; path: string; reason: string };
 
+// #851: 16 MiB read cap for plugin candidates (mirrors probe/git caps).
+const PLUGIN_CANDIDATE_MAX_BYTES = 16 * 1024 * 1024;
+
 /**
- * Parse-only syntax probe for a plugin candidate (#437): `doctor` must
- * not report a garbage/truncated file as "(found)", but it must also
- * never EXECUTE or import the candidate — doctor is a diagnostic, and
- * the candidate is operator-supplied code the host has not loaded.
- * `Bun.Transpiler.transformSync` parses/transpiles without executing
- * (the shipped runtime is Bun: `engines` + the `#!/usr/bin/env bun`
- * shebang + `--target=bun` dist bundles), so a syntax error is
- * reported invalid while valid JS/TS stays "found". Residual, stated
- * honestly: a syntactically valid file that is not a plugin still
- * reads "found" here — the load verdict belongs to the host, whose
- * "failed to load plugin" log is the backstop; this probe removes the
- * silent pass for files that cannot even parse. Without a Bun
- * transpiler the probe fails closed (invalid) rather than reverting
- * to the old stat-only pass.
+ * Parse-only syntax probe for a plugin candidate (#437): `doctor` must never
+ * EXECUTE or import the candidate; `Bun.Transpiler.transformSync` parses it
+ * without executing (shipped runtime is Bun; `--target=bun` bundles).
+ * Without a Bun transpiler the probe fails closed (invalid), never
+ * reverting to the old stat-only pass.
  */
-function pluginSyntaxError(path: string): string | null {
+function pluginSyntaxError(path: string, code: string): string | null {
   type TranspilerCtor = new (options: { loader: string }) => { transformSync: (code: string) => unknown };
   const transpilerCtor = (globalThis as { Bun?: { Transpiler?: unknown } }).Bun?.Transpiler;
   if (typeof transpilerCtor !== "function") return "parse probe unavailable (Bun runtime required)";
-  let code: string;
-  try {
-    code = readFileSync(path, "utf8");
-  } catch (error) {
-    return errorMessageOf(error);
-  }
-  const loader = path.endsWith(".tsx")
-    ? "tsx"
-    : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")
-      ? "ts"
-      : path.endsWith(".jsx")
-        ? "jsx"
-        : "js";
+  const loader = path.endsWith(".tsx") ? "tsx" : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts") ? "ts" : path.endsWith(".jsx") ? "jsx" : "js";
   try {
     new (transpilerCtor as TranspilerCtor)({ loader }).transformSync(code);
     return null;
@@ -1395,20 +1377,38 @@ function pluginSyntaxError(path: string): string | null {
 }
 
 function checkPluginCandidate(path: string): PluginCheck {
-  let stat;
+  // #851: single O_NOFOLLOW|O_NONBLOCK open, fstat on that fd, bounded read
+  // from the same fd (CodeQL js/file-system-race; #379 FIFO guard).
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number;
   try {
-    stat = statSync(path);
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { state: "missing", path };
+    if (code === "ELOOP") return { state: "invalid", path, reason: "is a symbolic link, not a regular file" };
     return { state: "invalid", path, reason: errorMessageOf(error) };
   }
-  if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
-  if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
-  if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
-  const syntaxError = pluginSyntaxError(path);
-  if (syntaxError !== null) return { state: "invalid", path, reason: syntaxError };
-  return { state: "ok", path };
+  let result: PluginCheck;
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isDirectory()) result = { state: "invalid", path, reason: "is a directory, not a file" };
+    else if (!stat.isFile()) result = { state: "invalid", path, reason: "is not a regular file" };
+    else if (stat.size === 0) result = { state: "invalid", path, reason: "empty file" };
+    else if (stat.size > PLUGIN_CANDIDATE_MAX_BYTES) result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
+    else {
+      const syntaxError = pluginSyntaxError(path, readFileSync(fd, "utf8"));
+      result = syntaxError === null ? { state: "ok", path } : { state: "invalid", path, reason: syntaxError };
+    }
+  } catch (error) {
+    result = { state: "invalid", path, reason: errorMessageOf(error) };
+  }
+  const closeError = closeFdReporting(fd);
+  if (closeError !== undefined) {
+    const base = result.state === "invalid" ? `${result.reason}; close failed: ${closeError}` : `close failed: ${closeError}`;
+    return { state: "invalid", path, reason: base };
+  }
+  return result;
 }
 
 /**
@@ -2068,9 +2068,12 @@ function validateModelRefField(field: string, value: string): string | undefined
   if (hasControlChars(value)) {
     return `model ref.${field} must not contain control characters: ${safeBoundedEcho(value)}`;
   }
-  const bytes = new TextEncoder().encode(value).length;
+  // #850: match core `registryStringFailure` (#410/#752): persisted model refs
+  // are JSON-escaped in run.json/members.json, so escaping expansion counts
+  // toward the 1024-byte cap (e.g. backslashes/quotes/lone surrogates).
+  const bytes = persistedJsonStringBytes(value);
   if (bytes > MAX_REGISTRY_STRING_BYTES) {
-    return `model ref.${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (UTF-8, got ${bytes})`;
+    return `model ref.${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`;
   }
   return undefined;
 }
