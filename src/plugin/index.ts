@@ -1939,12 +1939,12 @@ function assertNotDeniedByFrontmatter(
   }
 }
 
-/** True when a bound member legitimately owns a standing role (#655/#766). */
+/** True when a bound member legitimately owns a standing role (#655/#766/#833). */
 function boundMemberOwnsStandingRole(member: MemberRecord, role: string): boolean {
   if (role === "coordinator") return member.name === "coordinator";
   if (role !== "monitor" && role !== "verifier" && role !== "narrator") return false;
-  if (new RegExp(`^${role}(-\\d+)?$`).test(member.name)) return true;
-  return agentTokens(member.role).includes(role);
+  // #833: exact standing-role value only — no hyphen tokenization of member.role.
+  return member.role.trim().toLowerCase() === role;
 }
 
 /**
@@ -8350,17 +8350,31 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
-        // #724: binding over claimed authority — a session bound to a
-        // non-coordinator member may not post standing-role monitor alerts
-        // by claiming coordinator; only a bound monitor-role member may run
-        // the tick as monitor. No state/quota scan/board post before denial.
+        // #724/#829/#833: binding over claimed authority — a session bound
+        // to a non-coordinator member may not post standing-role monitor
+        // alerts by claiming coordinator; only a live target-run bound
+        // exact-monitor-role member may run the tick as monitor, and a killed
+        // bound member retains no standing-role authority in any run. No
+        // state/quota scan/board post before denial.
         const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
-        if (boundCaller !== null && boundCaller.name !== "coordinator") {
-          const boundMemberIsMonitor = agentTokens(boundCaller.role).some((token) => token === "monitor");
-          if (agent !== "monitor" || !boundMemberIsMonitor) {
+        if (boundCaller !== null) {
+          if (boundCaller.state === "killed") {
             throw new InputError(
-              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
+              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
             );
+          }
+          const targetBound = targetRunBoundMember(runDir, callCtx);
+          if (targetBound === null) {
+            throw new InputError(
+              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a target-run bound monitor member may post standing-role monitor alerts`,
+            );
+          }
+          if (targetBound.name !== "coordinator") {
+            if (agent !== "monitor" || !boundMemberOwnsStandingRole(targetBound, "monitor")) {
+              throw new InputError(
+                `monitor_wait denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
+              );
+            }
           }
         }
         // #361: episode state is per caller session (fallback: agent), so a
@@ -8423,16 +8437,25 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (timeoutMs > 0 && Date.now() >= callDeadline) {
             return jsonResult({ outcome: "timeout", report });
           }
-          // #739: the quota/error scan awaits host calls; the board or member
-          // registry may have changed meanwhile (a coordinator [done] landing
-          // at the head, or any external post). Re-read before any alert post
-          // or quiet-tick decision so a stale pre-scan [stall] can never push
+          // #739/#877: the quota/error scan awaits host calls; the board or
+          // member registry may have changed meanwhile (a coordinator [done]
+          // landing at the head, any external post, or a non-board member
+          // state/kill transition). Re-read before any alert post or
+          // quiet-tick decision so a stale pre-scan [stall] can never push
           // the board head past [done], and external churn is judged fresh.
           const freshBoard = readBoard(runDir, 0);
           const freshRegistry = loadMembers(runDir);
           const freshMembers = freshRegistry.members;
           const freshHeadSeq =
             freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
+          const freshHasLiveNonMonitor = freshMembers.some(
+            (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
+          );
+          if (!freshHasLiveNonMonitor) {
+            state.quietStreak = 0;
+            state.quietSignature = null;
+            return jsonResult({ outcome: "dormant", reason: "no-live-members" });
+          }
           const freshDoneSeq = monitorDoneSeq(freshBoard);
           if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
             state.quietStreak = 0;
@@ -8441,14 +8464,39 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
           // Own scan posts (quota/error) and their member-state side effects
           // are excluded from same-slice re-evaluation (preserving #344);
-          // another author's board move invalidates the pre-scan report.
+          // another author's board move or an external non-monitor member
+          // state/kill transition invalidates the pre-scan report (#877).
           const externalBoardMove = freshBoard.some(
             (message) => message.seq > headSeq && message.from !== "monitor",
           );
+          const preScanByName = new Map(members.map((member) => [member.name, member]));
+          let externalMemberMove = freshMembers.length !== members.length;
+          for (const fresh of freshMembers) {
+            if (externalMemberMove) break;
+            const previous = preScanByName.get(fresh.name);
+            if (previous === undefined) {
+              externalMemberMove = true;
+              break;
+            }
+            if (fresh.state === previous.state) continue;
+            if (
+              fresh.state === "error" &&
+              freshBoard.some(
+                (message) =>
+                  message.seq > headSeq &&
+                  message.from === "monitor" &&
+                  message.text.startsWith(`@${fresh.name} [error] `),
+              )
+            ) {
+              continue;
+            }
+            externalMemberMove = true;
+            break;
+          }
           let sliceReport = report;
           let sliceMembers = members;
           let sliceHeadSeq = headSeq;
-          if (externalBoardMove) {
+          if (externalBoardMove || externalMemberMove) {
             sliceReport = detectStall(
               {
                 members: freshMembers,
@@ -8915,7 +8963,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             record.runtime.callerSessionID === sessionID;
           const tokens = agentTokensForDeny(callCtx);
           const subagentToken = tokens.some((token) => SWARM_SUBAGENT_ROLES.has(token));
-          const coordinatorClaim = tokens.includes("coordinator");
+          // #830: cancel:true requires exact coordinator identity
+          // (isCoordinatorAgent, matching plan_write/swarm_title), not a
+          // token-substring coordinator claim; absent/empty agent keeps its
+          // documented legacy posture.
+          const coordinatorClaim = isCoordinatorAgent(callCtx);
           const denyCancel =
             !ownerSession &&
             (subagentToken || (!coordinatorClaim && tokens.length > 0));
@@ -11579,9 +11631,17 @@ function assertBoardPostStandingRoleBinding(
       `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority and may not post as ${authorRole}`,
     );
   }
-  if (!boundMemberOwnsStandingRole(boundCaller, authorRole)) {
+  // #829: standing-role grants come from the TARGET run's binding; the
+  // project-wide effective binding above is a veto only.
+  const targetBound = targetRunBoundMember(runDir, callCtx);
+  if (targetBound === null) {
     throw new InputError(
-      `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as ${authorRole}; the binding is the authority, only the ${authorRole} may post as ${authorRole}`,
+      `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and retains no standing-role authority to post as ${authorRole}; the binding is the authority, only a target-run bound ${authorRole} may post as ${authorRole}`,
+    );
+  }
+  if (!boundMemberOwnsStandingRole(targetBound, authorRole)) {
+    throw new InputError(
+      `board_post denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as ${authorRole}; the binding is the authority, only the ${authorRole} may post as ${authorRole}`,
     );
   }
 }
@@ -11625,9 +11685,22 @@ function assertViewWriteBindingVeto(
 ): void {
   const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
   if (boundCaller === null) return;
-  if (boundCaller.name === "coordinator" || boundMemberOwnsStandingRole(boundCaller, "narrator")) return;
+  if (boundCaller.state === "killed") {
+    throw new InputError(
+      `view_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority and may not write view as ${boundedEcho(agent)}`,
+    );
+  }
+  // #829: standing-role grants come from the TARGET run's binding; the
+  // project-wide effective binding above is a veto only.
+  const targetBound = targetRunBoundMember(runDir, callCtx);
+  if (targetBound === null) {
+    throw new InputError(
+      `view_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and must not write view as ${boundedEcho(agent)}; the binding is the authority, only a target-run coordinator or narrator-role member may write view.json`,
+    );
+  }
+  if (targetBound.name === "coordinator" || boundMemberOwnsStandingRole(targetBound, "narrator")) return;
   throw new InputError(
-    `view_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write view as ${boundedEcho(agent)}; the binding is the authority, only the coordinator or a narrator-role member may write view.json`,
+    `view_write denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write view as ${boundedEcho(agent)}; the binding is the authority, only the coordinator or a narrator-role member may write view.json`,
   );
 }
 
