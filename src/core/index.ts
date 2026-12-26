@@ -4972,11 +4972,11 @@ function appendUnderLock(
   // lock was removed/replaced while we waited (CodeRabbit #111 Major).
   boardLockOwnershipCheckHookForTest?.(lockPath, "before-seq");
   assertBoardLockOwned(lock, lockPath);
-  // #312: registry enforcement at the core seam, under the same lock as
-  // registry mutations (so a kill cannot race the check). Unregistered
-  // authors and killed members never mint board records through core;
-  // a corrupt members.json fails closed via the loader (repairMembers
-  // is the recovery surface, #307). System authors pass by name (above).
+  // #312/#857: registry enforcement under the lock — unregistered/killed/narrator
+  // authors fail closed; corrupt members.json fails closed via loader (repairMembers
+  // #307); system authors pass by name above.
+  const narratorAuthor = validated.from === "narrator" || /^narrator-\d+$/.test(validated.from);
+  if (narratorAuthor) fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
   const registry = loadMembersUnlocked(dirname(boardPath));
   const authorRecord = registry.members.find((member) => member.name === validated.from);
   if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
