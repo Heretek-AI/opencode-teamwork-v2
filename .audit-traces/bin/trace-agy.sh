@@ -19,9 +19,9 @@
 #   command.json stdout.log stderr.log stream.jsonl subprocesses.log
 #   fs-diff.patch state-snapshot/ agent-traces/ MANIFEST.sha256
 #   skipped-files.log (files newer than the start marker that were NOT
-#   copied, with path + reason: size/filter/binary/copy-missing/
+#   copied, with path + reason: size/filter/binary/symlink/copy-missing/
 #   unattributed/snapshot-only — workspace/<path> entries use
-#   reason=size|binary|copy-missing; a final completeness pass records
+#   reason=size|binary|symlink|copy-missing; a final completeness pass records
 #   copy/redact failures and late arrivals as copy-missing before the
 #   MANIFEST is written (#355), so an incomplete capture is
 #   self-evident from the bundle instead of hidden by MANIFEST)
@@ -50,7 +50,8 @@
 # progress artifacts) are uniformly size-capped (<10M), binary-screened
 # (NUL/non-UTF-8 omitted) and text-redacted before entering the bundle —
 # including *.db/*.sqlite*/*.pb (no extension exemption); omissions are
-# logged workspace/<path> reason=size|binary (#629). ~/.gemini
+# logged workspace/<path> reason=size|binary (#629) and workspace symlinks
+# (never followed/copied) reason=symlink (#767). ~/.gemini
 # conversation DBs and root/implicit/annotations *.pb stay local-only
 # byte-for-byte copies under their own <10M cap.
 #
@@ -164,6 +165,24 @@ while [ $# -gt 0 ]; do
 done
 [ $# -ge 1 ] || die_usage
 AGY_ARGS=("$@")
+# #733: validate --timeout as a positive decimal integer BEFORE it can
+# reach GNU timeout(1) or any bundle/agy handling. Reject empty/0/negative/
+# non-numeric/option-shaped values (e.g. --timeout=--version) instead of
+# letting timeout(1) parse them as options or letting 0 disable the bound.
+TIMEOUT_SECS_RAW="$TIMEOUT_SECS"
+case "$TIMEOUT_SECS" in
+'' | *[!0-9]*)
+  echo "ERROR: --timeout must be a positive integer number of seconds (got '$TIMEOUT_SECS_RAW')" >&2
+  exit 64
+  ;;
+esac
+# Strip leading zeroes as text (no arithmetic/octal handling): a non-empty
+# all-zero value then normalizes to empty and is rejected as non-positive.
+TIMEOUT_SECS="$(printf '%s' "$TIMEOUT_SECS" | sed 's/^0*//')"
+if [ -z "$TIMEOUT_SECS" ]; then
+  echo "ERROR: --timeout must be a positive integer number of seconds (got '$TIMEOUT_SECS_RAW')" >&2
+  exit 64
+fi
 [ -n "$WORKSPACE" ] || WORKSPACE="$PWD"
 WORKSPACE="$(cd "$WORKSPACE" 2>/dev/null && pwd)" || {
   echo "ERROR: workspace not a directory: $WORKSPACE" >&2; exit 64
@@ -223,40 +242,43 @@ patterns = [
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
     # Single-pass fallback for an unterminated PRIVATE KEY block: find
     # headers with a bounded-label scan and truncate at the first one,
     # instead of rescanning the tail for every unmatched BEGIN header.
-    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
 try:
     text = open(src, "rb").read().decode("utf-8", "replace")
@@ -278,7 +300,8 @@ note_sort_failure() { # note_sort_failure <site> <rc>: stage a sort-failure mark
 }
 
 snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
-  local dir="$1" out="$2" rc=0 entries=0
+  local dir="$1" out="$2" rc=0 entries=0 errfile="" stagefile=""
+  local f_rc="" h_rc="" s_rc="" loop_only=0 loop_lines=0 line=""
   : >"$out"
   if [ -d "$dir" ]; then
     # Fail-closed (#661 P1): pipefail is scoped to this subshell so a
@@ -298,10 +321,48 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
     # as well; the +1 sentinel plus the post-count below makes cap
     # truncation deterministically detectable (a SIGPIPE race with
     # <=pipe-buffer excess lines would otherwise pass rc=0).
+    errfile="$(mktemp "$RAW_DIR/snapshot-stderr.XXXXXX")" || errfile="$RAW_DIR/snapshot-stderr.$$"
+    stagefile="$(mktemp "$RAW_DIR/snapshot-stage.XXXXXX")" || stagefile="$RAW_DIR/snapshot-stage.$$"
+    : >"$errfile"
+    : >"$stagefile"
     (
       set -o pipefail
-      cd "$dir" && timeout "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>/dev/null | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      cd "$dir" || exit 1
+      LC_ALL=C timeout -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      st=("${PIPESTATUS[@]}")
+      printf '%s %s %s\n' "${st[0]:-1}" "${st[1]:-1}" "${st[2]:-1}" >"$stagefile"
+      rc_stage=0
+      for code in "${st[@]}"; do
+        if [ "$code" -ne 0 ]; then rc_stage="$code"; fi
+      done
+      exit "$rc_stage"
     ) || rc=$?
+    # #795: GNU `find -follow` reports a symlink cycle on stderr and exits
+    # 1 even though every non-cyclic entry was printed. Treat that as
+    # benign ONLY when find was the failing stage (rc=1), head and sort
+    # both succeeded, and stderr contains nothing but GNU loop
+    # diagnostics (LC_ALL=C pins the diagnostic text). A sort/head
+    # failure, timeout (rc=124), find death with no message, or mixed
+    # stderr still produces the INCOMPLETE marker below.
+    if [ "$rc" -eq 1 ] && [ -s "$errfile" ] && [ -s "$stagefile" ]; then
+      read -r f_rc h_rc s_rc <"$stagefile" || true
+      if [ "$f_rc" = "1" ] && [ "$h_rc" = "0" ] && [ "$s_rc" = "0" ]; then
+        loop_only=1
+        loop_lines=0
+        while IFS= read -r line || [ -n "$line" ]; do
+          [ -n "$line" ] || continue
+          loop_lines=$((loop_lines + 1))
+          case "$line" in
+          "find: File system loop detected"*) ;;
+          *) loop_only=0 ;;
+          esac
+        done <"$errfile"
+        if [ "$loop_only" -eq 1 ] && [ "$loop_lines" -gt 0 ]; then
+          rc=0
+        fi
+      fi
+    fi
+    rm -f -- "$errfile" "$stagefile"
     entries="$(awk '{n++} END {print n + 0}' "$out" 2>/dev/null || echo 0)"
     case "$entries" in
     '' | *[!0-9]*) entries=0 ;;
@@ -375,7 +436,9 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
     return 0
   fi
   echo "# --- post-exit quiescence (brain): QUIESCE_SECS=$QUIESCE_SECS hard_cap=${QUIESCE_HARD_CAP_SECS}s ---" >>"$log"
-  while [ "$elapsed" -lt "$QUIESCE_HARD_CAP_SECS" ]; do
+  # Poll at elapsed == hard cap as well so QUIESCE_SECS=120 (the clamped
+  # maximum) can satisfy the stability check; never sleep past the cap.
+  while [ "$elapsed" -le "$QUIESCE_HARD_CAP_SECS" ]; do
     sig="$(brain_signature "$brain")"
     case "$sig" in
     INCOMPLETE-*)
@@ -396,6 +459,9 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
     if [ "$stable" -ge "$QUIESCE_SECS" ]; then
       echo "# quiesce: brain stable for ${QUIESCE_SECS}s after ${elapsed}s of polling" >>"$log"
       return 0
+    fi
+    if [ "$elapsed" -ge "$QUIESCE_HARD_CAP_SECS" ]; then
+      break
     fi
     sleep 1
     elapsed=$((elapsed + 1))
@@ -451,33 +517,36 @@ _argv_patterns = [
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
-    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
 def _scrub_argv_element(part):
     part = re.sub(_argv_patterns[0][0], _argv_patterns[0][1], part)
@@ -591,9 +660,10 @@ evaluate_model_lock() {
       MODEL="${a#--model=}"
       i=$((i + 1))
       ;;
-    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
+    --mode | --effort | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
       # Known flags taking a separated value: consume the value so it is
-      # neither mistaken for a prompt nor scanned as a flag.
+      # neither mistaken for a prompt nor scanned as a flag (#735 aliases:
+      # --resume/-r, --prompt, --prompt-interactive/-i).
       i=$((i + 2))
       ;;
     -p)
@@ -694,37 +764,40 @@ _redact_patterns = [
     # (leaving a PEM body or credential URL behind a mangled prefix).
     (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
     (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r"(?i)\"(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
     (r"(?i)\b(authorization)(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
     (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|secret|authorization|cookie)\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
     # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]"),
+    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)[^\s\"',}]+", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
     (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
     (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
     (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[REDACTED-JWT]"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization|cookie|x-goog-api-key)(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\bAKIA[0-9A-Z]{16,}", "[REDACTED]"),
+    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
 ]
 def _redact_pem_private_key(text):
-    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", text)
+    match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
 def _redact_text(s):
     if not isinstance(s, str):
@@ -754,7 +827,7 @@ doc = {
   # against this). Env-fed so the positional argv contract above is
   # unchanged; empty on the rejected-before-spawn path.
   "attributed_conversation_ids": [_redact_text(v) for v in os.environ.get("TRACE_ATTRIBUTED_IDS_CSV", "").split(",") if v],
-  "output_format_requested": os.environ.get("TRACE_OUTPUT_FORMAT", "") or None,
+  "output_format_requested": _redact_text(os.environ.get("TRACE_OUTPUT_FORMAT", "")) or None,
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2, sort_keys=True)
@@ -829,7 +902,7 @@ fi
 # from fs-diff/agent-traces (the start marker is refreshed after it), and
 # subprocesses.log carries a labelled pre-trace section, instead of the probe
 # landing unattributed between before/after snapshots.
-AGY_VERSION_PROBE="$(timeout 20 "$AGY_BIN" --version 2>/dev/null || echo unknown)"
+AGY_VERSION_PROBE="$(timeout -- 20 "$AGY_BIN" --version 2>/dev/null || echo unknown)"
 touch "$MARKER"
 
 # --- snapshots (before) -----------------------------------------------------
@@ -872,10 +945,14 @@ git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-before.txt" 2>/dev/n
 (
   cd "$WORKSPACE" || exit 126
   if command -v strace >/dev/null 2>&1; then
-    timeout "$TIMEOUT_SECS" strace -f -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
+    # `-s 65536`: default strace -s 32 truncates argv strings mid-credential,
+    # so redaction cannot see/close the value (CI #731/#769 leak). The
+    # truncated-form redaction patterns above also scrub any remaining
+    # strace truncation delimiter defensively.
+    timeout -- "$TIMEOUT_SECS" strace -f -s 65536 -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
       "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw"
   else
-    timeout "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
+    timeout -- "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
     AGY_PID=$!
     while kill -0 "$AGY_PID" 2>/dev/null; do
       echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) pid=$AGY_PID ===" >>"$RAW_DIR/subproc.log"
@@ -909,7 +986,8 @@ redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
 # (same boundary rules as the model lock: stop at --print*/-p*/-- or the
 # first non-flag token; all known agy 1.6.3 separated-value flags consume
 # their value, including --settings/--add-dir/--agent/--conversation/
-# --log-file/--project). Both `--output-format stream-json` and
+# --log-file/--project and #735 aliases --resume/-r, --prompt,
+# --prompt-interactive/-i). Both `--output-format stream-json` and
 # `--output-format=stream-json` count; `--input-format stream-json` alone
 # does NOT (its value is consumed as the input-format value, never mistaken
 # for the output format), and a `stream-json` token inside the prompt text
@@ -937,7 +1015,7 @@ while [ "$STREAM_I" -lt "${#AGY_ARGS[@]}" ]; do
     [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
     STREAM_I=$((STREAM_I + 1))
     ;;
-  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --log-file | --project)
+  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
     STREAM_I=$((STREAM_I + 2))
     ;;
   --* | -*)
@@ -954,7 +1032,9 @@ export TRACE_OUTPUT_FORMAT
 if [ "$WANT_STREAM" = "1" ]; then
   redact "$RAW_DIR/stdout.raw" "$BUNDLE/stream.jsonl"
 elif [ -n "$OUTPUT_FORMAT_REQUESTED" ]; then
-  echo "# stream-json not requested (actual --output-format: $OUTPUT_FORMAT_REQUESTED); stdout.log holds the captured $OUTPUT_FORMAT_REQUESTED stdout" >"$BUNDLE/stream.jsonl"
+  printf '# stream-json not requested (actual --output-format: %s); stdout.log holds the captured %s stdout\n' \
+    "$OUTPUT_FORMAT_REQUESTED" "$OUTPUT_FORMAT_REQUESTED" >"$RAW_DIR/stream-placeholder.raw"
+  redact "$RAW_DIR/stream-placeholder.raw" "$BUNDLE/stream.jsonl"
 else
   echo "# stream-json not requested (actual --output-format: absent); see stdout.log" >"$BUNDLE/stream.jsonl"
 fi
@@ -1052,6 +1132,19 @@ capture_workspace_trace() { # capture_workspace_trace <src> <rel>
     rel="${f#./}"
     capture_workspace_trace "$WORKSPACE/$rel" "$rel"
   done)
+# #767: the workspace copy scans above use `find -type f` without -follow,
+# so symlinked workspace files/directories are silently omitted. Enumerate
+# symlinks without following them (no -follow: symlink loops cannot hang
+# and targets outside the workspace are never copied) and log each omission
+# with reason=symlink so the bundle is self-evident.
+(cd "$WORKSPACE" && find . -type l \
+  ! -path './.git' ! -path './.git/*' \
+  ! -path './node_modules' ! -path './node_modules/*' \
+  ! -path './.audit-traces' ! -path './.audit-traces/*' \
+  -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+    rel="${f#./}"
+    ws_skip_log "$rel" "symlink (workspace symlink; not followed/copied)"
+  done
 GEM_CONV="$HOME/.gemini/antigravity-cli/conversations"
 GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
 GEM_ROOT="$HOME/.gemini/antigravity-cli"
@@ -1065,18 +1158,53 @@ GEM_CONFIG="$HOME/.gemini/config"
 OBSERVED_IDS_FILE="$RAW_DIR/observed-conversation-ids.txt"
 : >"$OBSERVED_IDS_FILE"
 extract_conversation_ids "$RAW_DIR/stdout.raw" "$RAW_DIR/stderr.raw" >>"$OBSERVED_IDS_FILE" || true
-printf '%s\n' "${AGY_ARGS[@]}" | python3 -c '
+python3 - "${AGY_ARGS[@]}" >>"$OBSERVED_IDS_FILE" <<'PYEOF' || true
 import re, sys
-uuid_pat = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-for tok in sys.stdin.read().splitlines():
-    tok = tok.strip()
-    m = re.search(r"\"conversation_id\"\s*:\s*\"([^\"]+)\"", tok)
-    if m:
-        if re.fullmatch(uuid_pat, m.group(1)):
-            print(m.group(1))
-    elif re.fullmatch(uuid_pat, tok):
-        print(tok)
-' >>"$OBSERVED_IDS_FILE" || true
+uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+conversation_flags = {"--conversation", "--resume", "-r"}
+prompt_flags = {"--print", "-p", "--prompt", "--prompt-interactive", "-i"}
+value_flags = {
+    "--model", "--mode", "--effort", "--input-format", "--output-format",
+    "--print-timeout", "--json-schema", "--hub-port", "--settings",
+    "--add-dir", "--agent", "--log-file", "--project",
+}
+def emit(value):
+    if uuid_pat.fullmatch(value):
+        print(value)
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    tok = args[i]
+    if tok == "--":
+        break
+    if tok in conversation_flags:
+        if i + 1 < len(args):
+            emit(args[i + 1])
+            i += 2
+        else:
+            i += 1
+        continue
+    if tok.startswith(("--conversation=", "--resume=", "-r=")):
+        emit(tok.split("=", 1)[1])
+        i += 1
+        continue
+    if tok in prompt_flags:
+        i += 2
+        continue
+    if tok.startswith(("--print=", "--prompt=", "--prompt-interactive=", "-p=", "-i=")) or (
+        (tok.startswith("-p") or tok.startswith("-i")) and not tok.startswith("--")
+    ):
+        i += 1
+        continue
+    if tok in value_flags:
+        i += 2
+        continue
+    if tok.startswith("-"):
+        i += 1
+        continue
+    emit(tok)
+    i += 1
+PYEOF
 sort -u "$OBSERVED_IDS_FILE" -o "$OBSERVED_IDS_FILE" 2>/dev/null || note_sort_failure observed-ids-pre "$?"
 if [ -d "$GEM_BRAIN" ]; then
   python3 - "$GEM_BRAIN" "$MARKER" "$OBSERVED_IDS_FILE" <<'PYEOF' || true
@@ -1132,11 +1260,11 @@ export TRACE_ATTRIBUTED_IDS_CSV
 if [ -d "$GEM_CONV" ]; then
   mkdir -p "$BUNDLE/agent-traces/gemini-conversations"
   # *.json added alongside the text types; *.db (conversation databases) up
-  # to the same -size -10M cap. DBs are copied byte-for-byte: text-mode
+  # to the same exact <10 MiB (10,485,760 bytes) cap. DBs are copied byte-for-byte: text-mode
   # redaction would corrupt the sqlite file (bundle stays local-only).
   # Relative paths are preserved (not flattened by basename, #474) so
   # same-named files in different subdirs cannot silently overwrite.
-  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M \
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10485760c \
     -print0 2>/dev/null | while IFS= read -r -d '' f; do
       is_attributed "$(conversation_id_of "$f")" || continue
       rel="${f#"$GEM_CONV"/}"
@@ -1151,9 +1279,9 @@ fi
 if [ -d "$GEM_BRAIN" ]; then
   # *.json included under brain (covers .system_generated/swarm state:
   # members.json, swarm.json, subagents/*.json, messages/*.json) subject to
-  # the same -size -10M cap as the other copied types. Attribution (#474):
+  # the same exact <10 MiB (10,485,760 bytes) cap as the other copied types. Attribution (#474):
   # only files under an observed conversation's brain dir are copied.
-  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M \
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10485760c \
     -print0 2>/dev/null | while IFS= read -r -d '' f; do
       brain_rel="${f#"$GEM_BRAIN"/}"
       case "$brain_rel" in
@@ -1169,7 +1297,7 @@ fi
 # (protobuf; text redaction would corrupt them — local-only bundle,
 # same rule as *.db), *.pbtxt redacted like other text traces.
 if [ -d "$GEM_ROOT" ]; then
-  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M \
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10485760c \
     -print0 2>/dev/null | while IFS= read -r -d '' f; do
       base="$(basename "$f")"
       dst="$BUNDLE/agent-traces/gemini-root/$base"
@@ -1181,7 +1309,7 @@ if [ -d "$GEM_ROOT" ]; then
     done
   for scope in implicit annotations; do
     [ -d "$GEM_ROOT/$scope" ] || continue
-    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M \
+    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10485760c \
       -print0 2>/dev/null | while IFS= read -r -d '' f; do
         rel="${f#"$GEM_ROOT/$scope"/}"
         dst="$BUNDLE/agent-traces/gemini-$scope/$rel"
@@ -1195,30 +1323,31 @@ if [ -d "$GEM_ROOT" ]; then
 fi
 # skipped-files.log: every file newer than the start marker (or briefing/
 # handoff artifact) in a copy or snapshot scope that was NOT copied, with
-# path + reason (size/binary/filter/unattributed/snapshot-only/copy-missing),
-# so the bundle itself proves when the capture is incomplete. This file is
-# covered by MANIFEST.sha256 (written after it), unlike a silently
-# incomplete agent-traces/ whose MANIFEST would merely verify as all-OK.
+# path + reason (size/binary/symlink/filter/unattributed/snapshot-only/
+# copy-missing), so the bundle itself proves when the capture is incomplete.
+# This file is covered by MANIFEST.sha256 (written after it), unlike a
+# silently incomplete agent-traces/ whose MANIFEST would merely verify as
+# all-OK.
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
   echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
-  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | copy-missing; gemini-scope entries use reason=size (exceeds the -size -10M copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
+  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | symlink (workspace symlink; not followed/copied, #767) | copy-missing; gemini-scope entries use reason=size (at/above the exact 10,485,760-byte / <10 MiB copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
 if [ -d "$GEM_BRAIN" ]; then
-  find "$GEM_BRAIN" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_BRAIN" -type f -newer "$MARKER" ! -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'brain/%s\tsize\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
   done
-  find "$GEM_BRAIN" -type f -newer "$MARKER" -size -10M ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_BRAIN" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'brain/%s\tfilter\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
   done
 fi
 if [ -d "$GEM_CONV" ]; then
-  find "$GEM_CONV" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_CONV" -type f -newer "$MARKER" ! -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'conversations/%s\tsize\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
   done
-  find "$GEM_CONV" -type f -newer "$MARKER" -size -10M ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_CONV" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'conversations/%s\tfilter\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
   done
 fi
@@ -1227,7 +1356,7 @@ fi
 # concurrent foreign conversations on the shared ~/.gemini. Logged,
 # never copied; the final completeness pass must not re-log them.
 if [ -d "$GEM_BRAIN" ]; then
-  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     brain_rel="${f#"$GEM_BRAIN"/}"
     case "$brain_rel" in
     */*) is_attributed "${brain_rel%%/*}" && continue ;;
@@ -1236,23 +1365,23 @@ if [ -d "$GEM_BRAIN" ]; then
   done
 fi
 if [ -d "$GEM_CONV" ]; then
-  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     is_attributed "$(conversation_id_of "$f")" && continue
     printf 'conversations/%s\tunattributed\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
   done
 fi
 # #470 copy scopes: oversize / filtered root+implicit+annotations files.
 if [ -d "$GEM_ROOT" ]; then
-  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" ! -size -10M \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" ! -size -10485760c \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'root/%s\tsize\n' "$(basename "$f")" >>"$SKIP_TMP"
   done
 fi
 for scope in implicit annotations; do
   [ -d "$GEM_ROOT/$scope" ] || continue
-  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" ! -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" ! -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf '%s/%s\tsize\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
   done
-  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -size -10M ! \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf '%s/%s\tfilter\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
   done
 done
@@ -1279,11 +1408,12 @@ fi
 sort "$SKIP_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure skipped-files "$?"
 echo "# skipped count: $(awk 'END {print NR + 0}' "$SKIP_TMP")" >>"$BUNDLE/skipped-files.log"
 # Workspace traces were size-capped, binary-screened and redacted at copy
-# time for ALL extensions (including *.db/*.sqlite*/*.pb, #629); append
-# their size/binary skip entries (deduped by ws_skip_log) and record the
-# exact workspace skipped count.
+# time for ALL extensions (including *.db/*.sqlite*/*.pb, #629); workspace
+# symlinks were logged reason=symlink at enumeration time (#767). Append
+# their size/binary/symlink skip entries (deduped by ws_skip_log); the
+# workspace skipped count is emitted after the final completeness pass so
+# copy-missing entries are included (#732).
 sort -u "$WORKSPACE_SKIPPED_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure workspace-skipped "$?"
-echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' "$BUNDLE/skipped-files.log")" >>"$BUNDLE/skipped-files.log"
 
 # Final completeness pass (#355): re-scan for allowlisted <10M files
 # newer than the marker whose bundle counterpart is MISSING (copy/redact
@@ -1297,16 +1427,17 @@ echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' 
 # already logged at copy time (size/binary) are not repeated.
 # Scope note (#474/#470/#629): only files owed a copy are checked here —
 # attributed brain/conversations plus root/implicit/annotations stores,
-# plus workspace newer-than-marker files (<10M). Unattributed files are
-# logged reason=unattributed above, snapshot-only scopes
-# reason=snapshot-only; neither is owed a copy.
+# plus workspace newer-than-marker files (<10 MiB / 10,485,760 bytes) and
+# briefing/dispatch/handoff/progress artifacts regardless of mtime (#734).
+# Unattributed files are logged reason=unattributed above, snapshot-only
+# scopes reason=snapshot-only; neither is owed a copy.
 FINAL_TMP="$RAW_DIR/final-missing.tmp"
 : >"$FINAL_TMP"
 # Unattributed files (#474) are excluded here: already logged
 # reason=unattributed above, never owed a bundle copy. Snapshot-only
 # scopes (#470) are likewise not owed copies.
 if [ -d "$GEM_BRAIN" ]; then
-  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_BRAIN" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     brain_rel="${f#"$GEM_BRAIN"/}"
     case "$brain_rel" in
     */*) is_attributed "${brain_rel%%/*}" || continue ;;
@@ -1322,7 +1453,7 @@ if [ -d "$GEM_BRAIN" ]; then
   done
 fi
 if [ -d "$GEM_CONV" ]; then
-  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_CONV" -type f -newer "$MARKER" \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     is_attributed "$(conversation_id_of "$f")" || continue
     dst="$BUNDLE/agent-traces/gemini-conversations/${f#"$GEM_CONV"/}"
     if [ ! -f "$dst" ]; then
@@ -1335,7 +1466,7 @@ if [ -d "$GEM_CONV" ]; then
 fi
 # #470 copy scopes owe copies exactly like brain/conversations above.
 if [ -d "$GEM_ROOT" ]; then
-  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
     dst="$BUNDLE/agent-traces/gemini-root/$(basename "$f")"
     if [ ! -f "$dst" ]; then
       printf 'root/%s\tcopy-missing\n' "$(basename "$f")" >>"$FINAL_TMP"
@@ -1346,7 +1477,7 @@ if [ -d "$GEM_ROOT" ]; then
   done
   for scope in implicit annotations; do
     [ -d "$GEM_ROOT/$scope" ] || continue
-    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10M -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    find "$GEM_ROOT/$scope" -type f -newer "$MARKER" \( -name '*.pb' -o -name '*.pbtxt' \) -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
       rel="${f#"$GEM_ROOT/$scope"/}"
       dst="$BUNDLE/agent-traces/gemini-$scope/$rel"
       if [ ! -f "$dst" ]; then
@@ -1358,20 +1489,31 @@ if [ -d "$GEM_ROOT" ]; then
     done
   done
 fi
-(cd "$WORKSPACE" && find . -type f -newer "$MARKER" ! -path './.git/*' ! -path './node_modules/*' ! -path './.audit-traces/*' -size -10485760c -print0 2>/dev/null) | while IFS= read -r -d '' f; do
-  dst="$BUNDLE/agent-traces/$f"
-  rel="${f#./}"
-  if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
-    continue
-  fi
-  if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
-    continue
-  fi
-  [ -f "$dst" ] && rm -f "$dst"
-  printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
-done
+# #734: also re-check briefing/dispatch/handoff/progress artifacts regardless
+# of mtime, so an old unreadable or failed-copy artifact is logged
+# copy-missing instead of being silently omitted. Prune excluded trees
+# consistently with the copy scans.
+(cd "$WORKSPACE" && find . \
+  \( -path './.git' -o -path './node_modules' -o -path './.audit-traces' \) -prune -o \
+  -type f -size -10485760c \
+  \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
+  -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+    dst="$BUNDLE/agent-traces/$f"
+    rel="${f#./}"
+    if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
+      continue
+    fi
+    if cut -f1 "$BUNDLE/skipped-files.log" 2>/dev/null | grep -Fxq -- "workspace/$rel"; then
+      continue
+    fi
+    [ -f "$dst" ] && rm -f "$dst"
+    printf 'workspace/%s\tcopy-missing\n' "$rel" >>"$FINAL_TMP"
+  done
 sort "$FINAL_TMP" >>"$BUNDLE/skipped-files.log" 2>/dev/null || note_sort_failure final-missing "$?"
 echo "# final copy-missing count: $(awk 'END {print NR + 0}' "$FINAL_TMP")" >>"$BUNDLE/skipped-files.log"
+# #732: workspace skipped count must include the copy-missing entries just
+# appended by the final completeness pass (including #734 old artifacts).
+echo "# workspace skipped count: $(awk '/^workspace\// {n++} END {print n + 0}' "$BUNDLE/skipped-files.log")" >>"$BUNDLE/skipped-files.log"
 # Flush staged sort-failure markers (#661 P3) so every sibling sort
 # death above is self-evident inside this bundle's completeness log.
 if [ -s "$SORT_FAILURES_TMP" ]; then

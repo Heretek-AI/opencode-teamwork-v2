@@ -201,12 +201,12 @@ Re-verification method (no `agy` executed; locked to `.audit-traces/bin/trace-ag
 
 - **#353 already-fixed (verify-current-state):** P1 commit `26af9625` updated GT §1 to the current `d44ab3fb…` pin with predecessor preserved and Run-1 claims marked predecessor-bound; re-verified at P2 (`sha256sum` on `~/.local/bin/agy` still `d44ab3fb…`, size/mtime unchanged). No remaining assertion that the installed binary is `93a2c733…`/1.6.1 — the `93a2c733…` mentions left are the framed M1 pin, the preserved `.old`, and the §10 Run-1 window subject. Residual stale REA-boundary wording in §1/§10 fixed below under #461.
 - **#459 settings shape (keys/counts only, values never quoted):** `~/.gemini/antigravity-cli/settings.json` top keys `['allowNonWorkspaceAccess','model','permissions','trustedWorkspaces']`, `trustedWorkspaces` length 109, `model` string length 22, `permissions` keys `allow`/`ask`, `allowNonWorkspaceAccess=true` — GT §6 now records the trust allowlist + pinned model (dated counts; live host drifts).
-- **#460 members shape (keys/enums only):** 6 live files, all `{title, members}` with name-keyed object members; member keys incl. desired/applied model+state split and 3 wake cursors. Repo parser (`src/core/index.ts:6060-6063`) requires `version:1` + members/channels arrays and fails closed on the live shape at the version check. Documented in GT §4.1 as divergence; a tolerant importer is a **needs-code** item for coordinator reassignment (not shipped, not claimed).
+- **#460 members shape (keys/enums only):** 6 live files, all `{title, members}` with name-keyed object members; member keys incl. desired/applied model+state split and 3 wake cursors. Repo parser (`src/core/index.ts:6080-6085`) requires `version:1` + members/channels arrays and fails closed on the live shape at the version check. Documented in GT §4.1 as divergence; a tolerant importer is a **needs-code** item for coordinator reassignment (not shipped, not claimed).
 - **#461 REA boundary:** `JAVA_HOME` shape re-counted (str len 49, no flatpak/jbr substring, dir + `bin/java` exist; value not quoted) and REA `binary_session` summary re-run with **no target opened** (Ghidra `available`, `selected=false` only for no-target; hopper `executable_missing`; ida `not_configured`) — matches Wave-2 S4. GT §10/§1 REA sentences rewritten as dated-superseded; capability ≠ completed auto-analysis, no decompile/xref evidence added.
 
 ## Wave P2 docs-agy — agy kill/done binding modeling (2026-12-22, #473/#475)
 
-Read-only re-audit of bundle `20261222T180656Z-586262` (main checkout `.audit-traces/team-09/`, `command.json` exit 0, sha `d44ab3fb…`): `board.jsonl` = 2 lines (seq1 `kind:"brief"` brief, seq2 bare `@coordinator [done] …` with no `kind`/`brief=#N`); `stream.jsonl` carries kill output `{"status":"killed",…}` and post-kill `head":2` with killed member state, while the board gained no `[killed]` line; bundle `members.json` records the kill in the registry (`desired_state`/`phase` `KILLED`, `killed:true`). Repo-side truth verified in source: shipped `swarm_kill` posts `@coordinator [killed] <name>` (`src/plugin/index.ts` notices; `agents/coordinator.md` protocol) — opposite of agy registry-only kill (#473); shipped workers post bound structured done (`kind:"done"`, `[done] brief=#<N>`), parser defaults missing kind to `message` (`src/core/index.ts:3638-3639`) and CLI `status` accepts unbound `[done]` only via the advisory legacy sequence path (`src/cli/index.ts:1806-1845`) (#475). Folded into GT §4.1 as divergences; no repo code change needed for repo-owned boards — an agy-board/registry importer would need code (coordinator reassignment, cf. #460).
+Read-only re-audit of bundle `20261222T180656Z-586262` (main checkout `.audit-traces/team-09/`, `command.json` exit 0, sha `d44ab3fb…`): `board.jsonl` = 2 lines (seq1 `kind:"brief"` brief, seq2 bare `@coordinator [done] …` with no `kind`/`brief=#N`); `stream.jsonl` carries kill output `{"status":"killed",…}` and post-kill `head":2` with killed member state, while the board gained no `[killed]` line; bundle `members.json` records the kill in the registry (`desired_state`/`phase` `KILLED`, `killed:true`). Repo-side truth verified in source: shipped `swarm_kill` posts `@coordinator [killed] <name>` (`src/plugin/index.ts` notices; `agents/coordinator.md` protocol) — opposite of agy registry-only kill (#473); shipped workers post bound structured done (`kind:"done"`, `[done] brief=#<N>`), parser defaults missing kind to `message` (`src/core/index.ts:3650-3651`) and CLI `status` accepts unbound `[done]` only via the advisory legacy sequence path (`src/cli/index.ts:1806-1845`) (#475). Folded into GT §4.1 as divergences; no repo code change needed for repo-owned boards — an agy-board/registry importer would need code (coordinator reassignment, cf. #460).
 
 ## Wave P2 docs-agy — README/SECURITY/CHANGELOG permission split; board_wait supersession (2026-12-22, #364)
 
@@ -229,8 +229,8 @@ Method (no `agy` executed — locked to trace-agy/gemini-helium): byte-counts on
 
 - **Hooks/binary clauses (#484, #463):** `Gate.TryAcquire` literal ×0 on `d44ab3fb…` (re-counted; generic `TryAcquire` ×9) — GT §6 clause withdrawn, `FeatureFlag` ×43 kept; `UserPromptSubmit` ×18 (@`0x4413136`) and Agent Plugins 1.1.0 portable `hooks.json` (embedded `## 1.6.1` changelog re-read) modeled as a second, static-evidence-only surface beside the builtin hooks doc's six events (doc re-read: 0 `UserPromptSubmit` hits; runtime semantics unproven, local-sessions-only per changelog); `read_file` `<line>:` prefix omission (incl. `stream-json`) added to GT §2; REA deep-import blocker re-shaped to a 330s startup `provider_timeout` leg (#484/A3-reported, not re-run here) in GT §10. Dead-gate control stands (`BeforeTool`/`BeforeAgent` ×0 re-counted).
 - **MCP / skills / extensions / conversations (#465, #467, #466, #468):** MCP modeled as multi-surface with dated counts (`settings.json` 1, `config/mcp_config.json` 3, IDE `antigravity/mcp_config.json` 19, `antigravity-cli/settings.json` none, `antigravity-cli/mcp/` 39 entries, per-plugin files; precedence unverified). Skill roots beyond builtin+config inventoried (presence proven, loading unverified): `~/.gemini/skills/` 1, `antigravity/skills/` 4, extension `context-mode/skills/` 3, config-plugin-internal 2+9+5. Extensions store (`context-mode` 2.2.12, enablement dict, `extension_integrity.json` signature/store) added to GT §7 as absent from the load-priority list. Conversation stores documented as host-owned with no repo model: 785 WAL `.db` files (635 `-wal`/`-shm` pairs) + central `conversation_summaries.db` (14901248 B; `conversation_summaries` 21 cols, FTS5 `conversations_fts` + shadows) — schema-only, informational parity gap.
-- **Census denominators / view-plan / swarm-board / NOTES layout (#471, #469, #462, #464):** denominators dated as volatile (763 brain dirs at census → 785 at P3 recount ~19:49Z same day, strict teamwork count still 50, filename split re-verified; 750-conversation snapshot likewise dated). `view.json` hedged prescribed-unobserved (0 whole-brain hits at recount) beside `plan.json` in 1 of 6 swarm dirs (keys match, rarity is the finding). Live `swarm.json {version,backend,swarm_id,created_at}` (6/6) and board `request_id`/`time` (22/22 lines, kinds `brief`/absent only, no `done` observed) documented as unmodeled fidelity loss in GT §4.1 (parser tolerance at `src/core/index.ts:3574-3578`, `:3638-3639`); retaining them needs code (flagged, not shipped). NOTES M0 layout corrected inline-adjacent (#464): `config/GEMINI.md` nonexistent (top-level `GEMINI.md` is the instruction file), `config/` 14 entries incl `.migrated`, top level 18 incl `extension_integrity.json`/`installation_id`/`state.json`/`trustedFolders.json` (values unrecorded).
-- **Kill scoping + B1 evidence citation (#357, #298):** GT §4.1/§11 now scope workspace removal to `share`/`branch` only — `inherit` kill deletes nothing (repo guards `src/core/index.ts:8236-8255`/`:8247`, `src/plugin/index.ts:7294`; agy leg issue-reported from the Team-09 bundle, not re-run). GT §9 Tier B1 retention wording corrected: `.scratch/b1-probe/` does not exist and the original artifacts live only ephemerally in `/tmp/opencode/b1-probe/` (uncommitted); the verdict now cites the committed pins — e2e `permission.evaluate shell deny (#409)` + scenario5 (`tests/e2e/runtime.test.ts`) and unit handler tests (`tests/unit/plugin.test.ts`) — unchanged in substance, still model-attempt-dependent. Residual unverifiable: portable-hooks runtime semantics, REA timeout leg (#484-reported), MCP surface precedence, skill/extension runtime loading, agy inherit-kill live leg — all attributed above, none claimed proven here. Overlap flags for sibling-owned files (not edited): `AGENTS.md` Tier-B1 split-proven sentence is now supported by the #409 pin (no contradiction found); README/SECURITY carry the P2 #364 split wording.
+- **Census denominators / view-plan / swarm-board / NOTES layout (#471, #469, #462, #464):** denominators dated as volatile (763 brain dirs at census → 785 at P3 recount ~19:49Z same day, strict teamwork count still 50, filename split re-verified; 750-conversation snapshot likewise dated). `view.json` hedged prescribed-unobserved (0 whole-brain hits at recount) beside `plan.json` in 1 of 6 swarm dirs (keys match, rarity is the finding). Live `swarm.json {version,backend,swarm_id,created_at}` (6/6) and board `request_id`/`time` (22/22 lines, kinds `brief`/absent only, no `done` observed) documented as unmodeled fidelity loss in GT §4.1 (parser tolerance at `src/core/index.ts:3586-3590`, `:3650-3651`); retaining them needs code (flagged, not shipped). NOTES M0 layout corrected inline-adjacent (#464): `config/GEMINI.md` nonexistent (top-level `GEMINI.md` is the instruction file), `config/` 14 entries incl `.migrated`, top level 18 incl `extension_integrity.json`/`installation_id`/`state.json`/`trustedFolders.json` (values unrecorded).
+- **Kill scoping + B1 evidence citation (#357, #298):** GT §4.1/§11 now scope workspace removal to `share`/`branch` only — `inherit` kill deletes nothing (repo guards `src/core/index.ts:8302-8309`/`:8309`, `src/plugin/index.ts:7712`; agy leg issue-reported from the Team-09 bundle, not re-run). GT §9 Tier B1 retention wording corrected: `.scratch/b1-probe/` does not exist and the original artifacts live only ephemerally in `/tmp/opencode/b1-probe/` (uncommitted); the verdict now cites the committed pins — e2e `permission.evaluate shell deny (#409)` + scenario5 (`tests/e2e/runtime.test.ts`) and unit handler tests (`tests/unit/plugin.test.ts`) — unchanged in substance, still model-attempt-dependent. Residual unverifiable: portable-hooks runtime semantics, REA timeout leg (#484-reported), MCP surface precedence, skill/extension runtime loading, agy inherit-kill live leg — all attributed above, none claimed proven here. Overlap flags for sibling-owned files (not edited): `AGENTS.md` Tier-B1 split-proven sentence is now supported by the #409 pin (no contradiction found); README/SECURITY carry the P2 #364 split wording.
 
 ## Remediation waves P1–P3 (2026-12-22, Epic #487)
 
@@ -374,3 +374,252 @@ Audit Epic #125 Wave-2 verification at HEAD `17b59db` filed 142 new verified fin
 - **Seams resolved at Depth-0 merge:** doc-citation tokens rebased after each plugin/core shift (final: core `7976-7995`/`:8255`, `3450-3452`, `3513-3514`, `5495-5538`, `5933-5939`; plugin `:7212`); #658 inherit dirty veto scoped by surface (see seam entry above — CLI/core survey veto retained, plugin inherit kill proceeds since it deletes nothing); minimal lines-removed tightening in coordinator prompt kept word budget (6189/6200).
 - **Phase-5 sabotage spot-check (disposable detached worktree, removed after):** (1) branch-union land guard disabled (`mode==="branch"`→never) → `2026-12-23-p1-git-workspaces.test.ts` **1 pass/5 fail**; restored green. (2) snapshot subshell `pipefail` removed → sort-death tests still passed (sort is last stage) exposing the find-death leg unpinned; added find-death pin (commit `b05182a`) → sabotaged **3 pass/1 fail** (find-death RED), restored green (4 pass). (3) `effectiveBoundMember` forced null → `2026-12-23-p2-plugin-authz.test.ts` **0 pass/3 fail**; restored green.
 - **Flakes adjudicated:** one transient trace bundle-scan timeout (pre-existing test, green on re-runs and at every wave gate) and one host `debug agents` registration-truncation in e2e (documented fresh-cwd quirk, green on re-run) — neither reproduced at a gate.
+
+## #687 — agy pin superseded: a62a01d4… → 043f28fe… (2026-12-25)
+
+Static re-audit of the live binary only (2026-12-25): read-only byte searches on `~/.local/bin/agy` (sha256 below) via `sha256sum`/`stat`/`readelf`/python byte-search. No `agy` execution, no model turn, no `--help`/`--version` invocation on the new pin; `~/.local/bin/agy` was read as bytes. Issue #687 reported the silent auto-update to `043f28fe…` (static version attribution 1.6.4, embedded changelog top `## 1.6.3`); the dated pre-swap trace `.audit-traces/preflight/20261225T113053Z-286528` (issue-reported, MANIFEST rc=0, `--version` stdout `1.6.3`) recorded the old pin at 11:30:53Z before the 06:34:21 -0500 (11:34:21Z) file mtime swap. Older live-observation bundles captured on d44ab3fb… and a62a01d4… remain dated historical provenance and were not re-executed or re-run on the new pin; older historical NOTES sections above are retained unchanged (not rewritten or deleted).
+
+Read-only identity evidence (`~/.local/bin` paths only — no machine-local path in this repo file):
+
+```text
+$ (cd ~/.local/bin && sha256sum agy agy.*.old && stat -c '%s %y %n' agy agy.*.old)
+043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9  agy
+a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb  agy.1798198457780161992.old
+377484264 2026-12-25 06:34:21.091983704 -0500 agy
+375415784 2026-12-23 02:43:12.097648237 -0500 agy.1798198457780161992.old
+$ readelf -n ~/.local/bin/agy | grep -i 'Build ID'
+  Build ID: 0126f00704f1aedf9f2f981c2bc42a18
+$ readelf -n ~/.local/bin/agy.1798198457780161992.old | grep -i 'Build ID'
+  Build ID: 6499625b34a19c1f0b7415431ed20842
+```
+
+- **Old pin (superseded, now preserved only as `~/.local/bin/agy.1798198457780161992.old`):** `a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb`, 375415784 B, mtime `2026-12-23 02:43:12.097648237 -0500`, BuildID `6499625b34a19c1f0b7415431ed20842`; version attribution 1.6.3 rested on dated team-10 bundle `20261223T075623Z-3526260` (`--version` stdout `1.6.3`, exit 0, sha `a62a01d4…`, MANIFEST ok — not re-executed on the new pin); embedded changelog top `## 1.6.2` @`0x9da061c`.
+- **New pin (live `~/.local/bin/agy`):** `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9`, 377484264 B, mtime `2026-12-25 06:34:21.091983704 -0500`, BuildID `0126f00704f1aedf9f2f981c2bc42a18`. **Version attribution 1.6.4 is static only** (no live `agy` bundle exists on this pin yet): static literal `b'1.6.4\n'` ×1 @`0x12be245f`; embedded changelog top `## 1.6.3` ×1 @`0x9e68e58`, then `## 1.6.2` ×1 @`0x9e6a5ff`, `## 1.6.1` ×1 @`0x9e6dabf`, `## 1.5.0` ×1 @`0x9ea00b9`.
+- **Backups and size deltas:** the earlier `~/.local/bin/agy.1797953600316158471.old` (original `93a2c733…` pin) is gone; only `agy` and the new `agy.1798198457780161992.old` remain on disk. Size deltas for the new pin: +2068480 B vs `a62a01d4…`; +2514944 B vs `d44ab3fb…` (374969320 B, 1.6.2 issue-reported, BuildID `92d7ed5faebbd7b7125ba013555e3948`, dated #457/#479, absent from disk); +7524352 B vs original `93a2c733…` (369959912 B).
+- **Semantic binary drift on the new pin:** subagent nesting fallback when unset changed from `mov $0xa`/10 to `mov $0x5`/5 (`ba 05 00 00 00 0f 44 ca` = `mov edx,0x5`; `cmove ecx,edx` at `0xcf318d4`/`0xeec3bee` inside ranges `0xcf318b4`–`0xcf318f7`/`0xeec3bcb`–`0xeec3c0d`), while `Subagents[%d].Count` remains bounded 1..10 (live `cmp r15,0x9` after count-1). New static embedded 1.6.3 changelog items: plugin metadata/MCP config comments/trailing commas @`0x9e6a236`; nested-untracked-repo worktree skip for subagents/`/swarm` workers/`run_workflow` agents @`0x9e6a3ad`; startup-race admin/remote-permission precedence @`0x9e69359` (all static embedded-changelog evidence only, no runtime semantics claimed).
+
+### Recount table (old `a62a01d4…` → new `043f28fe…`; static byte-searches, 2026-12-25)
+
+| string / count | a62a01d4… (old) | 043f28fe… (new, 2026-12-25) |
+|---|---|---|
+| `--settings must be a JSON object of settings.json keys` | ×1 @`0x9400db0` | ×1 @`0x94c2c4e` |
+| `--model %s conflicts with --effort=%s` | ×1 @`0x9364a55` | ×1 @`0x9426672` |
+| `--remote-agent does not support --print yet` | ×1 @`0x939c5a2` | ×1 @`0x945e33e` |
+| `--remote-agent does not support --disable-memory` | ×1 @`0x93c2b59` | ×1 @`0x9484924` |
+| `--print and --prompt-interactive are mutually exclusive` | ×1 @`0x93f0df9` | ×1 @`0x94b2d78` |
+| `--input-format %s requires --output-format %s` | ×2 @`0x93af986` | ×2 @`0x9471699` (second `0x94a57df`) |
+| `## 1.5.0` | ×1 @`0x9dd60d6` | ×1 @`0x9ea00b9` |
+| `## 1.6.1` | ×1 @`0x9da3adc` | ×1 @`0x9e6dabf` |
+| `## 1.6.2` | ×1 @`0x9da061c` | ×1 @`0x9e6a5ff` |
+| `## 1.6.3` | absent (×0) | ×1 @`0x9e68e58` |
+| version literal (`b'1.6.3\n'` old / `b'1.6.4\n'` new) | ×1 @`0x12a4811f` | ×1 @`0x12be245f` |
+| flag literal `disable-memory` (first) | @`0x91e8b20` | @`0x92a9aeb` |
+| `Disable agent memory for this session` | @`0x9363c2b` | @`0x94257d9` |
+| `--disable-memory` registration range | `0xfbe55e2`–`0xfbe5650` | `0xfd404a2`–`0xfd40510` |
+| hidden mark `movb $0x1,0x50(%rdx)` bytes `c6 42 50 01` | @`0xfbe564b` | @`0xfd4050b` |
+| `Disabled for this session by --disable-memory.` | @`0x93b7550` | @`0x947928f` |
+| `Overridden for this session by --disable-memory; changes apply to other sessions.` | @`0x9462eff` | @`0x9525d70` |
+| `--disable-memory is %w` | @`0x9298734` | @`0x9359ca6` |
+| companion `Usage: agentapi <command> [args]` | @`0x9332fb4` | @`0x93f495f` |
+| `failed to write agentapi script` | @`0x93236cc` | @`0x93e4fbd` |
+| shim template `#!/bin/sh\nexec "%s" agentapi "$@"\n` | @`0x9346b23` | @`0x94085b8` (agentapi 57 B shim, webm_encoder 16,863,523 B ELF unchanged) |
+| `Subagents[%d].Count must be between 1 and %d` | ×1 @`0x93aab5f` (1..10) | ×1 @`0x946c926` (1..10) |
+| `maximum subagent nesting depth (%d) exceeded` | ×1 @`0x93a9ed3` | ×1 @`0x946bc42` |
+| `tools.(*InvokeSubagentTool).Execute` | @`0x30fde9d` | @`0x3146a2b` |
+| `handlers.(*InvokeSubagentHandler).Handle` | @`0x44c6afa` | @`0x452c95a` (first of 2) |
+| subagent nesting fallback (unset) | `mov $0xa`/cmove => max nesting depth 10; ranges `0xce132f4`–`0xce13337` & `0xeda9bcb`–`0xeda9c0d` | `mov $0x5`/cmove => max nesting depth 5; ranges `0xcf318b4`–`0xcf318f7` & `0xeec3bcb`–`0xeec3c0d`; `mov edx,0x5` @`0xcf318d4`/`0xeec3bee` |
+| default blob `invoke-subagent-config` (`enabled: true`, `always_inherit_model: false`, no `max_nesting_depth`) | ×1 @`0x12be2631` | ×1 @`0x12d7cb22` |
+| §4.1 swarm skill tool list / join description | @`0x950c188` / @`0x94f7a2f` | @`0x95d1eac` / @`0x95bd093` |
+| §4.1 `"backend"` / `"brief_seq"` / `"swarm"` schema | @`0x95038c3` / @`0x95039d1` / @`0x9503a8b` | @`0x95c95e7` / @`0x95c96f5` / @`0x95c97af` |
+| `gemini-helium-low` | ×1 @`0x922d5cc` | ×1 @`0x92ee75a` |
+| `gemini-helium-medium` | ×1 @`0x926b840` | ×1 @`0x932cbea` |
+| `gemini-helium-high` | ×1 @`0x924290f` | ×1 @`0x9303b36` |
+| `gemini-helium-xhigh` | ×1 @`0x92576bc` | ×1 @`0x93189bb` |
+| binary-only model extras (`gemini-4-argon-{low,medium,high}`, `claude-opus-5-5-max`, `claude-sonnet-5-5-max`, `gemini-pro-orchestrator-{argon,g1-pro,voice}`) | ×1 each | ×1 each |
+| `gemini-4-carbon-xhigh` | ×0 | ×0 |
+| `FeatureFlag` | ×43 | ×42 |
+| `TryAcquire` / `Gate.TryAcquire` | ×9 / ×0 | ×9 / ×0 |
+| superseded 1.6.1 spec-hooks sentence | @`0x9da3c03` | @`0x9e6dbe6` |
+| `/hooks` Agent Plugins read-only sentence | @`0x9da11f7` | @`0x9e6b1da` |
+| `UserPromptSubmit` | ×18 first @`0x441a3be` | ×18 first @`0x447fc12` |
+| `Agent Plugins 1.1.0` | ×4 first @`0x9473414` | ×4 first @`0x9536704` |
+| `BeforeTool` / `BeforeAgent` | ×0 / ×0 | ×0 / ×0 |
+| 1.6.2 allow/ask permission sentence | @`0x9da0890` | @`0x9e6a873` |
+| 1.6.3 startup-race admin/remote-permission sentence | absent | @`0x9e69359` |
+| 1.6.3 plugin metadata/MCP comments/trailing commas sentence | absent | @`0x9e6a236` |
+| 1.6.3 nested-untracked-repo worktree sentence | absent | @`0x9e6a3ad` |
+| 1.6.2 `/plugin` review-step sentence | @`0x9da06e9` | @`0x9e6a6cc` |
+| `needs review` | ×2 first @`0x921add0` | ×2 first @`0x92dbf1e` |
+| `needs_review` | ×1 @`0x91b5ad4` | ×1 @`0x92769e8` |
+| 1.6.2 auto-update sentence | @`0x9da37e5` | @`0x9e6d7c8` |
+| `AGY_CLI_DISABLE_AUTO_UPDATE` | ×2 first @`0x92ee030` | ×2 first @`0x93af858` |
+| `AGY_CLI_SWARM_BEE` | ×1 @`0x92316cf` | ×1 @`0x92f28c3` |
+| `JETSKI_SWARM_BACKEND` | ×1 @`0x9271880` | ×1 @`0x9332cf2` |
+| `JETSKI_SWARM_NODE_LABEL` | ×1 @`0x92b3212` | ×1 @`0x93749d1` |
+| `AGY_ENABLE_SHARED_SERVER` | ×1 @`0x92be2dc` | ×1 @`0x937f9fa` |
+| `AGY_LLM_GATEWAY_MODELS` | ×2 first @`0x92984e2` | ×2 first @`0x9359a54` |
+| `AGY_LLM_GATEWAY_TIER_*` | ×3 first @`0x92bf3a4` | ×3 first @`0x9380ada` |
+| `AGY_CLI_VERSION_OVERRIDE` | ×1 @`0x92be2c4` | ×1 @`0x937f9e2` |
+| distinct `enable-*` substrings | 282 | 278 |
+| `ANTIGRAVITY_LS_ADDRESS` | ×26 first @`0x9298b80` | ×26 first @`0x935a11e` |
+| `AGY_MODEL` | ×0 | ×0 |
+| `AGY_CLI_DISABLE_SAFETY_FILTERING` | ×1 @`0x932ea74` | ×1 @`0x93f03df` |
+| `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` | ×1 @`0x93ac4f7` | ×1 @`0x946e20a` |
+| `AGY_LLM_GATEWAY_API_KEY` | ×1 @`0x92ae8ab` | ×1 @`0x936ff11` |
+| `AGY_LLM_GATEWAY_URL` | ×1 @`0x92574f4` | ×1 @`0x93187f3` |
+| `AGY_LLM_GATEWAY_EXTRA_MODELS` | ×2 @`0x92fc012`, `0x9445e11` | ×2 @`0x93bd838`, `0x950833c` |
+| `AGY_CLI_MODEL_MAX_OUTPUT_TOKENS` | ×1 @`0x9321a38` | ×1 @`0x93e3329` |
+| `AGY_CLI_MODEL_API_MAX_RETRIES` | ×1 @`0x9309684` | ×1 @`0x93caede` |
+| `AGY_CLI_MODEL_EXPERIMENT_PROFILES` | ×1 @`0x932dcd4` | ×1 @`0x93ef67f` |
+| `AGY_CLI_INTERACTIVE_HEADLESS` | ×1 @`0x92fbad2` | ×1 @`0x93bd2f8` |
+| `AGY_CLI_NONINTERACTIVE_HEADLESS` | ×1 @`0x932297a` | ×1 @`0x93e426b` |
+| `AGY_REMOTE_AGENT_BACKEND` | ×1 @`0x92be5c4` | ×1 @`0x937fce2` |
+| `AGY_ALLOWED_DOMAINS` | ×1 @`0x9257a98` | ×1 @`0x9318daa` |
+| `AGY_BUSINESS_PAYGO_TIER` | ×2 @`0x92bbd6b`, `0x95a406a` | ×2 @`0x937d444`, `0x966cf2a` |
+| Go toolchain `go1.28-20261214-RC00` → `go1.28-20261220-RC00` | ×2 first @`0x9e96ba0` | ×2 first @`0x9f608c0` |
+| path `google3/third_party/jetski/cmd/cli/cli` | ×2 first @`0x9ea74d5` | ×2 first @`0x9f711d5` |
+| tags `external,include_agyhub_bundle,jlsgo` | ×2 first @`0x9ea7545` | ×2 first @`0x9f71245` |
+
+- **Docs rebound:** `docs/GROUND_TRUTH.md` §§1/2/3/4.1/5/6/7/8/10 updated to the re-audited live values on `043f28fe…` (2026-12-25), with §3 max-nesting fallback corrected 10→5 and a new §6 static embedded-1.6.3 changelog bullet; `README.md` `agy` attribution updated 1.6.3→1.6.4; this NOTES #687 recount added; regression tests updated to the re-audited values (new `tests/unit/2026-12-25-p1-docs-gt.test.ts` plus updated `tests/unit/p3-docs-gt.test.ts`, `tests/unit/lint.test.ts`, `tests/unit/2026-12-23-p3-docs-gt.test.ts`). No `src/` or `agents/` code change; `CHANGELOG.md` untouched per the #515 docs-pin convention (commit `2e0203f` touched README/GT/NOTES/tests only). Older live-observation bundles on `d44ab3fb…`/`a62a01d4…` remain dated historical provenance and were not re-executed on `043f28fe…`. Verification: targeted docs-gt guard suites and `bun run check` run green after the edits (details in the worker report / commit message).
+
+## #716/#717 — hidden root flags and additional env-gate inventory recount (2026-12-25)
+
+Static, read-only byte-search on the live binary `~/.local/bin/agy` sha256 `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9` (377484264 B, BuildID `0126f00704f1aedf9f2f981c2bc42a18`, 1.6.4) — no `agy` execution, no model turn, no `--help` probe on this pin. Predecessor `~/.local/bin/agy.1798198457780161992.old` sha256 `a62a01d46bbcd45ddc9a22cb67c187fcf1691158fb0a8eeb4b445146943c7feb` (375415784 B, BuildID `6499625b34a19c1f0b7415431ed20842`, 1.6.3) supplies old→new delta offsets only. Historical NOTES sections above are retained unchanged; old evidence remains dated provenance and was not re-executed on `043f28fe…`.
+
+### #716 hidden root flags (12 live final-hidden flags)
+
+All 12 are root flags omitted from `--help` (0 matches in the dated 4247 B stderr bundle captured on `a62a01d4…`, not re-probed on the live pin) and carry hidden mark `movb $0x1,0x50(%rdx)` bytes `c6 42 50 01`; root flag init function `0xfd3fe40`–`0xfd40c3a` live (`a62a01d4…` old `0xfbe4f80`–`0xfbe5dd5`). Shared hidden helper `0xfd296c0`–`0xfd29965` marks 8 flags (`app_data_dir`, `gemini_dir`, `bg-updater`, `release_base_url`, `csrf_token`, `host_bridge_url`, `read_host_bridge_token_from_stdin`, `use_host_auth`); `remote-control-name` uses helper `0xfd38dc0`–`0xfd38f18`; `enable_product_api` marks inline; `use_local_chrome` marks in retired-flag wrapper; `disable-memory` marks inline in the init function.
+
+| flag | live 1.6.4 literal (first, count) | live usage @offset | live registration @offset | live hidden mark @offset |
+|---|---|---|---|---|
+| `disable-memory` | ×6 first @`0x92a9aeb` | `Disable agent memory for this session` @`0x94257d9` | block `0xfd404a2`–`0xfd40510` | @`0xfd4050b` |
+| `app_data_dir` | ×21 first @`0x9275cc8` | `Path where application data is stored, relative to GeminiDir` @`0x94cddd0` | block start `0xfd4089e` (call `0xfd408b7`) | @`0xfd29716` (lookup LEA `0xfd29702`) |
+| `gemini_dir` | ×5 first @`0x923cdbf` | `Path where Gemini files are stored. If absolute path, will set directly. If relative path, will be resolved relative to HomeDir.` @`0x955eb6c` | block start `0xfd40903` (call `0xfd40920`) | @`0xfd2975e` (lookup LEA `0xfd2974a`) |
+| `bg-updater` | ×2 first @`0x923cdb5` | `Run as background update worker` @`0x93e3348` | block start `0xfd40942` (call `0xfd40960`) | @`0xfd297ab` (lookup LEA `0xfd29797`) |
+| `use_local_chrome` | ×4 first @`0x92d848a` | `retired flag` @`0x9276bf8` (wrapper `0xfc94240`–`0xfc942f6`, registry lookup `0xfc942e9`) | call-site block `0xfd40998`–`0xfd409a9` (call wrapper `0xfd409a4`) | @`0xfc942f1` (shared helper-level mark inside `0xfc94240`, also used for `local_chrome_headless` caller `0xfd40993`) |
+| `release_base_url` | ×2 first @`0x92d843a` | `Base URL of the release server for the auto-updater` @`0x9498800` | block start `0xfd409e9` (call `0xfd40a02`) | @`0xfd297f3` (lookup LEA `0xfd297df`) |
+| `csrf_token` | ×4 first @`0x923cdc9` | `CSRF token for language server` @`0x93d70b9` | block start `0xfd40aa6` (call `0xfd40ac0`) | @`0xfd2983d` (lookup LEA `0xfd29829`) |
+| `host_bridge_url` | ×3 first @`0x92c11ea` | `Loopback base URL of a host that serves HostBridgeService. If unset, no host is asked about itself.` @`0x9541216` | block start `0xfd40b06` (call `0xfd40b20`) | @`0xfd29888` (lookup LEA `0xfd29871`) |
+| `read_host_bridge_token_from_stdin` | ×1 @`0x93fae5f` | `Read bearer token for the host bridge from stdin` @`0x9483664` | block start `0xfd40b42` (call `0xfd40b60`) | @`0xfd298d0` (lookup LEA `0xfd298bc`) |
+| `use_host_auth` | ×2 first @`0x9290623` | `Use HostAuthProvider via HostBridgeService for OAuth authentication` @`0x94f203d` | block start `0xfd40b82` (call `0xfd40ba0`) | @`0xfd29918` (lookup LEA `0xfd29904`) |
+| `enable_product_api` | ×1 @`0x9303a4c` | `Whether to serve the Product API.` @`0x93faf88` | block start `0xfd40bc2` (call `0xfd40be0`; inline hide lookup `0xfd40c17`, call `0xfd40c23`) | @`0xfd40c2b` (inline; combined block `0xfd40bc2`–`0xfd40c2f`) |
+| `remote-control-name` | ×1 @`0x931883f` | `Instance name for remote control mode` @`0x9425823` | block start `0xfd40806` (call `0xfd40820`; hide-helper call `0xfd4082c`→`0xfd38dc0`) | @`0xfd38f13` (helper lookup LEA `0xfd38eff`) |
+
+Old `a62a01d4…` (1.6.3) → live `043f28fe…` (1.6.4) literal-first / hidden-mark delta:
+
+| flag | old a62a01d4… literal first / mark | live 043f28fe… literal first (×count) / mark |
+|---|---|---|
+| `disable-memory` | `0x91e8b20` / `0xfbe564b` | `0x92a9aeb` (×6) / `0xfd4050b` |
+| `app_data_dir` | `0x91b4da8` / `0xfbce556` | `0x9275cc8` (×21) / `0xfd29716` |
+| `gemini_dir` | `0x917beb5` / `0xfbce59e` | `0x923cdbf` (×5) / `0xfd2975e` |
+| `bg-updater` | `0x917beab` / `0xfbce5eb` | `0x923cdb5` (×2) / `0xfd297ab` |
+| `use_local_chrome` | `0x921734c` / `0xfbce633` | `0x92d848a` (×4) / `0xfc942f1` |
+| `release_base_url` | `0x921735c` / `0xfbce67d` | `0x92d843a` (×2) / `0xfd297f3` |
+| `csrf_token` | `0x917bebf` / `0xfbce6c8` | `0x923cdc9` (×4) / `0xfd2983d` |
+| `host_bridge_url` | `0x92001a1` / `0xfbce710` | `0x92c11ea` (×3) / `0xfd29888` |
+| `read_host_bridge_token_from_stdin` | `0x93394b4` / `0xfbce758` | `0x93fae5f` (×1) / `0xfd298d0` |
+| `use_host_auth` | `0x91cf71b` / `0xfbce7a0` | `0x9290623` (×2) / `0xfd29918` |
+| `enable_product_api` | `0x9242825` / `0xfbe5d8b` | `0x9303a4c` (×1) / `0xfd40c2b` |
+| `enable_cli_builtin_browser` | `0x92de129` (×2, second `0x92facf0`) / `0xfbce7eb` | absent (×0) |
+| `remote-control-name` | `0x9257540` / `0xfbdde73` | `0x931883f` (×1) / `0xfd38f13` |
+
+- **`use_local_chrome` retired-flag change:** live 1.6.4 registers via shared wrapper `0xfc94240`–`0xfc942f6` with usage `retired flag` @`0x9276bf8` and helper-level mark @`0xfc942f1`; old 1.6.3 registered usage `Whether to use local chrome` @`0x92ecd85` with literal @`0x921734c` and mark @`0xfbce633`.
+- **`enable_cli_builtin_browser` delta:** present on old 1.6.3 `a62a01d4…` (literal ×2 first @`0x92de129`, second @`0x92facf0`; usage `Run the built-in browser subagent on a headless Chrome (Linux only)` @`0x942ffa8`; old hidden mark @`0xfbce7eb`), absent (×0) on current live `043f28fe…` (1.6.4) — no literal, usage, registration or hidden mark remains.
+- **`remote-control` unhidden:** marked then explicitly unhidden on live `043f28fe…` (`c6 42 50 00` @`0xfd29960`; old @`0xfbce833`) so it is excluded from the 12 final-hidden flags.
+
+### #717 additional env gates (26) and tier wildcard split
+
+| env gate | old a62a01d4… offset(s) | live 043f28fe… offset(s) | count |
+|---|---|---|---|
+| `JETSKI_ALLOW_SANDBOX` | `0x926c77c` | `0x932db3a` | ×1 |
+| `JETSKI_DEV_FORCE_ADMIN_CONTROLS` | `0x93219db` | `0x93e32cc` | ×1 |
+| `JETSKI_DEV_PRIVILEGED_PLUGINS` | `0x930a521` | `0x93cbd98` | ×1 |
+| `JETSKI_ENABLE_RPC_SANDBOX_PROXY` | `0x93259ea` | `0x93e72db` | ×1 |
+| `JETSKI_RPC_AUDIT` | `0x921a1bc` | `0x92db2ca` | ×1 |
+| `JETSKI_NONAUTO` | `0x91ff82a` | `0x92c0857` | ×1 |
+| `AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS` | `0x93ac87b`, `0x9df220c` | `0x946e58e`, `0x9ebc1ef` | ×2 |
+| `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` | `0x932de54` | `0x93ef7ff` | ×1 |
+| `AGY_CLI_EXPERIMENTAL_RENDERING` | `0x9316d1c` | `0x93d853b` | ×1 |
+| `AGY_CLI_DISABLE_INPUT_MODE_REASSERT` | `0x9350861` | `0x941235d` | ×1 |
+| `AGY_LLM_GATEWAY_CLIENT_KEY` | `0x92df441` | `0x93a0c9f` | ×1 |
+| `AGY_LLM_GATEWAY_CLIENT_CERT` | `0x92ee09c` | `0x93af8c4` | ×1 |
+| `AGY_LLM_GATEWAY_CA_CERT` | `0x92a9cee` | `0x936b326` | ×1 |
+| `AGY_LLM_GATEWAY_PROXY_URL` | `0x92ce70f` | `0x938fed5` | ×1 |
+| `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | `0x9309cbf` | `0x93cb519` | ×1 |
+| `AGY_LLM_GATEWAY_HEADERS` | `0x92ae8c2` | `0x936ff28` | ×1 |
+| `AGY_PROXY_STRICT_SSL` | `0x926baac` | `0x932ce56` | ×1 |
+| `AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP` | `0x936dd1d` | `0x942f9a8` | ×1 |
+| `AGY_CUA_SUBAGENT_THINKING_LEVEL` | `0x93247df` | `0x93e610e` | ×1 |
+| `AGY_REMOTE_CONTROL_VERSION_OVERRIDE` | `0x9352a6c` | `0x9414545` | ×1 |
+| `AGY_DISABLE_IMG_SRC_CSP` | `0x92aa3ab` | `0x936b9fa` | ×1 |
+| `AGY_PLUGIN_AUTH_CALLBACK_PORT` | `0x9308d91` | `0x93ca608` | ×1 |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `0x9309e38`, `0x93a7969`, `0x9442540`, `0x9dabce1`, `0x9daf96b`, `0x9dc4d00` | `0x93cb692`, `0x9469730`, `0x9504904`, `0x9e75cc4`, `0x9e7994e`, `0x9e8ece3` | ×6 |
+| `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS` | `0x9393228` | `0x945506f` | ×1 |
+| `AGY_CLI_FAST_PROMPT_EDITOR` | `0x92df38b` | `0x93a0be9` | ×1 |
+| `AGY_CLI_EMBEDDED` | `0x92173dc` | `0x92d84ca` | ×1 |
+
+Tier wildcard split: old `a62a01d4…` wildcard `AGY_LLM_GATEWAY_TIER_*` ×3 @`0x92bf3a4` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x92bf3a4`, `AGY_LLM_GATEWAY_TIER_FLASH` @`0x92df45b` (×1 distinct; substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x9322e71`; live `043f28fe…` wildcard ×3 @`0x9380ada` = `AGY_LLM_GATEWAY_TIER_PRO` ×1 @`0x9380ada`, `AGY_LLM_GATEWAY_TIER_FLASH` distinct ×1 @`0x93a0cb9` (substring ×2 incl. FLASH_LITE prefix), `AGY_LLM_GATEWAY_TIER_FLASH_LITE` ×1 @`0x93e4762`. Existing #485/#570 env-gate offsets/counts remain accurate on `043f28fe…` (no changes in this static recount). All #717 entries are presence only — no execution, gate effects unproven.
+
+## Wave P2 remediation — cross-cluster seam record (2026-12-25, cycle #800)
+
+Eight disjoint P2 clusters were remediated in parallel sibling worktrees and merged into `remediation/2026-12-25` (P1 #687 base `5d9dbff`; docs cluster branched from it, remaining clusters from `9209f38`):
+
+- **plugin seam (`src/plugin/index.ts`):** `p2-plugin-authz-add` owned the shared binding-helper region (~1900+) and added optional `projectDir` to `assertNotBoundMemberSession` + `boundMemberOwnsStandingRole`; `p2-plugin-workflow-guard` reused existing `effectiveBoundMember`/`boundMemberInAnyRun`/`registerBoundSessionID` helpers and placed new helpers after `registerTools` to preserve the GT §9 line pin. Branches auto-merged clean; combined new plugin suites (18 tests) pass on merged HEAD.
+- **core seam (`src/core/index.ts`):** `p2-core-store` (workflow-depth/store/reap/board-lock) and `p2-core-git` (git safety/survey/workspace) kept disjoint ranges; auto-merged clean with no semantic overlap.
+- **docs/guards seam:** `p2-docs-gt` updated GT §2/§8 + `tests/unit/lint.test.ts` from the P1 1.6.4 pin; no other cluster touched docs or that guard. `p2-trace` touched only `trace-agy.sh`, its new test, and the `cr-fixes-trace` explicit timeout; `p2-cli` and `p2-lint-ci` stayed in their own files.
+- **Cross-cluster verification:** wave gate run on merged `remediation/2026-12-25` (`bun run check`, `bun run test:e2e`, `npm pack --dry-run --json`).
+
+## Wave P3 docs-gt — docs/config sync and recount (2026-12-25, #688/#738/#759/#760/#761/#762/#777/#778)
+
+- **#688 GT §8 central conversation_summaries index:** updated to the 2026-12-25 06:40 local read-only schema/shape-only recount of the host-owned `~/.gemini/antigravity-cli/conversation_summaries.db` (16,031,744 B, `-wal`/`-shm` sidecars present; table/column names only, no row contents read): 10 tables — `conversation_summaries` (26 columns, incl. new `parent_conversation_id`, `nesting_depth`, `spawner_conversation_id`, `coordinator`, `has_waiting_steps`), `conversation_parents`, FTS5 `conversations_fts` plus its five shadow tables (`conversations_fts_config`, `_content`, `_data`, `_docsize`, `_idx`), `search_schema_version`, and `summarystore_meta` (`key`, `value`); earlier 21-column/9-table snapshot marked superseded/pre-migration. Host-owned, no repo model, schema/shape-only and no-row-contents-read hedges preserved.
+- **#738 GT §8 env-gate inventory:** replaced the phantom plural gate name with the real 32-byte singular literal `AGY_CLI_MODEL_EXPERIMENT_PROFILE` @`0x93ef67f` (×1); the apparent trailing `S` is the first byte of the adjacent `Server exited with an error:...` string read past the 32-byte (0x20 length) boundary — a concatenation artifact, not a gate name (old 1.6.3 backup `a62a01d4…` literal @`0x932dcd4` noted as dated context). Presence-only and pin-prefix hedges retained; historical #570 table rows left untouched as dated record.
+- **#759 GT §8 view.json schema:** documented required top-level keys unchanged plus optional top-level `reel{frames[2-24]}` (frame strings/objects), `feedback_ack{through_seq,text}`, `now{member:string}` (≥1 entry), closed top level (unknown keys rejected), enum sets unchanged, ids `^[a-z0-9-]{1,40}$` globally unique across the whole document (duplicate id rejected `invalid_view`/`view contains duplicate id`), serialized <64KB (65,536 bytes). Prescribed/unobserved (skill text, not live-proven) hedge preserved.
+- **#760 GT §11 projectKey:** replaced stale v2/v1 text with shipped wide v3 write key over git-common-dir (23-char slug + 16-hex SHA-256 / 64-bit suffix, #310) and listing/resolve dual-read (v3 first, then legacy v2 git-parent 31+8 and legacy v1 checkout-dir 31+8).
+- **#761 GT §4.1 wake rule:** full shipped contract `@own-name|@exact|@prefix|@all|@#channel`; own posts never wake; `@#main` refused as a channel address (that is `@all`); unknown/archived addressed channels wake nobody; `mentionsOnly:false` wakes on any post in subscribed/visible channels (own posts and archived/unknown home channels still never wake); `@name` doorbell not CC and completion post preserved.
+- **#762 GT §4.1 worker states:** `waiting|working|stopped|killed|error`, noting `error` is written by the monitor error path and matching the monitor bullet.
+- **#777 release metadata:** `package.json` description updated from M2 scaffold to the full Tier 3 v1.1.0 shipped system (only the description field touched); `SECURITY.md` heading and signing/provenance line updated 0.1.0 → 1.1.0 with other claims/source refs untouched.
+- **#778 CODEOWNERS:** added @BillyOutlast ownership for `/package.json`, `/tsconfig.json`, `/tsconfig.build.json`, `/bun.lock`, `/lefthook.yml`; removed the stale OIDC-bearing publish-job wording and described workflow privileges accurately (CI/release/packaging checks; workflows use no id-token). Existing rules preserved.
+- **Guards/verification:** existing plural env-name expectations updated to singular in `tests/unit/lint.test.ts`, `tests/unit/p3-docs-gt.test.ts`, `tests/unit/2026-12-25-p1-docs-gt.test.ts`, and `tests/unit/2026-12-25-p2-docs-gt.test.ts`; new `tests/unit/2026-12-25-p3-docs-gt.test.ts` guard left as written. Targeted suites (`2026-12-25-p3-docs-gt`, `lint`, `p3-docs-gt`, `2026-12-25-p1-docs-gt`, `2026-12-25-p2-docs-gt`, `p3-lint-hygiene`, `p3-prompts`, `dist-packaging`) pass (105 pass / 0 fail); `bun run typecheck`, `bun run lint` and `bun run build` pass; full `bun run check` unit step reached 1226 pass / 1 fail where the unrelated `tests/unit/plugin.test.ts` 5s workflow test `mini JSON-Schema validator` timed out (5.13s) under concurrent host/worktree load, and that test passes in isolation (`1 pass`). No `src/`, `scripts/` or `README.md` edits; no `agy` execution and no host-store mutation.
+
+## Wave P3 remediation — cross-cluster seam record (2026-12-25, cycle #800)
+
+Eleven disjoint P3 clusters were remediated in parallel sibling worktrees from merged P2 HEAD `991d07c` and merged into `remediation/2026-12-25`:
+
+- **Plugin seam (`src/plugin/index.ts`):** `p3-plugin-tools` owned tool schemas/preflight/swarm_add/setup; `p3-plugin-workflow-schema` owned workflow runtime/finish-gate/monitor; `p3-plugin-shell-guard` owned the verifier shell guard/permission hook. The workflow-schema merge conflicted in `requireSinceSeq`: resolved to keep #699 own-property input access together with #692 safe-integer bound/error text (`Object.hasOwn` + `Number.isSafeInteger`). Depth-0 also aligned residual wording: `workflow_run` tool description now states the #783 empty-items `agentMany` schema-less exemption; `agents/monitor.md` all-channel wording now matches the #790 scope (coordinator/narrator/monitor only, verifier excluded).
+- **Core seam (`src/core/index.ts`):** `p3-core-store-1` and `p3-core-store-2` conflicted on 4 hunks; reconciled to preserve both contracts: strict UTF-8 decoding (#748) with JSON-whitespace-only blank-line handling (#755); channel control-char rejection (#757) with persisted-JSON byte caps (#752) and member-rule creator validation (#751). `p3-core-git` merged cleanly in the git-workspace range; `p3-cli` kept its allowed `writeView`/`writePlan`/`setWorkflowTier` edits separate from `validateView` (#707).
+- **`#747` detectStall seam:** core `detectStall` now takes optional registry channels fail-closed; Depth-0 threaded `registry.channels` through the shipped callers (`plugin monitor_wait` all three detect sites and `cli monitor` via `loadMembers`), with behavioral guards in `tests/unit/2026-12-25-p3-seams.test.ts`.
+- **Docs/guards seam:** `p3-docs-gt` updated GT §4.1/§8/§11, SECURITY, package description, CODEOWNERS and guards; after all source merges, shifted `#517` source citations in `docs/GROUND_TRUTH.md`/`docs/NOTES.md` were refreshed to post-merge lines (`src/core/index.ts:8302-8309`/`:8309`, `src/core/index.ts:6080-6085`, `src/plugin/index.ts:7712`). `p3-agents-prompts` updated agent prompts/README and stale prompt-test expectations; `p3-trace`, `p3-lint-build-ci` and `p3-cli` stayed in their owned files.
+- Wave P3 gate run on merged `remediation/2026-12-25` (`bun run check`, `bun run test:e2e`, `npm pack --dry-run --json`).
+
+## Phase 5 — sabotage spot-check and closeout hygiene (2026-12-25, Epic #800)
+
+Top-impact fixes (P0 none; P1 #687 docs-only, so highest-impact P1/P2 fixes) were
+sabotaged one at a time in disposable sibling worktree
+`../opencode-teamwork-v2-wt/2026-12-25-sabotage` (source-only revert, regression
+tests kept; removed after checks):
+
+- **#702 CLI coordinator-kill guard** — removed the resolved-record coordinator
+  refusal in `src/cli/index.ts`: targeted
+  `bun test tests/unit/2026-12-25-p2-cli.test.ts` → `1 pass / 3 fail`
+  (`Expected: 1 Received: 4` on kill/alias legs, `Expected: 3 Received: 0` on
+  monitor stall leg); full `bun run check` → `1584 pass / 3 fail`, 1587 tests.
+  Restore → targeted `4 pass / 0 fail`.
+- **#708 repo-local git filter neutralization** — bypassed
+  `filterSafetyConfigArgs` survey (`filterSurveyDepth > -1`): targeted
+  `bun test tests/unit/2026-12-25-p2-core-git.test.ts` → `3 pass / 2 fail`
+  (`createRun pin survey does not execute repo-local filter.evil.clean/smudge`,
+  `share workspace creation does not execute repo-local filters and still seeds
+  project WIP`); full `bun run check` → `1585 pass / 2 fail`, 1587 tests.
+  Restore → targeted `5 pass / 0 fail`.
+- **#743 published-history reap guard** — removed `|| snap1.history` from
+  `tryReapOrphanRunDir`: targeted
+  `bun test tests/unit/2026-12-25-p2-core-store.test.ts` → `6 pass / 2 fail`
+  (`dead create-owner marker cannot reap published board and member history
+  (#743)`, `dead create-owner marker cannot reap members-only history beyond the
+  coordinator (#743)`); full `bun run check` → `1585 pass / 2 fail`, 1587 tests.
+  Restore → targeted `8 pass / 0 fail`.
+
+Hygiene at closeout: `git worktree list` shows only the main checkout; no
+`.scratch/remediation-quarantine/`; ignored `.scratch/` and per-team
+`.audit-traces/<team>/<run>/` bundles are untracked/ignored; only
+`.audit-traces/bin/trace-agy.sh` is tracked under `.audit-traces/`.

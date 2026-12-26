@@ -391,28 +391,94 @@ describe("docs agy env-gate inventory (#570)", () => {
   const inventoryLine =
     section.find((line) => line.includes("Undocumented env gates")) ?? "";
 
+  // Full §8 env-gate inventory on live pin 043f28fe…: #485 gates, #570
+  // gates, #717 gates, and the split tier literals (wildcard remains in
+  // #485). Each entry's offsets/count must be adjacent to its token before
+  // the next env token.
   const expectedGates = [
-    { name: "AGY_CLI_DISABLE_SAFETY_FILTERING", offsets: ["0x932ea74"], count: 1 },
-    { name: "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX", offsets: ["0x93ac4f7"], count: 1 },
-    { name: "AGY_LLM_GATEWAY_API_KEY", offsets: ["0x92ae8ab"], count: 1 },
-    { name: "AGY_LLM_GATEWAY_URL", offsets: ["0x92574f4"], count: 1 },
+    // #485 inventory
+    { name: "AGY_CLI_DISABLE_AUTO_UPDATE", offsets: ["0x93af858"], count: 2 },
+    { name: "AGY_CLI_SWARM_BEE", offsets: ["0x92f28c3"], count: 1 },
+    { name: "JETSKI_SWARM_BACKEND", offsets: ["0x9332cf2"], count: 1 },
+    { name: "JETSKI_SWARM_NODE_LABEL", offsets: ["0x93749d1"], count: 1 },
+    { name: "AGY_ENABLE_SHARED_SERVER", offsets: ["0x937f9fa"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_MODELS", offsets: ["0x9359a54"], count: 2 },
+    { name: "AGY_LLM_GATEWAY_TIER_", offsets: ["0x9380ada"], count: 3 },
+    { name: "AGY_CLI_VERSION_OVERRIDE", offsets: ["0x937f9e2"], count: 1 },
+    { name: "ANTIGRAVITY_LS_ADDRESS", offsets: ["0x935a11e"], count: 26 },
+    // #570 inventory
+    { name: "AGY_CLI_DISABLE_SAFETY_FILTERING", offsets: ["0x93f03df"], count: 1 },
+    { name: "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX", offsets: ["0x946e20a"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_API_KEY", offsets: ["0x936ff11"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_URL", offsets: ["0x93187f3"], count: 1 },
     {
       name: "AGY_LLM_GATEWAY_EXTRA_MODELS",
-      offsets: ["0x92fc012", "0x9445e11"],
+      offsets: ["0x93bd838", "0x950833c"],
       count: 2,
     },
-    { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x9321a38"], count: 1 },
-    { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x9309684"], count: 1 },
-    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILES", offsets: ["0x932dcd4"], count: 1 },
-    { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x92fbad2"], count: 1 },
-    { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x932297a"], count: 1 },
-    { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x92be5c4"], count: 1 },
-    { name: "AGY_ALLOWED_DOMAINS", offsets: ["0x9257a98"], count: 1 },
+    { name: "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS", offsets: ["0x93e3329"], count: 1 },
+    { name: "AGY_CLI_MODEL_API_MAX_RETRIES", offsets: ["0x93caede"], count: 1 },
+    // #738: real 32-byte singular literal (trailing S is the adjacent Server exited string)
+    { name: "AGY_CLI_MODEL_EXPERIMENT_PROFILE", offsets: ["0x93ef67f"], count: 1 },
+    { name: "AGY_CLI_INTERACTIVE_HEADLESS", offsets: ["0x93bd2f8"], count: 1 },
+    { name: "AGY_CLI_NONINTERACTIVE_HEADLESS", offsets: ["0x93e426b"], count: 1 },
+    { name: "AGY_REMOTE_AGENT_BACKEND", offsets: ["0x937fce2"], count: 1 },
+    { name: "AGY_ALLOWED_DOMAINS", offsets: ["0x9318daa"], count: 1 },
     {
       name: "AGY_BUSINESS_PAYGO_TIER",
-      offsets: ["0x92bbd6b", "0x95a406a"],
+      offsets: ["0x937d444", "0x966cf2a"],
       count: 2,
     },
+    // #717 inventory
+    { name: "JETSKI_ALLOW_SANDBOX", offsets: ["0x932db3a"], count: 1 },
+    { name: "JETSKI_DEV_FORCE_ADMIN_CONTROLS", offsets: ["0x93e32cc"], count: 1 },
+    { name: "JETSKI_DEV_PRIVILEGED_PLUGINS", offsets: ["0x93cbd98"], count: 1 },
+    { name: "JETSKI_ENABLE_RPC_SANDBOX_PROXY", offsets: ["0x93e72db"], count: 1 },
+    { name: "JETSKI_RPC_AUDIT", offsets: ["0x92db2ca"], count: 1 },
+    { name: "JETSKI_NONAUTO", offsets: ["0x92c0857"], count: 1 },
+    {
+      name: "AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS",
+      offsets: ["0x946e58e", "0x9ebc1ef"],
+      count: 2,
+    },
+    { name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", offsets: ["0x93ef7ff"], count: 1 },
+    { name: "AGY_CLI_EXPERIMENTAL_RENDERING", offsets: ["0x93d853b"], count: 1 },
+    { name: "AGY_CLI_DISABLE_INPUT_MODE_REASSERT", offsets: ["0x941235d"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_CLIENT_KEY", offsets: ["0x93a0c9f"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_CLIENT_CERT", offsets: ["0x93af8c4"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_CA_CERT", offsets: ["0x936b326"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_PROXY_URL", offsets: ["0x938fed5"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_WIRE_PROTOCOL", offsets: ["0x93cb519"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_HEADERS", offsets: ["0x936ff28"], count: 1 },
+    { name: "AGY_PROXY_STRICT_SSL", offsets: ["0x932ce56"], count: 1 },
+    { name: "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP", offsets: ["0x942f9a8"], count: 1 },
+    { name: "AGY_CUA_SUBAGENT_THINKING_LEVEL", offsets: ["0x93e610e"], count: 1 },
+    { name: "AGY_REMOTE_CONTROL_VERSION_OVERRIDE", offsets: ["0x9414545"], count: 1 },
+    { name: "AGY_DISABLE_IMG_SRC_CSP", offsets: ["0x936b9fa"], count: 1 },
+    { name: "AGY_PLUGIN_AUTH_CALLBACK_PORT", offsets: ["0x93ca608"], count: 1 },
+    {
+      name: "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+      offsets: [
+        "0x93cb692",
+        "0x9469730",
+        "0x9504904",
+        "0x9e75cc4",
+        "0x9e7994e",
+        "0x9e8ece3",
+      ],
+      count: 6,
+    },
+    {
+      name: "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS",
+      offsets: ["0x945506f"],
+      count: 1,
+    },
+    { name: "AGY_CLI_FAST_PROMPT_EDITOR", offsets: ["0x93a0be9"], count: 1 },
+    { name: "AGY_CLI_EMBEDDED", offsets: ["0x92d84ca"], count: 1 },
+    // split tier literals (wildcard ×3 above remains)
+    { name: "AGY_LLM_GATEWAY_TIER_PRO", offsets: ["0x9380ada"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_TIER_FLASH", offsets: ["0x93a0cb9"], count: 1 },
+    { name: "AGY_LLM_GATEWAY_TIER_FLASH_LITE", offsets: ["0x93e4762"], count: 1 },
   ] as const;
 
   test("GT §8 env-gate inventory bullet keeps presence-only pin hedge", () => {
@@ -426,11 +492,11 @@ describe("docs agy env-gate inventory (#570)", () => {
     ).toContain("presence only");
     expect(
       inventoryLine,
-      "§8 env-gate inventory must cite the §1 pin short prefix a62a01d4…",
-    ).toMatch(/a62a01d4(?:…|\.\.\.)/);
+      "§8 env-gate inventory must cite the §1 pin short prefix 043f28fe…",
+    ).toMatch(/043f28fe(?:…|\.\.\.)/);
   });
 
-  test("GT §8 env-gate inventory lists all 13 agy 1.6.3 gates with offsets and counts", () => {
+  test("GT §8 env-gate inventory lists all 51 agy 1.6.4 env gates/tier literals with offsets and counts", () => {
     expect(
       inventoryLine,
       "docs/GROUND_TRUTH.md §8 must keep a bullet line containing 'Undocumented env gates'",
@@ -464,7 +530,7 @@ describe("docs agy env-gate inventory (#570)", () => {
     }
     expect(
       offenders,
-      "all 13 #570 env gates must be listed with expected offsets and counts in the §8 inventory bullet",
+      "all 51 §8 env-gate/tier entries must be listed with expected offsets and counts in the §8 inventory bullet",
     ).toEqual([]);
   });
 });

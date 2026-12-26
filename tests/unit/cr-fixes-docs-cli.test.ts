@@ -158,7 +158,7 @@ test("#22 land wording records clean/dirty landings and dirty veto on non-force 
 test("#23 verifier.md documents board_read channel scope and wildcard", () => {
   const verifier = normalize(readRepo("agents/verifier.md"));
   expect(verifier).toContain(
-    "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; standing roles all; `\"*\"` all)",
+    "`member` annotates `wakes`; without `channel` it selects that member's view (`main`+subscriptions; all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N` shards); `verifier` is not all-channel; `\"*\"` all)",
   );
   expect(verifier).toMatch(
     /channel`?\s*(?::|=)\s*`?"\*"`?|channel`?\s+`?"\*"`?/i,

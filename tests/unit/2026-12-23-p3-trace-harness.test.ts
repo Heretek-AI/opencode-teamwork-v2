@@ -338,7 +338,6 @@ const BENIGN_MAX_TOKENS = "max_tokens=4096";
 const BENIGN_PASSWORD_POLICY_FLAG = "--password-policy strict";
 const BENIGN_LINES = [
   BENIGN_URL,
-  BENIGN_URL_USER_ONLY,
   BENIGN_URL_PORT,
   BENIGN_AKIA_SHORT,
   BENIGN_MAX_TOKENS,
@@ -588,10 +587,10 @@ describe("trace-agy #655 P3 (C) redact leak shapes", () => {
         present: [BENIGN_URL],
       },
       {
-        name: "url-user-no-password-benign",
+        name: "url-token-userinfo-redacted",
         input: BENIGN_URL_USER_ONLY,
-        absent: [],
-        present: [BENIGN_URL_USER_ONLY],
+        absent: [BENIGN_URL_USER_ONLY],
+        present: ["https://[REDACTED]@git.example.com/repo.git"],
       },
       {
         name: "url-port-benign",

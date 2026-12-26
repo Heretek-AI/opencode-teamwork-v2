@@ -137,10 +137,12 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve as resolvePath } from "node:path";
+import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
+  MAX_BOARD_CHANNELS,
+  MAX_BOARD_MENTIONS,
   MAX_BOARD_TEXT_BYTES,
   MAX_CHANNEL_TOPIC_BYTES,
   MAX_GOAL_BYTES,
@@ -156,6 +158,7 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
+  channelsFromText,
   clearPendingSessionRemoval,
   createChannel,
   createMemberWorkspace,
@@ -174,6 +177,8 @@ import {
   loadWorkflowSessionDepths,
   markMemberKilled,
   memberBySession,
+  mentionsFromText,
+  persistedJsonStringBytes,
   messagesFor,
   nextMonitorAlert,
   readBoard,
@@ -447,6 +452,17 @@ function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): 
 
 function requireInputObject(input: unknown): Record<string, unknown> {
   if (!isRecord(input)) throw new InputError("input must be an object");
+  // #699: tool inputs are plain JSON-shaped records only; records with a
+  // custom prototype can expose inherited fields past additionalProperties.
+  let proto: unknown;
+  try {
+    proto = Object.getPrototypeOf(input);
+  } catch {
+    throw new InputError("input must be a plain object");
+  }
+  if (proto !== Object.prototype && proto !== null) {
+    throw new InputError("input must be a plain object");
+  }
   return input;
 }
 
@@ -463,7 +479,7 @@ function requireRunId(input: Record<string, unknown>): string {
 }
 
 function requireNonEmptyString(input: Record<string, unknown>, field: string): string {
-  const value = input[field];
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
   if (typeof value !== "string" || value.trim() === "") {
     throw new InputError(`${field} must be a non-empty string`);
   }
@@ -511,6 +527,7 @@ function requireValidMemberName(value: string, field: string): string {
 }
 
 function optionalString(input: Record<string, unknown>, field: string): string | undefined {
+  if (!Object.hasOwn(input, field)) return undefined;
   const value = input[field];
   if (value === undefined) return undefined;
   if (typeof value !== "string") throw new InputError(`${field} must be a string`);
@@ -518,20 +535,20 @@ function optionalString(input: Record<string, unknown>, field: string): string |
 }
 
 function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): number {
-  const value = input[field];
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw new InputError(`${field} must be a non-negative integer`);
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new InputError(`${field} must be a non-negative safe integer: ${boundedEcho(value)}`);
   }
   return value;
 }
 
 function optionalSinceSeq(input: Record<string, unknown>): number | undefined {
-  if (input["sinceSeq"] === undefined) return undefined;
+  if (!Object.hasOwn(input, "sinceSeq") || input["sinceSeq"] === undefined) return undefined;
   return requireSinceSeq(input);
 }
 
 function requireObjectField(input: Record<string, unknown>, field: string): Record<string, unknown> {
-  const value = input[field];
+  const value = Object.hasOwn(input, field) ? input[field] : undefined;
   if (!isRecord(value)) throw new InputError(`${field} must be an object`);
   return value;
 }
@@ -1260,6 +1277,11 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
  * #565: the scan is abort-aware — an aborted call stops before starting
  * host reads and again before posting any scan result, so a cancelled
  * monitor tick never mutates the board.
+ *
+ * #739: the scan is also done-aware — if a coordinator `[done]` lands at the
+ * board head while the parallel `session.get` calls are awaited, no quota or
+ * error notice is posted and no member error state is written, so monitor's
+ * own post can never move the head past `doneSeq` and break dormant(done).
  */
 async function monitorQuotaScan(
   ctx: unknown,
@@ -1313,6 +1335,20 @@ async function monitorQuotaScan(
     }),
   );
   if (callAborted(callCtx)) return;
+  // #739: the awaited scan reads may have raced a coordinator [done] landing
+  // at the board head. Stop before any notice post or member error-state
+  // update (surface collected get failures), so the monitor never pushes the
+  // head past doneSeq and dormant(done) remains reachable.
+  const freshBoard = readBoard(runDir, 0);
+  const freshHeadSeq = freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
+  const freshDoneSeq = monitorDoneSeq(freshBoard);
+  if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+    for (const result of scanResults) {
+      if (result.failure !== null) failures.push(result.failure);
+    }
+    reportBestEffortFailures(ctx, "monitor quota/error scan", failures);
+    return;
+  }
   for (const result of scanResults) {
     if (callAborted(callCtx)) return;
     if (result.failure !== null) {
@@ -1903,14 +1939,37 @@ function assertNotDeniedByFrontmatter(
   }
 }
 
+/** True when a bound member legitimately owns a standing role (#655/#766). */
+function boundMemberOwnsStandingRole(member: MemberRecord, role: string): boolean {
+  if (role === "coordinator") return member.name === "coordinator";
+  if (role !== "monitor" && role !== "verifier" && role !== "narrator") return false;
+  if (new RegExp(`^${role}(-\\d+)?$`).test(member.name)) return true;
+  return agentTokens(member.role).includes(role);
+}
+
 /**
- * Bound-session veto for the no-runDir tools (#659/#655): a session this
- * process bound to a (non-coordinator) swarm member gains nothing by
- * claiming a permitted agent name — the binding is the authority.
+ * Bound-session veto for the no-runDir tools (#659/#655/#742): a session
+ * this process bound to a (non-coordinator) swarm member gains nothing by
+ * claiming a permitted agent name — the binding is the authority. The
+ * process-local set is the fast path; on a cache miss with a projectDir
+ * the project registries are scanned (#325/#550 precedent) so a binding
+ * made by another process (or before plugin reload) still denies. Scan
+ * failures propagate as ERROR (fail closed); a trusted coordinator-record
+ * binding keeps authority.
  */
-function assertNotBoundMemberSession(toolName: string, callCtx: unknown): void {
+function assertNotBoundMemberSession(toolName: string, callCtx: unknown, projectDir?: string): void {
   const sessionID = callSessionID(callCtx);
-  if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+  if (sessionID === null) return;
+  if (boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
+    );
+  }
+  if (projectDir === undefined) return;
+  const found = boundMemberInAnyRun(projectDir, sessionID);
+  if (found === null) return;
+  registerBoundSessionID(found.sessionID, found.name);
+  if (found.name !== "coordinator") {
     throw new InputError(
       `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
     );
@@ -2677,6 +2736,54 @@ function snapshotWorkflowArgs(value: unknown): unknown {
   }
   return cloned;
 }
+
+/**
+ * #701: find the first non-finite number in a JSON-shaped value so
+ * JSON.parse overflow (`1e309` -> Infinity) and script-derived numbers are
+ * refused loudly instead of being silently rewritten to null by JSON.stringify.
+ * Iterative with cycle protection; returns a bounded-able `$.key[0]` path or
+ * null when every number is finite.
+ */
+function findNonFiniteJsonNumber(value: unknown, rootPath = "$"): string | null {
+  type Frame = { value: unknown; path: string };
+  const stack: Frame[] = [{ value, path: rootPath }];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const frame = stack.pop() as Frame;
+    const current = frame.value;
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) return frame.path;
+      continue;
+    }
+    if (Array.isArray(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (let index = current.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: current[index], path: `${frame.path}[${index}]` });
+      }
+      continue;
+    }
+    if (isRecord(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const keys = Object.keys(current);
+      for (let index = keys.length - 1; index >= 0; index -= 1) {
+        const key = keys[index] as string;
+        stack.push({ value: current[key], path: workflowArgsPath(frame.path, key) });
+      }
+    }
+  }
+  return null;
+}
+
+/** #701: throw a coded WorkflowError when a JSON-shaped value has non-finite numbers. */
+function assertFiniteJsonNumbers(value: unknown, label: string, rootPath = "$"): void {
+  const badPath = findNonFiniteJsonNumber(value, rootPath);
+  if (badPath !== null) {
+    throw new WorkflowError(`${label} contains a non-finite number at ${boundedEcho(badPath)}`);
+  }
+}
+
 /** Bounded record arrays: logs keep the last 200, phases the last 100. */
 const WORKFLOW_MAX_LOGS = 200;
 const WORKFLOW_MAX_PHASES = 100;
@@ -3001,6 +3108,7 @@ async function discardWorkflowSession(
     clearDepthActiveMarker(hostCtx, record.runtime?.setupLocationDir, sessionID);
   }
   if (record === undefined && runDir !== undefined) {
+    clearDepthActiveMarker(hostCtx, resolveCwd(hostCtx), sessionID); // #718: direct confirmed removal releases its active marker
     try {
       clearPendingSessionRemoval(runDir, sessionID);
     } catch (error) {
@@ -3076,6 +3184,197 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+const JSON_SCHEMA_TYPE_NAMES: ReadonlySet<string> = new Set([
+  "null",
+  "boolean",
+  "object",
+  "array",
+  "number",
+  "integer",
+  "string",
+]);
+
+/**
+ * #700: static keyword-shape validation independent of the reply value.
+ * Malformed keyword values (`required: "n"`, `type: 5`, `allOf: []`,
+ * `minLength: "3"`, `items: 7`, invalid regexes, non-schema entries, …)
+ * must fail the finish gate loudly even when the reply's type would skip
+ * the corresponding validation branch. Every known subschema position is
+ * walked; booleans are valid schemas (`true` accepts, `false` rejects).
+ */
+function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
+  const errors: string[] = [];
+  const seen = new Set<object>();
+  const failAt = (at: string, message: string): void => {
+    errors.push(`${at}: ${message}`);
+  };
+  function checkSubschema(sub: unknown, at: string, label: string): void {
+    if (sub === true || sub === false) return;
+    if (!isRecord(sub)) {
+      failAt(at, `invalid ${label} schema`);
+      return;
+    }
+    walk(sub, at);
+  }
+  function walk(node: Record<string, unknown>, at: string): void {
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Object.hasOwn(node, "type")) {
+      const rawType = node["type"];
+      if (typeof rawType === "string") {
+        if (!JSON_SCHEMA_TYPE_NAMES.has(rawType)) failAt(at, "type must be a valid JSON type name");
+      } else if (Array.isArray(rawType)) {
+        if (
+          rawType.length === 0 ||
+          !rawType.every((entry) => typeof entry === "string" && JSON_SCHEMA_TYPE_NAMES.has(entry))
+        ) {
+          failAt(at, "type must be a non-empty array of valid JSON type names");
+        }
+      } else {
+        failAt(at, "type must be a string or non-empty array of valid JSON type names");
+      }
+    }
+    if (Object.hasOwn(node, "enum")) {
+      const enumValues = node["enum"];
+      if (!Array.isArray(enumValues) || enumValues.length === 0) {
+        failAt(at, "enum must be a non-empty array");
+      }
+    }
+    if (Object.hasOwn(node, "required")) {
+      const required = node["required"];
+      if (!Array.isArray(required) || !required.every((entry) => typeof entry === "string")) {
+        failAt(at, "required must be an array of strings");
+      }
+    }
+    for (const keyword of ["allOf", "anyOf", "oneOf"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const branches = node[keyword];
+      if (!Array.isArray(branches) || branches.length === 0) {
+        failAt(at, `${keyword} must be a non-empty array of schemas`);
+        continue;
+      }
+      branches.forEach((sub, index) => checkSubschema(sub, `${at}.${keyword}[${index}]`, keyword));
+    }
+    if (Object.hasOwn(node, "pattern")) {
+      const pattern = node["pattern"];
+      if (typeof pattern !== "string") {
+        failAt(at, "pattern must be a string");
+      } else {
+        try {
+          new RegExp(pattern);
+        } catch {
+          failAt(at, `invalid pattern ${boundedEcho(pattern)}`);
+        }
+      }
+    }
+    for (const keyword of [
+      "minLength",
+      "maxLength",
+      "minItems",
+      "maxItems",
+      "minProperties",
+      "maxProperties",
+      "minContains",
+      "maxContains",
+    ]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "number" || !Number.isInteger(bound) || bound < 0) {
+        failAt(at, `${keyword} must be a non-negative integer`);
+      }
+    }
+    for (const keyword of ["minimum", "maximum"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "number" || !Number.isFinite(bound)) {
+        failAt(at, `${keyword} must be a finite number`);
+      }
+    }
+    if (Object.hasOwn(node, "multipleOf")) {
+      const multipleOf = node["multipleOf"];
+      if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
+        failAt(at, "multipleOf must be a positive number");
+      }
+    }
+    for (const keyword of ["exclusiveMinimum", "exclusiveMaximum"]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const bound = node[keyword];
+      if (typeof bound !== "boolean" && (typeof bound !== "number" || !Number.isFinite(bound))) {
+        failAt(at, `${keyword} must be a finite number or boolean`);
+      }
+    }
+    if (Object.hasOwn(node, "items")) {
+      const items = node["items"];
+      if (Array.isArray(items)) {
+        items.forEach((sub, index) => checkSubschema(sub, `${at}.items[${index}]`, "items"));
+      } else if (items === true || items === false) {
+        // boolean schema accepts/rejects uniformly
+      } else if (isRecord(items)) {
+        walk(items, `${at}.items`);
+      } else {
+        failAt(at, "items must be a schema or array of schemas");
+      }
+    }
+    if (Object.hasOwn(node, "prefixItems")) {
+      const prefixItems = node["prefixItems"];
+      if (!Array.isArray(prefixItems)) {
+        failAt(at, "prefixItems must be an array of schemas");
+      } else {
+        prefixItems.forEach((sub, index) => checkSubschema(sub, `${at}.prefixItems[${index}]`, "prefixItems"));
+      }
+    }
+    for (const keyword of [
+      "additionalItems",
+      "contains",
+      "not",
+      "if",
+      "then",
+      "else",
+      "propertyNames",
+      "additionalProperties",
+    ]) {
+      if (!Object.hasOwn(node, keyword)) continue;
+      const candidate = node[keyword];
+      if (candidate === true || candidate === false) continue;
+      if (!isRecord(candidate)) {
+        failAt(at, `${keyword} must be a boolean or schema`);
+      } else {
+        walk(candidate, `${at}.${keyword}`);
+      }
+    }
+    if (Object.hasOwn(node, "properties")) {
+      const properties = node["properties"];
+      if (!isRecord(properties)) {
+        failAt(at, "properties must be an object of schemas");
+      } else {
+        for (const [key, sub] of Object.entries(properties)) {
+          checkSubschema(sub, `${at}.properties.${key}`, `properties.${key}`);
+        }
+      }
+    }
+    if (Object.hasOwn(node, "patternProperties")) {
+      const patternProperties = node["patternProperties"];
+      if (!isRecord(patternProperties)) {
+        failAt(at, "patternProperties must be an object of schemas");
+      } else {
+        for (const [pattern, sub] of Object.entries(patternProperties)) {
+          try {
+            new RegExp(pattern);
+          } catch {
+            failAt(at, `invalid patternProperties pattern ${boundedEcho(pattern)}`);
+          }
+          checkSubschema(sub, `${at}.patternProperties[${JSON.stringify(pattern)}]`, "patternProperties");
+        }
+      }
+    }
+    if (Object.hasOwn(node, "uniqueItems")) {
+      if (typeof node["uniqueItems"] !== "boolean") failAt(at, "uniqueItems must be a boolean");
+    }
+  }
+  checkSubschema(schema, rootPath, "root");
+  return errors;
+}
+
 /**
  * Mini JSON-Schema validator (zero deps, documented subset): type, enum,
  * const, required, properties, patternProperties, propertyNames,
@@ -3094,8 +3393,13 @@ function jsonValueEqual(a: unknown, b: unknown): boolean {
  * (title, format, ...) stay inert. Returns violation messages (empty =
  * valid).
  */
-function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string[] {
-  const errors: string[] = [];
+function validateJsonSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  path: string,
+  shapeChecked = false,
+): string[] {
+  const errors: string[] = shapeChecked ? [] : validateJsonSchemaShape(schema, path);
   const failAt = (message: string): void => {
     errors.push(`${path}: ${message}`);
   };
@@ -3111,7 +3415,7 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   ): string[] => {
     if (subSchema === true) return [];
     if (subSchema === false) return [`${subPath}: rejected by ${label} false schema`];
-    if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath);
+    if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath, true);
     return [`${subPath}: invalid ${label} schema`];
   };
   const typeOf = (candidate: unknown): string => {
@@ -3207,9 +3511,20 @@ function validateJsonSchema(value: unknown, schema: Record<string, unknown>, pat
   }
   if (typeof value === "string") {
     const minLength = schema["minLength"];
-    if (typeof minLength === "number" && value.length < minLength) failAt(`shorter than minLength ${minLength}`);
     const maxLength = schema["maxLength"];
-    if (typeof maxLength === "number" && value.length > maxLength) failAt(`longer than maxLength ${maxLength}`);
+    if (
+      (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0) ||
+      (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0)
+    ) {
+      // #721: JSON Schema length counts Unicode code points, not UTF-16 code units.
+      const codePointLength = Array.from(value).length;
+      if (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0 && codePointLength < minLength) {
+        failAt(`shorter than minLength ${minLength}`);
+      }
+      if (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0 && codePointLength > maxLength) {
+        failAt(`longer than maxLength ${maxLength}`);
+      }
+    }
     if (patternRegex !== undefined && patternText !== undefined && !patternRegex.test(value)) {
       failAt(`does not match pattern ${boundedEcho(patternText)}`);
     }
@@ -3458,6 +3773,9 @@ function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined 
       throw new WorkflowError("agent schema string is not valid JSON");
     }
     if (!isRecord(parsed)) throw new WorkflowError("agent schema must be a JSON Schema object");
+    if (findNonFiniteJsonNumber(parsed) !== null) {
+      throw new WorkflowError("agent schema contains a non-finite number");
+    }
     return parsed;
   }
   if (!isRecord(raw)) throw new WorkflowError("agent schema must be a JSON Schema object or JSON string");
@@ -3657,6 +3975,52 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
       timer = setTimeout(tick, Math.min(remaining, 60_000));
     };
     tick();
+  });
+}
+
+/**
+ * #737: race a pending workflow primitive (e.g. `call_tool` parked in
+ * `board_wait`) against record cancellation and the active budget-scope
+ * deadline, mirroring sleepWorkflow (#555). Cancellation rejects promptly so
+ * the run's finally-cleanup removes tracked sessions without waiting out the
+ * nested tool's own timeout; listeners are always removed on settle.
+ */
+function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Promise<T> | T): Promise<T> {
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const scope = workflowBudgetScope.getStore();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      record.cancelWaiters.delete(onRecordCancel);
+      if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+    };
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      settle();
+    };
+    const onRecordCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow cancelled")));
+    };
+    const onScopeCancel = (): void => {
+      finish(() =>
+        reject(
+          new BudgetExceeded(
+            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+          ),
+        ),
+      );
+    };
+    record.cancelWaiters.add(onRecordCancel);
+    if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => finish(() => resolve(value)),
+        (error: unknown) => finish(() => reject(error)),
+      );
   });
 }
 
@@ -3910,11 +4274,10 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
 }
 
 /**
- * Budget checks (§3.4b): "start" (before creating an agent) enforces
- * max_agents (created-count pre-check) and the wall-clock deadline;
- * "complete" (after an agent/turn finishes, and at `with_budget` exit)
- * enforces max_tokens (cumulative snapshots), max_agents, and deadline.
- * A breach interrupts in-flight sessions and throws `BudgetExceeded`.
+ * Budget checks (§3.4b): "start" enforces max_agents and deadline; "complete"
+ * enforces max_tokens, max_agents, and deadline. Every record on `workflowChain(record)`
+ * enforces its own budget against chain-accumulated counts/snapshots (#725); a breach
+ * throws `BudgetExceeded` after interrupting in-flight sessions.
  */
 async function checkBudgets(
   rt: WorkflowRuntime,
@@ -3923,25 +4286,26 @@ async function checkBudgets(
   options?: { skipAgentCap?: boolean },
 ): Promise<void> {
   const breaches: string[] = [];
-  for (const budget of record.budgets) {
-    if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
-      breaches.push("max_seconds deadline exceeded");
-    }
-    if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
-      const created = record.createdSessions.size;
-      // Start-mode cap counts live reservations too, so parallel agent()
-      // calls cannot both pass the check before either creates a session.
-      const counted = mode === "start" ? created + record.reservedSessions : created;
-      if (mode === "start" && counted >= budget.maxAgents) {
-        breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
+  for (const owner of workflowChain(record)) {
+    for (const budget of owner.budgets) {
+      if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
+        breaches.push("max_seconds deadline exceeded");
       }
-      if (mode === "complete" && created > budget.maxAgents) {
-        breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
+      if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
+        const created = owner.createdSessions.size;
+        // Start-mode cap counts live reservations so parallel calls cannot double-pass.
+        const counted = mode === "start" ? created + owner.reservedSessions : created;
+        if (mode === "start" && counted >= budget.maxAgents) {
+          breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
+        }
+        if (mode === "complete" && created > budget.maxAgents) {
+          breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
+        }
       }
-    }
-    if (mode === "complete" && budget.maxTokens !== undefined) {
-      const used = recordTokensTotal(record);
-      if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
+      if (mode === "complete" && budget.maxTokens !== undefined) {
+        const used = recordTokensTotal(owner);
+        if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
+      }
     }
   }
   if (breaches.length > 0) {
@@ -4166,14 +4530,32 @@ function isAssistantMessage(message: unknown): boolean {
   return true;
 }
 
-/** Last non-empty assistant text in a `context()` messages array (finish gate source). */
+/** User message test for current-turn extraction (#723). */
+function isUserMessage(message: unknown): boolean {
+  if (!isRecord(message)) return false;
+  const role = safeGet(message, "role");
+  if (typeof role === "string") return role.toLowerCase() === "user";
+  const type = safeGet(message, "type");
+  if (typeof type === "string") {
+    const lowered = type.toLowerCase();
+    return lowered === "user" || lowered.startsWith("user_");
+  }
+  return false;
+}
+
+/**
+ * Current-turn assistant text in a `context()` messages array (#723): scans
+ * backward only to the most recent user message, returning the first
+ * assistant message's text even when empty (never a stale earlier turn in a
+ * reused session); non-assistant/non-user records are skipped defensively.
+ */
 function extractLastAssistantText(rawContext: unknown): string {
   if (!Array.isArray(rawContext)) return "";
   for (let index = rawContext.length - 1; index >= 0; index -= 1) {
     const message = rawContext[index];
+    if (isUserMessage(message)) return "";
     if (!isAssistantMessage(message)) continue;
-    const text = contextMessageText(message);
-    if (text.trim() !== "") return text;
+    return contextMessageText(message);
   }
   return "";
 }
@@ -4196,6 +4578,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   }
   const out: AgentOpts = {};
   const stringField = (key: string): string | undefined => {
+    if (!Object.hasOwn(raw, key)) return undefined;
     const value = raw[key];
     if (value === undefined) return undefined;
     if (typeof value !== "string" || value.trim() === "") {
@@ -4211,7 +4594,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   if (workspace !== undefined) out.workspace = workspace;
   const sessionID = stringField("sessionID");
   if (sessionID !== undefined) out.sessionID = sessionID;
-  if (raw["model"] !== undefined) out.model = raw["model"];
+  if (Object.hasOwn(raw, "model") && raw["model"] !== undefined) out.model = raw["model"];
   return out;
 }
 
@@ -4337,8 +4720,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // carries only opts fields (no schema keywords).
     if (optsRaw === undefined && isRecord(schemaRaw)) {
       const candidate: Record<string, unknown> = schemaRaw;
-      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) => key in candidate);
-      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) => key in candidate);
+      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) =>
+        Object.hasOwn(candidate, key),
+      );
+      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) =>
+        Object.hasOwn(candidate, key),
+      );
       if (hasOptsKey && !hasSchemaKey) {
         optsRaw = candidate;
         schemaRaw = undefined;
@@ -4580,6 +4967,14 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       } catch {
         throw new WorkflowError(
           `agent reply is not valid JSON (finish gate, session ${boundedEcho(sessionID)}): ${boundedEcho(text)}`,
+        );
+      }
+      // #701: syntactically valid JSON numbers that overflow JS to ±Infinity
+      // (e.g. 1e309) are not JSON values and must fail the finish gate,
+      // never validate as `number` and silently serialize to null.
+      if (findNonFiniteJsonNumber(parsed) !== null) {
+        throw new WorkflowError(
+          `agent reply contains a non-finite number (finish gate, session ${boundedEcho(sessionID)})`,
         );
       }
       const violations = validateJsonSchema(parsed, schema, "$");
@@ -4896,18 +5291,29 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       try {
         // #390: host tool.call is a host await outside the hostFn seam —
         // bound it with the same control-plane deadline.
+        // #737: race it against workflow cancellation/budget deadline so a
+        // cancelled workflow unwinds and cleans up without waiting out the
+        // nested tool's own timeout timer.
         raw = await runAtNestedDepth(() =>
-          withHostTimeout(
-            () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-              hostTool,
-              hostName,
-              callArgs,
+          raceWorkflowCancellation(record, () =>
+            withHostTimeout(
+              () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+                hostTool,
+                hostName,
+                callArgs,
+              ),
+              `host tool.call ${name}`,
+              hostCallTimeoutMs("call"),
             ),
-            `host tool.call ${name}`,
-            hostCallTimeoutMs("call"),
           ),
         );
       } catch (hostError) {
+        if (
+          hostError instanceof BudgetExceeded ||
+          (hostError instanceof WorkflowError && hostError.message === "workflow cancelled")
+        ) {
+          throw hostError;
+        }
         // #398 no re-execution + #346/#600 typed denial on explicit
         // policy-denial failure shapes only (EACCES stays WorkflowError).
         const failureText = errorMessage(hostError);
@@ -4923,7 +5329,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       if (hostText.startsWith("ERROR:")) {
         throw classifyToolFailure(hostText);
       }
-      return hostText;
+      return checkedWorkflowToolText(name, bareName, hostText);
     }
     const executeFn = toolExecuteRegistry.get(bareName);
     if (executeFn === undefined) {
@@ -4931,15 +5337,23 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     let result: ToolResult;
     try {
-      result = await runAtNestedDepth(() => executeFn(callArgs, rt.callCtx as ToolCallContext));
+      result = await runAtNestedDepth(() =>
+        raceWorkflowCancellation(record, () => executeFn(callArgs, rt.callCtx as ToolCallContext)),
+      );
     } catch (error) {
+      if (
+        error instanceof BudgetExceeded ||
+        (error instanceof WorkflowError && error.message === "workflow cancelled")
+      ) {
+        throw error;
+      }
       throw classifyToolFailure(errorMessage(error));
     }
     const text = result.content.map((item) => item.text).join("\n");
     if (text.startsWith("ERROR:")) {
       throw classifyToolFailure(text);
     }
-    return text;
+    return checkedWorkflowToolText(name, bareName, text);
   };
 
   const wfSleep = (msArg: unknown): Promise<void> => {
@@ -5015,11 +5429,26 @@ async function runWorkflowSpec(
   const steps = spec["steps"];
   if (!Array.isArray(steps)) throw new WorkflowError("workflow spec.steps must be an array");
   if (steps.length > 512) throw new WorkflowError("workflow spec.steps exceeds the 512-step cap");
-  const env: Record<string, unknown> = {};
+  const env: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let last: unknown = undefined;
   let result: unknown = undefined;
   let hasResult = false;
   const trace: unknown[] = [];
+  const AGENT_FIELDS = ["prompt", "schema", "opts"] as const;
+  const AGENT_MANY_FIELDS = ["items", "prompt", "schema", "opts", "mode"] as const;
+  const assertStepFields = (
+    record: Record<string, unknown>,
+    label: string,
+    allowed: readonly string[],
+  ): void => {
+    for (const key of Object.keys(record)) {
+      if (!allowed.includes(key)) {
+        throw new WorkflowError(`${label}: unknown field ${boundedEcho(key)} (allowed: ${allowed.join(", ")})`);
+      }
+    }
+  };
+  const ownRead = (container: Record<string, unknown> | unknown[], key: string): unknown =>
+    Object.hasOwn(container, key) ? (container as Record<string, unknown>)[key] : undefined;
   // Per-item context for agentMany templates ($template {{item}}/{{index}}),
   // carried in AsyncLocalStorage so parallel items never share it (a plain
   // module variable corrupts concurrent runOne invocations).
@@ -5040,7 +5469,7 @@ async function runWorkflowSpec(
       if (key === "$var") {
         const name = expr["$var"];
         if (typeof name !== "string" || name === "") throw new WorkflowError("$var requires a non-empty string name");
-        return env[name];
+        return ownRead(env, name);
       }
       if (key === "$get") {
         const pair = expr["$get"];
@@ -5048,7 +5477,7 @@ async function runWorkflowSpec(
           throw new WorkflowError('$get requires [expr, "key"]');
         }
         const base = await evalExpr(pair[0]);
-        return isRecord(base) || Array.isArray(base) ? (base as Record<string, unknown>)[pair[1] as string] : undefined;
+        return isRecord(base) || Array.isArray(base) ? ownRead(base, pair[1] as string) : undefined;
       }
       if (key === "$template") {
         const tpl = expr["$template"];
@@ -5071,9 +5500,9 @@ async function runWorkflowSpec(
           let value: unknown =
             path[0] === "item" && activeItem !== undefined ? activeItem.item :
             path[0] === "index" && activeItem !== undefined ? activeItem.index :
-            env[path[0] as string];
+            ownRead(env, path[0] as string);
           for (let i = 1; i < path.length; i += 1) {
-            value = isRecord(value) || Array.isArray(value) ? (value as Record<string, unknown>)[path[i] as string] : undefined;
+            value = isRecord(value) || Array.isArray(value) ? ownRead(value, path[i] as string) : undefined;
           }
           out += value === undefined ? "" : typeof value === "string" ? value : boundedEcho(toolResultText(value));
           rest = rest.slice(close + 2);
@@ -5083,9 +5512,10 @@ async function runWorkflowSpec(
       if (key === "$agent") {
         const call = expr["$agent"];
         if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
-        const prompt = await evalExpr(call["prompt"]);
-        const schema = "schema" in call ? await evalExpr(call["schema"]) : undefined;
-        const opts = "opts" in call ? await evalExpr(call["opts"]) : undefined;
+        assertStepFields(call, "$agent", AGENT_FIELDS);
+        const prompt = await evalExpr(ownRead(call, "prompt"));
+        const schema = Object.hasOwn(call, "schema") ? await evalExpr(call["schema"]) : undefined;
+        const opts = Object.hasOwn(call, "opts") ? await evalExpr(call["opts"]) : undefined;
         return primitives.agent(prompt, schema, opts);
       }
       if (key === "$call") {
@@ -5099,8 +5529,10 @@ async function runWorkflowSpec(
       if (key === "$trajectory") return primitives.trajectory(await evalExpr(expr["$trajectory"]));
       if (key === "$sleep") return primitives.sleep(await evalExpr(expr["$sleep"]));
     }
-    // Plain object literal: evaluate each value.
-    const out: Record<string, unknown> = {};
+    // Plain object literal: evaluate each value into a null-prototype record
+    // (#699) so a JSON "__proto__" key becomes an own data field (rejected by
+    // closed-shape/allowlist validators) instead of mutating the prototype.
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(expr)) out[k] = await evalExpr(v);
     return out;
   };
@@ -5133,10 +5565,12 @@ async function runWorkflowSpec(
       }
       case "agent": {
         if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
+        assertStepFields(body, "agent step", AGENT_FIELDS);
         return { value: await evalExpr({ $agent: body }), returned: false };
       }
       case "agentMany": {
         if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
+        assertStepFields(body, "agentMany step", AGENT_MANY_FIELDS);
         const items = await evalExpr(body["items"]);
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         // #408: agentMany fan-out (parallel AND pipeline) is capped per
@@ -5152,8 +5586,8 @@ async function runWorkflowSpec(
           itemContext.run({ item, index }, async () => {
             const promptValue = await evalExpr(body["prompt"]);
             if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
-            const schema = "schema" in body ? await evalExpr(body["schema"]) : undefined;
-            const opts = "opts" in body ? await evalExpr(body["opts"]) : undefined;
+            const schema = Object.hasOwn(body, "schema") ? await evalExpr(body["schema"]) : undefined;
+            const opts = Object.hasOwn(body, "opts") ? await evalExpr(body["opts"]) : undefined;
             return primitives.agent(promptValue, schema, opts);
           });
         const value =
@@ -5209,6 +5643,7 @@ async function runWorkflowSpec(
   for (const step of steps) {
     const r = await runStep(step);
     last = r.value;
+    if (r.value !== undefined) assertFiniteJsonNumbers(r.value, "workflow step result");
     trace.push(r.value === undefined ? null : (JSON.parse(JSON.stringify(r.value)) as unknown));
     if (trace.length > 512) trace.shift();
     record.logs.push(boundedEcho(`step: ${toolResultText(r.value)}`));
@@ -5219,7 +5654,7 @@ async function runWorkflowSpec(
       break;
     }
   }
-  if ("result" in spec) return evalExpr(spec["result"]);
+  if (Object.hasOwn(spec, "result")) return evalExpr(spec["result"]);
   return hasResult ? result : last === undefined ? null : last;
 }
 
@@ -5253,6 +5688,9 @@ async function runWorkflowScript(
     );
   }
   if (!isRecord(spec)) throw new WorkflowError("workflow spec must be a JSON object with a steps array");
+  if (findNonFiniteJsonNumber(spec) !== null) {
+    throw new WorkflowError("workflow script contains a non-finite number (not a valid JSON value)");
+  }
   return runWorkflowSpec(rt, record, primitives, spec, argsValue);
 }
 
@@ -5684,7 +6122,7 @@ function memberSchema(description: string): ToolInputSchema {
 }
 
 function sinceSeqSchema(description: string): ToolInputSchema {
-  return { type: "integer", minimum: 0, description };
+  return { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description };
 }
 
 function viewEnumFields(): Record<string, ToolInputSchema> {
@@ -5726,7 +6164,7 @@ function viewSchema(): ToolInputSchema {
     ],
     properties: {
       version: { description: "Non-empty string or finite number." },
-      as_of_seq: { type: "integer", minimum: 0 },
+      as_of_seq: { type: "integer", minimum: 0, maximum: 9007199254740991 },
       updated_at: { type: "string", minLength: 1 },
       headline: { type: "string", minLength: 1 },
       phase: {
@@ -5777,7 +6215,7 @@ function viewSchema(): ToolInputSchema {
         required: ["through_seq", "text"],
         additionalProperties: false,
         properties: {
-          through_seq: { type: "integer", minimum: 0 },
+          through_seq: { type: "integer", minimum: 0, maximum: 9007199254740991 },
           text: { type: "string", minLength: 1 },
         },
       },
@@ -5897,10 +6335,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("ping", callCtx);
+        assertNotBoundMemberSession("ping", callCtx, resolveCwd(ctx));
         const message = optionalString(record, "message");
-        if (message !== undefined && message.length > MAX_PING_MESSAGE_CHARS) {
-          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${message.length})`);
+        if (message !== undefined && unicodeCodePointLength(message) > MAX_PING_MESSAGE_CHARS) {
+          throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${unicodeCodePointLength(message)})`);
         }
         return textResult(message ? `pong:${message}` : "pong");
       }),
@@ -5927,7 +6365,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["goal"]);
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_create", callCtx);
+        assertNotBoundMemberSession("run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
         const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
         return jsonResult({ runId: handle.runId, path: handle.runDir });
@@ -5949,7 +6387,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("run_list", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_list", callCtx);
+        assertNotBoundMemberSession("run_list", callCtx, resolveCwd(ctx));
         return jsonResult(listRunsDetailed(resolveCwd(ctx)));
       }),
   });
@@ -5962,7 +6400,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
       type: "object",
       properties: {
         runId: runIdSchema(),
-        from: { type: "string", minLength: 1, maxLength: 64, description: "Author member name." },
+        from: { type: "string", pattern: MEMBER_PATTERN.source, minLength: 1, maxLength: 24, description: "Author member name." },
         text: {
           type: "string",
           minLength: 1,
@@ -5988,7 +6426,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel"]);
         const runId = requireRunId(record);
-        const from = requireNonEmptyString(record, "from");
+        const from = requireValidMemberName(requireNonEmptyString(record, "from"), "from");
         const text = requireNonEmptyString(record, "text");
         const kind = optionalString(record, "kind");
         const homeChannel = optionalHomeChannel(record);
@@ -6001,39 +6439,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // payload cap BEFORE first-touch binding or any other side effect.
         const persistedText =
           kind === "done" && !text.startsWith("[done]") ? `[done] ${text}` : text;
-        const persistedBytes = new TextEncoder().encode(persistedText).length;
+        const persistedBytes = persistedJsonStringBytes(persistedText);
         if (persistedBytes > MAX_BOARD_TEXT_BYTES) {
           const label = kind === "done" ? "done message text" : "message text";
           throw new InputError(
-            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${persistedBytes})`,
+            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${persistedBytes})`,
           );
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
-        // #655: a session bound to a non-coordinator member (the binding
-        // is the authority, as in assertSpawnAllowed) must not post as
-        // coordinator on a claimed coordinator agent — that forges
-        // from:"coordinator" past the #113 anti-spoof binding. A bound
-        // coordinator record is not vetoed; posting as itself is untouched.
-        if (from.trim().replace(/^@+/, "").toLowerCase() === "coordinator" && isCoordinatorAgent(callCtx)) {
-          const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
-          if (boundCaller !== null && boundCaller.name !== "coordinator") {
-            throw new InputError(
-              `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as coordinator; the binding is the authority, only the coordinator may post as coordinator`,
-            );
-          }
-        }
+        assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
+        // #588: absent channel defaults to the author member's first/home
+        // channel (member.channels[0]); coordinator/system or members with
+        // no channels land in "main". Explicit channel wins unchanged.
+        const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
         // Tier 3C first-touch binding (§Q3 fallback): registered authors
         // bind/verify against this execute session BEFORE the append —
         // a different live session or a killed member is a hard ERROR
         // here and nothing is appended. Unregistered authors (incl. the
         // reserved coordinator name) keep legacy behavior.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
-        // #588: absent channel defaults to the author member's first/home
-        // channel (member.channels[0]); coordinator/system or members with
-        // no channels land in "main". Explicit channel wins unchanged.
-        const authorEntry = registryMemberEntry(runDir, from);
-        const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding run before either append). Both message and
@@ -6107,6 +6532,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
         const memberEntry = registryMemberEntry(runDir, member);
+        assertCoordinatorReceiptBindingVeto(runDir, member, callCtx, resolveCwd(ctx));
         const messages = readBoardForMemberView(runDir, channelFilter, sinceSeq, memberEntry.member);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
@@ -6287,6 +6713,14 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
+          // #737: a workflow parked here via call_tool must wake promptly when
+          // its owning record is cancelled (or its budget scope expires), not
+          // wait out the full park timeout before cleanup can remove sessions.
+          const activeWorkflow = currentWorkflowRecord();
+          if (activeWorkflow?.cancelled === true || budgetScopeCancelled()) {
+            reportReceipts();
+            return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
+          }
           const registryView = registryMemberEntry(runDir, member);
           const current = registryView.member;
           if (current !== null && current.state === "killed") {
@@ -6405,7 +6839,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `view_write denied for agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}`,
           );
         }
-        writeView(runDirFor(ctx, runId), view);
+        const runDir = runDirFor(ctx, runId);
+        assertViewWriteBindingVeto(runDir, agent, callCtx, resolveCwd(ctx));
+        writeView(runDir, view);
         return jsonResult({ ok: true, runId });
       }),
   });
@@ -6541,11 +6977,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         const brief = requireNonEmptyString(record, "brief");
         const roleOpt = optionalString(record, "role");
-        if (roleOpt !== undefined && !ROLE_NAME_PATTERN.test(roleOpt)) {
+        if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
           throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
         }
         const modelRef = optionalModelRef(record);
         const effort = optionalEffort(record);
+        const workspaceProvided = record["workspace"] !== undefined;
         const workspaceMode = parseWorkspaceMode(record["workspace"]);
         const channels = optionalChannels(record);
         // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
@@ -6583,12 +7020,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // already created and bound, burning the name with an unprompted
         // live session.
         for (const plan of memberPlans) {
-          const briefPostBytes = new TextEncoder().encode(`@${plan.name} ${plan.brief}`).length;
-          if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
-            throw new InputError(
-              `brief for member ${plan.name} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} bytes incl. the @name prefix)`,
-            );
-          }
+          assertSwarmBriefBoardPostCaps(plan.name, `@${plan.name} ${plan.brief}`);
         }
         // Fork resolution BEFORE creating anything for any member (§R4):
         // the source context tail is fetched first, so an unresolvable
@@ -6646,27 +7078,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           unregisterBoundSessionID(lateSessionID);
           return throwSwarmAddWorkflowTripped();
         };
-        // Tier 3E-A effort → variant (#235): resolved and verified BEFORE
-        // any member is created (a miss/conflict fails with zero side
-        // effects, like the fork preflight above). With no explicit model
-        // the caller/coordinator model (#330) is the base, then the host
-        // default; with neither, effort is an ERROR (never silently dropped).
-        let effectiveModelRef = modelRef;
-        // #330: omitted model inherits the coordinator/caller session's
-        // model at add-time (agy parity) — resolved once before the loop.
-        const inheritedModelRef = effectiveModelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
-        if (effort !== undefined) {
-          const baseRef = modelRef ?? inheritedModelRef ?? (await defaultModelRef(ctx));
-          if (baseRef === null) {
-            throw new InputError(
-              "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
-            );
-          }
-          const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
-          effectiveModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
-        } else if (inheritedModelRef !== null) {
-          effectiveModelRef = inheritedModelRef;
-        }
+        const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, modelRef, effort, workspaceProvided, workspaceMode);
         // #322/#377: the spawn gate + coordinator authorization above
         // already refused bound-member and non-coordinator callers, so
         // every member created here is a coordinator child and the
@@ -6674,10 +7086,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const parentMember = "coordinator";
         const projectDir = resolveCwd(ctx);
         const membersOut: Array<Record<string, unknown>> = [];
-        for (const plan of memberPlans) {
+        for (const plan of resolvedPlans) {
           const memberName = plan.name;
           const memberBrief = plan.brief;
-          const existing = registryMember(runDir, memberName);
+          const existing = plan.existing;
           if (existing !== null && existing.state === "killed") {
             throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
           }
@@ -6797,8 +7209,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
                 name: memberName,
                 role: roleOpt ?? "worker",
                 parentMember,
-                workspace: { mode: workspaceMode },
-                ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+                // #772: store the default inherit placeholder; the
+                // resolved mode/path is persisted by createMemberWorkspace
+                // on success. A failed workspace step leaves the placeholder
+                // for an omitted/override resume retry.
+                workspace: { mode: "inherit" },
+                ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
                 ...(channels !== undefined ? { channels } : {}),
                 ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
               });
@@ -6818,10 +7234,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             }
           }
           // Resume with a resolved model (effort #235 or inherited #330):
-          // re-declare it so the registry matches the session about to be created.
-          if (existing !== null && effectiveModelRef !== undefined) {
+          // re-declare it only when the stored record has no pin yet, or
+          // when effort actually changed the model (#772 — never overwrite
+          // an unchanged stored CLI/registry pin).
+          if (existing !== null && plan.updateModel && plan.effectiveModelRef !== undefined) {
             try {
-              updateMember(runDir, memberName, { model: effectiveModelRef });
+              updateMember(runDir, memberName, { model: plan.effectiveModelRef });
             } catch (error) {
               throw new InputError(
                 `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
@@ -6839,7 +7257,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           const roleAgent = roleAgentForRole(effectiveRole);
           let workspace: MemberWorkspace;
           try {
-            workspace = createMemberWorkspace(runDir, projectDir, memberName, workspaceMode);
+            workspace = createMemberWorkspace(runDir, projectDir, memberName, plan.effectiveWorkspaceMode);
           } catch (error) {
             throw new InputError(
               `swarm_add workspace step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
@@ -6851,7 +7269,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             const created = await createFn({
               agent: roleAgent,
               location: { directory: wsPath },
-              ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+              ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
             });
             const createdID = createdSessionID(created);
             if (createdID === null) throw new Error("session.create returned no session id");
@@ -6973,12 +7391,12 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             name: memberName,
             sessionID,
             workspace: wsPath,
-            workspaceMode: workspace.mode,
+            workspaceMode: plan.effectiveWorkspaceMode,
             role: effectiveRole,
             createdSeq: briefMessage.seq,
             // #330: resolved model (agy returns it on add) — absent only
             // when no model was resolvable and the host default applies.
-            ...(effectiveModelRef !== undefined ? { model: effectiveModelRef } : {}),
+            ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
           });
           } catch (error) {
             if (workflowSlot !== null) {
@@ -7034,29 +7452,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const board = readBoard(runDir, 0);
         const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
         const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
-        const getFn = hostFn(ctx, "session", "get");
-        let boundCount = 0;
-        let killedCount = 0;
+        // #719/#664: bound-member session.get runs in parallel under ONE shared
+        // host-call budget, abort-aware (#565); failures surface below; API absence -> no lookups.
+        const getFn = hostFn(ctx, "session", "get", hostCallTimeoutMs("get"));
+        const boundCount = members.filter((member) => member.sessionID !== null).length;
+        const killedCount = members.filter((member) => member.state === "killed").length;
         const lines: string[] = [];
-        // #664: session.get failures are collected and surfaced (WARN via
-        // reportBestEffortFailures + a per-line sessionLookup=failed marker)
-        // instead of silently degrading to registry values indistinguishable
-        // from a successful no-tokens read.
         const sessionGetFailures: string[] = [];
-        for (const member of members) {
-          if (member.sessionID !== null) boundCount += 1;
-          if (member.state === "killed") killedCount += 1;
-          let parsedGet: ParsedSessionGet | null = null;
-          let sessionLookupFailed = false;
-          if (member.sessionID !== null && getFn !== undefined) {
-            try {
-              parsedGet = parseSessionGet(await getFn({ sessionID: member.sessionID }));
-            } catch (error) {
-              parsedGet = null;
-              sessionLookupFailed = true;
-              sessionGetFailures.push(`${member.name}: session.get failed: ${detailText(error)}`);
-            }
+        const abortedAtStart = callAborted(callCtx);
+        const lookups = await Promise.all(members.map(async (member) => {
+          if (member.sessionID === null || getFn === undefined) return { parsedGet: null, failure: null };
+          const abortFailure = { parsedGet: null, failure: `${member.name}: session.get failed: call aborted` };
+          if (abortedAtStart || callAborted(callCtx)) return abortFailure;
+          try {
+            const rawGet: unknown = await getFn({ sessionID: member.sessionID });
+            return callAborted(callCtx) ? abortFailure : { parsedGet: parseSessionGet(rawGet), failure: null };
+          } catch (error) {
+            return callAborted(callCtx) ? abortFailure : { parsedGet: null, failure: `${member.name}: session.get failed: ${detailText(error)}` };
           }
+        }));
+        for (const [index, member] of members.entries()) {
+          const { parsedGet, failure } = lookups[index] ?? { parsedGet: null, failure: null };
+          const sessionLookupFailed = failure !== null;
+          if (failure !== null) sessionGetFailures.push(failure);
           let derivedState: string = member.state;
           if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
             derivedState = "working";
@@ -7371,7 +7789,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES,
-          description: "Prompt text delivered to the bound session.",
+          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
         },
       },
       required: ["runId", "name", "text"],
@@ -7386,8 +7804,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const name = requireNonEmptyString(record, "name");
         requireValidMemberName(name, "name");
         const text = requireNonEmptyString(record, "text");
-        if (new TextEncoder().encode(text).length > MAX_BOARD_TEXT_BYTES) {
-          throw new InputError(`text exceeds the ${MAX_BOARD_TEXT_BYTES}-byte cap`);
+        // #715: keep the exact UTF-8 byte cap, reported with accurate bytes
+        // semantics matching the schema description.
+        const textBytes = new TextEncoder().encode(text).length;
+        if (textBytes > MAX_BOARD_TEXT_BYTES) {
+          throw new InputError(
+            `text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (UTF-8, got ${textBytes})`,
+          );
         }
         const runDir = runDirFor(ctx, runId);
         const target = getMember(runDir, name);
@@ -7621,7 +8044,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("swarm_models", callCtx);
+        assertNotBoundMemberSession("swarm_models", callCtx, resolveCwd(ctx));
         const listFn = requireHostModelFn(ctx, "list");
         let rawList: unknown;
         try {
@@ -7741,12 +8164,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // was saved to run.json and only the board append failed, leaving a
         // partial mutation. Boundary (prefix included) is inclusive.
         const boardText = `[title] ${title}`;
-        const boardTextBytes = new TextEncoder().encode(boardText).length;
+        const boardTextBytes = persistedJsonStringBytes(boardText);
         if (boardTextBytes > MAX_BOARD_TEXT_BYTES) {
           throw new InputError(
-            `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} bytes incl. the "[title] " prefix)`,
+            `title exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a [title] post (got ${boardTextBytes} persisted JSON string bytes incl. the "[title] " prefix)`,
           );
         }
+        // #698: preflight core's aggregate mention/channel caps of the exact
+        // persisted `[title] <title>` post BEFORE setRunTitle so a rejected
+        // title never leaves a partial run.json mutation with no board post.
+        assertBoardPostMentionAndChannelCaps(boardText);
         // #334: persist first (fails closed on a corrupt run) so the title
         // is queryable state; the [title] post remains for board readers.
         setRunTitle(runDir, title);
@@ -7797,25 +8224,49 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
         }
         if (record["topic"] !== undefined) {
-          optionalString(record, "topic");
+          const presentTopic = optionalString(record, "topic") as string;
+          // #696: enforce the declared topic byte cap for EVERY op when the
+          // field is present, matching createChannel's UTF-8 byte rule.
+          const topicBytes = persistedJsonStringBytes(presentTopic);
+          if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+            throw new InputError(
+              `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
+            );
+          }
         }
         if (record["member"] !== undefined) {
           const presentMember = optionalString(record, "member") as string;
           requireValidMemberName(presentMember, "member");
         }
         const runDir = runDirFor(ctx, runId);
-        const coordinator = isCoordinatorAgent(callCtx);
-        const callerMember = callerBoundMember(runDir, callCtx);
+        const coordinatorClaim = isCoordinatorAgent(callCtx);
         if (op === "list") {
           const channels = loadMembers(runDir).channels.map((channel) => ({ ...channel }));
           return jsonResult({ channels });
         }
+        // #724: binding over claimed coordinator — resolve the effective
+        // bound caller (claimed run then project-wide registry scan) and
+        // veto coordinator authority for any non-coordinator member record.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const coordinatorClaimVetoed =
+          coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
+        const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
+        // #793 review: membership grants (subscribe/unsubscribe) must come
+        // from the TARGET run's binding, not a same-named member bound in
+        // another run; keep project-wide effectiveBoundMember above only for
+        // the coordinator-claim veto.
+        const targetBoundCaller = targetRunBoundMember(runDir, callCtx);
         const channelName = requireNonEmptyString(record, "name");
         if (!CHANNEL_PATTERN.test(channelName)) {
           throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
         }
         if (op === "create" || op === "archive") {
           if (!coordinator) {
+            if (coordinatorClaimVetoed && boundCaller !== null) {
+              throw new InputError(
+                `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} channels as coordinator; the binding is the authority, only the coordinator may manage channels`,
+              );
+            }
             throw new InputError(`swarm_channel ${op} denied: coordinator only`);
           }
           if (op === "create") {
@@ -7838,13 +8289,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (targetMember === undefined) {
             throw new InputError(`swarm_channel ${op} denied: member is required`);
           }
-        } else if (callerMember !== null) {
-          targetMember = memberOpt ?? callerMember.name;
-          if (targetMember !== callerMember.name) {
+        } else if (targetBoundCaller !== null) {
+          targetMember = memberOpt ?? targetBoundCaller.name;
+          if (targetMember !== targetBoundCaller.name) {
+            if (coordinatorClaimVetoed) {
+              throw new InputError(
+                `swarm_channel ${op} denied: bound member ${targetBoundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
+              );
+            }
             throw new InputError(
-              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${callerMember.name})`,
+              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${targetBoundCaller.name})`,
             );
           }
+        } else if (coordinatorClaimVetoed && boundCaller !== null) {
+          throw new InputError(
+            `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} as coordinator; the binding is the authority`,
+          );
         } else {
           throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
         }
@@ -7890,6 +8350,19 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
+        // #724: binding over claimed authority — a session bound to a
+        // non-coordinator member may not post standing-role monitor alerts
+        // by claiming coordinator; only a bound monitor-role member may run
+        // the tick as monitor. No state/quota scan/board post before denial.
+        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        if (boundCaller !== null && boundCaller.name !== "coordinator") {
+          const boundMemberIsMonitor = agentTokens(boundCaller.role).some((token) => token === "monitor");
+          if (agent !== "monitor" || !boundMemberIsMonitor) {
+            throw new InputError(
+              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
+            );
+          }
+        }
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
         const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
@@ -7898,11 +8371,17 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         for (;;) {
           // --- one slice: load, detect, dormant checks, quota scan, alert gate.
           const board = readBoard(runDir, 0);
-          const members = loadMembers(runDir).members;
+          const registry = loadMembers(runDir);
+          const members = registry.members;
           const headSeq = board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0;
           const doneSeq = monitorDoneSeq(board);
           // #344: pass now so stale-working (hung) members stop masking stalls.
-          const report = detectStall({ members, board, doneSeq }, { now: new Date().toISOString() });
+          // #747 seam: forward registry channel records so unknown/archived
+          // @#channel addresses follow real messagesFor wake semantics.
+          const report = detectStall(
+            { members, board, doneSeq, channels: registry.channels },
+            { now: new Date().toISOString() },
+          );
           lastReport = report;
           // #565: host abort wins before any slice side effect (quota scan,
           // alert post, dormancy state) — return aborted with the report.
@@ -7944,7 +8423,46 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (timeoutMs > 0 && Date.now() >= callDeadline) {
             return jsonResult({ outcome: "timeout", report });
           }
-          if (!report.stalled) {
+          // #739: the quota/error scan awaits host calls; the board or member
+          // registry may have changed meanwhile (a coordinator [done] landing
+          // at the head, or any external post). Re-read before any alert post
+          // or quiet-tick decision so a stale pre-scan [stall] can never push
+          // the board head past [done], and external churn is judged fresh.
+          const freshBoard = readBoard(runDir, 0);
+          const freshRegistry = loadMembers(runDir);
+          const freshMembers = freshRegistry.members;
+          const freshHeadSeq =
+            freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
+          const freshDoneSeq = monitorDoneSeq(freshBoard);
+          if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+            state.quietStreak = 0;
+            state.quietSignature = null;
+            return jsonResult({ outcome: "dormant", reason: "done" });
+          }
+          // Own scan posts (quota/error) and their member-state side effects
+          // are excluded from same-slice re-evaluation (preserving #344);
+          // another author's board move invalidates the pre-scan report.
+          const externalBoardMove = freshBoard.some(
+            (message) => message.seq > headSeq && message.from !== "monitor",
+          );
+          let sliceReport = report;
+          let sliceMembers = members;
+          let sliceHeadSeq = headSeq;
+          if (externalBoardMove) {
+            sliceReport = detectStall(
+              {
+                members: freshMembers,
+                board: freshBoard,
+                doneSeq: freshDoneSeq,
+                channels: freshRegistry.channels,
+              },
+              { now: new Date().toISOString() },
+            );
+            sliceMembers = freshMembers;
+            sliceHeadSeq = freshHeadSeq;
+            lastReport = sliceReport;
+          }
+          if (!sliceReport.stalled) {
             state.ticksSinceAlert += 1;
             state.alertsForStall = 0;
             state.lastSummary = "";
@@ -7952,7 +8470,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             // ticking — quiet slices must never park the monitor dormant
             // mid-task, or a later failed turn would have no watcher left.
             // Only nobody-working quiet slices count toward dormancy.
-            const anyWorking = members.some(
+            const anyWorking = sliceMembers.some(
               (member) => member.state === "working" && member.role.trim().toLowerCase() !== "monitor",
             );
             if (anyWorking) {
@@ -7967,7 +8485,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               // of counting the broken slice as a full quiet tick. A truly
               // idle run (signature stable across slices) still goes
               // dormant after MONITOR_QUIET_TICKS slices.
-              const signature = monitorSignature(members, headSeq);
+              const signature = monitorSignature(sliceMembers, sliceHeadSeq);
               if (state.quietSignature !== signature) {
                 state.quietSignature = signature;
                 state.quietStreak = 0;
@@ -7983,10 +8501,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           } else {
             state.quietStreak = 0;
             state.quietSignature = null;
-            const changed = report.summary !== state.lastSummary;
+            const changed = sliceReport.summary !== state.lastSummary;
             if (changed) state.alertsForStall = 0;
             const decision = nextMonitorAlert({
-              report,
+              report: sliceReport,
               ticksSinceAlert: state.ticksSinceAlert,
               alertsForStall: state.alertsForStall,
               changed,
@@ -7996,22 +8514,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               // coordinator is parked in board_wait and only a
               // @coordinator doorbell wakes it; waitingOn members are
               // cited in the text (plain names, no extra doorbells).
-              const waitingOn = report.waitingOn ?? [];
-              const cites = (report.citeSeqs.length > 0 ? report.citeSeqs : [headSeq]).join(",");
+              const waitingOn = sliceReport.waitingOn ?? [];
+              const cites = (sliceReport.citeSeqs.length > 0 ? sliceReport.citeSeqs : [sliceHeadSeq]).join(",");
               const posted = appendBoardMessage(runDir, {
                 from: "monitor",
-                text: `@coordinator [stall] ${report.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
+                text: `@coordinator [stall] ${sliceReport.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
               });
               state.alertsForStall += 1;
               state.ticksSinceAlert = 0;
-              state.lastSummary = report.summary;
-              return jsonResult({ outcome: "alerted", report, seq: posted.seq });
+              state.lastSummary = sliceReport.summary;
+              return jsonResult({ outcome: "alerted", report: sliceReport, seq: posted.seq });
             }
             state.ticksSinceAlert += 1;
-            state.lastSummary = report.summary;
+            state.lastSummary = sliceReport.summary;
           }
-          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report });
-          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report });
+          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report: sliceReport });
+          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report: sliceReport });
           // --- sleep the remainder of the slice, breaking early on input change.
           // The change baseline is re-read after the quota scan so our own
           // monitor posts do not masquerade as external changes.
@@ -8036,11 +8554,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (Date.now() >= callDeadline) {
             // Fresh report for the timeout return (no extra tick, no alert past the deadline).
             const freshBoard = readBoard(runDir, 0);
+            const freshRegistry = loadMembers(runDir);
             const freshReport = detectStall(
               {
-                members: loadMembers(runDir).members,
+                members: freshRegistry.members,
                 board: freshBoard,
                 doneSeq: monitorDoneSeq(freshBoard),
+                channels: freshRegistry.channels,
               },
               { now: new Date().toISOString() },
             );
@@ -8054,7 +8574,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): EVERY agent/agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session; with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): every agent call and every non-empty agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session (an empty-items agentMany returns [] without invoking the gate); with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
@@ -8096,9 +8616,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #402: description is capped like every other echoed/stored
         // payload (args already share the 256KiB script ceiling, #408).
         const workflowDescription = requireNonEmptyString(recordIn, "description");
-        if (workflowDescription.length > MAX_WORKFLOW_DESCRIPTION_CHARS) {
+        const workflowDescriptionChars = unicodeCodePointLength(workflowDescription);
+        if (workflowDescriptionChars > MAX_WORKFLOW_DESCRIPTION_CHARS) {
           throw new InputError(
-            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescription.length})`,
+            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescriptionChars})`,
           );
         }
         // #424: deprecated allowCode is validated BEFORE any script read
@@ -8260,6 +8781,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           try {
             const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
             const finalResult = result === undefined ? null : result;
+            assertFiniteJsonNumbers(finalResult, "workflow result");
             try {
               JSON.stringify(finalResult);
             } catch (serializeError) {
@@ -8356,19 +8878,32 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           callCtx,
           cancel === true ? new Set<string>() : SWARM_SUBAGENT_ROLES,
         );
+        // #740: effective binding is registry-backed for no-runId workflows
+        // too — the claimed run's registry when present, else the
+        // project-wide bound-member scan (corrupt registry fails closed via
+        // guard). A bound coordinator record is not vetoed.
+        const resolveStatusBoundMember = (): MemberRecord | null => {
+          const runtimeRunDir = record.runtime?.runDir;
+          if (runtimeRunDir !== undefined) {
+            return effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx));
+          }
+          const sid = callSessionID(callCtx);
+          if (sid === null) return null;
+          const found = boundMemberInAnyRun(resolveCwd(ctx), sid);
+          if (found !== null && found.name !== "coordinator") {
+            registerBoundSessionID(found.sessionID, found.name);
+          }
+          return found;
+        };
+        const boundCaller = resolveStatusBoundMember();
         if (cancel === true) {
           const sessionID = callSessionID(callCtx);
-          const runtimeRunDir = record.runtime?.runDir;
-          const boundCaller =
-            runtimeRunDir !== undefined
-              ? effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx))
-              : null;
           if (boundCaller !== null && boundCaller.name !== "coordinator") {
             throw new InputError(
               `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
           }
-          if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+          if (boundCaller === null && sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
             throw new InputError(
               `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
@@ -8389,19 +8924,16 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
             );
           }
-        } else if (record.runtime?.runDir !== undefined) {
+        } else if (
+          boundCaller !== null &&
+          boundCaller.name !== "coordinator" &&
+          agentTokens(boundCaller.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
+        ) {
           // Read gate bound veto: a denied-role bound member claiming a
           // permitted agent gains nothing (#655).
-          const boundReader = effectiveBoundMember(record.runtime.runDir, callCtx, resolveCwd(ctx));
-          if (
-            boundReader !== null &&
-            boundReader.name !== "coordinator" &&
-            agentTokens(boundReader.role).some((token) => SWARM_SUBAGENT_ROLES.has(token))
-          ) {
-            throw new InputError(
-              `workflow_status denied: bound member ${boundReader.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
-            );
-          }
+          throw new InputError(
+            `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
+          );
         }
         if (cancel === true) {
           let didCancel = false;
@@ -8422,14 +8954,2094 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
 }
 
 /**
+ * #722: a nested `workflow_run` reports its own BudgetExceeded as a
+ * failed-workflow JSON payload (not ERROR: text); surface that breach to
+ * the enclosing workflow as typed BudgetExceeded with the child message.
+ * Other nested failure JSON and unparseable/non-workflow text stay normal
+ * call_tool values (no propagation).
+ */
+function checkedWorkflowToolText(name: string, bareName: string, toolText: string): string {
+  if (bareName !== "workflow_run") return toolText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(toolText) as unknown;
+  } catch {
+    return toolText;
+  }
+  if (!isRecord(parsed) || safeGet(parsed, "status") !== "failed") return toolText;
+  const nestedError = safeGet(parsed, "error");
+  if (!isRecord(nestedError) || safeGet(nestedError, "name") !== "BudgetExceeded") return toolText;
+  const nestedMessage = safeGet(nestedError, "message");
+  const detail = typeof nestedMessage === "string" ? nestedMessage : toolText;
+  throw new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${boundedEcho(detail)}`);
+}
+
+interface VerifierShellRedirect {
+  target: string;
+  fdDup: boolean;
+}
+
+interface VerifierShellSegment {
+  words: string[];
+  redirects: VerifierShellRedirect[];
+  substitutions: string[];
+}
+
+interface VerifierShellWordToken {
+  kind: "word";
+  value: string;
+  quoted: boolean;
+  start: number;
+  end: number;
+  substitutions: string[];
+}
+
+interface VerifierShellRedirToken {
+  kind: "redir";
+  fdDup: boolean;
+  output: boolean;
+  start: number;
+}
+
+interface VerifierShellSepToken {
+  kind: "sep";
+}
+
+type VerifierShellToken = VerifierShellWordToken | VerifierShellRedirToken | VerifierShellSepToken;
+
+interface VerifierShellLexedWord {
+  value: string;
+  quoted: boolean;
+  end: number;
+  sawContent: boolean;
+  substitutions: string[];
+}
+
+interface VerifierShellSubstitutionScan {
+  body: string;
+  next: number;
+}
+
+interface VerifierShellArithmeticScan {
+  substitutions: string[];
+  next: number;
+}
+
+interface VerifierShellDoubleQuotedScan {
+  substitutions: string[];
+  next: number;
+}
+
+interface VerifierOptionScanConfig {
+  longValue: ReadonlySet<string>;
+  shortValue: string;
+  longScript?: ReadonlySet<string>;
+  shortScript?: string;
+  longValueIf?: (name: string, next: string | undefined) => boolean;
+  consumeBooleanLiterals?: boolean;
+  shellModeLong?: ReadonlySet<string>;
+  shellModeShort?: string;
+}
+
+interface VerifierOptionScan {
+  index: number;
+  scriptSeen: boolean;
+  script: string | null;
+  shellMode: boolean;
+}
+
+interface VerifierShortOptionValueScan {
+  option: string;
+  attached: boolean;
+  value: string;
+}
+
+type VerifierPackageRunnerMode = "npm" | "pnpm" | "yarn" | "bun";
+
+type VerifierShellResolution =
+  | { kind: "none" }
+  | { kind: "command"; words: string[] }
+  | { kind: "script"; script: string };
+
+const VERIFIER_SHELL_MAX_DEPTH = 6;
+const VERIFIER_SHELL_DEPTH_LABEL = "nested shell command depth limit";
+const VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING = 64;
+const VERIFIER_SHELL_INTERPRETERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const VERIFIER_SHELL_RESERVED_PREFIXES: ReadonlySet<string> = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "while",
+  "until",
+  "do",
+  "done",
+  "for",
+  "in",
+  "case",
+  "esac",
+  "select",
+  "{",
+  "}",
+  "!",
+  "coproc",
+]);
+const VERIFIER_SUDO_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-C",
+  "-D",
+  "-g",
+  "-h",
+  "-p",
+  "-R",
+  "-r",
+  "-T",
+  "-t",
+  "-U",
+  "-u",
+  "--close-from",
+  "--chdir",
+  "--group",
+  "--host",
+  "--prompt",
+  "--chroot",
+  "--role",
+  "--command-timeout",
+  "--type",
+  "--other-user",
+  "--user",
+]);
+const VERIFIER_XARGS_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-I",
+  "-n",
+  "-P",
+  "-s",
+  "-d",
+  "-a",
+  "-E",
+  "-L",
+  "--replace",
+  "--max-args",
+  "--max-procs",
+  "--max-chars",
+  "--delimiter",
+  "--arg-file",
+  "--eof",
+  "--max-lines",
+  "--process-slot-var",
+]);
+const VERIFIER_FIND_EXEC_MARKERS: ReadonlySet<string> = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+]);
+const VERIFIER_FORMATTER_COMMANDS: ReadonlySet<string> = new Set([
+  "prettier",
+  "eslint",
+  "stylelint",
+  "biome",
+  "oxlint",
+  "ruff",
+  "standard",
+  "ts-standard",
+  "eslint_d",
+  "dprint",
+]);
+const VERIFIER_ENV_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "argv0",
+  "env0-from",
+  "unset",
+  "chdir",
+]);
+const VERIFIER_NPM_CONFIG_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "_auth",
+  "access",
+  "allow-directory",
+  "allow-file",
+  "allow-git",
+  "allow-remote",
+  "allow-scripts",
+  "also",
+  "audit-level",
+  "auth-type",
+  "before",
+  "ca",
+  "cache",
+  "cache-max",
+  "cache-min",
+  "cafile",
+  "call",
+  "cert",
+  "cidr",
+  "cpu",
+  "depth",
+  "diff",
+  "diff-dst-prefix",
+  "diff-src-prefix",
+  "diff-unified",
+  "editor",
+  "expect-result-count",
+  "expires",
+  "fetch-retries",
+  "fetch-retry-factor",
+  "fetch-retry-maxtimeout",
+  "fetch-retry-mintimeout",
+  "fetch-timeout",
+  "git",
+  "globalconfig",
+  "heading",
+  "https-proxy",
+  "include",
+  "init-author-email",
+  "init-author-name",
+  "init-author-url",
+  "init-license",
+  "init-module",
+  "init-type",
+  "init-version",
+  "init.author.email",
+  "init.author.name",
+  "init.author.url",
+  "init.license",
+  "init.module",
+  "init.version",
+  "install-strategy",
+  "key",
+  "libc",
+  "local-address",
+  "location",
+  "lockfile-version",
+  "loglevel",
+  "logs-dir",
+  "logs-max",
+  "name",
+  "maxsockets",
+  "message",
+  "min-release-age",
+  "min-release-age-exclude",
+  "node-gyp",
+  "node-options",
+  "noproxy",
+  "omit",
+  "only",
+  "orgs",
+  "os",
+  "otp",
+  "package",
+  "pack-destination",
+  "packages",
+  "prefix",
+  "preid",
+  "provenance-file",
+  "proxy",
+  "registry",
+  "replace-registry-host",
+  "save-prefix",
+  "sbom-format",
+  "sbom-type",
+  "scope",
+  "scopes",
+  "packages-and-scopes-permission",
+  "orgs-permission",
+  "password",
+  "token-description",
+  "script-shell",
+  "searchexclude",
+  "searchlimit",
+  "searchopts",
+  "searchstaleness",
+  "shell",
+  "tag",
+  "tag-version-prefix",
+  "umask",
+  "user-agent",
+  "userconfig",
+  "viewer",
+  "which",
+  "workspace",
+  "reg",
+  "enjoy-by",
+]);
+const VERIFIER_NPM_WRAPPER_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  ...VERIFIER_NPM_CONFIG_VALUE_OPTIONS,
+  "browser",
+]);
+const VERIFIER_PNPM_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "env-file",
+  "dir",
+  "store-dir",
+  "state-dir",
+  "npmrc-auth-file",
+  "userconfig",
+  "workspace-packages",
+  "registry",
+  "https-proxy",
+  "http-proxy",
+  "no-proxy",
+  "reporter",
+  "loglevel",
+  "filter",
+  "filter-prod",
+  "test-pattern",
+  "changed-files-ignore-pattern",
+  "workspace-concurrency",
+  "location",
+  "cache-dir",
+  "allow-build",
+  "package",
+  "cpu",
+  "os",
+  "libc",
+]);
+const VERIFIER_YARN_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "cwd",
+  "registry",
+  "modules-folder",
+  "cache-folder",
+  "preferred-cache-folder",
+  "global-folder",
+  "link-folder",
+  "prefix",
+  "network-timeout",
+  "network-concurrency",
+  "mutex",
+  "proxy",
+  "https-proxy",
+  "no-proxy",
+  "use-yarnrc",
+  "cache-key",
+  "mode",
+  "package",
+  "command-name",
+]);
+const VERIFIER_BUN_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "elide-lines",
+  "filter",
+  "shell",
+  "watch-kill-signal",
+  "preload",
+  "require",
+  "import",
+  "inspect",
+  "inspect-wait",
+  "inspect-brk",
+  "cpu-prof-name",
+  "cpu-prof-dir",
+  "cpu-prof-interval",
+  "heap-prof-name",
+  "heap-prof-dir",
+  "heap-prof-interval",
+  "install",
+  "eval",
+  "print",
+  "port",
+  "conditions",
+  "fetch-preconnect",
+  "max-http-header-size",
+  "dns-result-order",
+  "redirect-warnings",
+  "disable-warning",
+  "title",
+  "unhandled-rejections",
+  "console-depth",
+  "user-agent",
+  "cron-title",
+  "cron-period",
+  "main-fields",
+  "extension-order",
+  "tsconfig-override",
+  "define",
+  "drop",
+  "feature",
+  "loader",
+  "jsx-factory",
+  "jsx-fragment",
+  "jsx-import-source",
+  "jsx-runtime",
+  "env-file",
+  "cwd",
+  "config",
+  "package",
+  "minimum-release-age",
+  "registry",
+  "ca",
+  "cafile",
+]);
+
+function verifierNpmColorValue(name: string, next: string | undefined): boolean {
+  return name === "color" && (next === "always" || next === "true" || next === "false");
+}
+
+function verifierPnpmConfigValue(name: string): boolean {
+  return name.startsWith("config.");
+}
+
+const VERIFIER_NPM_WRAPPER_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_WRAPPER_VALUE_OPTIONS,
+  shortValue: "LmCw",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+  consumeBooleanLiterals: true,
+};
+const VERIFIER_NPM_EXEC_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_WRAPPER_VALUE_OPTIONS,
+  shortValue: "pCwLm",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+  consumeBooleanLiterals: true,
+};
+const VERIFIER_NPM_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_NPM_CONFIG_VALUE_OPTIONS,
+  shortValue: "pCwLm",
+  longScript: new Set(["call"]),
+  shortScript: "c",
+  longValueIf: verifierNpmColorValue,
+};
+const VERIFIER_PNPM_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_PNPM_VALUE_OPTIONS,
+  shortValue: "CF",
+  longValueIf: verifierPnpmConfigValue,
+  shellModeLong: new Set(["shell-mode"]),
+  shellModeShort: "c",
+};
+const VERIFIER_PNPM_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_PNPM_VALUE_OPTIONS,
+  shortValue: "CFp",
+  longValueIf: verifierPnpmConfigValue,
+  shellModeLong: new Set(["shell-mode"]),
+  shellModeShort: "c",
+};
+const VERIFIER_YARN_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_YARN_VALUE_OPTIONS,
+  shortValue: "C",
+};
+const VERIFIER_YARN_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_YARN_VALUE_OPTIONS,
+  shortValue: "Cp",
+};
+const VERIFIER_BUN_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_BUN_VALUE_OPTIONS,
+  shortValue: "Frepdlc",
+};
+const VERIFIER_BUN_NPX_SCAN: VerifierOptionScanConfig = {
+  longValue: VERIFIER_BUN_VALUE_OPTIONS,
+  shortValue: "p",
+};
+
+function verifierIsDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+function verifierIsShellAssignment(word: string): boolean {
+  const equals = word.indexOf("=");
+  if (equals <= 0) return false;
+  let nameEnd = equals;
+  if (word.charAt(nameEnd - 1) === "+") nameEnd -= 1;
+  if (nameEnd <= 0) return false;
+  const first = word.charCodeAt(0);
+  const firstValid =
+    (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first === 95;
+  if (!firstValid) return false;
+  for (let index = 1; index < nameEnd; index += 1) {
+    const code = word.charCodeAt(index);
+    const valid =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 95;
+    if (!valid) return false;
+  }
+  return true;
+}
+
+function verifierShellBasename(word: string): string {
+  const slash = word.lastIndexOf("/");
+  return slash >= 0 ? word.slice(slash + 1) : word;
+}
+
+const VERIFIER_ALLOWED_TEMP_ROOTS: readonly string[] = ["/tmp", "/var/tmp"];
+
+function verifierAllowedShellTarget(target: string): boolean {
+  const t = normalize(target.replace(/^["']|["']$/g, ""));
+  if (t === "/dev/null") return true;
+  // Compare against configured temp roots + separator instead of embedding
+  // a public-directory prefix literal directly (Sonar S5443), while keeping
+  // the exact /tmp and /var/tmp redirect allowance.
+  return VERIFIER_ALLOWED_TEMP_ROOTS.some(
+    (root) => t === root || t.startsWith(`${root}/`),
+  );
+}
+
+function verifierHexDigit(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function verifierDecodeAnsiCEscape(command: string, index: number): { value: string; next: number } {
+  const escaped = command.charAt(index + 1);
+  if (escaped === "") return { value: "", next: index + 1 };
+  if (escaped === "\n") return { value: "", next: index + 2 };
+  if (escaped === "n") return { value: "\n", next: index + 2 };
+  if (escaped === "t") return { value: "\t", next: index + 2 };
+  if (escaped === "r") return { value: "\r", next: index + 2 };
+  if (escaped === "a") return { value: "\x07", next: index + 2 };
+  if (escaped === "b") return { value: "\b", next: index + 2 };
+  if (escaped === "f") return { value: "\f", next: index + 2 };
+  if (escaped === "v") return { value: "\v", next: index + 2 };
+  if (escaped === "e" || escaped === "E") return { value: "\x1b", next: index + 2 };
+  if (escaped === "\\" || escaped === "'" || escaped === '"' || escaped === "?") {
+    return { value: escaped, next: index + 2 };
+  }
+  if (escaped === "x" || escaped === "u" || escaped === "U") {
+    const maxDigits = escaped === "x" ? 2 : escaped === "u" ? 4 : 8;
+    let digits = 0;
+    let codePoint = 0;
+    let position = index + 2;
+    while (digits < maxDigits) {
+      const digit = verifierHexDigit(command.charAt(position));
+      if (digit < 0) break;
+      codePoint = codePoint * 16 + digit;
+      digits += 1;
+      position += 1;
+    }
+    if (digits === 0) return { value: escaped, next: index + 2 };
+    if (codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      return { value: String.fromCodePoint(codePoint), next: position };
+    }
+    return { value: "", next: position };
+  }
+  if (escaped >= "0" && escaped <= "7") {
+    let digits = 0;
+    let codePoint = 0;
+    let position = index + 1;
+    while (digits < 3) {
+      const ch = command.charAt(position);
+      if (ch < "0" || ch > "7") break;
+      codePoint = codePoint * 8 + (ch.charCodeAt(0) - 48);
+      digits += 1;
+      position += 1;
+    }
+    return { value: String.fromCharCode(codePoint & 0xff), next: position };
+  }
+  return { value: escaped, next: index + 2 };
+}
+
+function verifierReadSingleQuotedFrame(command: string, start: number): number {
+  let index = start + 1;
+  while (index < command.length && command.charAt(index) !== "'") index += 1;
+  return index < command.length ? index + 1 : index;
+}
+
+/** Scan a backtick substitution body (escaped backticks stay nested). */
+function verifierReadBacktick(command: string, start: number): VerifierShellSubstitutionScan {
+  let index = start + 1;
+  let body = "";
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && index + 1 < command.length) {
+      const escaped = command.charAt(index + 1);
+      if (escaped === "`" || escaped === "$" || escaped === "\\") {
+        body += escaped;
+      } else {
+        body += ch;
+        body += escaped;
+      }
+      index += 2;
+      continue;
+    }
+    if (ch === "`") return { body, next: index + 1 };
+    body += ch;
+    index += 1;
+  }
+  return { body, next: command.length };
+}
+
+function verifierReadDoubleQuoted(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellDoubleQuotedScan {
+  const substitutions: string[] = [];
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { substitutions: [command.slice(start + 1)], next: command.length };
+  }
+  let index = start + 1;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\") {
+      index += index + 1 < command.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      if (command.charAt(index + 2) === "(") {
+        const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+        for (const substitution of scan.substitutions) substitutions.push(substitution);
+        index = scan.next;
+      } else {
+        const scan = verifierReadDollarParen(command, index, nesting + 1);
+        substitutions.push(scan.body);
+        index = scan.next;
+      }
+      continue;
+    }
+    if (ch === '"') return { substitutions, next: index + 1 };
+    index += 1;
+  }
+  return { substitutions, next: command.length };
+}
+
+function verifierSkipDoubleQuoted(command: string, start: number, nesting: number): number {
+  return verifierReadDoubleQuoted(command, start, nesting).next;
+}
+
+/** Scan `$((...))` arithmetic as one word frame; collect embedded `$(...)`/backtick bodies. */
+function verifierReadArithmeticExpansion(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellArithmeticScan {
+  const substitutions: string[] = [];
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { substitutions: [command.slice(start)], next: command.length };
+  }
+  let index = start + 3;
+  let depth = 2;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\") {
+      index += index + 1 < command.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "'") {
+      index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const scan = verifierReadDoubleQuoted(command, index, nesting + 1);
+      for (const substitution of scan.substitutions) substitutions.push(substitution);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      if (command.charAt(index + 2) === "(") {
+        // Nested `$((` is arithmetic too: both opens extend the paren frame.
+        depth += 2;
+        index += 3;
+        continue;
+      }
+      const scan = verifierReadDollarParen(command, index, nesting + 1);
+      substitutions.push(scan.body);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      index += 1;
+      if (depth === 0) return { substitutions, next: index };
+      continue;
+    }
+    index += 1;
+  }
+  return { substitutions, next: command.length };
+}
+
+/** Scan a balanced `$(...)` body, tolerating quotes, escapes, nesting, EOF. */
+function verifierReadDollarParen(
+  command: string,
+  start: number,
+  nesting: number,
+): VerifierShellSubstitutionScan {
+  let index = start + 2;
+  if (nesting >= VERIFIER_SHELL_MAX_SUBSTITUTION_NESTING) {
+    return { body: command.slice(index), next: command.length };
+  }
+  let depth = 1;
+  let body = "";
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && index + 1 < command.length) {
+      body += ch;
+      body += command.charAt(index + 1);
+      index += 2;
+      continue;
+    }
+    if (ch === "'") {
+      const end = verifierReadSingleQuotedFrame(command, index);
+      body += command.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (ch === '"') {
+      const end = verifierSkipDoubleQuoted(command, index, nesting + 1);
+      body += command.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(" && command.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$" && command.charAt(index + 1) === "(") {
+      const scan = verifierReadDollarParen(command, index, nesting + 1);
+      body += command.slice(index, scan.next);
+      index = scan.next;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      body += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { body, next: index + 1 };
+      body += ch;
+      index += 1;
+      continue;
+    }
+    body += ch;
+    index += 1;
+  }
+  return { body, next: command.length };
+}
+
+/** Quote/escape-aware word lexer for the verifier shell guard (#781/#792). */
+function verifierLexShellWord(command: string, start: number): VerifierShellLexedWord {
+  let index = start;
+  let value = "";
+  let quoted = false;
+  let sawContent = false;
+  const substitutions: string[] = [];
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "<" ||
+      ch === ">"
+    ) {
+      break;
+    }
+    if (ch === "'") {
+      quoted = true;
+      sawContent = true;
+      index += 1;
+      while (index < command.length && command.charAt(index) !== "'") {
+        value += command.charAt(index);
+        index += 1;
+      }
+      if (index < command.length) index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true;
+      sawContent = true;
+      index += 1;
+      while (index < command.length && command.charAt(index) !== '"') {
+        const inner = command.charAt(index);
+        if (inner === "\\" && index + 1 < command.length) {
+          const escaped = command.charAt(index + 1);
+          if (escaped === "\n") {
+            index += 2;
+            continue;
+          }
+          if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+            value += escaped;
+            index += 2;
+            continue;
+          }
+          value += inner;
+          value += escaped;
+          index += 2;
+          continue;
+        }
+        if (inner === "$" && command.charAt(index + 1) === "(") {
+          if (command.charAt(index + 2) === "(") {
+            const scan = verifierReadArithmeticExpansion(command, index, 0);
+            for (const substitution of scan.substitutions) substitutions.push(substitution);
+            value += command.slice(index, scan.next);
+            index = scan.next;
+            continue;
+          }
+          const scan = verifierReadDollarParen(command, index, 0);
+          substitutions.push(scan.body);
+          value += command.slice(index, scan.next);
+          index = scan.next;
+          continue;
+        }
+        if (inner === "`") {
+          const scan = verifierReadBacktick(command, index);
+          substitutions.push(scan.body);
+          value += command.slice(index, scan.next);
+          index = scan.next;
+          continue;
+        }
+        value += inner;
+        index += 1;
+      }
+      if (index < command.length) index += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < command.length) {
+        const escaped = command.charAt(index + 1);
+        if (escaped === "\n") {
+          index += 2;
+          continue;
+        }
+        value += escaped;
+        quoted = true;
+        sawContent = true;
+        index += 2;
+      } else {
+        value += "\\";
+        sawContent = true;
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const next = command.charAt(index + 1);
+      if (next === "(") {
+        if (command.charAt(index + 2) === "(") {
+          const scan = verifierReadArithmeticExpansion(command, index, 0);
+          for (const substitution of scan.substitutions) substitutions.push(substitution);
+          value += command.slice(index, scan.next);
+          sawContent = true;
+          index = scan.next;
+          continue;
+        }
+        const scan = verifierReadDollarParen(command, index, 0);
+        substitutions.push(scan.body);
+        value += command.slice(index, scan.next);
+        sawContent = true;
+        index = scan.next;
+        continue;
+      }
+      if (next === "'") {
+        quoted = true;
+        sawContent = true;
+        index += 2;
+        while (index < command.length && command.charAt(index) !== "'") {
+          if (command.charAt(index) === "\\" && index + 1 < command.length) {
+            const decoded = verifierDecodeAnsiCEscape(command, index);
+            value += decoded.value;
+            index = decoded.next;
+            continue;
+          }
+          value += command.charAt(index);
+          index += 1;
+        }
+        if (index < command.length) index += 1;
+        continue;
+      }
+      if (next === '"') {
+        quoted = true;
+        sawContent = true;
+        index += 1;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(command, index);
+      substitutions.push(scan.body);
+      value += command.slice(index, scan.next);
+      sawContent = true;
+      index = scan.next;
+      continue;
+    }
+    value += ch;
+    sawContent = true;
+    index += 1;
+  }
+  return { value, quoted, end: index, sawContent, substitutions };
+}
+
+/** Tokenize into shell words, redirections, and command separators (#781). */
+function verifierTokenizeShell(command: string): VerifierShellToken[] {
+  const tokens: VerifierShellToken[] = [];
+  let index = 0;
+  while (index < command.length) {
+    const ch = command.charAt(index);
+    if (ch === "\\" && command.charAt(index + 1) === "\n") {
+      index += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      index += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      tokens.push({ kind: "sep" });
+      index += 1;
+      continue;
+    }
+    if (ch === "#") {
+      while (index < command.length && command.charAt(index) !== "\n") index += 1;
+      continue;
+    }
+    if (command.startsWith("&>>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("&>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<<<", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("<<-", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 3;
+      continue;
+    }
+    if (command.startsWith("<<", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith("<&", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 2;
+      continue;
+    }
+    if (ch === "<") {
+      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
+      index += 1;
+      continue;
+    }
+    if (command.startsWith(">>", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith(">|", index)) {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (command.startsWith(">&", index)) {
+      tokens.push({ kind: "redir", fdDup: true, output: true, start: index });
+      index += 2;
+      continue;
+    }
+    if (ch === ">") {
+      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
+      index += 1;
+      continue;
+    }
+    if (
+      command.startsWith("&&", index) ||
+      command.startsWith("||", index) ||
+      command.startsWith("|&", index)
+    ) {
+      tokens.push({ kind: "sep" });
+      index += 2;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")") {
+      tokens.push({ kind: "sep" });
+      index += 1;
+      continue;
+    }
+    const word = verifierLexShellWord(command, index);
+    if (word.end <= index) {
+      index += 1;
+      continue;
+    }
+    if (word.sawContent) {
+      tokens.push({
+        kind: "word",
+        value: word.value,
+        quoted: word.quoted,
+        start: index,
+        end: word.end,
+        substitutions: word.substitutions,
+      });
+    }
+    index = word.end;
+  }
+  return tokens;
+}
+
+/** Parse shell tokens into simple command segments with output redirect targets (#780). */
+function verifierParseShell(command: string): VerifierShellSegment[] {
+  const tokens = verifierTokenizeShell(command);
+  const segments: VerifierShellSegment[] = [];
+  let pendingWords: VerifierShellWordToken[] = [];
+  let pendingSubstitutions: string[] = [];
+  let redirects: VerifierShellRedirect[] = [];
+  const flush = (): void => {
+    if (pendingWords.length > 0 || redirects.length > 0 || pendingSubstitutions.length > 0) {
+      segments.push({
+        words: pendingWords.map((word) => word.value),
+        redirects,
+        substitutions: pendingSubstitutions,
+      });
+    }
+    pendingWords = [];
+    pendingSubstitutions = [];
+    redirects = [];
+  };
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token === undefined) break;
+    if (token.kind === "sep") {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (token.kind === "word") {
+      pendingWords.push(token);
+      for (const substitution of token.substitutions) pendingSubstitutions.push(substitution);
+      index += 1;
+      continue;
+    }
+    const previous = pendingWords[pendingWords.length - 1];
+    if (
+      previous !== undefined &&
+      !previous.quoted &&
+      previous.end === token.start &&
+      verifierIsDigits(previous.value)
+    ) {
+      pendingWords.pop();
+    }
+    const next = tokens[index + 1];
+    let target = "";
+    if (next !== undefined && next.kind === "word") {
+      target = next.value;
+      for (const substitution of next.substitutions) pendingSubstitutions.push(substitution);
+      index += 2;
+    } else {
+      index += 1;
+    }
+    if (token.output) {
+      redirects.push({ target, fdDup: token.fdDup });
+    }
+  }
+  flush();
+  return segments;
+}
+
+function verifierSedPerlShortFlag(command: string, arg: string): "in-place" | "skip-next" | "done" {
+  let index = 1;
+  while (index < arg.length) {
+    const option = arg.charAt(index);
+    if (option === "i") return "in-place";
+    if (command === "sed") {
+      if (option === "e" || option === "f" || option === "l") {
+        return index === arg.length - 1 ? "skip-next" : "done";
+      }
+      index += 1;
+      continue;
+    }
+    if (option === "e" || option === "E") {
+      return index === arg.length - 1 ? "skip-next" : "done";
+    }
+    if (
+      option === "I" ||
+      option === "M" ||
+      option === "m" ||
+      option === "F" ||
+      option === "0" ||
+      option === "C" ||
+      option === "D" ||
+      option === "K"
+    ) {
+      return "done";
+    }
+    index += 1;
+  }
+  return "done";
+}
+
+function verifierSedPerlMutation(command: string, args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") break;
+    if (arg === "--in-place" || arg.startsWith("--in-place=")) {
+      return "in-place editor (sed/perl --in-place)";
+    }
+    if (command === "sed" && (arg === "--expression" || arg === "--file" || arg === "--line-length")) {
+      index += 2;
+      continue;
+    }
+    if (
+      command === "sed" &&
+      (arg.startsWith("--expression=") || arg.startsWith("--file=") || arg.startsWith("--line-length="))
+    ) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+      const verdict = verifierSedPerlShortFlag(command, arg);
+      if (verdict === "in-place") return "in-place editor (sed/perl -i)";
+      if (verdict === "skip-next") {
+        index += 2;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return null;
+}
+
+function verifierTeeMutation(args: string[]): string | null {
+  let optionsDone = false;
+  for (const arg of args) {
+    if (!optionsDone) {
+      if (arg === "--") {
+        optionsDone = true;
+        continue;
+      }
+      if (arg.startsWith("-") && arg.length > 1) continue;
+    }
+    if (!verifierAllowedShellTarget(arg)) return "tee into a file";
+  }
+  return null;
+}
+
+function verifierGofmtMutation(args: string[]): string | null {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-w" || arg === "--w" || arg.startsWith("-w=") || arg.startsWith("--w=")) {
+      return "gofmt -w";
+    }
+  }
+  return null;
+}
+
+function verifierClangFormatMutation(args: string[]): string | null {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=")) {
+      return "clang-format -i";
+    }
+  }
+  return null;
+}
+
+function verifierFormatterMutation(command: string, args: string[]): string | null {
+  if (!VERIFIER_FORMATTER_COMMANDS.has(command)) return null;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "--write" || arg === "--fix" || arg.startsWith("--write=") || arg.startsWith("--fix=")) {
+      return "formatter write flag (--write/--fix)";
+    }
+  }
+  return null;
+}
+
+function verifierCommandResolution(words: string[]): VerifierShellResolution {
+  return words.length > 0 ? { kind: "command", words } : { kind: "none" };
+}
+
+function verifierRunnerCommandResolution(words: string[]): VerifierShellResolution {
+  const first = words[0];
+  if (first === undefined) return { kind: "none" };
+  if (!first.startsWith("-") && !first.startsWith("/") && !first.startsWith(".")) {
+    const at = first.lastIndexOf("@");
+    if (at > 0) {
+      const stripped = first.slice(0, at);
+      if (stripped !== "") return { kind: "command", words: [stripped, ...words.slice(1)] };
+    }
+  }
+  return { kind: "command", words };
+}
+
+function verifierOptionValueConsumesNext(args: string[], index: number): number {
+  const next = args[index + 1];
+  if (next === undefined) return 1;
+  if (next === "--") return 1;
+  if (next.startsWith("-") && next.length > 1) return 1;
+  return 2;
+}
+
+function verifierShortOptionValueScan(
+  arg: string,
+  valueLetters: string,
+): VerifierShortOptionValueScan | null {
+  if (!arg.startsWith("-") || arg.startsWith("--") || arg.length < 2) return null;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (valueLetters.includes(option)) {
+      if (position === arg.length - 1) return { option, attached: false, value: "" };
+      return { option, attached: true, value: arg.slice(position + 1) };
+    }
+  }
+  return null;
+}
+
+function verifierShortFlagPresent(
+  arg: string,
+  flags: string,
+  valueLetters: string,
+): boolean {
+  if (!arg.startsWith("-") || arg.startsWith("--") || arg.length < 2) return false;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (flags.includes(option)) return true;
+    if (valueLetters.includes(option)) return false;
+  }
+  return false;
+}
+
+function verifierScanOptionPrefix(
+  args: string[],
+  config: VerifierOptionScanConfig,
+): VerifierOptionScan {
+  const shortLetters = config.shortValue + (config.shortScript ?? "");
+  let shellMode = false;
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const equals = arg.indexOf("=");
+      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+      const next = args[index + 1];
+      if (config.shellModeLong?.has(name) === true) {
+        shellMode = equals < 0 || arg.slice(equals + 1) !== "false";
+      }
+      if (config.longScript?.has(name) === true) {
+        if (equals >= 0) {
+          return {
+            index: index + 1,
+            scriptSeen: true,
+            script: arg.slice(equals + 1),
+            shellMode,
+          };
+        }
+        return { index: index + 2, scriptSeen: true, script: next ?? null, shellMode };
+      }
+      if (equals >= 0) {
+        index += 1;
+        continue;
+      }
+      if (config.longValue.has(name) || config.longValueIf?.(name, next) === true) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+        index += 2;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (
+        config.shellModeShort !== undefined &&
+        config.shellModeShort.length > 0 &&
+        verifierShortFlagPresent(arg, config.shellModeShort, config.shortValue)
+      ) {
+        shellMode = true;
+      }
+      const scan = verifierShortOptionValueScan(arg, shortLetters);
+      if (scan === null) {
+        const next = args[index + 1];
+        if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+          index += 2;
+          continue;
+        }
+        index += 1;
+        continue;
+      }
+      if (config.shortScript?.includes(scan.option) === true) {
+        if (scan.attached) {
+          return { index: index + 1, scriptSeen: true, script: scan.value, shellMode };
+        }
+        const script = args[index + 1];
+        return { index: index + 2, scriptSeen: true, script: script ?? null, shellMode };
+      }
+      if (scan.attached) {
+        index += 1;
+        continue;
+      }
+      index += verifierOptionValueConsumesNext(args, index);
+      continue;
+    }
+    break;
+  }
+  return { index, scriptSeen: false, script: null, shellMode };
+}
+
+function verifierResolveEnvWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-") {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const equals = arg.indexOf("=");
+      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+      if (name === "split-string") {
+        if (equals >= 0) return { kind: "script", script: arg.slice(equals + 1) };
+        const script = args[index + 1];
+        return script === undefined ? { kind: "none" } : { kind: "script", script };
+      }
+      if (equals >= 0) {
+        index += 1;
+        continue;
+      }
+      if (VERIFIER_ENV_VALUE_OPTIONS.has(name)) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const scan = verifierShortOptionValueScan(arg, "auCS");
+      if (scan !== null && scan.option === "S") {
+        if (scan.attached) return { kind: "script", script: scan.value };
+        const script = args[index + 1];
+        return script === undefined ? { kind: "none" } : { kind: "script", script };
+      }
+      if (scan !== null && !scan.attached) {
+        index += verifierOptionValueConsumesNext(args, index);
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (verifierIsShellAssignment(arg)) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveCommandWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-v" || arg === "-V" || arg === "--describe") return { kind: "none" };
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (!arg.startsWith("--") && (arg.includes("v") || arg.includes("V"))) {
+        return { kind: "none" };
+      }
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveExecWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-a") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveNoHupWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveTimeWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-f" || arg === "--format" || arg === "-o" || arg === "--output") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierNpxLikeScanConfig(mode: VerifierPackageRunnerMode): VerifierOptionScanConfig {
+  if (mode === "npm") return VERIFIER_NPM_NPX_SCAN;
+  if (mode === "pnpm") return VERIFIER_PNPM_NPX_SCAN;
+  if (mode === "yarn") return VERIFIER_YARN_NPX_SCAN;
+  return VERIFIER_BUN_NPX_SCAN;
+}
+
+function verifierResolveNpxLike(
+  args: string[],
+  mode: VerifierPackageRunnerMode,
+): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, verifierNpxLikeScanConfig(mode));
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  if (scan.shellMode) {
+    const script = args.slice(scan.index).join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return verifierRunnerCommandResolution(args.slice(scan.index));
+}
+
+function verifierPackageExecScanConfig(mode: VerifierPackageRunnerMode): VerifierOptionScanConfig {
+  if (mode === "npm") return VERIFIER_NPM_EXEC_SCAN;
+  if (mode === "pnpm") return VERIFIER_PNPM_SCAN;
+  if (mode === "yarn") return VERIFIER_YARN_SCAN;
+  return VERIFIER_BUN_SCAN;
+}
+
+function verifierResolvePackageExec(
+  args: string[],
+  mode: VerifierPackageRunnerMode,
+): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, verifierPackageExecScanConfig(mode));
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  if (scan.shellMode) {
+    const script = args.slice(scan.index).join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return verifierRunnerCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveNpmWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_NPM_WRAPPER_SCAN);
+  if (scan.scriptSeen) {
+    return scan.script === null ? { kind: "none" } : { kind: "script", script: scan.script };
+  }
+  const subcommand = args[scan.index];
+  if (subcommand === "exec" || subcommand === "x") {
+    return verifierResolvePackageExec(args.slice(scan.index + 1), "npm");
+  }
+  return { kind: "none" };
+}
+
+function verifierResolvePnpmWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_PNPM_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "exec" || subcommand === "x") {
+    return verifierResolvePackageExec(args.slice(scan.index + 1), "pnpm");
+  }
+  if (subcommand === "dlx") return verifierResolveNpxLike(args.slice(scan.index + 1), "pnpm");
+  return verifierCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveYarnWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_YARN_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "exec") return verifierResolvePackageExec(args.slice(scan.index + 1), "yarn");
+  if (subcommand === "dlx") return verifierResolveNpxLike(args.slice(scan.index + 1), "yarn");
+  return verifierCommandResolution(args.slice(scan.index));
+}
+
+function verifierResolveBunWrapper(args: string[]): VerifierShellResolution {
+  const scan = verifierScanOptionPrefix(args, VERIFIER_BUN_SCAN);
+  const subcommand = args[scan.index];
+  if (subcommand === undefined) return { kind: "none" };
+  if (subcommand === "x") return verifierResolveNpxLike(args.slice(scan.index + 1), "bun");
+  if (subcommand === "exec") {
+    const scriptArgs = args.slice(scan.index + 1);
+    if (scriptArgs[0] === "--") scriptArgs.shift();
+    const script = scriptArgs.join(" ");
+    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  }
+  return { kind: "none" };
+}
+
+function verifierShortOptionTakesNext(
+  arg: string,
+  valueLetters: string,
+): "none" | "next" | "attached" {
+  const scan = verifierShortOptionValueScan(arg, valueLetters);
+  if (scan === null) return "none";
+  return scan.attached ? "attached" : "next";
+}
+
+function verifierResolveSudoWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (VERIFIER_SUDO_VALUE_OPTIONS.has(arg)) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "CDghpRrTtUu");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveNiceWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-n" || arg === "--adjustment") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--adjustment=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "n");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveIoniceWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-c" ||
+      arg === "-n" ||
+      arg === "-p" ||
+      arg === "-P" ||
+      arg === "-u" ||
+      arg === "--class" ||
+      arg === "--classdata" ||
+      arg === "--pid" ||
+      arg === "--pgid" ||
+      arg === "--uid"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "cnpPu");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveTimeoutWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  let sawDuration = false;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      continue;
+    }
+    if (arg === "-s" || arg === "--signal" || arg === "-k" || arg === "--kill-after") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--signal=") || arg.startsWith("--kill-after=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "sk");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    if (!sawDuration) {
+      sawDuration = true;
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveStdbufWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-i" ||
+      arg === "-o" ||
+      arg === "-e" ||
+      arg === "--input" ||
+      arg === "--output" ||
+      arg === "--error"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "ioe");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveSetsidWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveWatchWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (
+      arg === "-n" ||
+      arg === "--interval" ||
+      arg === "-q" ||
+      arg === "--equexit" ||
+      arg === "-s" ||
+      arg === "--shotsdir"
+    ) {
+      index += 2;
+      continue;
+    }
+    if (
+      arg.startsWith("--interval=") ||
+      arg.startsWith("--equexit=") ||
+      arg.startsWith("--shotsdir=")
+    ) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "nqs");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  const commandWords = args.slice(index);
+  if (commandWords.length === 0) return { kind: "none" };
+  return { kind: "script", script: commandWords.join(" ") };
+}
+
+function verifierResolveBusyboxWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierResolveXargsWrapper(args: string[]): VerifierShellResolution {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (VERIFIER_XARGS_VALUE_OPTIONS.has(arg)) {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const short = verifierShortOptionTakesNext(arg, "InPsdaEL");
+      index += short === "next" ? 2 : 1;
+      continue;
+    }
+    break;
+  }
+  return verifierCommandResolution(args.slice(index));
+}
+
+function verifierFindExecMutation(args: string[], depth: number): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const marker = args[index] ?? "";
+    if (!VERIFIER_FIND_EXEC_MARKERS.has(marker)) {
+      index += 1;
+      continue;
+    }
+    index += 1;
+    const commandWords: string[] = [];
+    while (index < args.length) {
+      const word = args[index] ?? "";
+      if (word === ";" || word === "+") break;
+      commandWords.push(word);
+      index += 1;
+    }
+    if (index < args.length) index += 1;
+    if (commandWords.length > 0) {
+      const label = verifierContinueInspection({ kind: "command", words: commandWords }, depth);
+      if (label !== null) return label;
+    }
+  }
+  return null;
+}
+
+function verifierShellScriptFromArgs(args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") return null;
+    if (arg === "-o" || arg === "+o" || arg === "-O" || arg === "+O") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("+") && arg.length > 1) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      if (arg === "--rcfile" || arg === "--init-file") index += 2;
+      else index += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      let foundC = false;
+      let takesNextArg = false;
+      for (let charIndex = 1; charIndex < arg.length; charIndex += 1) {
+        const option = arg.charAt(charIndex);
+        if (option === "c") {
+          foundC = true;
+          break;
+        }
+        if (option === "o" || option === "O") {
+          takesNextArg = true;
+          break;
+        }
+      }
+      if (foundC) {
+        let scriptIndex = index + 1;
+        if (args[scriptIndex] === "--") scriptIndex += 1;
+        const script = args[scriptIndex];
+        return script === undefined ? null : script;
+      }
+      index += takesNextArg ? 2 : 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function verifierContinueInspection(resolution: VerifierShellResolution, depth: number): string | null {
+  if (resolution.kind === "none") return null;
+  if (depth >= VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  if (resolution.kind === "script") {
+    return verifierAnalyzeShellScript(resolution.script, depth + 1);
+  }
+  return verifierInspectCommand(resolution.words, depth + 1);
+}
+
+function verifierStripCommandPrefix(words: string[]): number {
+  let index = 0;
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (verifierIsShellAssignment(word) || VERIFIER_SHELL_RESERVED_PREFIXES.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (word === "function") {
+      index += 1;
+      const name = words[index];
+      if (
+        name !== undefined &&
+        name !== "{" &&
+        !VERIFIER_SHELL_RESERVED_PREFIXES.has(name) &&
+        !verifierIsShellAssignment(name)
+      ) {
+        index += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function verifierInspectCommand(words: string[], depth: number): string | null {
+  if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  const index = verifierStripCommandPrefix(words);
+  if (index >= words.length) return null;
+  const commandWord = words[index] ?? "";
+  const command = verifierShellBasename(commandWord);
+  const args = words.slice(index + 1);
+
+  if (command === "env") return verifierContinueInspection(verifierResolveEnvWrapper(args), depth);
+  if (command === "command") {
+    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth);
+  }
+  if (command === "exec") {
+    return verifierContinueInspection(verifierResolveExecWrapper(args), depth);
+  }
+  if (command === "nohup") {
+    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth);
+  }
+  if (command === "time") {
+    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth);
+  }
+  if (command === "sudo" || command === "doas") {
+    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth);
+  }
+  if (command === "nice") {
+    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth);
+  }
+  if (command === "ionice") {
+    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth);
+  }
+  if (command === "timeout") {
+    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth);
+  }
+  if (command === "stdbuf") {
+    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth);
+  }
+  if (command === "setsid") {
+    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth);
+  }
+  if (command === "watch") {
+    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth);
+  }
+  if (command === "busybox") {
+    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth);
+  }
+  if (command === "xargs") {
+    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth);
+  }
+  if (command === "find") return verifierFindExecMutation(args, depth);
+  if (command === "npx") {
+    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth);
+  }
+  if (command === "bunx") {
+    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth);
+  }
+  if (command === "bun") {
+    return verifierContinueInspection(verifierResolveBunWrapper(args), depth);
+  }
+  if (command === "npm") {
+    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth);
+  }
+  if (command === "pnpm") {
+    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth);
+  }
+  if (command === "yarn") {
+    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth);
+  }
+  if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
+    const script = verifierShellScriptFromArgs(args);
+    if (script === null) return null;
+    return verifierContinueInspection({ kind: "script", script }, depth);
+  }
+  if (command === "eval") {
+    const script = args.join(" ");
+    if (script.trim() === "") return null;
+    return verifierContinueInspection({ kind: "script", script }, depth);
+  }
+  if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
+  if (command === "tee") return verifierTeeMutation(args);
+  if (command === "gofmt") return verifierGofmtMutation(args);
+  if (command === "clang-format") return verifierClangFormatMutation(args);
+  return verifierFormatterMutation(command, args);
+}
+
+function verifierAnalyzeShellSegment(segment: VerifierShellSegment, depth: number): string | null {
+  for (const redirect of segment.redirects) {
+    if (redirect.fdDup && (verifierIsDigits(redirect.target) || redirect.target === "-")) continue;
+    if (!verifierAllowedShellTarget(redirect.target)) return "output redirection into a file";
+  }
+  for (const substitution of segment.substitutions) {
+    if (substitution.trim() === "") continue;
+    const label = verifierContinueInspection({ kind: "script", script: substitution }, depth);
+    if (label !== null) return label;
+  }
+  return verifierInspectCommand(segment.words, depth);
+}
+
+function verifierAnalyzeShellScript(script: string, depth: number): string | null {
+  if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
+  const segments = verifierParseShell(script);
+  for (const segment of segments) {
+    const label = verifierAnalyzeShellSegment(segment, depth);
+    if (label !== null) return label;
+  }
+  return null;
+}
+
+/**
  * #385: verifier never-edit backstop for shell. The `edit` tool is denied
  * by frontmatter, but shell runs tests — so blanket shell denial would
  * break verification. Instead deny only obvious in-place mutations in the
  * command resources (the live §9 B1 shape carries the command string):
- * redirection/`tee` into worktree files (outside /tmp, /dev/null),
- * `sed -i`/`perl -i*`, formatter `--write`/`--fix`, `gofmt -w`,
- * `clang-format -i`. NOT airtight by design (e.g. `cp`, interpreter
- * writes) — the prompt pairs this with a before/after `git status` check.
+ * redirection (`>`, `>>`, `>|` clobber, `<>`, `&>`, `>&` with fd
+ * duplication/close forms `N>&M`/`>&-` still allowed) or `tee` into
+ * worktree files (outside normalized /tmp, /var/tmp, /dev/null; `..`
+ * traversal resolves before the check), `sed -i`/`perl -i*` and GNU
+ * `--in-place[=SUFFIX]`, formatter `--write`/`--fix` on formatter
+ * commands (including runner wrappers), `gofmt -w`, `clang-format -i`.
+ * Parsing is quote/escape-aware into simple shell command segments so
+ * quoted data operands (`grep -n "gofmt -w "`, `bun test -t "sed -i"`)
+ * stay allowed; wrapper prefixes (`env`, `command`, `exec`, `nohup`,
+ * `time`, package runners) and nested shell `-c`/`eval` scripts are
+ * inspected with a small depth cap (#781/#792). NOT airtight by design
+ * (e.g. `cp`, interpreter writes) — the prompt pairs this with a
+ * before/after `git status` check.
  * Returns a short pattern label, or null when no mutation is visible.
  */
 function verifierShellMutation(event: unknown): string | null {
@@ -8457,103 +11069,15 @@ function verifierShellMutation(event: unknown): string | null {
   } catch {
     return "unreadable shell resources";
   }
-  const cmd = parts.join(" ");
-  if (cmd.trim() === "") return null;
-  const allowedTarget = (target: string): boolean => {
-    const t = target.replace(/^["']|["']$/g, "");
-    return t.startsWith("&") || t === "/dev/null" || t === "/tmp" || t.startsWith("/tmp/") || t.startsWith("/var/tmp/");
-  };
-  // #488 #16: redirection detection is quote/escape-aware. Operators inside
-  // quotes or backslash-escaped are operands (`grep -n '=>'`, `"a > b"`,
-  // `a \> b`); a real operator's target is unquoted (`> "out.txt"`) before
-  // allowedTarget classifies /dev/null, /tmp and &fd duplications.
-  const redirectTargets = (command: string): string[] => {
-    const targets: string[] = [];
-    let index = 0;
-    while (index < command.length) {
-      const ch = command.charAt(index);
-      if (ch === "'") {
-        index += 1;
-        while (index < command.length && command.charAt(index) !== "'") index += 1;
-        if (index < command.length) index += 1;
-        continue;
-      }
-      if (ch === '"') {
-        index += 1;
-        while (index < command.length && command.charAt(index) !== '"') {
-          if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
-          index += 1;
-        }
-        if (index < command.length) index += 1;
-        continue;
-      }
-      if (ch === "\\") {
-        index += 2;
-        continue;
-      }
-      if (ch !== ">") {
-        index += 1;
-        continue;
-      }
-      index += command.charAt(index + 1) === ">" ? 2 : 1;
-      while (index < command.length && /\s/.test(command.charAt(index))) index += 1;
-      let target = "";
-      while (index < command.length) {
-        const c = command.charAt(index);
-        if (c === "'") {
-          index += 1;
-          while (index < command.length && command.charAt(index) !== "'") {
-            target += command.charAt(index);
-            index += 1;
-          }
-          if (index < command.length) index += 1;
-          continue;
-        }
-        if (c === '"') {
-          index += 1;
-          while (index < command.length && command.charAt(index) !== '"') {
-            if (command.charAt(index) === "\\" && index + 1 < command.length) index += 1;
-            target += command.charAt(index);
-            index += 1;
-          }
-          if (index < command.length) index += 1;
-          continue;
-        }
-        if (c === "\\") {
-          if (index + 1 < command.length) target += command.charAt(index + 1);
-          index += 2;
-          continue;
-        }
-        if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "&" || c === "|") {
-          if (c === "&" && target === "") {
-            target += c;
-            index += 1;
-            continue;
-          }
-          break;
-        }
-        target += c;
-        index += 1;
-      }
-      if (target !== "") targets.push(target);
-    }
-    return targets;
-  };
-  for (const target of redirectTargets(cmd)) {
-    if (!allowedTarget(target)) return "output redirection into a file";
+  const joined = parts.join(" ");
+  if (joined.trim() !== "") {
+    const mutation = verifierAnalyzeShellScript(joined, 0);
+    if (mutation !== null) return mutation;
   }
-  for (const m of cmd.matchAll(/\btee\b\s+(?:-\S+\s+)*([^\s;&|]+)/g)) {
-    const target = m[1];
-    if (target !== undefined && !allowedTarget(target)) return "tee into a file";
-  }
-  const patterns: Array<[RegExp, string]> = [
-    [/\b(?:sed|perl)\b[^;&|]*\s-[a-zA-Z]*i(?:[\s.]|$)/, "in-place editor (sed/perl -i)"],
-    [/\s--(?:write|fix)(?:\s|=|$)/, "formatter write flag (--write/--fix)"],
-    [/\bgofmt\b[^;&|]*\s-w(?:\s|$)/, "gofmt -w"],
-    [/\bclang-format\b[^;&|]*\s-i(?:\s|$)/, "clang-format -i"],
-  ];
-  for (const [pattern, label] of patterns) {
-    if (pattern.test(cmd)) return label;
+  for (const part of parts) {
+    if (part.trim() === "") continue;
+    const mutation = verifierAnalyzeShellScript(part, 0);
+    if (mutation !== null) return mutation;
   }
   return null;
 }
@@ -9018,6 +11542,315 @@ export function workflowRecordCountForTest(): number {
   return workflowRecords.size;
 }
 
+/** Exact model-pin equality (#772): id, providerID and variant must all match. */
+function sameMemberModelRef(a: MemberModelRef, b: MemberModelRef): boolean {
+  return a.id === b.id && a.providerID === b.providerID && a.variant === b.variant;
+}
+
+/** Human-readable model ref for conflict errors (`providerID/id#variant`). */
+function memberModelRefLabel(ref: MemberModelRef): string {
+  return `${ref.providerID}/${ref.id}${ref.variant !== undefined ? `#${ref.variant}` : ""}`;
+}
+
+/**
+ * #655/#766: standing-role authorship is binding-over-claim. A session bound
+ * to a member that does not own the standing role it claims must not post as
+ * that role (coordinator exact-name-only; monitor/verifier by role member
+ * name or role token) — the binding is the authority, as in
+ * assertSpawnAllowed/plan_write. Unbound standing-role sessions stay allowed;
+ * posting as a non-standing member (or as oneself) is untouched.
+ */
+function assertBoardPostStandingRoleBinding(
+  runDir: string,
+  from: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const authorKey = from.trim().replace(/^@+/, "").toLowerCase();
+  const authorRole = standingRoleOfAuthor(authorKey);
+  if (authorRole === null) return;
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller !== null && !boundMemberOwnsStandingRole(boundCaller, authorRole)) {
+    throw new InputError(
+      `board_post denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not post as ${authorRole}; the binding is the authority, only the ${authorRole} may post as ${authorRole}`,
+    );
+  }
+}
+
+/**
+ * #741: binding-over-claim on the coordinator receipt path — a session bound
+ * to a non-coordinator member must not gain coordinator authority by
+ * claiming `agent:"coordinator"` and reading as `member:"coordinator"`.
+ * Throws before the best-effort receipt try/catch so the call returns ERROR
+ * and lastReadSeq is untouched. Unbound coordinators, bound coordinator
+ * records and ordinary member reads keep their behavior.
+ */
+function assertCoordinatorReceiptBindingVeto(
+  runDir: string,
+  member: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
+  if (memberKey !== "coordinator" || !isCoordinatorAgent(callCtx)) return;
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller !== null && boundCaller.name !== "coordinator") {
+    throw new InputError(
+      `board_read denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not read as coordinator; the binding is the authority, only the coordinator may read as member "coordinator"`,
+    );
+  }
+}
+
+/**
+ * #741: view_write binding-over-claim — a session bound to a non-coordinator,
+ * non-narrator member must not write view.json by claiming
+ * coordinator/narrator (the binding is the authority, as in
+ * plan_write/swarm_title). Unbound callers and bound coordinator/narrator
+ * role members keep their write right.
+ */
+function assertViewWriteBindingVeto(
+  runDir: string,
+  agent: string,
+  callCtx: unknown,
+  projectDir: string,
+): void {
+  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  if (boundCaller === null) return;
+  if (boundCaller.name === "coordinator" || boundMemberOwnsStandingRole(boundCaller, "narrator")) return;
+  throw new InputError(
+    `view_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write view as ${boundedEcho(agent)}; the binding is the authority, only the coordinator or a narrator-role member may write view.json`,
+  );
+}
+
+/** #715: Unicode code point count (matches JSON Schema maxLength "characters"). */
+function unicodeCodePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * #690: board_post preflight of the FULL persisted post before first-touch
+ * binding or any other side effect — resolve the author's home channel (or
+ * explicit channel), enforce #634 existence/archived checks, and enforce
+ * core's aggregate mention/channel caps (#623). Reads only; no writes.
+ */
+function preflightBoardPost(
+  runDir: string,
+  from: string,
+  homeChannel: string | undefined,
+  persistedText: string,
+  isDone: boolean,
+): { authorEntry: ReturnType<typeof registryMemberEntry>; resolvedHomeChannel: string } {
+  const authorEntry = registryMemberEntry(runDir, from);
+  const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
+  if (resolvedHomeChannel !== "main") {
+    const channelRecord = authorEntry.channels.find((entry) => entry.name === resolvedHomeChannel);
+    if (channelRecord === undefined) {
+      throw new InputError(`unknown channel: ${resolvedHomeChannel}`);
+    }
+    if (channelRecord.archived) {
+      throw new InputError(`channel is archived: ${resolvedHomeChannel}`);
+    }
+  }
+  assertBoardPostMentionAndChannelCaps(
+    persistedText,
+    isDone ? { explicitMentions: ["coordinator"] } : {},
+  );
+  return { authorEntry, resolvedHomeChannel };
+}
+
+/**
+ * #690/#698: preflight the aggregate mention/channel caps core enforces on
+ * append (#623) against the exact persisted post text before any side effect.
+ * `explicitMentions` accounts for structured entries like core doneMessage's
+ * `["coordinator"]` (unioned with the text mentions).
+ */
+function assertBoardPostMentionAndChannelCaps(
+  text: string,
+  options: { explicitMentions?: readonly string[]; prefix?: string } = {},
+): void {
+  const prefix = options.prefix ?? "";
+  const mentionKeys = new Set<string>();
+  for (const mention of options.explicitMentions ?? []) {
+    const normalized = mention.trim().replace(/^@+/, "").toLowerCase();
+    if (normalized !== "") mentionKeys.add(normalized);
+  }
+  for (const mention of mentionsFromText(text)) mentionKeys.add(mention);
+  if (mentionKeys.size > MAX_BOARD_MENTIONS) {
+    throw new InputError(
+      `${prefix}mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
+    );
+  }
+  const channelCount = channelsFromText(text).length;
+  if (channelCount > MAX_BOARD_CHANNELS) {
+    throw new InputError(
+      `${prefix}message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries`,
+    );
+  }
+}
+
+/**
+ * #689: swarm_add preflights the exact board post `@name brief` against the
+ * same caps core enforces on append (UTF-8 byte cap, distinct mention and
+ * channel caps) before any member/workspace/session/binding side effect.
+ */
+function assertSwarmBriefBoardPostCaps(memberName: string, briefPostText: string): void {
+  const briefPostBytes = persistedJsonStringBytes(briefPostText);
+  if (briefPostBytes > MAX_BOARD_TEXT_BYTES) {
+    throw new InputError(
+      `brief for member ${memberName} exceeds the ${MAX_BOARD_TEXT_BYTES}-byte board cap as a board post (got ${briefPostBytes} persisted JSON string bytes incl. the @name prefix)`,
+    );
+  }
+  assertBoardPostMentionAndChannelCaps(briefPostText, {
+    prefix: `brief for member ${memberName} as a board post: `,
+  });
+}
+
+interface ResolvedSwarmAddPlan {
+  name: string;
+  brief: string;
+  existing: MemberRecord | null;
+  effectiveModelRef: MemberModelRef | undefined;
+  effectiveWorkspaceMode: WorkspaceMode;
+  updateModel: boolean;
+}
+
+/**
+ * #772/#235/#330: resolve every swarm_add member's effective model and
+ * workspace BEFORE any member/workspace/session/binding/board side effect.
+ * CLI `add --model/--workspace` declarations persist a pin and mode on the
+ * unbound member; stored pins/modes are honored when fields are omitted or
+ * match, and a conflicting explicit request fails loudly. Effort resolution
+ * mirrors the historical caller-model/default fallback for unpinned/new
+ * members and bases on the stored pin when one exists.
+ */
+async function resolveSwarmAddPlans(
+  ctx: unknown,
+  runDir: string,
+  memberPlans: Array<{ name: string; brief: string }>,
+  callCtx: unknown,
+  modelRef: MemberModelRef | undefined,
+  effort: string | undefined,
+  workspaceProvided: boolean,
+  workspaceMode: WorkspaceMode,
+): Promise<ResolvedSwarmAddPlan[]> {
+  // Tier 3E-A effort → variant (#235): resolved and verified BEFORE any
+  // member is created (a miss/conflict fails with zero side effects, like
+  // the fork preflight). With no explicit model the caller/coordinator
+  // model (#330) is the base, then the host default; with neither, effort
+  // is an ERROR (never silently dropped). Omitted model inherits the
+  // coordinator/caller session's model at add-time (agy parity).
+  const inheritedModelRef = modelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
+  let fallbackModelResolved = false;
+  let fallbackModelRef: MemberModelRef | undefined;
+  let defaultModelResolved = false;
+  let defaultModelCache: MemberModelRef | null = null;
+  const resolveFallbackModel = async (): Promise<MemberModelRef | undefined> => {
+    if (fallbackModelResolved) return fallbackModelRef;
+    if (effort !== undefined) {
+      let baseRef: MemberModelRef | null;
+      if (modelRef !== undefined) {
+        baseRef = modelRef;
+      } else if (inheritedModelRef !== null) {
+        baseRef = inheritedModelRef;
+      } else {
+        if (!defaultModelResolved) {
+          defaultModelCache = await defaultModelRef(ctx);
+          defaultModelResolved = true;
+        }
+        baseRef = defaultModelCache;
+      }
+      if (baseRef === null) {
+        throw new InputError(
+          "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+        );
+      }
+      const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
+      fallbackModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
+    } else if (inheritedModelRef !== null) {
+      fallbackModelRef = inheritedModelRef;
+    } else {
+      fallbackModelRef = modelRef;
+    }
+    fallbackModelResolved = true;
+    return fallbackModelRef;
+  };
+  const resolvedPlans: ResolvedSwarmAddPlan[] = [];
+  for (const plan of memberPlans) {
+    const existing = registryMember(runDir, plan.name);
+    if (existing !== null && existing.state === "killed") {
+      resolvedPlans.push({
+        name: plan.name,
+        brief: plan.brief,
+        existing,
+        effectiveModelRef: existing.model ?? modelRef,
+        effectiveWorkspaceMode: existing.workspace.mode,
+        updateModel: false,
+      });
+      continue;
+    }
+    let planModelRef: MemberModelRef | undefined;
+    let updateModel = false;
+    if (existing !== null && existing.model !== null) {
+      if (modelRef !== undefined && !sameMemberModelRef(modelRef, existing.model)) {
+        throw new InputError(
+          `swarm_add model conflict for member ${plan.name}: stored model ${memberModelRefLabel(existing.model)} differs from requested model ${memberModelRefLabel(modelRef)}; the stored model pin is authoritative`,
+        );
+      }
+      if (effort !== undefined) {
+        planModelRef = await applyEffortVariant(ctx, effortBaseRef(existing.model, true), effort, "swarm_add");
+      } else {
+        planModelRef = existing.model;
+      }
+      updateModel =
+        existing.sessionID === null &&
+        planModelRef !== undefined &&
+        !sameMemberModelRef(planModelRef, existing.model);
+    } else {
+      planModelRef = await resolveFallbackModel();
+      updateModel =
+        existing !== null &&
+        existing.sessionID === null &&
+        existing.model === null &&
+        planModelRef !== undefined;
+    }
+    let planWorkspaceMode: WorkspaceMode;
+    if (existing === null) {
+      planWorkspaceMode = workspaceMode;
+    } else if (existing.sessionID !== null) {
+      if (workspaceProvided && workspaceMode !== existing.workspace.mode) {
+        throw new InputError(
+          `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${workspaceMode}; the binding and stored workspace are authoritative`,
+        );
+      }
+      planWorkspaceMode = existing.workspace.mode;
+    } else {
+      const storedMode = existing.workspace.mode;
+      if (!workspaceProvided) {
+        planWorkspaceMode = storedMode;
+      } else if (workspaceMode === storedMode) {
+        planWorkspaceMode = workspaceMode;
+      } else if (storedMode === "inherit" && existing.workspace.path === undefined) {
+        // Default/placeholder inherit may be overridden explicitly (e.g.
+        // retry after a failed share workspace left the record).
+        planWorkspaceMode = workspaceMode;
+      } else {
+        throw new InputError(
+          `swarm_add workspace conflict for member ${plan.name}: stored workspace mode ${storedMode}${existing.workspace.path !== undefined ? " (workspace path already recorded)" : ""} differs from requested mode ${workspaceMode}; the stored workspace declaration is authoritative`,
+        );
+      }
+    }
+    resolvedPlans.push({
+      name: plan.name,
+      brief: plan.brief,
+      existing,
+      effectiveModelRef: planModelRef,
+      effectiveWorkspaceMode: planWorkspaceMode,
+      updateModel,
+    });
+  }
+  return resolvedPlans;
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // No `version` field (#290): the v2.6.6 loader schema accepts only
@@ -9044,9 +11877,16 @@ const plugin = {
     const cumulativeRegistered = new Set<string>();
     let transformAccepted = false;
     let transformFired = false;
+    // #782: a thenable transform registration that rejects is a settled
+    // degraded registration, not an unfired callback — suppress the
+    // watchdog/cleanup never-fired signals for it.
+    let transformRejected = false;
     let neverFiredWarned = false;
     let neverFiredNoted = false;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    let cleanupCalled = false;
+    let retainedRegistrationDispose: (() => unknown) | undefined;
+    let registrationDisposeInvoked = false;
     const clearWatchdog = (): void => {
       if (watchdogTimer !== undefined) {
         clearTimeout(watchdogTimer);
@@ -9075,12 +11915,36 @@ const plugin = {
         loudSignal(hostCtx, "info", `[teamwork] registered ${count} tools`);
       }
     };
+    const reportRegistrationDisposeFailure = (error: unknown): void => {
+      const message = `tool registration dispose failed: ${errorMessage(error)}`;
+      notes.push(message);
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: ${message}`);
+    };
+    const invokeRegistrationDisposeOnce = (): void => {
+      if (registrationDisposeInvoked || retainedRegistrationDispose === undefined) return;
+      registrationDisposeInvoked = true;
+      const dispose = retainedRegistrationDispose;
+      try {
+        const result = dispose();
+        if (
+          result !== null &&
+          (typeof result === "object" || typeof result === "function") &&
+          typeof safeGet(result, "then") === "function"
+        ) {
+          void Promise.resolve(result).catch((error: unknown) => {
+            reportRegistrationDisposeFailure(error);
+          });
+        }
+      } catch (error) {
+        reportRegistrationDisposeFailure(error);
+      }
+    };
     try {
       const toolObj = safeGet(hostCtx, "tool");
       const transform = safeGet(toolObj, "transform");
       if (typeof transform === "function") {
         try {
-          (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
+          const transformResult = (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
             toolObj,
             (editor: ToolEditor) => {
               transformFired = true;
@@ -9170,7 +12034,7 @@ const plugin = {
             const watchdogMs = transformWatchdogMs();
             watchdogTimer = setTimeout(() => {
               watchdogTimer = undefined;
-              if (transformFired || neverFiredWarned) return;
+              if (transformFired || transformRejected || neverFiredWarned) return;
               neverFiredWarned = true;
               loudSignal(
                 hostCtx,
@@ -9184,6 +12048,32 @@ const plugin = {
             if (typeof timerObj?.unref === "function") {
               (timerObj.unref as () => unknown).call(timerObj);
             }
+          }
+          // #782: the v2.6.7 transform registrar returns Promise<Registration>;
+          // handle it so an async rejection never becomes an unhandled
+          // rejection, degrades loudly, and a resolved dispose is retained.
+          if (typeof safeGet(transformResult, "then") === "function") {
+            Promise.resolve(transformResult).then(
+              (registration: unknown) => {
+                const dispose = safeGet(registration, "dispose");
+                if (typeof dispose === "function") {
+                  retainedRegistrationDispose = () => (dispose as () => unknown).call(registration);
+                }
+                if (cleanupCalled) invokeRegistrationDisposeOnce();
+              },
+              (error: unknown) => {
+                transformRejected = true;
+                toolSignalEmitted = true;
+                clearWatchdog();
+                const message = `tool.transform failed: ${errorMessage(error)}`;
+                recordToolsFailure(message);
+                loudSignal(
+                  hostCtx,
+                  "warn",
+                  `[teamwork] WARN: tool registration degraded: ${message} (registered ${cumulativeRegistered.size} tools)`,
+                );
+              },
+            );
           }
         } catch (error) {
           const message = `tool.transform failed: ${errorMessage(error)}`;
@@ -9220,8 +12110,9 @@ const plugin = {
     });
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
+        cleanupCalled = true;
         clearWatchdog();
-        if (transformAccepted && !transformFired) {
+        if (transformAccepted && !transformFired && !transformRejected) {
           if (!neverFiredNoted) {
             neverFiredNoted = true;
             recordToolsFailure("tool.transform callback never fired before unload; no tools registered");
@@ -9235,6 +12126,7 @@ const plugin = {
             );
           }
         }
+        invokeRegistrationDisposeOnce();
         const cancelledOnUnload = cancelWorkflowsForUnload();
         notes.push("cleanup: plugin unloaded");
         if (cancelledOnUnload > 0) {

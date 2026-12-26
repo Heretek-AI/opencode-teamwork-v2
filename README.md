@@ -8,7 +8,7 @@ and [PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669)) on
 top of the [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
 greenfield rebuild (PR #111).
 
-One Teamwork run mirrors the `agy` 1.6.3 native-swarm topology
+One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
 **workers** via a shared board (`@name` doorbell semantics, `#seq`
 references), and workers report back with a structured `teamwork_board_post` (`kind:"done"`)
@@ -185,7 +185,7 @@ failures are reported distinctly from drift.
 
 ## Docs
 
-- `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs current `agy` 1.6.3 pin + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
+- `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs current `agy` 1.6.4 pin + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
 
 History: greenfield rebuild Epic #105 (M1 #106 – M5 #110, PR #111,

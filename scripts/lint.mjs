@@ -2,7 +2,7 @@
 /**
  * Zero-dependency lint for the greenfield tree (M2):
  *  1. no imports/refs into legacy_quarantine/ from src/ or tests/
- *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe,
+ *  2. no focused/skipped tests (.skip/.skipIf/.only/.if/xit/xdescribe/xtest,
  *     incl. spaces/newlines/comments after the dot, bracketed, chained
  *     and unicode/hex-escaped call forms; #506/#507) in src/ or tests/
  *  3. no fail-open empty catch blocks in src/: a try/catch body, or a
@@ -10,6 +10,9 @@
  *     no effectful statement (empty, `;`-only, comment-only, made only
  *     of noop statements such as `void 0;` / a bare literal or identifier,
  *     or calls only to same-file noop functions with pure arguments).
+ *     Promise `.catch`/`.then` spellings allow whitespace/comments,
+ *     bracketed/computed keys and optional calls, and handler arguments
+ *     are judged after peeling redundant grouping parentheses (#775).
  *  4. no explicit `any` type or `@ts-ignore`/`@ts-nocheck`/
  *     `@ts-expect-error` directive in src/ (#281 no-suppression gate):
  *     `any` is judged on masked code in type positions only, directives
@@ -60,16 +63,22 @@
  *    `\xXX` and escaped identifiers such as `.\u0073kip` are decoded,
  *    #506), each followed — after optional whitespace/comments and
  *    optional further `.member`/`[...]` chain segments — by a call `(`.
- *    `xit`/`xdescribe` likewise allow whitespace before `(`.
+ *    `xit`/`xdescribe`/`xtest` likewise allow whitespace before `(`, and
+ *    renamed test-runner imports/aliases of bare skipped callables are
+ *    tracked (#773).
  *  - #666: a modifier obtained as a value on a test/describe/it receiver
  *    (incl. import/assignment aliases of it) is flagged even without a
  *    following call — `const o = test.only`, `const { only } = test` —
  *    because binding the focused/skipped callable is the evasion.
  *    Non-test receivers keep the pre-existing call-only rule
- *    (`const only = cfg.only` stays legal). Bracket keys built by
- *    string-literal concatenation (`test["sk" + "ip"]`) are decoded by
- *    a secondary pass over the original text (masking blanks string
- *    contents but leaves `+`/`()`/`[]` structure visible in masked).
+ *    (`const only = cfg.only` stays legal). Grouped receivers/aliases,
+ *    conditional aliases, dynamic `import("bun:test")` namespaces and
+ *    optional-chained bracket members (`bt?.["test"]`) resolve the same
+ *    way (#774/#764); call-result receivers (`makeTest().only`) and
+ *    dynamic keys stay unclassified. Bracket keys built by string-literal
+ *    concatenation (`test["sk" + "ip"]`) are decoded by a secondary pass
+ *    over the original text (masking blanks string contents but leaves
+ *    `+`/`()`/`[]` structure visible in masked).
  *  - No unbounded-input regexes: all scans are indexOf/char loops over
  *    the masked text (see the S8786 note below), and bracket-string
  *    extraction is capped so per-candidate work stays bounded.
@@ -1316,6 +1325,14 @@ function skipTypeTail(masked, start, depth) {
  */
 function isNoopPromiseHandler(rawArg, noopNames) {
   let s = trimWhitespace(rawArg);
+  // #775: redundant grouping parentheses around a handler (`p.catch((() => {}))`)
+  // do not change the handler shape. Peel only when the matching `)` for the
+  // first `(` is the exact last char, so arrow params `(e) => ...` stay intact.
+  while (s.length >= 2 && s[0] === "(" && findMatching(s, 0, "(", ")") === s.length - 1) {
+    const inner = trimWhitespace(s.slice(1, -1));
+    if (inner === "") break;
+    s = inner;
+  }
   if (s === "") return false;
   if (startsWithWord(s, 0, "async")) {
     const rest = trimWhitespace(s.slice(5));
@@ -2107,7 +2124,19 @@ function collectNoopHandlerNames(masked) {
           }
         }
         const init = masked.slice(initStart, end);
-        const trimmed = trimWhitespace(init);
+        // Redundant grouping around an identifier (`const h = (noop)`) must
+        // go through the same source-binding checks as a bare identifier;
+        // otherwise a shadowed parameter alias is classified as its noop.
+        let trimmed = trimWhitespace(init);
+        while (
+          trimmed.length >= 2 &&
+          trimmed[0] === "(" &&
+          findMatching(trimmed, 0, "(", ")") === trimmed.length - 1
+        ) {
+          const inner = trimWhitespace(trimmed.slice(1, -1));
+          if (inner === "") break;
+          trimmed = inner;
+        }
         // CR #488 (alias/shadow): an alias is only as noop as its SOURCE
         // binding. If the source name has any other lexical binding in the
         // file (parameter, second declaration, ...), the identifier here
@@ -2194,6 +2223,22 @@ function callHasNoopHandler(masked, parenAt, argIndex, getNoopNames) {
 }
 
 /**
+ * Index of the call `(` after a promise-handler method name or bracket key,
+ * skipping whitespace/comments (already masked) and accepting optional-call
+ * `?.` before it (#775). Returns -1 when no call follows.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {number}
+ */
+function promiseCallParenAt(masked, start) {
+  let i = skipWhitespace(masked, start);
+  if (masked[i] === "?" && masked[i + 1] === ".") {
+    i = skipWhitespace(masked, i + 2);
+  }
+  return masked[i] === "(" ? i : -1;
+}
+
+/**
  * @param {string} original
  * @param {string} masked
  * @returns {number[]}
@@ -2216,15 +2261,22 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     const at = masked.indexOf("catch", from);
     if (at === -1) break;
     from = at + "catch".length;
-    const prev = masked[at - 1];
-    if (isIdChar(prev)) continue;
+    if (isIdChar(masked[at - 1])) continue;
+    if (!startsWithWord(masked, at, "catch")) continue;
+    const prevAt = prevNonWhitespaceIndex(masked, at);
+    const prev = prevAt >= 0 ? (masked[prevAt] ?? "") : "";
     if (prev === ".") {
-      // Promise handler: `.catch(...)` / `?.catch(...)`.
-      const parenAt = skipWhitespace(masked, at + "catch".length);
-      if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 0, getNoopNames)) offsets.push(at);
+      // Promise handler: `.catch(...)` / `?.catch(...)`. Whitespace and
+      // masked comments between the dot and `catch` still form a member
+      // access; a `...` spread dot does not (#775).
+      const spread =
+        prevAt >= 2 && masked[prevAt - 1] === "." && masked[prevAt - 2] === ".";
+      if (!spread) {
+        const parenAt = promiseCallParenAt(masked, at + "catch".length);
+        if (parenAt !== -1 && callHasNoopHandler(masked, parenAt, 0, getNoopNames)) offsets.push(at);
+      }
       continue;
     }
-    if (isIdChar(masked[at + "catch".length])) continue; // e.g. `catcher`
     let i = skipWhitespace(masked, at + "catch".length);
     if (masked[i] === "(") {
       const end = findMatching(masked, i, "(", ")");
@@ -2250,22 +2302,26 @@ function findEmptyCatchOffsetsInMasked(original, masked) {
     if (at === -1) break;
     tFrom = at + "then".length;
     if (isIdChar(masked[at - 1])) continue;
-    if (masked[at - 1] !== ".") continue;
     if (!startsWithWord(masked, at, "then")) continue;
-    const parenAt = skipWhitespace(masked, at + "then".length);
-    if (masked[parenAt] === "(" && callHasNoopHandler(masked, parenAt, 1, getNoopNames)) offsets.push(at);
+    const prevAt = prevNonWhitespaceIndex(masked, at);
+    if (prevAt < 0 || masked[prevAt] !== ".") continue;
+    if (prevAt >= 2 && masked[prevAt - 1] === "." && masked[prevAt - 2] === ".") continue;
+    const parenAt = promiseCallParenAt(masked, at + "then".length);
+    if (parenAt !== -1 && callHasNoopHandler(masked, parenAt, 1, getNoopNames)) offsets.push(at);
   }
-  // Bracketed promise forms: `p["catch"](() => {})`, `p["then"](ok, () => {})`.
+  // Bracketed promise forms: `p["catch"](() => {})`, `p["then"](ok, () => {})`,
+  // including computed string-concat keys and optional calls (#775).
   let bFrom = 0;
   for (;;) {
     const at = masked.indexOf("[", bFrom);
     if (at === -1) break;
     bFrom = at + 1;
-    const br = bracketString(original, masked, at);
+    const br =
+      bracketString(original, masked, at) ?? bracketComputedString(original, masked, at);
     if (br === undefined || (br.content !== "catch" && br.content !== "then")) continue;
-    const parenAt = skipWhitespace(masked, br.end);
+    const parenAt = promiseCallParenAt(masked, br.end);
     if (
-      masked[parenAt] === "(" &&
+      parenAt !== -1 &&
       callHasNoopHandler(masked, parenAt, br.content === "catch" ? 0 : 1, getNoopNames)
     ) {
       offsets.push(at);
@@ -2325,6 +2381,8 @@ function isModifierCall(original, masked, pos) {
 
 /** Bare test-runner function names whose modifiers focus/skip (#666). */
 const TEST_RECEIVER_WORDS = new Set(["test", "describe", "it", "suite"]);
+/** Bare skipped-test callable names, including bun:test `xtest` (#666/#773). */
+const SKIPPED_CALLABLE_WORDS = new Set(["xdescribe", "xit", "xtest"]);
 
 /**
  * @param {string} masked
@@ -2478,20 +2536,425 @@ function isTestModuleSpecifier(specifier) {
 }
 
 /**
+ * End index (exclusive) of an assignment RHS starting at `start`: stops at
+ * a top-level `;`/`,`/unmatched closer or a newline once no ternary remains
+ * open. Bounded so every scan stays linear (#774).
+ * @param {string} masked
+ * @param {number} start
+ * @returns {number}
+ */
+function findRhsExprEnd(masked, start) {
+  const limit = Math.min(masked.length, start + 4096);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let ternary = 0;
+  for (let i = start; i < limit; i += 1) {
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      if (
+        (ch === "\n" || ch === "\r") &&
+        paren === 0 &&
+        bracket === 0 &&
+        brace === 0 &&
+        ternary === 0
+      ) {
+        // Allow a conditional or short-circuit expression to continue on
+        // the next line (`const t = cond\n ? test\n : other`,
+        // `const t = cond\n || test`); look ahead only within the bounded
+        // scan and ignore optional chaining `?.` (#774/#801).
+        let next = i + 1;
+        while (next < limit && isWhitespace(masked[next])) next += 1;
+        const nextCh = next < limit ? (masked[next] ?? "") : "";
+        const shortCircuitContinuation =
+          next < limit &&
+          (((nextCh === "|" && masked[next + 1] === "|") ||
+            (nextCh === "&" && masked[next + 1] === "&") ||
+            (nextCh === "?" && masked[next + 1] === "?")) &&
+            masked[next + 2] !== "=");
+        const conditionalContinuation =
+          next < limit &&
+          (((nextCh === "?" &&
+            masked[next + 1] !== "." &&
+            masked[next + 1] !== "?" &&
+            masked[next - 1] !== "?") ||
+            nextCh === ":") ||
+            shortCircuitContinuation);
+        if (!conditionalContinuation) return i;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      paren += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (paren === 0 && bracket === 0 && brace === 0) return i;
+      paren = Math.max(0, paren - 1);
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (paren === 0 && bracket === 0 && brace === 0) return i;
+      bracket = Math.max(0, bracket - 1);
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (paren === 0 && bracket === 0 && brace === 0) return i;
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+    if (paren !== 0 || bracket !== 0 || brace !== 0) continue;
+    if (
+      ch === "?" &&
+      masked[i + 1] !== "." &&
+      masked[i + 1] !== "?" &&
+      masked[i - 1] !== "?"
+    ) {
+      ternary += 1;
+      continue;
+    }
+    if (ch === ":" && ternary > 0) {
+      ternary -= 1;
+      continue;
+    }
+    if (ch === ";" || ch === ",") return i;
+  }
+  return limit;
+}
+
+/**
+ * Locate a top-level conditional `? ... :` inside [lo, hi), ignoring
+ * optional chaining `?.` and nullish coalescing `??` (#774; `??` is
+ * handled separately as a short-circuit alias in #801).
+ * @param {string} masked
+ * @param {number} lo
+ * @param {number} hi
+ * @returns {{ q: number, colon: number } | undefined}
+ */
+function findAliasTernary(masked, lo, hi) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let qAt = -1;
+  let ternary = 0;
+  for (let i = lo; i < hi; i += 1) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") {
+      paren += 1;
+      continue;
+    }
+    if (ch === ")") {
+      paren = Math.max(0, paren - 1);
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracket = Math.max(0, bracket - 1);
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      continue;
+    }
+    if (ch === "}") {
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+    if (paren !== 0 || bracket !== 0 || brace !== 0) continue;
+    if (ch === "?") {
+      const next = masked[i + 1] ?? "";
+      if (next === "." || next === "?") continue;
+      if (masked[i - 1] === "?") continue;
+      if (qAt === -1) qAt = i;
+      ternary += 1;
+      continue;
+    }
+    if (ch === ":" && ternary > 0) {
+      ternary -= 1;
+      if (ternary === 0) return { q: qAt, colon: i };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Locate the first top-level short-circuit operator (`||`, `&&`, `??`)
+ * inside [lo, hi), ignoring grouping and assignment forms (`||=`, `&&=`,
+ * `??=`) and optional chaining (`?.`). #801 review: aliases such as
+ * `const t = test || test` must keep the test root.
+ * @param {string} masked
+ * @param {number} lo
+ * @param {number} hi
+ * @returns {{ opStart: number, opEnd: number } | undefined}
+ */
+function findAliasLogical(masked, lo, hi) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = lo; i < hi; i += 1) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") {
+      paren += 1;
+      continue;
+    }
+    if (ch === ")") {
+      paren = Math.max(0, paren - 1);
+      continue;
+    }
+    if (ch === "[") {
+      bracket += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracket = Math.max(0, bracket - 1);
+      continue;
+    }
+    if (ch === "{") {
+      brace += 1;
+      continue;
+    }
+    if (ch === "}") {
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+    if (paren !== 0 || bracket !== 0 || brace !== 0) continue;
+    const next = masked[i + 1] ?? "";
+    const isLogical =
+      (ch === "|" && next === "|") ||
+      (ch === "&" && next === "&") ||
+      (ch === "?" && next === "?");
+    if (!isLogical) continue;
+    if (masked[i + 2] === "=") continue;
+    if (ch === "?" && masked[i - 1] === "?") continue;
+    return { opStart: i, opEnd: i + 2 };
+  }
+  return undefined;
+}
+
+/**
+ * Parse an identifier root plus `.member` / `?.member` / static `[key]`
+ * chain, peeling balanced grouping parentheses around the receiver and
+ * rejecting call results and dynamic keys (#774/#764).
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} depth
+ * @returns {{ root: string, firstSeg: string | undefined, end: number } | undefined}
+ */
+function parseReferenceChain(original, masked, start, depth) {
+  if (depth > 16) return undefined;
+  let i = skipWhitespace(masked, start);
+  let root = "";
+  /** @type {string | undefined} */
+  let firstSeg;
+  if (masked[i] === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) return undefined;
+    const inner = parseReferenceChain(original, masked, i + 1, depth + 1);
+    if (inner === undefined) return undefined;
+    if (skipWhitespace(masked, inner.end) !== close) return undefined;
+    root = inner.root;
+    firstSeg = inner.firstSeg;
+    i = close + 1;
+  } else {
+    const id = readIdentifierAt(masked, i);
+    if (id === undefined) return undefined;
+    root = id.value;
+    i = id.end;
+  }
+  for (let guard = 0; guard < 32; guard += 1) {
+    const j = skipWhitespace(masked, i);
+    const ch = masked[j] ?? "";
+    if (ch === "?" && masked[j + 1] === ".") {
+      const k = skipWhitespace(masked, j + 2);
+      if (masked[k] === "[") {
+        const br =
+          bracketString(original, masked, k) ?? bracketComputedString(original, masked, k);
+        if (br === undefined) return undefined;
+        if (firstSeg === undefined) firstSeg = br.content;
+        i = br.end;
+        continue;
+      }
+      const id = readIdentifierAt(masked, k);
+      if (id === undefined) return undefined;
+      if (firstSeg === undefined) firstSeg = id.value;
+      i = id.end;
+      continue;
+    }
+    if (ch === ".") {
+      const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
+      if (id === undefined) return undefined;
+      if (firstSeg === undefined) firstSeg = id.value;
+      i = id.end;
+      continue;
+    }
+    if (ch === "[") {
+      const br =
+        bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
+      if (br === undefined) return undefined;
+      if (firstSeg === undefined) firstSeg = br.content;
+      i = br.end;
+      continue;
+    }
+    break;
+  }
+  // TypeScript assertion suffixes on alias RHS (`test as typeof test`,
+  // `test satisfies T`) preserve the reference root and must be consumed
+  // before the exact-end check; otherwise aliases are missed (#774 review).
+  for (let guard = 0; guard < 8; guard += 1) {
+    const kwAt = skipWhitespace(masked, i);
+    let kwLength = 0;
+    if (startsWithWord(masked, kwAt, "as")) kwLength = 2;
+    else if (startsWithWord(masked, kwAt, "satisfies")) kwLength = 9;
+    if (kwLength === 0) break;
+    const typeStart = skipWhitespace(masked, kwAt + kwLength);
+    if (kwLength === 2 && startsWithWord(masked, typeStart, "const")) {
+      i = typeStart + "const".length;
+      continue;
+    }
+    const typeEnd = skipTypeAt(masked, typeStart);
+    if (typeEnd === -1) return undefined;
+    i = typeEnd;
+  }
+  const next = skipWhitespace(masked, i);
+  if (masked[next] === "(") return undefined;
+  return { root, firstSeg, end: i };
+}
+
+/**
+ * Parse a dynamic `import("spec")` expression covering [start, limit),
+ * allowing `await`, grouping parentheses and a no-interpolation template
+ * literal. Returns the decoded specifier or undefined when the range is
+ * not exactly such an expression (#774/#764).
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {string | undefined}
+ */
+function parseDynamicImportSpecifier(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  let i = skipWhitespace(masked, start);
+  let hi = limit;
+  while (hi > i && isWhitespace(masked[hi - 1])) hi -= 1;
+  if (i >= hi) return undefined;
+  if (masked[i] === "(" && findMatching(masked, i, "(", ")") === hi - 1) {
+    return parseDynamicImportSpecifier(original, masked, i + 1, hi - 1, depth + 1);
+  }
+  if (startsWithWord(masked, i, "await")) {
+    i = skipWhitespace(masked, i + "await".length);
+    if (masked[i] === "(" && findMatching(masked, i, "(", ")") === hi - 1) {
+      return parseDynamicImportSpecifier(original, masked, i + 1, hi - 1, depth + 1);
+    }
+  }
+  if (!startsWithWord(masked, i, "import")) return undefined;
+  const parenAt = skipWhitespace(masked, i + "import".length);
+  if (masked[parenAt] !== "(") return undefined;
+  const close = findMatching(masked, parenAt, "(", ")");
+  if (close !== hi - 1) return undefined;
+  const argStart = skipWhitespace(masked, parenAt + 1);
+  const lit = parseSimpleStringAt(original, masked, argStart);
+  if (lit === undefined) return undefined;
+  const after = skipWhitespace(masked, lit.end);
+  if (after !== close) {
+    if (masked[after] !== "," || skipWhitespace(masked, after + 1) !== close) return undefined;
+  }
+  return lit.content;
+}
+
+/**
+ * Parse one assignment RHS into candidate testish references and whether
+ * it is a test-runner dynamic-import namespace (#774/#764). Supports
+ * grouping parentheses, top-level conditionals (both branch orders) and
+ * dynamic imports; rejects call results and dynamic keys.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {{ refs: Array<{ root: string, firstSeg: string | undefined }>, namespace: boolean } | undefined}
+ */
+function parseAliasValue(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  let lo = skipWhitespace(masked, start);
+  let hi = limit;
+  while (hi > lo && isWhitespace(masked[hi - 1])) hi -= 1;
+  if (lo >= hi) return undefined;
+  if (masked[lo] === "(" && findMatching(masked, lo, "(", ")") === hi - 1) {
+    return parseAliasValue(original, masked, lo + 1, hi - 1, depth + 1);
+  }
+  const ternary = findAliasTernary(masked, lo, hi);
+  if (ternary !== undefined) {
+    const left = parseAliasValue(original, masked, ternary.q + 1, ternary.colon, depth + 1);
+    const right = parseAliasValue(original, masked, ternary.colon + 1, hi, depth + 1);
+    if (left === undefined && right === undefined) return undefined;
+    /** @type {Array<{ root: string, firstSeg: string | undefined }>} */
+    const refs = [];
+    if (left !== undefined) refs.push(...left.refs);
+    if (right !== undefined) refs.push(...right.refs);
+    return {
+      refs,
+      namespace:
+        (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
+    };
+  }
+  const logical = findAliasLogical(masked, lo, hi);
+  if (logical !== undefined) {
+    const left = parseAliasValue(original, masked, lo, logical.opStart, depth + 1);
+    const right = parseAliasValue(original, masked, logical.opEnd, hi, depth + 1);
+    if (left === undefined && right === undefined) return undefined;
+    /** @type {Array<{ root: string, firstSeg: string | undefined }>} */
+    const refs = [];
+    if (left !== undefined) refs.push(...left.refs);
+    if (right !== undefined) refs.push(...right.refs);
+    return {
+      refs,
+      namespace:
+        (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
+    };
+  }
+  const specifier = parseDynamicImportSpecifier(original, masked, lo, hi, depth);
+  if (specifier !== undefined) {
+    return { refs: [], namespace: isTestModuleSpecifier(specifier) };
+  }
+  const chain = parseReferenceChain(original, masked, lo, depth);
+  if (chain === undefined) return undefined;
+  if (chain.end !== hi) return undefined;
+  return { refs: [{ root: chain.root, firstSeg: chain.firstSeg }], namespace: false };
+}
+
+/**
  * Names in this file that denote a test/describe/it function (#666):
  * the bare words, names imported (possibly renamed) from a test-runner
  * module, and simple assignment aliases of those (`const t = test`).
+ * `skipped` tracks the bare skipped-test callables
+ * (`xdescribe`/`xit`/`xtest`) plus renamed test-runner imports and
+ * simple assignment aliases of those (#773).
  * Namespace imports (`import * as bt from "bun:test"`) are tracked
  * separately — `bt.test` is a test receiver, `bt.expect` is not.
  * @param {string} original
  * @param {string} masked
- * @returns {{names: Set<string>, namespaces: Set<string>}}
+ * @returns {{names: Set<string>, namespaces: Set<string>, skipped: Set<string>}}
  */
 function collectTestishNames(original, masked) {
   /** @type {Set<string>} */
   const names = new Set(TEST_RECEIVER_WORDS);
   /** @type {Set<string>} */
   const namespaces = new Set();
+  /** @type {Set<string>} */
+  const skipped = new Set(SKIPPED_CALLABLE_WORDS);
   // Import bindings from test-runner modules.
   let from = 0;
   for (;;) {
@@ -2549,7 +3012,10 @@ function collectTestishNames(original, masked) {
           orig = words[1];
           local = words[1];
         }
-        if (orig !== undefined && TEST_RECEIVER_WORDS.has(orig) && local !== undefined) names.add(local);
+        if (orig !== undefined && local !== undefined) {
+          if (TEST_RECEIVER_WORDS.has(orig)) names.add(local);
+          else if (SKIPPED_CALLABLE_WORDS.has(orig)) skipped.add(local);
+        }
       }
     }
     // Default import: first binding word before `{`/`*`.
@@ -2559,9 +3025,10 @@ function collectTestishNames(original, masked) {
       names.add(headFirst.value);
     }
   }
-  // Simple assignment aliases: `lhs = <testish>` with a no-call chain.
-  /** @type {Array<[string, string, string | undefined]>} */
-  const edges = [];
+  // Simple assignment aliases, grouping parentheses, conditional branches
+  // and dynamic test-runner imports (#774/#764).
+  /** @type {Array<{ lhs: string, refs: Array<{ root: string, firstSeg: string | undefined }>, namespace: boolean }>} */
+  const bindings = [];
   let i = 0;
   while (i < masked.length) {
     if (!isIdStart(masked[i])) {
@@ -2580,68 +3047,60 @@ function collectTestishNames(original, masked) {
     const eq = skipWhitespace(masked, word.end);
     if (masked[eq] !== "=" || masked[eq + 1] === "=" || masked[eq + 1] === ">") continue;
     if (eq > 0 && "=<>!+-*/%&|^".includes(masked[eq - 1] ?? "")) continue;
-    const rhs = readIdentifierAt(masked, skipWhitespace(masked, eq + 1));
-    if (rhs === undefined) continue;
-    let p = rhs.end;
-    /** @type {string | null | undefined} */
-    let firstSeg;
-    let ok = true;
-    for (let guard = 0; guard < 32; guard += 1) {
-      const j = skipWhitespace(masked, p);
-      const ch = masked[j];
-      if (ch === "(") {
-        ok = false;
-        break;
-      }
-      if (ch === "?" && masked[j + 1] === ".") {
-        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 2));
-        if (id === undefined) {
-          ok = false;
-          break;
-        }
-        if (firstSeg === undefined) firstSeg = id.value;
-        p = id.end;
-        continue;
-      }
-      if (ch === ".") {
-        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
-        if (id === undefined) {
-          ok = false;
-          break;
-        }
-        if (firstSeg === undefined) firstSeg = id.value;
-        p = id.end;
-        continue;
-      }
-      if (ch === "[") {
-        const br = bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
-        if (br === undefined) {
-          ok = false;
-          break;
-        }
-        // #669 CR: a static bracket member decodes like a dotted segment
-        // (`bt["test"].only`); a dynamic key stays unclassified (null).
-        if (firstSeg === undefined) firstSeg = br.content;
-        p = br.end;
-        continue;
-      }
-      break;
-    }
-    if (ok) edges.push([word.value, rhs.value, firstSeg ?? undefined]);
+    const rhsStart = skipWhitespace(masked, eq + 1);
+    const rhsEnd = findRhsExprEnd(masked, rhsStart);
+    const parsed = parseAliasValue(original, masked, rhsStart, rhsEnd, 0);
+    if (parsed === undefined) continue;
+    if (parsed.refs.length === 0 && !parsed.namespace) continue;
+    bindings.push({ lhs: word.value, refs: parsed.refs, namespace: parsed.namespace });
   }
   let changed = true;
   for (let pass = 0; changed && pass < 64; pass += 1) {
     changed = false;
-    for (const [lhs, rhsRoot, firstSeg] of edges) {
-      if (names.has(lhs)) continue;
-      if (names.has(rhsRoot) || (namespaces.has(rhsRoot) && firstSeg !== undefined && TEST_RECEIVER_WORDS.has(firstSeg))) {
-        names.add(lhs);
+    for (const binding of bindings) {
+      if (binding.namespace && !namespaces.has(binding.lhs)) {
+        namespaces.add(binding.lhs);
         changed = true;
+      }
+      for (const ref of binding.refs) {
+        if (
+          !names.has(binding.lhs) &&
+          (names.has(ref.root) ||
+            (namespaces.has(ref.root) &&
+              ref.firstSeg !== undefined &&
+              TEST_RECEIVER_WORDS.has(ref.firstSeg)))
+        ) {
+          names.add(binding.lhs);
+          changed = true;
+        }
+        if (
+          !skipped.has(binding.lhs) &&
+          (skipped.has(ref.root) ||
+            (namespaces.has(ref.root) &&
+              ref.firstSeg !== undefined &&
+              SKIPPED_CALLABLE_WORDS.has(ref.firstSeg)))
+        ) {
+          skipped.add(binding.lhs);
+          changed = true;
+        }
       }
     }
   }
-  return { names, namespaces };
+  return { names, namespaces, skipped };
 }
+
+/**
+ * Non-callee keywords that may precede a grouped receiver expression
+ * (`return (test).only`, `await (test).only`, `export default (test).only`).
+ * Ordinary identifiers before `(` stay call-result receivers
+ * (`wrap(test).only`) (#774).
+ */
+const NON_CALLEE_RECEIVER_KEYWORDS = new Set([
+  "return", "await", "yield", "throw", "typeof", "void", "delete",
+  "case", "default", "else", "do", "in", "of", "instanceof", "new",
+  "as", "satisfies", "extends", "keyof", "readonly", "infer", "asserts",
+  "is",
+]);
 
 /**
  * Walk backwards from a `.`/`[` access at `accessPos` over its receiver
@@ -2683,7 +3142,43 @@ function testishReceiverAt(original, masked, accessPos, testish) {
       pos = open;
       continue;
     }
-    if (ch === ")") return undefined;
+    if (ch === ")") {
+      // Grouping parentheses around a receiver are transparent:
+      // `(test).only`, `((test)).only`, `(bt.test).only` (#774).
+      // Reject call results (`makeTest().only`, `wrap(test).only`) when
+      // the char before the matching `(` can end a call/expression.
+      const open = findMatchingBackward(masked, at, "(", ")");
+      if (open < 0) return undefined;
+      const beforeOpenAt = prevNonWhitespaceIndex(masked, open);
+      if (beforeOpenAt >= 0) {
+        const beforeOpen = masked[beforeOpenAt] ?? "";
+        if (isIdChar(beforeOpen) || beforeOpen === "\\") {
+          const beforeWord = wordEndingAt(masked, beforeOpenAt + 1);
+          const wordPrefixAt =
+            beforeWord === undefined ? -1 : prevNonWhitespaceIndex(masked, beforeWord.start);
+          const afterPropertyDot =
+            wordPrefixAt >= 0 && masked[wordPrefixAt] === ".";
+          if (
+            beforeWord === undefined ||
+            afterPropertyDot ||
+            !NON_CALLEE_RECEIVER_KEYWORDS.has(beforeWord.value)
+          ) {
+            return undefined;
+          }
+        } else if (
+          beforeOpen === ")" ||
+          beforeOpen === "]" ||
+          beforeOpen === "}" ||
+          beforeOpen === "'" ||
+          beforeOpen === '"' ||
+          beforeOpen === "`"
+        ) {
+          return undefined;
+        }
+      }
+      pos = at;
+      continue;
+    }
     if (!isIdChar(ch) && ch !== "\\") return undefined;
     const word = wordEndingAt(masked, at + 1);
     if (word === undefined) return undefined;
@@ -2723,8 +3218,17 @@ function testishReceiverAt(original, masked, accessPos, testish) {
 function isTestishModifierValue(original, masked, accessPos, modifierEnd, testish) {
   const info = testishReceiverAt(original, masked, accessPos, testish);
   if (info === undefined) return false;
-  const before = wordEndingAt(masked, info.start);
-  if (before !== undefined && before.value === "typeof") return false;
+  let startAt = info.start;
+  for (let guard = 0; guard < 32; guard += 1) {
+    const before = wordEndingAt(masked, startAt);
+    if (before !== undefined) {
+      if (before.value === "typeof") return false;
+      break;
+    }
+    const openAt = prevNonWhitespaceIndex(masked, startAt);
+    if (openAt < 0 || masked[openAt] !== "(") break;
+    startAt = openAt;
+  }
   const end = modifierChainEnd(original, masked, modifierEnd);
   if (masked.startsWith("===", end) || masked.startsWith("!==", end)) return false;
   if (masked.startsWith("==", end) || masked.startsWith("!=", end)) return false;
@@ -2858,22 +3362,26 @@ function hasTestishDestructuredModifier(original, masked, testish) {
       i = found;
     }
     if (masked[i] !== "=" || masked[i + 1] === "=" || masked[i + 1] === ">") continue;
-    const srcId = readIdentifierAt(masked, skipWhitespace(masked, i + 1));
-    if (srcId === undefined) continue;
-    let srcTestish = testish.names.has(srcId.value);
-    if (!srcTestish && testish.namespaces.has(srcId.value)) {
-      let j = skipWhitespace(masked, srcId.end);
-      if (masked[j] === "?" && masked[j + 1] === ".") j += 1;
-      if (masked[j] === ".") {
-        const id = readIdentifierAt(masked, skipWhitespace(masked, j + 1));
-        if (id !== undefined && TEST_RECEIVER_WORDS.has(id.value)) srcTestish = true;
-      } else if (masked[j] === "[") {
-        const br = bracketString(original, masked, j) ?? bracketComputedString(original, masked, j);
-        if (br !== undefined && TEST_RECEIVER_WORDS.has(br.content)) srcTestish = true;
+    const rhsStart = skipWhitespace(masked, i + 1);
+    const rhsEnd = findRhsExprEnd(masked, rhsStart);
+    const parsed = parseAliasValue(original, masked, rhsStart, rhsEnd, 0);
+    if (parsed === undefined || parsed.refs.length === 0) continue;
+    let srcTestish = false;
+    for (const ref of parsed.refs) {
+      if (testish.names.has(ref.root)) {
+        srcTestish = true;
+        break;
+      }
+      if (
+        testish.namespaces.has(ref.root) &&
+        ref.firstSeg !== undefined &&
+        TEST_RECEIVER_WORDS.has(ref.firstSeg)
+      ) {
+        srcTestish = true;
+        break;
       }
     }
     if (!srcTestish) continue;
-    if (masked[modifierChainEnd(original, masked, srcId.end)] === "(") continue;
     if (destructuredPatternHasModifier(original, masked, open, close)) return true;
   }
 }
@@ -2926,9 +3434,10 @@ function hasFocusedOrSkippedInMasked(original, masked) {
       return true;
     }
   }
-  // Bare forms: `xit (`, `xdescribe\n(`, plus binding the bare skipped
-  // callable to a name (`const f = xit`, #666; plain `=` RHS only).
-  for (const word of ["xdescribe", "xit"]) {
+  // Bare forms: `xit (`, `xdescribe\n(`, `xtest(`, renamed test-runner
+  // import aliases, plus binding the skipped callable to a name
+  // (`const f = xit`, #666/#773; plain `=` RHS only).
+  for (const word of testish.skipped) {
     from = 0;
     for (;;) {
       const at = masked.indexOf(word, from);
@@ -2936,8 +3445,15 @@ function hasFocusedOrSkippedInMasked(original, masked) {
       from = at + word.length;
       if (isIdChar(masked[at - 1])) continue;
       if (!startsWithWord(masked, at, word)) continue;
+      // Property-name references (`worker.run()`) are not bare skipped
+      // callables (#773 review).
+      const memberOwner = prevNonWhitespaceIndex(masked, at);
+      if (memberOwner >= 0 && masked[memberOwner] === ".") continue;
       if (masked[skipWhitespace(masked, at + word.length)] === "(") return true;
-      const prevAt = prevNonWhitespaceIndex(masked, at);
+      let prevAt = prevNonWhitespaceIndex(masked, at);
+      for (let guard = 0; guard < 16 && prevAt >= 0 && masked[prevAt] === "("; guard += 1) {
+        prevAt = prevNonWhitespaceIndex(masked, prevAt);
+      }
       if (
         prevAt >= 0 &&
         masked[prevAt] === "=" &&
@@ -3681,7 +4197,7 @@ function check(path) {
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
   const { masked, comments } = scanNonCode(text);
-  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe)`);
+  if (hasFocusedOrSkippedInMasked(text, masked)) violations.push(`${rel}: focused/skipped test (.skip/.skipIf/.only/.if/xit/xdescribe/xtest)`);
   if (rel.startsWith("src/") && findEmptyCatchOffsetsInMasked(text, masked).length > 0) violations.push(`${rel}: empty catch block (fail-open)`);
   if (rel.startsWith("src/") && hasExplicitAnyOrTsIgnoreInMasked(text, masked, comments)) violations.push(`${rel}: explicit any or @ts-ignore/@ts-nocheck/@ts-expect-error (no-suppression gate, #281)`);
 }

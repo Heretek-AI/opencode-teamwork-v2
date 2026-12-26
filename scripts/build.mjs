@@ -36,7 +36,7 @@
  * `build: ...` on stderr and exit 1.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,36 +84,639 @@ const BARE_BUILTIN_SPECIFIERS = new Set(
   builtinModules.filter((name) => !name.startsWith("node:")),
 );
 
+/** Keywords after which a `/` starts a regex literal, not division. */
+const REGEX_ALLOWED_WORDS = new Set([
+  "return", "throw", "typeof", "case", "delete", "void", "in", "of",
+  "instanceof", "yield", "await", "else", "do", "new", "default",
+]);
+
+/** Keywords whose following `{` starts an object literal expression. */
+const OBJECT_EXPR_KEYWORDS = new Set([
+  "return", "throw", "case", "delete", "void", "typeof", "yield", "await",
+  "in", "of", "instanceof", "new",
+]);
+
+/** Control-flow keywords whose `(...)` condition ends statement position. */
+const CONTROL_FLOW_PAREN_WORDS = new Set([
+  "if", "while", "for", "with", "switch", "catch",
+]);
+
 /**
- * Rewrite bare builtin specifiers (`from "fs"`, `import("path")`, ...)
- * to their `node:` form in a finished bundle, keeping the header claim
- * above true for the shipped artifact (#666). `--target=bun` is kept for
- * the bundles themselves (CLI shebang, `import.meta.main`); only the
- * specifier spelling is normalized afterwards, and a residual bare
- * builtin fails the build instead of shipping a false claim.
+ * @param {string} ch
+ * @returns {boolean}
+ */
+function isSpaceChar(ch) {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\v" ||
+    ch === "\f" ||
+    ch === "\u00a0" ||
+    ch === "\ufeff"
+  );
+}
+
+/**
+ * @param {string} ch
+ * @returns {boolean}
+ */
+function isIdStartChar(ch) {
+  return (
+    (ch >= "A" && ch <= "Z") ||
+    (ch >= "a" && ch <= "z") ||
+    ch === "$" ||
+    ch === "_" ||
+    ch.charCodeAt(0) > 127
+  );
+}
+
+/**
+ * @param {string} ch
+ * @returns {boolean}
+ */
+function isIdPartChar(ch) {
+  return isIdStartChar(ch) || (ch >= "0" && ch <= "9");
+}
+
+/**
+ * Skip whitespace and comments; used for allowed whitespace/comment gaps
+ * between module syntax tokens (#776).
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
+function skipTrivia(text, start) {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (isSpaceChar(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      if (i < text.length) i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * @typedef {{
+ *   quote: string,
+ *   contentStart: number,
+ *   contentEnd: number,
+ *   end: number,
+ *   content: string,
+ * }} ScannedLiteral
+ */
+
+/**
+ * Scan a single/double quoted string literal at `start`, or undefined when
+ * unterminated on its line (#776).
+ * @param {string} text
+ * @param {number} start
+ * @returns {ScannedLiteral | undefined}
+ */
+function scanQuotedLiteral(text, start) {
+  const quote = text[start] ?? "";
+  if (quote !== "'" && quote !== '"') return undefined;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return {
+        quote,
+        contentStart: start + 1,
+        contentEnd: i,
+        end: i + 1,
+        content: text.slice(start + 1, i),
+      };
+    }
+    if (ch === "\n" || ch === "\r") return undefined;
+    i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * Scan a backtick template literal only when it has no `${...}`
+ * interpolation; undefined otherwise (#776).
+ * @param {string} text
+ * @param {number} start
+ * @returns {ScannedLiteral | undefined}
+ */
+function scanNoSubstitutionTemplate(text, start) {
+  if (text[start] !== "`") return undefined;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      return {
+        quote: "`",
+        contentStart: start + 1,
+        contentEnd: i,
+        end: i + 1,
+        content: text.slice(start + 1, i),
+      };
+    }
+    if (ch === "$" && text[i + 1] === "{") return undefined;
+    i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * @param {string} text
+ * @param {number} start
+ * @returns {ScannedLiteral | undefined}
+ */
+function scanSpecifierString(text, start) {
+  return scanQuotedLiteral(text, start) ?? scanNoSubstitutionTemplate(text, start);
+}
+
+/**
+ * End index of a regex literal at `start`, or -1 when it looks unterminated
+ * (a `/` that is division stays punctuation) (#776).
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
+function scanRegexLiteral(text, start) {
+  let inClass = false;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && !inClass) {
+      i += 1;
+      while (i < text.length && isIdPartChar(text[i] ?? "")) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
+function scanNumberLiteral(text, start) {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (
+      (ch >= "0" && ch <= "9") ||
+      (ch >= "a" && ch <= "z") ||
+      (ch >= "A" && ch <= "Z") ||
+      ch === "_" ||
+      ch === "."
+    ) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * @typedef {"none" | "value" | "keyword" | "punct" | "dot"} TokenKind
+ */
+
+/**
+ * @param {TokenKind} token
+ * @param {string} keyword
+ * @returns {boolean}
+ */
+function isRegexAllowed(token, keyword) {
+  if (token === "none" || token === "punct") return true;
+  if (token === "keyword") return REGEX_ALLOWED_WORDS.has(keyword);
+  return false;
+}
+
+/**
+ * Collect actual JS module specifier string literals (static import/export
+ * `from`, side-effect `import`, dynamic `import(...)` and `require(...)`)
+ * while skipping comments, string/template data and regex literals (#776).
+ * Template interpolations `${...}` are scanned as code; template specifiers
+ * are accepted only without interpolation. Only literal spans are returned so
+ * rewriting preserves every other byte verbatim.
+ * @param {string} text
+ * @returns {ScannedLiteral[]}
+ */
+function collectSpecifierLiterals(text) {
+  /** @type {ScannedLiteral[]} */
+  const specifiers = [];
+  /** @type {Array<{ kind: "template" | "interp", depth: number }>} */
+  const stack = [];
+  /** @type {TokenKind} */
+  let lastToken = "none";
+  let lastKeyword = "";
+  let inModuleClause = false;
+  /** @type {Array<string | null>} */
+  const parenContext = [];
+  /** @type {boolean[]} */
+  const braceContext = [];
+  let lastClosedControl = false;
+  let lastWasArrow = false;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const top = stack[stack.length - 1];
+    const ch = text[i] ?? "";
+    if (top !== undefined && top.kind === "template") {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        stack.pop();
+        i += 1;
+        lastToken = "value";
+        lastKeyword = "";
+        continue;
+      }
+      if (ch === "$" && text[i + 1] === "{") {
+        stack.push({ kind: "interp", depth: 1 });
+        i += 2;
+        lastToken = "punct";
+        lastKeyword = "";
+        inModuleClause = false;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (isSpaceChar(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < n && text[i] !== "\n" && text[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+    const afterControlParen = lastClosedControl;
+    lastClosedControl = false;
+    const afterArrow = lastWasArrow;
+    lastWasArrow = false;
+    if (ch === "/" && isRegexAllowed(lastToken, lastKeyword)) {
+      const end = scanRegexLiteral(text, i);
+      if (end !== -1) {
+        i = end;
+        lastToken = "value";
+        lastKeyword = "";
+        continue;
+      }
+    }
+    if (ch === "'" || ch === '"') {
+      const lit = scanQuotedLiteral(text, i);
+      if (lit === undefined) {
+        i += 1;
+        lastToken = "punct";
+        lastKeyword = "";
+        continue;
+      }
+      i = lit.end;
+      lastToken = "value";
+      lastKeyword = "";
+      continue;
+    }
+    if (ch === "`") {
+      stack.push({ kind: "template", depth: 0 });
+      i += 1;
+      continue;
+    }
+    if (isIdStartChar(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && isIdPartChar(text[i] ?? "")) i += 1;
+      const word = text.slice(start, i);
+      /** @type {boolean} */
+      const afterDot = lastToken === "dot";
+      const inForHeader =
+        parenContext.length > 0 &&
+        parenContext[parenContext.length - 1] === "for";
+      if (word === "require" && !afterDot) {
+        let k = skipTrivia(text, i);
+        if (text[k] === "?" && text[k + 1] === ".") k = skipTrivia(text, k + 2);
+        if (text[k] === "(") {
+          const argStart = skipTrivia(text, k + 1);
+          const lit = scanSpecifierString(text, argStart);
+          if (lit !== undefined) {
+            const after = skipTrivia(text, lit.end);
+            if (text[after] === "," || text[after] === ")") {
+              specifiers.push(lit);
+              parenContext.push(null);
+              i = lit.end;
+              lastToken = "value";
+              lastKeyword = "";
+              inModuleClause = false;
+              continue;
+            }
+          }
+        }
+      } else if (word === "import" && lastToken !== "dot") {
+        const k = skipTrivia(text, i);
+        const next = text[k] ?? "";
+        if (next === "'" || next === '"') {
+          const lit = scanQuotedLiteral(text, k);
+          if (lit !== undefined) {
+            specifiers.push(lit);
+            i = lit.end;
+            lastToken = "value";
+            lastKeyword = "";
+            inModuleClause = false;
+            continue;
+          }
+        } else if (next === "(") {
+          const argStart = skipTrivia(text, k + 1);
+          const lit = scanSpecifierString(text, argStart);
+          if (lit !== undefined) {
+            const after = skipTrivia(text, lit.end);
+            if (text[after] === ")" || text[after] === ",") {
+              specifiers.push(lit);
+              parenContext.push(null);
+              i = lit.end;
+              lastToken = "value";
+              lastKeyword = "";
+              inModuleClause = false;
+              continue;
+            }
+          }
+        } else if (next === "{" || next === "*" || isIdStartChar(next)) {
+          inModuleClause = true;
+        } else {
+          inModuleClause = false;
+        }
+        lastToken = "keyword";
+        lastKeyword = word;
+        continue;
+      } else if (word === "export" && lastToken !== "dot") {
+        const k = skipTrivia(text, i);
+        let clause = false;
+        if (text[k] === "{" || text[k] === "*") {
+          clause = true;
+        } else if (isIdStartChar(text[k] ?? "")) {
+          if (text.slice(k, k + 4) === "type" && !isIdPartChar(text[k + 4] ?? "")) {
+            const k2 = skipTrivia(text, k + 4);
+            if (text[k2] === "{" || text[k2] === "*") clause = true;
+          }
+        }
+        inModuleClause = clause;
+        lastToken = "keyword";
+        lastKeyword = word;
+        continue;
+      } else if (word === "from" && lastToken !== "dot" && inModuleClause) {
+        const k = skipTrivia(text, i);
+        const next = text[k] ?? "";
+        if (next === "'" || next === '"') {
+          const lit = scanQuotedLiteral(text, k);
+          if (lit !== undefined) {
+            specifiers.push(lit);
+            i = lit.end;
+            lastToken = "value";
+            lastKeyword = "";
+            inModuleClause = false;
+            continue;
+          }
+        }
+        lastToken = "value";
+        lastKeyword = word;
+        continue;
+      }
+      if (word === "await" && lastToken === "value" && lastKeyword === "for") {
+        // `for await (...)`: keep the pending control-flow keyword so the
+        // condition `)` restores statement position after it.
+        continue;
+      }
+      // `of` is a regex-allowed keyword only inside a for...of header; in
+      // expressions (`of / require("fs") / 2`) it is an identifier operand.
+      /** @type {boolean} */
+      const regexKeyword =
+        (word !== "of" || inForHeader) &&
+        REGEX_ALLOWED_WORDS.has(word) &&
+        !afterDot;
+      lastToken = regexKeyword ? "keyword" : "value";
+      lastKeyword = afterDot ? "" : word;
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      i = scanNumberLiteral(text, i);
+      lastToken = "value";
+      lastKeyword = "";
+      continue;
+    }
+    if (top !== undefined && top.kind === "interp") {
+      if (ch === "{") {
+        top.depth += 1;
+      } else if (ch === "}") {
+        top.depth -= 1;
+        if (top.depth === 0) {
+          stack.pop();
+          i += 1;
+          continue;
+        }
+      }
+    }
+    if (ch === "?" && text[i + 1] === ".") {
+      i += 2;
+      lastToken = "dot";
+      lastKeyword = "";
+      continue;
+    }
+    if (text.startsWith("...", i)) {
+      i += 3;
+      lastToken = "punct";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
+      i += 2;
+      if (lastToken !== "value") lastToken = "punct";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === ".") {
+      i += 1;
+      lastToken = "dot";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "(") {
+      const control =
+        (lastToken === "keyword" || lastToken === "value") &&
+        CONTROL_FLOW_PAREN_WORDS.has(lastKeyword);
+      parenContext.push(control ? lastKeyword : null);
+      i += 1;
+      lastToken = "punct";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === ")") {
+      // `)` ending a control-flow condition (`if (x) /re/`) returns to
+      // statement position, where `/` starts a regex; a call/group `)`
+      // still ends an operand (`(a) / b` is division) (#776).
+      const closedKeyword = parenContext.pop();
+      const control = closedKeyword !== undefined && closedKeyword !== null;
+      lastClosedControl = control;
+      i += 1;
+      lastToken = control ? "punct" : "value";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "]") {
+      i += 1;
+      lastToken = "value";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "{") {
+      // Object-literal braces end an expression operand (following `/` is
+      // division); statement blocks end at statement position (following
+      // `/` starts a regex) (#776).
+      const objectBrace =
+        !afterControlParen &&
+        !afterArrow &&
+        (lastToken === "punct" ||
+          (lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(lastKeyword)));
+      braceContext.push(objectBrace);
+      i += 1;
+      lastToken = "punct";
+      lastKeyword = "";
+      continue;
+    }
+    if (ch === "}") {
+      const objectBrace = braceContext.pop() === true;
+      i += 1;
+      lastToken = objectBrace ? "value" : "punct";
+      lastKeyword = "";
+      continue;
+    }
+    if (ch === ";") {
+      i += 1;
+      lastToken = "none";
+      lastKeyword = "";
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "=" && text[i + 1] === ">") {
+      i += 2;
+      lastToken = "punct";
+      lastKeyword = "";
+      lastWasArrow = true;
+      if (inModuleClause) inModuleClause = false;
+      continue;
+    }
+    if (ch === "*" || ch === ",") {
+      i += 1;
+      lastToken = "punct";
+      lastKeyword = "";
+      continue;
+    }
+    i += 1;
+    lastToken = "punct";
+    lastKeyword = "";
+    if (inModuleClause) inModuleClause = false;
+  }
+  return specifiers;
+}
+
+/**
+ * Rewrite actual bare builtin module specifiers (`from "fs"`,
+ * `import("path")`, `require("os")`, ...) to their `node:` form in
+ * finished bundle text, keeping the header claim above true for the
+ * shipped artifact (#666). `--target=bun` is kept for the bundles
+ * themselves (CLI shebang, `import.meta.main`); the scanner skips
+ * comments and string/template data so literal bytes are never rewritten
+ * (#776), tracks control-flow `)` so regex literals after statements are
+ * skipped too, and a residual actual bare builtin fails closed instead of
+ * shipping a false claim.
+ * @param {string} text
+ * @returns {string}
+ */
+export function normalizeBuiltinSpecifierText(text) {
+  let rewritten = "";
+  let lastIndex = 0;
+  for (const specifier of collectSpecifierLiterals(text)) {
+    if (!BARE_BUILTIN_SPECIFIERS.has(specifier.content)) continue;
+    rewritten += text.slice(lastIndex, specifier.contentStart);
+    rewritten += "node:";
+    lastIndex = specifier.contentStart;
+  }
+  rewritten += text.slice(lastIndex);
+  for (const specifier of collectSpecifierLiterals(rewritten)) {
+    if (BARE_BUILTIN_SPECIFIERS.has(specifier.content)) {
+      fail(
+        `still references bare builtin specifier "${specifier.content}" (node:-only claim)`,
+      );
+    }
+  }
+  return rewritten;
+}
+
+/**
+ * Normalize builtin specifiers in one finished bundle file and write it
+ * when changed; residual bare builtins fail the build.
  * @param {string} file bundle path inside dist/
  */
 function normalizeBuiltinSpecifiers(file) {
-  const pattern = /(?:from|import|require)\s*\(?\s*(["'])([A-Za-z0-9_/.-]+)\1/g;
   const text = readFileSync(file, "utf8");
-  let rewritten = "";
-  let lastIndex = 0;
-  for (const match of text.matchAll(pattern)) {
-    const specifier = match[2] ?? "";
-    if (!BARE_BUILTIN_SPECIFIERS.has(specifier)) continue;
-    const quote = match[1] ?? '"';
-    rewritten += text.slice(lastIndex, match.index);
-    rewritten += match[0].replace(quote, `${quote}node:`);
-    lastIndex = match.index + match[0].length;
+  let rewritten;
+  try {
+    rewritten = normalizeBuiltinSpecifierText(text);
+  } catch (error) {
+    if (error instanceof BuildFailure) fail(`bundle ${file} ${error.message}`);
+    throw error;
   }
-  rewritten += text.slice(lastIndex);
   if (rewritten !== text) writeFileSync(file, rewritten);
-  for (const match of rewritten.matchAll(pattern)) {
-    const specifier = match[2] ?? "";
-    if (BARE_BUILTIN_SPECIFIERS.has(specifier)) {
-      fail(`bundle ${file} still references bare builtin specifier "${specifier}" (node:-only claim)`);
-    }
-  }
 }
 
 function main() {
@@ -168,12 +771,38 @@ function main() {
   console.error("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");
 }
 
-try {
-  main();
-} catch (error) {
-  if (!(error instanceof BuildFailure)) throw error;
-  // Setting exitCode instead of calling process.exit lets queued stderr
-  // writes (child diagnostics + this failure line) flush before exit.
-  console.error(`build: ${error.message}`);
-  process.exitCode = 1;
+/**
+ * Compare canonical real paths so invoking build.mjs through a symlink still
+ * triggers the direct-run build, while ordinary imports stay side-effect-free.
+ * @param {string | undefined} entryPath
+ * @param {string} moduleUrl
+ * @returns {boolean}
+ */
+export function isDirectRunPath(entryPath, moduleUrl) {
+  if (entryPath === undefined) return false;
+  /**
+   * @param {string} filePath
+   * @returns {string}
+   */
+  const canonical = (filePath) => {
+    try {
+      return realpathSync(filePath);
+    } catch {
+      return resolve(filePath);
+    }
+  };
+  return canonical(entryPath) === canonical(fileURLToPath(moduleUrl));
+}
+
+const isDirectScriptRun = isDirectRunPath(process.argv[1], import.meta.url);
+if (isDirectScriptRun) {
+  try {
+    main();
+  } catch (error) {
+    if (!(error instanceof BuildFailure)) throw error;
+    // Setting exitCode instead of calling process.exit lets queued stderr
+    // writes (child diagnostics + this failure line) flush before exit.
+    console.error(`build: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

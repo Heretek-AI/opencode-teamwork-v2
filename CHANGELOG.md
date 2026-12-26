@@ -2,6 +2,26 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [Unreleased]
+
+- **Audit remediation cycle 2026-12-25 (#671 → #800)**: all 108 Wave-2
+  verified findings fixed in strict severity waves (P1 1, P2 28, P3 79;
+  P0 vacuous): `agy` 1.6.4 pin/offset re-audit and GT §2/§4.1/§8/§11
+  schema/wake/env-gate sync; swarm_add/board_post/board_wait/view_write
+  preflights + binding/standing-role vetoes across non-runDir and workflow
+  paths; nested workflow budget propagation, nested BudgetExceeded,
+  finish-gate schema strictness/Unicode/finiteness, cancel wake and
+  monitor done race; core git filter-command neutralization,
+  assume-unchanged/chmod/sparse dirty survey, qualified branch refs,
+  forged worktree containment, legacy-store/UTF-8/persisted-byte-cap
+  integrity; CLI coordinator-kill/wake/usage-exit/atomic-add/board-health
+  gates; trace-harness redaction/timeout/model-lock/symlink/quiescence/
+  count fixes; lint focused/skip/noop-catch guards, build scanner and
+  packaging-gate hardening; agent prompt/README/frontmatter sync plus
+  release labels/CODEOWNERS. See
+  [\`docs/NOTES.md\`](https://github.com/Heretek-AI/opencode-teamwork-v2/blob/main/docs/NOTES.md)
+  cycle/seam entries and Phase-5 sabotage proofs.
+
 ## [1.1.0] - 2026-12-24 — Tier 3 completion + 2026-12-23 audit remediation
 
 - **Audit remediation cycle 2026-12-23 (#652 → #668)**: all 49 Wave-2 verified
