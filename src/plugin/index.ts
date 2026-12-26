@@ -1286,7 +1286,7 @@ async function monitorQuotaScan(
   headSeq: number,
   scanBudgetMs: number,
 ): Promise<void> {
-  if (callAborted(callCtx)) return;
+  if (monitorCallAborted(callCtx)) return;
   const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
   if (getTimeoutMs <= 0) return;
   const getFn = hostFn(ctx, "session", "get", getTimeoutMs);
@@ -1328,7 +1328,7 @@ async function monitorQuotaScan(
       }
     }),
   );
-  if (callAborted(callCtx)) return;
+  if (monitorCallAborted(callCtx)) return;
   // #739: the awaited scan reads may have raced a coordinator [done] landing
   // at the board head. Stop before any notice post or member error-state
   // update (surface collected get failures), so the monitor never pushes the
@@ -1344,7 +1344,7 @@ async function monitorQuotaScan(
     return;
   }
   for (const result of scanResults) {
-    if (callAborted(callCtx)) return;
+    if (monitorCallAborted(callCtx)) return;
     if (result.failure !== null) {
       failures.push(result.failure);
       continue;
@@ -2828,6 +2828,7 @@ interface WorkflowRecord {
   ephemeralMembers: string[];
   sessions: Set<string>;
   createdSessions: Set<string>;
+  removedSessions: Set<string>; // #881 confirmed removed; kept in createdSessions for chain budgets (#553).
   /** Cancellation wakeups for active workflow sleeps (#555). */
   cancelWaiters: Set<() => void>;
   /** Durable cleanup state (#559): initialized once from created/member lists, cleared item-by-item only on success. */
@@ -2946,8 +2947,8 @@ function provenanceProtectedSessionIDs(extra: readonly string[] = []): Set<strin
   const protectedIDs = new Set<string>(boundMemberSessionIDs);
   for (const id of workflowSessionDepths.keys()) protectedIDs.add(id);
   for (const record of workflowRecords.values()) {
-    for (const id of record.sessions) protectedIDs.add(id);
-    for (const id of record.createdSessions) protectedIDs.add(id);
+    for (const id of record.sessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
+    for (const id of record.createdSessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
     for (const id of record.inFlight) protectedIDs.add(id);
     for (const id of record.pendingSessionRemovals) protectedIDs.add(id);
   }
@@ -2989,9 +2990,9 @@ async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
     );
     return;
   }
-  let runs: ReturnType<typeof listRunsDetailed>["runs"];
+  let listing: ReturnType<typeof listRunsDetailed>;
   try {
-    runs = listRunsDetailed(projectDir).runs;
+    listing = listRunsDetailed(projectDir);
   } catch (error) {
     loudSignal(
       hostCtx,
@@ -3001,7 +3002,7 @@ async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
     return;
   }
   const removeFn = hostFn(hostCtx, "session", "remove");
-  for (const run of runs) {
+  for (const run of pendingRemovalTargets(listing)) {
     let pending: string[];
     try {
       pending = listPendingSessionRemovals(run.runDir);
@@ -3009,10 +3010,11 @@ async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
       loudSignal(
         hostCtx,
         "warn",
-        `[teamwork] WARN: pending session removal retry for run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
+        `[teamwork] WARN: pending session removal retry for ${run.corrupt !== undefined ? "corrupt " : ""}run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
       );
       continue;
     }
+    if (run.corrupt !== undefined && pending.length > 0) warnCorruptRunPendingRetry(hostCtx, run.runId, run.corrupt.code, run.corrupt.error, pending.length);
     for (const sessionID of pending) {
       if (removeFn === undefined) {
         loudSignal(
@@ -4040,7 +4042,7 @@ async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord)
   const sessions = new Set<string>();
   for (const candidate of [record, ...descendants]) {
     for (const sessionID of candidate.inFlight) sessions.add(sessionID);
-    for (const sessionID of candidate.createdSessions) sessions.add(sessionID);
+    for (const sessionID of candidate.createdSessions) if (!candidate.removedSessions.has(sessionID)) sessions.add(sessionID);
   }
   // Interrupt-only (no follow-up wait): the in-flight agent's own wait
   // settles from the interrupt on the host, and the run's finally-cleanup
@@ -4066,7 +4068,7 @@ function workflowHasPendingCleanup(record: WorkflowRecord): boolean {
   if (record.pendingSwarmReaps.size > 0) return true;
   if (!record.cleanupInitialized) {
     return (
-      record.createdSessions.size > 0 ||
+      [...record.createdSessions].some((id) => !record.removedSessions.has(id)) ||
       record.ephemeralMembers.length > 0 ||
       record.swarmMembers.length > 0
     );
@@ -4166,7 +4168,7 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
 async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   if (!record.cleanupInitialized) {
     record.cleanupInitialized = true;
-    for (const sessionID of record.createdSessions) record.pendingSessionRemovals.add(sessionID);
+    for (const sessionID of record.createdSessions) if (!record.removedSessions.has(sessionID)) record.pendingSessionRemovals.add(sessionID);
     for (const memberName of record.ephemeralMembers) record.pendingEphemeralReaps.add(memberName);
     for (const member of record.swarmMembers) {
       record.pendingSwarmReaps.set(`${member.runDir}\u0000${member.name}`, {
@@ -4192,9 +4194,10 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
       reportWorkflowFailure(rt.hostCtx, record, "cleanup remove failed: host session.remove unavailable");
     } else {
       for (const sessionID of [...record.pendingSessionRemovals]) {
+        if (record.removedSessions.has(sessionID)) { record.pendingSessionRemovals.delete(sessionID); continue; }
         try {
           await removeFn({ sessionID });
-          record.pendingSessionRemovals.delete(sessionID);
+          markWorkflowSessionRemoved(record, sessionID);
           setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, false);
         } catch (error) {
           reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
@@ -5264,17 +5267,19 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // use explicit policy-denial shapes (#600: generic OS/IO "permission
     // denied" text is NOT a denial); anything else is a generic failure.
     // Denied calls throw ToolDeniedError (denied:true).
-    const classifyToolFailure = (failureText: string): WorkflowError => {
+    const classifyToolFailure = (failureText: string, via?: string): WorkflowError => {
       const detail = boundedEcho(failureText);
+      const suffix = via === undefined ? "" : ` ${via}`;
       if (isPolicyDenialText(failureText)) {
-        return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied: ${detail}`);
+        return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied${suffix}: ${detail}`);
       }
       // #553: a nested workflow budget breach surfaced through tool ERROR
-      // content stays typed BudgetExceeded for the enclosing workflow.
+      // content (or a host tool.call rejection carrying that text, #880)
+      // stays typed BudgetExceeded for the enclosing workflow.
       if (/workflow budget exceeded/i.test(failureText)) {
-        return new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+        return new BudgetExceeded(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
       }
-      return new WorkflowError(`call_tool ${boundedEcho(name)} failed: ${detail}`);
+      return new WorkflowError(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
     };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
@@ -5313,14 +5318,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         }
         // #398 no re-execution + #346/#600 typed denial on explicit
         // policy-denial failure shapes only (EACCES stays WorkflowError).
-        const failureText = errorMessage(hostError);
-        throw isPolicyDenialText(failureText)
-          ? new ToolDeniedError(
-              `call_tool ${boundedEcho(name)} denied via host tool.call (not re-executed): ${detailText(hostError)}`,
-            )
-          : new WorkflowError(
-              `call_tool ${boundedEcho(name)} failed via host tool.call (not re-executed): ${detailText(hostError)}`,
-            );
+        // #880: classify host rejections through the same text classifier so
+        // a thrown "workflow budget exceeded" error stays typed BudgetExceeded.
+        throw classifyToolFailure(errorMessage(hostError), "via host tool.call (not re-executed)");
       }
       const hostText = toolResultText(raw);
       if (hostText.startsWith("ERROR:")) {
@@ -8415,9 +8415,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             { now: new Date().toISOString() },
           );
           lastReport = report;
-          // #565: host abort wins before any slice side effect (quota scan,
+          // #565/#879: host abort, owning workflow cancellation or expired
+          // with_budget scope wins before any slice side effect (quota scan,
           // alert post, dormancy state) — return aborted with the report.
-          if (callAborted(callCtx)) {
+          if (monitorCallAborted(callCtx)) {
             return jsonResult({ outcome: "aborted", report });
           }
           const hasLiveNonMonitor = members.some(
@@ -8442,10 +8443,11 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           if (scanBudgetMs > 0) {
             await monitorQuotaScan(ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs);
           }
-          // #565: abort may have flipped while the quota scan awaited host
-          // calls — return aborted before timeout/alert/dormant handling so
-          // no alert is posted and the board is not mutated.
-          if (callAborted(callCtx)) {
+          // #565/#879: abort or workflow cancellation may have flipped while
+          // the quota scan awaited host calls — return aborted before
+          // timeout/alert/dormant handling so no alert is posted and the
+          // board is not mutated.
+          if (monitorCallAborted(callCtx)) {
             return jsonResult({ outcome: "aborted", report });
           }
           // The quota scan awaits host calls: re-check the call deadline
@@ -8607,7 +8609,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           let aborted = false;
           while (Date.now() < sliceDeadline) {
             await sleepMs(Math.min(BOARD_WAIT_POLL_MS, sliceDeadline - Date.now()));
-            if (callAborted(callCtx)) {
+            if (monitorCallAborted(callCtx)) {
               aborted = true;
               break;
             }
@@ -8785,6 +8787,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           ephemeralMembers: [],
           sessions: new Set(),
           createdSessions: new Set(),
+          removedSessions: new Set(),
           cancelWaiters: new Set(),
           cleanupInitialized: false,
           pendingSessionRemovals: new Set(),
@@ -9112,6 +9115,52 @@ function checkedWorkflowToolText(name: string, bareName: string, toolText: strin
   const nestedMessage = safeGet(nestedError, "message");
   const detail = typeof nestedMessage === "string" ? nestedMessage : toolText;
   throw new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${boundedEcho(detail)}`);
+}
+
+/** #879: host abort OR owning workflow cancelled OR active with_budget scope expired (mirrors board_wait #737). */
+function monitorCallAborted(callCtx: unknown): boolean {
+  if (callAborted(callCtx)) return true;
+  const activeWorkflow = currentWorkflowRecord();
+  return activeWorkflow?.cancelled === true || budgetScopeCancelled();
+}
+
+/** #881: a confirmed session.remove is global truth — every record tracking the ID clears pending/inFlight/provenance without losing createdSessions budget counts (#553). */
+function markWorkflowSessionRemoved(record: WorkflowRecord, sessionID: string): void {
+  unregisterBoundSessionID(sessionID);
+  const owners = new Set<WorkflowRecord>([record]);
+  for (const candidate of workflowRecords.values()) {
+    if (
+      candidate.createdSessions.has(sessionID) ||
+      candidate.pendingSessionRemovals.has(sessionID) ||
+      candidate.sessions.has(sessionID) ||
+      candidate.inFlight.has(sessionID)
+    ) {
+      owners.add(candidate);
+    }
+  }
+  for (const owner of owners) {
+    owner.pendingSessionRemovals.delete(sessionID);
+    owner.inFlight.delete(sessionID);
+    owner.removedSessions.add(sessionID);
+  }
+}
+
+/** #882: retry targets include corrupt runs (their runDir can still hold a readable pending-session-removals.json). */
+function pendingRemovalTargets(
+  listing: ReturnType<typeof listRunsDetailed>,
+): Array<{ runId: string; runDir: string; corrupt?: { code: string; error: string } }> {
+  return [
+    ...listing.corrupt.map((entry) => ({ runId: entry.runId, runDir: entry.runDir, corrupt: { code: entry.code, error: entry.error } })),
+    ...listing.runs.map((run) => ({ runId: run.runId, runDir: run.runDir })),
+  ];
+}
+
+function warnCorruptRunPendingRetry(hostCtx: unknown, runId: string, code: string, error: string, pendingCount: number): void {
+  loudSignal(
+    hostCtx,
+    "warn",
+    `[teamwork] WARN: pending session removal retry found corrupt run ${boundedEcho(runId)} (${code}: ${boundedEcho(error)}); retrying ${pendingCount} queued removal(s) from its run dir`,
+  );
 }
 
 interface VerifierShellRedirect {
