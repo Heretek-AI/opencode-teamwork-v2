@@ -110,11 +110,8 @@ with tempfile.TemporaryDirectory() as td:
       entries: Array<{ path: string }>;
       raw_log: string;
     };
-    expect(data.results[0].status).toBe(200);
-    expect(data.results[1].status).toBe(200);
-    expect(data.results[2].status).toBe(200);
-    expect(data.results[3].status).toBe(404);
-    expect(data.results[3].body).not.toContain("NOTFOUND_SECRET");
+    expect(data.results.map((r) => r.status)).toEqual([200, 200, 200, 404]);
+    expect(data.results[3]?.body).not.toContain("NOTFOUND_SECRET");
     expect(data.raw_log).not.toContain("BETA_LIST_SECRET");
     expect(data.raw_log).not.toContain("OPENAI_LIST_SECRET");
     expect(data.raw_log).not.toContain("NOTFOUND_SECRET");
@@ -167,11 +164,8 @@ with tempfile.TemporaryDirectory() as td:
       entries: Array<{ path: string }>;
       raw_log: string;
     };
-    expect(data.results[0].status).toBe(200);
-    expect(data.results[1].status).toBe(200);
-    expect(data.results[2].status).toBe(200);
-    expect(data.results[3].status).toBe(404);
-    expect(data.results[3].body).not.toContain("POST_MISS_SECRET");
+    expect(data.results.map((r) => r.status)).toEqual([200, 200, 200, 404]);
+    expect(data.results[3]?.body).not.toContain("POST_MISS_SECRET");
     expect(data.raw_log).not.toContain("POST_GEN_SECRET");
     expect(data.raw_log).not.toContain("POST_CNT_SECRET");
     expect(data.raw_log).not.toContain("POST_OAI_SECRET");
