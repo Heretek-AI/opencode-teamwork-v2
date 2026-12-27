@@ -33,8 +33,10 @@
  *   listRuns(projectDir, { xdgDataHome? })                  -> RunHandle[] (no message count:
  *                                                              adapter enriches via readBoard length)
  *   resolveRunDir(projectDir, runId, { xdgDataHome? })      -> runDir; readBoard(runDir, sinceSeq, opts)
- * `CliIO.env.XDG_DATA_HOME` (when set) becomes the store's `xdgDataHome` option; otherwise
- * the core falls back to `process.env`. Return normalization tolerates shape variants, and
+ * `CliIO.env.XDG_DATA_HOME` (when non-blank) becomes the store's `xdgDataHome` option;
+ * when omitted or blank/whitespace, it falls back to `~/.local/share` (matching `doctor`'s
+ * `probeStoreWritable`, never leaking ambient `process.env.XDG_DATA_HOME` across an
+ * injected `CliIO.env`). Return normalization tolerates shape variants, and
  * `--since`/`--member` filtering is applied CLI-side too: `--member` filters
  * via core `messagesFor` over the normalized readBoard results (the §4.1 wake
  * rule itself lives only in core — `wakesCliMember` delegates to
@@ -967,7 +969,10 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   type StoreOptions = { xdgDataHome?: string };
   const storeOpts = (env: EnvMap): StoreOptions => {
     const xdg = env["XDG_DATA_HOME"];
-    return typeof xdg === "string" && xdg.length > 0 ? { xdgDataHome: xdg } : {};
+    const fallbackXdg = join(homedir(), ".local", "share");
+    return {
+      xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg,
+    };
   };
   const createRunT = mod["createRun"] as (
     projectDir: string,
