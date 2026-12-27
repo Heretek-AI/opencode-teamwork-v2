@@ -6464,15 +6464,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
         assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
-        // #588: absent channel defaults to the author member's first/home
-        // channel (member.channels[0]); coordinator/system or members with
-        // no channels land in "main". Explicit channel wins unchanged.
+        // #588: absent channel defaults to author channels[0]; explicit wins.
         const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
-        // Tier 3C first-touch binding (§Q3 fallback): registered authors
-        // bind/verify against this execute session BEFORE the append —
-        // a different live session or a killed member is a hard ERROR
-        // here and nothing is appended. Unregistered authors (incl. the
-        // reserved coordinator name) keep legacy behavior.
+        // #937: refuse role="narrator" before first-touch binding or append.
+        if (authorEntry.member?.role.trim().toLowerCase() === "narrator") {
+          throw new InputError("board_post denied: narrator is files-only and must never post to the board");
+        }
+        // Tier 3C first-touch binding (§Q3): bind/verify before append; different session or killed errors.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
@@ -6647,9 +6645,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // object-shaped agents ({name:"narrator"}), fan-out shards
         // (narrator-1), and slashed/lookalike forms (team/narrator) all
         // count, via the deny-direction candidate/token extraction the
-        // hooks use. The earlier string-only check let object and slashed
-        // narrator identities park and first-touch-bind. Waiting AS a
-        // narrator member is denied for any caller on the same terms.
+        // hooks use. Waiting AS a narrator member is denied on the same terms.
         const targetKey = member.trim().replace(/^@+/, "").toLowerCase();
         if (
           eventIsNarrator(callCtx) ||
@@ -6659,6 +6655,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
         const runDir = runDirFor(ctx, runId);
+        // #937: refuse role="narrator" members before first-touch binding or parking.
+        if (registryMemberEntry(runDir, member).member?.role.trim().toLowerCase() === "narrator") {
+          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+        }
         // #381: reserved pseudo-members are refused as members forever
         // (core RESERVED_MEMBER_NAMES), so no session may wait AS them:
         // "all" is never waitable (it is the broadcast doorbell, not a
