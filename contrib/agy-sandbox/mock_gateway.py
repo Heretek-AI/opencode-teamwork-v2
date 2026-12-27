@@ -35,6 +35,8 @@ MODEL_PATH = re.compile(
 )
 REDACTED_HEADERS = {
     "authorization",
+    "proxy-authorization",
+    "x-api-key",
     "x-goog-api-key",
     "api-key",
     "cookie",
@@ -46,12 +48,24 @@ REDACTED_QUERY_PARAMS = {
     "api-key",
     "apikey",
     "access_token",
+    "auth_token",
     "token",
     "auth",
+    "password",
+    "refresh_token",
+    "id_token",
+    "sig",
     "secret",
     "x-goog-api-key",
     "client_secret",
 }
+
+
+def is_redacted_query_param(name: str) -> bool:
+    normalized = name.lower()
+    while normalized.endswith("[]"):
+        normalized = normalized[:-2]
+    return normalized in REDACTED_QUERY_PARAMS
 
 
 def redact_path_query(path: str) -> str:
@@ -60,7 +74,7 @@ def redact_path_query(path: str) -> str:
         return path
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     redacted = [
-        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v) for k, v in pairs
+        (k, "[REDACTED]" if is_redacted_query_param(k) else v) for k, v in pairs
     ]
     query = urllib.parse.urlencode(redacted, safe="[]")
     return urllib.parse.urlunsplit(
@@ -82,6 +96,20 @@ def estimate_tokens(value: Any) -> int:
     return max(1, len(json.dumps(value, ensure_ascii=False)) // 4)
 
 
+def validate_response_entry(entry: Any, where: str) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where} must be an object")
+    if "parts" in entry:
+        parts = entry["parts"]
+        if not isinstance(parts, list):
+            raise ValueError(f"{where}.parts must be a list")
+        for index, part in enumerate(parts):
+            if not isinstance(part, dict):
+                raise ValueError(f"{where}.parts[{index}] must be an object")
+    if "functionCall" in entry and not isinstance(entry["functionCall"], dict):
+        raise ValueError(f"{where}.functionCall must be an object")
+
+
 def load_scenario(path: str) -> dict[str, Any]:
     with open(path, encoding="utf-8") as handle:
         scenario = json.load(handle)
@@ -90,13 +118,24 @@ def load_scenario(path: str) -> dict[str, Any]:
     responses = scenario.get("responses", [])
     if not isinstance(responses, list):
         raise ValueError("scenario.responses must be a list")
+    for index, entry in enumerate(responses):
+        validate_response_entry(entry, f"scenario.responses[{index}]")
     models = scenario.get("models", [])
     if not isinstance(models, list):
         raise ValueError("scenario.models must be a list")
+    for index, model in enumerate(models):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"scenario.models[{index}] must be a non-empty string")
+    if "fallback" in scenario:
+        fallback = scenario["fallback"]
+        if not isinstance(fallback, str):
+            validate_response_entry(fallback, "scenario.fallback")
     return scenario
 
 
 def normalize_parts(entry: dict[str, Any], fallback_text: str) -> list[dict[str, Any]]:
+    if "parts" in entry and not isinstance(entry["parts"], list):
+        raise ValueError("scenario response parts must be a list")
     if isinstance(entry.get("parts"), list):
         parts: list[dict[str, Any]] = []
         for part in entry["parts"]:
@@ -218,7 +257,11 @@ class MockHandler(BaseHTTPRequestHandler):
         route_path = urllib.parse.urlsplit(self.path).path
         safe_path = redact_path_query(self.path)
         if route_path == "/healthz":
-            body = {"ok": True, "inference_requests": self.state.inference_index}
+            body = {
+                "ok": True,
+                "backend": "mock",
+                "inference_requests": self.state.inference_index,
+            }
             self.send_json(body)
             return
         if route_path == "/v1beta/models" or route_path.startswith("/v1beta/models/"):
@@ -300,10 +343,16 @@ class MockHandler(BaseHTTPRequestHandler):
                 )
                 self.send_json({"totalTokens": estimate_tokens(body)})
                 return
-            self.handle_genai_inference(model, method, body)
+            try:
+                self.handle_genai_inference(model, method, body)
+            except ValueError as error:
+                self.handle_scenario_error("genai", model, body, error)
             return
-        if route_path.startswith("/v1/chat/completions"):
-            self.handle_openai_inference(body)
+        if route_path == "/v1/chat/completions":
+            try:
+                self.handle_openai_inference(body)
+            except ValueError as error:
+                self.handle_scenario_error("openai", None, body, error)
             return
         self.append_log(
             {
@@ -318,6 +367,33 @@ class MockHandler(BaseHTTPRequestHandler):
         self.send_json(
             {"error": {"code": 404, "message": f"not found: {safe_path}"}}, 404
         )
+
+    def handle_scenario_error(
+        self, protocol: str, model: str | None, body: Any, error: ValueError
+    ) -> None:
+        message = f"invalid scenario response: {error}"
+        sys.stderr.write(f"scenario error: {message}\n")
+        sys.stderr.flush()
+        self.append_log(
+            {
+                "ts": time.time(),
+                "kind": "error",
+                "protocol": protocol,
+                "method": "POST",
+                "path": redact_path_query(self.path),
+                "model": model,
+                "headers": self.redacted_headers(),
+                "body": body,
+                "error": str(error),
+            }
+        )
+        try:
+            self.send_json(
+                {"error": {"code": 500, "message": message}},
+                500,
+            )
+        except OSError:
+            self.close_connection = True
 
     def handle_genai_inference(self, model: str, method: str, body: Any) -> None:
         index, entry = self.state.next_response()
