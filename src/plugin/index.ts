@@ -8429,6 +8429,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
         const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
+        const nonMonitorHeadSeq = (
+          board: readonly BoardMessage[],
+          members: readonly MemberRecord[],
+        ): number => {
+          const memberByNormName = new Map<string, MemberRecord>();
+          for (const member of members) {
+            memberByNormName.set(member.name.trim().replace(/^@+/, "").toLowerCase(), member);
+          }
+          const isMonitorIdentity = (name: string): boolean =>
+            name === "monitor" || /^monitor-\d+$/.test(name);
+          const isMonitorRecord = (member: Pick<MemberRecord, "name" | "role">): boolean =>
+            member.role.trim().toLowerCase() === "monitor" ||
+            isMonitorIdentity(member.name.trim().toLowerCase());
+          let maxSeq = 0;
+          for (const message of board) {
+            const author = message.from.trim().replace(/^@+/, "").toLowerCase();
+            if (isMonitorIdentity(author)) continue;
+            const member = memberByNormName.get(author);
+            if (member !== undefined && isMonitorRecord(member)) continue;
+            if (message.seq > maxSeq) maxSeq = message.seq;
+          }
+          return maxSeq;
+        };
         const callDeadline = Date.now() + timeoutMs;
         let lastReport: StallReport | null = null;
         for (;;) {
@@ -8460,7 +8483,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
-          if (doneSeq !== null && headSeq === doneSeq) {
+          // #916: match detectStall's non-monitor head (#868) so monitor posts
+          // never keep dormant(done) from firing after coordinator [done].
+          if (doneSeq !== null && nonMonitorHeadSeq(board, members) === doneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
@@ -8508,7 +8533,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
           const freshDoneSeq = monitorDoneSeq(freshBoard);
-          if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+          if (freshDoneSeq !== null && nonMonitorHeadSeq(freshBoard, freshMembers) === freshDoneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
