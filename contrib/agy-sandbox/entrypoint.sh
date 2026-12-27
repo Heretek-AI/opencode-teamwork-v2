@@ -47,20 +47,69 @@ trap 'if [ -n "${BACKEND_PID:-}" ]; then kill "$BACKEND_PID" 2>/dev/null || true
 
 wait_health() {
   local port="$1"
+  local backend="$2"
+  local pid="$3"
   local attempt=0
+  local rc=0
   while [ "$attempt" -lt 80 ]; do
-    if python3 - "$port" <<'PYEOF'
+    rc=0
+    python3 - "$port" "$backend" "$pid" <<'PYEOF' || rc=$?
+import json
+import os
 import sys
 import urllib.request
 
+port, expected_backend, pid_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+pid = int(pid_arg)
+
+
+def process_alive(pid_value):
+    try:
+        os.kill(pid_value, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        with open(
+            f"/proc/{pid_value}/stat", encoding="utf-8", errors="replace"
+        ) as handle:
+            state = handle.read().rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+if not process_alive(pid):
+    sys.exit(2)
 try:
-    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/healthz", timeout=0.5) as response:
-        sys.exit(0 if response.status == 200 else 1)
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/healthz", timeout=0.5
+    ) as response:
+        if response.status != 200:
+            sys.exit(1)
+        raw = response.read()
 except Exception:
     sys.exit(1)
+try:
+    payload = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(3)
+if not isinstance(payload, dict) or payload.get("ok") is not True:
+    sys.exit(3)
+if payload.get("backend") != expected_backend:
+    sys.exit(3)
+sys.exit(0)
 PYEOF
-    then
+    if [ "$rc" -eq 0 ]; then
       return 0
+    fi
+    if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+      return 1
     fi
     attempt=$((attempt + 1))
     sleep 0.1
@@ -104,7 +153,7 @@ else
   exit 64
 fi
 
-if ! wait_health "$PORT"; then
+if ! wait_health "$PORT" "$BACKEND" "$BACKEND_PID"; then
   echo "ERROR: model backend did not become healthy on 127.0.0.1:${PORT}; see $WORKSPACE/.agy-sandbox/*.log" >&2
   exit 1
 fi

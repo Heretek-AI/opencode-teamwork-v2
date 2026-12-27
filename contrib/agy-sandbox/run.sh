@@ -212,7 +212,7 @@ rc=$?
 set -e
 
 if [ "$INTERACTIVE" -eq 1 ]; then
-  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
+  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --workspace "$WORKSPACE" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
     echo "WARN: interactive dump failed; raw data remains under $RUN_DIR" >&2
   fi
 fi

@@ -28,6 +28,8 @@ from typing import Any
 MODEL_PATH = re.compile(r"^(?P<prefix>/v1beta/models/)(?P<model>[^:]+)(?P<rest>:.+)$")
 REDACTED_HEADERS = {
     "authorization",
+    "proxy-authorization",
+    "x-api-key",
     "x-goog-api-key",
     "api-key",
     "cookie",
@@ -39,12 +41,24 @@ REDACTED_QUERY_PARAMS = {
     "api-key",
     "apikey",
     "access_token",
+    "auth_token",
     "token",
     "auth",
+    "password",
+    "refresh_token",
+    "id_token",
+    "sig",
     "secret",
     "x-goog-api-key",
     "client_secret",
 }
+
+
+def is_redacted_query_param(name: str) -> bool:
+    normalized = name.lower()
+    while normalized.endswith("[]"):
+        normalized = normalized[:-2]
+    return normalized in REDACTED_QUERY_PARAMS
 
 
 def redact_path_query(path: str) -> str:
@@ -53,7 +67,7 @@ def redact_path_query(path: str) -> str:
         return path
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     redacted = [
-        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v) for k, v in pairs
+        (k, "[REDACTED]" if is_redacted_query_param(k) else v) for k, v in pairs
     ]
     query = urllib.parse.urlencode(redacted, safe="[]")
     return urllib.parse.urlunsplit(
@@ -171,7 +185,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/healthz":
-            self.send_json({"ok": True, "proxy_requests": self.state.seq})
+            self.send_json(
+                {
+                    "ok": True,
+                    "backend": "magpie",
+                    "proxy_requests": self.state.seq,
+                }
+            )
             return
         self.forward("GET", b"")
 
