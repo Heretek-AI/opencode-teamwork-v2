@@ -3688,22 +3688,21 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
     const line = lines[index] ?? "";
     if (isBlankBoardLine(line)) continue;
     const isUnterminatedFinalLine = !terminated && index === lines.length - 1;
+    let raw: unknown;
     try {
-      const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
-      const message = parseBoardMessage(record, index, boardPath, previousSeq);
-      previousSeq = message.seq;
-      messages.push(message);
+      raw = parseBoardLine(line, index, boardPath);
     } catch (error) {
       if (
-        isUnterminatedFinalLine &&
-        messages.length > 0 &&
-        error instanceof RunError &&
-        error.code === "invalid_board_message"
-      ) {
-        continue;
-      }
+        isUnterminatedFinalLine && messages.length > 0 &&
+        error instanceof RunError && error.code === "invalid_board_message"
+      ) continue;
       throw error;
     }
+    // #909: valid-JSON schema/seq failures fail closed like readBoardTail.
+    const record = boardLineRecord(raw, index, boardPath);
+    const message = parseBoardMessage(record, index, boardPath, previousSeq);
+    previousSeq = message.seq;
+    messages.push(message);
   }
   return messages;
 }
@@ -4331,9 +4330,9 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       if (errorCode(error) !== "EEXIST") {
         fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
       }
-      // Dead-owner locks are reclaimed immediately (#224) so a crashed
-      // holder cannot burn the whole wait deadline; live owners still
-      // fail closed at the deadline below.
+      // Fail fast on symlink/non-regular lock (#936); reclaim dead-owner
+      // locks immediately (#224); live owners wait to deadline below.
+      if (!isBoardLockPresentRegular(lockPath)) continue;
       if (reclaimStaleLockByPath(lockPath)) continue;
       handleBoardLockContention(lockPath, lockDeadline);
     }
@@ -4719,21 +4718,22 @@ function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendS
     const line = nl === -1 ? content.slice(chunkStart) : content.slice(chunkStart, nl);
     const isUnterminatedFinalLine = nl === -1 && !endsWithNewline;
     if (!isBlankBoardLine(line)) {
+      let raw: unknown;
+      let skip = false;
       try {
-        const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
-        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
-        lastSeq = message.seq;
+        raw = parseBoardLine(line, lineIndex, boardPath);
       } catch (error) {
-        if (
-          isUnterminatedFinalLine &&
-          lastSeq > 0 &&
-          error instanceof RunError &&
-          error.code === "invalid_board_message"
-        ) {
+        if (isUnterminatedFinalLine && lastSeq > 0 && error instanceof RunError && error.code === "invalid_board_message") {
           reusable = false;
+          skip = true;
         } else {
           throw error;
         }
+      }
+      if (!skip) {
+        const record = boardLineRecord(raw, lineIndex, boardPath);
+        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
+        lastSeq = message.seq;
       }
     }
     if (nl === -1) break;
@@ -7459,7 +7459,7 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     // porcelain (skip-worktree/assume-unchanged entries especially).
     if (indexMode === "100644" || indexMode === "100755") {
       const worktreeExecutable = (stats.mode & 0o100) !== 0;
-      if (worktreeExecutable !== (indexMode === "100755")) return true;
+      if (!stats.isFile() || worktreeExecutable !== (indexMode === "100755")) return true;
     }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
   }
@@ -10832,4 +10832,22 @@ function reclaimReleasedLockByPath(lockPath: string): boolean {
 
 function reclaimReleasedOrMalformedLock(lockPath: string): boolean {
   return reclaimReleasedLockByPath(lockPath) || reclaimMalformedLockByPath(lockPath);
+}
+
+/**
+ * Inspect an existing board lock path without following symlinks (#936).
+ * Returns false on ENOENT (caller should retry openSync), true when the
+ * path is a regular file, and fails closed on symlinks or non-regular files.
+ */
+function isBoardLockPresentRegular(lockPath: string): boolean {
+  let stats;
+  try {
+    stats = lstatSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot inspect board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked board lock: ${lockPath}`);
+  if (!stats.isFile()) fail("invalid_input", `board lock is not a regular file: ${lockPath}`);
+  return true;
 }
