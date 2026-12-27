@@ -294,14 +294,14 @@ function parseVersionTriple(text: string): readonly [number, number, number] | n
 }
 
 function isVersionAtLeast(text: string, floor: readonly [number, number, number]): boolean {
-  const triple = parseVersionTriple(text);
-  if (triple === null) return false;
+  const parsed = parseVersionToken(text);
+  if (parsed === null) return false;
   for (let i = 0; i < 3; i += 1) {
-    const got = triple[i] ?? 0;
+    const got = parsed.triple[i] ?? 0;
     const want = floor[i] ?? 0;
     if (got !== want) return got > want;
   }
-  return true;
+  return !(parsed.suffix?.startsWith("-") ?? false);
 }
 
 /**
