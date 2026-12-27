@@ -1961,12 +1961,17 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       const sinceSeq = props(name)["sinceSeq"];
       expect(sinceSeq?.type).toBe("integer");
       expect(sinceSeq?.minimum).toBe(0);
-      const member = props(name)["member"];
-      expect(member?.type).toBe("string");
-      expect(member?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
-      expect(member?.minLength).toBe(1);
-      expect(member?.maxLength).toBe(24);
     }
+    const waitMember = props("board_wait")["member"];
+    expect(waitMember?.type).toBe("string");
+    expect(waitMember?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
+    expect(waitMember?.minLength).toBe(1);
+    expect(waitMember?.maxLength).toBe(24);
+    // #982: board_read treats blank/whitespace member as absent and its
+    // schema admits those runtime-valid forms.
+    const readMember = props("board_read")["member"];
+    expect(readMember?.type).toBe("string");
+    expect(readMember?.pattern).toBe("^(?:\\s*|[a-z0-9][a-z0-9_-]{0,23})$");
     expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
     expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
 

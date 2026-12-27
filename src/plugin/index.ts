@@ -233,11 +233,13 @@ export interface ToolCallContext {
  * loose recursive shape: schemas mirror core constraints where they are
  * char-expressible (runId/member/role patterns and caps, sinceSeq minimum,
  * view/plan required lists) and, for byte-capped fields, declare the core
- * UTF-8 byte cap as the schema character cap — schema `maxLength` counts
- * characters while runtime counts UTF-8 bytes, and characters ≤ bytes, so
- * the schema never rejects runtime-valid input (descriptions say so);
- * multibyte values may still be refused at execute. Core enforcement in
- * the execute bodies remains the invariant, the schema is advisory.
+ * persisted JSON string byte cap as the schema character cap — schema
+ * `maxLength` counts characters while runtime counts persisted JSON string
+ * bytes (JSON escaping expands quotes/backslashes 2x and lone surrogates up
+ * to 6x), and characters ≤ persisted bytes, so the schema never rejects
+ * runtime-valid input (descriptions say so); escaped/multibyte values may
+ * still be refused at execute. Core enforcement in the execute bodies
+ * remains the invariant, the schema is advisory.
  */
 export interface ToolInputSchema {
   type?: string | string[];
@@ -1716,7 +1718,10 @@ async function applyEffortVariant(
       `${tool} effort ${boundedEcho(effort)} is not a variant of model ${modelText} (available variants: ${available.length > 0 ? available.join(",") : "none"})`,
     );
   }
-  return { ...base, variant: effort };
+  // #979: the effort-resolved variant is appended after explicit model-ref
+  // validation (#839); re-validate the completed ref so the persisted JSON
+  // string byte cap fails before any host switchModel/create/registry write.
+  return validateModelRef({ ...base, variant: effort }, "model");
 }
 
 /**
@@ -1985,7 +1990,10 @@ function hookSessionIsBoundMember(
     const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
     if (found !== null) {
       registerBoundSessionID(setupState, found.sessionID, found.name);
-      return true;
+      // #975: the trusted coordinator record keeps spawn/run_create authority
+      // (matches registerBoundSessionID and assertSpawnAllowed's foreign.name
+      // exemption); only non-coordinator bindings deny hook spawns.
+      return found.name !== "coordinator";
     }
   } catch (error) {
     loudSignal(
@@ -2271,9 +2279,9 @@ function optionalChannelFilter(input: Record<string, unknown>): string | undefin
   return name;
 }
 
-/** Comparison key for channel names (same normalization as core's compare helpers). */
+/** Comparison key for channel names (same normalization as core's normalizeChannelForCompare). */
 function normalizeChannelKey(raw: string): string {
-  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+  return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
 /**
@@ -3349,7 +3357,7 @@ const JSON_SCHEMA_TYPE_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /** #425/#615/#700/#841: unsupported assertion keywords fail loudly at every walked subschema node. */
-const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties"];
+const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "$dynamicRef", "$recursiveRef", "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties"];
 
 /**
  * #700: static keyword-shape validation independent of the reply value.
@@ -3422,7 +3430,7 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
         failAt(at, "pattern must be a string");
       } else {
         try {
-          new RegExp(pattern);
+          new RegExp(pattern, "u");
         } catch {
           failAt(at, `invalid pattern ${boundedEcho(pattern)}`);
         }
@@ -3520,7 +3528,7 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
       } else {
         for (const [pattern, sub] of Object.entries(patternProperties)) {
           try {
-            new RegExp(pattern);
+            new RegExp(pattern, "u");
           } catch {
             failAt(at, `invalid patternProperties pattern ${boundedEcho(pattern)}`);
           }
@@ -3546,8 +3554,8 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
  * multipleOf, min/maxLength, pattern (invalid regex fails loudly), not,
  * if/then/else, allOf/anyOf/oneOf (#425), and boolean subschemas
  * (`true` accepts, `false` rejects) at every subschema position (#615).
- * Assertion keywords outside the subset ($ref, dependencies,
- * dependentRequired, dependentSchemas, unevaluatedItems,
+ * Assertion keywords outside the subset ($ref, $dynamicRef, $recursiveRef,
+ * dependencies, dependentRequired, dependentSchemas, unevaluatedItems,
  * unevaluatedProperties) fail loudly instead of being silently ignored;
  * malformed keyword values (non-object properties, non-boolean
  * uniqueItems, etc.) fail loudly too (#601/#615); annotation keywords
@@ -3619,7 +3627,8 @@ function validateJsonSchema(
     } else {
       patternText = rawPattern;
       try {
-        patternRegex = new RegExp(rawPattern);
+        // #996: JSON Schema regexes are Unicode-aware (code points, not UTF-16 units).
+        patternRegex = new RegExp(rawPattern, "u");
       } catch {
         failAt(`invalid pattern ${boundedEcho(rawPattern)}`);
       }
@@ -3834,7 +3843,7 @@ function validateJsonSchema(
       for (const pattern of Object.keys(patternProperties)) {
         let regex: RegExp | null = null;
         try {
-          regex = new RegExp(pattern);
+          regex = new RegExp(pattern, "u");
         } catch {
           failAt(`invalid patternProperties pattern ${boundedEcho(pattern)}`);
         }
@@ -5973,19 +5982,19 @@ function modelSchema(): ToolInputSchema {
         type: "string",
         minLength: 1,
         maxLength: MAX_REGISTRY_STRING_BYTES,
-        description: `Model id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+        description: `Model id (runtime at most ${MAX_REGISTRY_STRING_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
       },
       providerID: {
         type: "string",
         minLength: 1,
         maxLength: MAX_REGISTRY_STRING_BYTES,
-        description: `Provider id (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+        description: `Provider id (runtime at most ${MAX_REGISTRY_STRING_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
       },
       variant: {
         type: "string",
         minLength: 1,
         maxLength: MAX_REGISTRY_STRING_BYTES,
-        description: `Optional model variant (runtime at most ${MAX_REGISTRY_STRING_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+        description: `Optional model variant (runtime at most ${MAX_REGISTRY_STRING_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
       },
     },
     additionalProperties: false,
@@ -5994,6 +6003,20 @@ function modelSchema(): ToolInputSchema {
 
 function channelNameSchema(description: string): ToolInputSchema {
   return { type: "string", pattern: CHANNEL_PATTERN.source, minLength: 1, description };
+}
+
+/**
+ * #982: board_post.channel accepts the whitespace-padded / `@#`-prefixed
+ * forms `optionalHomeChannel` trims and strips before its channel-pattern
+ * check, so the declared schema never rejects runtime-valid input.
+ */
+function homeChannelNameSchema(description: string): ToolInputSchema {
+  return {
+    type: "string",
+    pattern: "^\\s*(?:@#)?[a-z][a-z0-9-]{0,23}\\s*$",
+    minLength: 1,
+    description,
+  };
 }
 
 function workspaceModeSchema(): ToolInputSchema {
@@ -6313,10 +6336,10 @@ function markDenied(
  * (`^[a-z0-9-]{1,40}$` — never stricter), member pattern from core
  * `MEMBER_PATTERN` (2A lowercase member names), char-expressible caps
  * (role ≤32, member/now keys ≤24) match core maxima. Text maxLength values
- * set the schema character limit to the core UTF-8 byte cap: schema
- * maxLength counts characters while runtime counts UTF-8 bytes, and
- * characters ≤ bytes, so the schema never rejects runtime-valid input;
- * multibyte enforcement stays in core. Member fields on
+ * set the schema character limit to the core persisted JSON string byte cap:
+ * schema maxLength counts characters while runtime counts persisted JSON
+ * string bytes, and characters ≤ persisted bytes, so the schema never
+ * rejects runtime-valid input; escaped/multibyte enforcement stays in core. Member fields on
  * board_read/board_wait are pattern-enforced in the tool bodies too
  * (#417, requireValidMemberName) — core's lenient wake compare remains
  * only for legacy stored-author normalization (#241).
@@ -6337,6 +6360,19 @@ function memberSchema(description: string): ToolInputSchema {
     pattern: MEMBER_PATTERN.source,
     minLength: 1,
     maxLength: 24,
+    description,
+  };
+}
+
+/**
+ * #982: board_read.member treats an empty/whitespace-only value as absent
+ * (#155 split); its schema admits those runtime-valid blank forms (and valid
+ * member names) without rejecting them.
+ */
+function memberOrBlankSchema(description: string): ToolInputSchema {
+  return {
+    type: "string",
+    pattern: "^(?:\\s*|[a-z0-9][a-z0-9_-]{0,23})$",
     description,
   };
 }
@@ -6579,7 +6615,7 @@ function registerTools(
         goal: {
           type: "string",
           maxLength: MAX_GOAL_BYTES,
-          description: `Optional run goal recorded in run.json (runtime at most ${MAX_GOAL_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+          description: `Optional run goal recorded in run.json (runtime at most ${MAX_GOAL_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
         },
       },
       additionalProperties: false,
@@ -6630,7 +6666,7 @@ function registerTools(
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES,
-          description: `Message text (non-empty, at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes).`,
+          description: `Message text (non-empty, at most ${MAX_BOARD_TEXT_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
         },
         kind: {
           type: "string",
@@ -6638,7 +6674,7 @@ function registerTools(
           description:
             'Post kind (default "message"). "done" posts a structured completion via core doneMessage: kind "done", mentions ["coordinator"], text prefixed "[done] " when absent (#213).',
         },
-        channel: channelNameSchema(
+        channel: homeChannelNameSchema(
           'Optional home channel for this post (#318/#588). When omitted, defaults to the author member\'s first/home channel (first subscribed channel), else "main". The channel must exist in the registry and not be archived (#634). @#channel text addresses wake subscribers to that channel from any home channel; mentionsOnly:false members wake on any post homed in a visible channel.',
         ),
       },
@@ -6658,8 +6694,8 @@ function registerTools(
         if (kind !== undefined && kind !== "message" && kind !== "done") {
           throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
         }
-        // #622: the schema maxLength counts UTF-16 units while core enforces
-        // MAX_BOARD_TEXT_BYTES UTF-8 bytes (and kind "done" adds the
+        // #622/#981: the schema maxLength counts characters while core
+        // enforces MAX_BOARD_TEXT_BYTES persisted JSON string bytes (and kind "done" adds the
         // "[done] " prefix via doneMessage). Enforce the exact persisted
         // payload cap BEFORE first-touch binding or any other side effect.
         const persistedText =
@@ -6716,8 +6752,8 @@ function registerTools(
       properties: {
         runId: runIdSchema(),
         sinceSeq: sinceSeqSchema("Only messages with seq > sinceSeq."),
-        member: memberSchema(
-          "Optional member name; when present, annotate each message with `wakes` for that member and use that member's default channel view. Omit to use the caller's bound member view when available, else every channel.",
+        member: memberOrBlankSchema(
+          "Optional member name; when present, annotate each message with `wakes` for that member and use that member's default channel view. Omit to use the caller's bound member view when available, else every channel. Empty/whitespace-only is treated as absent.",
         ),
         channel: {
           type: "string",
@@ -6900,6 +6936,11 @@ function registerTools(
             );
           }
         }
+        // #1090: a pre-aborted wait returns before first-touch binding or
+        // writing the park receipt so a cancelled call never mutates members.json.
+        if (callAborted(callCtx)) {
+          return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
+        }
         // Tier 3C first-touch binding (§Q3 fallback), before the loop: an
         // unbound registered member binds to this session; a different
         // live session is a hard ERROR. A killed member is NOT an error
@@ -6962,7 +7003,9 @@ function registerTools(
           // the re-call cursor invariant holds for filtered waits too).
           const wakeSnapshot =
             channelFilter !== undefined && channelFilter !== "*"
-              ? snapshot.filter((m) => (m.channel ?? "main").toLowerCase() === channelFilter)
+              ? snapshot.filter(
+                  (m) => normalizeChannelKey(m.channel ?? "main") === channelFilter,
+                )
               : snapshot;
           // #321: explicit mentionsOnly overrides the registry-derived
           // filter (channels, all-channel standing visibility and registry
@@ -8057,7 +8100,7 @@ function registerTools(
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES,
-          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
         },
       },
       required: ["runId", "name", "text"],
@@ -8401,7 +8444,7 @@ function registerTools(
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES - "[title] ".length,
-          description: `Run title text (the "[title] " board post, prefix included, must fit ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes at runtime; schema counts characters, runtime counts UTF-8 bytes; control characters are refused).`,
+          description: `Run title text (the "[title] " board post, prefix included, must fit ${MAX_BOARD_TEXT_BYTES} persisted JSON string bytes at runtime; schema counts characters, runtime counts persisted JSON string bytes; control characters are refused).`,
         },
       },
       required: ["runId", "title"],
@@ -8472,7 +8515,7 @@ function registerTools(
         topic: {
           type: "string",
           maxLength: MAX_CHANNEL_TOPIC_BYTES,
-          description: `Channel topic for create (runtime at most ${MAX_CHANNEL_TOPIC_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
+          description: `Channel topic for create (runtime at most ${MAX_CHANNEL_TOPIC_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
         },
         member: memberSchema("Target member for subscribe/unsubscribe."),
       },
@@ -8935,14 +8978,14 @@ function registerTools(
   addAndRegister({
     name: "workflow_run",
     description:
-      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): every agent call and every non-empty agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session (an empty-items agentMany returns [] without invoking the gate); with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
+      "Run a dynamic workflow (Tier 3D2, §3.4b/GT §4.2). The `script` is a DECLARATIVE JSON SPEC (data, never executed as code by default): {steps:[...], result?:expr}. Step kinds: log, phase, sleep, call, agent {prompt,schema,opts?}, agentMany {items,prompt,schema,opts?,mode?:parallel|pipeline}, budget {limits,steps}, tokens_used, trajectory, bindings {name:expr}, return expr. Expressions: JSON literals, {$args}, {$result}, {$var}, {$get:[expr,key]}, {$template:\"…{{name.path}}…\"}, {$agent:{…}}, {$call:[name,args?]}, {$tokens_used}, {$trajectory}, {$sleep}. Agent finish gate (required, #346): every agent call and every non-empty agentMany call MUST supply a schema — a schema-less call fails the workflow visibly before creating a session (an empty-items agentMany returns [] without invoking the gate); with schema the child must reply ONLY JSON (parsed+validated or WorkflowError; the gate implements the common keywords incl. exclusiveMinimum/maximum, multipleOf, min/maxProperties, patternProperties, prefixItems, uniqueItems, boolean subschemas, not, if/then/else, and unsupported assertion keywords such as $ref, $dynamicRef, or $recursiveRef or malformed schemas (including invalid pattern regexes) fail loudly instead of being ignored, #425/#601/#615/#978). Denied call_tool failures surface typed as {name:ToolDeniedError, denied:true} in workflow_status error (#346). opts {role?,type_name?,workspace?:inherit|share|branch|path,model?:tier|inherit|{id,providerID,variant?},sessionID?} (role aliases type_name; absent type_name inherits caller; sessionID reuses a session). Budgets: tokens=input+output+reasoning (cache excluded), BudgetExceeded on breach. Fan-out caps (#408): agentMany/parallel at most 16 items per step, at most 64 sessions created per call by default (an active budget max_agents governs when declared), args at most 256KiB serialized. Provide exactly one of script (inline ≤256KiB) or scriptPath (O_NOFOLLOW fd read ≤256KiB), plus description. Optional args (JSON, as $args), waitMsBeforeAsync (0–10000; >0 may return {status:running} and continue in background), cwd, runId (required for share/branch + named tiers), allowCode (deprecated: always rejected — no JS evaluation exists). Workflow failures return JSON {status:failed,…} (never thrown); tool misuse returns ERROR: text. A running workflow is cancelled via teamwork_workflow_status {workflowId, cancel:true} (#333) or by plugin unload, which interrupts in-flight sessions and settles it as cancelled. On settle, tracked sessions are removed and ephemeral share/branch workspaces are reaped (dirs deleted, ephemeral members marked killed, #341); inherit/explicit-path workspaces are untouched.",
     input: {
       type: "object",
       properties: {
         script: {
           type: "string",
           maxLength: MAX_WORKFLOW_SCRIPT_BYTES,
-          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes); exactly one of script/scriptPath.`,
+          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes); exactly one of script/scriptPath.`,
         },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: {
@@ -11824,6 +11867,28 @@ function verifierExpandDoubleQuotedContent(
   return words.join(" ");
 }
 
+/** #998: single-quote one field so positional data can never become shell syntax. */
+function verifierQuoteShellField(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * #998: POSIX unquoted parameter expansion only field-splits and globs —
+ * operators, redirections and command substitutions are recognized before
+ * expansion, so argument text is literal data. Emit each IFS-split field as
+ * a quoted word so the inspection parser sees data (never syntax) while
+ * command-position field splitting remains inspectable.
+ */
+function verifierExpandUnquotedPositionals(values: readonly string[]): string {
+  const fields: string[] = [];
+  for (const value of values) {
+    for (const field of value.split(/[ \t\n]+/)) {
+      if (field !== "") fields.push(verifierQuoteShellField(field));
+    }
+  }
+  return fields.join(" ");
+}
+
 function verifierExpandShellPositionals(script: string, positionalArgs: readonly string[]): string {
   if (positionalArgs.length === 0) return script;
   let out = "";
@@ -11881,10 +11946,10 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
       if (next >= "0" && next <= "9") {
         consumed = 2;
         const value = positionalArgs[Number(next)];
-        if (value !== undefined) replacement = value;
+        if (value !== undefined) replacement = verifierExpandUnquotedPositionals([value]);
       } else if (next === "@" || next === "*") {
         consumed = 2;
-        replacement = positionalArgs.slice(1).join(" ");
+        replacement = verifierExpandUnquotedPositionals(positionalArgs.slice(1));
       } else if (next === "{") {
         const close = script.indexOf("}", index + 2);
         if (close > index + 2) {
@@ -11893,11 +11958,11 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
             const value = positionalArgs[Number(inner)];
             if (value !== undefined) {
               consumed = close + 1 - index;
-              replacement = value;
+              replacement = verifierExpandUnquotedPositionals([value]);
             }
           } else if (inner === "@" || inner === "*") {
             consumed = close + 1 - index;
-            replacement = positionalArgs.slice(1).join(" ");
+            replacement = verifierExpandUnquotedPositionals(positionalArgs.slice(1));
           }
         }
       }
@@ -13440,12 +13505,23 @@ const plugin = {
         `[teamwork] WARN: tool registration degraded: ${degradedDetail} (registered ${count} tools)`,
       );
     };
-    const reportRegistrationDisposeFailure = (label: string, error: unknown): void => {
+    const reportRegistrationDisposeFailure = (
+      label: string,
+      error: unknown,
+      silent = false,
+    ): void => {
+      // #977: a registration that settles after cleanup still gets disposed
+      // once, but its failure must not emit post-unload WARN or mutate notes.
+      if (silent) return;
       const message = `${label} dispose failed: ${errorMessage(error)}`;
       notes.push(message);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: ${message}`);
     };
-    const invokeRegistrationDispose = (label: string, dispose: () => unknown): void => {
+    const invokeRegistrationDispose = (
+      label: string,
+      dispose: () => unknown,
+      silent = false,
+    ): void => {
       try {
         const result = dispose();
         if (
@@ -13454,25 +13530,25 @@ const plugin = {
           typeof safeGet(result, "then") === "function"
         ) {
           void Promise.resolve(result).catch((error: unknown) => {
-            reportRegistrationDisposeFailure(label, error);
+            reportRegistrationDisposeFailure(label, error, silent);
           });
         }
       } catch (error) {
-        reportRegistrationDisposeFailure(label, error);
+        reportRegistrationDisposeFailure(label, error, silent);
       }
     };
     const retainRegistrationDispose = (label: string, dispose: () => unknown): void => {
       let invoked = false;
-      const disposeOnce = (): void => {
+      const disposeOnce = (silent = false): void => {
         if (invoked) return;
         invoked = true;
-        invokeRegistrationDispose(label, dispose);
+        invokeRegistrationDispose(label, dispose, silent);
       };
       if (cleanupCalled) {
-        disposeOnce();
+        disposeOnce(true);
         return;
       }
-      retainedRegistrationDisposes.push(disposeOnce);
+      retainedRegistrationDisposes.push(() => disposeOnce());
     };
     const invokeRetainedRegistrationDisposes = (): void => {
       for (const dispose of retainedRegistrationDisposes.splice(0)) dispose();
