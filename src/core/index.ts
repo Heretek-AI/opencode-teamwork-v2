@@ -859,7 +859,7 @@ function runGit(
   // as ETIMEDOUT without spawning. The survey itself runs through the
   // same deadline via runGit's normal timeout path.
   const safety = filterSafetyConfigArgs(args, cwd);
-  if (!safety.ok) return safety.result;
+  if (!safety.ok) return safety.result; applyGitConfigOverrides(env, safety.configOverrides);
   let timeoutMs = GIT_TIMEOUT_MS;
   if (activeGitDeadlineMs !== null) {
     const remainingMs = activeGitDeadlineMs - Date.now();
@@ -8664,20 +8664,28 @@ function invalidGitConfigSurvey(): GitRunResult {
   return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
 }
 /**
- * Build the `-c` safety prefix for one core git spawn (#528/#708): survey
- * config scopes through runGit (never runs filters), then override each
- * non-system filter key with the trusted system value or a neutral one.
+ * Build the `-c` safety prefix and env-based filter overrides for one core
+ * git spawn (#528/#708/#926): survey config scopes through runGit (never
+ * runs filters), then override each non-system filter key with the trusted
+ * system value or a neutral one via GIT_CONFIG_COUNT/KEY_n/VALUE_n so filter
+ * subsection names containing `=` cannot bypass `-c` parsing.
  */
 function filterSafetyConfigArgs(
   args: readonly string[],
   cwd: string | undefined,
-): { ok: true; args: readonly string[] } | { ok: false; result: GitRunResult } {
-  if (filterSurveyDepth > 0) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+):
+  | { ok: true; args: readonly string[]; configOverrides: readonly (readonly [string, string])[] }
+  | { ok: false; result: GitRunResult } {
+  if (filterSurveyDepth > 0) {
+    return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides: [] };
+  }
   const dirArgs: string[] = [];
   for (let index = 0; index + 1 < args.length && args[index] === "-C"; index += 2) {
     dirArgs.push(args[index] as string, args[index + 1] as string);
   }
-  if (dirArgs.length === 0 && cwd === undefined) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+  if (dirArgs.length === 0 && cwd === undefined) {
+    return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides: [] };
+  }
   let probe: GitRunResult;
   filterSurveyDepth += 1;
   try {
@@ -8722,17 +8730,35 @@ function filterSafetyConfigArgs(
       untrustedKeys.set(filterName, variables);
     }
   }
-  const safetyArgs: string[] = [...GIT_SAFETY_CONFIG_ARGS];
+  const configOverrides: Array<readonly [string, string]> = [];
   for (const [filterName, variables] of untrustedKeys) {
     const trusted = trustedSystem.get(filterName);
     for (const variable of variables) {
       const trustedValue = trusted?.get(variable);
       const replacement =
         trustedValue !== undefined ? trustedValue : variable === "required" ? "false" : "";
-      safetyArgs.push("-c", `filter.${filterName}.${variable}=${replacement}`);
+      configOverrides.push([`filter.${filterName}.${variable}`, replacement]);
     }
   }
-  return { ok: true, args: safetyArgs };
+  return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides };
+}
+
+/**
+ * Apply surveyed filter overrides via GIT_CONFIG_COUNT/KEY_n/VALUE_n (#926)
+ * so keys containing `=` (e.g. `filter.a=b.clean`) are passed verbatim
+ * without `-c <key>=<value>` splitting at the first `=`.
+ */
+function applyGitConfigOverrides(
+  env: Record<string, string | undefined>,
+  configOverrides: readonly (readonly [string, string])[],
+): void {
+  if (configOverrides.length === 0) return;
+  env["GIT_CONFIG_COUNT"] = String(configOverrides.length);
+  for (let index = 0; index < configOverrides.length; index += 1) {
+    const pair = configOverrides[index] as readonly [string, string];
+    env[`GIT_CONFIG_KEY_${String(index)}`] = pair[0];
+    env[`GIT_CONFIG_VALUE_${String(index)}`] = pair[1];
+  }
 }
 
 // ---------------------------------------------------------------------------
