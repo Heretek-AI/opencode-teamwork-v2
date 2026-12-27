@@ -42,12 +42,15 @@ with exploit details.
   custom-tool execution, so custom-tool gates still rest on frontmatter
   plus the deterministic tool-body checks above — do not rely on the
   `tool.execute.before` hook alone as a security boundary.
-- **No shell interpolation.** The complete subprocess inventory is five
+- **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
-  the core account-home fallback (`src/core/index.ts:560`, `spawnSync`
+  the core account-home fallback (`src/core/index.ts:562`, `spawnSync`
   for absolute `getent passwd`, `shell:false`, minimal fixed environment,
-  timeout/buffer caps) and core git operations (`src/core/index.ts:871`,
-  `spawnSync`, `shell:false`, scrubbed environment, timeout/buffer caps);
+  timeout/buffer caps), the core Git version probe
+  (`src/core/index.ts:850`, `spawnSync`, `shell:false`, scrubbed
+  environment, timeout/buffer caps), and core git operations
+  (`src/core/index.ts:917`, `spawnSync`, `shell:false`, scrubbed
+  environment, timeout/buffer caps);
   the CLI probe supervisor script (`src/cli/index.ts:616`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
   `spawnSync` (`src/cli/index.ts:663`, `shell:false`, timeout/buffer

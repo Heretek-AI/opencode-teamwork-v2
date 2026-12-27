@@ -505,6 +505,29 @@ describe("dump.sh (#928, #923)", () => {
     }
   });
 
+  test("preserves an existing output archive mode on publication", () => {
+    const scratch = makeTempDir("agy-dump-mode-");
+    try {
+      const runDir = join(scratch, "run");
+      const tracesDir = join(scratch, "traces");
+      mkdirSync(join(runDir, "home"), { recursive: true });
+      writeFileSync(join(runDir, "home", "a.txt"), "hi");
+      const out = join(tracesDir, "probe", "out.tar.gz");
+      mkdirSync(join(tracesDir, "probe"), { recursive: true });
+      writeFileSync(out, "old");
+      chmodSync(out, 0o600);
+      const res = spawnSync(
+        "bash",
+        [DUMP_SH, "--run-dir", runDir, "--team-id", "probe", "--audit-traces", tracesDir, "--output", out],
+        { encoding: "utf8" },
+      );
+      expect(res.status).toBe(0);
+      expect(statSync(out).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   test("leaves no truncated archive, sha256, temp file, or orphaned meta.json on tar failure", () => {
     const scratch = makeTempDir("agy-dump-fail-");
     const unreadable = join(scratch, "run2", "home", "unreadable");

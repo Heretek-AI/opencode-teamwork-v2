@@ -441,6 +441,8 @@ interface GitRunResult {
 }
 
 let cachedGitPath: string | null | undefined;
+let cachedGitVersionPath: string | undefined;
+let cachedGitSupportsConfigEnvPairs: boolean | undefined;
 
 function currentUid(): number {
   return typeof process.geteuid === "function" ? process.geteuid() : -1;
@@ -735,6 +737,8 @@ function resolveGitPath(): string | null {
  */
 export function setGitPathForTest(path: string | null): void {
   cachedGitPath = path;
+  cachedGitVersionPath = undefined;
+  cachedGitSupportsConfigEnvPairs = undefined;
 }
 
 /**
@@ -828,6 +832,44 @@ const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "core.fsmonitor=false",
 ];
 
+/**
+ * GIT_CONFIG_COUNT/KEY_n/VALUE_n env config pairs require Git >= 2.31;
+ * older binaries silently ignore them, so filter overrides would not apply.
+ * Probe `git --version` once per resolved git path and fail closed on
+ * unreadable/unparseable versions (#926 follow-up).
+ */
+function gitSupportsConfigEnvPairs(
+  gitPath: string,
+  env: Record<string, string | undefined>,
+): boolean {
+  if (cachedGitVersionPath === gitPath && cachedGitSupportsConfigEnvPairs !== undefined) {
+    return cachedGitSupportsConfigEnvPairs;
+  }
+  let supported = false;
+  try {
+    const result = spawnSync(gitPath, ["--version"], {
+      env,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: 4096,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+      shell: false,
+    });
+    const stdout = typeof result.stdout === "string" ? result.stdout : "";
+    const match = /^git version (\d+)\.(\d+)/.exec(stdout);
+    if (result.error === undefined && result.status === 0 && match !== null) {
+      const major = Number(match[1]);
+      const minor = Number(match[2]);
+      supported = major > 2 || (major === 2 && minor >= 31);
+    }
+  } catch {
+    supported = false;
+  }
+  cachedGitVersionPath = gitPath;
+  cachedGitSupportsConfigEnvPairs = supported;
+  return supported;
+}
+
 function runGit(
   args: readonly string[],
   cwd?: string,
@@ -859,7 +901,11 @@ function runGit(
   // as ETIMEDOUT without spawning. The survey itself runs through the
   // same deadline via runGit's normal timeout path.
   const safety = filterSafetyConfigArgs(args, cwd);
-  if (!safety.ok) return safety.result; applyGitConfigOverrides(env, safety.configOverrides);
+  if (!safety.ok) return safety.result;
+  if (safety.configOverrides.length > 0 && !gitSupportsConfigEnvPairs(gitPath, env)) {
+    return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOTSUP" };
+  }
+  applyGitConfigOverrides(env, safety.configOverrides);
   let timeoutMs = GIT_TIMEOUT_MS;
   if (activeGitDeadlineMs !== null) {
     const remainingMs = activeGitDeadlineMs - Date.now();

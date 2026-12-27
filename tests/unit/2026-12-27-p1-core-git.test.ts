@@ -1,20 +1,24 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   addMember,
   createMemberWorkspace,
   createRun,
   refreshMemberWorkspace,
+  setGitPathForTest,
 } from "../../src/core/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -50,6 +54,19 @@ function makeRoot(label: string): string {
   const root = mkdtempSync(join(tmpdir(), `tw-p1-core-git-${label}-`));
   tempRoots.push(root);
   return root;
+}
+
+function findRealGit(): string {
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (!dir.startsWith("/")) continue;
+    const candidate = join(dir, "git");
+    try {
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("no real git found on PATH");
 }
 
 function scrubbedEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
@@ -161,6 +178,48 @@ describe("#926 git filter neutralization when filter subsection name contains '=
       expect(existsSync(cleanMarker)).toBe(false);
       expect(existsSync(smudgeMarker)).toBe(false);
     },
+  );
+
+  test(
+    "pre-2.31 Git fails closed when filter overrides need GIT_CONFIG_COUNT pairs",
+    () => {
+      const root = makeRoot("old-git");
+      const project = join(root, "proj");
+      const xdg = join(root, "xdg");
+      const bin = join(root, "bin");
+      mkdirSync(project, { recursive: true });
+      mkdirSync(bin, { recursive: true });
+      initRepo(project);
+      writeFileSync(join(project, "seed.txt"), "seed\n");
+      git(project, ["add", "seed.txt"]);
+      git(project, [...GIT_ID, "commit", "-qm", "seed"]);
+      git(project, ["config", "filter.a=b.clean", "cat"]);
+      git(project, ["config", "filter.a=b.smudge", "cat"]);
+      const realGit = findRealGit();
+      const fakeGit = join(bin, "git");
+      writeFileSync(
+        fakeGit,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then',
+          "  printf 'git version 2.30.2\\n'",
+          "  exit 0",
+          "fi",
+          `exec ${JSON.stringify(realGit)} "$@"`,
+          "",
+        ].join("\n"),
+      );
+      chmodSync(fakeGit, 0o755);
+      setGitPathForTest(fakeGit);
+      try {
+        expect(() =>
+          createRun(project, { goal: "old-git-filter", xdgDataHome: xdg }),
+        ).toThrow("git spawn failed (ENOTSUP)");
+      } finally {
+        setGitPathForTest(realGit);
+      }
+    },
+    { timeout: 30_000 },
   );
 
   test(

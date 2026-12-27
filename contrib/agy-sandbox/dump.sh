@@ -129,6 +129,10 @@ with open(meta_path, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PYEOF
 
+: >"$TMP_OUTPUT"
+if [ -e "$OUTPUT" ]; then
+  chmod --reference="$OUTPUT" "$TMP_OUTPUT"
+fi
 TAR_ARGS=(-czf "$TMP_OUTPUT" -C "$RUN_DIR")
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(

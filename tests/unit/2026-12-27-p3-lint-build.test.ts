@@ -116,6 +116,29 @@ describe("Wave P3 lint-build remediation (#932, #933, #934)", () => {
     ).toBe('if (ok) { function f() {} /require("fs")/.test(x); }');
   });
 
+  test("#940 normalizeBuiltinSpecifierText keeps declarations after ASI, class keys, function-expression bodies, and switch labels", () => {
+    const preserved = [
+      'const a = 1\nfunction f() {}\n/require("fs")/.test(s)',
+      'const a = 1\nclass C {}\n/require("fs")/.test(s)',
+      'const a = 1\nasync function f() {}\n/require("fs")/.test(s)',
+      'const x = { class: 1 }; function f() {} /require("fs")/.test(s);',
+      'const f = function() { function g() {} /require("fs")/.test(s); };',
+      'switch (x) { case 1: function f() {} /require("fs")/.test(s); }',
+      'switch (x) { case 1: class C {} /require("fs")/.test(s); }',
+      'switch (x) { default: function f() {} /require("fs")/.test(s); }',
+      'switch (x) { default: class C {} /require("fs")/.test(s); }',
+      'switch (x) { case flag ? 1 : 2: function f() {} /require("fs")/.test(s); }',
+      'switch (x) { case { a: 1 }: function f() {} /require("fs")/.test(s); }',
+    ];
+    for (const input of preserved) {
+      expect(normalizeBuiltinSpecifierText(input), input).toBe(input);
+    }
+    // Existing expression/division behavior stays intact.
+    expect(
+      normalizeBuiltinSpecifierText('const f = async function() {} / require("os") / 2;'),
+    ).toBe('const f = async function() {} / require("node:os") / 2;');
+  });
+
   test("#934 CODEOWNERS covers .github/codeql/, .github/actionlint.yaml, and agents/", () => {
     const codeowners = readFileSync(join(REPO_ROOT, ".github", "CODEOWNERS"), "utf8");
     const lines = codeowners
