@@ -26,6 +26,7 @@ import signal
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -39,6 +40,33 @@ REDACTED_HEADERS = {
     "cookie",
     "set-cookie",
 }
+REDACTED_QUERY_PARAMS = {
+    "key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_token",
+    "token",
+    "auth",
+    "secret",
+    "x-goog-api-key",
+    "client_secret",
+}
+
+
+def redact_path_query(path: str) -> str:
+    parsed = urllib.parse.urlsplit(path)
+    if not parsed.query:
+        return path
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    redacted = [
+        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v)
+        for k, v in pairs
+    ]
+    query = urllib.parse.urlencode(redacted, safe="[]")
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment)
+    )
 
 
 def estimate_tokens(value: Any) -> int:
@@ -137,8 +165,9 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def append_log(self, entry: dict[str, Any]) -> None:
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with open(self.log_path, "a", encoding="utf-8") as handle:
-            handle.write(line)
+        with self.state.lock:
+            with open(self.log_path, "a", encoding="utf-8") as handle:
+                handle.write(line)
 
     def read_body(self) -> Any:
         try:
@@ -178,25 +207,27 @@ class MockHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def do_GET(self) -> None:
-        if self.path == "/healthz":
+        route_path = urllib.parse.urlsplit(self.path).path
+        safe_path = redact_path_query(self.path)
+        if route_path == "/healthz":
             body = {"ok": True, "inference_requests": self.state.inference_index}
             self.send_json(body)
             return
-        if self.path == "/v1beta/models" or self.path.startswith("/v1beta/models/"):
+        if route_path == "/v1beta/models" or route_path.startswith("/v1beta/models/"):
             self.append_log(
                 {
                     "ts": time.time(),
                     "kind": "models",
                     "method": "GET",
-                    "path": self.path,
+                    "path": safe_path,
                     "headers": self.redacted_headers(),
                 }
             )
             models = [str(m) for m in self.state.scenario.get("models", [])]
-            if self.path == "/v1beta/models":
+            if route_path == "/v1beta/models":
                 self.send_json({"models": [model_entry(m) for m in models]})
                 return
-            requested = self.path[len("/v1beta/models/") :].strip("/")
+            requested = route_path[len("/v1beta/models/") :].strip("/")
             if requested in models:
                 self.send_json(model_entry(requested))
             else:
@@ -205,14 +236,14 @@ class MockHandler(BaseHTTPRequestHandler):
                     404,
                 )
             return
-        if self.path == "/v1/models":
+        if route_path == "/v1/models":
             models = [str(m) for m in self.state.scenario.get("models", [])]
             self.append_log(
                 {
                     "ts": time.time(),
                     "kind": "models",
                     "method": "GET",
-                    "path": self.path,
+                    "path": safe_path,
                     "headers": self.redacted_headers(),
                 }
             )
@@ -231,15 +262,17 @@ class MockHandler(BaseHTTPRequestHandler):
                 "ts": time.time(),
                 "kind": "other",
                 "method": "GET",
-                "path": self.path,
+                "path": safe_path,
                 "headers": self.redacted_headers(),
             }
         )
         self.send_json(
-            {"error": {"code": 404, "message": f"not found: {self.path}"}}, 404
+            {"error": {"code": 404, "message": f"not found: {safe_path}"}}, 404
         )
 
     def do_POST(self) -> None:
+        route_path = urllib.parse.urlsplit(self.path).path
+        safe_path = redact_path_query(self.path)
         body = self.read_body()
         match = MODEL_PATH.match(self.path)
         if match:
@@ -251,7 +284,7 @@ class MockHandler(BaseHTTPRequestHandler):
                         "ts": time.time(),
                         "kind": "count_tokens",
                         "method": "POST",
-                        "path": self.path,
+                        "path": safe_path,
                         "model": model,
                         "headers": self.redacted_headers(),
                         "body": body,
@@ -261,7 +294,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 return
             self.handle_genai_inference(model, method, body)
             return
-        if self.path.startswith("/v1/chat/completions"):
+        if route_path.startswith("/v1/chat/completions"):
             self.handle_openai_inference(body)
             return
         self.append_log(
@@ -269,13 +302,13 @@ class MockHandler(BaseHTTPRequestHandler):
                 "ts": time.time(),
                 "kind": "other",
                 "method": "POST",
-                "path": self.path,
+                "path": safe_path,
                 "headers": self.redacted_headers(),
                 "body": body,
             }
         )
         self.send_json(
-            {"error": {"code": 404, "message": f"not found: {self.path}"}}, 404
+            {"error": {"code": 404, "message": f"not found: {safe_path}"}}, 404
         )
 
     def handle_genai_inference(self, model: str, method: str, body: Any) -> None:
@@ -303,7 +336,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 "protocol": "genai",
                 "seq": index + 1,
                 "method": "POST",
-                "path": self.path,
+                "path": redact_path_query(self.path),
                 "model": model,
                 "headers": self.redacted_headers(),
                 "body": body,
@@ -405,7 +438,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 "protocol": "openai",
                 "seq": index + 1,
                 "method": "POST",
-                "path": self.path,
+                "path": redact_path_query(self.path),
                 "model": model,
                 "headers": self.redacted_headers(),
                 "body": body,
