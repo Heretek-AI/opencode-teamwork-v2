@@ -78,10 +78,26 @@ jobs:
               if (!Object.prototype.hasOwnProperty.call(expectedDev, name)) devProblems.push("unexpected devDependency " + name);
             }
           }
+          // #1066: pin the declared Bun runtime floor and the preinstall
+          // guard that stops node-only installs (#356: the bun-shebang bin
+          // would otherwise install and die exit 127 on first run).
+          const enginesProblems = [];
+          const engines = pkg.engines;
+          if (engines === null || typeof engines !== "object" || Array.isArray(engines) || engines.bun !== ">=1.4.4") {
+            enginesProblems.push("engines.bun must be \">=1.4.4\": " + JSON.stringify(engines));
+          }
+          const preinstallProblems = [];
+          const scripts = pkg.scripts;
+          const preinstall = scripts !== null && typeof scripts === "object" && !Array.isArray(scripts) ? scripts.preinstall : undefined;
+          if (typeof preinstall !== "string" || !preinstall.includes("bun") || !preinstall.includes("1.4.4") || !preinstall.includes("requires bun >=1.4.4") || !preinstall.includes("process.exit(1)")) {
+            preinstallProblems.push("scripts.preinstall must stay the bun >=1.4.4 install guard: " + JSON.stringify(preinstall));
+          }
           console.log("packed files: " + paths.length);
           if (missing.length) console.error("missing required paths:\n" + missing.join("\n"));
           if (extra.length) console.error("unexpected paths:\n" + extra.join("\n"));
           for (const problem of runtimeProblems) console.error("root runtime dependencies must stay empty: " + problem);
           for (const problem of devProblems) console.error("devDependencies must match the pinned set: " + problem);
-          process.exit(missing.length + extra.length + runtimeProblems.length + devProblems.length ? 1 : 0);
+          for (const problem of enginesProblems) console.error("engines.bun must stay pinned: " + problem);
+          for (const problem of preinstallProblems) console.error("scripts.preinstall must stay pinned: " + problem);
+          process.exit(missing.length + extra.length + runtimeProblems.length + devProblems.length + enginesProblems.length + preinstallProblems.length ? 1 : 0);
           '

@@ -16,8 +16,11 @@ jobs:
   hygiene:
     # No timeout-minutes here: GitHub/actionlint reject it on a
     # reusable-workflow caller job (only name/uses/with/secrets/needs/if/
-    # permissions are allowed). Job timeouts live in the called fleet
-    # workflow (Heretek-AI/.github hygiene.yml) — fleet seam, #284 hygiene leg.
+    # permissions are allowed). At the pinned fleet SHA below, only
+    # `source-typos` sets timeout-minutes: 5; `local-paths` and
+    # `workflow-security` have none and fall back to GitHub's 360-minute
+    # default (#284/#1069 fleet seam — the fix belongs upstream in the
+    # called fleet workflow, not as a caller timeout-minutes key).
     uses: Heretek-AI/.github/.github/workflows/hygiene.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
     with:
       audit_workflows: true
