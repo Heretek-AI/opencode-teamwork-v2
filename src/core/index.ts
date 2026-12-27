@@ -2315,7 +2315,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     // escaping could push the persisted form past MAX_GOAL_BYTES). Keep the
     // read-path bound compatible with both writers; new writes enforce the
     // persisted-JSON byte cap in setRunTitle.
-    if (typeof title !== "string" || hasControlChars(title) || byteLength(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a control-character-free string within the ${MAX_GOAL_BYTES}-byte raw UTF-8 cap in ${runDir}`);
+    if (typeof title !== "string" || title.trim() === "" || hasControlChars(title) || byteLength(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a non-empty, control-character-free string within the ${MAX_GOAL_BYTES}-byte raw UTF-8 cap in ${runDir}`);
     out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
