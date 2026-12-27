@@ -11433,7 +11433,12 @@ function verifierResolveXargsWrapper(args: string[]): VerifierShellResolution {
   return verifierCommandResolution(args.slice(index));
 }
 
-function verifierFindExecMutation(args: string[], depth: number, splitArgv = false): string | null {
+function verifierFindExecMutation(
+  args: string[],
+  depth: number,
+  splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
+): string | null {
   let index = 0;
   while (index < args.length) {
     const marker = args[index] ?? "";
@@ -11464,7 +11469,13 @@ function verifierFindExecMutation(args: string[], depth: number, splitArgv = fal
     }
     if (index < args.length) index += 1;
     if (commandWords.length > 0) {
-      const label = verifierContinueInspection({ kind: "command", words: commandWords }, depth, [], splitArgv);
+      const label = verifierContinueInspection(
+        { kind: "command", words: commandWords },
+        depth,
+        [],
+        splitArgv,
+        variables,
+      );
       if (label !== null) return label;
     }
   }
@@ -11571,18 +11582,27 @@ function verifierShellReadsScriptFromStdin(args: string[]): boolean {
   return true;
 }
 
+type VerifierShellVariables = Map<string, string | null>;
+
 function verifierContinueInspection(
   resolution: VerifierShellResolution,
   depth: number,
   stdinScripts: string[] = [],
   splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
 ): string | null {
   if (resolution.kind === "none") return null;
   if (depth >= VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   if (resolution.kind === "script") {
-    return verifierAnalyzeShellScript(resolution.script, depth + 1, splitArgv);
+    return verifierAnalyzeShellScript(resolution.script, depth + 1, splitArgv, new Map(variables));
   }
-  return verifierInspectCommand(resolution.words, depth + 1, stdinScripts, splitArgv);
+  return verifierInspectCommand(
+    resolution.words,
+    depth + 1,
+    stdinScripts,
+    splitArgv,
+    new Map(variables),
+  );
 }
 
 function verifierStripCommandPrefix(words: string[]): number {
@@ -11647,17 +11667,170 @@ function verifierResolvedCommandWords(words: string[], limit = 8): string[] {
   return [];
 }
 
+/** Expand positional $N and $* tokens plus escapes in one double-quoted segment (no $@ splitting). */
+function verifierExpandDoubleQuotedSegment(
+  segment: string,
+  positionalArgs: readonly string[],
+): string {
+  const escapeForDouble = (value: string): string =>
+    value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
+  let out = "";
+  let index = 0;
+  while (index < segment.length) {
+    const ch = segment.charAt(index);
+    if (ch === "\\") {
+      out += ch;
+      index += 1;
+      if (index < segment.length) {
+        out += segment.charAt(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const next = segment.charAt(index + 1);
+      let consumed = 0;
+      let replacement: string | null = null;
+      if (next >= "0" && next <= "9") {
+        consumed = 2;
+        const value = positionalArgs[Number(next)];
+        if (value !== undefined) replacement = value;
+      } else if (next === "*") {
+        consumed = 2;
+        replacement = positionalArgs.slice(1).join(" ");
+      } else if (next === "{") {
+        const close = segment.indexOf("}", index + 2);
+        if (close > index + 2) {
+          const inner = segment.slice(index + 2, close);
+          if (/^[0-9]+$/.test(inner)) {
+            const value = positionalArgs[Number(inner)];
+            if (value !== undefined) {
+              consumed = close + 1 - index;
+              replacement = value;
+            }
+          } else if (inner === "*") {
+            consumed = close + 1 - index;
+            replacement = positionalArgs.slice(1).join(" ");
+          }
+        }
+      }
+      if (replacement !== null && consumed > 0) {
+        out += escapeForDouble(replacement);
+        index += consumed;
+        continue;
+      }
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+/**
+ * #988: `"$@"` / `"${@}"` expands each positional parameter as its own word in
+ * POSIX shells; joining them inside the surrounding double quotes collapsed
+ * separate arguments (e.g. `find "$@"` with `-delete`) into one benign-looking
+ * word. Emit separate quoted fields, keeping literal prefix/suffix attached to
+ * the adjacent parameter the way shell field splitting does.
+ */
+function verifierExpandDoubleQuotedContent(
+  content: string,
+  positionalArgs: readonly string[],
+): string {
+  const escapeForDouble = (value: string): string =>
+    value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
+  const segments: string[] = [""];
+  let sawAt = false;
+  let index = 0;
+  while (index < content.length) {
+    const ch = content.charAt(index);
+    if (ch === "\\") {
+      const last = segments.length - 1;
+      segments[last] = (segments[last] ?? "") + ch;
+      index += 1;
+      if (index < content.length) {
+        segments[last] = (segments[last] ?? "") + content.charAt(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "$" && content.charAt(index + 1) === "(") {
+      const last = segments.length - 1;
+      if (content.charAt(index + 2) === "(") {
+        const scan = verifierReadArithmeticExpansion(content, index, 0);
+        segments[last] = (segments[last] ?? "") + content.slice(index, scan.next);
+        index = scan.next;
+        continue;
+      }
+      const scan = verifierReadDollarParen(content, index, 0);
+      const expandedBody = verifierExpandShellPositionals(scan.body, positionalArgs);
+      segments[last] = `${segments[last] ?? ""}$(${expandedBody})`;
+      index = scan.next;
+      continue;
+    }
+    if (ch === "`") {
+      const last = segments.length - 1;
+      const scan = verifierReadBacktick(content, index);
+      const expandedBody = verifierExpandShellPositionals(scan.body, positionalArgs);
+      segments[last] = `${segments[last] ?? ""}\`${expandedBody}\``;
+      index = scan.next;
+      continue;
+    }
+    if (ch === "$") {
+      if (content.startsWith("$@", index)) {
+        sawAt = true;
+        segments.push("");
+        index += 2;
+        continue;
+      }
+      if (content.startsWith("${@}", index)) {
+        sawAt = true;
+        segments.push("");
+        index += 4;
+        continue;
+      }
+    }
+    const last = segments.length - 1;
+    segments[last] = (segments[last] ?? "") + ch;
+    index += 1;
+  }
+  const expandedSegments = segments.map((segment) =>
+    verifierExpandDoubleQuotedSegment(segment, positionalArgs),
+  );
+  if (!sawAt) return `"${expandedSegments[0] ?? ""}"`;
+  const args = positionalArgs.slice(1);
+  if (args.length === 0) {
+    const joined = expandedSegments.join("");
+    return joined === "" ? "" : `"${joined}"`;
+  }
+  if (expandedSegments.length === 2) {
+    const head = expandedSegments[0] ?? "";
+    const tail = expandedSegments[1] ?? "";
+    if (args.length === 1) {
+      return `"${head}${escapeForDouble(args[0] ?? "")}${tail}"`;
+    }
+    const fields: string[] = [`"${head}${escapeForDouble(args[0] ?? "")}"`];
+    for (let argIndex = 1; argIndex < args.length - 1; argIndex += 1) {
+      fields.push(`"${escapeForDouble(args[argIndex] ?? "")}"`);
+    }
+    fields.push(`"${escapeForDouble(args[args.length - 1] ?? "")}${tail}"`);
+    return fields.join(" ");
+  }
+  const words: string[] = [];
+  for (const segment of expandedSegments) {
+    if (segment !== "") words.push(`"${segment}"`);
+  }
+  for (const arg of args) words.push(`"${escapeForDouble(arg)}"`);
+  return words.join(" ");
+}
+
 function verifierExpandShellPositionals(script: string, positionalArgs: readonly string[]): string {
   if (positionalArgs.length === 0) return script;
   let out = "";
   let index = 0;
-  let inSingle = false;
-  let inDouble = false;
-  const escapeForDouble = (value: string): string =>
-    value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
   while (index < script.length) {
     const ch = script.charAt(index);
-    if (ch === "\\" && !inSingle) {
+    if (ch === "\\") {
       out += ch;
       index += 1;
       if (index < script.length) {
@@ -11666,19 +11839,42 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
       }
       continue;
     }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
+    if (ch === "'") {
       out += ch;
       index += 1;
+      while (index < script.length && script.charAt(index) !== "'") {
+        out += script.charAt(index);
+        index += 1;
+      }
+      if (index < script.length) {
+        out += "'";
+        index += 1;
+      }
       continue;
     }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      out += ch;
-      index += 1;
+    if (ch === '"') {
+      let end = index + 1;
+      let content = "";
+      while (end < script.length) {
+        const inner = script.charAt(end);
+        if (inner === "\\") {
+          content += inner;
+          end += 1;
+          if (end < script.length) {
+            content += script.charAt(end);
+            end += 1;
+          }
+          continue;
+        }
+        if (inner === '"') break;
+        content += inner;
+        end += 1;
+      }
+      out += verifierExpandDoubleQuotedContent(content, positionalArgs);
+      index = end < script.length ? end + 1 : script.length;
       continue;
     }
-    if (ch === "$" && !inSingle) {
+    if (ch === "$") {
       const next = script.charAt(index + 1);
       let consumed = 0;
       let replacement: string | null = null;
@@ -11706,7 +11902,7 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
         }
       }
       if (replacement !== null && consumed > 0) {
-        out += inDouble ? escapeForDouble(replacement) : replacement;
+        out += replacement;
         index += consumed;
         continue;
       }
@@ -11746,81 +11942,279 @@ function verifierScriptHasUnresolvedExecutablePositional(script: string): boolea
   return false;
 }
 
+interface VerifierWordExpansion {
+  value: string;
+  changed: boolean;
+  unresolved: boolean;
+}
+
+/**
+ * #967: resolve simple shell variable references ($name / ${name}) in one
+ * parsed word using assignments observed in the same script. Unknown or
+ * tainted (command-substitution/indirection) values stay unresolved; command
+ * words and eval/trap scripts treat that as fail-closed, while ordinary data
+ * arguments keep the literal text (e.g. benign `echo "$HOME"`).
+ */
+function verifierExpandWordText(
+  word: string,
+  variables: VerifierShellVariables,
+): VerifierWordExpansion {
+  let value = "";
+  let changed = false;
+  let unresolved = false;
+  let index = 0;
+  while (index < word.length) {
+    const ch = word.charAt(index);
+    if (ch !== "$") {
+      value += ch;
+      index += 1;
+      continue;
+    }
+    const next = word.charAt(index + 1);
+    if (next === "{") {
+      const close = word.indexOf("}", index + 2);
+      if (close > index + 2) {
+        const inner = word.slice(index + 2, close);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+          const resolved = variables.get(inner);
+          if (typeof resolved === "string") {
+            value += resolved;
+            changed = true;
+          } else {
+            unresolved = true;
+            value += word.slice(index, close + 1);
+          }
+        } else {
+          unresolved = true;
+          value += word.slice(index, close + 1);
+        }
+        index = close + 1;
+        continue;
+      }
+      unresolved = true;
+      value += ch;
+      index += 1;
+      continue;
+    }
+    const code = word.charCodeAt(index + 1);
+    const startsIdent =
+      (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+    if (startsIdent) {
+      let end = index + 2;
+      while (end < word.length) {
+        const c = word.charCodeAt(end);
+        const valid =
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c === 95;
+        if (!valid) break;
+        end += 1;
+      }
+      const name = word.slice(index + 1, end);
+      const resolved = variables.get(name);
+      if (typeof resolved === "string") {
+        value += resolved;
+        changed = true;
+      } else {
+        unresolved = true;
+        value += word.slice(index, end);
+      }
+      index = end;
+      continue;
+    }
+    if (
+      next === "(" ||
+      next === "`" ||
+      next === "" ||
+      next === "?" ||
+      next === "$" ||
+      next === "!" ||
+      next === "#" ||
+      next === "-"
+    ) {
+      // Command/arithmetic substitution and special parameters are inspected
+      // elsewhere; leave the literal text for parser/token checks.
+      value += ch;
+      index += 1;
+      continue;
+    }
+    if (
+      (next >= "0" && next <= "9") ||
+      next === "@" ||
+      next === "*"
+    ) {
+      unresolved = true;
+    }
+    value += ch;
+    index += 1;
+  }
+  return { value, changed, unresolved };
+}
+
+/** Record shell variable assignments in a command prefix for later word resolution (#967). */
+function verifierUpdateShellAssignments(
+  words: string[],
+  variables: VerifierShellVariables,
+): void {
+  let index = 0;
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (VERIFIER_SHELL_RESERVED_PREFIXES.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (word === "function") {
+      index += 1;
+      const name = words[index];
+      if (
+        name !== undefined &&
+        name !== "{" &&
+        !VERIFIER_SHELL_RESERVED_PREFIXES.has(name) &&
+        !verifierIsShellAssignment(name)
+      ) {
+        index += 1;
+      }
+      continue;
+    }
+    if (!verifierIsShellAssignment(word)) break;
+    const equals = word.indexOf("=");
+    const append = equals > 0 && word.charAt(equals - 1) === "+";
+    const nameEnd = append ? equals - 1 : equals;
+    const name = word.slice(0, nameEnd);
+    const rawValue = word.slice(equals + 1);
+    const expanded = verifierExpandWordText(rawValue, variables);
+    const computed = rawValue.includes("$(") || rawValue.includes("`");
+    if (computed || expanded.unresolved) {
+      variables.set(name, null);
+    } else if (append) {
+      const prior = variables.get(name);
+      variables.set(name, typeof prior === "string" ? prior + expanded.value : null);
+    } else {
+      variables.set(name, expanded.value);
+    }
+    index += 1;
+  }
+}
+
+function verifierTrapAction(args: string[]): string | null {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      continue;
+    }
+    if (/^-[lp]+$/.test(arg)) return null;
+    if (arg === "-") return null;
+    break;
+  }
+  return args[index] ?? null;
+}
+
 function verifierInspectCommand(
   words: string[],
   depth: number,
   stdinScripts: string[] = [],
   splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
 ): string | null {
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
-  const index = verifierStripCommandPrefix(words);
-  if (index >= words.length) return null;
-  const commandWord = words[index] ?? "";
+  const prefixIndex = verifierStripCommandPrefix(words);
+  verifierUpdateShellAssignments(words, variables);
+  if (prefixIndex >= words.length) return null;
+  const originalCommandWord = words[prefixIndex] ?? "";
+  if (originalCommandWord.includes("$(") || originalCommandWord.includes("`")) {
+    return "unresolved computed command word";
+  }
+  const commandExpansion = verifierExpandWordText(originalCommandWord, variables);
+  if (commandExpansion.unresolved) return "unresolved shell variable command word";
+  const working = words.slice();
+  for (let wordIndex = prefixIndex; wordIndex < working.length; wordIndex += 1) {
+    const expansion = verifierExpandWordText(working[wordIndex] ?? "", variables);
+    working[wordIndex] = expansion.value;
+  }
+  let commandWord = working[prefixIndex] ?? "";
+  if (/\s/.test(commandWord)) {
+    // #967: unquoted variable/wrapper expansion can splice multiple words into
+    // command position; split them so `c=sed; $c -i ...` and `find -exec $x`
+    // resolve to the real command name instead of one opaque token.
+    const splitWords = commandWord
+      .trim()
+      .split(/\s+/)
+      .filter((part) => part !== "");
+    if (splitWords.length === 0) return null;
+    working.splice(prefixIndex, 1, ...splitWords);
+    commandWord = working[prefixIndex] ?? "";
+  }
+  if (commandWord.includes("$(") || commandWord.includes("`")) {
+    return "unresolved computed command word";
+  }
   const command = verifierShellBasename(commandWord);
-  const args = words.slice(index + 1);
+  const args = working.slice(prefixIndex + 1);
 
   if (command === "env") {
-    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "command") {
-    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "exec") {
-    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "nohup") {
-    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveNoHupWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "time") {
     const outputMutation = verifierTimeOutputMutation(args);
     if (outputMutation !== null) return outputMutation;
-    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "sudo" || command === "doas") {
-    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "nice") {
-    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "ionice") {
-    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "timeout") {
-    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "stdbuf") {
-    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "setsid") {
-    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveSetsidWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "watch") {
-    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "busybox") {
-    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveBusyboxWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "xargs") {
-    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
-  if (command === "find") return verifierFindExecMutation(args, depth, splitArgv);
+  if (command === "find") return verifierFindExecMutation(args, depth, splitArgv, variables);
   if (command === "npx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "bunx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "bun") {
-    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "npm") {
-    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "pnpm") {
-    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (command === "yarn") {
-    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts, splitArgv);
+    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts, splitArgv, variables);
   }
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
     const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
@@ -11834,6 +12228,7 @@ function verifierInspectCommand(
         depth,
         [],
         splitArgv,
+        variables,
       );
       if (scriptLabel !== null) return scriptLabel;
       if (verifierScriptHasUnresolvedExecutablePositional(expandedScript)) {
@@ -11847,7 +12242,13 @@ function verifierInspectCommand(
       ) {
         for (const posArg of scriptInfo.positionalArgs) {
           if (posArg.trim() === "") continue;
-          const posLabel = verifierContinueInspection({ kind: "script", script: posArg }, depth, [], false);
+          const posLabel = verifierContinueInspection(
+            { kind: "script", script: posArg },
+            depth,
+            [],
+            false,
+            variables,
+          );
           if (posLabel !== null) return posLabel;
         }
       }
@@ -11856,7 +12257,13 @@ function verifierInspectCommand(
     if (!verifierShellReadsScriptFromStdin(args)) return null;
     for (const stdinScript of stdinScripts) {
       if (stdinScript.trim() === "") continue;
-      const label = verifierContinueInspection({ kind: "script", script: stdinScript }, depth, [], splitArgv);
+      const label = verifierContinueInspection(
+        { kind: "script", script: stdinScript },
+        depth,
+        [],
+        splitArgv,
+        variables,
+      );
       if (label !== null) return label;
     }
     return null;
@@ -11864,7 +12271,12 @@ function verifierInspectCommand(
   if (command === "eval") {
     const script = args.join(" ");
     if (script.trim() === "") return null;
-    return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv);
+    return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv, variables);
+  }
+  if (command === "trap") {
+    const action = verifierTrapAction(args);
+    if (action === null || action.trim() === "") return null;
+    return verifierContinueInspection({ kind: "script", script: action }, depth, [], splitArgv, variables);
   }
   if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
   if (command === "tee") return verifierTeeMutation(args);
@@ -11877,6 +12289,7 @@ function verifierAnalyzeShellSegment(
   segment: VerifierShellSegment,
   depth: number,
   splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
 ): string | null {
   for (const redirect of segment.redirects) {
     if (redirect.fdDup && (verifierIsDigits(redirect.target) || redirect.target === "-")) continue;
@@ -11884,17 +12297,28 @@ function verifierAnalyzeShellSegment(
   }
   for (const substitution of segment.substitutions) {
     if (substitution.trim() === "") continue;
-    const label = verifierContinueInspection({ kind: "script", script: substitution }, depth, [], splitArgv);
+    const label = verifierContinueInspection(
+      { kind: "script", script: substitution },
+      depth,
+      [],
+      splitArgv,
+      new Map(variables),
+    );
     if (label !== null) return label;
   }
-  return verifierInspectCommand(segment.words, depth, segment.stdinScripts, splitArgv);
+  return verifierInspectCommand(segment.words, depth, segment.stdinScripts, splitArgv, variables);
 }
 
-function verifierAnalyzeShellScript(script: string, depth: number, splitArgv = false): string | null {
+function verifierAnalyzeShellScript(
+  script: string,
+  depth: number,
+  splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
+): string | null {
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   const segments = verifierParseShell(script);
   for (const segment of segments) {
-    const label = verifierAnalyzeShellSegment(segment, depth, splitArgv);
+    const label = verifierAnalyzeShellSegment(segment, depth, splitArgv, variables);
     if (label !== null) return label;
   }
   return null;
@@ -12005,37 +12429,72 @@ function hookSpawnDepthDenial(
 }
 
 /**
- * #821: `safeGet` deliberately converts throwing host getters to undefined so
- * handlers never throw into the host (#150/#163), but that made unreadable
+ * #821/#957: `safeGet` deliberately converts throwing host getters to undefined
+ * so handlers never throw into the host (#150/#163), but that made unreadable
  * security-relevant event fields indistinguishable from absent properties on
- * permission decisions. Strictly probe the decision fields inside the handler
- * try so a throwing getter reaches the #664 fail-closed catch (loud WARN +
- * deny) instead of silently allowing; absent properties still read undefined.
+ * permission decisions. Read every decision field strictly ONCE inside the
+ * handler try and build a plain-data snapshot that the decision helpers
+ * consume; a throwing getter reaches the #664 fail-closed catch (loud WARN +
+ * deny), and a stateful getter that returns a value during an earlier probe
+ * cannot later throw into `safeGet` and masquerade as an absent field. Absent
+ * properties still snapshot as undefined.
  */
-function assertHookEventFieldsReadable(event: Record<string, unknown>): void {
-  const read = (source: Record<string, unknown>, keys: readonly string[]): void => {
-    for (const key of keys) void source[key];
+function snapshotHookEventFields(event: Record<string, unknown>): Record<string, unknown> {
+  const snapshotAgentRecord = (value: unknown): unknown => {
+    if (!isRecord(value)) return value;
+    const name = value["name"];
+    const id = value["id"];
+    const agent = value["agent"];
+    return { name, id, agent };
   };
-  const probeAgentRecord = (value: unknown): void => {
-    if (isRecord(value)) read(value, ["name", "id", "agent"]);
+  const snapshotToolRecord = (value: unknown): unknown => {
+    if (!isRecord(value)) return value;
+    const name = value["name"];
+    const id = value["id"];
+    return { name, id };
   };
-  const probeToolRecord = (value: unknown): void => {
-    if (isRecord(value)) read(value, ["name", "id"]);
+  const snapshotSessionRecord = (value: unknown): unknown => {
+    if (!isRecord(value)) return value;
+    const id = value["id"];
+    const sessionID = value["sessionID"];
+    return { id, sessionID };
   };
-  read(event, ["agent", "agentName", "action", "tool", "name", "sessionID", "session", "info"]);
-  probeAgentRecord(event["agent"]);
-  probeAgentRecord(event["agentName"]);
-  probeToolRecord(event["tool"]);
-  const info = event["info"];
-  if (isRecord(info)) {
-    read(info, ["agent", "name", "tool", "id", "sessionID", "session"]);
-    probeAgentRecord(info["agent"]);
-    probeToolRecord(info["tool"]);
+  const agentRaw = event["agent"];
+  const agentNameRaw = event["agentName"];
+  const actionRaw = event["action"];
+  const toolRaw = event["tool"];
+  const nameRaw = event["name"];
+  const sessionIDRaw = event["sessionID"];
+  const sessionRaw = event["session"];
+  const infoRaw = event["info"];
+  const snapshot: Record<string, unknown> = {
+    agent: snapshotAgentRecord(agentRaw),
+    agentName: snapshotAgentRecord(agentNameRaw),
+    action: actionRaw,
+    tool: snapshotToolRecord(toolRaw),
+    name: nameRaw,
+    sessionID: sessionIDRaw,
+    session: snapshotSessionRecord(sessionRaw),
+  };
+  if (isRecord(infoRaw)) {
+    const infoAgentRaw = infoRaw["agent"];
+    const infoNameRaw = infoRaw["name"];
+    const infoToolRaw = infoRaw["tool"];
+    const infoIdRaw = infoRaw["id"];
+    const infoSessionIDRaw = infoRaw["sessionID"];
+    const infoSessionRaw = infoRaw["session"];
+    snapshot["info"] = {
+      agent: snapshotAgentRecord(infoAgentRaw),
+      name: infoNameRaw,
+      tool: snapshotToolRecord(infoToolRaw),
+      id: infoIdRaw,
+      sessionID: infoSessionIDRaw,
+      session: snapshotSessionRecord(infoSessionRaw),
+    };
+  } else {
+    snapshot["info"] = infoRaw;
   }
-  const session = event["session"];
-  if (isRecord(session)) read(session, ["id", "sessionID"]);
-  const infoSession = isRecord(info) ? info["session"] : undefined;
-  if (isRecord(infoSession)) read(infoSession, ["id", "sessionID"]);
+  return snapshot;
 }
 
 function permissionEvaluateHandler(
@@ -12045,29 +12504,33 @@ function permissionEvaluateHandler(
 ): HookHandler {
   return (event) => {
     let eventFieldsUnreadable = false;
+    let eventSnapshot: Record<string, unknown> | undefined;
     try {
       try {
         if (!isRecord(event)) return;
-        assertHookEventFieldsReadable(event);
+        eventSnapshot = snapshotHookEventFields(event);
       } catch (error) {
         eventFieldsUnreadable = true;
         throw error;
       }
-      const agent = agentOf(event);
-      const display = boundedEcho(agent === "" ? (agentNameCandidates(event)[0] ?? "<unknown>") : agent);
-      const action = asString(safeGet(event, "action"));
-      const tool = toolNameOf(event);
+      const source = eventSnapshot;
+      const agent = agentOf(source);
+      const display = boundedEcho(agent === "" ? (agentNameCandidates(source)[0] ?? "<unknown>") : agent);
+      const action = asString(safeGet(source, "action"));
+      const tool = toolNameOf(source);
       // Deny-direction extraction (#169): object-shaped agents and
       // bash/shell.execute/tool-field shell variants must not slip past.
-      const readOnly = agentTokensForDeny(event).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+      const readOnly = agentTokensForDeny(source).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
       if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
         markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
       }
       // #385: verifier shell stays available for tests, but obvious
       // in-place mutations are denied here (permission.evaluate deny is
       // the split-proven enforced surface, GT §9).
-      const isVerifier = agentTokensForDeny(event).some((token) => token === "verifier");
+      const isVerifier = agentTokensForDeny(source).some((token) => token === "verifier");
       if (isVerifier && (valueHintsShell(action) || valueHintsShell(tool))) {
+        // #664 resources keep their own fail-closed read on the original event;
+        // non-shell decisions must not touch (or reject) hostile resources.
         const mutation = verifierShellMutation(event);
         if (mutation !== null) {
           markDenied(event, notes, `permission shell denied for verifier (${mutation})`, hostCtx, "permission.evaluate");
@@ -12076,13 +12539,13 @@ function permissionEvaluateHandler(
       // Spawn denial (#243): swarm subagent-role agents must not spawn.
       // Primary/default/coordinator sessions keep the host spawn contract.
       const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
-      if (spawnAction && isSwarmSubagentRoleAgent(event)) {
+      if (spawnAction && isSwarmSubagentRoleAgent(source)) {
         markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx, "permission.evaluate");
       } else if (spawnAction) {
         // #243-residual (3D1): a session this process bound to a member
         // must not spawn regardless of its agent name (e.g. `general`).
         // Missing sessionID in the event falls through to the role rule.
-        const boundSessionID = eventSessionID(event);
+        const boundSessionID = eventSessionID(source);
         // #551: plugin-accounted workflow depth is parentless on the host,
         // so host subagent/task spawn hooks must consult the depth map —
         // at the host subagent_depth budget any agent identity is denied.
@@ -12117,17 +12580,18 @@ function permissionEvaluateHandler(
       // always loud, never notes-only.
       let denyCandidate = eventFieldsUnreadable;
       try {
-        const tokens = agentTokensForDeny(event);
+        const candidate = eventSnapshot ?? event;
+        const tokens = agentTokensForDeny(candidate);
         const shellHint =
-          valueHintsShell(asString(safeGet(event, "action"))) || valueHintsShell(toolNameOf(event));
+          valueHintsShell(asString(safeGet(candidate, "action"))) || valueHintsShell(toolNameOf(candidate));
         const gatedShellAgent =
           tokens.length === 0 ||
           tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
         denyCandidate =
           denyCandidate ||
           (shellHint && gatedShellAgent) ||
-          isSpawnTool(asString(safeGet(event, "action"))) ||
-          isSpawnTool(toolNameOf(event));
+          isSpawnTool(asString(safeGet(candidate, "action"))) ||
+          isSpawnTool(toolNameOf(candidate));
       } catch {
         denyCandidate = eventFieldsUnreadable;
       }
@@ -12162,16 +12626,18 @@ function toolExecuteBeforeHandler(
 ): HookHandler {
   return (event) => {
     let eventFieldsUnreadable = false;
+    let eventSnapshot: Record<string, unknown> | undefined;
     try {
       try {
         if (!isRecord(event)) return;
-        assertHookEventFieldsReadable(event);
+        eventSnapshot = snapshotHookEventFields(event);
       } catch (error) {
         eventFieldsUnreadable = true;
         throw error;
       }
-      const toolName = toolNameOf(event);
-      const agent = agentOf(event);
+      const source = eventSnapshot;
+      const toolName = toolNameOf(source);
+      const agent = agentOf(source);
       const display = boundedEcho(agent === "" ? "<unknown>" : agent);
       // #238/#384: narrator is files-only (GT §4.1) — deny board_post and
       // board_wait in the hook as well as in the tool bodies, because
@@ -12180,10 +12646,10 @@ function toolExecuteBeforeHandler(
       // refresh (#384); the mentionsOnly:false any-post park (#321) is the
       // dormant monitor's revival mechanism, not the narrator's. All other
       // agents keep their existing rules (no general role table here).
-      if (isBoardPostTool(toolName) && eventIsNarrator(event)) {
+      if (isBoardPostTool(toolName) && eventIsNarrator(source)) {
         markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
-      if (isBoardWaitTool(toolName) && eventIsNarrator(event)) {
+      if (isBoardWaitTool(toolName) && eventIsNarrator(source)) {
         markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
@@ -12199,7 +12665,7 @@ function toolExecuteBeforeHandler(
         markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx, "tool.execute.before");
       }
       // Swarm subagent-role agents must not spawn subagents (#243).
-      if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(event)) {
+      if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(source)) {
         markDenied(
           event,
           notes,
@@ -12209,7 +12675,7 @@ function toolExecuteBeforeHandler(
         );
       } else if (isSpawnTool(toolName)) {
         // #243-residual (3D1): bound member sessions never spawn, any agent.
-        const boundSessionID = eventSessionID(event);
+        const boundSessionID = eventSessionID(source);
         // #551: workflow-created sessions are parentless host roots; the
         // plugin depth map enforces the host subagent_depth budget here too.
         if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
@@ -12241,11 +12707,13 @@ function toolExecuteBeforeHandler(
       // spawn); other evaluations keep their allow, always loudly.
       let denyCandidate = eventFieldsUnreadable;
       try {
-        const candidateTool = toolNameOf(event);
-        const candidateAgent = agentOf(event);
+        const candidate = eventSnapshot ?? event;
+        const candidateTool = toolNameOf(candidate);
+        const candidateAgent = agentOf(candidate);
         denyCandidate =
           denyCandidate ||
-          ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) && eventIsNarrator(event)) ||
+          ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) &&
+            eventIsNarrator(candidate)) ||
           (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
           (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
           isSpawnTool(candidateTool);
