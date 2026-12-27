@@ -1334,6 +1334,40 @@ function monitorDoneSeq(board: readonly BoardMessage[]): number | null {
   return doneSeq;
 }
 
+/**
+ * #868/#884/#959: monitor record definition shared with core `detectStall` —
+ * a member whose name is `monitor` or matches `/^monitor-\d+$/` is a monitor
+ * record regardless of its declared role, and monitor records/posts are never
+ * live non-monitor watchers or stall evidence.
+ */
+function monitorNormName(raw: string): string {
+  return raw.trim().replace(/^@+/, "").toLowerCase();
+}
+
+function isMonitorIdentityName(name: string): boolean {
+  const normalized = monitorNormName(name);
+  return normalized === "monitor" || /^monitor-\d+$/.test(normalized);
+}
+
+function isMonitorMemberRecord(member: Pick<MemberRecord, "name" | "role">): boolean {
+  return member.role.trim().toLowerCase() === "monitor" || isMonitorIdentityName(member.name);
+}
+
+/** Non-monitor board head seq (#868/#916), excluding monitor identities and monitor-role records. */
+function monitorNonMonitorHeadSeq(board: readonly BoardMessage[], members: readonly MemberRecord[]): number {
+  const memberByNormName = new Map<string, MemberRecord>();
+  for (const member of members) memberByNormName.set(monitorNormName(member.name), member);
+  let maxSeq = 0;
+  for (const message of board) {
+    const author = monitorNormName(message.from);
+    if (isMonitorIdentityName(author)) continue;
+    const member = memberByNormName.get(author);
+    if (member !== undefined && isMonitorMemberRecord(member)) continue;
+    if (message.seq > maxSeq) maxSeq = message.seq;
+  }
+  return maxSeq;
+}
+
 /** Slice-change signature: board head + every member's state/updatedAt (§3.5 poll-break rule). */
 function monitorSignature(members: readonly MemberRecord[], headSeq: number): string {
   return JSON.stringify([headSeq, members.map((member) => [member.name, member.state, member.updatedAt])]);
@@ -1418,9 +1452,14 @@ async function monitorQuotaScan(
   // update (surface collected get failures), so the monitor never pushes the
   // head past doneSeq and dormant(done) remains reachable.
   const freshBoard = readBoard(runDir, 0);
-  const freshHeadSeq = freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
   const freshDoneSeq = monitorDoneSeq(freshBoard);
-  if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+  // #960: compare the NON-monitor board head against doneSeq, matching
+  // detectStall/monitor_wait — a monitor post landing during the scan must
+  // not defeat the #739 post-done guard.
+  if (
+    freshDoneSeq !== null &&
+    monitorNonMonitorHeadSeq(freshBoard, loadMembers(runDir).members) === freshDoneSeq
+  ) {
     for (const result of scanResults) {
       if (result.failure !== null) failures.push(result.failure);
     }
@@ -1435,7 +1474,9 @@ async function monitorQuotaScan(
     }
     const { target, rawGet } = result;
     const { member, declared, quotaKey, mustWarnQuota, mustWarnError } = target;
-    if (mustWarnQuota && quotaKey !== null && declared !== undefined) {
+    // #1050: concurrent slices share warnedQuota; re-check after the awaited
+    // session.get right before the synchronous post+add so only one posts.
+    if (mustWarnQuota && quotaKey !== null && declared !== undefined && !state.warnedQuota.has(quotaKey)) {
       const spent = tokenSnapshotOf(isRecord(rawGet) ? safeGet(rawGet, "tokens") : undefined).total;
       if (spent >= declared) {
         try {
@@ -1449,7 +1490,8 @@ async function monitorQuotaScan(
         }
       }
     }
-    if (mustWarnError) {
+    const errorKey = `error:${member.name}`;
+    if (mustWarnError && !state.warnedQuota.has(errorKey)) {
       const outcome = parseSessionGet(rawGet).outcome;
       if (outcome !== null && outcome.toLowerCase().includes("error")) {
         try {
@@ -1468,7 +1510,7 @@ async function monitorQuotaScan(
           } catch (updateError) {
             failures.push(detailText(updateError));
           }
-          state.warnedQuota.add(`error:${member.name}`);
+          state.warnedQuota.add(errorKey);
         } catch (error) {
           failures.push(detailText(error));
         }
@@ -1759,6 +1801,31 @@ function hostCallTimeoutMs(method: string): number {
     if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= HOST_WAIT_TIMEOUT_MS) return parsed;
   }
   return method === "wait" ? HOST_WAIT_TIMEOUT_MS : HOST_CALL_TIMEOUT_MS;
+}
+
+/** #962: scheduling/posting grace over a valid park duration for host `tool.call`. */
+const PARK_TOOL_CALL_GRACE_MS = 1_000;
+
+/**
+ * #962: `call_tool` to a valid park tool (`board_wait`/`monitor_wait`,
+ * documented timeoutMs 0..55000) must outlive the requested park: the host
+ * tool.call bound is at least the requested park plus grace — never the 30s
+ * control-plane deadline or a shorter TEAMWORK_HOST_TIMEOUT_MS override.
+ * Non-park tools keep the control-plane bound; invalid timeoutMs values are
+ * rejected by the tool itself and fall back to the default park duration.
+ */
+function hostToolCallTimeoutMs(bareName: string, callArgs: Record<string, unknown>): number {
+  const base = hostCallTimeoutMs("call");
+  if (bareName !== "board_wait" && bareName !== "monitor_wait") return base;
+  const requested = Object.hasOwn(callArgs, "timeoutMs") ? callArgs["timeoutMs"] : undefined;
+  const parkMs =
+    typeof requested === "number" &&
+    Number.isInteger(requested) &&
+    requested >= 0 &&
+    requested <= BOARD_WAIT_MAX_TIMEOUT_MS
+      ? requested
+      : BOARD_WAIT_DEFAULT_TIMEOUT_MS;
+  return Math.max(base, parkMs + PARK_TOOL_CALL_GRACE_MS);
 }
 
 /**
@@ -2415,12 +2482,17 @@ function forkContextTail(raw: unknown): string {
   return chars.slice(start).join("");
 }
 
-/** `session.create` result id (`{id}` proven; `{sessionID}` tolerated). */
+/** `session.create` result id (`{id}` proven; `{sessionID}` tolerated); trimmed (#974). */
 function createdSessionID(raw: unknown): string | null {
-  if (typeof raw === "string" && raw.trim() !== "") return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed !== "" ? trimmed : null;
+  }
   if (!isRecord(raw)) return null;
   const id = safeGet(raw, "id") ?? safeGet(raw, "sessionID");
-  return typeof id === "string" && id.trim() !== "" ? id : null;
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim();
+  return trimmed !== "" ? trimmed : null;
 }
 
 /** Fetch and cap a fork source's context tail into the prompt prefix (zero side effects on failure). */
@@ -2825,11 +2897,19 @@ function snapshotWorkflowArgs(value: unknown, maxBytes: number): unknown {
         notSerializable(frame.path, "symbol-keyed properties");
       }
       if (Array.isArray(current)) {
-        for (const key of Object.keys(current)) {
+        const arrayKeys = Object.keys(current);
+        for (const key of arrayKeys) {
           const index = Number(key);
           if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
             notSerializable(frame.path, "array with non-index properties");
           }
+        }
+        // #965: every own property name except the standard non-enumerable
+        // `length` must be one of the enumerable index keys; otherwise a
+        // non-enumerable own property (named or indexed) would be silently
+        // dropped from the snapshot (mirrors the object branch below).
+        if (Object.getOwnPropertyNames(current).length !== arrayKeys.length + 1) {
+          notSerializable(frame.path, "non-enumerable properties");
         }
         chargeWorkflowArgsBytes(budget, 2 + (current.length > 0 ? current.length - 1 : 0));
         const out: unknown[] = [];
@@ -3919,6 +3999,7 @@ function validateJsonSchema(
 /** Parse a script-supplied schema (object or JSON string); undefined = none. */
 function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined) return undefined;
+  let schema: Record<string, unknown>;
   if (typeof raw === "string") {
     let parsed: unknown;
     try {
@@ -3930,10 +4011,18 @@ function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined 
     if (findNonFiniteJsonNumber(parsed) !== null) {
       throw new WorkflowError("agent schema contains a non-finite number");
     }
-    return parsed;
+    schema = parsed;
+  } else {
+    if (!isRecord(raw)) throw new WorkflowError("agent schema must be a JSON Schema object or JSON string");
+    schema = raw;
   }
-  if (!isRecord(raw)) throw new WorkflowError("agent schema must be a JSON Schema object or JSON string");
-  return raw;
+  // #993: static keyword-shape validation runs BEFORE any host side effect
+  // (session.create/prompt/wait/context), matching the schema-less #346 gate.
+  const shapeErrors = validateJsonSchemaShape(schema, "$");
+  if (shapeErrors.length > 0) {
+    throw new WorkflowError(`agent schema invalid: ${shapeErrors.slice(0, 3).join("; ")}`);
+  }
+  return schema;
 }
 
 /**
@@ -5277,14 +5366,17 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (limitsArg !== undefined && !isRecord(limitsArg)) {
       throw new WorkflowError("with_budget(fn, limits) requires a limits object {max_tokens?, max_agents?, max_seconds?|timeout?}");
     }
-    const limits: Record<string, unknown> = limitsArg ?? {};
+    // #963: own-key discipline — a null-prototype default and own-property
+    // reads so Object.prototype limit keys never leak into the budget.
+    const limits: Record<string, unknown> =
+      limitsArg ?? (Object.create(null) as Record<string, unknown>);
     for (const key of Object.keys(limits)) {
       if (!["max_tokens", "max_agents", "max_seconds", "timeout"].includes(key)) {
         throw new WorkflowError(`with_budget limits: unknown field ${boundedEcho(key)}`);
       }
     }
     const limitNumber = (key: string): number | undefined => {
-      const value = limits[key];
+      const value = Object.hasOwn(limits, key) ? limits[key] : undefined;
       if (value === undefined) return undefined;
       if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
         throw new WorkflowError(`with_budget limits.${key} must be a non-negative finite number`);
@@ -5527,7 +5619,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
                 callArgs,
               ),
               `host tool.call ${name}`,
-              hostCallTimeoutMs("call"),
+              hostToolCallTimeoutMs(bareName, callArgs),
             ),
           ),
         );
@@ -5645,7 +5737,11 @@ async function runWorkflowSpec(
   argsValue: unknown,
 ): Promise<unknown> {
   assertBudgetScopeActive();
-  const steps = spec["steps"];
+  const ownRead = (container: Record<string, unknown> | unknown[], key: string): unknown =>
+    Object.hasOwn(container, key) ? (container as Record<string, unknown>)[key] : undefined;
+  // #963: own-property reads only — polluted Object.prototype must not inject
+  // spec steps/fields into a workflow that never declared them.
+  const steps = ownRead(spec, "steps");
   if (!Array.isArray(steps)) throw new WorkflowError("workflow spec.steps must be an array");
   if (steps.length > 512) throw new WorkflowError("workflow spec.steps exceeds the 512-step cap");
   const env: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -5655,6 +5751,7 @@ async function runWorkflowSpec(
   const trace: unknown[] = [];
   const AGENT_FIELDS = ["prompt", "schema", "opts"] as const;
   const AGENT_MANY_FIELDS = ["items", "prompt", "schema", "opts", "mode"] as const;
+  const BUDGET_FIELDS = ["limits", "steps"] as const;
   const assertStepFields = (
     record: Record<string, unknown>,
     label: string,
@@ -5666,8 +5763,6 @@ async function runWorkflowSpec(
       }
     }
   };
-  const ownRead = (container: Record<string, unknown> | unknown[], key: string): unknown =>
-    Object.hasOwn(container, key) ? (container as Record<string, unknown>)[key] : undefined;
   // Per-item context for agentMany templates ($template {{item}}/{{index}}),
   // carried in AsyncLocalStorage so parallel items never share it (a plain
   // module variable corrupts concurrent runOne invocations).
@@ -5791,7 +5886,7 @@ async function runWorkflowSpec(
       case "agentMany": {
         if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
         assertStepFields(body, "agentMany step", AGENT_MANY_FIELDS);
-        const items = await evalExpr(body["items"]);
+        const items = await evalExpr(ownRead(body, "items"));
         if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
         // #408: agentMany fan-out (parallel AND pipeline) is capped per
         // step — items arrive via {$args:true} or literals alike.
@@ -5800,11 +5895,12 @@ async function runWorkflowSpec(
             `agentMany items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
           );
         }
-        const mode = body["mode"] === undefined ? "parallel" : body["mode"];
+        const modeRaw = ownRead(body, "mode");
+        const mode = modeRaw === undefined ? "parallel" : modeRaw;
         if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
         const runOne = async (item: unknown, index: number): Promise<unknown> =>
           itemContext.run({ item, index }, async () => {
-            const promptValue = await evalExpr(body["prompt"]);
+            const promptValue = await evalExpr(ownRead(body, "prompt"));
             if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
             const schema = Object.hasOwn(body, "schema") ? await evalExpr(body["schema"]) : undefined;
             const opts = Object.hasOwn(body, "opts") ? await evalExpr(body["opts"]) : undefined;
@@ -5818,8 +5914,16 @@ async function runWorkflowSpec(
       }
       case "budget": {
         if (!isRecord(body)) throw new WorkflowError("budget step requires {limits, steps}");
-        const limits = await evalExpr(body["limits"]);
-        const inner = body["steps"];
+        // #964: closed-shape budget grammar; #963: own-key reads only.
+        assertStepFields(body, "budget step", BUDGET_FIELDS);
+        if (!Object.hasOwn(body, "limits")) throw new WorkflowError("budget step requires limits");
+        const limits = await evalExpr(ownRead(body, "limits"));
+        if (!isRecord(limits)) {
+          throw new WorkflowError(
+            "budget step limits must be an object {max_tokens?, max_agents?, max_seconds?|timeout?}",
+          );
+        }
+        const inner = ownRead(body, "steps");
         if (!Array.isArray(inner)) throw new WorkflowError("budget.steps must be an array");
         const value = await primitives.with_budget(async () => {
           let innerLast: unknown = undefined;
@@ -6938,11 +7042,17 @@ function registerTools(
             reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
-          // #737: a workflow parked here via call_tool must wake promptly when
-          // its owning record is cancelled (or its budget scope expires), not
-          // wait out the full park timeout before cleanup can remove sessions.
+          // #737/#962: a workflow parked here via call_tool must wake promptly
+          // when its owning record is cancelled, settled (including an
+          // abandoned nested call after host timeout), or its budget scope
+          // expires, not wait out the full park timeout before cleanup can
+          // remove sessions — and never mutate receipts post-settle.
           const activeWorkflow = currentWorkflowRecord();
-          if (activeWorkflow?.cancelled === true || budgetScopeCancelled()) {
+          if (
+            activeWorkflow?.cancelled === true ||
+            activeWorkflow?.settled === true ||
+            budgetScopeCancelled()
+          ) {
             reportReceipts();
             return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
           }
@@ -8666,29 +8776,6 @@ function registerTools(
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
         const state = monitorStateFor(setupState, runId, callSessionID(callCtx) ?? agent);
-        const nonMonitorHeadSeq = (
-          board: readonly BoardMessage[],
-          members: readonly MemberRecord[],
-        ): number => {
-          const memberByNormName = new Map<string, MemberRecord>();
-          for (const member of members) {
-            memberByNormName.set(member.name.trim().replace(/^@+/, "").toLowerCase(), member);
-          }
-          const isMonitorIdentity = (name: string): boolean =>
-            name === "monitor" || /^monitor-\d+$/.test(name);
-          const isMonitorRecord = (member: Pick<MemberRecord, "name" | "role">): boolean =>
-            member.role.trim().toLowerCase() === "monitor" ||
-            isMonitorIdentity(member.name.trim().toLowerCase());
-          let maxSeq = 0;
-          for (const message of board) {
-            const author = message.from.trim().replace(/^@+/, "").toLowerCase();
-            if (isMonitorIdentity(author)) continue;
-            const member = memberByNormName.get(author);
-            if (member !== undefined && isMonitorRecord(member)) continue;
-            if (message.seq > maxSeq) maxSeq = message.seq;
-          }
-          return maxSeq;
-        };
         const callDeadline = Date.now() + timeoutMs;
         let lastReport: StallReport | null = null;
         for (;;) {
@@ -8713,7 +8800,7 @@ function registerTools(
             return jsonResult({ outcome: "aborted", report });
           }
           const hasLiveNonMonitor = members.some(
-            (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
+            (member) => member.state !== "killed" && !isMonitorMemberRecord(member),
           );
           if (!hasLiveNonMonitor) {
             state.quietStreak = 0;
@@ -8722,7 +8809,7 @@ function registerTools(
           }
           // #916: match detectStall's non-monitor head (#868) so monitor posts
           // never keep dormant(done) from firing after coordinator [done].
-          if (doneSeq !== null && nonMonitorHeadSeq(board, members) === doneSeq) {
+          if (doneSeq !== null && monitorNonMonitorHeadSeq(board, members) === doneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
@@ -8762,7 +8849,7 @@ function registerTools(
           const freshHeadSeq =
             freshBoard.length > 0 ? (freshBoard[freshBoard.length - 1]?.seq ?? 0) : 0;
           const freshHasLiveNonMonitor = freshMembers.some(
-            (member) => member.state !== "killed" && member.role.trim().toLowerCase() !== "monitor",
+            (member) => member.state !== "killed" && !isMonitorMemberRecord(member),
           );
           if (!freshHasLiveNonMonitor) {
             state.quietStreak = 0;
@@ -8770,7 +8857,7 @@ function registerTools(
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
           const freshDoneSeq = monitorDoneSeq(freshBoard);
-          if (freshDoneSeq !== null && nonMonitorHeadSeq(freshBoard, freshMembers) === freshDoneSeq) {
+          if (freshDoneSeq !== null && monitorNonMonitorHeadSeq(freshBoard, freshMembers) === freshDoneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
@@ -8832,7 +8919,7 @@ function registerTools(
             // mid-task, or a later failed turn would have no watcher left.
             // Only nobody-working quiet slices count toward dormancy.
             const anyWorking = sliceMembers.some(
-              (member) => member.state === "working" && member.role.trim().toLowerCase() !== "monitor",
+              (member) => member.state === "working" && !isMonitorMemberRecord(member),
             );
             if (anyWorking) {
               state.quietStreak = 0;
@@ -9426,11 +9513,11 @@ function checkedWorkflowToolText(name: string, bareName: string, toolText: strin
   throw new BudgetExceeded(`call_tool ${boundedEcho(name)} failed: ${boundedEcho(detail)}`);
 }
 
-/** #879: host abort OR owning workflow cancelled OR active with_budget scope expired (mirrors board_wait #737). */
+/** #879/#962: host abort OR owning workflow cancelled/settled OR active with_budget scope expired (mirrors board_wait #737). */
 function monitorCallAborted(callCtx: unknown): boolean {
   if (callAborted(callCtx)) return true;
   const activeWorkflow = currentWorkflowRecord();
-  return activeWorkflow?.cancelled === true || budgetScopeCancelled();
+  return activeWorkflow?.cancelled === true || activeWorkflow?.settled === true || budgetScopeCancelled();
 }
 
 /** #881: a confirmed session.remove is global truth — every record tracking the ID clears pending/inFlight/provenance without losing createdSessions budget counts (#553). */
