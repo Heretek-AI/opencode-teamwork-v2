@@ -34,9 +34,10 @@
  *                                                              adapter enriches via readBoard length)
  *   resolveRunDir(projectDir, runId, { xdgDataHome? })      -> runDir; readBoard(runDir, sinceSeq, opts)
  * `CliIO.env.XDG_DATA_HOME` (when non-blank) becomes the store's `xdgDataHome` option;
- * when omitted or blank/whitespace, it falls back to `~/.local/share` (matching `doctor`'s
- * `probeStoreWritable`, never leaking ambient `process.env.XDG_DATA_HOME` across an
- * injected `CliIO.env`). Return normalization tolerates shape variants, and
+ * when omitted or blank/whitespace, it falls back to `$HOME/.local/share` (matching
+ * `doctor`'s `probeStoreWritable`, using injected `CliIO.env.HOME` when non-blank
+ * absolute and the process home otherwise — never leaking ambient
+ * `process.env.XDG_DATA_HOME` across an injected `CliIO.env`, #990). Return normalization tolerates shape variants, and
  * `--since`/`--member` filtering is applied CLI-side too: `--member` filters
  * via core `messagesFor` over the normalized readBoard results (the §4.1 wake
  * rule itself lives only in core — `wakesCliMember` delegates to
@@ -58,6 +59,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -130,7 +132,7 @@ export const HELP_LINES: readonly string[] = [
   USAGE,
   "Commands:",
   "  doctor                                  versions, config and plugin diagnostics (always exits 0; problems are WARN lines)",
-  "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete) with member sublines when members exist; exit 1 if any run is corrupt or its board/members are unreadable/missing",
+  "  status [--project <dir>]                list runs (runId, createdAt, messages, incomplete) with member sublines when members exist; exit 1 if any run is corrupt, its board/members are unreadable/missing, its view.json/plan.json are corrupt/unreadable, or its board lock is stale/unknown/uncheckable",
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
   "  board <runId> [--since N] [--member name] [--channel <name|*>] [--project <dir>]   print board messages as #seq from: text (home-channel filtered with --channel)",
   "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
@@ -179,13 +181,27 @@ export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
 
 export type EnvMap = Record<string, string | undefined>;
 
+/**
+ * #990: injected-env home resolution. A non-blank absolute `env.HOME` is
+ * honored for the `~`-relative fallbacks (`~/.config`, `~/.local/share`), so
+ * an embedder passing an isolated `CliIO.env` never reads/writes the ambient
+ * host home; blank/relative HOME values fall back to the process home (never
+ * cwd-relative, matching the XDG rule).
+ */
+function effectiveHomeDir(env: EnvMap): string {
+  const raw = env["HOME"];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed !== "" && isAbsolute(trimmed) ? trimmed : homedir();
+}
+
 export function opencodeConfigPath(env: EnvMap = process.env): string {
   // #328: empty/blank XDG_CONFIG_HOME means unset (core's #319 rule for the
   // data home), and a relative value must never resolve against cwd — both
   // fall back to ~/.config instead of reading a stray ./opencode/ config.
+  // #990: `~` follows injected env.HOME when it is non-blank and absolute.
   const raw = env["XDG_CONFIG_HOME"];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  const base = trimmed !== "" && isAbsolute(trimmed) ? trimmed : join(homedir(), ".config");
+  const base = trimmed !== "" && isAbsolute(trimmed) ? trimmed : join(effectiveHomeDir(env), ".config");
   return join(base, "opencode", "opencode.json");
 }
 
@@ -581,6 +597,9 @@ const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
  * It enforces the same timeout SIGKILL (#152) and per-stream byte cap
  * (#431, overflow kills the target), reporting one JSON line with base64
  * streams (#852: JSON escaping expands 16MiB NUL to ~96MiB > maxBuffer).
+ * #1025: overflow is only armed while the direct child is still running;
+ * a background grandchild flooding stdout during the post-exit drain grace
+ * must not override the direct child's exit status with false ENOBUFS.
  * Written to a fresh 0600 temp dir per probe, removed afterwards; if it
  * cannot run, the caller falls back to the direct spawnSync path.
  */
@@ -596,6 +615,7 @@ const stderrChunks = [];
 let outBytes = 0;
 let errBytes = 0;
 let overflow = false;
+let exited = false;
 let timedOut = false;
 let errorCode = null;
 let errorMessage = "";
@@ -630,14 +650,15 @@ child.on("error", function (err) {
 child.stdout.on("data", function (chunk) {
   outBytes += chunk.length;
   if (outBytes <= maxBytes) { stdoutChunks.push(chunk); }
-  else if (!overflow) { overflow = true; killTarget(); }
+  else if (!exited && !overflow) { overflow = true; killTarget(); }
 });
 child.stderr.on("data", function (chunk) {
   errBytes += chunk.length;
   if (errBytes <= maxBytes) { stderrChunks.push(chunk); }
-  else if (!overflow) { overflow = true; killTarget(); }
+  else if (!exited && !overflow) { overflow = true; killTarget(); }
 });
 child.on("exit", function (code, signal) {
+  exited = true;
   setTimeout(function () { finish(code, signal); }, 25);
 });
 `;
@@ -686,6 +707,20 @@ function probeViaSupervisor(
     if (rec["timedOut"] === true) return { status: "timeout" };
     if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
     if (rec["overflow"] === true) {
+      // #1025: when the direct child exits cleanly with a parseable version
+      // line, a background grandchild flooding stdout past the cap (possibly
+      // before the exit event is delivered) must not turn the good exit into
+      // a false ENOBUFS failure. A killed/signalled or version-less output
+      // still fails closed as ENOBUFS below.
+      const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
+      const overflowSignal = rec["signal"];
+      const cleanExit =
+        overflowStatus === 0 &&
+        (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
+      const versionLine = firstLine(reportStdout.slice(0, 512));
+      if (cleanExit && isVersionLine(versionLine)) {
+        return { status: "ok", version: versionLine };
+      }
       return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
     }
     if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
@@ -969,7 +1004,8 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   type StoreOptions = { xdgDataHome?: string };
   const storeOpts = (env: EnvMap): StoreOptions => {
     const xdg = env["XDG_DATA_HOME"];
-    const fallbackXdg = join(homedir(), ".local", "share");
+    // #990: the `~/.local/share` fallback follows injected env.HOME.
+    const fallbackXdg = join(effectiveHomeDir(env), ".local", "share");
     return {
       xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg,
     };
@@ -1402,8 +1438,24 @@ function checkPluginCandidate(path: string): PluginCheck {
     else if (stat.size === 0) result = { state: "invalid", path, reason: "empty file" };
     else if (stat.size > PLUGIN_CANDIDATE_MAX_BYTES) result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
     else {
-      const syntaxError = pluginSyntaxError(path, readFileSync(fd, "utf8"));
-      result = syntaxError === null ? { state: "ok", path } : { state: "invalid", path, reason: syntaxError };
+      // #1024: bounded read from the same fd. fstat size can change before
+      // the read; read at most cap+1 bytes and fail closed as too large if
+      // the file grew past the cap concurrently (never read to EOF).
+      const buffer = Buffer.allocUnsafe(PLUGIN_CANDIDATE_MAX_BYTES + 1);
+      let total = 0;
+      for (;;) {
+        const remaining = buffer.length - total;
+        if (remaining <= 0) break;
+        const bytesRead = readSync(fd, buffer, total, remaining, total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      if (total > PLUGIN_CANDIDATE_MAX_BYTES) {
+        result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
+      } else {
+        const syntaxError = pluginSyntaxError(path, buffer.toString("utf8", 0, total));
+        result = syntaxError === null ? { state: "ok", path } : { state: "invalid", path, reason: syntaxError };
+      }
     }
   } catch (error) {
     result = { state: "invalid", path, reason: errorMessageOf(error) };
@@ -1445,7 +1497,8 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
   let storePath: string;
   try {
     const xdg = env["XDG_DATA_HOME"];
-    const fallbackXdg = join(homedir(), ".local", "share");
+    // #990: the fallback store follows injected env.HOME, not ambient host home.
+    const fallbackXdg = join(effectiveHomeDir(env), ".local", "share");
     storePath = storeRootPath({ xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg });
   } catch (error) {
     return { storeWritable: false, storeError: errorMessageOf(error) };
@@ -2222,6 +2275,17 @@ function isSpacedFlagLikeValue(value: string): boolean {
   return value.startsWith("-");
 }
 
+// #1018: value-taking flags per command (space form). A `--project` token
+// immediately after one of these was typed where that flag's value belongs;
+// it must stay in `rest` so the command parser applies the #365 flag-like
+// value refusal (exit 2) instead of preprocessing extracting `--project` and
+// exposing the following token as a valid value.
+const NO_VALUE_FLAGS: ReadonlySet<string> = new Set();
+const BOARD_VALUE_FLAGS: ReadonlySet<string> = new Set(["--since", "--member", "--channel"]);
+const WAKE_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text"]);
+const ADD_VALUE_FLAGS: ReadonlySet<string> = new Set(["--brief", "--role", "--workspace", "--model"]);
+const TIERS_VALUE_FLAGS: ReadonlySet<string> = new Set(["--clear"]);
+
 /**
  * Extracts `--project <dir>` / `--project=<dir>` tokens; returns remainder.
  * Strict (#146): empty values, a flag-like value token, a missing value and
@@ -2229,8 +2293,14 @@ function isSpacedFlagLikeValue(value: string): boolean {
  * `--` ends option parsing (#539): the terminator is dropped and every
  * following token is appended verbatim to `rest` (literal `--project`,
  * later `--`, free text), so free-text operands can mention flags safely.
+ * #1018: `valueFlags` names the current command's space-form value-taking
+ * flags; `--project` immediately after one is left in `rest` for the
+ * command parser's flag-like value refusal.
  */
-function takeProjectFlag(args: string[]): ProjectFlagResult {
+function takeProjectFlag(
+  args: string[],
+  valueFlags: ReadonlySet<string> = NO_VALUE_FLAGS,
+): ProjectFlagResult {
   const rest: string[] = [];
   let projectDir: string | undefined;
   let seen = false;
@@ -2240,7 +2310,9 @@ function takeProjectFlag(args: string[]): ProjectFlagResult {
       rest.push(...args.slice(i + 1));
       break;
     }
-    if (arg === "--project" || arg.startsWith("--project=")) {
+    const previousToken = i > 0 ? args[i - 1] : undefined;
+    const followsValueFlag = previousToken !== undefined && valueFlags.has(previousToken);
+    if (!followsValueFlag && (arg === "--project" || arg.startsWith("--project="))) {
       if (seen) return { projectDir, rest, error: "--project given more than once" };
       seen = true;
       let value: string | undefined;
@@ -2626,14 +2698,21 @@ function parseMemberFlag(arg: string, rest: string[], i: number): MemberParse | 
 
 type ChannelParse = { status: "error" } | { status: "ok"; channel: string };
 
-/** `#318` `--channel`: `"*"` (all) or a strict core channel name. */
+/**
+ * `#318` `--channel`: `"*"` (all) or a strict core channel name.
+ * #1022: normalize the query like core readBoardForChannel / plugin
+ * board_read (trim, strip `@+#`/`@`/`#`, lowercase) BEFORE validation, so
+ * `OPS`, `@#ops`, `#ops` resolve to the same channel as `ops`.
+ */
 function parseChannelFlag(arg: string, rest: string[], i: number): ChannelParse | undefined {
   if (!isFlagPresent(arg, "--channel")) return undefined;
   const value = flagValue(arg, rest, i, "--channel");
   if (value === undefined || value.trim().length === 0) return { status: "error" };
   const trimmed = value.trim();
-  if (trimmed !== "*" && !CHANNEL_PATTERN.test(trimmed)) return { status: "error" };
-  return { status: "ok", channel: trimmed };
+  if (trimmed === "*") return { status: "ok", channel: trimmed };
+  const normalized = normalizeChannelForCompare(trimmed);
+  if (normalized === "" || !CHANNEL_PATTERN.test(normalized)) return { status: "error" };
+  return { status: "ok", channel: normalized };
 }
 
 interface ParsedBoardArgs {
@@ -2697,7 +2776,7 @@ type BoardArgsParse =
 function parseBoardArgs(args: string[]): BoardArgsParse {
   const runId = args[0];
   if (!isRunIdToken(runId)) return { ok: false, message: undefined };
-  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), BOARD_VALUE_FLAGS);
   if (projectError !== undefined) return { ok: false, message: projectError };
   const values: BoardFlagValues = { since: undefined, member: undefined, channel: undefined };
   const handled = new Set<number>();
@@ -2812,9 +2891,9 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
-/** #754: exact core `normalizeChannelForCompare` behavior (core helper is unexported). */
+/** #754/#1019: exact core `normalizeChannelForCompare` behavior (core helper is unexported). */
 function normalizeChannelForCompare(raw: string): string {
-  return raw.trim().replace(/^@#/, "").replace(/^[@#]/, "").toLowerCase();
+  return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
 /** Resolve a runId through the seam; a missing seam op is a runtime ERROR (exit 1 via main). */
@@ -3001,7 +3080,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   }
   const memberError = memberArgShapeError(member);
   if (memberError !== undefined) return flagErrorExit(io, memberError);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), WAKE_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   let text: string | undefined;
   for (let i = 0; i < rest.length; i += 1) {
@@ -3141,7 +3220,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), ADD_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (!MEMBER_PATTERN.test(name)) {
     return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
@@ -3348,14 +3427,19 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     // when commitsAhead is 0; only an explicit landed:true may proceed.
     const landed = land["landed"] === true;
     if (!landed) {
-      // #859: land cannot clear a dirty commitsAhead=0 veto, so never advise
-      // it there; only committed-but-unmerged work needs `land` first.
-      const hint =
-        commitsAhead === 0
-          ? "commit or discard the uncommitted/dirty changes first, or re-run with --force"
-          : "land its workspace first, or re-run with --force";
+      // #1015: landMemberWorkspace only returns {landed, commitsAhead}; read
+      // the refreshed member workspace to surface the dirty veto even when
+      // commitsAhead>0. A dirty tree cannot be cleared by `land` (dirty work
+      // still vetoes kill), so never advise landing while dirty (#859).
+      const refreshedRecord = asRecord(await getMemberFn(runDir, canonical, { projectDir, env: io.env }));
+      const workspace = asRecord(refreshedRecord?.["workspace"]);
+      const dirty = workspace?.["dirty"] === true;
+      const dirtyCause = dirty || commitsAhead === 0;
+      const hint = dirtyCause
+        ? "commit or discard the uncommitted/dirty changes first, or re-run with --force"
+        : "land its workspace first, or re-run with --force";
       throw new Error(
-        `member ${canonical} has unlanded work (commitsAhead=${commitsAhead}${commitsAhead === 0 ? "; uncommitted/dirty workspace" : ""}): ${hint}`,
+        `member ${canonical} has unlanded work (commitsAhead=${commitsAhead}${dirtyCause ? "; uncommitted/dirty workspace" : ""}): ${hint}`,
       );
     }
   }
@@ -3432,7 +3516,7 @@ type TiersArgsParse = { ok: true; parsed: ParsedTiersArgs } | { ok: false; messa
 function parseTiersArgs(args: string[]): TiersArgsParse {
   const runId = args[0];
   if (!isRunIdToken(runId)) return { ok: false, message: "usage" };
-  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), TIERS_VALUE_FLAGS);
   if (projectError !== undefined) return { ok: false, message: projectError };
   let seenList = false;
   let clearTier: string | undefined;
@@ -3680,8 +3764,16 @@ interface ParsedVersionToken {
   suffix: string | undefined;
 }
 
+// #1017: anchored full-string version token aligned with SEMVERISH. Without
+// the anchors, malformed versions with trailing junk or extra numeric
+// components (1.4.4rc1, 1.4.4.0-rc.1, 1.4.4foo, 1.4.4+, 2.6.7.1) matched the
+// numeric triple with suffix undefined and silently passed floor/baseline
+// checks. Digit groups are bounded and dot-separated (linear, CodeQL-safe).
+const PARSED_VERSION_PATTERN =
+  /^[^\d]{0,32}(\d{1,6})\.(\d{1,6})\.(\d{1,6})([-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+
 function parseVersionToken(text: string): ParsedVersionToken | null {
-  const match = /(\d+)\.(\d+)\.(\d+)([-+][0-9A-Za-z.-]*)?/.exec(text);
+  const match = PARSED_VERSION_PATTERN.exec(text.trim().slice(0, 256));
   if (match === null) return null;
   return {
     triple: [Number(match[1]), Number(match[2]), Number(match[3])],
