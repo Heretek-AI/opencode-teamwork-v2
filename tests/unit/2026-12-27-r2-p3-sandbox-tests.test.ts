@@ -623,7 +623,6 @@ describe("run.sh --backend validation and dispatch (#1043)", () => {
     expect(mockRes.status, `${mockRes.stdout}\n${mockRes.stderr}`).toBe(0);
     expect(mockRes.stdout).toContain("agy-sandbox: backend=mock");
     expect(mockRes.stdout).toContain("team=mockteam");
-    expect(existsSync(logPath)).toBe(true);
     const mockCalls = readFileSync(logPath, "utf8").trim().split("\n");
     expect(mockCalls).toHaveLength(1);
     expect(mockCalls[0]).toContain("compose -f");

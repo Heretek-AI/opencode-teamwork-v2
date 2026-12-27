@@ -8218,7 +8218,7 @@ function registerTools(
           type: "string",
           minLength: 1,
           maxLength: MAX_BOARD_TEXT_BYTES,
-          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
+          description: `Prompt text delivered to the bound session (runtime at most ${MAX_BOARD_TEXT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes).`,
         },
       },
       required: ["runId", "name", "text"],
@@ -9080,7 +9080,7 @@ function registerTools(
         script: {
           type: "string",
           maxLength: MAX_WORKFLOW_SCRIPT_BYTES,
-          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes); exactly one of script/scriptPath.`,
+          description: `Declarative workflow spec JSON (runtime at most ${MAX_WORKFLOW_SCRIPT_BYTES} UTF-8 bytes; schema counts characters, runtime counts UTF-8 bytes); exactly one of script/scriptPath.`,
         },
         scriptPath: { type: "string", minLength: 1, description: "Path to a workflow script file (≤256KiB, symlinks refused); exactly one of script/scriptPath." },
         description: {
@@ -9362,17 +9362,11 @@ function registerTools(
         if (record === undefined) {
           if (cancel === true && foreignWorkflowRecordExists(setupState, workflowId)) {
             // #997: a workflow owned by another setup (project) is not
-            // disclosed and not cancellable here; cancellation is idempotent,
-            // so report cancelled:false without touching the foreign record.
-            return jsonResult({
-              workflowId,
-              status: "failed",
-              cancelled: false,
-              error: {
-                name: "InputError",
-                message: `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
-              },
-            });
+            // disclosed and not cancellable here; use the same InputError
+            // path as any unknown id so guard returns ERROR: content.
+            throw new InputError(
+              `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
+            );
           }
           throw new InputError(
             `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,

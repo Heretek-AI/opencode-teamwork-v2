@@ -521,6 +521,7 @@ function collectSpecifierLiterals(text) {
   /** @type {TokenKind} */
   let lastToken = "none";
   let lastKeyword = "";
+  let lastKeywordWasForDeclaration = false;
   let inModuleClause = false;
   /** @type {Array<{ kind: "call" | "group" | "control" | "function-expr", keyword: string | null, openIndex: number, sawSemicolon: boolean, braceDepth: number }>} */
   const parenContext = [];
@@ -786,6 +787,34 @@ function collectSpecifierLiterals(text) {
         // condition `)` restores statement position after it.
         continue;
       }
+      // Track declaration keywords by position, not spelling: a binding
+      // named `using` (e.g. `for (const using of /.../)`) must not suppress
+      // the real for...of operator. `using` itself is only a declaration
+      // keyword at the first for-header position when not directly followed
+      // by the `of` operator (unless a second `of` names the binding).
+      const firstForHeaderToken =
+        topParen !== undefined && skipTrivia(text, topParen.openIndex + 1) === start;
+      let wordIsForDeclarationKeyword =
+        inForHeader && firstForHeaderToken && FOR_DECLARATION_WORDS.has(word);
+      if (wordIsForDeclarationKeyword && word === "using") {
+        const nextStart = skipTrivia(text, i);
+        let nextEnd = nextStart;
+        if (nextStart < n && isIdStartChar(text[nextStart] ?? "")) {
+          nextEnd = nextStart + 1;
+          while (nextEnd < n && isIdPartChar(text[nextEnd] ?? "")) nextEnd += 1;
+        }
+        const nextWord = nextEnd > nextStart ? text.slice(nextStart, nextEnd) : "";
+        if (nextWord === "of") {
+          const afterNext = skipTrivia(text, nextEnd);
+          let afterEnd = afterNext;
+          if (afterNext < n && isIdStartChar(text[afterNext] ?? "")) {
+            afterEnd = afterNext + 1;
+            while (afterEnd < n && isIdPartChar(text[afterEnd] ?? "")) afterEnd += 1;
+          }
+          const afterWord = afterEnd > afterNext ? text.slice(afterNext, afterEnd) : "";
+          wordIsForDeclarationKeyword = afterWord === "of";
+        }
+      }
       // `of` is a regex-allowed keyword only as a for...of operator; in
       // expressions (`of / require("fs") / 2`) it is an identifier operand.
       /** @type {boolean} */
@@ -793,7 +822,7 @@ function collectSpecifierLiterals(text) {
         word === "of" &&
         inForHeader &&
         lastToken === "value" &&
-        !FOR_DECLARATION_WORDS.has(lastKeyword);
+        !(FOR_DECLARATION_WORDS.has(lastKeyword) && lastKeywordWasForDeclaration);
       /** @type {boolean} */
       const regexKeyword =
         (word !== "of" || isForOfOperator) &&
@@ -818,6 +847,7 @@ function collectSpecifierLiterals(text) {
       }
       lastToken = regexKeyword ? "keyword" : "value";
       lastKeyword = afterDot ? "" : word;
+      lastKeywordWasForDeclaration = afterDot ? false : wordIsForDeclarationKeyword;
       continue;
     }
     if (ch >= "0" && ch <= "9") {

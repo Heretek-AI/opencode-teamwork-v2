@@ -3811,16 +3811,28 @@ interface ParsedVersionToken {
 // the anchors, malformed versions with trailing junk or extra numeric
 // components (1.4.4rc1, 1.4.4.0-rc.1, 1.4.4foo, 1.4.4+, 2.6.7.1) matched the
 // numeric triple with suffix undefined and silently passed floor/baseline
-// checks. Digit groups are bounded and dot-separated (linear, CodeQL-safe).
+// checks. Prerelease and build suffixes are independent SemVer components
+// (`1.4.5-canary.1+build.1`); digit groups and suffix runs are bounded
+// (linear, CodeQL-safe).
 const PARSED_VERSION_PATTERN =
-  /^[^\d]{0,32}(\d{1,6})\.(\d{1,6})\.(\d{1,6})([-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+  /^[^\d]{0,32}(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?(?:\+([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?$/;
 
 function parseVersionToken(text: string): ParsedVersionToken | null {
   const match = PARSED_VERSION_PATTERN.exec(text.trim().slice(0, 256));
   if (match === null) return null;
+  const prerelease = match[4];
+  const build = match[5];
+  const suffix =
+    prerelease === undefined
+      ? build === undefined
+        ? undefined
+        : `+${build}`
+      : build === undefined
+        ? `-${prerelease}`
+        : `-${prerelease}+${build}`;
   return {
     triple: [Number(match[1]), Number(match[2]), Number(match[3])],
-    suffix: match[4],
+    suffix,
   };
 }
 

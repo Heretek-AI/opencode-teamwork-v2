@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,6 +142,32 @@ function bundlesUnder(repoRoot: string, teamId: string): string[] {
     .filter((entry) => entry.isDirectory())
     .map((entry) => join(teamDir, entry.name))
     .sort();
+}
+
+function pollingPathWithoutStrace(root: string): string {
+  const dir = join(root, "polling-path");
+  mkdirSync(dir, { recursive: true });
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    if (entry === "" || !existsSync(entry)) continue;
+    let items;
+    try {
+      items = readdirSync(entry, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const item of items) {
+      if (item.name === "strace") continue;
+      if (!item.isFile() && !item.isSymbolicLink()) continue;
+      const dest = join(dir, item.name);
+      if (existsSync(dest)) continue;
+      try {
+        symlinkSync(join(entry, item.name), dest);
+      } catch {
+        continue;
+      }
+    }
+  }
+  return dir;
 }
 
 function runHarness(
@@ -291,17 +318,26 @@ describe("trace-agy 2026-12-27 R2 P3 (#1030) separated credential argv redaction
       const passwordSecret = ["SYNTH_ARG_", "SECRET_", "123"].join("");
       const apiKeySecret = ["SYNTH_APIKEY_", "SECRET_", "456"].join("");
       const settingsSecret = ["SYNTH_SETTINGS_", "SECRET_", "789"].join("");
-      const outcome = runHarness(fixture, [
-        "--model",
-        LOCKED_MODEL,
-        "--password",
-        passwordSecret,
-        "--api-key",
-        apiKeySecret,
-        "--settings",
-        JSON.stringify({ password: settingsSecret }),
-        "--print=hi",
-      ]);
+      const pollingPath = pollingPathWithoutStrace(fixture.root);
+      const outcome = runHarness(
+        fixture,
+        [
+          "--model",
+          LOCKED_MODEL,
+          "--password",
+          passwordSecret,
+          "--api-key",
+          apiKeySecret,
+          "--settings",
+          JSON.stringify({ password: settingsSecret }),
+          "--print=hi",
+        ],
+        {
+          env: {
+            PATH: `${fixture.binDir}${delimiter}${pollingPath}`,
+          },
+        },
+      );
       expect(outcome.status).toBe(0);
       expect(outcome.spawned).toBe(true);
       for (const secret of [passwordSecret, apiKeySecret, settingsSecret]) {
@@ -319,6 +355,66 @@ describe("trace-agy 2026-12-27 R2 P3 (#1030) separated credential argv redaction
       expect(apiKeyIndex).toBeGreaterThanOrEqual(0);
       expect(argv[apiKeyIndex + 1]).toBe("[REDACTED]");
       expect(outcome.subprocessesLog).toContain("proc pid=");
+      expectManifestStrict(outcome.bundle);
+    });
+  }, 30_000);
+});
+
+describe("trace-agy 2026-12-27 R2 P3 (#1030) strace capture branch", () => {
+  test("strace execve argv redacts separated credential flags", () => {
+    withFixture("printf 'FAKE_AGY_RAN\\n'", (fixture) => {
+      const fakeStrace = join(fixture.binDir, "strace");
+      writeFileSync(
+        fakeStrace,
+        String.raw`#!/usr/bin/env python3
+import os, sys
+argv = sys.argv[1:]
+out = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "-o":
+        out = argv[i + 1]
+        i += 2
+    elif a in ("-e", "-s"):
+        i += 2
+    elif a == "-f" or a.startswith("-"):
+        i += 1
+    else:
+        break
+cmd = argv[i:]
+def q(s):
+    e = s.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + e + '"'
+line = "4242 execve(%s, [%s], 0x0) = 0\n" % (q(cmd[0]), ", ".join(q(x) for x in cmd))
+with open(out, "w", encoding="utf-8") as f:
+    f.write(line)
+os.execvp(cmd[0], cmd)
+`,
+      );
+      chmodSync(fakeStrace, 0o755);
+      const passwordSecret = ["SYNTH_STRACE_", "SECRET_", "123"].join("");
+      const apiKeySecret = ["SYNTH_STRACE_", "APIKEY_", "456"].join("");
+      const outcome = runHarness(fixture, [
+        "--model",
+        LOCKED_MODEL,
+        "--password",
+        passwordSecret,
+        "--api-key",
+        apiKeySecret,
+        "--print=hi",
+      ]);
+      expect(outcome.status).toBe(0);
+      expect(outcome.spawned).toBe(true);
+      expect(outcome.subprocessesLog).toContain("# strace: present");
+      expect(outcome.subprocessesLog).toContain("execve(");
+      expect(outcome.subprocessesLog).not.toContain("proc pid=");
+      expect(outcome.subprocessesLog).toContain('"--password", "[REDACTED]"');
+      expect(outcome.subprocessesLog).toContain('"--api-key", "[REDACTED]"');
+      for (const secret of [passwordSecret, apiKeySecret]) {
+        expect(outcome.subprocessesLog).not.toContain(secret);
+        expect(outcome.commandRaw).not.toContain(secret);
+      }
       expectManifestStrict(outcome.bundle);
     });
   }, 30_000);
@@ -520,7 +616,7 @@ describe("trace-agy 2026-12-27 R2 P3 (#1060) collision-free bundle id", () => {
         "set -u",
         'ready="$1"; go="$2"; harness="$3"; team="$4"; ws="$5"; audited="$6"; model="$7"',
         'export DATE_READY="$ready" DATE_GO="$go"',
-        'bash "$harness" "$team" --workspace "$ws" --timeout 20 -- --model "$model" --print=collision-test >"${ready}.out" 2>"${ready}.err" &',
+        'bash "$harness" "$team" --workspace "$ws" --timeout 20 -- --model "$model" --print=collision-test >"$ready.out" 2>"$ready.err" &',
         "pid=$!",
         'i=0; while [ ! -e "$ready" ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done',
         'if [ ! -e "$ready" ]; then echo "DATE_GATE_TIMEOUT" >&2; kill -9 "$pid" 2>/dev/null || true; exit 90; fi',

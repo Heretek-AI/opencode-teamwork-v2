@@ -507,7 +507,6 @@ describe("2026-12-27-r2 P2 docs-gt (#1005/#1061 env-gate inventory)", () => {
   });
 
   test("GT §8 #1005/#1061 sets are disjoint from pre-existing inventory names and from each other with no contradictory duplicates", () => {
-    const allNew = [...ENV_GATES_1005, ...ENV_GATES_1061];
     const names1005 = new Set(ENV_GATES_1005.map((spec) => spec.name));
     const names1061 = new Set(ENV_GATES_1061.map((spec) => spec.name));
     expect(names1005.size).toBe(29);
@@ -519,6 +518,11 @@ describe("2026-12-27-r2 P2 docs-gt (#1005/#1061 env-gate inventory)", () => {
       if (names1061.has(name)) {
         problems.push(`${name} appears in both #1005 and #1061`);
       }
+      if (PRE_1005_NAMES.has(name)) {
+        problems.push(`${name} duplicates a pre-existing §8 inventory name`);
+      }
+    }
+    for (const name of names1061) {
       if (PRE_1005_NAMES.has(name)) {
         problems.push(`${name} duplicates a pre-existing §8 inventory name`);
       }

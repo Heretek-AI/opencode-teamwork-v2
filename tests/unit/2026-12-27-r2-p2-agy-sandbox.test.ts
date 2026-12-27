@@ -280,6 +280,44 @@ with tempfile.TemporaryDirectory() as td:
     expect(data.stderr).toContain("access_token=[REDACTED]");
     expect(data.stderr).toContain("alt=json");
   });
+  test("queryless request lines tokenize once and query-bearing tokens still redact", () => {
+    const py = `
+import json, os, sys, time
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import alias_proxy, mock_gateway
+long_line = "x" * 32768
+mixed = '127.0.0.1 "GET /v1beta/models/m?key=SECRET_TEST&alt=json HTTP/1.1" 200 -'
+out = {}
+for name, mod in [("mock", mock_gateway), ("proxy", alias_proxy)]:
+    t0 = time.monotonic()
+    unchanged = mod.redact_log_line(long_line)
+    elapsed = time.monotonic() - t0
+    redacted = mod.redact_log_line(mixed)
+    out[name] = {
+        "unchanged": unchanged == long_line,
+        "elapsed": elapsed,
+        "redacted": redacted,
+    }
+print(json.dumps(out))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as Record<
+      string,
+      { unchanged: boolean; elapsed: number; redacted: string }
+    >;
+    for (const name of ["mock", "proxy"]) {
+      const item = data[name];
+      expect(item, name).toBeDefined();
+      if (item === undefined) continue;
+      expect(item.unchanged, name).toBe(true);
+      expect(item.elapsed, name).toBeLessThan(1);
+      expect(item.redacted, name).toContain("key=[REDACTED]");
+      expect(item.redacted, name).not.toContain("SECRET_TEST");
+      expect(item.redacted, name).toContain("alt=json");
+      expect(item.redacted, name).toContain('HTTP/1.1" 200 -');
+    }
+  });
 });
 
 describe("magpie upstream key isolation (#984)", () => {

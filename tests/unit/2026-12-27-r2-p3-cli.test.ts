@@ -280,7 +280,7 @@ describe("#1017 parseVersionToken anchoring rejects malformed versions", () => {
     }
 
     // Positive controls: valid forms remain clean.
-    for (const bunVersion of ["1.4.4", "1.4.4+build.1", "1.4.5-canary.1"]) {
+    for (const bunVersion of ["1.4.4", "1.4.4+build.1", "1.4.5-canary.1", "1.4.5-canary.1+build.1"]) {
       const out: string[] = [];
       await main(["doctor"], {
         stdout: (line) => out.push(line),
@@ -421,7 +421,6 @@ describe("#1024 checkPluginCandidate caps reads under concurrent file growth", (
     const root = makeTemp("1024-bounded-read");
     const candidate = join(root, "plugin.js");
     const small = 16 * 1024 * 1024;
-    const big = 20 * 1024 * 1024;
     const buffer = Buffer.alloc(small, 32);
     buffer[0] = 47;
     buffer[1] = 42;

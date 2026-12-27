@@ -82,12 +82,17 @@ def redact_path_query(path: str) -> str:
     )
 
 
-_URL_WITH_QUERY = re.compile(r"\S*\?\S*")
+_LOG_TOKEN = re.compile(r"\S+")
 
 
 def redact_log_line(line: str) -> str:
-    """Redact credential query params in any URL/path token in a log line."""
-    return _URL_WITH_QUERY.sub(lambda match: redact_path_query(match.group(0)), line)
+    """Redact credential query params in URL/path tokens (single scan)."""
+    return _LOG_TOKEN.sub(
+        lambda match: (
+            redact_path_query(match.group(0)) if "?" in match.group(0) else match.group(0)
+        ),
+        line,
+    )
 
 
 def estimate_tokens(value: Any) -> int:

@@ -3,12 +3,16 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,7 +42,6 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const SANDBOX_DIR = join(REPO_ROOT, "contrib", "agy-sandbox");
 const DUMP_SH = join(SANDBOX_DIR, "dump.sh");
 const RUN_SH = join(SANDBOX_DIR, "run.sh");
-const ENTRYPOINT_SH = join(SANDBOX_DIR, "entrypoint.sh");
 
 const tempRoots: string[] = [];
 
@@ -688,9 +691,11 @@ for t in $(seq 1 "$trials"); do
   fi
 done
 `;
+    const scriptPath = join(scratch, "concurrent-dumps.sh");
+    writeFileSync(scriptPath, script);
     const res = spawnSync(
       "bash",
-      ["-c", script, "bash", DUMP_SH, runDir, tracesDir, "3"],
+      [scriptPath, DUMP_SH, runDir, tracesDir, "3"],
       { encoding: "utf8", timeout: 30_000 },
     );
     expect(res.status, res.stderr).toBe(0);
@@ -995,5 +1000,100 @@ describe("run.sh interactive dump includes custom workspace (#1091)", () => {
     const skippedMembers = tarMembers(skipped);
     expect(skippedMembers).toContain("home/state.txt");
     expect(skippedMembers.some((m) => m.startsWith("workspace"))).toBe(false);
+  });
+});
+
+describe("dump.sh custom-workspace transform and in-workspace output staging", () => {
+  test("preserves relative symlink targets and hardlink references when renaming workspace members", () => {
+    const scratch = makeTemp("dump-transform");
+    const runDir = join(scratch, "run");
+    const wsDir = join(scratch, "custom-ws");
+    const tracesDir = join(scratch, "traces");
+    const out = join(tracesDir, "probe", "custom.tar.gz");
+    const extractDir = join(scratch, "extract");
+    mkdirSync(join(runDir, "home"), { recursive: true });
+    mkdirSync(join(wsDir, "sub"), { recursive: true });
+    writeFileSync(join(runDir, "home", "state.txt"), "home-state\n");
+    symlinkSync("state.txt", join(runDir, "home", "state-link"));
+    writeFileSync(join(wsDir, "sub", "target.txt"), "target\n");
+    symlinkSync("./sub/target.txt", join(wsDir, "rel-link"));
+    symlinkSync("../home/state.txt", join(wsDir, "up-link"));
+    linkSync(join(wsDir, "sub", "target.txt"), join(wsDir, "hard-link"));
+
+    const res = spawnSync(
+      "bash",
+      [
+        DUMP_SH,
+        "--run-dir",
+        runDir,
+        "--workspace",
+        wsDir,
+        "--team-id",
+        "probe",
+        "--audit-traces",
+        tracesDir,
+        "--output",
+        out,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    mkdirSync(extractDir, { recursive: true });
+    const extract = spawnSync("tar", ["-xzf", out, "-C", extractDir], { encoding: "utf8" });
+    expect(extract.status, extract.stderr).toBe(0);
+
+    expect(readlinkSync(join(extractDir, "workspace", "rel-link"))).toBe("./sub/target.txt");
+    expect(readlinkSync(join(extractDir, "workspace", "up-link"))).toBe("../home/state.txt");
+    expect(readlinkSync(join(extractDir, "home", "state-link"))).toBe("state.txt");
+    expect(existsSync(join(extractDir, "workspace", "up-link"))).toBe(true);
+    expect(readFileSync(join(extractDir, "workspace", "up-link"), "utf8")).toBe("home-state\n");
+    expect(statSync(join(extractDir, "workspace", "sub", "target.txt")).ino).toBe(
+      statSync(join(extractDir, "workspace", "hard-link")).ino,
+    );
+  });
+
+  test("does not archive temp/meta/output files when --output is inside the custom workspace", () => {
+    const scratch = makeTemp("dump-in-ws");
+    const runDir = join(scratch, "run");
+    const wsDir = join(scratch, "custom-ws");
+    const tracesDir = join(scratch, "traces");
+    const out = join(wsDir, "dump.tar.gz");
+    mkdirSync(join(runDir, "home"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(join(runDir, "home", "state.txt"), "home-state\n");
+    writeFileSync(join(wsDir, "evidence.txt"), "workspace-evidence\n");
+
+    const res = spawnSync(
+      "bash",
+      [
+        DUMP_SH,
+        "--run-dir",
+        runDir,
+        "--workspace",
+        wsDir,
+        "--team-id",
+        "probe",
+        "--audit-traces",
+        tracesDir,
+        "--output",
+        out,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    const members = tarMembers(out);
+    expect(members).toContain("workspace/evidence.txt");
+    expect(members).not.toContain("workspace/dump.tar.gz");
+    expect(members.some((m) => m.includes(".tmp."))).toBe(false);
+    expect(
+      members.some(
+        (m) => m.includes(".meta.") && m !== "interactive-dump.meta.json",
+      ),
+    ).toBe(false);
+    expect(existsSync(`${out}.sha256`)).toBe(true);
+    const leftovers = readdirSync(wsDir).filter(
+      (name) => name.includes(".tmp.") || name.includes(".meta."),
+    );
+    expect(leftovers).toEqual([]);
   });
 });

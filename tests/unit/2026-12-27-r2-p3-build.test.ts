@@ -271,6 +271,9 @@ describe("P3 build remediation #1063: scanner finds valid-JS bare builtin specif
       'for await (const x of /require("fs")/) {}',
       'for (let of of /require("fs")/) {}',
       'for (const of of /import("path")/) {}',
+      'for (const using of /require("fs")/.source) {}',
+      'for (let using of /require("fs")/) {}',
+      'for (using of /require("fs")/) {}',
     ];
     for (const input of preserved) {
       expect(normalizeBuiltinSpecifierText(input), input).toBe(input);

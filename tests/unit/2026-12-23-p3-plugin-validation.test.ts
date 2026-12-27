@@ -515,8 +515,9 @@ test("#654 host schemas: declared bounds match runtime maxima (role 32, view.now
 
   const script = props("workflow_run")["script"];
   expect(script?.maxLength).toBe(256 * 1024);
-  expect(script?.description ?? "").toMatch(/persisted JSON string bytes/);
+  expect(script?.description ?? "").toMatch(/UTF-8 bytes/);
   expect(script?.description ?? "").toMatch(/characters/);
+  expect(script?.description ?? "").not.toMatch(/persisted JSON string bytes/);
 
   const title = props("swarm_title")["title"];
   // Runtime: the `[title] ` board post (8 bytes) must fit MAX_BOARD_TEXT_BYTES.

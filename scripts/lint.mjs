@@ -3950,6 +3950,16 @@ function hasConditionalTypeExtendsBefore(masked, qAt, depth) {
       i = open - 1;
       continue;
     }
+    if (ch === ">") {
+      if (i > 0 && masked[i - 1] === "=") {
+        i -= 2;
+        continue;
+      }
+      const open = findMatchingAngleBackward(masked, i);
+      if (open < 0) return false;
+      i = open - 1;
+      continue;
+    }
     if (
       ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "=" ||
       ch === "(" || ch === "[" || ch === ":" || ch === "?"
@@ -4007,6 +4017,7 @@ function isConditionalTypeColon(masked, colonAt, depth) {
   const limit = Math.max(0, colonAt - 4096);
   let i = colonAt - 1;
   let guard = 0;
+  let nestedConditionals = 0;
   while (i >= limit && guard < 2048) {
     guard += 1;
     const ch = masked[i] ?? "";
@@ -4021,6 +4032,16 @@ function isConditionalTypeColon(masked, colonAt, depth) {
       i = open - 1;
       continue;
     }
+    if (ch === ">") {
+      if (i > 0 && masked[i - 1] === "=") {
+        i -= 2;
+        continue;
+      }
+      const open = findMatchingAngleBackward(masked, i);
+      if (open < 0) return false;
+      i = open - 1;
+      continue;
+    }
     if (ch === "?") {
       const prev = i > 0 ? (masked[i - 1] ?? "") : "";
       const next = masked[i + 1] ?? "";
@@ -4029,9 +4050,21 @@ function isConditionalTypeColon(masked, colonAt, depth) {
         i -= 1;
         continue;
       }
+      if (nestedConditionals > 0) {
+        nestedConditionals -= 1;
+        i -= 1;
+        continue;
+      }
       return isConditionalTypeQuestion(masked, i, depth + 1);
     }
-    if (ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "=" || ch === "(" || ch === "[" || ch === ":") {
+    if (ch === ":") {
+      // A colon before the matching '?' belongs to a nested conditional
+      // type's false branch (e.g. `A ? B ? C : D : E`); keep scanning.
+      nestedConditionals += 1;
+      i -= 1;
+      continue;
+    }
+    if (ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "=" || ch === "(" || ch === "[") {
       return false;
     }
     i -= 1;
@@ -4192,16 +4225,50 @@ function hasExplicitAnyInMasked(masked) {
     while (p >= 0 && isWhitespace(masked[p])) p -= 1;
     const prevCh = p >= 0 ? (masked[p] ?? "") : "";
     if (prevCh === "" || prevCh === ".") continue;
-    if (isInsideTemplateLiteralType(masked, at)) return true;
-    // `any` as a parameter/property NAME after a comma (`(a: T, any: U)`,
-    // `{ a: T, any: U }`) is followed by its annotation/optional marker, not
-    // a type use; conditional-type branch `any :` never follows a comma.
-    const afterAny = skipWhitespace(masked, at + 3);
-    const nextToken = masked[afterAny] ?? "";
-    if (prevCh === "," && (nextToken === ":" || nextToken === "?" || nextToken === "!")) continue;
     let wStart = p + 1;
     while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
     const prevWord = masked.slice(wStart, p + 1);
+    if (isInsideTemplateLiteralType(masked, at)) {
+      // `typeof any` in a template type is a type query over the value
+      // identifier `any`, not an explicit any type.
+      if (prevWord === "typeof") continue;
+      return true;
+    }
+    // `any` as a parameter/property NAME after a comma (`(a: T, any: U)`,
+    // `{ a: T, any: U }`, `(a: T, any?)`) is followed by its annotation/
+    // optional marker, not a type use; `[string, any?]` is an optional
+    // tuple element TYPE and must stay flagged.
+    const afterAny = skipWhitespace(masked, at + 3);
+    const nextToken = masked[afterAny] ?? "";
+    if (prevCh === ",") {
+      if (nextToken === ":" || nextToken === "!") continue;
+      if (nextToken === "?") {
+        const afterQuestion = skipWhitespace(masked, afterAny + 1);
+        const afterQ = masked[afterQuestion] ?? "";
+        if (afterQ === ":" || afterQ === "!" || afterQ === "=") continue;
+        let paren = 0;
+        let bracket = 0;
+        let brace = 0;
+        let enclosing = "other";
+        for (let j = at - 1; j >= 0; j -= 1) {
+          const ch = masked[j];
+          if (ch === ")") paren += 1;
+          else if (ch === "(") {
+            if (paren === 0) { enclosing = "paren"; break; }
+            paren -= 1;
+          } else if (ch === "]") bracket += 1;
+          else if (ch === "[") {
+            if (bracket === 0) { enclosing = "bracket"; break; }
+            bracket -= 1;
+          } else if (ch === "}") brace += 1;
+          else if (ch === "{") {
+            if (brace === 0) { enclosing = "brace"; break; }
+            brace -= 1;
+          }
+        }
+        if (enclosing !== "bracket") continue;
+      }
+    }
     if (
       prevWord === "as" ||
       prevWord === "extends" ||
@@ -5060,7 +5127,7 @@ function findShippedLocalPathViolations() {
       );
     }
   };
-  for (const rel of [...included].sort()) {
+  for (const rel of [...included].sort((a, b) => a.localeCompare(b))) {
     if (isGeneratedDistPath(rel)) continue;
     checkFile(rel);
   }

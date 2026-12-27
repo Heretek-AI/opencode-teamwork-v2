@@ -250,6 +250,14 @@ const cases: PatternCase[] = [
     name: "env_magpie_key_quoted",
     input: 'AGY_SANDBOX_MAGPIE_KEY="SYNTH_MAGPIE_KEY_QUOTED"',
   },
+  {
+    name: "env_magpie_key_json_record",
+    input: '{"text":"AGY_SANDBOX_MAGPIE_KEY=SYNTH_JSON_MAGPIE","type":"text"}',
+  },
+  {
+    name: "env_key_json_later_fields",
+    input: '{"prompt":"AGY_SANDBOX_MAGPIE_KEY=SYNTH_KEY_A","model":"keep-me"}',
+  },
   // Non-regression of prior redaction and benign shapes.
   {
     name: "digest_single",
@@ -327,6 +335,8 @@ const leakChecks: Array<{ name: string; canaries: string[] }> = [
   { name: "auth_oauth", canaries: ["SYNTH_OAUTH_SIG"] },
   { name: "env_magpie_key", canaries: ["SYNTH_MAGPIE_KEY"] },
   { name: "env_magpie_key_quoted", canaries: ["SYNTH_MAGPIE_KEY_QUOTED"] },
+  { name: "env_magpie_key_json_record", canaries: ["SYNTH_JSON_MAGPIE"] },
+  { name: "env_key_json_later_fields", canaries: ["SYNTH_KEY_A"] },
   { name: "digest_single", canaries: ["SYNTH_NONCE", "SYNTH_RESP", "SYNTH_OPQ"] },
   { name: "digest_multiline", canaries: ["SYNTH_NONCE", "SYNTH_RESP"] },
   { name: "set_cookie_json_array", canaries: ["SYNTH_SC1", "SYNTH_SC2"] },
@@ -437,10 +447,57 @@ describe("trace-agy 2026-12-27 r2 P2 redaction cluster (#966, #1002, #1029, #105
       // #984 seam and benign controls.
       expect(r.env_magpie_key).toBe("AGY_SANDBOX_MAGPIE_KEY=[REDACTED]");
       expect(r.env_magpie_key_quoted).toBe("AGY_SANDBOX_MAGPIE_KEY=[REDACTED]");
+      expect(r.env_magpie_key_json_record).toBe(
+        '{"text":"AGY_SANDBOX_MAGPIE_KEY=[REDACTED]","type":"text"}',
+      );
+      expect(JSON.parse(r.env_magpie_key_json_record ?? "")).toEqual({
+        text: "AGY_SANDBOX_MAGPIE_KEY=[REDACTED]",
+        type: "text",
+      });
+      expect(r.env_key_json_later_fields).toBe(
+        '{"prompt":"AGY_SANDBOX_MAGPIE_KEY=[REDACTED]","model":"keep-me"}',
+      );
       expect(r.benign_json_controls).toBe(
         '{"max_tokens":4096,"token_count":17,"password_policy":"strict"}',
       );
     }
+  });
+
+  test("escaped structured credential patterns complete linearly on unterminated backslash runs", () => {
+    const py = `
+import ast, json, re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+def extract(marker, var):
+    idx = src.index(marker)
+    m = re.search(r"<<'PYEOF'[^\\n]*\\n(.*?)\\nPYEOF", src[idx:], re.S)
+    tree = ast.parse(m.group(1))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == var:
+                    return ast.literal_eval(node.value)
+    raise KeyError(var)
+lists = [
+    extract("redact() {", "patterns"),
+    extract("capture_proc_tree() {", "_argv_patterns"),
+    extract("write_command_json() {", "_redact_patterns"),
+]
+assert lists[0] == lists[1] == lists[2]
+text = json.dumps({"text": '{"credentials": [' + chr(92) * 24 + "x"})
+for pats in lists:
+    out = text
+    for pat, repl in pats:
+        out = re.sub(pat, repl, out)
+    assert len(out) < 4096
+print("ok")
+`;
+    const res = spawnSync("python3", ["-c", py, HARNESS], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe("ok");
   });
 
   test("fake agy end-to-end bundle redacts all cluster shapes in stdout.log and command.json argv", () => {

@@ -255,7 +255,7 @@ describe("#972 parseRunRecord validates branch/headSha/projectDir strings", () =
       ["headSha-control", { ...rec, headSha: "abc\nEVIL" }],
       ["headSha-oversized", { ...rec, headSha: "a".repeat(300_000) }],
       ["projectDir-control", { ...rec, projectDir: `${String(rec.projectDir)}\nEVIL` }],
-      ["projectDir-oversized", { ...rec, projectDir: `/${"x".repeat(1500)}` }],
+      ["projectDir-oversized", { ...rec, projectDir: `/${"x".repeat(70_000)}` }],
       ["createdAt-control", { ...rec, createdAt: "2026\nEVIL" }],
     ];
     for (const [label, value] of cases) {
@@ -265,6 +265,30 @@ describe("#972 parseRunRecord validates branch/headSha/projectDir strings", () =
     }
     writeFileSync(runPath, JSON.stringify(rec));
     expect(loadRun(run.runDir, opts).runId).toBe("run-fields");
+  });
+
+  test("long valid branch and projectDir values remain loadable and createRun long paths round-trip", () => {
+    const { root, project, opts } = makeTemp("972-compat");
+    const run = createRun(project, { runId: "run-long-fields", ...opts });
+    const runPath = join(run.runDir, "run.json");
+    const rec = JSON.parse(readFileSync(runPath, "utf8")) as Record<string, unknown>;
+    const longBranch = `feature/${"b".repeat(1200)}`;
+    const longProject = `/${"d".repeat(1200)}`;
+    writeFileSync(
+      runPath,
+      JSON.stringify({ ...rec, branch: longBranch, projectDir: longProject }),
+    );
+    const loaded = loadRun(run.runDir, opts);
+    expect(loaded.branch).toBe(longBranch);
+    expect(loaded.projectDir).toBe(longProject);
+
+    const longDir = join(root, ...Array.from({ length: 6 }, (_, i) => `p${i}${"q".repeat(188)}`));
+    mkdirSync(longDir, { recursive: true });
+    expect(longDir.length).toBeGreaterThan(1024);
+    const created = createRun(longDir, { runId: "run-long-path", ...opts });
+    const reread = loadRun(created.runDir, opts);
+    expect(reread.projectDir.length).toBeGreaterThan(1024);
+    expect(reread.projectDir.endsWith(`p5${"q".repeat(188)}`)).toBe(true);
   });
 
   test("normal branch/headSha strings still load", () => {

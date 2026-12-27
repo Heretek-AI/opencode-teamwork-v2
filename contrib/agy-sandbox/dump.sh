@@ -106,12 +106,36 @@ fi
 [ ! -d "$OUTPUT" ] || die "output path is a directory: $OUTPUT"
 [ ! -d "${OUTPUT}.sha256" ] || die "checksum path is a directory: ${OUTPUT}.sha256"
 mkdir -p "$(dirname "$OUTPUT")"
+OUTPUT_DIR="$(cd "$(dirname "$OUTPUT")" && pwd -P)"
+OUTPUT_ABS="$OUTPUT_DIR/$(basename "$OUTPUT")"
 
+path_within() {
+  case "$1" in
+  "$2" | "$2"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# If the output (and its sibling temp/meta paths) would sit inside an archived
+# tree, stage the archive/metadata outside it so tar never walks its own inputs.
+STAGE_OUTSIDE=0
+if [ -n "$WORKSPACE" ] && [ "$SKIP_WORKSPACE" -eq 0 ] && path_within "$OUTPUT_ABS" "$WORKSPACE"; then
+  STAGE_OUTSIDE=1
+fi
+if [ -d "$RUN_DIR/home" ] && path_within "$OUTPUT_ABS" "$RUN_DIR/home"; then
+  STAGE_OUTSIDE=1
+fi
+
+STAGE_DIR=""
 META_DIR=""
-TMP_OUTPUT="${OUTPUT}.tmp.$$"
-TMP_SHA="${OUTPUT}.sha256.tmp.$$"
+TAR_OUTPUT=""
+TMP_OUTPUT="${OUTPUT_ABS}.tmp.$$"
+TMP_SHA="${OUTPUT_ABS}.sha256.tmp.$$"
 
 cleanup() {
+  if [ -n "$STAGE_DIR" ]; then
+    rm -rf -- "$STAGE_DIR"
+  fi
   if [ -n "$META_DIR" ]; then
     rm -rf -- "$META_DIR"
   fi
@@ -124,7 +148,22 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-META_DIR="$(mktemp -d "${OUTPUT}.meta.XXXXXX")"
+if [ "$STAGE_OUTSIDE" -eq 1 ]; then
+  STAGE_BASE="${TMPDIR:-/tmp}"
+  if [ -n "$WORKSPACE" ] && path_within "$STAGE_BASE" "$WORKSPACE"; then
+    STAGE_BASE="/tmp"
+  fi
+  if [ -d "$RUN_DIR/home" ] && path_within "$STAGE_BASE" "$RUN_DIR/home"; then
+    STAGE_BASE="/tmp"
+  fi
+  STAGE_DIR="$(mktemp -d "$STAGE_BASE/agy-dump.XXXXXX")"
+  META_DIR="$STAGE_DIR/meta"
+  mkdir -p "$META_DIR"
+  TAR_OUTPUT="$STAGE_DIR/archive.tar.gz"
+else
+  META_DIR="$(mktemp -d "${OUTPUT_ABS}.meta.XXXXXX")"
+  TAR_OUTPUT="$TMP_OUTPUT"
+fi
 python3 - "$META_DIR/interactive-dump.meta.json" "$TEAM_ID" "$RUN_DIR" "$OUTPUT" <<'PYEOF'
 import json
 import os
@@ -150,11 +189,11 @@ with os.fdopen(fd, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PYEOF
 
-: >"$TMP_OUTPUT"
+: >"$TAR_OUTPUT"
 if [ -e "$OUTPUT" ]; then
-  chmod --reference="$OUTPUT" "$TMP_OUTPUT"
+  chmod --reference="$OUTPUT" "$TAR_OUTPUT"
 fi
-TAR_ARGS=(-czf "$TMP_OUTPUT" -C "$META_DIR")
+TAR_ARGS=(-czf "$TAR_OUTPUT" -C "$META_DIR")
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(
     --anchored
@@ -171,15 +210,18 @@ if [ "$SKIP_WORKSPACE" -eq 0 ] && [ -n "$WORKSPACE" ]; then
   if [ "$WORKSPACE" = "$RUN_DIR/workspace" ]; then
     TAR_ARGS+=(-C "$RUN_DIR" workspace)
   else
-    TAR_ARGS+=(-C "$WORKSPACE" --transform='s,^\.,workspace,' .)
+    TAR_ARGS+=(-C "$WORKSPACE" --transform='flags=rh;s,^\.,workspace,' .)
   fi
 fi
 tar "${TAR_ARGS[@]}"
-SHA="$(sha256sum "$TMP_OUTPUT" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT")" >"$TMP_SHA"
-mv -fT "$TMP_OUTPUT" "$OUTPUT"
+SHA="$(sha256sum "$TAR_OUTPUT" | awk '{print $1}')"
+if [ "$TAR_OUTPUT" != "$TMP_OUTPUT" ]; then
+  cp -p -- "$TAR_OUTPUT" "$TMP_OUTPUT"
+fi
+printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT_ABS")" >"$TMP_SHA"
+mv -fT "$TMP_OUTPUT" "$OUTPUT_ABS"
 TMP_OUTPUT=""
-mv -fT "$TMP_SHA" "${OUTPUT}.sha256"
+mv -fT "$TMP_SHA" "${OUTPUT_ABS}.sha256"
 TMP_SHA=""
 echo "dump: $OUTPUT"
 echo "sha256: $SHA"

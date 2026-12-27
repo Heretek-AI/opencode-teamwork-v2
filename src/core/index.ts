@@ -125,6 +125,8 @@ export const MAX_BOARD_CHANNELS = 64;
  * length bounds (MEMBER_PATTERN / CHANNEL_PATTERN agy 1.6.4 parity bound).
  */
 export const MAX_REGISTRY_STRING_BYTES = 1024;
+/** Run-record projectDir/branch compatibility bound (paths and git refs can exceed registry caps). */
+const MAX_RUN_RECORD_PATH_BYTES = MAX_GOAL_BYTES;
 export const MAX_CHANNEL_TOPIC_BYTES = 1024;
 export const MAX_MEMBER_CHANNELS = 64;
 export const MAX_REGISTRY_MEMBERS = 1024;
@@ -2379,7 +2381,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (runId !== segments.at(-1)) {
     fail("invalid_json", `run.json runId does not match its directory in ${runDir}`);
   }
-  const projectDirFailure = registryStringFailure(projectDir, "run.json projectDir");
+  const projectDirFailure = runRecordPathStringFailure(projectDir, "run.json projectDir");
   if (projectDirFailure !== null) fail("invalid_json", `${projectDirFailure} in ${runDir}`);
   const createdAtFailure = registryStringFailure(createdAt, "run.json createdAt");
   if (createdAtFailure !== null) fail("invalid_json", `${createdAtFailure} in ${runDir}`);
@@ -2416,7 +2418,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   }
   const branch = ownField(record, "branch");
   if (branch !== undefined) {
-    const branchFailure = registryStringFailure(branch, "run.json branch");
+    const branchFailure = runRecordPathStringFailure(branch, "run.json branch");
     if (branchFailure !== null) fail("invalid_json", `${branchFailure} in ${runDir}`);
     out.branch = branch as string;
   }
@@ -3041,6 +3043,8 @@ const GENERATED_RUN_ID_ATTEMPTS = 5;
 
 function createRunInner(projectDir: string, options?: CreateRunOptions): RunHandle {
   const canonicalProject = canonicalProjectDir(projectDir);
+  const projectDirFailure = runRecordPathStringFailure(canonicalProject, "projectDir");
+  if (projectDirFailure !== null) fail("invalid_input", projectDirFailure);
   validateGoalOption(options);
   const createdAt = resolveCreatedAt(options);
   // #311: only GENERATED ids retry — an explicit caller-chosen runId that
@@ -3267,6 +3271,10 @@ export function pinRunHead(runDir: string, options?: StoreOptions): RunHeadPin {
   const handle = loadRun(dir, options);
   const survey = surveyRunHead(handle.projectDir);
   if (survey === null) return {};
+  if (survey.branch !== undefined) {
+    const branchFailure = runRecordPathStringFailure(survey.branch, "branch");
+    if (branchFailure !== null) fail("invalid_input", branchFailure);
+  }
   mutateRunRecord(dir, (record) => {
     const updated: RunRecord = { ...record };
     if (survey.headSha !== undefined) updated.headSha = survey.headSha;
@@ -4132,19 +4140,11 @@ interface OpenedMalformedLockSnapshot {
 
 /**
  * Open a malformed lock file and return its snapshot together with the
- * still-open fd. The `lstat` pre-open check refuses non-regular files
- * before any open that could block (e.g. a FIFO). The caller owns the fd
- * and must close it.
+ * still-open fd. `O_NOFOLLOW|O_NONBLOCK` refuses symlinks without blocking
+ * on FIFOs; the opened fd's `fstat` rejects non-regular/oversized files.
+ * The caller owns the fd and must close it.
  */
 function openMalformedLockSnapshotNoFollow(lockPath: string): OpenedMalformedLockSnapshot | null {
-  let pathStats;
-  try {
-    pathStats = lstatSync(lockPath);
-  } catch {
-    // Missing/unreadable lock: unknown, never reclaimed as malformed.
-    return null;
-  }
-  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
   let fd: number;
   try {
     fd = openSync(
@@ -5513,6 +5513,8 @@ export function repairRun(
     fail("invalid_input", "repairRun projectDir must be a non-empty string");
   }
   const canonicalProject = canonicalProjectDir(input.projectDir);
+  const projectDirFailure = runRecordPathStringFailure(canonicalProject, "projectDir");
+  if (projectDirFailure !== null) fail("invalid_input", projectDirFailure);
   const storeKey = basename(dirname(dir));
   if (!projectStoreKeys(canonicalProject).includes(storeKey)) {
     fail(
@@ -6093,7 +6095,11 @@ function hasControlChars(value: string): boolean {
  * (`invalid_member`) and the `run.json` read path (`invalid_json`) enforce
  * the exact same shape under their own failure code.
  */
-function registryStringFailure(raw: unknown, what: string): string | null {
+function boundedRegistryStringFailure(
+  raw: unknown,
+  what: string,
+  maxBytes: number,
+): string | null {
   if (typeof raw !== "string" || raw.trim() === "") return `${what} must be a non-empty string`;
   // #412: CR/LF/control characters would forge lines in line-oriented
   // renderings (swarm_status) and leak into host session calls — refused
@@ -6104,10 +6110,18 @@ function registryStringFailure(raw: unknown, what: string): string | null {
   // #410/#752: registry strings persist JSON-escaped in members.json and are
   // re-parsed on hot paths — cap them by persisted JSON-escaped string bytes.
   const bytes = persistedJsonStringBytes(raw);
-  if (bytes > MAX_REGISTRY_STRING_BYTES) {
-    return `${what} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`;
+  if (bytes > maxBytes) {
+    return `${what} must be at most ${maxBytes} bytes (persisted JSON string bytes, got ${bytes})`;
   }
   return null;
+}
+
+function registryStringFailure(raw: unknown, what: string): string | null {
+  return boundedRegistryStringFailure(raw, what, MAX_REGISTRY_STRING_BYTES);
+}
+
+function runRecordPathStringFailure(raw: unknown, what: string): string | null {
+  return boundedRegistryStringFailure(raw, what, MAX_RUN_RECORD_PATH_BYTES);
 }
 
 function requireRegistryString(raw: unknown, what: string): string {
@@ -11248,19 +11262,11 @@ interface OpenedReleasedLockSnapshot {
 
 /**
  * Open a lock file already marked `released:<pid>:<32hex>` by its owner
- * and return its snapshot together with the still-open fd. The `lstat`
- * pre-open check refuses symlinks/non-regular files before open. The
- * caller owns the fd and must close it.
+ * and return its snapshot together with the still-open fd. `O_NOFOLLOW|
+ * O_NONBLOCK` refuses symlinks/FIFOs without blocking and the opened fd's
+ * `fstat` rejects non-regular files. The caller owns the fd and must close it.
  */
 function openReleasedLockSnapshotNoFollow(lockPath: string): OpenedReleasedLockSnapshot | null {
-  let pathStats;
-  try {
-    pathStats = lstatSync(lockPath);
-  } catch {
-    // Missing/unreadable lock: not a proven released tombstone.
-    return null;
-  }
-  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
   let fd: number;
   try {
     fd = openSync(
@@ -11417,36 +11423,62 @@ function isBoardLockPresentRegular(lockPath: string): boolean {
 }
 
 /**
- * Explicit `--work-tree` global option for worktree-scoped git operations
- * (#1072/#1073): a repo-local `core.worktree=<outside dir>` redirects every
- * worktree operation at that directory, and a spoofed repo-local
- * `core.bare=true` stops git from seeing the checkout at all. Pinning the
- * work tree to the exact directory being surveyed/seeded overrides both
- * without affecting ref/object operations.
+ * Resolve the checkout/worktree root for `dir` by walking up to the nearest
+ * `.git` marker (directory or linked-worktree file), or a bare repo's
+ * HEAD/objects/refs markers (#1072/#1073). Using the root keeps git's
+ * repository-relative paths intact when the caller passed a project
+ * subdirectory, while the explicit `--work-tree=<root>` below still
+ * neutralizes repo-local `core.worktree` redirection and spoofed
+ * `core.bare=true`.
  */
-function worktreeOption(dir: string): string {
-  return `--work-tree=${resolve(dir)}`;
+function checkoutRootForWorktree(dir: string): string {
+  const resolved = resolve(dir);
+  let current = resolved;
+  for (;;) {
+    try {
+      const marker = lstatSync(join(current, ".git"));
+      if (marker.isDirectory() || marker.isFile()) return canonicalIfExists(current);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") return resolved;
+    }
+    let bare = false;
+    try {
+      bare =
+        pathExistsLstat(join(current, "HEAD")) &&
+        pathExistsLstat(join(current, "objects")) &&
+        pathExistsLstat(join(current, "refs"));
+    } catch {
+      bare = false;
+    }
+    if (bare) return canonicalIfExists(current);
+    const parent = dirname(current);
+    if (parent === current) return resolved;
+    current = parent;
+  }
 }
 
-/** Run a git command in `dir` with its work tree pinned to `dir` (#1072/#1073). */
+/** Run a git command in `dir`'s verified checkout root with its work tree pinned there (#1072/#1073). */
 function runGitWithWorktree(
   dir: string,
   args: readonly string[],
   extraEnv?: Readonly<Record<string, string>>,
 ): GitRunResult {
-  return runGit(["-C", dir, worktreeOption(dir), ...args], undefined, extraEnv);
+  const root = checkoutRootForWorktree(dir);
+  return runGit(["-C", root, `--work-tree=${root}`, ...args], undefined, extraEnv);
 }
 
 /**
  * Worktree status survey args (#530/#709/#713/#1075/#1077/#1072/#1073):
  * untracked files forced on, fileMode/symlinks forced true, submodule
- * ignores overridden, and work tree pinned to `dir`.
+ * ignores overridden, and entire checkout root pinned as work tree.
  */
 function worktreeStatusArgs(dir: string, includeIgnored: boolean): string[] {
+  const root = checkoutRootForWorktree(dir);
   const args = [
     "-C",
-    dir,
-    worktreeOption(dir),
+    root,
+    `--work-tree=${root}`,
     "-c",
     "core.fileMode=true",
     "-c",

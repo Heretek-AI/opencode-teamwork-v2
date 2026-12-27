@@ -195,6 +195,9 @@ describe("#1064 explicit-any gate covers all type-position bypass shapes", () =>
     'type M<T> = { [K in keyof T]: K extends "a" ? any : never };',
     "type T = `${any}`;",
     "export function f(x: any) { return x; }",
+    "type C<T> = T extends Record<string, unknown> ? any : never;",
+    "type C<T> = T extends string ? T extends number ? 1 : 2 : any;",
+    "type Pair = [string, any?];",
   ];
 
   test("flags explicit any in conditional/object/interface/mapped/template positions", () => {
@@ -226,6 +229,8 @@ describe("#1064 explicit-any gate covers all type-position bypass shapes", () =>
       "const x = flag ? any : 0;",
       "function g(flag: boolean, any: number) { return flag ? any : 0; }",
       "type Cfg = { any: string };",
+      'declare const any: "x"; type T = `${typeof any}`;',
+      "function g2(a: T, any?: U) { return a as unknown as U; }",
       "type T = A extends B ? string : never;",
       "type T = `${string}`;",
     ]) {
@@ -413,16 +418,19 @@ describe("workflow action pinning", () => {
     const files = readdirSync(dir).filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"));
     expect(files.length).toBeGreaterThan(0);
     let sawUses = 0;
+    let sawSequenceUses = false;
     for (const file of files) {
       const lines = readFileSync(join(dir, file), "utf8").split(/\r?\n/);
       for (const line of lines) {
-        const match = /^\s*uses:\s*(\S+)(?:\s+#.*)?$/.exec(line);
+        const match = /^\s*(?:-\s+)?uses:\s*(\S+)(?:\s+#.*)?$/.exec(line);
         if (match === null) continue;
+        if (/^\s*-\s+uses:/.test(line)) sawSequenceUses = true;
         sawUses += 1;
         const ref = match[1] ?? "";
         expect(ref, `${file}: ${line.trim()}`).toMatch(/@[0-9a-f]{40}$/);
       }
     }
     expect(sawUses).toBeGreaterThan(0);
+    expect(sawSequenceUses).toBe(true);
   });
 });

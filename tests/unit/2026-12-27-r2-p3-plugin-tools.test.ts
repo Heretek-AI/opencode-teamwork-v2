@@ -399,20 +399,26 @@ describe("#981 tool schema descriptions disclose persisted JSON string byte sema
         }
         return typeof schema["description"] === "string" ? schema["description"] : "";
       };
-      const descriptions = [
+      const persistedJsonDescriptions = [
         description("swarm_add", ["model", "id"]),
         description("swarm_add", ["model", "providerID"]),
         description("swarm_add", ["model", "variant"]),
         description("run_create", ["goal"]),
         description("board_post", ["text"]),
-        description("swarm_prompt", ["text"]),
         description("swarm_title", ["title"]),
         description("swarm_channel", ["topic"]),
-        description("workflow_run", ["script"]),
       ];
-      for (const text of descriptions) {
+      for (const text of persistedJsonDescriptions) {
         expect(text).toContain("persisted JSON string bytes");
         expect(text).not.toContain("UTF-8 bytes");
+      }
+      const utf8Descriptions = [
+        description("swarm_prompt", ["text"]),
+        description("workflow_run", ["script"]),
+      ];
+      for (const text of utf8Descriptions) {
+        expect(text).toContain("UTF-8 bytes");
+        expect(text).not.toContain("persisted JSON string bytes");
       }
       const goalSchema = harness.tools.get("run_create")?.input.properties["goal"];
       expect(goalSchema?.description ?? "").toContain("characters");

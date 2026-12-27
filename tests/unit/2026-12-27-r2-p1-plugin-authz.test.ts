@@ -262,10 +262,8 @@ describe("#997 cross-setup workflow records and unload cleanup isolation", () =>
         { workflowId: runningId, cancel: true },
         { agent: "coordinator", sessionID: "ses_p2_other_project" },
       );
-      if (!cancelByB.startsWith("ERROR:")) {
-        const payload = expectSuccessJson(cancelByB);
-        expect(payload["cancelled"] ?? false).toBe(false);
-      }
+      expect(cancelByB.startsWith("ERROR:")).toBe(true);
+      expect(cancelByB).not.toContain("p1-live");
       expect(host.interrupted).toEqual([]);
       expect(host.removed).toEqual([]);
       const stillRunning = expectSuccessJson(

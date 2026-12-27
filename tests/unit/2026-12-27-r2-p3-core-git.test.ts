@@ -137,13 +137,6 @@ function makeGitRepo(
   return { root, xdg, project };
 }
 
-function commitFile(project: string, name: string, content: string, message: string): string {
-  writeFileSync(join(project, name), content);
-  git(project, ["add", name]);
-  git(project, [...GIT_ID, "commit", "-qm", message]);
-  return git(project, ["rev-parse", "HEAD"]);
-}
-
 function captureError(fn: () => void): unknown {
   try {
     fn();
@@ -410,5 +403,45 @@ describe("#1086 locked share worktree removal fails closed and preserves state f
     expect(existsSync(ws.path)).toBe(false);
     expect(getMember(rec.runDir, "alice", opts).workspace).toEqual({ mode: "share" });
     expect(git(project, ["worktree", "list", "--porcelain"])).not.toContain(ws.path);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1072/#1073 follow-up: pin the verified checkout root for subdirectory callers
+// ---------------------------------------------------------------------------
+
+describe("worktree operations resolve the checkout root for project subdirectories", () => {
+  test("createRun and share seeding from a project subdirectory cover the whole repo and ignore core.worktree redirection", { timeout: 30_000 }, () => {
+    const root = makeRoot("subdir-root");
+    const xdg = join(root, "xdg");
+    const project = join(root, "proj");
+    const sub = join(project, "sub");
+    const victim = join(root, "victim");
+    mkdirSync(xdg, { recursive: true });
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(victim, { recursive: true });
+    initRepo(project);
+    writeFileSync(join(project, "root.txt"), "root-base\n");
+    writeFileSync(join(sub, "a.txt"), "sub-base\n");
+    git(project, ["add", "root.txt", "sub/a.txt"]);
+    git(project, [...GIT_ID, "commit", "-qm", "seed"]);
+    writeFileSync(join(project, "root.txt"), "root-modified\n");
+    writeFileSync(join(project, "new-root.txt"), "new-root\n");
+    writeFileSync(join(sub, "a.txt"), "sub-modified\n");
+    writeFileSync(join(victim, "secret.txt"), "OUTSIDE-SECRET\n");
+    git(project, ["config", "core.worktree", victim]);
+
+    const opts = { xdgDataHome: xdg };
+    const rec = createRun(sub, { goal: "subdir-root", ...opts });
+    expect(rec.branch).toBe("main");
+    expect(rec.dirty).toBe(true);
+    addMember(rec.runDir, { name: "alice", role: "worker", workspace: { mode: "share" } }, opts);
+    const ws = createMemberWorkspace(rec.runDir, sub, "alice", "share", opts);
+    if (ws.path === undefined) throw new Error("share workspace missing path");
+    expect(readFileSync(join(ws.path, "root.txt"), "utf8")).toBe("root-modified\n");
+    expect(readFileSync(join(ws.path, "new-root.txt"), "utf8")).toBe("new-root\n");
+    expect(readFileSync(join(ws.path, "sub", "a.txt"), "utf8")).toBe("sub-modified\n");
+    expect(existsSync(join(ws.path, "secret.txt"))).toBe(false);
+    expect(existsSync(join(ws.path, ".teamwork-workspaces"))).toBe(false);
   });
 });
