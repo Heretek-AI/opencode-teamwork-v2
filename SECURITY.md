@@ -58,6 +58,17 @@ with exploit details.
   (`src/cli/index.ts:800`, `spawnSync`, timeout/buffer caps). There is no
   `execFileSync` use in `src/`.
 
+## Host hygiene (outside repo enforcement)
+
+Repo code does not manage host credential storage, but operator-owned
+`~/.gemini` MCP/settings configs and their backups can contain bearer/PAT
+shaped values. Keep `~/.gemini`, `~/.gemini/config` and
+`~/.gemini/antigravity` mode `0700` and those config/backup files mode
+`0600`; audit them without printing values (e.g. `stat -c '%a %n'` on the
+paths). The 2026-12-27-r2 verification found and repaired world-readable
+config/backup modes on the audited host (all credential-bearing config
+files `0600`, dirs `0700`); rotate any exposed credentials as usual.
+
 ## Non-goals
 
 Containment does not defend against a same-UID local writer able to swap

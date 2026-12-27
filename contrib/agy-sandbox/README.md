@@ -167,7 +167,9 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
   and `home/.npm` by default), `workspace/` and
   `interactive-dump.meta.json`. Pass `--include-caches` to include those
   cache/npm/.local directories, or `--skip-workspace` to omit `workspace/`;
-  run `dump.sh --run-dir DIR` manually if needed (see `dump.sh --help`).
+  `dump.sh --workspace DIR` archives a custom workspace outside the run dir
+  as `workspace/` (run.sh passes `--workspace` through). Run
+  `dump.sh --run-dir DIR` manually if needed (see `dump.sh --help`).
 - Interactive mode cannot run through `trace-agy.sh` (which captures
   non-interactive stdio), so it produces a dump archive rather than a
   MANIFEST trace bundle. Keep dumps local (they contain raw state/workspace).
@@ -177,7 +179,13 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
 `mock_gateway.py` speaks the Gemini gateway protocol used by agy in
 `genai` mode (`/v1beta/models`, `:generateContent`,
 `:streamGenerateContent?alt=sse`, `:countTokens`) plus basic OpenAI
-`/v1/chat/completions` and `/v1/models`.
+`/v1/chat/completions` and `/v1/models`. Routes are matched exactly
+(prefixes and trailing segments return 404 without consuming scenario
+responses), scenario entries are shape-validated at startup (malformed
+entries fail fast), and request-time scenario errors return a logged HTTP
+500 instead of crashing the handler. Both backends answer `/healthz` with
+their backend id (`mock`/`magpie`) and the entrypoint verifies that identity
+plus the started backend PID before running agy.
 
 Scenario JSON:
 
