@@ -872,6 +872,42 @@ function bestEffortUpdateMember(
 }
 
 /**
+ * #585/#1020: append a coordinator-authored board post and refresh the
+ * coordinator's author receipt (lastPostSeq/state=working) exactly like
+ * `board_post` and CLI `post`/`wake`/`add --brief`. Used by plugin surfaces
+ * that post as the registered coordinator (swarm_title, swarm_add briefs,
+ * swarm_kill notices) so monitor_wait/detectStall see a fresh working
+ * receipt instead of reporting an immediate false stall. The post already
+ * landed; receipt failures are best-effort and reported loudly.
+ */
+function appendCoordinatorBoardMessage(
+  ctx: unknown,
+  runDir: string,
+  post: { text: string; channel?: string },
+): BoardMessage {
+  const message = appendBoardMessage(runDir, {
+    from: "coordinator",
+    text: post.text,
+    ...(post.channel !== undefined ? { channel: post.channel } : {}),
+  });
+  const failures: string[] = [];
+  try {
+    if (registryMember(runDir, "coordinator") !== null) {
+      bestEffortUpdateMember(
+        runDir,
+        "coordinator",
+        { lastPostSeq: message.seq, state: "working" },
+        failures,
+      );
+    }
+  } catch (error) {
+    failures.push(errorMessage(error));
+  }
+  reportBestEffortFailures(ctx, "coordinator board post receipt", failures);
+  return message;
+}
+
+/**
  * Per-setup process-local state (#818/#997): every `plugin.setup(ctx)`
  * owns its own workflow records, bound-session cache, spawn-depth map,
  * monitor alert state, swarm-add completion set, and wake-breaker state.
@@ -2636,13 +2672,25 @@ interface BudgetScopeState {
   cancelled: boolean;
   /** Active workflow sleepers woken when the deadline cancels this scope (#555). */
   waiters: Set<() => void>;
+  /** Enclosing budget scope (#961): an outer deadline also cancels nested scopes. */
+  parent: BudgetScopeState | undefined;
+  children: Set<BudgetScopeState>;
 }
 
 const workflowBudgetScope = new AsyncLocalStorage<BudgetScopeState>();
 
-/** Non-throwing probe for an expired/cancelled budget scope (#556). */
+/**
+ * Non-throwing probe for an expired/cancelled budget scope (#556/#961):
+ * checks the innermost scope and every enclosing scope so an outer
+ * with_budget deadline cancels nested inner scopes and their continuations.
+ */
 function budgetScopeCancelled(): boolean {
-  return workflowBudgetScope.getStore()?.cancelled === true;
+  let scope = workflowBudgetScope.getStore();
+  while (scope !== undefined) {
+    if (scope.cancelled) return true;
+    scope = scope.parent;
+  }
+  return false;
 }
 
 function assertBudgetScopeActive(): void {
@@ -2655,7 +2703,43 @@ function notifyBudgetScopeCancelled(state: BudgetScopeState): void {
   state.cancelled = true;
   const waiters = [...state.waiters];
   state.waiters.clear();
+  const children = [...state.children];
+  state.children.clear();
   for (const wake of waiters) wake();
+  for (const child of children) notifyBudgetScopeCancelled(child);
+}
+
+/**
+ * Per-`parallel` invocation cancellation token (#1047): the first failure
+ * cancels sibling items (and nested scopes) so late session creations are
+ * discarded and remaining primitives refuse side effects.
+ */
+interface ParallelScopeState {
+  cancelled: boolean;
+  parent: ParallelScopeState | undefined;
+  waiters: Set<() => void>;
+  children: Set<ParallelScopeState>;
+}
+
+const workflowParallelScope = new AsyncLocalStorage<ParallelScopeState>();
+
+function parallelScopeCancelled(): boolean {
+  let scope = workflowParallelScope.getStore();
+  while (scope !== undefined) {
+    if (scope.cancelled) return true;
+    scope = scope.parent;
+  }
+  return false;
+}
+
+function notifyParallelScopeCancelled(state: ParallelScopeState): void {
+  state.cancelled = true;
+  const waiters = [...state.waiters];
+  state.waiters.clear();
+  const children = [...state.children];
+  state.children.clear();
+  for (const wake of waiters) wake();
+  for (const child of children) notifyParallelScopeCancelled(child);
 }
 
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
@@ -3947,9 +4031,16 @@ async function interruptInFlight(rt: WorkflowRuntime, record: WorkflowRecord): P
   await interruptSessionsBestEffort(rt, record, [...record.inFlight]);
 }
 
-/** Refuse new workflow work once cancellation was requested (#333). */
+/**
+ * Refuse new workflow work once cancellation was requested (#333), the
+ * workflow settled (#556/#961), or a parallel sibling failed (#1047).
+ */
 function assertNotCancelled(record: WorkflowRecord): void {
   if (record.cancelled) throw new WorkflowError("workflow cancelled");
+  if (record.settled) throw new WorkflowError("workflow settled");
+  if (parallelScopeCancelled()) {
+    throw new WorkflowError("workflow parallel item cancelled after sibling failure");
+  }
 }
 
 /**
@@ -4003,6 +4094,7 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
   assertNotCancelled(record);
   if (ms <= 0) return Promise.resolve();
   const scope = workflowBudgetScope.getStore();
+  const parallelScope = workflowParallelScope.getStore();
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4013,6 +4105,7 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
       }
       record.cancelWaiters.delete(onRecordCancel);
       if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+      if (parallelScope !== undefined) parallelScope.waiters.delete(onParallelCancel);
     };
     const finish = (settle: () => void): void => {
       if (settled) return;
@@ -4032,8 +4125,12 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
         ),
       );
     };
+    const onParallelCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow parallel item cancelled after sibling failure")));
+    };
     record.cancelWaiters.add(onRecordCancel);
     if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    if (parallelScope !== undefined) parallelScope.waiters.add(onParallelCancel);
     const deadline = Date.now() + ms;
     const tick = (): void => {
       if (settled) return;
@@ -4059,11 +4156,13 @@ function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Pr
   assertBudgetScopeActive();
   assertNotCancelled(record);
   const scope = workflowBudgetScope.getStore();
+  const parallelScope = workflowParallelScope.getStore();
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const cleanup = (): void => {
       record.cancelWaiters.delete(onRecordCancel);
       if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+      if (parallelScope !== undefined) parallelScope.waiters.delete(onParallelCancel);
     };
     const finish = (settle: () => void): void => {
       if (settled) return;
@@ -4083,8 +4182,12 @@ function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Pr
         ),
       );
     };
+    const onParallelCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow parallel item cancelled after sibling failure")));
+    };
     record.cancelWaiters.add(onRecordCancel);
     if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    if (parallelScope !== undefined) parallelScope.waiters.add(onParallelCancel);
     Promise.resolve()
       .then(operation)
       .then(
@@ -4891,7 +4994,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // must never commit a slot, enter record.sessions/createdSessions, or
       // prompt; remove the late session immediately (failed remove stays
       // pending on the record for retry).
-      if (record.cancelled || record.settled || budgetScopeCancelled()) {
+      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
         if (slotReservation !== null) {
           releaseAgentSlot(slotReservation);
           slotReservation = null;
@@ -4902,6 +5005,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           throw new BudgetExceeded(
             "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
           );
+        }
+        if (parallelScopeCancelled()) {
+          throw new WorkflowError("workflow parallel item cancelled after sibling failure");
         }
         throw new WorkflowError("workflow settled before session creation completed");
       }
@@ -5071,6 +5177,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfParallel = async (items: unknown, fn: unknown): Promise<unknown[]> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (!Array.isArray(items)) throw new WorkflowError("parallel(items, fn) requires an array of items");
     // #408: concurrent fan-out is bounded per step regardless of caller.
     if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
@@ -5080,26 +5187,50 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     if (typeof fn !== "function") throw new WorkflowError("parallel(items, fn) requires a function");
     const callItem = fn as (item: unknown, index: number) => unknown;
+    const parentParallelScope = workflowParallelScope.getStore();
+    const parallelState: ParallelScopeState = {
+      cancelled: false,
+      parent: parentParallelScope,
+      waiters: new Set(),
+      children: new Set(),
+    };
+    if (parentParallelScope !== undefined) {
+      parentParallelScope.children.add(parallelState);
+      if (parentParallelScope.cancelled) parallelState.cancelled = true;
+    }
     const promises = items.map((item, index) =>
       Promise.resolve().then(async () => {
         assertBudgetScopeActive();
-        return callItem(item, index);
+        assertNotCancelled(record);
+        return workflowParallelScope.run(parallelState, () => callItem(item, index));
       }),
     );
     try {
       return (await Promise.all(promises)) as unknown[];
     } catch (error) {
-      // First failure cancels the rest: interrupt every still-in-flight
-      // tracked session, wait best-effort for all to settle, rethrow the
-      // original error unchanged.
+      // First failure cancels the rest (#1047): flag the parallel scope so
+      // siblings awaiting session.create/model/workspace resolution abort
+      // before committing or prompting, interrupt every still-in-flight
+      // tracked session and wake cancelled waiters, wait best-effort for
+      // all to settle, rethrow the original error unchanged. A
+      // BudgetExceeded already ran the dedicated budget path (interrupt
+      // in-flight + cap enforcement on every sibling's own checkBudgets),
+      // and #553/#725 keep siblings that won an atomic slot reservation
+      // finishing their checked work rather than dropping the reservation.
+      if (!(error instanceof BudgetExceeded)) {
+        notifyParallelScopeCancelled(parallelState);
+      }
       await interruptInFlight(rt, record);
       await Promise.allSettled(promises);
       throw error;
+    } finally {
+      if (parentParallelScope !== undefined) parentParallelScope.children.delete(parallelState);
     }
   };
 
   const wfPipeline = async (items: unknown, ...stages: unknown[]): Promise<unknown[]> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (!Array.isArray(items)) throw new WorkflowError("pipeline(items, …stages) requires an array of items");
     if (stages.length === 0 || stages.some((stage) => typeof stage !== "function")) {
       throw new WorkflowError("pipeline(items, …stages) requires at least one stage function");
@@ -5109,6 +5240,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       let value: unknown = items[index];
       for (const stage of stages) {
         assertBudgetScopeActive();
+        assertNotCancelled(record);
         value = await (stage as (input: unknown, index: number) => unknown)(value, index);
       }
       results.push(value);
@@ -5140,6 +5272,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   };
 
   const wfWithBudget = async (fnArg: unknown, limitsArg?: unknown): Promise<unknown> => {
+    assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (limitsArg !== undefined && !isRecord(limitsArg)) {
       throw new WorkflowError("with_budget(fn, limits) requires a limits object {max_tokens?, max_agents?, max_seconds?|timeout?}");
     }
@@ -5184,7 +5318,19 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // The callback runs inside its budget scope (AsyncLocalStorage): when the deadline
     // fires below, scopeState.cancelled stays observable to the callback's
     // later primitive calls even after this budget leaves record.budgets.
-    const scopeState: BudgetScopeState = { cancelled: false, waiters: new Set() };
+    // Nested scopes link to their parent so an outer deadline cancels all
+    // inner scopes and their sleepers (#961).
+    const parentScope = workflowBudgetScope.getStore();
+    const scopeState: BudgetScopeState = {
+      cancelled: false,
+      waiters: new Set(),
+      parent: parentScope,
+      children: new Set(),
+    };
+    if (parentScope !== undefined) {
+      parentScope.children.add(scopeState);
+      if (parentScope.cancelled) scopeState.cancelled = true;
+    }
     let fnPromise: Promise<unknown>;
     if (typeof fnArg === "function") {
       const callable = fnArg as (scopeArg: unknown) => unknown;
@@ -5221,6 +5367,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         throw error;
       }
     } finally {
+      if (parentScope !== undefined) parentScope.children.delete(scopeState);
       const at = record.budgets.indexOf(budget);
       if (at >= 0) record.budgets.splice(at, 1);
     }
@@ -5527,6 +5674,7 @@ async function runWorkflowSpec(
   const itemContext = new AsyncLocalStorage<{ item: unknown; index: number }>();
   const evalExpr = async (expr: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
+    assertNotCancelled(record);
     if (Array.isArray(expr)) {
       const out: unknown[] = [];
       for (const item of expr) out.push(await evalExpr(item));
@@ -7158,6 +7306,34 @@ function registerTools(
           return throwSwarmAddWorkflowTripped();
         };
         const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, modelRef, effort, workspaceProvided, workspaceMode);
+        // #1087: preflight every bound-resume member's brief against the
+        // board BEFORE any member/workspace/session/binding/board/prompt
+        // side effect. A bound member whose addressed coordinator post
+        // conflicts with this call's brief is a permanent refusal
+        // (kill-before-replacement guard), so an earlier fan-out shard must
+        // never be created/bound/briefed/prompted before it is raised.
+        if (resolvedPlans.some((plan) => plan.existing !== null && plan.existing.sessionID !== null)) {
+          const boardSnapshot = readBoard(runDir, 0);
+          for (const plan of resolvedPlans) {
+            const existing = plan.existing;
+            if (existing === null || existing.sessionID === null) continue;
+            const briefText = `@${plan.name} ${plan.brief}`;
+            const hasExactBrief = boardSnapshot.some(
+              (message) => message.from === "coordinator" && message.text === briefText,
+            );
+            if (hasExactBrief) continue;
+            const addressed = boardSnapshot.some(
+              (message) =>
+                message.from === "coordinator" &&
+                (message.text === `@${plan.name}` || message.text.startsWith(`@${plan.name} `)),
+            );
+            if (addressed) {
+              throw new InputError(
+                `member ${plan.name} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+              );
+            }
+          }
+        }
         // #322/#377: the spawn gate + coordinator authorization above
         // already refused bound-member and non-coordinator callers, so
         // every member created here is a coordinator child and the
@@ -7208,8 +7384,7 @@ function registerTools(
               // now and prompting the bound session once (the byte-cap
               // preflight already covered this member's effective brief).
               try {
-                briefPost = appendBoardMessage(runDir, {
-                  from: "coordinator",
+                briefPost = appendCoordinatorBoardMessage(ctx, runDir, {
                   text: `@${memberName} ${memberBrief}`,
                   channel: existing.channels[0] ?? "main",
                 });
@@ -7439,8 +7614,7 @@ function registerTools(
               // "main" when it has none).
               const memberChannels = existing !== null ? existing.channels : (channels ?? []);
               const briefChannel = memberChannels[0] ?? "main";
-              briefMessage = appendBoardMessage(runDir, {
-                from: "coordinator",
+              briefMessage = appendCoordinatorBoardMessage(ctx, runDir, {
                 text: `@${memberName} ${memberBrief}`,
                 channel: briefChannel,
               });
@@ -7845,7 +8019,7 @@ function registerTools(
             const alreadyNoticed = readBoard(runDir, 0).some(
               (m) => m.from === "coordinator" && m.text === noticeText,
             );
-            if (!alreadyNoticed) appendBoardMessage(runDir, { from: "coordinator", text: noticeText });
+            if (!alreadyNoticed) appendCoordinatorBoardMessage(ctx, runDir, { text: noticeText });
           } catch (error) {
             details.push(`${prefix}board notice: ${detailText(error)}`);
           }
@@ -8280,7 +8454,7 @@ function registerTools(
         // #334: persist first (fails closed on a corrupt run) so the title
         // is queryable state; the [title] post remains for board readers.
         setRunTitle(runDir, title);
-        const message = appendBoardMessage(runDir, { from: "coordinator", text: boardText });
+        const message = appendCoordinatorBoardMessage(ctx, runDir, { text: boardText });
         return jsonResult({ seq: message.seq, title, open_board: join(runDir, "board.jsonl") });
       }),
   });
@@ -12652,15 +12826,9 @@ async function resolveSwarmAddPlans(
   for (const plan of memberPlans) {
     const existing = registryMember(runDir, plan.name);
     if (existing !== null && existing.state === "killed") {
-      resolvedPlans.push({
-        name: plan.name,
-        brief: plan.brief,
-        existing,
-        effectiveModelRef: existing.model ?? modelRef,
-        effectiveWorkspaceMode: existing.workspace.mode,
-        updateModel: false,
-      });
-      continue;
+      // #1087: killed member names are permanent refusals (tombstones cannot
+      // be reused), so fail this preflight before any plan side effect.
+      throw new InputError(`member ${plan.name} is killed and its name cannot be reused`);
     }
     let planModelRef: MemberModelRef | undefined;
     let updateModel = false;
