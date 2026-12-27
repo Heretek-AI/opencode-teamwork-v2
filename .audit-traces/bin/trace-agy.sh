@@ -4,13 +4,19 @@
 #
 # Usage:
 #   trace-agy.sh <team-id> [--workspace DIR] [--timeout SECONDS]
-#                [--allow-helium-tier] [--state-dir DIR ...] -- <agy args...>
+#                [--allow-helium-tier] [--gateway-model MODEL]
+#                [--state-dir DIR ...] -- <agy args...>
 #
 # Hard model lock: only `gemini-helium-medium` is accepted for model-taking
 # invocations (optionally any gemini-helium-* tier with --allow-helium-tier).
 # Non-Helium models are rejected before `agy` is spawned. Meta commands
 # (--version, --help, models, agent, agents, changelog, usage, help) take no
 # model and are recorded with lock_mode=meta-no-model.
+# Gateway-mode runs (agy 1.6.4 Enterprise Gateway): `--gateway-model MODEL`
+# explicitly allowlists one non-Helium model id. It requires
+# AGY_LLM_GATEWAY_URL to be set and the pre-prompt `--model` value to equal
+# MODEL exactly; accepted runs record lock_mode=gateway-model plus the
+# redacted gateway provenance block in command.json (never the API key).
 #
 # Artifacts per run in <audited-repo-root>/.audit-traces/<team-id>/<run-id>/:
 # <audited-repo-root> is resolved from this script's own location (git
@@ -71,7 +77,7 @@
 set -u
 # Evidence fields fed to write_command_json via env (#474/#476) are
 # computed by this harness per run; never inherit caller values.
-unset TRACE_OUTPUT_FORMAT TRACE_ATTRIBUTED_IDS_CSV
+unset TRACE_OUTPUT_FORMAT TRACE_ATTRIBUTED_IDS_CSV TRACE_GATEWAY_MODEL TRACE_GATEWAY_WIRE_PROTOCOL TRACE_GATEWAY_URL_SET
 
 LOCKED_MODEL="gemini-helium-medium"
 QUIESCE_SECS="${QUIESCE_SECS:-10}"
@@ -116,13 +122,14 @@ else
   SNAPSHOT_TIMEOUT_SECS="$SNAPSHOT_TIMEOUT_SECS_RAW"
 fi
 ALLOW_ANY_HELIUM_TIER=0
+GATEWAY_MODEL=""
 TIMEOUT_SECS=600
 WORKSPACE=""
 STATE_DIRS=()
 TEAM_ID=""
 
 die_usage() {
-  echo "usage: trace-agy.sh <team-id> [--workspace DIR] [--timeout SECONDS] [--allow-helium-tier] [--state-dir DIR ...] -- <agy args...>" >&2; exit 64
+  echo "usage: trace-agy.sh <team-id> [--workspace DIR] [--timeout SECONDS] [--allow-helium-tier] [--gateway-model MODEL] [--state-dir DIR ...] -- <agy args...>" >&2; exit 64
 }
 
 [ $# -ge 1 ] || die_usage
@@ -149,6 +156,22 @@ while [ $# -gt 0 ]; do
   --allow-helium-tier)
     ALLOW_ANY_HELIUM_TIER=1; shift
     ;;
+  --gateway-model)
+    GATEWAY_MODEL="${2:-}"
+    if [ -z "$GATEWAY_MODEL" ]; then
+      echo "ERROR: --gateway-model needs a non-empty value" >&2
+      exit 64
+    fi
+    shift 2
+    ;;
+  --gateway-model=*)
+    GATEWAY_MODEL="${1#--gateway-model=}"
+    if [ -z "$GATEWAY_MODEL" ]; then
+      echo "ERROR: --gateway-model needs a non-empty value" >&2
+      exit 64
+    fi
+    shift
+    ;;
   --state-dir)
     STATE_DIRS+=("${2:?$1 needs a value}"); shift 2
     ;;
@@ -165,6 +188,21 @@ while [ $# -gt 0 ]; do
 done
 [ $# -ge 1 ] || die_usage
 AGY_ARGS=("$@")
+case "$GATEWAY_MODEL" in
+'')
+  ;;
+*[[:space:]]*)
+  echo "ERROR: --gateway-model must be a single non-empty model id without whitespace" >&2
+  exit 64
+  ;;
+esac
+TRACE_GATEWAY_MODEL="$GATEWAY_MODEL"
+TRACE_GATEWAY_WIRE_PROTOCOL="${AGY_LLM_GATEWAY_WIRE_PROTOCOL:-}"
+TRACE_GATEWAY_URL_SET=0
+if [ -n "${AGY_LLM_GATEWAY_URL:-}" ]; then
+  TRACE_GATEWAY_URL_SET=1
+fi
+export TRACE_GATEWAY_MODEL TRACE_GATEWAY_WIRE_PROTOCOL TRACE_GATEWAY_URL_SET
 # #733: validate --timeout as a positive decimal integer BEFORE it can
 # reach GNU timeout(1) or any bundle/agy handling. Reject empty/0/negative/
 # non-numeric/option-shaped values (e.g. --timeout=--version) instead of
@@ -775,7 +813,20 @@ evaluate_model_lock() {
     LOCK_MODE="locked"
     LOCK_REASON="--model given without a value in pre-prompt flag region"
   elif [ -n "$MODEL" ]; then
-    if [ "$MODEL" = "$LOCKED_MODEL" ]; then
+    if [ -n "$GATEWAY_MODEL" ]; then
+      if [ -z "${AGY_LLM_GATEWAY_URL:-}" ]; then
+        LOCK_DECISION="reject"
+        LOCK_MODE="locked"
+        LOCK_REASON="--gateway-model '$GATEWAY_MODEL' requires AGY_LLM_GATEWAY_URL to be set (refusing non-gateway fallback)"
+      elif [ "$MODEL" = "$GATEWAY_MODEL" ]; then
+        LOCK_MODE="gateway-model"
+        LOCK_REASON="--gateway-model: $MODEL"
+      else
+        LOCK_DECISION="reject"
+        LOCK_MODE="locked"
+        LOCK_REASON="model '$MODEL' != --gateway-model '$GATEWAY_MODEL'"
+      fi
+    elif [ "$MODEL" = "$LOCKED_MODEL" ]; then
       LOCK_MODE="locked"
       LOCK_REASON="exact $LOCKED_MODEL"
     elif [ "$ALLOW_ANY_HELIUM_TIER" = "1" ] && printf '%s' "$MODEL" | grep -Eq '^gemini-helium-(low|medium|high|xhigh)$'; then
@@ -789,7 +840,11 @@ evaluate_model_lock() {
   elif [ -z "$LOCK_MODE" ]; then
     LOCK_DECISION="reject"
     LOCK_MODE="locked"
-    LOCK_REASON="no --model given for a model-taking invocation; harness requires explicit --model $LOCKED_MODEL"
+    if [ -n "$GATEWAY_MODEL" ]; then
+      LOCK_REASON="no --model given for a model-taking invocation; --gateway-model '$GATEWAY_MODEL' requires explicit --model $GATEWAY_MODEL"
+    else
+      LOCK_REASON="no --model given for a model-taking invocation; harness requires explicit --model $LOCKED_MODEL"
+    fi
   fi
   # #838: a tier-suffixed --model conflicts with --effort unless the effort
   # matches the model's suffix tier (GT §2 #482). Reject discordant or
@@ -941,6 +996,11 @@ doc = {
   # unchanged; empty on the rejected-before-spawn path.
   "attributed_conversation_ids": [_redact_text(v) for v in os.environ.get("TRACE_ATTRIBUTED_IDS_CSV", "").split(",") if v],
   "output_format_requested": _redact_text(os.environ.get("TRACE_OUTPUT_FORMAT", "")) or None,
+  "gateway": {
+    "model": _redact_text(os.environ.get("TRACE_GATEWAY_MODEL", "")) or None,
+    "url_set": os.environ.get("TRACE_GATEWAY_URL_SET", "0") == "1",
+    "wire_protocol": _redact_text(os.environ.get("TRACE_GATEWAY_WIRE_PROTOCOL", "")) or None,
+  },
 }
 with open(out, "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2, sort_keys=True)

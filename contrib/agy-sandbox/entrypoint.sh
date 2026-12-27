@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# agy-sandbox entrypoint: starts the chosen local model backend (deterministic
+# mock gateway or magpie alias proxy), then runs agy through the repo's
+# trace-agy.sh harness with an explicit --gateway-model allowlist.
+set -euo pipefail
+
+export HOME="${AGY_SANDBOX_HOME:-/sandbox/home}"
+WORKSPACE="${AGY_SANDBOX_WORKSPACE:-/workspace}"
+TEAM_ID="${AGY_SANDBOX_TEAM_ID:-sandbox}"
+TIMEOUT_SECS="${AGY_SANDBOX_TIMEOUT:-120}"
+MODEL="${AGY_SANDBOX_MODEL:-gemini-4-neon}"
+BACKEND="${AGY_SANDBOX_BACKEND:-mock}"
+PORT="${AGY_SANDBOX_MOCK_PORT:-8787}"
+BACKEND_PID=""
+
+mkdir -p "$HOME" "$WORKSPACE/.agy-sandbox"
+git config --global --add safe.directory "$WORKSPACE" 2>/dev/null || true
+
+export AGY_CLI_DISABLE_AUTO_UPDATE="${AGY_CLI_DISABLE_AUTO_UPDATE:-true}"
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL="${AGY_LLM_GATEWAY_WIRE_PROTOCOL:-genai}"
+export AGY_LLM_GATEWAY_URL="${AGY_LLM_GATEWAY_URL:-http://127.0.0.1:${PORT}}"
+export AGY_LLM_GATEWAY_API_KEY="${AGY_LLM_GATEWAY_API_KEY:-sandbox-key}"
+export AGY_LLM_GATEWAY_MODELS="${AGY_LLM_GATEWAY_MODELS:-$MODEL}"
+export AGY_LLM_GATEWAY_TIER_PRO="${AGY_LLM_GATEWAY_TIER_PRO:-$MODEL}"
+export AGY_LLM_GATEWAY_TIER_FLASH="${AGY_LLM_GATEWAY_TIER_FLASH:-$MODEL}"
+export AGY_LLM_GATEWAY_TIER_FLASH_LITE="${AGY_LLM_GATEWAY_TIER_FLASH_LITE:-$MODEL}"
+
+trap 'if [ -n "${BACKEND_PID:-}" ]; then kill "$BACKEND_PID" 2>/dev/null || true; wait "$BACKEND_PID" 2>/dev/null || true; fi' EXIT
+
+wait_health() {
+  local port="$1"
+  local attempt=0
+  while [ "$attempt" -lt 80 ]; do
+    if python3 - "$port" <<'PYEOF'
+import sys
+import urllib.request
+
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/healthz", timeout=0.5) as response:
+        sys.exit(0 if response.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+    then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  return 1
+}
+
+if [ "$BACKEND" = "mock" ]; then
+  scenario="${AGY_SANDBOX_SCENARIO:-/sandbox/scenario.json}"
+  if [ ! -f "$scenario" ]; then
+    scenario="/opt/agy-sandbox/scenarios/teamwork-smoke.json"
+  fi
+  python3 -u /opt/agy-sandbox/mock_gateway.py \
+    --host 127.0.0.1 \
+    --port "$PORT" \
+    --log "$WORKSPACE/.agy-sandbox/mock-requests.jsonl" \
+    --scenario "$scenario" \
+    --model "$MODEL" \
+    >"$WORKSPACE/.agy-sandbox/mock-server.log" 2>&1 &
+  BACKEND_PID=$!
+elif [ "$BACKEND" = "magpie" ]; then
+  upstream="${AGY_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}"
+  upstream_model="${AGY_SANDBOX_MAGPIE_MODEL:-group/agy-teamwork}"
+  upstream_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
+  python3 -u /opt/agy-sandbox/alias_proxy.py \
+    --listen-host 127.0.0.1 \
+    --port "$PORT" \
+    --upstream "$upstream" \
+    --map "${MODEL}=${upstream_model}" \
+    --upstream-key "$upstream_key" \
+    --log "$WORKSPACE/.agy-sandbox/proxy-requests.jsonl" \
+    >"$WORKSPACE/.agy-sandbox/proxy-server.log" 2>&1 &
+  BACKEND_PID=$!
+else
+  echo "ERROR: AGY_SANDBOX_BACKEND must be 'mock' or 'magpie' (got '$BACKEND')" >&2
+  exit 64
+fi
+
+if ! wait_health "$PORT"; then
+  echo "ERROR: model backend did not become healthy on 127.0.0.1:${PORT}; see $WORKSPACE/.agy-sandbox/*.log" >&2
+  exit 1
+fi
+
+TRACE_SCRIPT="${AGY_SANDBOX_TRACE_SCRIPT:-/audit/.audit-traces/bin/trace-agy.sh}"
+if [ ! -f "$TRACE_SCRIPT" ]; then
+  echo "ERROR: trace harness not found at $TRACE_SCRIPT (mount the audit repo's .audit-traces at /audit/.audit-traces)" >&2
+  exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+  set -- --model "$MODEL" --output-format stream-json \
+    "--print=/teamwork [skip-interview] Create hello.txt containing hello."
+fi
+
+cd "$WORKSPACE"
+set +e
+bash "$TRACE_SCRIPT" "$TEAM_ID" \
+  --workspace "$WORKSPACE" \
+  --timeout "$TIMEOUT_SECS" \
+  --gateway-model "$MODEL" \
+  -- "$@"
+rc=$?
+set -e
+exit "$rc"

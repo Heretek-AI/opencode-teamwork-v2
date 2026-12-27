@@ -1,0 +1,25 @@
+{
+  "models": ["gemini-4-neon"],
+  "responses": [
+    {
+      "parts": [
+        {
+          "functionCall": {
+            "name": "invoke_subagent",
+            "args": {
+              "TypeName": "teamwork",
+              "Role": "Teamwork Team",
+              "Prompt": "[skip-interview] Create hello.txt containing hello."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "text": "Mock teamwork agent acknowledged the task."
+    }
+  ],
+  "fallback": {
+    "text": "Mock fallback response."
+  }
+}

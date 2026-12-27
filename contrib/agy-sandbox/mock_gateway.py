@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Deterministic Gemini/OpenAI-compatible mock gateway for agy-sandbox.
+
+Speaks the subset of the gateway wire protocols agy needs in Enterprise
+Gateway mode:
+  GET  /healthz
+  GET  /v1beta/models[/<model>]
+  POST /v1beta/models/<model>:generateContent
+  POST /v1beta/models/<model>:streamGenerateContent[?alt=sse]
+  POST /v1beta/models/<model>:countTokens
+  POST /v1/chat/completions[?stream]
+  GET  /v1/models
+
+Every request is appended as one JSON object per line to --log (full body,
+credential headers redacted). Responses come from the scenario file's
+`responses` sequence (one entry per generation request), then `fallback`.
+No network calls are made; this process is the whole model backend.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import signal
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+MODEL_PATH = re.compile(
+    r"^/v1beta/models/(?P<model>.+?):(?P<method>streamGenerateContent|generateContent|countTokens)(?:\?(?P<query>.*))?$"
+)
+REDACTED_HEADERS = {
+    "authorization",
+    "x-goog-api-key",
+    "api-key",
+    "cookie",
+    "set-cookie",
+}
+
+
+def estimate_tokens(value: Any) -> int:
+    if isinstance(value, str):
+        return max(1, len(value) // 4)
+    return max(1, len(json.dumps(value, ensure_ascii=False)) // 4)
+
+
+def load_scenario(path: str) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as handle:
+        scenario = json.load(handle)
+    if not isinstance(scenario, dict):
+        raise ValueError("scenario must be a JSON object")
+    responses = scenario.get("responses", [])
+    if not isinstance(responses, list):
+        raise ValueError("scenario.responses must be a list")
+    models = scenario.get("models", [])
+    if not isinstance(models, list):
+        raise ValueError("scenario.models must be a list")
+    return scenario
+
+
+def normalize_parts(entry: dict[str, Any], fallback_text: str) -> list[dict[str, Any]]:
+    if isinstance(entry.get("parts"), list):
+        parts: list[dict[str, Any]] = []
+        for part in entry["parts"]:
+            if not isinstance(part, dict):
+                raise ValueError("scenario response part must be an object")
+            parts.append(part)
+        if parts:
+            return parts
+    function_call = entry.get("functionCall")
+    if isinstance(function_call, dict):
+        return [{"functionCall": function_call}]
+    text = entry.get("text", fallback_text)
+    return [{"text": str(text)}]
+
+
+def model_entry(model_id: str) -> dict[str, Any]:
+    display = model_id.rsplit("/", 1)[-1].replace("-", " ").title()
+    return {
+        "name": "models/" + model_id,
+        "displayName": display,
+        "supportedGenerationMethods": [
+            "generateContent",
+            "streamGenerateContent",
+            "countTokens",
+        ],
+    }
+
+
+class ScenarioState:
+    def __init__(self, scenario: dict[str, Any]):
+        self.scenario = scenario
+        self.lock = threading.Lock()
+        self.inference_index = 0
+
+    def next_response(self) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            index = self.inference_index
+            self.inference_index += 1
+        responses = self.scenario.get("responses", [])
+        if index < len(responses):
+            entry = responses[index]
+            if not isinstance(entry, dict):
+                raise ValueError(f"scenario.responses[{index}] must be an object")
+            return index, entry
+        fallback = self.scenario.get("fallback", {})
+        if isinstance(fallback, str):
+            fallback = {"text": fallback}
+        if not isinstance(fallback, dict):
+            fallback = {}
+        return index, fallback
+
+
+class MockHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "agy-sandbox-mock/1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    @property
+    def state(self) -> ScenarioState:
+        return self.server.state  # type: ignore[attr-defined]
+
+    @property
+    def log_path(self) -> str:
+        return self.server.log_path  # type: ignore[attr-defined]
+
+    def redacted_headers(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, value in self.headers.items():
+            out[key] = "[REDACTED]" if key.lower() in REDACTED_HEADERS else value
+        return out
+
+    def append_log(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+
+    def read_body(self) -> Any:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {"_raw": raw.decode("utf-8", "replace")}
+
+    def send_json(self, payload: Any, status: int = 200) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_sse_headers(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+    def write_event(
+        self, payload: Any, prefix: str = "data: ", suffix: str = "\r\n\r\n"
+    ) -> None:
+        self.wfile.write(
+            (prefix + json.dumps(payload, ensure_ascii=False) + suffix).encode("utf-8")
+        )
+        self.wfile.flush()
+
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            body = {"ok": True, "inference_requests": self.state.inference_index}
+            self.send_json(body)
+            return
+        if self.path == "/v1beta/models" or self.path.startswith("/v1beta/models/"):
+            self.append_log(
+                {
+                    "ts": time.time(),
+                    "kind": "models",
+                    "method": "GET",
+                    "path": self.path,
+                    "headers": self.redacted_headers(),
+                }
+            )
+            models = [str(m) for m in self.state.scenario.get("models", [])]
+            if self.path == "/v1beta/models":
+                self.send_json({"models": [model_entry(m) for m in models]})
+                return
+            requested = self.path[len("/v1beta/models/") :].strip("/")
+            if requested in models:
+                self.send_json(model_entry(requested))
+            else:
+                self.send_json(
+                    {"error": {"code": 404, "message": f"unknown model {requested}"}},
+                    404,
+                )
+            return
+        if self.path == "/v1/models":
+            models = [str(m) for m in self.state.scenario.get("models", [])]
+            self.append_log(
+                {
+                    "ts": time.time(),
+                    "kind": "models",
+                    "method": "GET",
+                    "path": self.path,
+                    "headers": self.redacted_headers(),
+                }
+            )
+            self.send_json(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": m, "object": "model", "owned_by": "agy-sandbox-mock"}
+                        for m in models
+                    ],
+                }
+            )
+            return
+        self.append_log(
+            {
+                "ts": time.time(),
+                "kind": "other",
+                "method": "GET",
+                "path": self.path,
+                "headers": self.redacted_headers(),
+            }
+        )
+        self.send_json(
+            {"error": {"code": 404, "message": f"not found: {self.path}"}}, 404
+        )
+
+    def do_POST(self) -> None:
+        body = self.read_body()
+        match = MODEL_PATH.match(self.path)
+        if match:
+            model = match.group("model")
+            method = match.group("method")
+            if method == "countTokens":
+                self.append_log(
+                    {
+                        "ts": time.time(),
+                        "kind": "count_tokens",
+                        "method": "POST",
+                        "path": self.path,
+                        "model": model,
+                        "headers": self.redacted_headers(),
+                        "body": body,
+                    }
+                )
+                self.send_json({"totalTokens": estimate_tokens(body)})
+                return
+            self.handle_genai_inference(model, method, body)
+            return
+        if self.path.startswith("/v1/chat/completions"):
+            self.handle_openai_inference(body)
+            return
+        self.append_log(
+            {
+                "ts": time.time(),
+                "kind": "other",
+                "method": "POST",
+                "path": self.path,
+                "headers": self.redacted_headers(),
+                "body": body,
+            }
+        )
+        self.send_json(
+            {"error": {"code": 404, "message": f"not found: {self.path}"}}, 404
+        )
+
+    def handle_genai_inference(self, model: str, method: str, body: Any) -> None:
+        index, entry = self.state.next_response()
+        parts = normalize_parts(entry, f"Mock response {index}.")
+        finish_reason = str(entry.get("finishReason", "STOP"))
+        response_id = f"mock-resp-{index}"
+        prompt_tokens = estimate_tokens(body)
+        reply_text = "".join(
+            str(part.get("text", "")) for part in parts if isinstance(part, dict)
+        )
+        candidate_tokens = max(1, estimate_tokens(reply_text))
+        usage = {
+            "promptTokenCount": prompt_tokens,
+            "candidatesTokenCount": candidate_tokens,
+            "totalTokenCount": prompt_tokens + candidate_tokens,
+        }
+        response_kind = (
+            "functionCall" if any("functionCall" in p for p in parts) else "text"
+        )
+        self.append_log(
+            {
+                "ts": time.time(),
+                "kind": "inference",
+                "protocol": "genai",
+                "seq": index + 1,
+                "method": "POST",
+                "path": self.path,
+                "model": model,
+                "headers": self.redacted_headers(),
+                "body": body,
+                "response_index": index,
+                "response_kind": response_kind,
+            }
+        )
+        if method == "generateContent":
+            self.send_json(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": parts},
+                            "finishReason": finish_reason,
+                            "index": 0,
+                        }
+                    ],
+                    "usageMetadata": usage,
+                    "modelVersion": model,
+                    "responseId": response_id,
+                }
+            )
+            return
+        self.send_sse_headers()
+        self.write_event(
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": parts},
+                        "index": 0,
+                    }
+                ],
+                "modelVersion": model,
+                "responseId": response_id,
+            }
+        )
+        self.write_event(
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": []},
+                        "finishReason": finish_reason,
+                        "index": 0,
+                    }
+                ],
+                "usageMetadata": usage,
+                "modelVersion": model,
+                "responseId": response_id,
+            }
+        )
+
+    def handle_openai_inference(self, body: Any) -> None:
+        index, entry = self.state.next_response()
+        parts = normalize_parts(entry, f"Mock response {index}.")
+        model = "mock"
+        stream = False
+        if isinstance(body, dict):
+            model = str(body.get("model") or model)
+            stream = bool(body.get("stream"))
+        finish_reason = str(entry.get("finishReason", "STOP")).lower()
+        tool_calls = []
+        texts = []
+        for i, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if "functionCall" in part and isinstance(part["functionCall"], dict):
+                call = part["functionCall"]
+                tool_calls.append(
+                    {
+                        "id": f"call_mock_{index}_{i}",
+                        "type": "function",
+                        "function": {
+                            "name": call.get("name", ""),
+                            "arguments": json.dumps(
+                                call.get("args", {}), ensure_ascii=False
+                            ),
+                        },
+                    }
+                )
+            elif "text" in part:
+                texts.append(str(part["text"]))
+        text = "".join(texts)
+        if tool_calls:
+            finish_reason = "tool_calls"
+        elif finish_reason not in {"stop", "length", "content_filter"}:
+            finish_reason = "stop"
+        prompt_tokens = estimate_tokens(body)
+        completion_tokens = max(1, estimate_tokens(text))
+        usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        response_kind = "functionCall" if tool_calls else "text"
+        self.append_log(
+            {
+                "ts": time.time(),
+                "kind": "inference",
+                "protocol": "openai",
+                "seq": index + 1,
+                "method": "POST",
+                "path": self.path,
+                "model": model,
+                "headers": self.redacted_headers(),
+                "body": body,
+                "response_index": index,
+                "response_kind": response_kind,
+            }
+        )
+        created = int(time.time())
+        if not stream:
+            message: dict[str, Any] = {"role": "assistant", "content": text}
+            if tool_calls:
+                message["tool_calls"] = tool_calls
+            self.send_json(
+                {
+                    "id": f"chatcmpl-mock-{index}",
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {"index": 0, "message": message, "finish_reason": finish_reason}
+                    ],
+                    "usage": usage,
+                }
+            )
+            return
+        self.send_sse_headers()
+        delta: dict[str, Any] = {"role": "assistant"}
+        if text:
+            delta["content"] = text
+        if tool_calls:
+            delta["tool_calls"] = [
+                {"index": i, **call} for i, call in enumerate(tool_calls)
+            ]
+        self.write_event(
+            {
+                "id": f"chatcmpl-mock-{index}",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            },
+            prefix="data: ",
+            suffix="\n\n",
+        )
+        self.write_event(
+            {
+                "id": f"chatcmpl-mock-{index}",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                "usage": usage,
+            },
+            prefix="data: ",
+            suffix="\n\n",
+        )
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class MockServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        state: ScenarioState,
+        log_path: str,
+    ):
+        super().__init__(server_address, handler)
+        self.state = state
+        self.log_path = log_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic mock gateway for agy-sandbox"
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--scenario", required=True)
+    parser.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        help="Extra model id to advertise (repeatable)",
+    )
+    args = parser.parse_args(argv)
+    scenario = load_scenario(args.scenario)
+    models = [str(m) for m in scenario.get("models", [])]
+    for model in args.model:
+        if model and model not in models:
+            models.append(model)
+    scenario["models"] = models
+    state = ScenarioState(scenario)
+    server = MockServer((args.host, args.port), MockHandler, state, args.log)
+    actual_port = server.server_address[1]
+    print(f"MOCK_LISTENING {actual_port}", flush=True)
+
+    def stop(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
