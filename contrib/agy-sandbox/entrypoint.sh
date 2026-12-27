@@ -4,6 +4,24 @@
 # trace-agy.sh harness with an explicit --gateway-model allowlist.
 set -euo pipefail
 
+# Isolate the optional magpie upstream key from env/argv/proc surfaces before
+# any child starts: move it off the environment into an anonymous pipe fd and
+# re-exec this script, so the long-lived shell's /proc environment is clean.
+if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
+  _agy_sandbox_magpie_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
+  unset AGY_SANDBOX_MAGPIE_KEY
+  exec 3< <(printf '%s\n' "$_agy_sandbox_magpie_key")
+  unset _agy_sandbox_magpie_key
+  export AGY_SANDBOX_INTERNAL_KEY_FD=3
+  exec bash "$0" "$@"
+fi
+MAGPIE_KEY=""
+if [ "${AGY_SANDBOX_INTERNAL_KEY_FD:-}" = "3" ]; then
+  IFS= read -r MAGPIE_KEY <&3 || true
+  exec 3<&-
+  unset AGY_SANDBOX_INTERNAL_KEY_FD
+fi
+
 export HOME="${AGY_SANDBOX_HOME:-/sandbox/home}"
 WORKSPACE="${AGY_SANDBOX_WORKSPACE:-/workspace}"
 TEAM_ID="${AGY_SANDBOX_TEAM_ID:-sandbox}"
@@ -29,20 +47,69 @@ trap 'if [ -n "${BACKEND_PID:-}" ]; then kill "$BACKEND_PID" 2>/dev/null || true
 
 wait_health() {
   local port="$1"
+  local backend="$2"
+  local pid="$3"
   local attempt=0
+  local rc=0
   while [ "$attempt" -lt 80 ]; do
-    if python3 - "$port" <<'PYEOF'
+    rc=0
+    python3 - "$port" "$backend" "$pid" <<'PYEOF' || rc=$?
+import json
+import os
 import sys
 import urllib.request
 
+port, expected_backend, pid_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+pid = int(pid_arg)
+
+
+def process_alive(pid_value):
+    try:
+        os.kill(pid_value, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        with open(
+            f"/proc/{pid_value}/stat", encoding="utf-8", errors="replace"
+        ) as handle:
+            state = handle.read().rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+if not process_alive(pid):
+    sys.exit(2)
 try:
-    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/healthz", timeout=0.5) as response:
-        sys.exit(0 if response.status == 200 else 1)
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/healthz", timeout=0.5
+    ) as response:
+        if response.status != 200:
+            sys.exit(1)
+        raw = response.read()
 except Exception:
     sys.exit(1)
+try:
+    payload = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(3)
+if not isinstance(payload, dict) or payload.get("ok") is not True:
+    sys.exit(3)
+if payload.get("backend") != expected_backend:
+    sys.exit(3)
+sys.exit(0)
 PYEOF
-    then
+    if [ "$rc" -eq 0 ]; then
       return 0
+    fi
+    if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+      return 1
     fi
     attempt=$((attempt + 1))
     sleep 0.1
@@ -51,6 +118,7 @@ PYEOF
 }
 
 if [ "$BACKEND" = "mock" ]; then
+  unset MAGPIE_KEY
   scenario="${AGY_SANDBOX_SCENARIO:-/sandbox/scenario.json}"
   if [ ! -f "$scenario" ]; then
     scenario="/opt/agy-sandbox/scenarios/teamwork-smoke.json"
@@ -66,22 +134,26 @@ if [ "$BACKEND" = "mock" ]; then
 elif [ "$BACKEND" = "magpie" ]; then
   upstream="${AGY_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}"
   upstream_model="${AGY_SANDBOX_MAGPIE_MODEL:-group/agy-teamwork}"
-  upstream_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
+  upstream_key="${MAGPIE_KEY:-magpie-agy}"
+  unset MAGPIE_KEY
+  # Feed the key via stdin only; it never appears in argv or the environment.
   python3 -u /opt/agy-sandbox/alias_proxy.py \
     --listen-host 127.0.0.1 \
     --port "$PORT" \
     --upstream "$upstream" \
     --map "${MODEL}=${upstream_model}" \
-    --upstream-key "$upstream_key" \
+    --upstream-key-stdin \
     --log "$WORKSPACE/.agy-sandbox/proxy-requests.jsonl" \
-    >"$WORKSPACE/.agy-sandbox/proxy-server.log" 2>&1 &
+    >"$WORKSPACE/.agy-sandbox/proxy-server.log" 2>&1 \
+    < <(printf '%s\n' "$upstream_key") &
   BACKEND_PID=$!
+  unset upstream_key
 else
   echo "ERROR: AGY_SANDBOX_BACKEND must be 'mock' or 'magpie' (got '$BACKEND')" >&2
   exit 64
 fi
 
-if ! wait_health "$PORT"; then
+if ! wait_health "$PORT" "$BACKEND" "$BACKEND_PID"; then
   echo "ERROR: model backend did not become healthy on 127.0.0.1:${PORT}; see $WORKSPACE/.agy-sandbox/*.log" >&2
   exit 1
 fi

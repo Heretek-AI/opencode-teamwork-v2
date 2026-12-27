@@ -505,28 +505,29 @@ test("#654 host schemas: declared bounds match runtime maxima (role 32, view.now
   const model = props("swarm_add")["model"]?.properties ?? {};
   for (const field of ["id", "providerID", "variant"]) {
     expect(model[field]?.maxLength).toBe(MAX_REGISTRY_STRING_BYTES);
-    expect(model[field]?.description ?? "").toMatch(/UTF-8 bytes/);
+    expect(model[field]?.description ?? "").toMatch(/persisted JSON string bytes/);
   }
 
   const goal = props("run_create")["goal"];
   expect(goal?.maxLength).toBe(MAX_GOAL_BYTES);
-  expect(goal?.description ?? "").toMatch(/UTF-8 bytes/);
+  expect(goal?.description ?? "").toMatch(/persisted JSON string bytes/);
   expect(goal?.description ?? "").toMatch(/characters/);
 
   const script = props("workflow_run")["script"];
   expect(script?.maxLength).toBe(256 * 1024);
   expect(script?.description ?? "").toMatch(/UTF-8 bytes/);
   expect(script?.description ?? "").toMatch(/characters/);
+  expect(script?.description ?? "").not.toMatch(/persisted JSON string bytes/);
 
   const title = props("swarm_title")["title"];
   // Runtime: the `[title] ` board post (8 bytes) must fit MAX_BOARD_TEXT_BYTES.
   expect(title?.maxLength).toBe(MAX_BOARD_TEXT_BYTES - "[title] ".length);
   expect(title?.description ?? "").toMatch(/prefix/);
-  expect(title?.description ?? "").toMatch(/UTF-8 bytes/);
+  expect(title?.description ?? "").toMatch(/persisted JSON string bytes/);
 
   const topic = props("swarm_channel")["topic"];
   expect(topic?.maxLength).toBe(MAX_CHANNEL_TOPIC_BYTES);
-  expect(topic?.description ?? "").toMatch(/UTF-8 bytes/);
+  expect(topic?.description ?? "").toMatch(/persisted JSON string bytes/);
 
   const now = props("view_write")["view"]?.properties?.["now"];
   const nowPropNames = now?.propertyNames as { maxLength?: number } | undefined;

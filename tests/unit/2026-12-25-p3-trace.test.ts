@@ -934,6 +934,19 @@ os.execvp(cmd[0], cmd)
     ]);
   });
 
+  test("strace execve list credential flags are redacted by all three synced lists", () => {
+    const argCanary = ["CANARY_STRACE", "ARG_123"].join("_");
+    const keyCanary = ["CANARY_STRACE", "KEY_456"].join("_");
+    expectPatternCases([
+      {
+        name: "strace-separated-credential-args",
+        input: `execve("/x/agy", ["/x/agy", "--password", "${argCanary}", "--api-key", "${keyCanary}", "--print=hi"], 0x0) = 0`,
+        absent: [argCanary, keyCanary],
+        present: ['"--password", "[REDACTED]"', '"--api-key", "[REDACTED]"'],
+      },
+    ]);
+  });
+
   test("long prompt credentials beyond 32 bytes are captured with -s and redacted", () => {
     const canary = "CANARY_STRACE_SECRET_98765";
     const prefix = "benign-prefix-".repeat(4);

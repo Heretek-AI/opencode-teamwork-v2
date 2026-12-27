@@ -285,7 +285,23 @@ describe("P3 #583 members.json rejects duplicate live sessionID bindings", () =>
     expect(memberBySession(run.runDir, "", opts)).toBeNull();
 
     markMemberKilled(run.runDir, "bob", opts);
-    addMember(run.runDir, { name: "eve", sessionID: "sess-b" }, opts);
+    // #1070: addMember refuses reusing a killed tombstone's sessionID, matching
+    // bindMemberSession's #831 uniqueness rule.
+    expect(
+      captureRunError(() => addMember(run.runDir, { name: "eve", sessionID: "sess-b" }, opts))
+        ?.code,
+    ).toBe("invalid_member");
+    // #583 parser compatibility remains: a legacy registry where a killed
+    // tombstone shares its sessionID with one live member still loads.
+    addMember(run.runDir, { name: "eve" }, opts);
+    const membersPath = join(run.runDir, "members.json");
+    const parsed = JSON.parse(readFileSync(membersPath, "utf8")) as {
+      members: Array<Record<string, unknown>>;
+    };
+    const eveRecord = parsed.members.find((member) => member["name"] === "eve");
+    expect(eveRecord).toBeDefined();
+    if (eveRecord !== undefined) eveRecord["sessionID"] = "sess-b";
+    writeFileSync(membersPath, `${JSON.stringify(parsed, null, 2)}\n`);
     registry = loadMembers(run.runDir, opts);
     expect(
       registry.members

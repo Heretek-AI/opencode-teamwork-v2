@@ -25,40 +25,23 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from redaction import (
+    REDACTED_QUERY_PARAMS,
+    is_redacted_query_param,
+    redact_log_line,
+    redact_path_query,
+)
+
 MODEL_PATH = re.compile(r"^(?P<prefix>/v1beta/models/)(?P<model>[^:]+)(?P<rest>:.+)$")
 REDACTED_HEADERS = {
     "authorization",
+    "proxy-authorization",
+    "x-api-key",
     "x-goog-api-key",
     "api-key",
     "cookie",
     "set-cookie",
 }
-REDACTED_QUERY_PARAMS = {
-    "key",
-    "api_key",
-    "api-key",
-    "apikey",
-    "access_token",
-    "token",
-    "auth",
-    "secret",
-    "x-goog-api-key",
-    "client_secret",
-}
-
-
-def redact_path_query(path: str) -> str:
-    parsed = urllib.parse.urlsplit(path)
-    if not parsed.query:
-        return path
-    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    redacted = [
-        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v) for k, v in pairs
-    ]
-    query = urllib.parse.urlencode(redacted, safe="[]")
-    return urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment)
-    )
 
 
 class ProxyState:
@@ -120,7 +103,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "agy-sandbox-alias-proxy/1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        message = fmt % args if args else fmt
+        sys.stderr.write("%s %s\n" % (self.address_string(), redact_log_line(message)))
 
     @property
     def state(self) -> ProxyState:
@@ -162,7 +146,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/healthz":
-            self.send_json({"ok": True, "proxy_requests": self.state.seq})
+            self.send_json(
+                {
+                    "ok": True,
+                    "backend": "magpie",
+                    "proxy_requests": self.state.seq,
+                }
+            )
             return
         self.forward("GET", b"")
 
@@ -235,8 +225,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
+                self.wfile.flush()
                 while True:
-                    chunk = response.read(4096)
+                    # read1 returns whatever upstream bytes are available now
+                    # instead of blocking until a full read buffer accumulates.
+                    chunk = response.read1(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
@@ -327,10 +320,20 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="AGY_MODEL=UPSTREAM_MODEL (repeatable)",
     )
-    parser.add_argument("--upstream-key", default="")
+    parser.add_argument(
+        "--upstream-key-stdin",
+        action="store_true",
+        help=(
+            "read the upstream bearer key from the first stdin line "
+            "(keeps secrets out of argv/environ)"
+        ),
+    )
     parser.add_argument("--log", required=True)
     args = parser.parse_args(argv)
-    state = ProxyState(args.upstream, parse_map(args.map), args.upstream_key, args.log)
+    upstream_key = ""
+    if args.upstream_key_stdin:
+        upstream_key = sys.stdin.readline().rstrip("\r\n")
+    state = ProxyState(args.upstream, parse_map(args.map), upstream_key, args.log)
     server = ProxyServer((args.listen_host, args.port), ProxyHandler, state)
     actual_port = server.server_address[1]
     print(f"PROXY_LISTENING {actual_port}", flush=True)

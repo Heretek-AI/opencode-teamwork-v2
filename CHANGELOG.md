@@ -15,6 +15,25 @@ All notable changes documented here (Keep a Changelog, Semver).
   `modelProvider: "gemini"` was verified to send `/teamwork` literally
   instead of expanding it. See `contrib/agy-sandbox/README.md` and
   `docs/NOTES.md`.
+- **Audit remediation cycle 2026-12-27-r2 (Epic #1093 / Audit Epic #941)**:
+  all 134/134 Wave-2 verified findings fixed in strict severity waves
+  (P0 vacuous, P1 4, P2 30, P3 100): git configured-hook and empty-filter
+  neutralization, per-setup workflow state and cross-run session uniqueness,
+  core git/lock/parser hardening, plugin hook/verifier/schema/workflow/
+  monitor fixes, CLI env/version/channel/status/bounded-read fixes, trace
+  redaction/model-lock/capture/timeout fixes, agy-sandbox SSE/redaction/key
+  isolation/health/dump fixes, host `~/.gemini` permission hardening, and
+  docs/prompt/lint/build/CI test-pin sync. Phase-5 sabotage spot-checks and
+  final gate recorded in `docs/NOTES.md`.
+- **Audit remediation cycle 2026-12-27 (PR #940 / Epic #939)**: all 32/32
+  Wave-2 verified findings from Audit Epic #891 fixed in strict severity
+  waves (P0 vacuous, P1 2, P2 17, P3 13): released-tombstone board lock
+  protocol and git filter neutralization via `GIT_CONFIG_COUNT`/`KEY`/
+  `VALUE` env overrides, plus plugin/core/CLI/trace/agy-sandbox/docs/narrator
+  hardening (lock reclaim identity, workspace/branch guards, monitor and
+  workflow cancellation, trace redaction/model-lock, sandbox proxy/dump
+  fixes, narrator files-only refusal, GT/NOTES/README sync). See
+  `docs/NOTES.md` cycle summary and Phase-5 sabotage proofs.
 
 ## [1.2.0] - 2026-12-26 — Audit remediation cycles 2026-12-25 + 2026-12-26
 

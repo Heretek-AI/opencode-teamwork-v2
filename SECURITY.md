@@ -44,19 +44,30 @@ with exploit details.
   `tool.execute.before` hook alone as a security boundary.
 - **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
-  the core account-home fallback (`src/core/index.ts:562`, `spawnSync`
+  the core account-home fallback (`src/core/index.ts:571`, `spawnSync`
   for absolute `getent passwd`, `shell:false`, minimal fixed environment,
   timeout/buffer caps), the core Git version probe
-  (`src/core/index.ts:850`, `spawnSync`, `shell:false`, scrubbed
+  (`src/core/index.ts:864`, `spawnSync`, `shell:false`, scrubbed
   environment, timeout/buffer caps), and core git operations
-  (`src/core/index.ts:917`, `spawnSync`, `shell:false`, scrubbed
+  (`src/core/index.ts:954`, `spawnSync`, `shell:false`, scrubbed
   environment, timeout/buffer caps);
-  the CLI probe supervisor script (`src/cli/index.ts:616`, `spawn` inside
+  the CLI probe supervisor script (`src/cli/index.ts:659`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
-  `spawnSync` (`src/cli/index.ts:663`, `shell:false`, timeout/buffer
+  `spawnSync` (`src/cli/index.ts:707`, `shell:false`, timeout/buffer
   caps); and the direct CLI version-probe fallback
-  (`src/cli/index.ts:742`, `spawnSync`, timeout/buffer caps). There is no
+  (`src/cli/index.ts:800`, `spawnSync`, timeout/buffer caps). There is no
   `execFileSync` use in `src/`.
+
+## Host hygiene (outside repo enforcement)
+
+Repo code does not manage host credential storage, but operator-owned
+`~/.gemini` MCP/settings configs and their backups can contain bearer/PAT
+shaped values. Keep `~/.gemini`, `~/.gemini/config` and
+`~/.gemini/antigravity` mode `0700` and those config/backup files mode
+`0600`; audit them without printing values (e.g. `stat -c '%a %n'` on the
+paths). The 2026-12-27-r2 verification found and repaired world-readable
+config/backup modes on the audited host (all credential-bearing config
+files `0600`, dirs `0700`); rotate any exposed credentials as usual.
 
 ## Non-goals
 

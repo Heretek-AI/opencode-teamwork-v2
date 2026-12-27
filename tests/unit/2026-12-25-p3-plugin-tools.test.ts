@@ -708,6 +708,7 @@ describe("#715 Unicode code point limits and byte-semantics disclosures", () => 
       const description = textSchema?.description ?? "";
       expect(description).toMatch(/UTF-8 bytes/);
       expect(description).toMatch(/characters/);
+      expect(description).not.toMatch(/persisted JSON string bytes/);
       expect(textSchema?.maxLength).toBe(65536);
     } finally {
       fixture.cleanup();

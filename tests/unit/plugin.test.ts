@@ -1961,12 +1961,17 @@ describe("Tier 2B host schemas, payload bounds, error reflection (#153 #157 #159
       const sinceSeq = props(name)["sinceSeq"];
       expect(sinceSeq?.type).toBe("integer");
       expect(sinceSeq?.minimum).toBe(0);
-      const member = props(name)["member"];
-      expect(member?.type).toBe("string");
-      expect(member?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
-      expect(member?.minLength).toBe(1);
-      expect(member?.maxLength).toBe(24);
     }
+    const waitMember = props("board_wait")["member"];
+    expect(waitMember?.type).toBe("string");
+    expect(waitMember?.pattern).toBe("^[a-z0-9][a-z0-9_-]{0,23}$");
+    expect(waitMember?.minLength).toBe(1);
+    expect(waitMember?.maxLength).toBe(24);
+    // #982: board_read treats blank/whitespace member as absent and its
+    // schema admits those runtime-valid forms.
+    const readMember = props("board_read")["member"];
+    expect(readMember?.type).toBe("string");
+    expect(readMember?.pattern).toBe("^(?:\\s*|[a-z0-9][a-z0-9_-]{0,23})$");
     expect(props("board_post")["text"]?.maxLength).toBe(MAX_BOARD_TEXT_BYTES);
     expect(props("run_create")["goal"]?.maxLength).toBe(MAX_GOAL_BYTES);
 
@@ -6534,6 +6539,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(first["status"]).toBe("running");
     const child = String((first["sessions"] as string[])[0] ?? "");
     expect(child).not.toBe("");
+    const recordsBeforeCleanup = workflowRecordCountForTest();
+    expect(recordsBeforeCleanup).toBeGreaterThanOrEqual(1);
     const notes = cleanup();
     expect(notes.join("\n")).toContain("cleanup: plugin unloaded");
     // Unload initiates cancellation asynchronously: poll for the interrupt+remove.
@@ -6542,7 +6549,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     }
     expect(interruptedSessions(captured)).toContain(child);
     expect(captured.host.removedSessions.has(child)).toBe(true);
-    expect(workflowRecordCountForTest()).toBe(0);
+    // #997: cleanup releases only this setup's state; the count drops by
+    // this setup's one workflow record without wiping other live setups.
+    expect(workflowRecordCountForTest()).toBe(recordsBeforeCleanup - 1);
   });
 
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {

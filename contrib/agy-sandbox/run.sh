@@ -25,6 +25,7 @@ RUN_DIR=""
 NO_BUILD=0
 INTERACTIVE=0
 AGY_ARGS=()
+RUN_ENV=()
 
 die() {
   echo "ERROR: $*" >&2
@@ -176,6 +177,11 @@ COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
 if [ "$BACKEND" = "magpie" ]; then
   SERVICE="sandbox-magpie"
   COMPOSE+=(--profile magpie)
+  # Forward the magpie key only at container runtime; compose.yaml never
+  # declares it, so `docker compose config` cannot embed the secret.
+  if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
+    RUN_ENV+=(-e AGY_SANDBOX_MAGPIE_KEY)
+  fi
 fi
 
 if [ "$NO_BUILD" -eq 0 ]; then
@@ -191,22 +197,22 @@ set +e
 if [ "$INTERACTIVE" -eq 1 ]; then
   echo "agy-sandbox: interactive mode; run /teamwork inside the TUI (state lives in run_dir/home)"
   if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
-    "${COMPOSE[@]}" run --rm --interactive "$SERVICE" "${AGY_ARGS[@]}"
+    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
-    "${COMPOSE[@]}" run --rm --interactive "$SERVICE"
+    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "$SERVICE"
   fi
 else
   if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
-    "${COMPOSE[@]}" run --rm "$SERVICE" "${AGY_ARGS[@]}"
+    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
-    "${COMPOSE[@]}" run --rm "$SERVICE"
+    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "$SERVICE"
   fi
 fi
 rc=$?
 set -e
 
 if [ "$INTERACTIVE" -eq 1 ]; then
-  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
+  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --workspace "$WORKSPACE" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
     echo "WARN: interactive dump failed; raw data remains under $RUN_DIR" >&2
   fi
 fi

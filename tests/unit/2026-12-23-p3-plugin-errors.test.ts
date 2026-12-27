@@ -32,11 +32,14 @@ interface HostControl {
   sessions: Map<string, Record<string, unknown>>;
   getThrow: Set<string>;
   contextThrow: Set<string>;
-  counter: number;
 }
 
+// Session IDs are unique across the whole file/project: a host session may
+// bind only one member record project-wide (#986).
+let fakeSessionSeq = 0;
+
 function newHostControl(): HostControl {
-  return { calls: [], sessions: new Map(), getThrow: new Set(), contextThrow: new Set(), counter: 0 };
+  return { calls: [], sessions: new Map(), getThrow: new Set(), contextThrow: new Set() };
 }
 
 function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Promise<unknown>> {
@@ -49,8 +52,8 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
   return {
     create: async (arg?: unknown) => {
       const input = record("create", arg);
-      host.counter += 1;
-      const id = `ses_p3_fake_${host.counter}`;
+      fakeSessionSeq += 1;
+      const id = `ses_p3_fake_${fakeSessionSeq}`;
       host.sessions.set(id, { id, agent: input["agent"], model: input["model"], location: input["location"] });
       return { id, agent: input["agent"], location: input["location"] };
     },

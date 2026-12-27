@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/../.." && pwd -P) )"
 
 RUN_DIR=""
+WORKSPACE=""
 TEAM_ID="interactive"
 AUDIT_TRACES="${REPO_ROOT}/.audit-traces"
 OUTPUT=""
@@ -24,6 +25,7 @@ usage: dump.sh --run-dir DIR [options]
 
 options:
   --run-dir DIR          agy-sandbox run directory containing home/ and workspace/
+  --workspace DIR        workspace directory to archive as workspace/ (default: <run-dir>/workspace)
   --team-id ID           subdirectory under --audit-traces (default: interactive)
   --audit-traces DIR     host audit traces root (default: <repo>/.audit-traces)
   --output FILE          explicit .tar.gz output path
@@ -40,6 +42,13 @@ while [ "$#" -gt 0 ]; do
     ;;
   --run-dir=*)
     RUN_DIR="${1#--run-dir=}"; shift
+    ;;
+  --workspace)
+    [ "$#" -ge 2 ] || die "--workspace needs a value"
+    WORKSPACE="$2"; shift 2
+    ;;
+  --workspace=*)
+    WORKSPACE="${1#--workspace=}"; shift
     ;;
   --team-id)
     [ "$#" -ge 2 ] || die "--team-id needs a value"
@@ -83,6 +92,12 @@ case "$TEAM_ID" in
 '' | *[!a-z0-9-]*) die "bad team-id '$TEAM_ID' (lowercase a-z, 0-9, - only)" ;;
 esac
 RUN_DIR="$(cd "$RUN_DIR" && pwd -P)"
+if [ -n "$WORKSPACE" ]; then
+  [ -d "$WORKSPACE" ] || die "workspace directory not found: $WORKSPACE"
+  WORKSPACE="$(cd "$WORKSPACE" && pwd -P)"
+elif [ -d "$RUN_DIR/workspace" ]; then
+  WORKSPACE="$RUN_DIR/workspace"
+fi
 mkdir -p "$AUDIT_TRACES/$TEAM_ID"
 AUDIT_TRACES="$(cd "$AUDIT_TRACES" && pwd -P)"
 if [ -z "$OUTPUT" ]; then
@@ -91,13 +106,39 @@ fi
 [ ! -d "$OUTPUT" ] || die "output path is a directory: $OUTPUT"
 [ ! -d "${OUTPUT}.sha256" ] || die "checksum path is a directory: ${OUTPUT}.sha256"
 mkdir -p "$(dirname "$OUTPUT")"
+OUTPUT_DIR="$(cd "$(dirname "$OUTPUT")" && pwd -P)"
+OUTPUT_ABS="$OUTPUT_DIR/$(basename "$OUTPUT")"
 
-META="$RUN_DIR/interactive-dump.meta.json"
-TMP_OUTPUT="${OUTPUT}.tmp.$$"
-TMP_SHA="${OUTPUT}.sha256.tmp.$$"
+path_within() {
+  case "$1" in
+  "$2" | "$2"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# If the output (and its sibling temp/meta paths) would sit inside an archived
+# tree, stage the archive/metadata outside it so tar never walks its own inputs.
+STAGE_OUTSIDE=0
+if [ -n "$WORKSPACE" ] && [ "$SKIP_WORKSPACE" -eq 0 ] && path_within "$OUTPUT_ABS" "$WORKSPACE"; then
+  STAGE_OUTSIDE=1
+fi
+if [ -d "$RUN_DIR/home" ] && path_within "$OUTPUT_ABS" "$RUN_DIR/home"; then
+  STAGE_OUTSIDE=1
+fi
+
+STAGE_DIR=""
+META_DIR=""
+TAR_OUTPUT=""
+TMP_OUTPUT="${OUTPUT_ABS}.tmp.$$"
+TMP_SHA="${OUTPUT_ABS}.sha256.tmp.$$"
 
 cleanup() {
-  rm -f "$META"
+  if [ -n "$STAGE_DIR" ]; then
+    rm -rf -- "$STAGE_DIR"
+  fi
+  if [ -n "$META_DIR" ]; then
+    rm -rf -- "$META_DIR"
+  fi
   if [ -n "$TMP_OUTPUT" ]; then
     rm -f "$TMP_OUTPUT"
   fi
@@ -107,13 +148,32 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-python3 - "$META" "$TEAM_ID" "$RUN_DIR" "$OUTPUT" <<'PYEOF'
+if [ "$STAGE_OUTSIDE" -eq 1 ]; then
+  STAGE_BASE="${TMPDIR:-/tmp}"
+  if [ -n "$WORKSPACE" ] && path_within "$STAGE_BASE" "$WORKSPACE"; then
+    STAGE_BASE="/tmp"
+  fi
+  if [ -d "$RUN_DIR/home" ] && path_within "$STAGE_BASE" "$RUN_DIR/home"; then
+    STAGE_BASE="/tmp"
+  fi
+  STAGE_DIR="$(mktemp -d "$STAGE_BASE/agy-dump.XXXXXX")"
+  META_DIR="$STAGE_DIR/meta"
+  mkdir -p "$META_DIR"
+  TAR_OUTPUT="$STAGE_DIR/archive.tar.gz"
+else
+  META_DIR="$(mktemp -d "${OUTPUT_ABS}.meta.XXXXXX")"
+  TAR_OUTPUT="$TMP_OUTPUT"
+fi
+python3 - "$META_DIR/interactive-dump.meta.json" "$TEAM_ID" "$RUN_DIR" "$OUTPUT" <<'PYEOF'
 import json
+import os
 import sys
 import time
 
 meta_path, team_id, run_dir, output = sys.argv[1:5]
-with open(meta_path, "w", encoding="utf-8") as handle:
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(meta_path, flags, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
     json.dump(
         {
             "team_id": team_id,
@@ -129,13 +189,14 @@ with open(meta_path, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PYEOF
 
-: >"$TMP_OUTPUT"
+: >"$TAR_OUTPUT"
 if [ -e "$OUTPUT" ]; then
-  chmod --reference="$OUTPUT" "$TMP_OUTPUT"
+  chmod --reference="$OUTPUT" "$TAR_OUTPUT"
 fi
-TAR_ARGS=(-czf "$TMP_OUTPUT" -C "$RUN_DIR")
+TAR_ARGS=(-czf "$TAR_OUTPUT" -C "$META_DIR")
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(
+    --anchored
     --exclude=home/.cache
     --exclude=home/.local
     --exclude=home/.npm
@@ -143,18 +204,24 @@ if [ "$INCLUDE_CACHES" -eq 0 ]; then
 fi
 TAR_ARGS+=(interactive-dump.meta.json)
 if [ -d "$RUN_DIR/home" ]; then
-  TAR_ARGS+=(home)
+  TAR_ARGS+=(-C "$RUN_DIR" home)
 fi
-if [ "$SKIP_WORKSPACE" -eq 0 ] && [ -d "$RUN_DIR/workspace" ]; then
-  TAR_ARGS+=(workspace)
+if [ "$SKIP_WORKSPACE" -eq 0 ] && [ -n "$WORKSPACE" ]; then
+  if [ "$WORKSPACE" = "$RUN_DIR/workspace" ]; then
+    TAR_ARGS+=(-C "$RUN_DIR" workspace)
+  else
+    TAR_ARGS+=(-C "$WORKSPACE" --transform='flags=rh;s,^\.,workspace,' .)
+  fi
 fi
 tar "${TAR_ARGS[@]}"
-rm -f "$META"
-SHA="$(sha256sum "$TMP_OUTPUT" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT")" >"$TMP_SHA"
-mv -fT "$TMP_OUTPUT" "$OUTPUT"
+SHA="$(sha256sum "$TAR_OUTPUT" | awk '{print $1}')"
+if [ "$TAR_OUTPUT" != "$TMP_OUTPUT" ]; then
+  cp -p -- "$TAR_OUTPUT" "$TMP_OUTPUT"
+fi
+printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT_ABS")" >"$TMP_SHA"
+mv -fT "$TMP_OUTPUT" "$OUTPUT_ABS"
 TMP_OUTPUT=""
-mv -fT "$TMP_SHA" "${OUTPUT}.sha256"
+mv -fT "$TMP_SHA" "${OUTPUT_ABS}.sha256"
 TMP_SHA=""
 echo "dump: $OUTPUT"
 echo "sha256: $SHA"

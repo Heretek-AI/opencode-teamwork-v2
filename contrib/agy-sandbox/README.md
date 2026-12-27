@@ -21,10 +21,15 @@ Phase 0 live check (2026-12-26, agy 1.6.4, isolated `$HOME`, local mock):
   does **not** expand `/teamwork`: no `expanded_commands`, no `<TEAMWORK>`
   metadata, and `/teamwork …` goes to the model as literal user text.
 
-The sandbox uses the recognised builtin id `gemini-4-neon` as the agy-side
-model id so the full builtin model profile applies (65,536 output tokens and
-thinking enabled) instead of the custom-family 4096-token cap + no-thinking
-fallback. A tiny alias proxy maps that id to the actual backend.
+The sandbox defaults to the recognised builtin id `gemini-4-neon` as the
+agy-side model id, so the full builtin profile applies (65,536 max output
+tokens, thinking enabled with `thinkingLevel: "HIGH"`). A custom `--model ID`
+sets `AGY_LLM_GATEWAY_MODELS` inline; on pinned agy 1.6.4 that path sends
+`maxOutputTokens: 65535` with `thinkingConfig {includeThoughts: true,
+thinkingBudget: 4096}` and no `not a recognized model family` / 4096-cap
+warning — not the 4096-token cap + no-thinking fallback documented for an
+unrecognized/unlisted custom id. A tiny alias proxy maps the agy-side id to
+the actual backend.
 
 ## Quick start (offline deterministic mock)
 
@@ -123,8 +128,13 @@ Then run:
 proxy reaches host magpie at `http://127.0.0.1:3425` (magpie binds loopback
 only). Overrides: `AGY_SANDBOX_MAGPIE_URL`, `AGY_SANDBOX_MAGPIE_MODEL`
 (default `group/agy-teamwork`), `AGY_SANDBOX_MAGPIE_KEY` (default
-`magpie-agy`; pass secrets via the environment, never commit them). Verify
-with `magpie groups`; do not put the key in the image.
+`magpie-agy`; pass secrets via the host environment, never commit them).
+`compose.yaml` does not declare the key: `run.sh` forwards it only at runtime
+with `docker compose run -e AGY_SANDBOX_MAGPIE_KEY` (direct Compose users must
+pass the same `-e`). The entrypoint moves the key to an anonymous pipe fd,
+`alias_proxy.py --upstream-key-stdin` reads it from stdin (never argv), and the
+key is absent from the proxy/agy environment before agy or the trace harness
+starts. Verify with `magpie groups`; do not put the key in the image.
 
 The proxy request log lands at
 `<workspace>/.agy-sandbox/proxy-requests.jsonl` and is captured in the
@@ -153,9 +163,13 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
   `<workspace>/.agy-sandbox/{proxy,mock}-requests.jsonl`.
 - When agy exits, `run.sh` calls `dump.sh` and writes
   `<repo>/.audit-traces/<team-id>/<timestamp>-interactive-dump.tar.gz`
-  (+ `.sha256`) containing `home/`, `workspace/` and
-  `interactive-dump.meta.json`. Use `dump.sh --run-dir DIR --skip-workspace`
-  manually if needed.
+  (+ `.sha256`) containing `home/` (excluding `home/.cache`, `home/.local`,
+  and `home/.npm` by default), `workspace/` and
+  `interactive-dump.meta.json`. Pass `--include-caches` to include those
+  cache/npm/.local directories, or `--skip-workspace` to omit `workspace/`;
+  `dump.sh --workspace DIR` archives a custom workspace outside the run dir
+  as `workspace/` (run.sh passes `--workspace` through). Run
+  `dump.sh --run-dir DIR` manually if needed (see `dump.sh --help`).
 - Interactive mode cannot run through `trace-agy.sh` (which captures
   non-interactive stdio), so it produces a dump archive rather than a
   MANIFEST trace bundle. Keep dumps local (they contain raw state/workspace).
@@ -165,7 +179,13 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
 `mock_gateway.py` speaks the Gemini gateway protocol used by agy in
 `genai` mode (`/v1beta/models`, `:generateContent`,
 `:streamGenerateContent?alt=sse`, `:countTokens`) plus basic OpenAI
-`/v1/chat/completions` and `/v1/models`.
+`/v1/chat/completions` and `/v1/models`. Routes are matched exactly
+(prefixes and trailing segments return 404 without consuming scenario
+responses), scenario entries are shape-validated at startup (malformed
+entries fail fast), and request-time scenario errors return a logged HTTP
+500 instead of crashing the handler. Both backends answer `/healthz` with
+their backend id (`mock`/`magpie`) and the entrypoint verifies that identity
+plus the started backend PID before running agy.
 
 Scenario JSON:
 
