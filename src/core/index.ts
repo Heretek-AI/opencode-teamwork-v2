@@ -296,7 +296,14 @@ function xdgDataHome(options?: StoreOptions): string {
     }
     return resolve(value);
   }
-  return resolve(join(homedir(), ".local", "share"));
+  const home = homedir();
+  // #1048: the implicit ~/.local/share default must obey the same absolute
+  // path rule as an explicit value; a relative ambient HOME must never
+  // resolve the store against cwd.
+  if (!isAbsolute(home)) {
+    fail("invalid_input", `HOME must be an absolute path: ${boundedEcho(home)}`);
+  }
+  return resolve(join(home, ".local", "share"));
 }
 
 /**
@@ -832,42 +839,50 @@ const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "core.fsmonitor=false", "-c", "core.useReplaceRefs=false", "--no-replace-objects",
 ];
 
+type GitConfigEnvPairsProbe = "supported" | "unsupported" | "failed" | "timeout";
+
 /**
  * GIT_CONFIG_COUNT/KEY_n/VALUE_n env config pairs require Git >= 2.31;
  * older binaries silently ignore them, so filter overrides would not apply.
  * Probe `git --version` once per resolved git path and fail closed on
- * unreadable/unparseable versions (#926 follow-up).
+ * unreadable/unparseable versions (#926 follow-up). The probe runs inside
+ * the caller's remaining compound budget (#970) and only definitive
+ * version results are cached, so a transient timeout/signal/error cannot
+ * poison every later filter-bearing git call until process restart.
  */
 function gitSupportsConfigEnvPairs(
   gitPath: string,
   env: Record<string, string | undefined>,
-): boolean {
+  timeoutMs: number,
+): GitConfigEnvPairsProbe {
   if (cachedGitVersionPath === gitPath && cachedGitSupportsConfigEnvPairs !== undefined) {
-    return cachedGitSupportsConfigEnvPairs;
+    return cachedGitSupportsConfigEnvPairs ? "supported" : "unsupported";
   }
-  let supported = false;
   try {
     const result = spawnSync(gitPath, ["--version"], {
       env,
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: 4096,
       killSignal: "SIGKILL",
       encoding: "utf8",
       shell: false,
     });
+    if (result.error !== undefined) {
+      return errorCode(result.error) === "ETIMEDOUT" ? "timeout" : "failed";
+    }
+    if (result.status !== 0 || result.signal !== null) return "failed";
     const stdout = typeof result.stdout === "string" ? result.stdout : "";
     const match = /^git version (\d+)\.(\d+)/.exec(stdout);
-    if (result.error === undefined && result.status === 0 && match !== null) {
-      const major = Number(match[1]);
-      const minor = Number(match[2]);
-      supported = major > 2 || (major === 2 && minor >= 31);
-    }
+    if (match === null) return "failed";
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const supported = major > 2 || (major === 2 && minor >= 31);
+    cachedGitVersionPath = gitPath;
+    cachedGitSupportsConfigEnvPairs = supported;
+    return supported ? "supported" : "unsupported";
   } catch {
-    supported = false;
+    return "failed";
   }
-  cachedGitVersionPath = gitPath;
-  cachedGitSupportsConfigEnvPairs = supported;
-  return supported;
 }
 
 function runGit(
@@ -899,11 +914,31 @@ function runGit(
   // Overall deadline (#432) is checked after the config survey so survey
   // time counts against the compound budget; a spent budget fails closed
   // as ETIMEDOUT without spawning. The survey itself runs through the
-  // same deadline via runGit's normal timeout path.
+  // same deadline via runGit's normal timeout path. The version probe
+  // (#970) is bounded by the remaining budget and re-checked so it can
+  // neither overrun the compound deadline nor spawn with a spent budget.
   const safety = filterSafetyConfigArgs(args, cwd);
   if (!safety.ok) return safety.result;
-  if (safety.configOverrides.length > 0 && !gitSupportsConfigEnvPairs(gitPath, env)) {
-    return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOTSUP" };
+  if (safety.configOverrides.length > 0) {
+    if (activeGitDeadlineMs !== null) {
+      const remainingBeforeProbe = activeGitDeadlineMs - Date.now();
+      if (remainingBeforeProbe <= 0) {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+      }
+      const probeTimeoutMs = Math.min(GIT_TIMEOUT_MS, remainingBeforeProbe);
+      const probe = gitSupportsConfigEnvPairs(gitPath, env, probeTimeoutMs);
+      if (probe === "timeout") {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+      }
+      if (activeGitDeadlineMs - Date.now() <= 0) {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ETIMEDOUT" };
+      }
+      if (probe !== "supported") {
+        return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOTSUP" };
+      }
+    } else if (gitSupportsConfigEnvPairs(gitPath, env, GIT_TIMEOUT_MS) !== "supported") {
+      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOTSUP" };
+    }
   }
   applyGitConfigOverrides(env, safety.configOverrides);
   let timeoutMs = GIT_TIMEOUT_MS;
@@ -2344,16 +2379,15 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   if (runId !== segments.at(-1)) {
     fail("invalid_json", `run.json runId does not match its directory in ${runDir}`);
   }
-  if (typeof projectDir !== "string" || projectDir.trim() === "") {
-    fail("invalid_json", `run.json projectDir is invalid in ${runDir}`);
-  }
+  const projectDirFailure = registryStringFailure(projectDir, "run.json projectDir");
+  if (projectDirFailure !== null) fail("invalid_json", `${projectDirFailure} in ${runDir}`);
   const createdAtFailure = registryStringFailure(createdAt, "run.json createdAt");
   if (createdAtFailure !== null) fail("invalid_json", `${createdAtFailure} in ${runDir}`);
   // Null-prototype record so absent optional fields never resolve through
   // Object.prototype (prototype pollution must not fabricate run fields).
   const out = Object.assign(Object.create(null) as object, {
     runId,
-    projectDir,
+    projectDir: projectDir as string,
     createdAt: createdAt as string,
   }) as RunRecord;
   if (goal !== undefined) {
@@ -2371,16 +2405,20 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
-  // invalid_json, consistent with every other run.json field.
+  // invalid_json, consistent with every other run.json field. #972: the
+  // persisted pin strings obey the shared registry-string rules too
+  // (non-empty, single-line/control-free, bounded bytes).
   const headSha = ownField(record, "headSha");
   if (headSha !== undefined) {
-    if (typeof headSha !== "string") fail("invalid_json", `run.json headSha is invalid in ${runDir}`);
-    out.headSha = headSha;
+    const headShaFailure = registryStringFailure(headSha, "run.json headSha");
+    if (headShaFailure !== null) fail("invalid_json", `${headShaFailure} in ${runDir}`);
+    out.headSha = headSha as string;
   }
   const branch = ownField(record, "branch");
   if (branch !== undefined) {
-    if (typeof branch !== "string") fail("invalid_json", `run.json branch is invalid in ${runDir}`);
-    out.branch = branch;
+    const branchFailure = registryStringFailure(branch, "run.json branch");
+    if (branchFailure !== null) fail("invalid_json", `${branchFailure} in ${runDir}`);
+    out.branch = branch as string;
   }
   const dirty = ownField(record, "dirty");
   if (dirty !== undefined) {
@@ -2401,6 +2439,11 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     }
     const tiers: Record<string, MemberModelRef> = {};
     for (const [tier, ref] of Object.entries(workflowTiers as Record<string, unknown>)) {
+      // #1026: inherit is the reserved caller-session alias (#727); a stored
+      // entry would be dead/shadowed, so read fails closed like the write path.
+      if (tier === "inherit") {
+        fail("invalid_json", `run.json workflowTiers tier name "inherit" is reserved in ${runDir}`);
+      }
       if (!WORKFLOW_TIER_PATTERN.test(tier)) {
         fail("invalid_json", `run.json workflowTiers tier name is invalid: ${boundedEcho(tier)} in ${runDir}`);
       }
@@ -4179,6 +4222,12 @@ function lockStatusByPath(lockPath: string): BoardLockStatus {
   if (stats.isSymbolicLink() || !stats.isFile()) {
     return { state: "unknown", lockPath, ownerPid: null };
   }
+  // #1051: a complete released tombstone (#935) is provably not held by
+  // any writer; report it as effectively absent so status stays healthy
+  // and orphan reap is not permanently vetoed.
+  if (readReleasedLockSnapshot(lockPath) !== null) {
+    return { state: "none", lockPath, ownerPid: null };
+  }
   const snapshot = readLockSnapshot(lockPath);
   if (snapshot === null) return { state: "unknown", lockPath, ownerPid: null };
   const { pid } = snapshot;
@@ -4420,8 +4469,27 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       } catch (writeError) {
         // #442: a failing close must not mask the write error (nor skip
         // the lock-file cleanup) — fold it into the primary report.
+        // #1049: capture our inode identity before closing so cleanup can
+        // remove only our own lock, never a successor that reclaimed the
+        // path while this write stalled.
+        let fdDev: number | undefined;
+        let fdIno: number | undefined;
+        try {
+          const fdStats = fstatSync(fd);
+          if (fdStats.isFile()) {
+            fdDev = fdStats.dev;
+            fdIno = fdStats.ino;
+          }
+        } catch {
+          // Unreadable fd identity: skip cleanup rather than risk deleting
+          // a successor's fresh lock.
+          fdDev = undefined;
+          fdIno = undefined;
+        }
         const closeFailure = closeSyncGuarded(fd);
-        rmSync(lockPath, { force: true });
+        if (fdDev !== undefined && fdIno !== undefined) {
+          removeOwnedBoardLockPath(lockPath, fdDev, fdIno, () => true);
+        }
         fail(
           "io",
           `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeFailure !== undefined ? `; close failed: ${closeFailure}` : ""}`,
@@ -4439,6 +4507,53 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       if (reclaimStaleLockByPath(lockPath)) continue;
       handleBoardLockContention(lockPath, lockDeadline);
     }
+  }
+}
+
+function removeOwnedBoardLockPath(
+  lockPath: string,
+  fdDev: number,
+  fdIno: number,
+  contentMatches: (content: string) => boolean,
+): void {
+  // Remove only our own lock inode (#968/#973/#1049): rename the pathname
+  // aside to a private trash name, then verify the moved inode is still ours
+  // before unlinking it. A waiter may reclaim our lock and let a successor
+  // acquire lockPath between the check and the rename; the post-rename
+  // identity check catches that and restores the moved successor instead of
+  // deleting it. Never unlink lockPath by pathname. Best-effort only — callers
+  // must never mask the primary outcome on failure.
+  try {
+    const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+    const pathStats = lstatSync(lockPath);
+    const stillOurs =
+      !pathStats.isSymbolicLink() &&
+      pathStats.isFile() &&
+      pathStats.dev === fdDev &&
+      pathStats.ino === fdIno;
+    if (!stillOurs || !contentMatches(readTextNoFollow(lockPath))) return;
+    renameSync(lockPath, trashPath);
+    try {
+      const movedStats = lstatSync(trashPath);
+      const movedOurs =
+        !movedStats.isSymbolicLink() &&
+        movedStats.isFile() &&
+        movedStats.dev === fdDev &&
+        movedStats.ino === fdIno &&
+        contentMatches(readTextNoFollow(trashPath));
+      if (movedOurs) {
+        rmSync(trashPath, { force: true });
+        return;
+      }
+      restoreOrDropMovedLock(trashPath, lockPath);
+    } catch {
+      // Best-effort cleanup after a mismatched move: never mask the caller.
+      return;
+    }
+  } catch {
+    // Lock already gone (operator cleanup, incl. stale reclaim), unreadable,
+    // or rename raced: nothing safe left to remove.
+    return;
   }
 }
 
@@ -4500,46 +4615,12 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   // append/mutation outcome it is releasing after (see catches below).
   closeSyncGuarded(lock.fd);
   if (fdDev === undefined || fdIno === undefined) return;
-  // Remove only our own released lock (#968): rename the pathname aside
-  // to a private trash name, then verify the moved inode is still ours
-  // before unlinking it. A waiter may reclaim our released tombstone and
-  // let a successor acquire lockPath between the check and the rename;
-  // the post-rename identity check catches that and restores the moved
-  // successor instead of deleting it. Never unlink lockPath by pathname.
-  try {
-    const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
-    const pathStats = lstatSync(lockPath);
-    const stillOurs =
-      !pathStats.isSymbolicLink() &&
-      pathStats.isFile() &&
-      pathStats.dev === fdDev &&
-      pathStats.ino === fdIno;
-    if (!stillOurs || !isOwnLockOrReleasedToken(readTextNoFollow(lockPath), lock.token)) return;
-    renameSync(lockPath, trashPath);
-    try {
-      const movedStats = lstatSync(trashPath);
-      const movedOurs =
-        !movedStats.isSymbolicLink() &&
-        movedStats.isFile() &&
-        movedStats.dev === fdDev &&
-        movedStats.ino === fdIno &&
-        isOwnLockOrReleasedToken(readTextNoFollow(trashPath), lock.token);
-      if (movedOurs) {
-        rmSync(trashPath, { force: true });
-        return;
-      }
-      restoreOrDropMovedLock(trashPath, lockPath);
-    } catch {
-      // Best-effort cleanup after a mismatched move: release must never
-      // mask the caller's outcome (#442).
-      return;
-    }
-  } catch {
-    // Lock already gone (operator cleanup, incl. stale reclaim), unreadable,
-    // or rename raced: nothing safe left to remove, and a release failure
-    // must never mask the append outcome.
-    return;
-  }
+  // #968/#973: unlink our own released lock only via rename-aside + inode
+  // verification; a partial or failed tombstone write still leaves the
+  // original inode ours to remove safely.
+  removeOwnedBoardLockPath(lockPath, fdDev, fdIno, (content) =>
+    isOwnLockOrReleasedToken(content, lock.token),
+  );
 }
 
 /**
@@ -4819,6 +4900,8 @@ interface BoardAppendSnapshot extends BoardFileIdentity {
   lastSeq: number;
   newlineCount: number;
   endsWithNewline: boolean;
+  /** #971: the unterminated final line contains only JSON whitespace. */
+  unterminatedBlankTail: boolean;
   reusable: boolean;
 }
 
@@ -4833,6 +4916,8 @@ interface BoardAppendSnapshot extends BoardFileIdentity {
  */
 function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendSnapshot, keyof BoardFileIdentity> {
   const endsWithNewline = content === "" || content.endsWith("\n");
+  const unterminatedBlankTail =
+    !endsWithNewline && isBlankBoardLine(content.slice(content.lastIndexOf("\n") + 1));
   let lastSeq = 0;
   let newlineCount = 0;
   let reusable = true;
@@ -4866,7 +4951,7 @@ function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendS
     newlineCount += 1;
     chunkStart = nl + 1;
   }
-  return { lastSeq, newlineCount, endsWithNewline, reusable };
+  return { lastSeq, newlineCount, endsWithNewline, unterminatedBlankTail, reusable };
 }
 
 /**
@@ -4998,11 +5083,16 @@ function validateBoardExtension(
   let text = delta;
   let lineIndex = snapshot.newlineCount;
   if (!snapshot.endsWithNewline) {
-    if (!text.startsWith("\n")) {
+    if (text.startsWith("\n")) {
+      text = text.slice(1);
+      lineIndex += 1;
+    } else if (snapshot.unterminatedBlankTail) {
+      // #971: the unterminated final line is JSON-whitespace-only, so the
+      // appended message continues that same line (no separator prefix);
+      // keep its line index and parse the delta from the line start.
+    } else {
       fail("invalid_board_message", `invalid board extension at board line ${lineIndex + 1} of ${boardPath}`);
     }
-    text = text.slice(1);
-    lineIndex += 1;
   }
   if (!text.endsWith("\n")) {
     fail("invalid_board_message", `unterminated board extension at board line ${lineIndex + 1} of ${boardPath}`);
@@ -6234,8 +6324,8 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
       return failInvalidMember(`members.json contains duplicate member "${member.name}" in ${path}`);
     }
     seenMembers.add(member.name);
-    // #583: match addMember/bindMemberSession — a sessionID may be bound to
-    // at most one LIVE member (killed tombstones may share it).
+    // #583/#831/#1070: legacy registries may share a sessionID with a killed
+    // tombstone, but at most one LIVE member binding is allowed per session.
     if (member.state !== "killed" && member.sessionID !== null) {
       const normalizedSessionID = member.sessionID.trim();
       if (seenLiveSessions.has(normalizedSessionID)) {
@@ -6561,10 +6651,11 @@ export function addMember(
       registry.members.some(
         (member) =>
           member.sessionID !== null &&
-          member.sessionID.trim() === validated.sessionID &&
-          member.state !== "killed",
+          member.sessionID.trim() === validated.sessionID,
       )
     ) {
+      // #831/#1070: a session bound to any other member record (including a
+      // killed tombstone) refuses a new binding, matching bindMemberSession.
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
     if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
@@ -6674,10 +6765,11 @@ function sessionBoundInOtherRun(
  * Bind a member to a host session (first-touch or coordinator-declared).
  * Idempotent for the same sessionID (and any same agent/role options); a
  * live member bound to a different sessionID refuses rebind, as does a
- * killed member. A session already bound to any other member record (including a
+ * killed member, and the reserved coordinator record refuses role mutation
+ * (#969). A session already bound to any other member record (including a
  * killed tombstone, #831) in this run or any other run of the project (#986)
- * refuses binding. An optional `options.role` updates the
- * registry role in the same atomic write (#586), validated against the role pattern.
+ * refuses binding. An optional `options.role` updates the registry role in
+ * the same atomic write (#586), validated against the role pattern.
  */
 export function bindMemberSession(
   runDir: string,
@@ -6703,6 +6795,12 @@ export function bindMemberSession(
   const now = resolveCreatedAt(options);
   return mutateMembers(dir, (registry) => {
     const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (isReservedMemberName(member.name) && boundRole !== undefined && boundRole !== member.role) {
+      // #969: the trusted coordinator record parses only as the exact
+      // coordinator/role-coordinator pair, so a reserved member's role must
+      // never be mutated into an unloadable registry record.
+      return failInvalidMember(`cannot change role of reserved member: ${member.name}`);
+    }
     if (member.state === "killed") {
       return failInvalidMember(`cannot bind a killed member: ${member.name}`);
     }
@@ -9500,7 +9598,13 @@ function validateViewThreads(view: Record<string, unknown>): void {
  */
 function validateViewAllIds(view: Record<string, unknown>): void {
   const seenIds = new Set<string>();
-  const stack: unknown[] = [view];
+  // #995: `now` is a member-name -> status-text map, not artifact records;
+  // its keys (e.g. a live member named "id") must not enter the id walk.
+  const stack: unknown[] = [];
+  for (const [key, entryValue] of Object.entries(view)) {
+    if (key === "now") continue;
+    stack.push(entryValue);
+  }
   while (stack.length > 0) {
     const current = stack.pop();
     if (Array.isArray(current)) {
@@ -10863,7 +10967,27 @@ function isReleasedLockToken(content: string): boolean {
 }
 
 function isOwnLockOrReleasedToken(content: string, token: string): boolean {
-  return content === token || content === `${RELEASED_LOCK_PREFIX}${token}`;
+  const released = `${RELEASED_LOCK_PREFIX}${token}`;
+  if (content === token || content === released) return true;
+  // #973: a partial tombstone pwrite overlays a prefix of `released:<token>`
+  // onto offset 0 of the original token without truncating. Accept every
+  // reachable partial state (length still token.length with a token suffix,
+  // or an extended prefix of the tombstone) while rejecting foreign content.
+  if (content.length === token.length) {
+    for (let written = 1; written <= token.length; written += 1) {
+      if (
+        content.startsWith(released.slice(0, written)) &&
+        content.slice(written) === token.slice(written)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (content.length > token.length && content.length < released.length) {
+    return released.startsWith(content);
+  }
+  return false;
 }
 
 function writeAllAtZeroSync(fd: number, encoded: Buffer): void {
