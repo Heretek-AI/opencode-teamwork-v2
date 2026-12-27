@@ -57,7 +57,12 @@
 # (NUL/non-UTF-8 omitted) and text-redacted before entering the bundle —
 # including *.db/*.sqlite*/*.pb (no extension exemption); omissions are
 # logged workspace/<path> reason=size|binary (#629) and workspace symlinks
-# (never followed/copied) reason=symlink (#767). ~/.gemini
+# (never followed/copied) reason=symlink (#767). Workspace paths whose
+# top-level component collides with the attributed gemini trace namespaces
+# (gemini-brain/gemini-conversations/gemini-root/gemini-implicit/
+# gemini-annotations) or the workspace escape namespace itself are stored
+# under agent-traces/workspace/<path> (#1028), so workspace evidence and
+# gemini evidence can never overwrite each other. ~/.gemini
 # conversation DBs and root/implicit/annotations *.pb stay local-only
 # byte-for-byte copies under their own <10M cap.
 #
@@ -678,7 +683,10 @@ PYEOF
 # Parse the flag region of argv up to a separated --print/-p form or the
 # first non-flag (subcommand/positional prompt) argument, so a --model token
 # in positional prompt text cannot spoof the lock decision. Known agy 1.6.3
-# separated-value flags consume their value. An attached --print=... (or
+# separated-value flags and hidden root value flags from GT §2 (#716:
+# --app_data_dir, --gemini_dir, --release_base_url, --csrf_token,
+# --host_bridge_url, --remote-control-name) consume their value. An
+# attached --print=... (or
 # -p...) does NOT end the scan: agy parses trailing flags, so any token
 # after an attached prompt flag rejects fail-closed (#610). The separated
 # `--print <prompt>` form is rejected outright: agy consumes the next token
@@ -757,10 +765,11 @@ evaluate_model_lock() {
       EFFORT="${a#--effort=}"
       i=$((i + 1))
       ;;
-    --mode | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
+    --mode | --input-format | --output-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project | --app_data_dir | --gemini_dir | --release_base_url | --csrf_token | --host_bridge_url | --remote-control-name)
       # Known flags taking a separated value: consume the value so it is
       # neither mistaken for a prompt nor scanned as a flag (#735 aliases:
-      # --resume/-r, --prompt, --prompt-interactive/-i).
+      # --resume/-r, --prompt, --prompt-interactive/-i; #1056 hidden root
+      # value flags from GT §2 #716).
       i=$((i + 2))
       ;;
     -p)
@@ -1175,7 +1184,10 @@ redact "$RAW_DIR/stderr.raw" "$BUNDLE/stderr.log"
 # first non-flag token; all known agy 1.6.3 separated-value flags consume
 # their value, including --settings/--add-dir/--agent/--conversation/
 # --log-file/--project and #735 aliases --resume/-r, --prompt,
-# --prompt-interactive/-i). Both `--output-format stream-json` and
+# --prompt-interactive/-i, plus hidden root value flags from GT §2 (#716:
+# --app_data_dir, --gemini_dir, --release_base_url, --csrf_token,
+# --host_bridge_url, --remote-control-name; #1056). Both
+# `--output-format stream-json` and
 # `--output-format=stream-json` count; `--input-format stream-json` alone
 # does NOT (its value is consumed as the input-format value, never mistaken
 # for the output format), and a `stream-json` token inside the prompt text
@@ -1203,7 +1215,7 @@ while [ "$STREAM_I" -lt "${#AGY_ARGS[@]}" ]; do
     [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
     STREAM_I=$((STREAM_I + 1))
     ;;
-  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project)
+  --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project | --app_data_dir | --gemini_dir | --release_base_url | --csrf_token | --host_bridge_url | --remote-control-name)
     STREAM_I=$((STREAM_I + 2))
     ;;
   --* | -*)
@@ -1288,8 +1300,27 @@ except UnicodeDecodeError:
     sys.exit(1)
 PYEOF
 }
+# #1028: workspace capture writes under agent-traces/<rel>, which collides
+# with the attributed gemini trace namespaces. Route colliding workspace
+# paths (and paths already under the escape namespace itself, keeping the
+# mapping injective) through agent-traces/workspace/ so workspace evidence
+# and gemini evidence can never overwrite each other; all other workspace
+# paths keep their historical agent-traces/<rel> location.
+workspace_trace_dst() { # workspace_trace_dst <rel>: print bundle-relative destination
+  local rel="$1" first="${1%%/*}"
+  case "$first" in
+  gemini-brain | gemini-conversations | gemini-root | gemini-implicit | gemini-annotations | workspace)
+    printf 'agent-traces/workspace/%s' "$rel"
+    ;;
+  *)
+    printf 'agent-traces/%s' "$rel"
+    ;;
+  esac
+}
+
 capture_workspace_trace() { # capture_workspace_trace <src> <rel>
-  local src="$1" rel="$2" dst="$BUNDLE/agent-traces/$2" fsize text_rc
+  local src="$1" rel="$2" dst fsize text_rc
+  dst="$BUNDLE/$(workspace_trace_dst "$rel")"
   fsize="$(stat -c %s "$src" 2>/dev/null || echo 0)"
   if [ "$fsize" -ge 10485760 ]; then
     ws_skip_log "$rel" "size (oversized >=10M; omitted unredacted)"
@@ -1355,6 +1386,9 @@ value_flags = {
     "--model", "--mode", "--effort", "--input-format", "--output-format",
     "--print-timeout", "--json-schema", "--hub-port", "--settings",
     "--add-dir", "--agent", "--log-file", "--project",
+    # Hidden root value flags from GT §2 (#716/#1056).
+    "--app_data_dir", "--gemini_dir", "--release_base_url", "--csrf_token",
+    "--host_bridge_url", "--remote-control-name",
 }
 def emit(value):
     if uuid_pat.fullmatch(value):
@@ -1701,8 +1735,8 @@ fi
   -type f -size -10485760c \
   \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
   -print0 2>/dev/null) | while IFS= read -r -d '' f; do
-    dst="$BUNDLE/agent-traces/$f"
     rel="${f#./}"
+    dst="$BUNDLE/$(workspace_trace_dst "$rel")"
     if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
       continue
     fi
