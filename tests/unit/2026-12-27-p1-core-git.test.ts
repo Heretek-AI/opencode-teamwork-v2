@@ -105,15 +105,17 @@ function makeEqFilterRepo(label: string): FilterRepoFixture {
   const smudgeMarker = join(root, "smudge-marker");
   initRepo(project);
   const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+  const cleanScript = `echo clean-ran >> ${shellQuote(cleanMarker)}; cat`;
+  const smudgeScript = `echo smudge-ran >> ${shellQuote(smudgeMarker)}; cat`;
   git(project, [
     "config",
     "filter.a=b.clean",
-    `sh -c 'echo clean-ran >> ${shellQuote(cleanMarker)}; cat'`,
+    `sh -c ${shellQuote(cleanScript)}`,
   ]);
   git(project, [
     "config",
     "filter.a=b.smudge",
-    `sh -c 'echo smudge-ran >> ${shellQuote(smudgeMarker)}; cat'`,
+    `sh -c ${shellQuote(smudgeScript)}`,
   ]);
   git(project, ["config", "filter.a=b.required", "true"]);
   writeFileSync(join(project, ".gitattributes"), "*.txt filter=a=b\n");

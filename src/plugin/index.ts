@@ -11354,6 +11354,141 @@ function verifierStripCommandPrefix(words: string[]): number {
   return index;
 }
 
+function verifierResolvedCommandWords(words: string[], limit = 8): string[] {
+  let current = words;
+  for (let depth = 0; depth < limit; depth += 1) {
+    const index = verifierStripCommandPrefix(current);
+    if (index >= current.length) return [];
+    const command = verifierShellBasename(current[index] ?? "");
+    const args = current.slice(index + 1);
+    let resolved: VerifierShellResolution | null = null;
+    if (command === "env") resolved = verifierResolveEnvWrapper(args);
+    else if (command === "command") resolved = verifierResolveCommandWrapper(args);
+    else if (command === "exec") resolved = verifierResolveExecWrapper(args);
+    else if (command === "nohup") resolved = verifierResolveNoHupWrapper(args);
+    else if (command === "time") resolved = verifierResolveTimeWrapper(args);
+    else if (command === "sudo" || command === "doas") resolved = verifierResolveSudoWrapper(args);
+    else if (command === "nice") resolved = verifierResolveNiceWrapper(args);
+    else if (command === "ionice") resolved = verifierResolveIoniceWrapper(args);
+    else if (command === "timeout") resolved = verifierResolveTimeoutWrapper(args);
+    else if (command === "stdbuf") resolved = verifierResolveStdbufWrapper(args);
+    else if (command === "setsid") resolved = verifierResolveSetsidWrapper(args);
+    else if (command === "busybox") resolved = verifierResolveBusyboxWrapper(args);
+    else if (command === "xargs") resolved = verifierResolveXargsWrapper(args);
+    else if (command === "npx") resolved = verifierResolveNpxLike(args, "npm");
+    else if (command === "bunx") resolved = verifierResolveNpxLike(args, "bun");
+    else if (command === "bun") resolved = verifierResolveBunWrapper(args);
+    else if (command === "npm") resolved = verifierResolveNpmWrapper(args);
+    else if (command === "pnpm") resolved = verifierResolvePnpmWrapper(args);
+    else if (command === "yarn") resolved = verifierResolveYarnWrapper(args);
+    else if (command === "watch") resolved = verifierResolveWatchWrapper(args);
+    if (resolved === null) return current.slice(index);
+    if (resolved.kind === "none") return [];
+    if (resolved.kind === "script") return ["sh", "-c", resolved.script];
+    current = resolved.words;
+  }
+  return [];
+}
+
+function verifierExpandShellPositionals(script: string, positionalArgs: readonly string[]): string {
+  if (positionalArgs.length === 0) return script;
+  let out = "";
+  let index = 0;
+  let inSingle = false;
+  let inDouble = false;
+  const escapeForDouble = (value: string): string =>
+    value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
+  while (index < script.length) {
+    const ch = script.charAt(index);
+    if (ch === "\\" && !inSingle) {
+      out += ch;
+      index += 1;
+      if (index < script.length) {
+        out += script.charAt(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === "$" && !inSingle) {
+      const next = script.charAt(index + 1);
+      let consumed = 0;
+      let replacement: string | null = null;
+      if (next >= "0" && next <= "9") {
+        consumed = 2;
+        const value = positionalArgs[Number(next)];
+        if (value !== undefined) replacement = value;
+      } else if (next === "@" || next === "*") {
+        consumed = 2;
+        replacement = positionalArgs.slice(1).join(" ");
+      } else if (next === "{") {
+        const close = script.indexOf("}", index + 2);
+        if (close > index + 2) {
+          const inner = script.slice(index + 2, close);
+          if (/^[0-9]+$/.test(inner)) {
+            const value = positionalArgs[Number(inner)];
+            if (value !== undefined) {
+              consumed = close + 1 - index;
+              replacement = value;
+            }
+          } else if (inner === "@" || inner === "*") {
+            consumed = close + 1 - index;
+            replacement = positionalArgs.slice(1).join(" ");
+          }
+        }
+      }
+      if (replacement !== null && consumed > 0) {
+        out += inDouble ? escapeForDouble(replacement) : replacement;
+        index += consumed;
+        continue;
+      }
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+function verifierWordHasPositionalParameter(word: string): boolean {
+  return /\$(?:[0-9@*]|\{[0-9@*])/.test(word);
+}
+
+function verifierScriptHasExecutableEval(script: string): boolean {
+  for (const segment of verifierParseShell(script)) {
+    const words = verifierResolvedCommandWords(segment.words);
+    const command = words[0];
+    if (command !== undefined && verifierShellBasename(command) === "eval") return true;
+  }
+  return false;
+}
+
+function verifierScriptHasUnresolvedExecutablePositional(script: string): boolean {
+  for (const segment of verifierParseShell(script)) {
+    const words = verifierResolvedCommandWords(segment.words);
+    const command = words[0];
+    if (command === undefined) continue;
+    if (verifierWordHasPositionalParameter(command)) return true;
+    if (
+      verifierShellBasename(command) === "eval" &&
+      words.slice(1).some((word) => verifierWordHasPositionalParameter(word))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function verifierInspectCommand(
   words: string[],
   depth: number,
@@ -11433,16 +11568,26 @@ function verifierInspectCommand(
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
     const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
     if (scriptInfo !== null) {
+      const expandedScript = verifierExpandShellPositionals(
+        scriptInfo.script,
+        scriptInfo.positionalArgs,
+      );
       const scriptLabel = verifierContinueInspection(
-        { kind: "script", script: scriptInfo.script },
+        { kind: "script", script: expandedScript },
         depth,
         [],
         splitArgv,
       );
       if (scriptLabel !== null) return scriptLabel;
+      if (verifierScriptHasUnresolvedExecutablePositional(expandedScript)) {
+        return "unresolved executable script argument";
+      }
       // #913: when a quoted -c script invokes eval, positional arguments
       // ($0, $1, ...) may be executed as shell code even in single-string mode.
-      if (scriptInfo.positionalArgs.length > 0 && /\beval\b/.test(scriptInfo.script)) {
+      if (
+        scriptInfo.positionalArgs.length > 0 &&
+        verifierScriptHasExecutableEval(expandedScript)
+      ) {
         for (const posArg of scriptInfo.positionalArgs) {
           if (posArg.trim() === "") continue;
           const posLabel = verifierContinueInspection({ kind: "script", script: posArg }, depth, [], false);

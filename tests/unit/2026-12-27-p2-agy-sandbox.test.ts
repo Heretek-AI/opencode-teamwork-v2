@@ -324,6 +324,65 @@ with tempfile.TemporaryDirectory() as td:
     expect(data.unique_seqs).toBe(24);
     expect(data.leaks).toBe(0);
   });
+
+  test("persists pending request entry once when shutdown occurs mid-stream", () => {
+    const py = `
+import http.client, http.server, json, os, socket, sys, tempfile, threading, time
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import alias_proxy
+
+with tempfile.TemporaryDirectory() as td:
+    class SSEUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b"data: x\\n\\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    u = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SSEUpstream)
+    threading.Thread(target=u.serve_forever, daemon=True).start()
+    log = os.path.join(td, "proxy.jsonl")
+    ps = alias_proxy.ProxyState(f"http://127.0.0.1:{u.server_address[1]}", {"gemini-4-neon": "group/agy-teamwork"}, "k", log)
+    p = alias_proxy.ProxyServer(("127.0.0.1", 0), alias_proxy.ProxyHandler, ps)
+    threading.Thread(target=p.serve_forever, daemon=True).start()
+    port = p.server_address[1]
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    body = b"{}"
+    req = (
+        f"POST /v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse HTTP/1.1\\r\\n"
+        f"Host: 127.0.0.1:{port}\\r\\n"
+        "Content-Type: application/json\\r\\n"
+        f"Content-Length: {len(body)}\\r\\n\\r\\n"
+    ).encode() + body
+    sock.sendall(req)
+    sock.recv(1024)
+    time.sleep(0.05)
+    p.shutdown()
+    p.server_close()
+    u.shutdown()
+    u.server_close()
+    sock.close()
+    time.sleep(0.2)
+    entries = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+    print(json.dumps({"entries": entries}))
+`;
+    const res = runPython(py);
+    expect(res.status).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      entries: Array<{ seq: number; path: string }>;
+    };
+    expect(data.entries).toHaveLength(1);
+    expect(data.entries[0]!.seq).toBe(1);
+    expect(data.entries[0]!.path).toContain("alt=sse");
+  });
 });
 
 describe("dump.sh (#928, #923)", () => {
@@ -404,6 +463,43 @@ describe("dump.sh (#928, #923)", () => {
       expect(includeMembers).toContain("home/.cache/ms-playwright/blob.bin");
       expect(includeMembers).toContain("home/.local/data.bin");
       expect(includeMembers).toContain("home/.npm/cache.bin");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects directory output and checksum destinations as exact file paths", () => {
+    const scratch = makeTempDir("agy-dump-dir-");
+    try {
+      const runDir = join(scratch, "run");
+      const tracesDir = join(scratch, "traces");
+      mkdirSync(join(runDir, "home"), { recursive: true });
+      writeFileSync(join(runDir, "home", "a.txt"), "hi");
+      const outputDir = join(tracesDir, "probe", "out.tar.gz");
+      mkdirSync(outputDir, { recursive: true });
+      const resOut = spawnSync(
+        "bash",
+        [DUMP_SH, "--run-dir", runDir, "--team-id", "probe", "--audit-traces", tracesDir, "--output", outputDir],
+        { encoding: "utf8" },
+      );
+      expect(resOut.status).not.toBe(0);
+      expect(existsSync(outputDir)).toBe(true);
+      expect(statSync(outputDir).isDirectory()).toBe(true);
+      expect(readdirSync(outputDir)).toEqual([]);
+
+      const checksumTarget = join(tracesDir, "probe", "ok.tar.gz.sha256");
+      mkdirSync(checksumTarget, { recursive: true });
+      const okOutput = join(tracesDir, "probe", "ok.tar.gz");
+      const resSha = spawnSync(
+        "bash",
+        [DUMP_SH, "--run-dir", runDir, "--team-id", "probe", "--audit-traces", tracesDir, "--output", okOutput],
+        { encoding: "utf8" },
+      );
+      expect(resSha.status).not.toBe(0);
+      expect(existsSync(okOutput)).toBe(false);
+      expect(statSync(checksumTarget).isDirectory()).toBe(true);
+      expect(readdirSync(checksumTarget)).toEqual([]);
+      expect(readdirSync(join(tracesDir, "probe")).filter((n) => n.includes(".tmp."))).toEqual([]);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

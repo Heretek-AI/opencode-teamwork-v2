@@ -282,6 +282,12 @@ describe("#913 verifierShellMutation closes positional-arg eval bypass", () => {
         expect(effectOf("sh -c 'echo \"$1\"' _ 'sed -i s/a/b/ f'")).toBe("allow");
         expect(effectOf(["sh -c 'echo \"$1\"' _ 'sed -i s/a/b/ f'"])).toBe("allow");
         expect(effectOf("sh -c 'eval \"$1\"' _ 'echo ok'")).toBe("allow");
+        expect(effectOf("sh -c 'echo eval \"$1\"' _ 'sed -i s/a/b/ f'")).toBe("allow");
+        expect(effectOf(["sh -c 'echo eval \"$1\"' _ 'sed -i s/a/b/ f'"])).toBe("allow");
+        // Nested interpreter execution of positional args is denied.
+        expect(effectOf("sh -c 'sh -c \"$1\"' _ 'sed -i s/a/b/ f'")).toBe("deny");
+        expect(effectOf(["sh -c 'sh -c \"$1\"' _ 'sed -i s/a/b/ f'"])).toBe("deny");
+        expect(effectOf(["sh -c 'sh -c \"echo \\\"$1\\\"\"' _ 'sed -i s/a/b/ f'"])).toBe("allow");
       } finally {
         cleanup();
       }
@@ -293,87 +299,102 @@ describe("#913 verifierShellMutation closes positional-arg eval bypass", () => {
 
 describe("#914 validateJsonSchema ignores inherited Object.prototype assertion keywords", () => {
   test("string-form workflow_run schema is unaffected by Object.prototype pollution", async () => {
-    const runCase = async (
-      label: string,
-      protoKey: string,
-      protoVal: unknown,
-      replyText: string,
-      schema: string,
-    ): Promise<string> => {
-      const tools = new Map<string, ToolDef>();
-      const cleanup = plugin.setup({
-        location: { directory: process.cwd() },
-        session: {
-          async create() {
-            return { id: "s-child" };
-          },
-          async prompt() {
-            return { parts: [{ type: "text", text: replyText }] };
-          },
-          async wait() {
-            return {};
-          },
-          async context() {
-            return [{ role: "assistant", parts: [{ type: "text", text: replyText }] }];
-          },
-          async get() {
-            return {
-              id: "s-child",
-              model: { id: "m1", providerID: "p1" },
-              outcome: "succeeded",
-              tokens: { input: 1, output: 1 },
-            };
-          },
-          async remove() {},
-        },
-        tool: {
-          transform: ((fn: (editor: ToolEditor) => void) =>
-            fn({
-              namespace: () => {},
-              add: (def: ToolDef) => {
-                tools.set(def.name, def);
-                return true;
+    const root = makeTempDir("914");
+    const project = join(root, "proj");
+    mkdirSync(project, { recursive: true });
+    try {
+      await withXdg(join(root, "xdg"), async () => {
+        const runCase = async (
+          label: string,
+          protoKey: string,
+          protoVal: unknown,
+          replyText: string,
+          schema: string,
+        ): Promise<string> => {
+          const tools = new Map<string, ToolDef>();
+          const cleanup = plugin.setup({
+            location: { directory: project },
+            session: {
+              async create() {
+                return { id: "s-child" };
               },
-            })) as TransformFn,
-        },
-      });
-      const proto = Object.prototype as Record<string, unknown>;
-      proto[protoKey] = protoVal;
-      try {
-        const res = await tools.get("workflow_run")!.execute(
-          {
-            description: label,
-            script: JSON.stringify({ steps: [{ agent: { prompt: "hi", schema } }] }),
-          },
-          { agent: "coordinator", sessionID: "s-coord" },
+              async prompt() {
+                return { parts: [{ type: "text", text: replyText }] };
+              },
+              async wait() {
+                return {};
+              },
+              async context() {
+                return [{ role: "assistant", parts: [{ type: "text", text: replyText }] }];
+              },
+              async get() {
+                return {
+                  id: "s-child",
+                  model: { id: "m1", providerID: "p1" },
+                  outcome: "succeeded",
+                  tokens: { input: 1, output: 1 },
+                };
+              },
+              async remove() {},
+            },
+            tool: {
+              transform: ((fn: (editor: ToolEditor) => void) =>
+                fn({
+                  namespace: () => {},
+                  add: (def: ToolDef) => {
+                    tools.set(def.name, def);
+                    return true;
+                  },
+                })) as TransformFn,
+            },
+          });
+          const proto = Object.prototype as Record<string, unknown>;
+          proto[protoKey] = protoVal;
+          try {
+            const res = await tools.get("workflow_run")!.execute(
+              {
+                description: label,
+                script: JSON.stringify({ steps: [{ agent: { prompt: "hi", schema } }] }),
+              },
+              { agent: "coordinator", sessionID: "s-coord" },
+            );
+            return res.content[0]!.text;
+          } finally {
+            delete proto[protoKey];
+            cleanup();
+          }
+        };
+
+        const minRes = await runCase(
+          "proto-minimum",
+          "minimum",
+          100,
+          "5",
+          JSON.stringify({ type: "number" }),
         );
-        return res.content[0]!.text;
-      } finally {
-        delete proto[protoKey];
-        cleanup();
-      }
-    };
+        expect(JSON.parse(minRes)).toMatchObject({ status: "completed", result: 5 });
 
-    const minRes = await runCase("proto-minimum", "minimum", 100, "5", JSON.stringify({ type: "number" }));
-    expect(JSON.parse(minRes)).toMatchObject({ status: "completed", result: 5 });
+        const addPropRes = await runCase(
+          "proto-additionalProperties",
+          "additionalProperties",
+          false,
+          '{"a":1}',
+          JSON.stringify({ type: "object" }),
+        );
+        expect(JSON.parse(addPropRes)).toMatchObject({ status: "completed", result: { a: 1 } });
 
-    const addPropRes = await runCase(
-      "proto-additionalProperties",
-      "additionalProperties",
-      false,
-      '{"a":1}',
-      JSON.stringify({ type: "object" }),
-    );
-    expect(JSON.parse(addPropRes)).toMatchObject({ status: "completed", result: { a: 1 } });
-
-    const reqRes = await runCase(
-      "proto-required",
-      "required",
-      ["injected"],
-      "{}",
-      JSON.stringify({ type: "object" }),
-    );
-    expect(JSON.parse(reqRes)).toMatchObject({ status: "completed", result: {} });
+        const reqRes = await runCase(
+          "proto-required",
+          "required",
+          ["injected"],
+          "{}",
+          JSON.stringify({ type: "object" }),
+        );
+        expect(JSON.parse(reqRes)).toMatchObject({ status: "completed", result: {} });
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

@@ -53,8 +53,7 @@ def redact_path_query(path: str) -> str:
         return path
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     redacted = [
-        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v)
-        for k, v in pairs
+        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v) for k, v in pairs
     ]
     query = urllib.parse.urlencode(redacted, safe="[]")
     return urllib.parse.urlunsplit(
@@ -78,11 +77,42 @@ class ProxyState:
         self.log_path = log_path
         self.lock = threading.Lock()
         self.seq = 0
+        self.pending_logs: dict[int, dict[str, Any]] = {}
 
     def next_seq(self) -> int:
         with self.lock:
             self.seq += 1
             return self.seq
+
+    def register_pending_log(self, entry: dict[str, Any]) -> None:
+        with self.lock:
+            self.pending_logs[entry["seq"]] = entry
+
+    def update_pending_log(self, entry: dict[str, Any], **fields: Any) -> None:
+        with self.lock:
+            pending = self.pending_logs.get(entry["seq"])
+            if pending is not None:
+                pending.update(fields)
+
+    def finish_pending_log(self, entry: dict[str, Any]) -> None:
+        with self.lock:
+            pending = self.pending_logs.pop(entry["seq"], None)
+            if pending is not None:
+                self.append_log_locked(pending)
+
+    def flush_pending_logs(self) -> None:
+        with self.lock:
+            if not self.pending_logs:
+                return
+            pending = list(self.pending_logs.values())
+            self.pending_logs.clear()
+            for entry in pending:
+                self.append_log_locked(entry)
+
+    def append_log_locked(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -110,10 +140,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return out
 
     def append_log(self, entry: dict[str, Any]) -> None:
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
         with self.state.lock:
-            with open(self.state.log_path, "a", encoding="utf-8") as handle:
-                handle.write(line)
+            self.state.append_log_locked(entry)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -177,6 +205,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "headers": self.redacted_headers(),
             "body": parsed_body,
         }
+        self.state.register_pending_log(log_entry)
         conn: http.client.HTTPConnection | None = None
         headers_sent = False
         try:
@@ -194,7 +223,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             response = conn.getresponse()
             status = response.status
             content_type = response.getheader("Content-Type") or ""
-            log_entry["upstream_status"] = status
+            self.state.update_pending_log(log_entry, upstream_status=status)
             if content_type.startswith("text/event-stream"):
                 headers_sent = True
                 self.send_response(status)
@@ -227,7 +256,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
         except Exception as error:  # noqa: BLE001 - request failure must surface as 502 before headers
-            log_entry["error"] = str(error)
+            self.state.update_pending_log(log_entry, error=str(error))
             if not headers_sent:
                 try:
                     self.send_json(
@@ -246,7 +275,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         finally:
             if conn is not None:
                 conn.close()
-            self.append_log(log_entry)
+            self.state.finish_pending_log(log_entry)
 
 
 class ProxyServer(ThreadingHTTPServer):
@@ -261,6 +290,16 @@ class ProxyServer(ThreadingHTTPServer):
     ):
         super().__init__(server_address, handler)
         self.state = state
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        self.state.flush_pending_logs()
+
+    def server_close(self) -> None:
+        try:
+            self.state.flush_pending_logs()
+        finally:
+            super().server_close()
 
 
 def parse_map(values: list[str]) -> dict[str, str]:

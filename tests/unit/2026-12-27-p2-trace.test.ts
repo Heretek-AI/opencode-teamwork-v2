@@ -264,6 +264,38 @@ describe("trace-agy 2026-12-27 P2 (#912) redaction leaks", () => {
     }
   });
 
+  test("cookie= consumes ampersands/apostrophes while preserving delimiters and folded redaction", () => {
+    const cases = [
+      {
+        name: "amp_apostrophe",
+        input: "cookie=sid=SECRET1&caret=O'Brien; next=SECRET2",
+      },
+      {
+        name: "single_quoted_record",
+        input: "record: 'cookie=sid=SECRET1&caret='Brien; next=SECRET2'",
+      },
+      {
+        name: "json_record",
+        input: '{"text":"cookie=sid=SECRET1&caret=SECRET2","type":"text"}',
+      },
+      {
+        name: "folded_header",
+        input: "Set-Cookie: sid=SECRET1;\n  csrf=SECRET2\nX-Next: visible",
+      },
+    ];
+    const { parityOk, results } = runPythonRedact(cases);
+    expect(parityOk).toBe(true);
+    for (const label of ["redact", "argv", "command"] as const) {
+      const r = results[label];
+      expect(r).toBeDefined();
+      if (r === undefined) throw new Error(`missing results for ${label}`);
+      expect(r.amp_apostrophe).toBe("cookie=[REDACTED]");
+      expect(r.single_quoted_record).toBe("record: 'cookie=[REDACTED]'");
+      expect(r.json_record).toBe('{"text":"cookie=[REDACTED]","type":"text"}');
+      expect(r.folded_header).toBe("Set-Cookie: [REDACTED]\nX-Next: visible");
+    }
+  });
+
   test("harness stdout.log, stderr.log, and command.json redact all #912 shapes end-to-end", () => {
     const stubBody = [
       "cat <<'EOF'",
