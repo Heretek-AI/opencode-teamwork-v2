@@ -114,7 +114,11 @@ function runHarness(fixture: Fixture, agyArgs: string[]): RunOutcome {
     throw new Error(`no bundle dir created; stdout=${res.stdout} stderr=${res.stderr}`);
   }
   const runs = readdirSync(teamDir).sort();
-  const bundle = join(teamDir, runs[runs.length - 1]);
+  const lastRun = runs[runs.length - 1];
+  if (lastRun === undefined) {
+    throw new Error(`no run bundle dirs found in ${teamDir}`);
+  }
+  const bundle = join(teamDir, lastRun);
   const commandRaw = readFileSync(join(bundle, "command.json"), "utf8");
   return {
     status: res.status,
@@ -213,6 +217,8 @@ describe("trace-agy 2026-12-27 P2 (#912) redaction leaks", () => {
 
     for (const label of ["redact", "argv", "command"] as const) {
       const r = results[label];
+      expect(r).toBeDefined();
+      if (r === undefined) throw new Error(`missing results for ${label}`);
 
       // 1. Authorization Digest single line: no secrets, no stray extra ']'
       expect(r.digest_single).toBe("Authorization: [REDACTED]");
@@ -229,9 +235,12 @@ describe("trace-agy 2026-12-27 P2 (#912) redaction leaks", () => {
       expect(r.digest_multiline).toContain("X-After: ok");
 
       // 3. JSON set-cookie array: valid JSON, all elements redacted
-      expect(r.set_cookie_json_array).not.toContain("SECRET1");
-      expect(r.set_cookie_json_array).not.toContain("SECRET2");
-      const parsed = JSON.parse(r.set_cookie_json_array) as {
+      const setCookieJsonArray = r.set_cookie_json_array;
+      expect(setCookieJsonArray).toBeDefined();
+      if (setCookieJsonArray === undefined) throw new Error("missing set_cookie_json_array");
+      expect(setCookieJsonArray).not.toContain("SECRET1");
+      expect(setCookieJsonArray).not.toContain("SECRET2");
+      const parsed = JSON.parse(setCookieJsonArray) as {
         "set-cookie": string[];
         ok: boolean;
       };
