@@ -7323,6 +7323,81 @@ function cleanupPartialWorkspace(
   }
 }
 
+/**
+ * Whether `wsDir` still appears in the project's `git worktree list`
+ * (#1085/#1086): used to verify both the directory AND its worktree
+ * registration are gone before a share removal clears the member record.
+ * Broader probe failures fail closed io.
+ */
+function worktreeRegisteredFor(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const result = runGit(["-C", canonicalProject, "worktree", "list", "--porcelain"]);
+  if (!gitOk(result)) {
+    return failGitIo(
+      `cannot list project worktrees to verify workspace removal for member ${memberName}`,
+      result,
+    );
+  }
+  const expected = canonicalIfExists(wsDir);
+  for (const rawLine of result.stdout.split("\n")) {
+    if (!rawLine.startsWith("worktree ")) continue;
+    const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
+    if (listed === "" || !isAbsolute(listed)) continue;
+    let canonicalListed: string;
+    try {
+      canonicalListed = canonicalIfExists(listed);
+    } catch (error) {
+      if (error instanceof RunError) continue;
+      throw error;
+    }
+    if (canonicalListed === expected) return true;
+  }
+  return false;
+}
+
+/**
+ * Verified share-worktree removal (#1085/#1086): `git worktree remove
+ * --force` runs BEFORE any recursive rm. If git refuses while the directory
+ * still exists (locked worktree, corrupt/moved `.git`, non-worktree
+ * directory) the directory contents are preserved and a coded `io` error
+ * propagates so cleanup can be retried; the contained rm never deletes
+ * unverified contents. Only after git removal succeeds (or the path was
+ * already absent) may the contained leftover rm + prune run, and the
+ * worktree registration must also be gone before the caller clears the
+ * record.
+ */
+function removeShareWorkspaceVerified(
+  canonicalProject: string,
+  wsDir: string,
+  wsRootParent: string,
+  memberName: string,
+): void {
+  const removeResult = runGit(["-C", canonicalProject, "worktree", "remove", "--force", wsDir]);
+  if (!gitOk(removeResult) && pathExistsLstat(wsDir)) {
+    failGitIo(`cannot remove share workspace for member ${memberName}`, removeResult);
+  }
+  const containedRemoved = removeWorkspaceDirIfContained(wsDir, wsRootParent, memberName);
+  const pruneResult = runGit(["-C", canonicalProject, "worktree", "prune"]);
+  if (!containedRemoved || pathExistsLstat(wsDir)) {
+    fail(
+      "io",
+      `cannot remove share workspace for member ${memberName}: removal incomplete (path remains after worktree remove/prune)`,
+    );
+  }
+  if (worktreeRegisteredFor(canonicalProject, wsDir, memberName)) {
+    fail(
+      "io",
+      `cannot remove share workspace for member ${memberName}: removal incomplete (worktree registration remains)`,
+    );
+  }
+  if (!gitOk(removeResult) && !gitOk(pruneResult)) {
+    failGitIo(`cannot remove share workspace for member ${memberName}`, removeResult);
+  }
+}
+
 /** Tri-state git ref probe: presence/absence are distinct from a probe failure. */
 type GitBranchProbe = { state: "present" | "absent" } | { state: "failed"; result: GitRunResult };
 
@@ -7615,10 +7690,24 @@ function sparsePatternExcludes(cwd: string, path: string): boolean {
     dirOnly: boolean;
   }> = [];
   for (const rawLine of content.split("\n")) {
-    const line = rawLine.trim();
+    // #1083: git sparse patterns treat leading whitespace literally — a
+    // leading-space " !/x" is NOT a negation. Strip only a trailing CR
+    // (CRLF) and unescaped trailing spaces (gitignore syntax); tabs and
+    // leading whitespace stay significant. Never trimStart or whole-trim.
+    let line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    let end = line.length;
+    while (end > 0 && line[end - 1] === " ") {
+      let backslashes = 0;
+      for (let index = end - 2; index >= 0 && line[index] === "\\"; index -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 1) break;
+      end -= 1;
+    }
+    line = line.slice(0, end);
     if (line === "" || line.startsWith("#")) continue;
     const negated = line.startsWith("!");
-    const pattern = (negated ? line.slice(1) : line).trim();
+    const pattern = negated ? line.slice(1) : line;
     if (pattern === "") continue;
     const leadingSlash = pattern.startsWith("/");
     const trimmed = leadingSlash ? pattern.slice(1) : pattern;
@@ -8130,7 +8219,58 @@ function createMemberWorkspaceInner(
         try {
           seedTempDir = mkdtempSync(join(tmpdir(), "teamwork-seed-"));
           const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") };
-          const addResult = runGitWithWorktree(canonicalProject, ["add", "-A"], seedEnv);
+          // #1080: plain `git add -A` fails on an untracked nested Git
+          // repository with no commit checked out. Match agy 1.6.3: list
+          // untracked non-ignored entries (ls-files omits non-regular
+          // entries like FIFOs and reports nested repositories as directory
+          // entries ending in "/") and exclude those nested repo dirs from
+          // the snapshot while keeping symlinks and all other WIP.
+          const othersResult = runGitWithWorktree(
+            canonicalProject,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+          );
+          if (!gitOk(othersResult)) {
+            return failGitIo(`cannot snapshot project working tree for member ${member.name}`, othersResult);
+          }
+          const nestedRepos: string[] = [];
+          for (const entry of othersResult.stdout.split("\0")) {
+            if (entry !== "" && entry.endsWith("/")) nestedRepos.push(entry.slice(0, -1));
+          }
+          let addResult: GitRunResult;
+          if (nestedRepos.length === 0) {
+            addResult = runGitWithWorktree(canonicalProject, ["add", "-A"], seedEnv);
+          } else {
+            const pathspecFile = join(seedTempDir, "pathspec");
+            const pathspecs = [
+              ".",
+              ...nestedRepos.map((nested) => `:(exclude,literal)${nested}`),
+            ];
+            const pathspecFd = openSync(pathspecFile, "wx", 0o600);
+            let pathspecWriteFailure: string | undefined;
+            try {
+              writeAllSync(pathspecFd, Buffer.from(`${pathspecs.join("\0")}\0`, "utf8"));
+            } catch (error) {
+              pathspecWriteFailure = errorMessage(error);
+            }
+            const closeDetail = closeSyncGuarded(pathspecFd);
+            if (pathspecWriteFailure !== undefined) {
+              return fail(
+                "io",
+                `cannot snapshot project working tree for member ${member.name}: cannot write seed pathspec: ${pathspecWriteFailure}${closeDetail !== undefined ? `; close failed: ${closeDetail}` : ""}`,
+              );
+            }
+            if (closeDetail !== undefined) {
+              return fail(
+                "io",
+                `cannot snapshot project working tree for member ${member.name}: cannot write seed pathspec: close failed: ${closeDetail}`,
+              );
+            }
+            addResult = runGitWithWorktree(
+              canonicalProject,
+              ["add", "-A", `--pathspec-from-file=${pathspecFile}`, "--pathspec-file-nul"],
+              seedEnv,
+            );
+          }
           if (!gitOk(addResult)) {
             return failGitIo(`cannot snapshot project working tree for member ${member.name}`, addResult);
           }
@@ -8359,6 +8499,13 @@ function refreshMemberWorkspaceInner(
   let commitsAhead = 0;
   let branchTipSha: string | undefined;
   let branchRef: string | undefined; let extraBranchRefs: Array<{ ref: string; tipSha: string }> = [];
+  // #1078: in share mode the member branch ref lives in the shared canonical
+  // project repository; probe and count against it rather than wsDir so a
+  // replaced workspace clone cannot hide the project's unmerged branch tip.
+  // Branch-mode clones keep their isolated refs inside wsDir.
+  const isSharedWorkspace = member.workspace.mode === "share";
+  const branchRepo = isSharedWorkspace ? canonicalRunProject : wsDir;
+  let wsHeadSha: string | undefined;
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
     if (!GIT_SHA_PATTERN.test(baseHead)) {
@@ -8370,9 +8517,18 @@ function refreshMemberWorkspaceInner(
     // hidden by a detached/switched HEAD (share reaches the shared ref via the
     // linked common dir). Union baseHead..HEAD and baseHead..<branch>; failed probe -> io.
     // #1074: isolated branch clones also count all local branch/tag/stash refs.
-    const aheadRanges: string[] = [`${baseHead}..HEAD`];
+    const aheadRanges: string[] = [];
+    if (isSharedWorkspace) {
+      wsHeadSha = gitHeadSha(
+        wsDir,
+        `cannot read workspace HEAD to refresh workspace for member ${member.name}`,
+      );
+      aheadRanges.push(`${baseHead}..${wsHeadSha}`);
+    } else {
+      aheadRanges.push(`${baseHead}..HEAD`);
+    }
     const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
-    const tip = shareBranchTip(wsDir, derivedBranch);
+    const tip = shareBranchTip(branchRepo, derivedBranch);
     if (tip.state === "failed") {
       return fail("io", `cannot read member branch tip to refresh workspace for member ${member.name}`);
     }
@@ -8390,7 +8546,7 @@ function refreshMemberWorkspaceInner(
     }
     const result = runGit([
       "-C",
-      wsDir,
+      branchRepo,
       "rev-list",
       "--count",
       ...aheadRanges,
@@ -8430,7 +8586,7 @@ function refreshMemberWorkspaceInner(
   // the ancestry check above may still auto-land clean contained work.
   let landed = false;
   if (member.workspace.landed === true && member.workspace.landedHead !== undefined) {
-    const headSha = gitHeadSha(
+    const headSha = wsHeadSha ?? gitHeadSha(
       wsDir,
       `cannot read workspace HEAD to revalidate land state for member ${member.name}`,
     );
@@ -8439,8 +8595,11 @@ function refreshMemberWorkspaceInner(
       // member branch tip. Landed holds only while the tip still equals the
       // pin AND HEAD has no commits beyond the tip (detaching to an
       // ancestor is fine; a new divergent commit on detached HEAD reopens
-      // the guard).
-      const beyond = runGit(["-C", wsDir, "merge-base", "--is-ancestor", "HEAD", `refs/heads/${branchRef}`]);
+      // the guard). #1078: share mode compares against the branch ref in
+      // the canonical project repository, not inside wsDir.
+      const beyond = isSharedWorkspace
+        ? runGit(["-C", canonicalRunProject, "merge-base", "--is-ancestor", headSha, `refs/heads/${branchRef}`])
+        : runGit(["-C", wsDir, "merge-base", "--is-ancestor", "HEAD", `refs/heads/${branchRef}`]);
       if (beyond.spawnErrorCode !== undefined || beyond.signal !== null) {
         return failGitIo(`cannot revalidate land state for member ${member.name}`, beyond);
       }
@@ -8514,7 +8673,12 @@ export function markWorkspaceLanded(
   let landedHead: string | undefined;
   if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
     if (refreshed.branch !== undefined) {
-      const tip = shareBranchTip(refreshed.path, refreshed.branch);
+      // #1078: share-mode branch refs live in the shared canonical project
+      // repository; probe there rather than inside the workspace dir.
+      const branchRepo = refreshed.mode === "share"
+        ? canonicalProjectDir(loadRun(runDir, options).projectDir)
+        : refreshed.path;
+      const tip = shareBranchTip(branchRepo, refreshed.branch);
       if (tip.state === "failed") {
         return fail("io", `cannot read member branch tip to mark landed for member ${memberName}`);
       }
@@ -8621,13 +8785,26 @@ function removeMemberWorkspaceInner(
     assertNoSymlinkComponents(canonicalProject, expectedWs);
     if (wsExists) {
       if (member.workspace.mode === "share") {
-        runGit(["-C", canonicalProject, "worktree", "remove", "--force", expectedWs]);
-        removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
-        runGit(["-C", canonicalProject, "worktree", "prune"]);
-        if (pathExistsLstat(expectedWs)) {
-          fail("io", `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`);
+        // #1082: pathless recovery deletes only a directory that
+        // independently re-verifies as a linked worktree of this project;
+        // arbitrary user data at the expected path is refused untouched.
+        if (!isProjectLinkedWorktree(canonicalProject, expectedWs, member.name)) {
+          return fail(
+            "invalid_input",
+            `workspace path exists and is not a linked worktree of this project for member ${member.name}: ${boundedEcho(expectedWs)}`,
+          );
         }
+        removeShareWorkspaceVerified(canonicalProject, expectedWs, wsRootParent, member.name);
       } else {
+        // #1082: pathless recovery deletes only a directory that
+        // independently re-verifies as a crash-orphaned isolated clone;
+        // arbitrary user data at the expected path is refused untouched.
+        if (!isCrashOrphanBranchClone(canonicalProject, expectedWs, member.name)) {
+          return fail(
+            "invalid_input",
+            `workspace path exists and is not a crash-orphaned clone for member ${member.name}: ${boundedEcho(expectedWs)}`,
+          );
+        }
         const containedRemoved = removeWorkspaceDirIfContained(expectedWs, wsRootParent, member.name);
         if (!containedRemoved || pathExistsLstat(expectedWs)) {
           fail("io", `cannot remove branch workspace for member ${member.name}: removal incomplete (path remains)`);
@@ -8652,21 +8829,10 @@ function removeMemberWorkspaceInner(
   // is confirmed absent and the removal legs succeeded. On failure the
   // record keeps its path and a coded io error propagates, so the caller
   // can retry cleanup instead of stranding the directory.
-  const existedBefore = pathExistsLstat(canonicalStored);
   if (member.workspace.mode === "share") {
-    const removeResult = runGit(["-C", canonicalProject, "worktree", "remove", "--force", canonicalStored]);
-    const containedRemoved = removeWorkspaceDirIfContained(canonicalStored, wsRootParent, member.name);
-    const pruneResult = runGit(["-C", canonicalProject, "worktree", "prune"]);
-    const absentAfter = !pathExistsLstat(canonicalStored);
-    if (!absentAfter || !containedRemoved) {
-      fail(
-        "io",
-        `cannot remove share workspace for member ${member.name}: removal incomplete (path remains after worktree remove/prune)`,
-      );
-    }
-    if (existedBefore && !gitOk(removeResult) && !gitOk(pruneResult)) {
-      failGitIo(`cannot remove share workspace for member ${member.name}`, removeResult);
-    }
+    // #1085/#1086: git removal runs before any contained rm; a locked or
+    // corrupt-repo refusal preserves the directory, registration and record.
+    removeShareWorkspaceVerified(canonicalProject, canonicalStored, wsRootParent, member.name);
     // Branch lifecycle (#324): the worktree is gone and verified; delete
     // the branch only when it cannot hold the sole copy of member work.
     // Only the exact derived branch name is ever deleted.
@@ -8864,8 +9030,7 @@ function globClassMatches(token: GlobClassToken, code: number): boolean {
  * backtracking regardless of pattern (`*a*a*…b` vs 48×`a` stays linear-
  * ish). `**` is treated as consecutive stars within the segment.
  */
-function globSegmentMatches(pattern: string, text: string): boolean {
-  const tokens = tokenizeGlobSegment(pattern);
+function globTokensMatch(tokens: readonly GlobToken[], text: string): boolean {
   let p = 0;
   let t = 0;
   let starP = -1;
@@ -8897,24 +9062,42 @@ function globSegmentMatches(pattern: string, text: string): boolean {
   return p === tokens.length;
 }
 
-/** Segment-wise glob match of `pattern` against `subject` (both `/`-joined). `**` segments span zero+ whole segments. */
+function globSegmentMatches(pattern: string, text: string): boolean {
+  return globTokensMatch(tokenizeGlobSegment(pattern), text);
+}
+
+/**
+ * Segment-wise glob match of `pattern` against `subject` (both `/`-joined).
+ * `**` segments span zero+ whole segments. Iterative DP memoizes prefix
+ * states so repeated `**` segments stay polynomial (#1084: O(pattern
+ * segments × subject segments × globSegment cost), never exponential
+ * backtracking).
+ */
 function globPathMatches(pattern: string, subject: string): boolean {
   const pSegs = pattern.split("/");
   const sSegs = subject.split("/");
-  const matchFrom = (pi: number, si: number): boolean => {
-    if (pi === pSegs.length) return si === sSegs.length;
-    const seg = pSegs[pi] as string;
-    if (seg === "**") {
-      for (let skip = si; skip <= sSegs.length; skip += 1) {
-        if (matchFrom(pi + 1, skip)) return true;
+  const tokenized = pSegs.map((seg) => (seg === "**" ? null : tokenizeGlobSegment(seg)));
+  // dp[si] is true when the processed pattern prefix matches the first si
+  // subject segments.
+  let dp: boolean[] = new Array<boolean>(sSegs.length + 1).fill(false);
+  dp[0] = true;
+  for (const tokens of tokenized) {
+    if (tokens === null) {
+      // `**` spans zero or more whole segments: prefix-OR reachability.
+      let reached = false;
+      for (let si = 0; si <= sSegs.length; si += 1) {
+        reached = reached || dp[si] === true;
+        dp[si] = reached;
       }
-      return false;
+      continue;
     }
-    if (si >= sSegs.length) return false;
-    if (!globSegmentMatches(seg, sSegs[si] as string)) return false;
-    return matchFrom(pi + 1, si + 1);
-  };
-  return matchFrom(0, 0);
+    const next: boolean[] = new Array<boolean>(sSegs.length + 1).fill(false);
+    for (let si = 0; si < sSegs.length; si += 1) {
+      if (dp[si] === true && globTokensMatch(tokens, sSegs[si] as string)) next[si + 1] = true;
+    }
+    dp = next;
+  }
+  return dp[sSegs.length] === true;
 }
 
 let filterSurveyDepth = 0;
@@ -10716,12 +10899,48 @@ function repositoryLegacyV1Keys(canonical: string, keyInput: string): string[] {
   if (!gitOk(result)) {
     return failGitIo(`git worktree list --porcelain failed in ${boundedEcho(canonical)}`, result);
   }
+  // #1081: mirror repositoryWorktreeRoots (#771) — never trust worktree
+  // paths from git metadata without independently re-verifying them as
+  // worktrees of the same repository (top-level equality + shared common
+  // dir). A forged .git/worktrees/<id>/gitdir pointing at a foreign repo
+  // would otherwise widen this project's legacy v1 key set to expose the
+  // foreign project's runs. Probe spawn/signal faults fail closed io.
+  const projectCommonDir = gitCommonDirFor(canonical);
   const paths = new Set<string>([canonical, keyInput]);
   for (const rawLine of result.stdout.split("\n")) {
     if (!rawLine.startsWith("worktree ")) continue;
     const listed = rawLine.slice("worktree ".length).replace(/\r$/, "");
     if (listed === "" || !isAbsolute(listed)) continue;
-    paths.add(canonicalIfExists(listed));
+    let canonicalListed: string;
+    try {
+      canonicalListed = canonicalIfExists(listed);
+    } catch (error) {
+      if (error instanceof RunError) continue;
+      throw error;
+    }
+    if (canonicalListed === canonical) {
+      paths.add(canonicalListed);
+      continue;
+    }
+    if (projectCommonDir === null) continue;
+    const top = runGit(["-C", canonicalListed, "rev-parse", "--show-toplevel"]);
+    if (top.spawnErrorCode !== undefined || top.signal !== null) {
+      return failGitIo(`cannot verify listed project worktree in ${boundedEcho(canonical)}`, top);
+    }
+    if (!gitOk(top)) continue;
+    const topRaw = gitFirstLine(top);
+    if (topRaw === "") continue;
+    let canonicalTop: string;
+    try {
+      canonicalTop = canonicalIfExists(topRaw);
+    } catch (error) {
+      if (error instanceof RunError) continue;
+      throw error;
+    }
+    if (canonicalTop !== canonicalListed) continue;
+    const listedCommonDir = gitCommonDirFor(canonicalListed);
+    if (listedCommonDir === null || listedCommonDir !== projectCommonDir) continue;
+    paths.add(canonicalListed);
   }
   return [...paths]
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
