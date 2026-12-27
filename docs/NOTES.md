@@ -717,3 +717,24 @@ An isolated Phase-0 spike (fresh `HOME`/XDG under `/tmp/opencode`, local mock ga
 - **Magpie routing group.** Created host group `agy-teamwork` (`group/agy-teamwork`, routing `order`): `opencode-zen-free/deepseek-v4.1-flash-free` → `opencode-go/deepseek-v4.1-flash-free` → `opencode-zen-free/muse-ember-1.1-free`; this is the magpie-profile default (`--backend magpie`). No other magpie groups/agents were changed.
 - **Interactive TTY + dump:** `run.sh --interactive --backend magpie` starts the backend then runs `agy --model gemini-4-neon` in the container TUI with host-mounted `home/` and `workspace/`; on exit `dump.sh` tars `home/`, `workspace/` and `interactive-dump.meta.json` into `.audit-traces/<team-id>/<timestamp>-interactive-dump.tar.gz` (+ `.sha256`). Interactive runs bypass `trace-agy.sh` (TTY stdout); keep dumps local.
 - **Guards:** `tests/unit/2026-12-26-p4-gateway-sandbox.test.ts` (fake-agy gateway lock cases + container/docs guards) and `contrib/agy-sandbox/README.md`.
+
+## Cycle 2026-12-27 Remediation Summary (Audit Epic #891 / Remediation Epic #939)
+
+Remediated all **32/32** Wave-2 verified findings from Audit Epic #891 on branch `remediation/2026-12-27` (base `main` @ `a3e5512`):
+
+- **Wave P0:** Vacuous (`0/0`).
+- **Wave P1 (`2/2` closed):**
+  - `core-store` (`11a3b7e`, `#935`): released-tombstone board lock protocol (`released:<pid>:<32hex>` written at offset 0 before unlink; `dropReleasedMovedLock` before `linkSync`; `reclaimReleasedLockByPath` after 50 ms grace).
+  - `core-git` (`84ad9e1`, `#926`): replaced `-c filter.<name>.<var>=<val>` with `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` env overrides via `applyGitConfigOverrides` in `runGit`.
+- **Wave P2 (`17/17` closed):**
+  - `core` (`2fca9b1`, `#936`, `#909`, `#927`), `plugin` (`e4d97f9`, `#907`, `#908`, `#911`, `#913`, `#914`, `#915`), `cli` (`7d070e0`, `#918`), `trace` (`fa2fe72`, `#912`), `agy-sandbox` (`cb92635`, `#931`+`#925`, `#928`+`#923`), `docs-gt` (`0a54493`, `#922`), `narrator` (`d711140`, `#937`).
+  - Seams (`eba1eb1`, `ac5fc49`): narrowed `tests/unit/2026-12-27-p2-trace.test.ts` captures for strict `tsc`, refreshed `#517` (`src/plugin/index.ts:7743`), `#863` (`src/cli/index.ts:1815-1886`), and `#512` (`src/cli/index.ts:616/663/742`) citations.
+- **Wave P3 (`13/13` closed):**
+  - `core` (`23e9a29`, `#910`), `plugin` (`72ee44a`, `#916`), `cli` (`e524005`, `#917`), `agy-sandbox` (`a519cb8`, `#929`; local gitignored `HANDOFF.md` updated in place for `#930`+`#924`), `lint-build` (`e498eac`, `#932`, `#933` in `scripts/build.mjs`, `#934` in `.github/CODEOWNERS`), `docs-gt` (`d03289c`, `#919`, `#920`, `#921`, `#938`).
+  - Seam (`287a2e8`): narrowed `tests/unit/2026-12-27-p3-agy-sandbox.test.ts` array accesses for strict `tsc`.
+- **Sabotage spot-check (Phase 5, detached disposable worktree):**
+  - Leg 1 (`#935`, `11a3b7e` + overlapping `2fca9b1` reversed): `0 pass, 4 fail` (`Expected: < 500, Received: 1107` on `linkSync` race; both resurrection tests fail).
+  - Leg 2 (`#926`, `84ad9e1` reversed): `0 pass, 2 fail` (`Expected: false, Received: true` on `cleanMarker`).
+  - Leg 3 (`#937`, `d711140` reversed): `0 pass, 3 fail` (core, CLI, and plugin bypass reproduced).
+- **`Tier 3D2` E2E adjudication:** `Tier 3D2 workflow: workflow_run background continuation (R1 probe)` failed with `Expected: "completed", Received: "failed"` on both `remediation/2026-12-27` and unmodified `main` (`a3e5512`, `BASE_EXIT=1`) — pre-existing host/model flake, not weakened or skipped.
+- **Verification & hygiene (`287a2e8`):** `bun run check` PASS (`1832 pass, 0 fail, 13904 expect() calls across 109 files`, `tsc --noEmit`, `lint.mjs`, `build.mjs` ok); `bun run test:e2e` `10 pass, 1 known Tier 3D2 flake`; `npm pack --dry-run --json` exact 21 files, zero runtime dependencies across all 5 fields, pinned `devDependencies` (`@types/bun: "1.4.4"`, `typescript: "7.1.2"`); `agents/coordinator.md` 2757 words (`<=6200`); only `.audit-traces/bin/trace-agy.sh` tracked under `.audit-traces/`; no leftover worktrees or `agy-sandbox` containers.
