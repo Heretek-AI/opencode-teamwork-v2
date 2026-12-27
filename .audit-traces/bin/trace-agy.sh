@@ -10,8 +10,10 @@
 # Hard model lock: only `gemini-helium-medium` is accepted for model-taking
 # invocations (optionally any gemini-helium-* tier with --allow-helium-tier).
 # Non-Helium models are rejected before `agy` is spawned. Meta commands
-# (--version, --help, models, agent, agents, changelog, usage, help) take no
-# model and are recorded with lock_mode=meta-no-model.
+# (--version, --help, and no-model top-level subcommands such as models,
+# agent, agents, changelog, usage, conversations, plugin(s), install, mcp,
+# login, logout, update, help) take no model and are recorded with
+# lock_mode=meta-no-model.
 # Gateway-mode runs (agy 1.6.4 Enterprise Gateway): `--gateway-model MODEL`
 # explicitly allowlists one non-Helium model id. It requires
 # AGY_LLM_GATEWAY_URL to be set and the pre-prompt `--model` value to equal
@@ -47,9 +49,11 @@
 # inspection instead.
 # Capture scope (#470): copies (newer than marker, <10M) attributed
 # conversations/brain (#474) plus root *.pb/*.pbtxt, implicit/*.pb|
-# *.pbtxt, annotations/*.pb|*.pbtxt. Snapshot-only (size manifest in
-# state-snapshot/, never copied): conversation_summaries.db* (live db;
-# torn-copy risk), daemon/, log/, and ~/.gemini/config/. Newer
+# *.pbtxt, annotations/*.pb|*.pbtxt. Newer root non-allowlisted files and
+# symlinks anywhere in the gemini copy scopes are never copied and are
+# listed in skipped-files.log (reason=filter|symlink). Snapshot-only (size
+# manifest in state-snapshot/, never copied): conversation_summaries.db*
+# (live db; torn-copy risk), daemon/, log/, and ~/.gemini/config/. Newer
 # snapshot-only files are listed in skipped-files.log
 # (reason=snapshot-only), so the bound is visible in every bundle.
 # Workspace copies newer than the marker (plus briefing/dispatch/handoff/
@@ -67,8 +71,10 @@
 # byte-for-byte copies under their own <10M cap.
 #
 # ATTRIBUTION (#474): conversations/brain files are copied ONLY when
-# their conversation id was observed in this run — `conversation_id`
-# values in stdout/stderr, bare conversation-id argv tokens, and the
+# their conversation id was observed in this run — top-level
+# `conversation_id` fields in structured (standalone JSON-line)
+# stdout/stderr records (arbitrary model prose is never scanned), bare
+# conversation-id argv tokens, and the
 # swarm registries (*\/.system_generated\/swarm\/*.json) under
 # already-attributed brain dirs (closure, so named workers are
 # included). Concurrent foreign conversations on the shared
@@ -129,6 +135,9 @@ fi
 ALLOW_ANY_HELIUM_TIER=0
 GATEWAY_MODEL=""
 TIMEOUT_SECS=600
+# GNU timeout(1) sends SIGTERM at the deadline; after this grace period it
+# escalates to SIGKILL so a TERM-ignoring agy cannot outlive --timeout (#1088).
+KILL_AFTER_SECS=2
 WORKSPACE=""
 STATE_DIRS=()
 TEAM_ID=""
@@ -257,11 +266,13 @@ if [ -z "$REPO_ROOT" ]; then
   exit 64
 fi
 AUDIT_ROOT="$REPO_ROOT/.audit-traces"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-BUNDLE="$AUDIT_ROOT/$TEAM_ID/$RUN_ID"
-[ ! -e "$BUNDLE" ] || {
-  echo "ERROR: bundle already exists: $BUNDLE" >&2; exit 1
-}
+# #1060: allocate the bundle id atomically with a random suffix. A
+# timestamp+PID id alone collides under fresh container PID namespaces
+# (same second + reused low PID), aborting concurrent same-team runs.
+mkdir -p "$AUDIT_ROOT/$TEAM_ID" || exit 1
+RUN_BASE="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+BUNDLE="$(mktemp -d "$AUDIT_ROOT/$TEAM_ID/${RUN_BASE}-XXXXXX")" || exit 1
+RUN_ID="${BUNDLE##*/}"
 mkdir -p "$BUNDLE/state-snapshot" "$BUNDLE/agent-traces" || exit 1
 RAW_DIR="$(mktemp -d /tmp/trace-agy.XXXXXX)" || exit 1
 trap 'rm -rf "$RAW_DIR"' EXIT
@@ -398,7 +409,7 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
     (
       set -o pipefail
       cd "$dir" || exit 1
-      LC_ALL=C timeout -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      LC_ALL=C timeout -k "$KILL_AFTER_SECS" -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
       st=("${PIPESTATUS[@]}")
       printf '%s %s %s\n' "${st[0]:-1}" "${st[1]:-1}" "${st[2]:-1}" >"$stagefile"
       rc_stage=0
@@ -539,19 +550,28 @@ quiesce_brain() { # quiesce_brain <brain-dir> <logfile>: post-exit settling poll
   echo "# quiesce: hard cap ${QUIESCE_HARD_CAP_SECS}s reached; brain may still be changing (capture may be incomplete; see skipped-files.log)" >>"$log"
 }
 
-extract_conversation_ids() { # extract_conversation_ids <file...>: print conversation_id values found
+extract_conversation_ids() { # extract_conversation_ids <file...>: print conversation_id values from structured JSON-line records (#1057)
   python3 - "$@" <<'PYEOF' || true
-import re, sys
-pat = re.compile(r'"conversation_id"\s*:\s*"([^"\s]+)"')
+import json, re, sys
 uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 for path in sys.argv[1:]:
     try:
         text = open(path, "rb").read().decode("utf-8", "replace")
     except OSError:
         continue
-    for m in pat.finditer(text):
-        if uuid_pat.fullmatch(m.group(1)):
-            print(m.group(1))
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        value = record.get("conversation_id")
+        if isinstance(value, str) and uuid_pat.fullmatch(value):
+            print(value)
 PYEOF
 }
 
@@ -655,6 +675,22 @@ def _scrub_argv_element(part):
     for _pat, _repl in _argv_patterns[1:]:
         part = re.sub(_pat, _repl, part)
     return part
+# #1030: separated credential flags (--password VALUE, --api-key VALUE) are
+# distinct /proc cmdline argv elements, so per-element redaction cannot pair
+# them; scrub the following element as the flag's value.
+_credential_flag_re = re.compile(r'(?i)^[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|x-goog-api-key)$')
+def _scrub_argv_parts(parts):
+    out = []
+    redact_next = False
+    for part in parts:
+        if redact_next:
+            out.append("[REDACTED]")
+            redact_next = False
+            continue
+        out.append(_scrub_argv_element(part))
+        if _credential_flag_re.match(part):
+            redact_next = True
+    return out
 try:
     root = int(sys.argv[1])
 except ValueError:
@@ -691,7 +727,7 @@ for pid in sorted(order):
             raw = f.read()
     except OSError:
         continue
-    parts = [_scrub_argv_element(p.decode("utf-8", "replace")) for p in raw.split(b"\0") if p]
+    parts = _scrub_argv_parts([p.decode("utf-8", "replace") for p in raw.split(b"\0") if p])
     argv = shlex.join(parts) if parts else "(empty cmdline: kernel thread or zombie)"
     print("proc pid=%d ppid=%d argv=%s" % (pid, ppid_of.get(pid, -1), argv))
 PYEOF
@@ -813,7 +849,7 @@ evaluate_model_lock() {
   done
   first="${AGY_ARGS[0]:-}"
   case "$first" in
-  --version | --help | -h | help | models | model | agent | agents | changelog | usage | conversations | plugin | plugins | install)
+  --version | --help | -h | help | models | model | agent | agents | changelog | usage | conversations | plugin | plugins | install | acp | agentview | login | logout | mcp | mic-serve | remote-control | server | update)
     # #832: meta commands take no model and never take a prompt. Continue
     # scanning the FULL argv (past the first meta subcommand token) for any
     # trailing --model/--print/prompt flag; reject fail-closed instead of
@@ -897,8 +933,10 @@ evaluate_model_lock() {
       LOCK_REASON="--effort given without a value in pre-prompt flag region"
     else
       model_tier=""
+      # #989: cover every tier-suffixed model id (helium and gateway-model
+      # allowlisted ids such as gemini-4-neon-high), not only Helium names.
       case "$MODEL" in
-      gemini-helium-low | gemini-helium-medium | gemini-helium-high | gemini-helium-xhigh)
+      *-low | *-medium | *-high | *-xhigh)
         model_tier="${MODEL##*-}"
         ;;
       esac
@@ -1024,7 +1062,23 @@ def _redact_text(s):
     for _pat, _repl in _redact_patterns[1:]:
         s = re.sub(_pat, _repl, s)
     return s
-argv = [_redact_text(a) for a in argv]
+# #1030: separated credential flags (--password VALUE, --api-key VALUE) are
+# separate argv elements; scrub the following element as the flag's value
+# before serializing command.json.
+_credential_flag_re = re.compile(r'(?i)^[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|x-goog-api-key)$')
+def _redact_argv(argv_list):
+    out = []
+    redact_next = False
+    for value in argv_list:
+        if redact_next:
+            out.append("[REDACTED]")
+            redact_next = False
+            continue
+        out.append(_redact_text(value))
+        if _credential_flag_re.match(value):
+            redact_next = True
+    return out
+argv = _redact_argv(argv)
 note = _redact_text(note)
 reason = _redact_text(reason)
 workspace = _redact_text(workspace)
@@ -1124,7 +1178,7 @@ fi
 # from fs-diff/agent-traces (the start marker is refreshed after it), and
 # subprocesses.log carries a labelled pre-trace section, instead of the probe
 # landing unattributed between before/after snapshots.
-AGY_VERSION_PROBE="$(timeout -- 20 "$AGY_BIN" --version 2>/dev/null || echo unknown)"
+AGY_VERSION_PROBE="$(timeout -k "$KILL_AFTER_SECS" -- 20 "$AGY_BIN" --version 2>/dev/null || echo unknown)"
 touch "$MARKER"
 
 # --- snapshots (before) -----------------------------------------------------
@@ -1171,10 +1225,10 @@ git -C "$WORKSPACE" status --porcelain=v1 -b >"$RAW_DIR/git-before.txt" 2>/dev/n
     # so redaction cannot see/close the value (CI #731/#769 leak). The
     # truncated-form redaction patterns above also scrub any remaining
     # strace truncation delimiter defensively.
-    timeout -- "$TIMEOUT_SECS" strace -f -s 65536 -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
+    timeout -k "$KILL_AFTER_SECS" -- "$TIMEOUT_SECS" strace -f -s 65536 -e trace=execve,openat -o "$RAW_DIR/subprocesses.strace" \
       "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw"
   else
-    timeout -- "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
+    timeout -k "$KILL_AFTER_SECS" -- "$TIMEOUT_SECS" "$AGY_BIN" "${AGY_ARGS[@]}" >"$RAW_DIR/stdout.raw" 2>"$RAW_DIR/stderr.raw" &
     AGY_PID=$!
     while kill -0 "$AGY_PID" 2>/dev/null; do
       echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) pid=$AGY_PID ===" >>"$RAW_DIR/subproc.log"
@@ -1394,7 +1448,8 @@ GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
 GEM_ROOT="$HOME/.gemini/antigravity-cli"
 GEM_CONFIG="$HOME/.gemini/config"
 # Attribution (#474): ids observed in THIS run only — conversation_id
-# values in raw stdout/stderr, bare conversation-id argv tokens, then
+# fields in structured JSON-line stdout/stderr records (#1057), bare
+# conversation-id argv tokens, then
 # closure over swarm registries under already-attributed brain dirs
 # (members.json names every worker conversation_id). Foreign concurrent
 # conversations on the shared ~/.gemini are never copied; the skipped
@@ -1593,7 +1648,7 @@ fi
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
   echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
-  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | symlink (workspace symlink; not followed/copied, #767) | copy-missing; gemini-scope entries use reason=size (at/above the exact 10,485,760-byte / <10 MiB copy cap) | filter (extension not in copy allowlist) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
+  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | symlink (workspace symlink; not followed/copied, #767) | copy-missing; gemini-scope entries use reason=size (at/above the exact 10,485,760-byte / <10 MiB copy cap) | filter (extension not in copy allowlist) | symlink (gemini symlink; not followed/copied, #1031) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
@@ -1604,6 +1659,9 @@ if [ -d "$GEM_BRAIN" ]; then
   find "$GEM_BRAIN" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'brain/%s\tfilter\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
   done
+  find "$GEM_BRAIN" -type l -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'brain/%s\tsymlink\n' "${f#"$GEM_BRAIN"/}" >>"$SKIP_TMP"
+  done
 fi
 if [ -d "$GEM_CONV" ]; then
   find "$GEM_CONV" -type f -newer "$MARKER" ! -size -10485760c -print0 2>/dev/null | while IFS= read -r -d '' f; do
@@ -1611,6 +1669,9 @@ if [ -d "$GEM_CONV" ]; then
   done
   find "$GEM_CONV" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.db' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'conversations/%s\tfilter\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
+  done
+  find "$GEM_CONV" -type l -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'conversations/%s\tsymlink\n' "${f#"$GEM_CONV"/}" >>"$SKIP_TMP"
   done
 fi
 # Unattributed allowlisted files (#474): newer than marker and inside
@@ -1633,7 +1694,18 @@ if [ -d "$GEM_CONV" ]; then
   done
 fi
 # #470 copy scopes: oversize / filtered root+implicit+annotations files.
+# #1031: root files outside *.pb/*.pbtxt and symlinks in any gemini copy
+# scope were omitted with zero skip counters; log them (excluding the
+# snapshot-only conversation_summaries.db* names logged below).
 if [ -d "$GEM_ROOT" ]; then
+  find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" ! \( -name '*.pb' -o -name '*.pbtxt' \) \
+    ! -name 'conversation_summaries.db' ! -name 'conversation_summaries.db-shm' ! -name 'conversation_summaries.db-wal' \
+    -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      printf 'root/%s\tfilter\n' "$(basename "$f")" >>"$SKIP_TMP"
+    done
+  find "$GEM_ROOT" -maxdepth 1 -type l -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf 'root/%s\tsymlink\n' "$(basename "$f")" >>"$SKIP_TMP"
+  done
   find "$GEM_ROOT" -maxdepth 1 -type f -newer "$MARKER" ! -size -10485760c \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'root/%s\tsize\n' "$(basename "$f")" >>"$SKIP_TMP"
   done
@@ -1645,6 +1717,9 @@ for scope in implicit annotations; do
   done
   find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -size -10485760c ! \( -name '*.pb' -o -name '*.pbtxt' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf '%s/%s\tfilter\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
+  done
+  find "$GEM_ROOT/$scope" -type l -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    printf '%s/%s\tsymlink\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
   done
 done
 # #470 snapshot-only scopes: size-manifested in state-snapshot/ (fs-diff

@@ -296,9 +296,8 @@ describe("trace-agy 2026-12-27 P2 (#912) redaction leaks", () => {
     }
   });
 
-  test("harness stdout.log, stderr.log, and command.json redact all #912 shapes end-to-end", () => {
-    const stubBody = [
-      "cat <<'EOF'",
+  test("harness stdout.log, stderr.log, stream.jsonl, and command.json redact all #912 shapes end-to-end", () => {
+    const secretLines = [
       'Authorization: Digest username="alice",',
       '  nonce="NONCE123",',
       '  response="RESP456"',
@@ -307,25 +306,48 @@ describe("trace-agy 2026-12-27 P2 (#912) redaction leaks", () => {
       "  csrf=SECRET456",
       "cookie=sid=SECRET123; csrf=SECRET456",
       "AFTER_MARKER=keep-me",
+    ];
+    const stubBody = [
+      "cat <<'EOF'",
+      ...secretLines,
+      "EOF",
+      "cat <<'EOF' >&2",
+      ...secretLines,
       "EOF",
     ].join("\n");
     const prompt =
       'cookie=sid=ARG_SECRET1; csrf=ARG_SECRET2 {"set-cookie": ["x=ARG_SC1", "y=ARG_SC2"]}';
     withFixture(stubBody, (fixture) => {
-      const outcome = runHarness(fixture, ["--model", LOCKED_MODEL, `--print=${prompt}`]);
+      const outcome = runHarness(fixture, [
+        "--model",
+        LOCKED_MODEL,
+        "--output-format",
+        "stream-json",
+        `--print=${prompt}`,
+      ]);
       expect(outcome.status).toBe(0);
-      for (const secret of [
+      const secrets = [
         "NONCE123",
         "RESP456",
         "SECRET1",
         "SECRET2",
         "SECRET123",
         "SECRET456",
-      ]) {
-        expect(outcome.stdoutLog).not.toContain(secret);
+      ];
+      const artifacts: Array<[string, string]> = [
+        ["stdout.log", outcome.stdoutLog],
+        ["stderr.log", outcome.stderrLog],
+        ["stream.jsonl", outcome.streamLog],
+      ];
+      for (const [label, text] of artifacts) {
+        for (const secret of secrets) {
+          expect(text, `${label} must not contain ${secret}`).not.toContain(secret);
+        }
+        expect(text, `${label} must not contain stray ]]`).not.toContain("]]");
+        expect(text, `${label} must preserve AFTER_MARKER`).toContain(
+          "AFTER_MARKER=keep-me",
+        );
       }
-      expect(outcome.stdoutLog).not.toContain("]]");
-      expect(outcome.stdoutLog).toContain("AFTER_MARKER=keep-me");
       for (const secret of ["ARG_SECRET1", "ARG_SECRET2", "ARG_SC1", "ARG_SC2"]) {
         expect(outcome.commandRaw).not.toContain(secret);
       }
