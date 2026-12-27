@@ -115,58 +115,74 @@ jobs:
           export XDG_STATE_HOME="$PROBE_HOME/.local/state"
           export XDG_CACHE_HOME="$PROBE_HOME/.cache"
           cd "$PROBE_PROJ"
-          # Plugin load: the structured log must show our bundle loading.
-          # (--standalone: private server; the shared background service
-          # collides on the managed port in isolated HOME — observed #114.)
-          opencode plugin list --standalone --log-level debug --print-logs \
-            > "$RUNNER_TEMP/plugin-list.log" 2>&1 || true
-          grep -q "loading plugin" "$RUNNER_TEMP/plugin-list.log"
-          grep -q "teamwork.js" "$RUNNER_TEMP/plugin-list.log"
-          # Negative assertion (sabotage-proven #114): a bundle that fails
-          # validation still logs "loading plugin" and exits 0, followed by
-          # "failed to load plugin" — the greps above alone cannot tell a
-          # dead plugin from a live one.
-          if grep -q "failed to load plugin" "$RUNNER_TEMP/plugin-list.log"; then
+          # Plugin load + tool/hook registration (#1068): `debug agents` runs
+          # plugin setup() and emits the async "loading plugin" line
+          # deterministically on the pinned v2.6.7 host, whereas `plugin list`
+          # can exit before flushing that line on a fresh HOME/cwd (AGENTS.md
+          # poll note). Require the plugin-load lines here with bounded retry,
+          # alongside the setup-side positive evidence (#201; hook parity #653
+          # P3): `[teamwork] registered 19 tools` and BOTH per-kind hook lines
+          # — permission hook (evaluate) and tool hook (execute.before) — with
+          # the degraded WARN line forbidden. `plugin list` never runs setup()
+          # and plugin log lines reach stderr under --print-logs while stdout
+          # stays clean JSON. The count is pinned exactly (#287: a `[0-9]+`
+          # range accepted 1 or 17): 19 must stay in sync with EXPECTED_TOOLS
+          # in tests/unit/plugin.test.ts, which unit-checks the same count.
+          # Presence (>=1 each), not exact count: a host may run plugin setup
+          # in multiple contexts per process, repeating the lines. Honest
+          # limit: the count is plugin-side `editor.add` non-throws, bounded
+          # by this pin plus the degraded-WARN absence, not a host catalog
+          # read-back. Negative assertion (sabotage-proven #114): a bundle
+          # that fails validation still logs "loading plugin" and exits 0,
+          # followed by "failed to load plugin" — the positive greps alone
+          # cannot tell a dead plugin from a live one.
+          agents_ok=0
+          for attempt in 1 2 3 4 5; do
+            if opencode debug agents --standalone --log-level debug --print-logs \
+              > "$RUNNER_TEMP/agents.json" 2> "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"; then
+              agents_ok=1
+              break
+            fi
+            if [ "$attempt" != "5" ]; then sleep 1; fi
+          done
+          if grep -Fq "failed to load plugin" "$RUNNER_TEMP/agents-smoke.log"; then
             echo "smoke failed: host reported plugin load failure" >&2
             exit 1
           fi
-          if grep -q "\[teamwork\] WARN: tool registration degraded" "$RUNNER_TEMP/plugin-list.log"; then
-            echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
-            exit 1
-          fi
-          # Tool + hook registration: positive evidence required (#201;
-          # hook parity #653 P3). Verified locally on the pinned v2.6.7
-          # host (no-model scaffold, 2026-12-23; the original probes were
-          # v2.6.6, pre-bump): `plugin list` never runs plugin setup()
-          # (no registered lines in its log), but `debug agents` does,
-          # and plugin log lines reach stderr under --print-logs while
-          # stdout stays clean JSON. Require the
-          # `[teamwork] registered 19 tools` line and forbid the degraded
-          # WARN line — a plugin that loads but registers zero tools (the
-          # classic registrar-drift shape) must FAIL here as drift, never
-          # pass green on the loading greps above alone. The count is
-          # pinned exactly (#287: a `[0-9]+` range accepted 1 or 17): 19
-          # must stay in sync with EXPECTED_TOOLS in
-          # tests/unit/plugin.test.ts, which unit-checks the same count.
-          # Hook parity (#288/#653): also require BOTH per-kind hook
-          # success lines — permission hook (evaluate) and tool hook
-          # (execute.before), the registrar shapes the pinned host
-          # registers via (probed above) — so a silently-dead hook name
-          # FAILS here instead of passing green on the tools line alone.
-          # Presence (>=1 each), not exact count: a host may run plugin
-          # setup in multiple contexts per process, repeating the lines.
-          # Honest limit: the count is plugin-side `editor.add`
-          # non-throws, bounded by this pin plus the degraded-WARN
-          # absence, not by a host catalog read-back.
-          opencode debug agents --standalone --log-level debug --print-logs \
-            > "$RUNNER_TEMP/agents.json" 2> "$RUNNER_TEMP/agents-smoke.log"
-          if grep -q "\[teamwork\] WARN: tool registration degraded" "$RUNNER_TEMP/agents-smoke.log"; then
+          if grep -Fq "[teamwork] WARN: tool registration degraded" "$RUNNER_TEMP/agents-smoke.log"; then
             echo "smoke failed: plugin reported degraded tool registration" >&2
             exit 1
           fi
+          grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"
+          if [ "$agents_ok" != "1" ]; then
+            echo "smoke failed: debug agents did not produce the expected plugin log lines in 5 attempts" >&2
+            exit 1
+          fi
+          # Plugin-list diagnostic: keep the log for diagnostics artifacts and
+          # still fail on an explicit load failure, but never gate smoke on its
+          # async "loading plugin" line (the #1068 false-drift race on a fresh
+          # HOME/cwd; --standalone: private server; the shared background
+          # service collides on the managed port in isolated HOME — observed
+          # #114).
+          opencode plugin list --standalone --log-level debug --print-logs \
+            > "$RUNNER_TEMP/plugin-list.log" 2>&1 || true
+          if grep -Fq "failed to load plugin" "$RUNNER_TEMP/plugin-list.log"; then
+            echo "smoke failed: host reported plugin load failure (plugin list)" >&2
+            exit 1
+          fi
+          if grep -Fq "[teamwork] WARN: tool registration degraded" "$RUNNER_TEMP/plugin-list.log"; then
+            echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
+            exit 1
+          fi
           # Agent catalog: all five shipped agents must parse.
           node -e '
           const fs = require("fs");

@@ -3922,6 +3922,149 @@ function isColonTypeAnnotation(masked, colonAt, depth) {
 }
 
 /**
+ * True when the conditional-type question mark at `qAt` starts
+ * `T extends U ? X : Y` rather than a value ternary/optional marker:
+ * an `extends` keyword precedes it at the same bracket nesting before any
+ * statement/value boundary (#1064). Scans backwards with bounded lookback.
+ * @param {string} masked
+ * @param {number} qAt
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function hasConditionalTypeExtendsBefore(masked, qAt, depth) {
+  if (depth > 24) return false;
+  const limit = Math.max(0, qAt - 4096);
+  let i = qAt - 1;
+  let guard = 0;
+  while (i >= limit && guard < 2048) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return false;
+      i = open - 1;
+      continue;
+    }
+    if (
+      ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "=" ||
+      ch === "(" || ch === "[" || ch === ":" || ch === "?"
+    ) {
+      return false;
+    }
+    if (isIdChar(ch)) {
+      let start = i;
+      while (start > 0 && isIdChar(masked[start - 1])) start -= 1;
+      const word = masked.slice(start, i + 1);
+      const before = prevSignificantIndex(masked, start - 1);
+      if (before >= 0 && masked[before] === ".") {
+        i = before - 1;
+        continue;
+      }
+      if (word === "extends") return true;
+      if (VALUE_BOUNDARY_WORDS.has(word)) return false;
+      i = start - 1;
+      continue;
+    }
+    i -= 1;
+  }
+  return false;
+}
+
+/**
+ * True when the `?` at `qAt` is a conditional-type question mark (#1064):
+ * not `??`, `?.`, optional `?:`, or a ternary in value position.
+ * @param {string} masked
+ * @param {number} qAt
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function isConditionalTypeQuestion(masked, qAt, depth) {
+  if (depth > 24) return false;
+  const prev = qAt > 0 ? (masked[qAt - 1] ?? "") : "";
+  const next = masked[qAt + 1] ?? "";
+  if (prev === "?" || next === "?" || next === "." || next === ":" || next === "," || next === ")" || next === "]" || next === "}") {
+    return false;
+  }
+  return hasConditionalTypeExtendsBefore(masked, qAt, depth + 1);
+}
+
+/**
+ * True when the `:` at `colonAt` is the false branch of a conditional type
+ * (`T extends U ? X : Y`), distinguishing it from a value ternary colon or
+ * an optional-property annotation (#1064).
+ * @param {string} masked
+ * @param {number} colonAt
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function isConditionalTypeColon(masked, colonAt, depth) {
+  if (depth > 24) return false;
+  const limit = Math.max(0, colonAt - 4096);
+  let i = colonAt - 1;
+  let guard = 0;
+  while (i >= limit && guard < 2048) {
+    guard += 1;
+    const ch = masked[i] ?? "";
+    if (isWhitespace(ch)) {
+      i -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const open = findMatchingBackward(masked, i, openChar, ch);
+      if (open < 0) return false;
+      i = open - 1;
+      continue;
+    }
+    if (ch === "?") {
+      const prev = i > 0 ? (masked[i - 1] ?? "") : "";
+      const next = masked[i + 1] ?? "";
+      if (next === ":") return false;
+      if (prev === "?" || next === "?" || next === ".") {
+        i -= 1;
+        continue;
+      }
+      return isConditionalTypeQuestion(masked, i, depth + 1);
+    }
+    if (ch === ";" || ch === "{" || ch === "}" || ch === "," || ch === "=" || ch === "(" || ch === "[" || ch === ":") {
+      return false;
+    }
+    i -= 1;
+  }
+  return false;
+}
+
+/**
+ * True when `at` sits inside a template literal type interpolation
+ * (``type T = `${any}` ``) rather than a value template expression (#1064).
+ * Template contents are masked; backtick delimiters remain, and the
+ * separating `${`/`}` are blanked to spaces, so an odd count of preceding
+ * backticks puts `at` inside a template whose opening delimiter is the
+ * nearest preceding backtick. That template is a type when it starts in a
+ * type context.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isInsideTemplateLiteralType(masked, at) {
+  let backtickCount = 0;
+  let lastBacktick = -1;
+  for (let i = 0; i < at; i += 1) {
+    if (masked[i] === "`") {
+      backtickCount += 1;
+      lastBacktick = i;
+    }
+  }
+  if (lastBacktick < 0 || backtickCount % 2 === 0) return false;
+  return isTypeContextAt(masked, lastBacktick, 0);
+}
+
+/**
  * True when the position at `at` sits in a TypeScript type position,
  * used to gate operators (`=`, `,`, `=>`) that appear in both type and
  * value syntax (#4). Scans backwards from `at` with bounded lookback.
@@ -3971,7 +4114,10 @@ function isTypeContextAt(masked, at, depth) {
     if (ch === "[") return isTypeContextAt(masked, i, depth + 1);
     if (ch === "{") return classifyBraceKind(masked, i, depth + 1) !== "other";
     if (ch === "<") return isAngleTypeArgs(masked, i, depth + 1);
-    if (ch === ":") return isColonTypeAnnotation(masked, i, depth + 1);
+    if (ch === ":") {
+      if (isColonTypeAnnotation(masked, i, depth + 1)) return true;
+      return isConditionalTypeColon(masked, i, depth + 1);
+    }
     if (ch === "=") {
       if (i + 1 < masked.length && masked[i + 1] === ">") {
         const before = skipArrowLeft(masked, i);
@@ -4012,7 +4158,8 @@ function isTypeContextAt(masked, at, depth) {
       i = prevSignificantIndex(masked, start - 1);
       continue;
     }
-    if (ch === "?" || ch === "!" || ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" || ch === "^" || ch === "~") {
+    if (ch === "?") return isConditionalTypeQuestion(masked, i, depth + 1);
+    if (ch === "!" || ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" || ch === "^" || ch === "~") {
       return false;
     }
     i -= 1;
@@ -4045,6 +4192,13 @@ function hasExplicitAnyInMasked(masked) {
     while (p >= 0 && isWhitespace(masked[p])) p -= 1;
     const prevCh = p >= 0 ? (masked[p] ?? "") : "";
     if (prevCh === "" || prevCh === ".") continue;
+    if (isInsideTemplateLiteralType(masked, at)) return true;
+    // `any` as a parameter/property NAME after a comma (`(a: T, any: U)`,
+    // `{ a: T, any: U }`) is followed by its annotation/optional marker, not
+    // a type use; conditional-type branch `any :` never follows a comma.
+    const afterAny = skipWhitespace(masked, at + 3);
+    const nextToken = masked[afterAny] ?? "";
+    if (prevCh === "," && (nextToken === ":" || nextToken === "?" || nextToken === "!")) continue;
     let wStart = p + 1;
     while (wStart > 0 && isIdChar(masked[wStart - 1])) wStart -= 1;
     const prevWord = masked.slice(wStart, p + 1);
@@ -4075,50 +4229,13 @@ function hasExplicitAnyInMasked(masked) {
     // array elements (`[any]`), bitwise-or (`flags | any`), ternary
     // branches (`flag ? any : 0`). They are type positions only when the
     // enclosing context is a type context — ask isTypeContextAt, which
-    // already classifies a `:` via isColonTypeAnnotation (object type
-    // literal vs value object), the `[`/`{` openers via brace/angle
-    // classification, and `|`/`&`/`,` as transparent continuations.
+    // classifies a `:` via isColonTypeAnnotation (object type literal vs
+    // value object) or conditional-type false branch (#1064), a `?` via
+    // conditional-type true branch (never a value ternary), the `[`/`{`
+    // openers via brace/angle classification, and `|`/`&`/`,` as
+    // transparent continuations.
     if (prevCh === ":" || prevCh === "|" || prevCh === "&" || prevCh === "[" || prevCh === "?") {
       if (isTypeContextAt(masked, at, 0)) return true;
-      // CR #488: conditional-type branches (`T extends U ? any : never`,
-      // `... ? never : any`) are type positions even though the `?`/`:' in
-      // a VALUE ternary is not. Distinguish by the enclosing statement: a
-      // `type`/`interface` declaration keyword before the nearest `;`/`{`
-      // boundary makes this a type context. In a value ternary there is no
-      // such keyword (`const v = flag ? any : 0` stays clean).
-      if (prevCh === "?" || prevCh === ":") {
-        let b = p - 1;
-        let foundTypeDecl = false;
-        let guard = 0;
-        while (b >= 0 && guard < 4096) {
-          guard += 1;
-          const bc = masked[b] ?? "";
-          if (bc === ";" || bc === "{" || bc === "}") break;
-          if (isIdChar(bc)) {
-            let bs = b;
-            while (bs > 0 && isIdChar(masked[bs - 1])) bs -= 1;
-            const bw = masked.slice(bs, b + 1);
-            if (bw === "type" || bw === "interface") {
-              // CR #488: only a DECLARATION keyword counts — `item.type`
-              // (property access) and `{ type: ... }` keys are values.
-              // A declaration `type`/`interface` is preceded by start,
-              // `;`, `{`, `}`, or `export`/`declare` keywords — never by
-              // `.` (member) and the following token starts a name/`{`.
-              let nb = bs - 1;
-              while (nb >= 0 && isWhitespace(masked[nb])) nb -= 1;
-              const beforeKw = nb >= 0 ? (masked[nb] ?? "") : "";
-              if (beforeKw !== ".") {
-                foundTypeDecl = true;
-                break;
-              }
-            }
-            b = bs - 1;
-            continue;
-          }
-          b -= 1;
-        }
-        if (foundTypeDecl) return true;
-      }
       continue;
     }
     if (prevCh === "=" || prevCh === "," || (prevCh === ">" && p > 0 && masked[p - 1] === "=")) {
@@ -4190,10 +4307,35 @@ export function hasExplicitAnyOrTsIgnore(text) {
 const violations = [];
 
 /**
+ * Normalize a root-relative path to POSIX separators before matching the
+ * hard-coded `src/` gate prefixes (#1067): node:path's relative() returns
+ * backslash-separated paths on Windows, which silently skipped the
+ * src-only empty-catch and explicit-any/no-suppression gates.
+ * @param {string} rel
+ * @param {string} [separator]
+ * @returns {string}
+ */
+export function normalizeRelativePath(rel, separator = sep) {
+  if (separator === "" || separator === "/") return rel;
+  return rel.split(separator).join("/");
+}
+
+/**
+ * True when a root-relative path (platform separators allowed) is under
+ * the gated `src/` tree.
+ * @param {string} rel
+ * @param {string} [separator]
+ * @returns {boolean}
+ */
+export function isSrcRelativePath(rel, separator = sep) {
+  return normalizeRelativePath(rel, separator).startsWith("src/");
+}
+
+/**
  * @param {string} path
  */
 function check(path) {
-  const rel = relative(ROOT, path);
+  const rel = normalizeRelativePath(relative(ROOT, path));
   const text = readFileSync(path, "utf8");
   if (LEGACY_REF.test(text)) violations.push(`${rel}: references legacy_quarantine/ (forbidden in greenfield tree)`);
   const { masked, comments } = scanNonCode(text);
@@ -4553,13 +4695,218 @@ function lineOfOffset(text, offset) {
 }
 
 /**
+ * Normalize an npm `files` entry (or pattern) to a root-relative POSIX
+ * pattern: backslashes to `/`, strip leading `./` and slashes, strip
+ * trailing slashes. Returns "" for an empty entry.
+ * @param {string} entry
+ * @returns {string}
+ */
+function normalizeShippedPattern(entry) {
+  let rel = entry.split("\\").join("/");
+  while (rel.startsWith("./")) rel = rel.slice(2);
+  while (rel.startsWith("/")) rel = rel.slice(1);
+  while (rel.endsWith("/")) rel = rel.slice(0, -1);
+  return rel;
+}
+
+/**
+ * True when a normalized shipped pattern tries to escape the package root.
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function isUnsafeShippedPattern(pattern) {
+  return pattern.split("/").includes("..");
+}
+
+/**
+ * Index of the first glob metacharacter (`*`, `?`, `[`) in a normalized
+ * shipped pattern, or -1 for a literal path.
+ * @param {string} pattern
+ * @returns {number}
+ */
+function findGlobMagicIndex(pattern) {
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*" || ch === "?" || ch === "[") return i;
+  }
+  return -1;
+}
+
+/**
+ * Match one path segment against a glob segment (`*`, `?`, `[...]`).
+ * Linear two-pointer wildcard match with bounded backtracking.
+ * @param {string} pattern
+ * @param {string} text
+ * @returns {boolean}
+ */
+function globSegmentMatches(pattern, text) {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let starText = 0;
+  while (t < text.length) {
+    if (p < pattern.length) {
+      const pc = pattern[p] ?? "";
+      if (pc === "*") {
+        star = p;
+        p += 1;
+        starText = t;
+        continue;
+      }
+      if (pc === "?") {
+        p += 1;
+        t += 1;
+        continue;
+      }
+      if (pc === "[") {
+        let close = p + 1;
+        let negate = false;
+        const first = pattern[close] ?? "";
+        if (first === "!" || first === "^") {
+          negate = true;
+          close += 1;
+        }
+        let classEnd = close;
+        while (classEnd < pattern.length && pattern[classEnd] !== "]") classEnd += 1;
+        if (classEnd < pattern.length) {
+          const ch = text[t] ?? "";
+          let matched = false;
+          let k = close;
+          while (k < classEnd) {
+            const lo = pattern[k] ?? "";
+            if (k + 2 < classEnd && pattern[k + 1] === "-") {
+              const hi = pattern[k + 2] ?? "";
+              if (ch >= lo && ch <= hi) matched = true;
+              k += 3;
+              continue;
+            }
+            if (ch === lo) matched = true;
+            k += 1;
+          }
+          if (matched !== negate) {
+            p = classEnd + 1;
+            t += 1;
+            continue;
+          }
+        }
+      } else if (pc === text[t]) {
+        p += 1;
+        t += 1;
+        continue;
+      }
+    }
+    if (star >= 0) {
+      starText += 1;
+      p = star + 1;
+      t = starText;
+      continue;
+    }
+    return false;
+  }
+  while (p < pattern.length && pattern[p] === "*") p += 1;
+  return p === pattern.length;
+}
+
+/**
+ * Match a root-relative POSIX path against an npm `files` glob pattern.
+ * `**` matches zero or more whole path segments; `*`/`?`/`[...]` match
+ * within one segment.
+ * @param {string} pattern
+ * @param {string} rel
+ * @returns {boolean}
+ */
+function globPathMatches(pattern, rel) {
+  const patternSegments = pattern.split("/").filter((segment) => segment !== "");
+  const pathSegments = rel.split("/").filter((segment) => segment !== "");
+  /** @type {Map<string, boolean>} */
+  const memo = new Map();
+  /**
+   * @param {number} pi
+   * @param {number} si
+   * @returns {boolean}
+   */
+  const visit = (pi, si) => {
+    const key = `${pi}:${si}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    let result = false;
+    if (pi === patternSegments.length) {
+      result = si === pathSegments.length;
+    } else if (patternSegments[pi] === "**") {
+      result = visit(pi + 1, si) || (si < pathSegments.length && visit(pi, si + 1));
+    } else if (si < pathSegments.length) {
+      const segment = patternSegments[pi] ?? "";
+      const text = pathSegments[si] ?? "";
+      result = globSegmentMatches(segment, text) && visit(pi + 1, si + 1);
+    }
+    memo.set(key, result);
+    return result;
+  };
+  return visit(0, 0);
+}
+
+/**
+ * True when an npm `files` pattern matches `rel` itself or an ancestor
+ * directory (npm includes a matched directory's contents recursively).
+ * @param {string} pattern
+ * @param {string} rel
+ * @returns {boolean}
+ */
+function shippedPatternMatches(pattern, rel) {
+  if (pattern === "." || pattern === "") return true;
+  if (globPathMatches(pattern, rel)) return true;
+  let slash = rel.lastIndexOf("/");
+  while (slash > 0) {
+    const dir = rel.slice(0, slash);
+    if (globPathMatches(pattern, dir)) return true;
+    slash = rel.lastIndexOf("/", slash - 1);
+  }
+  return false;
+}
+
+/**
+ * True when a root entry is one of the files npm always packs (README
+ * and LICENSE/LICENCE variants), regardless of `files` (#1009).
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isAlwaysPackedRootFile(name) {
+  const lower = name.toLowerCase();
+  return (
+    lower === "readme" ||
+    lower.startsWith("readme.") ||
+    lower === "license" ||
+    lower.startsWith("license.") ||
+    lower === "licence" ||
+    lower.startsWith("licence.")
+  );
+}
+
+/**
+ * True when a root-relative path is generated `dist/` output excluded from
+ * the shipped LOCAL-PATHS scan (rebuilt from listed `src/` entries).
+ * @param {string} rel
+ * @returns {boolean}
+ */
+function isGeneratedDistPath(rel) {
+  return rel === "dist" || rel.startsWith("dist/");
+}
+
+/**
  * Scan every shipped file named by package.json `files` for machine-local
- * paths (#420). Generated `dist/` output is excluded: it is rebuilt from
- * the listed `src/` entries by scripts/build.mjs (prepack), so its content
- * is source-owned and scanning it would race the rebuild; the listed src
- * entries themselves ARE scanned. Missing entries are skipped (dist may
- * legitimately not exist before a build). Directory entries are walked
- * for source-extension files.
+ * paths (#420). Semantics match npm pack:
+ * - `files` absent/non-array: npm packs the tree (or fails); scan the whole
+ *   package tree fail-closed (#1009).
+ * - `files` entries support globs (`*`, `?`, `[...]`, `**`) and `!`
+ *   negations; matched directories include their contents recursively;
+ *   negations remove matches regardless of order (#1065).
+ * - package.json and root README/LICENSE/LICENCE files are always
+ *   packed and scanned even when omitted from `files` (#932/#1009).
+ * Generated `dist/` output is excluded: it is rebuilt from the listed
+ * `src/` entries by scripts/build.mjs (prepack), so its content is
+ * source-owned and scanning it would race the rebuild. Missing literal
+ * entries are skipped (dist may legitimately not exist before a build);
+ * unreadable shipped files/directories fail closed (#1065).
  * @returns {string[]} violation lines
  */
 function findShippedLocalPathViolations() {
@@ -4572,7 +4919,125 @@ function findShippedLocalPathViolations() {
     found.push(`package.json: cannot read shipped-files list for LOCAL-PATHS leg: ${String(error)}`);
     return found;
   }
-  const files = Array.isArray(pkg?.files) ? pkg.files : [];
+  /** @type {Set<string>} */
+  const included = new Set();
+  /**
+   * Recursively collect shipped files under `dirRel` ("" is package root).
+   * Symlinked directories are not traversed; unreadable directories fail
+   * closed via `found`.
+   * @param {string} dirRel
+   * @param {(rel: string) => void} onFile
+   */
+  const walkDir = (dirRel, onFile) => {
+    const absDir = dirRel === "" ? ROOT : join(ROOT, dirRel);
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch (error) {
+      found.push(
+        `${dirRel === "" ? "." : dirRel}: unreadable shipped directory for LOCAL-PATHS leg (fail-closed): ${String(error)}`,
+      );
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      const rel = dirRel === "" ? entry.name : `${dirRel}/${entry.name}`;
+      if (isGeneratedDistPath(rel)) continue;
+      if (entry.isSymbolicLink()) {
+        let targetIsFile = false;
+        try {
+          targetIsFile = statSync(join(ROOT, rel)).isFile();
+        } catch {
+          targetIsFile = true; // broken symlink: keep it in scope to fail closed on read
+        }
+        if (targetIsFile) onFile(rel);
+        continue;
+      }
+      if (entry.isDirectory()) walkDir(rel, onFile);
+      else if (entry.isFile()) onFile(rel);
+    }
+  };
+  const rawFiles = Array.isArray(pkg?.files) ? pkg.files : null;
+  if (rawFiles === null) {
+    // Absent/non-array `files`: fail closed by scanning the whole tree.
+    walkDir("", (rel) => included.add(rel));
+  } else {
+    /** @type {string[]} */
+    const positives = [];
+    /** @type {string[]} */
+    const negatives = [];
+    for (const entry of rawFiles) {
+      if (typeof entry !== "string" || entry.length === 0) continue;
+      const negated = entry.startsWith("!");
+      const pattern = normalizeShippedPattern(negated ? entry.slice(1) : entry);
+      if (pattern === "" || isUnsafeShippedPattern(pattern)) continue;
+      if (negated) negatives.push(pattern);
+      else positives.push(pattern);
+    }
+    for (const pattern of positives) {
+      if (pattern === ".") {
+        walkDir("", (rel) => included.add(rel));
+        continue;
+      }
+      const magicIndex = findGlobMagicIndex(pattern);
+      if (magicIndex === -1) {
+        let stats;
+        try {
+          stats = statSync(join(ROOT, pattern));
+        } catch (error) {
+          const code =
+            error !== null && typeof error === "object" && "code" in error
+              ? String(error.code)
+              : "";
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            found.push(
+              `${pattern}: cannot stat shipped entry for LOCAL-PATHS leg (fail-closed): ${String(error)}`,
+            );
+          }
+          continue;
+        }
+        if (stats.isDirectory()) {
+          walkDir(pattern, (rel) => included.add(rel));
+        } else if (stats.isFile() && !isGeneratedDistPath(pattern)) {
+          included.add(pattern);
+        }
+        continue;
+      }
+      const slashIndex = pattern.lastIndexOf("/", magicIndex);
+      const prefixDir = slashIndex > 0 ? pattern.slice(0, slashIndex) : "";
+      if (prefixDir !== "") {
+        let prefixStats;
+        try {
+          prefixStats = statSync(join(ROOT, prefixDir));
+        } catch {
+          continue;
+        }
+        if (!prefixStats.isDirectory()) continue;
+      }
+      walkDir(prefixDir, (rel) => {
+        if (shippedPatternMatches(pattern, rel)) included.add(rel);
+      });
+    }
+    for (const pattern of negatives) {
+      for (const rel of [...included]) {
+        if (shippedPatternMatches(pattern, rel)) included.delete(rel);
+      }
+    }
+  }
+  // npm always packs package.json and root README*/LICENSE*/LICENCE* files
+  // even when omitted from `files` or malformed (#932/#1009).
+  included.add("package.json");
+  /** @type {import("node:fs").Dirent[]} */
+  let rootEntries = [];
+  try {
+    rootEntries = readdirSync(ROOT, { withFileTypes: true });
+  } catch (error) {
+    found.push(`.: unreadable package root for LOCAL-PATHS leg (fail-closed): ${String(error)}`);
+  }
+  for (const entry of rootEntries) {
+    if (!isAlwaysPackedRootFile(entry.name)) continue;
+    if (entry.isFile() || entry.isSymbolicLink()) included.add(entry.name);
+  }
   /** @type {Set<string>} */
   const checked = new Set();
   /**
@@ -4585,7 +5050,8 @@ function findShippedLocalPathViolations() {
     let text;
     try {
       text = readFileSync(join(ROOT, rel), "utf8");
-    } catch {
+    } catch (error) {
+      found.push(`${rel}: unreadable shipped file for LOCAL-PATHS leg (fail-closed): ${String(error)}`);
       return;
     }
     for (const offset of findMachineLocalPathOffsets(text)) {
@@ -4594,31 +5060,9 @@ function findShippedLocalPathViolations() {
       );
     }
   };
-  // npm always packs package.json even when omitted from `files` (#932).
-  checkFile("package.json");
-  for (const entry of files) {
-    if (typeof entry !== "string" || entry.startsWith("dist/")) continue;
-    const abs = join(ROOT, entry);
-    if (!existsSync(abs)) continue;
-    let isDir = false;
-    try {
-      isDir = statSync(abs).isDirectory();
-    } catch {
-      continue;
-    }
-    if (!isDir) {
-      checkFile(entry);
-      continue;
-    }
-    /** @param {string} dirRel */
-    const walkShipped = (dirRel) => {
-      for (const child of readdirSync(join(ROOT, dirRel), { withFileTypes: true })) {
-        const childRel = `${dirRel}/${child.name}`;
-        if (child.isDirectory()) walkShipped(childRel);
-        else checkFile(childRel);
-      }
-    };
-    walkShipped(entry);
+  for (const rel of [...included].sort()) {
+    if (isGeneratedDistPath(rel)) continue;
+    checkFile(rel);
   }
   return found;
 }

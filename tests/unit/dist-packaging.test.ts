@@ -510,4 +510,23 @@ describe("shipped dist entries load standalone (#394)", () => {
       "typescript": "7.1.2",
     });
   }, 180_000);
+
+  // #1066: the declared runtime floor and its install-time guard are part
+  // of the published contract (#356): engines.bun states the supported Bun
+  // floor and preinstall stops node-only installs before the bun-shebang
+  // bin dies exit 127. Pin both so deleting or weakening them fails here
+  // (the CI packaging guard pins the same fields).
+  test("#1066 package.json pins engines.bun and the preinstall bun-floor guard", () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      engines?: { bun?: unknown };
+      scripts?: Record<string, unknown>;
+    };
+    expect(pkg.engines?.bun).toBe(">=1.4.4");
+    const preinstall = pkg.scripts?.["preinstall"];
+    expect(typeof preinstall).toBe("string");
+    expect(preinstall).toContain("bun");
+    expect(preinstall).toContain("1.4.4");
+    expect(preinstall).toContain("requires bun >=1.4.4");
+    expect(preinstall).toContain("process.exit(1)");
+  });
 });
