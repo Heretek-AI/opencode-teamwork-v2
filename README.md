@@ -10,9 +10,9 @@ Current release: [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/r
 [PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888)) on top of the
 [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
 greenfield rebuild (PR #111). Main since `v1.2.0` adds the unreleased
-gateway sandbox for live `/teamwork` analysis and the 2026-12-27 audit
+gateway sandbox for live `/teamwork` analysis, the 2026-12-27 audit
 remediation cycle ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
-Epic #939).
+Epic #939), and the 2026-12-27-r2 remediation cycle (Epic #1093, Audit #941).
 
 One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -205,6 +205,7 @@ cycle remediations ([PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2
 Epic #800; [PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888),
 Epic #887) shipped as `v1.2.0`; main after `v1.2.0` carries the 2026-12-27
 cycle remediation ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
-Epic #939) and the gateway sandbox. Keep Sonar's open cognitive-complexity
+Epic #939), the 2026-12-27-r2 cycle remediation (Epic #1093, Audit #941),
+and the gateway sandbox. Keep Sonar's open cognitive-complexity
 follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.
