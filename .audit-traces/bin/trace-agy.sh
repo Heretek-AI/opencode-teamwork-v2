@@ -283,15 +283,22 @@ patterns = [
     # #655 P3: PEM blocks and URL-userinfo passwords first, so the
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
-    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:set-)?cookie)\"(\s*:\s*)\[(?:[^\[\]\"\\]|\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*')+\]", r'"\1"\2["[REDACTED]"]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)(?!\[)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r'(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----', r'[REDACTED]'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@', r'\1:[REDACTED]@'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@', r'\1[REDACTED]@'),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    # #966: JSON/escaped-JSON credential arrays and objects (all credential
+    # keys, including nested shapes) are scrubbed before the scalar
+    # rules can mangle them; arrays keep an array value, objects a
+    # redacted string, so valid JSON stays valid.
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]]))*\])*\])*\]', r'\1"\2\3"\4[\1"[REDACTED]\3"]'),
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\{(?:(?:\\[\s\S]|[^{}])|\{(?:(?:\\[\s\S]|[^{}]))*\})*\}', r'\1"\2\3"\4\1"[REDACTED]\3"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\])*\])*\]''', r'"\1"\2["[REDACTED]"]'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\})*\}''', r'"\1"\2"[REDACTED]"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*[:=]\s*)(?!\[|\{)[^\s\"',}\]]+''', r'"\1"\2[REDACTED]'),
     # #836: multi-value Cookie/Set-Cookie header values are redacted through
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
@@ -302,40 +309,40 @@ patterns = [
     # #912: also fold RFC 7230 obs-fold continuation lines for Cookie/Set-Cookie
     # and Digest Authorization, scrub multi-pair cookie= values, and guard the
     # generic Authorization rule against re-matching [REDACTED] (stray ']').
-    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'''\g<lead>\g<q>\g<prefix>[REDACTED]'''),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*(?:[ \t]*;[ \t]*[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*,(?:[ \t]*\r?\n[ \t]+|[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
-    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'\g<lead>\g<q>\g<prefix>[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*(?:[ \t]*;[ \t]*(?:\r?\n[ \t]+)?(?!(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*)*(?:[ \t]*;(?=[ \t]*(?:(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))))?''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)([ \t]*[:=][ \t]*)([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]+|\r?\n[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*(?:\r?\n[ \t]*)?,[ \t]*(?:\r?\n[ \t]*)?[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+''', r'\1\2[REDACTED]'),
+    (r'''(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+''', r'\1=[REDACTED]'),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
-    # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
-    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
-    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
-    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
-    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    # untouched. Keep this block identical in all three synced pattern lists.
+    (r'''(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
+    (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
+    (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
+    (r'github_pat_[A-Za-z0-9_]{20,}', r'[REDACTED]'),
+    (r'AIza[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
     # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
-    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
-    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
+    (r'ya29\.[A-Za-z0-9._\-]{10,}', r'[REDACTED]'),
+    (r'xox[baprs]-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'glpat-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'npm_[A-Za-z0-9_]{10,}', r'[REDACTED]'),
+    (r'eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*', r'[REDACTED-JWT]'),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
+    (r'''(?i)(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
 def _redact_pem_private_key(text):
     # Single-pass fallback for an unterminated PRIVATE KEY block: find
@@ -578,15 +585,22 @@ _argv_patterns = [
     # #655 P3: PEM blocks and URL-userinfo passwords first, so the
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
-    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:set-)?cookie)\"(\s*:\s*)\[(?:[^\[\]\"\\]|\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*')+\]", r'"\1"\2["[REDACTED]"]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)(?!\[)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r'(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----', r'[REDACTED]'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@', r'\1:[REDACTED]@'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@', r'\1[REDACTED]@'),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    # #966: JSON/escaped-JSON credential arrays and objects (all credential
+    # keys, including nested shapes) are scrubbed before the scalar
+    # rules can mangle them; arrays keep an array value, objects a
+    # redacted string, so valid JSON stays valid.
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]]))*\])*\])*\]', r'\1"\2\3"\4[\1"[REDACTED]\3"]'),
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\{(?:(?:\\[\s\S]|[^{}])|\{(?:(?:\\[\s\S]|[^{}]))*\})*\}', r'\1"\2\3"\4\1"[REDACTED]\3"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\])*\])*\]''', r'"\1"\2["[REDACTED]"]'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\})*\}''', r'"\1"\2"[REDACTED]"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*[:=]\s*)(?!\[|\{)[^\s\"',}\]]+''', r'"\1"\2[REDACTED]'),
     # #836: multi-value Cookie/Set-Cookie header values are redacted through
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
@@ -597,36 +611,40 @@ _argv_patterns = [
     # #912: also fold RFC 7230 obs-fold continuation lines for Cookie/Set-Cookie
     # and Digest Authorization, scrub multi-pair cookie= values, and guard the
     # generic Authorization rule against re-matching [REDACTED] (stray ']').
-    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'''\g<lead>\g<q>\g<prefix>[REDACTED]'''),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*(?:[ \t]*;[ \t]*[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*,(?:[ \t]*\r?\n[ \t]+|[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
-    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
-    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
-    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
-    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
-    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'\g<lead>\g<q>\g<prefix>[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*(?:[ \t]*;[ \t]*(?:\r?\n[ \t]+)?(?!(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*)*(?:[ \t]*;(?=[ \t]*(?:(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))))?''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)([ \t]*[:=][ \t]*)([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]+|\r?\n[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*(?:\r?\n[ \t]*)?,[ \t]*(?:\r?\n[ \t]*)?[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+''', r'\1\2[REDACTED]'),
+    (r'''(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+''', r'\1=[REDACTED]'),
+    # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
+    # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
+    # the end of the key so max_tokens=, token_count=, password_policy= stay
+    # untouched. Keep this block identical in all three synced pattern lists.
+    (r'''(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
+    (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
+    (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
+    (r'github_pat_[A-Za-z0-9_]{20,}', r'[REDACTED]'),
+    (r'AIza[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
     # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
-    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
-    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
+    (r'ya29\.[A-Za-z0-9._\-]{10,}', r'[REDACTED]'),
+    (r'xox[baprs]-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'glpat-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'npm_[A-Za-z0-9_]{10,}', r'[REDACTED]'),
+    (r'eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*', r'[REDACTED-JWT]'),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
+    (r'''(?i)(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
 def _redact_pem_private_key(text):
     match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
@@ -934,15 +952,22 @@ _redact_patterns = [
     # #655 P3: PEM blocks and URL-userinfo passwords first, so the
     # generic key/value rules below can never partially consume them
     # (leaving a PEM body or credential URL behind a mangled prefix).
-    (r"(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED]"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", r"\1:[REDACTED]@"),
-    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@", r"\1[REDACTED]@"),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
-    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:set-)?cookie)\"(\s*:\s*)\[(?:[^\[\]\"\\]|\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*')+\]", r'"\1"\2["[REDACTED]"]'),
-    (r"(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\"(\s*[:=]\s*)(?!\[)[^\s\"',}\]]+", r'"\1"\2[REDACTED]'),
+    (r'(?i)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----', r'[REDACTED]'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@', r'\1:[REDACTED]@'),
+    (r'(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/:@]+@', r'\1[REDACTED]@'),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
+    (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
+    # #966: JSON/escaped-JSON credential arrays and objects (all credential
+    # keys, including nested shapes) are scrubbed before the scalar
+    # rules can mangle them; arrays keep an array value, objects a
+    # redacted string, so valid JSON stays valid.
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]])|\[(?:(?:\\[\s\S]|[^\[\]]))*\])*\])*\]', r'\1"\2\3"\4[\1"[REDACTED]\3"]'),
+    (r'(?i)(\\+)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|auth))(\\+)\"(\s*:\s*)\{(?:(?:\\[\s\S]|[^{}])|\{(?:(?:\\[\s\S]|[^{}]))*\})*\}', r'\1"\2\3"\4\1"[REDACTED]\3"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\[(?:(?:[^\[\]"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\])*\])*\]''', r'"\1"\2["[REDACTED]"]'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*:\s*)\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|\{(?:(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))*\})*\}''', r'"\1"\2"[REDACTED]"'),
+    (r'''(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\"(\s*[:=]\s*)(?!\[|\{)[^\s\"',}\]]+''', r'"\1"\2[REDACTED]'),
     # #836: multi-value Cookie/Set-Cookie header values are redacted through
     # end-of-header-value (not just the first pair); Digest Authorization
     # parameters are scrubbed before the generic Authorization rule can
@@ -953,40 +978,40 @@ _redact_patterns = [
     # #912: also fold RFC 7230 obs-fold continuation lines for Cookie/Set-Cookie
     # and Digest Authorization, scrub multi-pair cookie= values, and guard the
     # generic Authorization rule against re-matching [REDACTED] (stray ']').
-    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'''\g<lead>\g<q>\g<prefix>[REDACTED]'''),
-    (r"(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*(?:[ \t]*;[ \t]*[^\s\"',;}\]](?:[^\s\"',;}\]]|'(?=[^\s\"',;}\]]))*)*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)([ \t]*[:=][ \t]*)digest[ \t]+[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*,(?:[ \t]*\r?\n[ \t]+|[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*", r"\1\2[REDACTED]"),
-    (r"(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+", r"\1\2[REDACTED]"),
-    (r"(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+", r"\1=[REDACTED]"),
+    (r'''(?i)(?P<lead>[:=][ \t]*|[\[{,][ \t]*|^[ \t]*)(?P<q>["'])(?P<prefix>(?:\\[\s\S]|[^"'\\\r\n])*?\b(?:set-)?cookie\b[ \t]*:[ \t]*)(?P<value>(?:\\[\s\S]|(?!(?P=q))[^\\\r\n])*?)(?=(?P=q))''', r'\g<lead>\g<q>\g<prefix>[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)\b([ \t]*:[ \t]*)(?![ \t]*\[REDACTED\])(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))*(?:\r?\n(?![ \t]*(?:[}\]]|[\"'][^\"'\r\n]*[\"'][ \t]*:|(?!(?:set-)?cookie\b)[A-Za-z0-9_-]+[ \t]*:))[ \t]+(?:\\[\s\S]|[^\"'\r\n\\]|[\"'](?![ \t]*(?:[}\]])(?=[ \t]*(?:[,}\]\r\n]|$))|,(?=[ \t]*\"[^\"\r\n]*\"\s*:)))+)*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b((?:set-)?cookie)([ \t]*=[ \t]*)(?![ \t]*\[REDACTED\])(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*(?:[ \t]*;[ \t]*(?:\r?\n[ \t]+)?(?!(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|[^\s"',;}\]={]|'(?=[^\s"',;}\]]))(?:(?:=(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\;]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\})|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\{(?:[^{}"'\\]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')*\})*\}|=|[^\s"',;}\]={]|'(?=[^\s"',;}\]])))*)*(?:[ \t]*;(?=[ \t]*(?:(?:authorization\b|bearer\b|[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|_KEY)\b))))?''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)([ \t]*[:=][ \t]*)([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]+|\r?\n[ \t]*)[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+)(?:[ \t]*(?:\r?\n[ \t]*)?,[ \t]*(?:\r?\n[ \t]*)?[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^,\s]+))*''', r'\1\2[REDACTED]'),
+    (r'''(?i)\b(authorization)(\s*[:=]\s*)(?![ \t]*\[REDACTED\])(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s\"',}\]]+''', r'\1\2[REDACTED]'),
+    (r'''(?i)(x-goog-api-key|api-key)\s*[:=]\s*[^\s\"',}]+''', r'\1=[REDACTED]'),
     # #611: env assignments with arbitrary prefixes (OPENAI_API_KEY=,
     # GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=). Require a credential suffix at
     # the end of the key so max_tokens=, token_count=, password_policy= stay
-    # untouched. Keep this block identical in both pattern lists.
-    (r"(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"", r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
-    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]"),
-    (r"sk-[A-Za-z0-9_\-]{8,}", "[REDACTED]"),
-    (r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED]"),
-    (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]"),
-    (r"AIza[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
+    # untouched. Keep this block identical in all three synced pattern lists.
+    (r'''(?i)\b([A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\",}\]]+(?:\"[^\n]*)?)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
+    (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
+    (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
+    (r'github_pat_[A-Za-z0-9_]{20,}', r'[REDACTED]'),
+    (r'AIza[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
     # #836: unkeyed OAuth/Slack/GitLab/npm token prefixes.
-    (r"ya29\.[A-Za-z0-9._\-]{10,}", "[REDACTED]"),
-    (r"xox[baprs]-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"glpat-[A-Za-z0-9_\-]{10,}", "[REDACTED]"),
-    (r"npm_[A-Za-z0-9_]{10,}", "[REDACTED]"),
-    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*", "[REDACTED-JWT]"),
+    (r'ya29\.[A-Za-z0-9._\-]{10,}', r'[REDACTED]'),
+    (r'xox[baprs]-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'glpat-[A-Za-z0-9_\-]{10,}', r'[REDACTED]'),
+    (r'npm_[A-Za-z0-9_]{10,}', r'[REDACTED]'),
+    (r'eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*', r'[REDACTED-JWT]'),
     # #655 P3: separated-flag (`--password VALUE`, `--api-key VALUE`) and
     # bare (`token VALUE`) credential values, which the `[:=]` rules
     # above miss; the flag form requires the credential name to end the
     # flag token so `--password-policy strict` stays untouched. AKIA:
     # an AKIA-prefixed run of 16+ uppercase/digits is an AWS key ID
     # (short AKIA-like strings stay untouched).
-    (r"(?i)(--[\w-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)", r"\1\2[REDACTED]"),
-    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}", "[REDACTED]"),
+    (r'''(?i)(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials))(\s+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|x-goog-api-key))([ \t]+)(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',}]+)''', r'\1\2[REDACTED]'),
+    (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
 def _redact_pem_private_key(text):
     match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
