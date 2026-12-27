@@ -9,7 +9,9 @@ All notable changes documented here (Keep a Changelog, Semver).
   offline deterministic mock gateway, optional magpie routing-group alias
   proxy; `AGY_LLM_GATEWAY_URL` path expands `/teamwork` with no Google
   account) and `.audit-traces/bin/trace-agy.sh --gateway-model MODEL`
-  allowlist with `command.json` gateway provenance. API-key
+  allowlist with `command.json` gateway provenance, plus interactive TTY
+  sessions (`run.sh --interactive`) that dump their run state/workspace via
+  `dump.sh`. API-key
   `modelProvider: "gemini"` was verified to send `/teamwork` literally
   instead of expanding it. See `contrib/agy-sandbox/README.md` and
   `docs/NOTES.md`.

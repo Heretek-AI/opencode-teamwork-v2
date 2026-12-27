@@ -23,6 +23,7 @@ WORKSPACE=""
 AUDIT_TRACES="${REPO_ROOT}/.audit-traces"
 RUN_DIR=""
 NO_BUILD=0
+INTERACTIVE=0
 AGY_ARGS=()
 
 die() {
@@ -43,8 +44,9 @@ options:
   --workspace DIR         host workspace mounted at /workspace (default: fresh temp dir)
   --audit-traces DIR      host directory mounted at /audit/.audit-traces (default: <repo>/.audit-traces)
   --run-dir DIR           host run directory holding home/ and workspace/ (default: fresh mktemp)
+  --interactive           run the agy TUI in the container (no trace-agy; dump.sh runs on exit)
   --no-build              skip docker compose build
-  -- <agy args...>        arguments passed to agy through trace-agy.sh
+  -- <agy args...>        arguments passed to agy (interactive) or through trace-agy.sh
                           (default in entrypoint: --model <id> --output-format stream-json
                            --print='/teamwork [skip-interview] Create hello.txt containing hello.')
 EOF
@@ -108,6 +110,9 @@ while [ "$#" -gt 0 ]; do
   --run-dir=*)
     RUN_DIR="${1#--run-dir=}"; shift
     ;;
+  --interactive)
+    INTERACTIVE=1; shift
+    ;;
   --no-build)
     NO_BUILD=1; shift
     ;;
@@ -164,6 +169,7 @@ export AGY_SANDBOX_SCENARIO_FILE="$SCENARIO"
 export AGY_SANDBOX_TEAM_ID="$TEAM_ID"
 export AGY_SANDBOX_TIMEOUT="$TIMEOUT"
 export AGY_SANDBOX_MODEL="$MODEL"
+export AGY_SANDBOX_INTERACTIVE="$INTERACTIVE"
 
 SERVICE="sandbox"
 COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
@@ -181,8 +187,27 @@ echo "agy-sandbox: workspace=$WORKSPACE"
 echo "agy-sandbox: run_dir=$RUN_DIR"
 echo "agy-sandbox: audit_traces=$AUDIT_TRACES"
 
-if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
-  "${COMPOSE[@]}" run --rm "$SERVICE" "${AGY_ARGS[@]}"
+set +e
+if [ "$INTERACTIVE" -eq 1 ]; then
+  echo "agy-sandbox: interactive mode; run /teamwork inside the TUI (state lives in run_dir/home)"
+  if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
+    "${COMPOSE[@]}" run --rm --interactive "$SERVICE" "${AGY_ARGS[@]}"
+  else
+    "${COMPOSE[@]}" run --rm --interactive "$SERVICE"
+  fi
 else
-  "${COMPOSE[@]}" run --rm "$SERVICE"
+  if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
+    "${COMPOSE[@]}" run --rm "$SERVICE" "${AGY_ARGS[@]}"
+  else
+    "${COMPOSE[@]}" run --rm "$SERVICE"
+  fi
 fi
+rc=$?
+set -e
+
+if [ "$INTERACTIVE" -eq 1 ]; then
+  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
+    echo "WARN: interactive dump failed; raw data remains under $RUN_DIR" >&2
+  fi
+fi
+exit "$rc"

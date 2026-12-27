@@ -131,6 +131,35 @@ The proxy request log lands at
 bundle. This profile still uses the pinned unmodified agy and the trace
 harness.
 
+## Interactive TTY session and dump
+
+For a user-driven `/teamwork` run, use `--interactive` from your terminal:
+
+```bash
+./run.sh --interactive --backend magpie --no-build \
+  --workspace /tmp/opencode/tw-session/workspace \
+  --run-dir /tmp/opencode/tw-session \
+  --team-id teamwork-live
+```
+
+- Entrypoint starts the chosen backend (mock or magpie alias proxy), then runs
+  `agy --model gemini-4-neon` in the container TUI (any args after `--` are
+  forwarded; `--model` is added only when absent).
+- Type `/teamwork ...` in the TUI. The workspace (`/workspace`) and isolated
+  home (`/sandbox/home`) are bind-mounted on the host under `--run-dir`, so
+  live state/logs can be monitored from outside the container:
+  `<run-dir>` → `home/.gemini/antigravity-cli/log/cli-*.log`, brain
+  transcripts, conversations, and
+  `<workspace>/.agy-sandbox/{proxy,mock}-requests.jsonl`.
+- When agy exits, `run.sh` calls `dump.sh` and writes
+  `<repo>/.audit-traces/<team-id>/<timestamp>-interactive-dump.tar.gz`
+  (+ `.sha256`) containing `home/`, `workspace/` and
+  `interactive-dump.meta.json`. Use `dump.sh --run-dir DIR --skip-workspace`
+  manually if needed.
+- Interactive mode cannot run through `trace-agy.sh` (which captures
+  non-interactive stdio), so it produces a dump archive rather than a
+  MANIFEST trace bundle. Keep dumps local (they contain raw state/workspace).
+
 ## Scenarios
 
 `mock_gateway.py` speaks the Gemini gateway protocol used by agy in

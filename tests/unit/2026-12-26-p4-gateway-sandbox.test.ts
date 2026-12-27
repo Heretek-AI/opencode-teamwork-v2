@@ -344,6 +344,7 @@ describe("gateway sandbox container files and docs", () => {
       "mock_gateway.py",
       "alias_proxy.py",
       "run.sh",
+      "dump.sh",
       "README.md",
       "scenarios/teamwork-smoke.json",
     ];
@@ -362,7 +363,11 @@ describe("gateway sandbox container files and docs", () => {
     expect(compose).toContain("group/agy-teamwork");
     const entrypoint = readFileSync(join(SANDBOX_DIR, "entrypoint.sh"), "utf8");
     expect(entrypoint).toContain("--gateway-model");
+    expect(entrypoint).toContain("AGY_SANDBOX_INTERACTIVE");
     expect(entrypoint).toContain("/audit/.audit-traces/bin/trace-agy.sh");
+    const runner = readFileSync(join(SANDBOX_DIR, "run.sh"), "utf8");
+    expect(runner).toContain("--interactive");
+    expect(runner).toContain("dump.sh");
     const scenario = JSON.parse(
       readFileSync(join(SANDBOX_DIR, "scenarios", "teamwork-smoke.json"), "utf8"),
     ) as { models: string[]; responses: Array<{ parts?: Array<{ functionCall?: { name?: string; args?: { TypeName?: string } } }> }> };

@@ -86,6 +86,24 @@ if ! wait_health "$PORT"; then
   exit 1
 fi
 
+if [ "${AGY_SANDBOX_INTERACTIVE:-0}" = "1" ]; then
+  cd "$WORKSPACE"
+  has_model=0
+  for arg in "$@"; do
+    case "$arg" in
+    --model | --model=*) has_model=1 ;;
+    esac
+  done
+  if [ "$has_model" -eq 0 ]; then
+    set -- --model "$MODEL" "$@"
+  fi
+  set +e
+  agy "$@"
+  rc=$?
+  set -e
+  exit "$rc"
+fi
+
 TRACE_SCRIPT="${AGY_SANDBOX_TRACE_SCRIPT:-/audit/.audit-traces/bin/trace-agy.sh}"
 if [ ! -f "$TRACE_SCRIPT" ]; then
   echo "ERROR: trace harness not found at $TRACE_SCRIPT (mount the audit repo's .audit-traces at /audit/.audit-traces)" >&2
