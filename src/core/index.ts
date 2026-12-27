@@ -4979,17 +4979,17 @@ function appendUnderLock(
   // lock was removed/replaced while we waited (CodeRabbit #111 Major).
   boardLockOwnershipCheckHookForTest?.(lockPath, "before-seq");
   assertBoardLockOwned(lock, lockPath);
-  // #312/#857: registry enforcement under the lock — unregistered/killed/narrator
-  // authors fail closed; corrupt members.json fails closed via loader (repairMembers
-  // #307); system authors pass by name above.
+  // #312/#857/#937: registry enforcement under the lock — unregistered/killed/narrator
+  // (name or role) authors fail closed; corrupt members.json fails closed (#307).
   const narratorAuthor = validated.from === "narrator" || /^narrator-\d+$/.test(validated.from);
   if (narratorAuthor) fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
   const registry = loadMembersUnlocked(dirname(boardPath));
   const authorRecord = registry.members.find((member) => member.name === validated.from);
+  if (authorRecord?.role.trim().toLowerCase() === "narrator") {
+    fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
+  }
   if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
-    if (authorRecord === undefined) {
-      fail("invalid_board_message", `unregistered board author: ${validated.from}`);
-    }
+    if (authorRecord === undefined) fail("invalid_board_message", `unregistered board author: ${validated.from}`);
     if (authorRecord.state === "killed") {
       fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
     }
