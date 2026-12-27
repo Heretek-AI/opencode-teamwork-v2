@@ -33,6 +33,33 @@ REDACTED_HEADERS = {
     "cookie",
     "set-cookie",
 }
+REDACTED_QUERY_PARAMS = {
+    "key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_token",
+    "token",
+    "auth",
+    "secret",
+    "x-goog-api-key",
+    "client_secret",
+}
+
+
+def redact_path_query(path: str) -> str:
+    parsed = urllib.parse.urlsplit(path)
+    if not parsed.query:
+        return path
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    redacted = [
+        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v)
+        for k, v in pairs
+    ]
+    query = urllib.parse.urlencode(redacted, safe="[]")
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment)
+    )
 
 
 class ProxyState:
@@ -83,8 +110,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return out
 
     def append_log(self, entry: dict[str, Any]) -> None:
-        with open(self.state.log_path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with self.state.lock:
+            with open(self.state.log_path, "a", encoding="utf-8") as handle:
+                handle.write(line)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -141,14 +170,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "ts": time.time(),
             "seq": seq,
             "method": method,
-            "path": self.path,
-            "upstream_path": upstream_path,
+            "path": redact_path_query(self.path),
+            "upstream_path": redact_path_query(upstream_path),
             "original_model": original_model,
             "mapped_model": mapped_model,
             "headers": self.redacted_headers(),
             "body": parsed_body,
         }
         conn: http.client.HTTPConnection | None = None
+        headers_sent = False
         try:
             if self.state.scheme == "https":
                 conn = http.client.HTTPSConnection(
@@ -165,14 +195,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             status = response.status
             content_type = response.getheader("Content-Type") or ""
             log_entry["upstream_status"] = status
-            self.append_log(log_entry)
-            self.send_response(status)
-            for key, value in response.getheaders():
-                lower = key.lower()
-                if lower in {"transfer-encoding", "content-length", "connection"}:
-                    continue
-                self.send_header(key, value)
             if content_type.startswith("text/event-stream"):
+                headers_sent = True
+                self.send_response(status)
+                for key, value in response.getheaders():
+                    lower = key.lower()
+                    if lower in {"transfer-encoding", "content-length", "connection"}:
+                        continue
+                    self.send_header(key, value)
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
@@ -184,29 +214,39 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
             else:
                 data = response.read()
+                headers_sent = True
+                self.send_response(status)
+                for key, value in response.getheaders():
+                    lower = key.lower()
+                    if lower in {"transfer-encoding", "content-length", "connection"}:
+                        continue
+                    self.send_header(key, value)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
                 self.wfile.write(data)
-        except Exception as error:  # noqa: BLE001 - request failure must surface as 502
+        except Exception as error:  # noqa: BLE001 - request failure must surface as 502 before headers
             log_entry["error"] = str(error)
-            self.append_log(log_entry)
-            try:
-                self.send_json(
-                    {
-                        "error": {
-                            "code": 502,
-                            "message": f"alias proxy upstream error: {error}",
-                        }
-                    },
-                    502,
-                )
-            except OSError:
-                pass
+            if not headers_sent:
+                try:
+                    self.send_json(
+                        {
+                            "error": {
+                                "code": 502,
+                                "message": f"alias proxy upstream error: {error}",
+                            }
+                        },
+                        502,
+                    )
+                except OSError:
+                    pass
+            else:
+                self.close_connection = True
         finally:
             if conn is not None:
                 conn.close()
+            self.append_log(log_entry)
 
 
 class ProxyServer(ThreadingHTTPServer):
