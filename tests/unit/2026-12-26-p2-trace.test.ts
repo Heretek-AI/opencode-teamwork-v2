@@ -222,6 +222,10 @@ describe("trace-agy 2026-12-26 P2 (832) meta-no-model lock trailing flags", () =
       ["models", "--model=" + LOCKED_MODEL],
       ["plugin", "install", "foo", "--print=hi"],
       ["help", "--prompt", "hi"],
+      ["models", "-i", "hi"],
+      ["--version", "--prompt-interactive", "hi"],
+      ["help", "--prompt-interactive=hi"],
+      ["agent", "-ihi"],
     ];
     for (const agyArgs of rejectedCases) {
       withFixture(PRINT_ARGS_STUB, (fixture) => {

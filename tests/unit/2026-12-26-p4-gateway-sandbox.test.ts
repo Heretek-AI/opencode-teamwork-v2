@@ -296,6 +296,23 @@ describe("trace-agy gateway-model allowance", () => {
     });
   }, 60_000);
 
+  test("rejects gateway-model when AGY_LLM_GATEWAY_URL is explicitly empty", () => {
+    withFixture((fixture) => {
+      const emptyUrl = runHarness(fixture, {
+        harnessOptions: ["--gateway-model", "mock-teamwork"],
+        agyArgs: ["--model", "mock-teamwork", "--print=hi"],
+        env: { AGY_LLM_GATEWAY_URL: "" },
+      });
+      expect(emptyUrl.status).toBe(2);
+      expect(emptyUrl.spawned).toBe(false);
+      expect(emptyUrl.command.model_lock.decision).toBe("reject");
+      expect(emptyUrl.command.model_lock.mode).toBe("locked");
+      expect(emptyUrl.command.model_lock.reason).toContain("AGY_LLM_GATEWAY_URL");
+      expect(emptyUrl.command.gateway.url_set).toBe(false);
+      expect(emptyUrl.stdoutLog).not.toContain("FAKEAGY_ARGS");
+    });
+  }, 30_000);
+
   test("rejects empty or whitespace gateway model before creating a bundle or spawning", () => {
     const cases: Array<{ harnessOptions: string[]; label: string }> = [
       { harnessOptions: ["--gateway-model="], label: "empty" },
