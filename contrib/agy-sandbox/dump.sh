@@ -11,6 +11,7 @@ TEAM_ID="interactive"
 AUDIT_TRACES="${REPO_ROOT}/.audit-traces"
 OUTPUT=""
 SKIP_WORKSPACE=0
+INCLUDE_CACHES=0
 
 die() {
   echo "ERROR: $*" >&2
@@ -27,6 +28,7 @@ options:
   --audit-traces DIR     host audit traces root (default: <repo>/.audit-traces)
   --output FILE          explicit .tar.gz output path
   --skip-workspace       omit workspace/ from the dump (smaller; logs/state still included)
+  --include-caches       include home/.cache, home/.local, and home/.npm in the dump
 EOF
 }
 
@@ -63,6 +65,9 @@ while [ "$#" -gt 0 ]; do
   --skip-workspace)
     SKIP_WORKSPACE=1; shift
     ;;
+  --include-caches)
+    INCLUDE_CACHES=1; shift
+    ;;
   -h | --help)
     usage; exit 0
     ;;
@@ -83,9 +88,25 @@ AUDIT_TRACES="$(cd "$AUDIT_TRACES" && pwd -P)"
 if [ -z "$OUTPUT" ]; then
   OUTPUT="$AUDIT_TRACES/$TEAM_ID/$(date -u +%Y%m%dT%H%M%SZ)-interactive-dump.tar.gz"
 fi
+[ ! -d "$OUTPUT" ] || die "output path is a directory: $OUTPUT"
+[ ! -d "${OUTPUT}.sha256" ] || die "checksum path is a directory: ${OUTPUT}.sha256"
 mkdir -p "$(dirname "$OUTPUT")"
 
 META="$RUN_DIR/interactive-dump.meta.json"
+TMP_OUTPUT="${OUTPUT}.tmp.$$"
+TMP_SHA="${OUTPUT}.sha256.tmp.$$"
+
+cleanup() {
+  rm -f "$META"
+  if [ -n "$TMP_OUTPUT" ]; then
+    rm -f "$TMP_OUTPUT"
+  fi
+  if [ -n "$TMP_SHA" ]; then
+    rm -f "$TMP_SHA"
+  fi
+}
+trap cleanup EXIT INT TERM
+
 python3 - "$META" "$TEAM_ID" "$RUN_DIR" "$OUTPUT" <<'PYEOF'
 import json
 import sys
@@ -108,7 +129,19 @@ with open(meta_path, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PYEOF
 
-TAR_ARGS=(-czf "$OUTPUT" -C "$RUN_DIR" interactive-dump.meta.json)
+: >"$TMP_OUTPUT"
+if [ -e "$OUTPUT" ]; then
+  chmod --reference="$OUTPUT" "$TMP_OUTPUT"
+fi
+TAR_ARGS=(-czf "$TMP_OUTPUT" -C "$RUN_DIR")
+if [ "$INCLUDE_CACHES" -eq 0 ]; then
+  TAR_ARGS+=(
+    --exclude=home/.cache
+    --exclude=home/.local
+    --exclude=home/.npm
+  )
+fi
+TAR_ARGS+=(interactive-dump.meta.json)
 if [ -d "$RUN_DIR/home" ]; then
   TAR_ARGS+=(home)
 fi
@@ -117,7 +150,11 @@ if [ "$SKIP_WORKSPACE" -eq 0 ] && [ -d "$RUN_DIR/workspace" ]; then
 fi
 tar "${TAR_ARGS[@]}"
 rm -f "$META"
-SHA="$(sha256sum "$OUTPUT" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT")" >"${OUTPUT}.sha256"
+SHA="$(sha256sum "$TMP_OUTPUT" | awk '{print $1}')"
+printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT")" >"$TMP_SHA"
+mv -fT "$TMP_OUTPUT" "$OUTPUT"
+TMP_OUTPUT=""
+mv -fT "$TMP_SHA" "${OUTPUT}.sha256"
+TMP_SHA=""
 echo "dump: $OUTPUT"
 echo "sha256: $SHA"

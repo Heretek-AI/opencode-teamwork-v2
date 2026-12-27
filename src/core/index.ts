@@ -441,6 +441,8 @@ interface GitRunResult {
 }
 
 let cachedGitPath: string | null | undefined;
+let cachedGitVersionPath: string | undefined;
+let cachedGitSupportsConfigEnvPairs: boolean | undefined;
 
 function currentUid(): number {
   return typeof process.geteuid === "function" ? process.geteuid() : -1;
@@ -735,6 +737,8 @@ function resolveGitPath(): string | null {
  */
 export function setGitPathForTest(path: string | null): void {
   cachedGitPath = path;
+  cachedGitVersionPath = undefined;
+  cachedGitSupportsConfigEnvPairs = undefined;
 }
 
 /**
@@ -828,6 +832,44 @@ const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "core.fsmonitor=false",
 ];
 
+/**
+ * GIT_CONFIG_COUNT/KEY_n/VALUE_n env config pairs require Git >= 2.31;
+ * older binaries silently ignore them, so filter overrides would not apply.
+ * Probe `git --version` once per resolved git path and fail closed on
+ * unreadable/unparseable versions (#926 follow-up).
+ */
+function gitSupportsConfigEnvPairs(
+  gitPath: string,
+  env: Record<string, string | undefined>,
+): boolean {
+  if (cachedGitVersionPath === gitPath && cachedGitSupportsConfigEnvPairs !== undefined) {
+    return cachedGitSupportsConfigEnvPairs;
+  }
+  let supported = false;
+  try {
+    const result = spawnSync(gitPath, ["--version"], {
+      env,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: 4096,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+      shell: false,
+    });
+    const stdout = typeof result.stdout === "string" ? result.stdout : "";
+    const match = /^git version (\d+)\.(\d+)/.exec(stdout);
+    if (result.error === undefined && result.status === 0 && match !== null) {
+      const major = Number(match[1]);
+      const minor = Number(match[2]);
+      supported = major > 2 || (major === 2 && minor >= 31);
+    }
+  } catch {
+    supported = false;
+  }
+  cachedGitVersionPath = gitPath;
+  cachedGitSupportsConfigEnvPairs = supported;
+  return supported;
+}
+
 function runGit(
   args: readonly string[],
   cwd?: string,
@@ -860,6 +902,10 @@ function runGit(
   // same deadline via runGit's normal timeout path.
   const safety = filterSafetyConfigArgs(args, cwd);
   if (!safety.ok) return safety.result;
+  if (safety.configOverrides.length > 0 && !gitSupportsConfigEnvPairs(gitPath, env)) {
+    return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "ENOTSUP" };
+  }
+  applyGitConfigOverrides(env, safety.configOverrides);
   let timeoutMs = GIT_TIMEOUT_MS;
   if (activeGitDeadlineMs !== null) {
     const remainingMs = activeGitDeadlineMs - Date.now();
@@ -2315,7 +2361,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     // escaping could push the persisted form past MAX_GOAL_BYTES). Keep the
     // read-path bound compatible with both writers; new writes enforce the
     // persisted-JSON byte cap in setRunTitle.
-    if (typeof title !== "string" || hasControlChars(title) || byteLength(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a control-character-free string within the ${MAX_GOAL_BYTES}-byte raw UTF-8 cap in ${runDir}`);
+    if (typeof title !== "string" || title.trim() === "" || hasControlChars(title) || byteLength(title) > MAX_GOAL_BYTES) fail("invalid_json", `run.json title must be a non-empty, control-character-free string within the ${MAX_GOAL_BYTES}-byte raw UTF-8 cap in ${runDir}`);
     out.title = title;
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
@@ -3688,22 +3734,21 @@ function parseBoardContent(content: string, boardPath: string): BoardMessage[] {
     const line = lines[index] ?? "";
     if (isBlankBoardLine(line)) continue;
     const isUnterminatedFinalLine = !terminated && index === lines.length - 1;
+    let raw: unknown;
     try {
-      const record = boardLineRecord(parseBoardLine(line, index, boardPath), index, boardPath);
-      const message = parseBoardMessage(record, index, boardPath, previousSeq);
-      previousSeq = message.seq;
-      messages.push(message);
+      raw = parseBoardLine(line, index, boardPath);
     } catch (error) {
       if (
-        isUnterminatedFinalLine &&
-        messages.length > 0 &&
-        error instanceof RunError &&
-        error.code === "invalid_board_message"
-      ) {
-        continue;
-      }
+        isUnterminatedFinalLine && messages.length > 0 &&
+        error instanceof RunError && error.code === "invalid_board_message"
+      ) continue;
       throw error;
     }
+    // #909: valid-JSON schema/seq failures fail closed like readBoardTail.
+    const record = boardLineRecord(raw, index, boardPath);
+    const message = parseBoardMessage(record, index, boardPath, previousSeq);
+    previousSeq = message.seq;
+    messages.push(message);
   }
   return messages;
 }
@@ -4137,7 +4182,7 @@ function reclaimMalformedLockByPath(lockPath: string): boolean {
     }
     return true;
   }
-  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
   try {
     linkSync(trashPath, lockPath);
   } catch (linkError) {
@@ -4169,7 +4214,7 @@ function reclaimMalformedLockByPath(lockPath: string): boolean {
  */
 function reclaimStaleLockByPath(lockPath: string): boolean {
   const captured = readLockSnapshot(lockPath);
-  if (captured === null) return reclaimMalformedLockByPath(lockPath);
+  if (captured === null) return reclaimReleasedOrMalformedLock(lockPath);
   if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
@@ -4192,7 +4237,7 @@ function reclaimStaleLockByPath(lockPath: string): boolean {
     }
     return true;
   }
-  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
   try {
     linkSync(trashPath, lockPath);
   } catch (linkError) {
@@ -4331,9 +4376,9 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
       if (errorCode(error) !== "EEXIST") {
         fail("io", `cannot acquire board lock ${lockPath}: ${errorMessage(error)}`);
       }
-      // Dead-owner locks are reclaimed immediately (#224) so a crashed
-      // holder cannot burn the whole wait deadline; live owners still
-      // fail closed at the deadline below.
+      // Fail fast on symlink/non-regular lock (#936); reclaim dead-owner
+      // locks immediately (#224); live owners wait to deadline below.
+      if (!isBoardLockPresentRegular(lockPath)) continue;
       if (reclaimStaleLockByPath(lockPath)) continue;
       handleBoardLockContention(lockPath, lockDeadline);
     }
@@ -4385,7 +4430,7 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   try {
     const fdStats = fstatSync(lock.fd);
     fdDev = fdStats.dev;
-    fdIno = fdStats.ino;
+    fdIno = fdStats.ino; if (fdStats.isFile()) markBoardLockReleased(lock.fd, lock.token);
   } catch {
     // Unreadable fd identity: skip unlinking below rather than risk
     // deleting a successor's lock. fdDev/fdIno stay undefined, which the
@@ -4407,7 +4452,7 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
       pathStats.isFile() &&
       pathStats.dev === fdDev &&
       pathStats.ino === fdIno;
-    if (stillOurs && readTextNoFollow(lockPath) === lock.token) {
+    if (stillOurs && isOwnLockOrReleasedToken(readTextNoFollow(lockPath), lock.token)) {
       rmSync(lockPath, { force: true });
     }
   } catch {
@@ -4719,21 +4764,22 @@ function scanBoardContent(content: string, boardPath: string): Omit<BoardAppendS
     const line = nl === -1 ? content.slice(chunkStart) : content.slice(chunkStart, nl);
     const isUnterminatedFinalLine = nl === -1 && !endsWithNewline;
     if (!isBlankBoardLine(line)) {
+      let raw: unknown;
+      let skip = false;
       try {
-        const record = boardLineRecord(parseBoardLine(line, lineIndex, boardPath), lineIndex, boardPath);
-        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
-        lastSeq = message.seq;
+        raw = parseBoardLine(line, lineIndex, boardPath);
       } catch (error) {
-        if (
-          isUnterminatedFinalLine &&
-          lastSeq > 0 &&
-          error instanceof RunError &&
-          error.code === "invalid_board_message"
-        ) {
+        if (isUnterminatedFinalLine && lastSeq > 0 && error instanceof RunError && error.code === "invalid_board_message") {
           reusable = false;
+          skip = true;
         } else {
           throw error;
         }
+      }
+      if (!skip) {
+        const record = boardLineRecord(raw, lineIndex, boardPath);
+        const message = parseBoardMessage(record, lineIndex, boardPath, lastSeq);
+        lastSeq = message.seq;
       }
     }
     if (nl === -1) break;
@@ -4979,17 +5025,17 @@ function appendUnderLock(
   // lock was removed/replaced while we waited (CodeRabbit #111 Major).
   boardLockOwnershipCheckHookForTest?.(lockPath, "before-seq");
   assertBoardLockOwned(lock, lockPath);
-  // #312/#857: registry enforcement under the lock — unregistered/killed/narrator
-  // authors fail closed; corrupt members.json fails closed via loader (repairMembers
-  // #307); system authors pass by name above.
+  // #312/#857/#937: registry enforcement under the lock — unregistered/killed/narrator
+  // (name or role) authors fail closed; corrupt members.json fails closed (#307).
   const narratorAuthor = validated.from === "narrator" || /^narrator-\d+$/.test(validated.from);
   if (narratorAuthor) fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
   const registry = loadMembersUnlocked(dirname(boardPath));
   const authorRecord = registry.members.find((member) => member.name === validated.from);
+  if (authorRecord?.role.trim().toLowerCase() === "narrator") {
+    fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
+  }
   if (!SYSTEM_BOARD_AUTHORS.has(validated.from)) {
-    if (authorRecord === undefined) {
-      fail("invalid_board_message", `unregistered board author: ${validated.from}`);
-    }
+    if (authorRecord === undefined) fail("invalid_board_message", `unregistered board author: ${validated.from}`);
     if (authorRecord.state === "killed") {
       fail("invalid_board_message", `killed member cannot post to the board: ${validated.from}`);
     }
@@ -7459,7 +7505,7 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     // porcelain (skip-worktree/assume-unchanged entries especially).
     if (indexMode === "100644" || indexMode === "100755") {
       const worktreeExecutable = (stats.mode & 0o100) !== 0;
-      if (worktreeExecutable !== (indexMode === "100755")) return true;
+      if (!stats.isFile() || worktreeExecutable !== (indexMode === "100755")) return true;
     }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
   }
@@ -8664,20 +8710,28 @@ function invalidGitConfigSurvey(): GitRunResult {
   return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
 }
 /**
- * Build the `-c` safety prefix for one core git spawn (#528/#708): survey
- * config scopes through runGit (never runs filters), then override each
- * non-system filter key with the trusted system value or a neutral one.
+ * Build the `-c` safety prefix and env-based filter overrides for one core
+ * git spawn (#528/#708/#926): survey config scopes through runGit (never
+ * runs filters), then override each non-system filter key with the trusted
+ * system value or a neutral one via GIT_CONFIG_COUNT/KEY_n/VALUE_n so filter
+ * subsection names containing `=` cannot bypass `-c` parsing.
  */
 function filterSafetyConfigArgs(
   args: readonly string[],
   cwd: string | undefined,
-): { ok: true; args: readonly string[] } | { ok: false; result: GitRunResult } {
-  if (filterSurveyDepth > 0) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+):
+  | { ok: true; args: readonly string[]; configOverrides: readonly (readonly [string, string])[] }
+  | { ok: false; result: GitRunResult } {
+  if (filterSurveyDepth > 0) {
+    return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides: [] };
+  }
   const dirArgs: string[] = [];
   for (let index = 0; index + 1 < args.length && args[index] === "-C"; index += 2) {
     dirArgs.push(args[index] as string, args[index + 1] as string);
   }
-  if (dirArgs.length === 0 && cwd === undefined) return { ok: true, args: GIT_SAFETY_CONFIG_ARGS };
+  if (dirArgs.length === 0 && cwd === undefined) {
+    return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides: [] };
+  }
   let probe: GitRunResult;
   filterSurveyDepth += 1;
   try {
@@ -8722,17 +8776,35 @@ function filterSafetyConfigArgs(
       untrustedKeys.set(filterName, variables);
     }
   }
-  const safetyArgs: string[] = [...GIT_SAFETY_CONFIG_ARGS];
+  const configOverrides: Array<readonly [string, string]> = [];
   for (const [filterName, variables] of untrustedKeys) {
     const trusted = trustedSystem.get(filterName);
     for (const variable of variables) {
       const trustedValue = trusted?.get(variable);
       const replacement =
         trustedValue !== undefined ? trustedValue : variable === "required" ? "false" : "";
-      safetyArgs.push("-c", `filter.${filterName}.${variable}=${replacement}`);
+      configOverrides.push([`filter.${filterName}.${variable}`, replacement]);
     }
   }
-  return { ok: true, args: safetyArgs };
+  return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides };
+}
+
+/**
+ * Apply surveyed filter overrides via GIT_CONFIG_COUNT/KEY_n/VALUE_n (#926)
+ * so keys containing `=` (e.g. `filter.a=b.clean`) are passed verbatim
+ * without `-c <key>=<value>` splitting at the first `=`.
+ */
+function applyGitConfigOverrides(
+  env: Record<string, string | undefined>,
+  configOverrides: readonly (readonly [string, string])[],
+): void {
+  if (configOverrides.length === 0) return;
+  env["GIT_CONFIG_COUNT"] = String(configOverrides.length);
+  for (let index = 0; index < configOverrides.length; index += 1) {
+    const pair = configOverrides[index] as readonly [string, string];
+    env[`GIT_CONFIG_KEY_${String(index)}`] = pair[0];
+    env[`GIT_CONFIG_VALUE_${String(index)}`] = pair[1];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -10644,4 +10716,184 @@ function orphanLockReapable(runDir: string): boolean {
 function readBoundedLockToken(fd: number, isFile: boolean, size: number): string {
   if (!isFile || size > 4096) return "";
   return readFileSync(fd, "utf8").trim();
+}
+
+const RELEASED_LOCK_PREFIX = "released:";
+const RELEASED_LOCK_TOKEN_PATTERN = /^released:([1-9][0-9]*):([0-9a-f]{32})$/;
+
+function isReleasedLockToken(content: string): boolean {
+  if (!content.startsWith(RELEASED_LOCK_PREFIX)) return false;
+  const match = RELEASED_LOCK_TOKEN_PATTERN.exec(content);
+  if (match === null || match[1] === undefined) return false;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) && pid > 0;
+}
+
+function isOwnLockOrReleasedToken(content: string, token: string): boolean {
+  return content === token || content === `${RELEASED_LOCK_PREFIX}${token}`;
+}
+
+function writeAllAtZeroSync(fd: number, encoded: Buffer): void {
+  // Complete pwrite loop from offset 0 (#935) so overwriting a live lock
+  // token with its longer released tombstone never truncates to empty bytes.
+  let written = 0;
+  while (written < encoded.length) {
+    const n = writeSync(fd, encoded, written, encoded.length - written, written);
+    if (n <= 0) throw new Error(`writeSync returned ${n} at offset ${written}`);
+    written += n;
+  }
+}
+
+/**
+ * Best-effort released tombstone write (#935) while `lock.fd` is still open.
+ * Never throws into {@link releaseBoardLock} or masks the caller's outcome.
+ */
+function markBoardLockReleased(fd: number, token: string): void {
+  try {
+    writeAllAtZeroSync(fd, Buffer.from(`${RELEASED_LOCK_PREFIX}${token}`, "utf8"));
+  } catch {
+    // Best-effort tombstone write: releaseBoardLock still closes the fd and
+    // checks the pathname before unlinking without masking the caller outcome.
+    return;
+  }
+}
+
+interface ReleasedLockSnapshot {
+  token: string;
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+}
+
+/**
+ * Snapshot of a lock file already marked `released:<pid>:<32hex>` by its
+ * owner during {@link releaseBoardLock} (#935), or null otherwise. The
+ * `lstat` pre-open check refuses symlinks/non-regular files before open.
+ */
+function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null {
+  let pathStats;
+  try {
+    pathStats = lstatSync(lockPath);
+  } catch {
+    // Missing/unreadable lock: not a proven released tombstone.
+    return null;
+  }
+  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/symlinked lock: not a proven released tombstone.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    const token = readBoundedLockToken(fd, stats.isFile(), stats.size);
+    if (!isReleasedLockToken(token)) return null;
+    return { token, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+  } catch {
+    // Unreadable lock contents: not a proven released tombstone.
+    return null;
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/**
+ * If a moved lock at `trashPath` carries a `released:<pid>:<32hex>` tombstone
+ * (#935), drop it and return true so reclaim never resurrects it via linkSync.
+ */
+function dropReleasedMovedLock(trashPath: string): boolean {
+  if (readReleasedLockSnapshot(trashPath) === null) return false;
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove released board lock ${trashPath}: ${errorMessage(error)}`);
+  }
+  return true;
+}
+
+/**
+ * On mismatch after moving a candidate lock to `trashPath`, drop it if its
+ * owner already wrote a released tombstone (#935); otherwise restore its
+ * pathname or drop our copy if the path is already reoccupied.
+ */
+function restoreOrDropMovedLock(trashPath: string, lockPath: string): void {
+  if (dropReleasedMovedLock(trashPath)) return;
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+}
+
+const RELEASED_LOCK_GRACE_MS = 50;
+
+/**
+ * Reclaim a lock carrying a `released:<pid>:<32hex>` tombstone (#935)
+ * after a brief grace window so normal owner close+unlink finishes without
+ * contending renameSync storms, while avoiding the 1000ms malformed wait.
+ */
+function reclaimReleasedLockByPath(lockPath: string): boolean {
+  const captured = readReleasedLockSnapshot(lockPath);
+  if (captured === null) return false;
+  if (Date.now() - captured.mtimeMs < RELEASED_LOCK_GRACE_MS) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim released board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readReleasedLockSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    moved.token === captured.token &&
+    moved.dev === captured.dev &&
+    moved.ino === captured.ino;
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  restoreOrDropMovedLock(trashPath, lockPath);
+  return false;
+}
+
+function reclaimReleasedOrMalformedLock(lockPath: string): boolean {
+  return reclaimReleasedLockByPath(lockPath) || reclaimMalformedLockByPath(lockPath);
+}
+
+/**
+ * Inspect an existing board lock path without following symlinks (#936).
+ * Returns false on ENOENT (caller should retry openSync), true when the
+ * path is a regular file, and fails closed on symlinks or non-regular files.
+ */
+function isBoardLockPresentRegular(lockPath: string): boolean {
+  let stats;
+  try {
+    stats = lstatSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot inspect board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked board lock: ${lockPath}`);
+  if (!stats.isFile()) fail("invalid_input", `board lock is not a regular file: ${lockPath}`);
+  return true;
 }

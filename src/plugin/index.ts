@@ -1064,16 +1064,23 @@ function unregisterBoundSessionID(sessionID: unknown): void {
 function eventSessionID(event: unknown): string | null {
   const direct = callSessionID(event);
   if (direct !== null) return direct;
+  const nestedSessionID = (record: Record<string, unknown>): string | null => {
+    const id = safeGet(record, "id");
+    if (typeof id === "string" && id.trim() !== "") return id.trim();
+    const sessionID = safeGet(record, "sessionID");
+    if (typeof sessionID === "string" && sessionID.trim() !== "") return sessionID.trim();
+    return null;
+  };
   const sessionObj = safeGet(event, "session");
   if (isRecord(sessionObj)) {
-    const nested = safeGet(sessionObj, "id") ?? safeGet(sessionObj, "sessionID");
-    if (typeof nested === "string" && nested.trim() !== "") return nested.trim();
+    const nested = nestedSessionID(sessionObj);
+    if (nested !== null) return nested;
   }
   const info = safeGet(event, "info");
   const infoSession = isRecord(info) ? safeGet(info, "session") : undefined;
   if (isRecord(infoSession)) {
-    const nested = safeGet(infoSession, "id") ?? safeGet(infoSession, "sessionID");
-    if (typeof nested === "string" && nested.trim() !== "") return nested.trim();
+    const nested = nestedSessionID(infoSession);
+    if (nested !== null) return nested;
   }
   return null;
 }
@@ -3445,7 +3452,10 @@ function validateJsonSchema(
   // #425/#841: unsupported assertion keywords are rejected for every node by
   // the root validateJsonSchemaShape walk above (exercised or not), so the
   // runtime evaluator does not duplicate the check here.
-  const expectedType = schema["type"];
+  // #914: read only own schema properties so Object.prototype pollution cannot
+  // alter string-form (JSON.parse) finish-gate validation.
+  const own = (key: string): unknown => (Object.hasOwn(schema, key) ? schema[key] : undefined);
+  const expectedType = own("type");
   if (typeof expectedType === "string" || Array.isArray(expectedType)) {
     const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
       (entry): entry is string => typeof entry === "string",
@@ -3457,14 +3467,14 @@ function validateJsonSchema(
   if (Object.hasOwn(schema, "const") && !jsonValueEqual(value, schema["const"])) {
     failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
   }
-  const enumValues = schema["enum"];
+  const enumValues = own("enum");
   if (Array.isArray(enumValues) && !enumValues.some((entry) => jsonValueEqual(entry, value))) {
     failAt("value is not in enum");
   }
   // #601: pattern syntax is validated whenever the keyword is present,
   // regardless of the value type; an invalid regex is a malformed schema
   // and fails the gate loudly instead of being silently ignored.
-  const rawPattern = schema["pattern"];
+  const rawPattern = own("pattern");
   let patternRegex: RegExp | undefined;
   let patternText: string | undefined;
   if (rawPattern !== undefined) {
@@ -3480,10 +3490,10 @@ function validateJsonSchema(
     }
   }
   if (typeof value === "number") {
-    const minimum = schema["minimum"];
-    const maximum = schema["maximum"];
-    const exclusiveMinimum = schema["exclusiveMinimum"];
-    const exclusiveMaximum = schema["exclusiveMaximum"];
+    const minimum = own("minimum");
+    const maximum = own("maximum");
+    const exclusiveMinimum = own("exclusiveMinimum");
+    const exclusiveMaximum = own("exclusiveMaximum");
     // Draft-07 boolean form: exclusiveMinimum:true tightens minimum.
     if (typeof minimum === "number") {
       if (exclusiveMinimum === true ? value <= minimum : value < minimum) {
@@ -3506,7 +3516,7 @@ function validateJsonSchema(
     } else if (exclusiveMaximum !== undefined && typeof exclusiveMaximum !== "boolean") {
       failAt("exclusiveMaximum must be a number");
     }
-    const multipleOf = schema["multipleOf"];
+    const multipleOf = own("multipleOf");
     if (multipleOf !== undefined) {
       if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || !(multipleOf > 0)) {
         failAt("multipleOf must be a positive number");
@@ -3516,8 +3526,8 @@ function validateJsonSchema(
     }
   }
   if (typeof value === "string") {
-    const minLength = schema["minLength"];
-    const maxLength = schema["maxLength"];
+    const minLength = own("minLength");
+    const maxLength = own("maxLength");
     if (
       (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0) ||
       (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0)
@@ -3536,20 +3546,21 @@ function validateJsonSchema(
     }
   }
   if (Array.isArray(value)) {
-    const minItems = schema["minItems"];
+    const minItems = own("minItems");
     if (typeof minItems === "number" && value.length < minItems) failAt(`fewer than minItems ${minItems}`);
-    const maxItems = schema["maxItems"];
+    const maxItems = own("maxItems");
     if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
     // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
     // leading positions; a record-form items then applies beyond the prefix.
-    const rawPrefixItems = schema["prefixItems"];
+    const rawPrefixItems = own("prefixItems");
     if (rawPrefixItems !== undefined && !Array.isArray(rawPrefixItems)) {
       failAt("prefixItems must be an array of schemas");
     }
+    const rawItems = own("items");
     const prefixSchemas = Array.isArray(rawPrefixItems)
       ? rawPrefixItems
-      : Array.isArray(schema["items"])
-        ? schema["items"]
+      : Array.isArray(rawItems)
+        ? rawItems
         : undefined;
     const prefixLength = prefixSchemas?.length ?? 0;
     if (prefixSchemas !== undefined) {
@@ -3560,7 +3571,7 @@ function validateJsonSchema(
         }
       });
     }
-    const itemsSchema = schema["items"];
+    const itemsSchema = rawItems;
     if (!Array.isArray(itemsSchema) && itemsSchema !== undefined) {
       if (itemsSchema !== true && itemsSchema !== false && !isRecord(itemsSchema)) {
         failAt("items must be a schema or array of schemas");
@@ -3572,7 +3583,7 @@ function validateJsonSchema(
         });
       }
     }
-    const additionalItems = schema["additionalItems"];
+    const additionalItems = own("additionalItems");
     if (prefixSchemas !== undefined && additionalItems !== undefined) {
       if (additionalItems !== true && additionalItems !== false && !isRecord(additionalItems)) {
         failAt("additionalItems must be a boolean or schema");
@@ -3585,7 +3596,7 @@ function validateJsonSchema(
         });
       }
     }
-    const containsSchema = schema["contains"];
+    const containsSchema = own("contains");
     if (containsSchema !== undefined) {
       if (containsSchema !== true && containsSchema !== false && !isRecord(containsSchema)) {
         failAt('invalid "contains" schema');
@@ -3593,15 +3604,16 @@ function validateJsonSchema(
         const matches = value.filter(
           (entry) => validateSubschema(entry, containsSchema, path, '"contains"').length === 0,
         ).length;
-        const minContains = typeof schema["minContains"] === "number" ? schema["minContains"] : 1;
+        const rawMinContains = own("minContains");
+        const minContains = typeof rawMinContains === "number" ? rawMinContains : 1;
         if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
-        const maxContains = schema["maxContains"];
+        const maxContains = own("maxContains");
         if (typeof maxContains === "number" && matches > maxContains) {
           failAt(`more than maxContains ${maxContains} items match "contains"`);
         }
       }
     }
-    const uniqueItems = schema["uniqueItems"];
+    const uniqueItems = own("uniqueItems");
     if (uniqueItems !== undefined) {
       if (typeof uniqueItems !== "boolean") {
         failAt("uniqueItems must be a boolean");
@@ -3622,7 +3634,7 @@ function validateJsonSchema(
     }
   }
   if (isRecord(value)) {
-    const required = schema["required"];
+    const required = own("required");
     if (Array.isArray(required)) {
       for (const key of required) {
         if (typeof key === "string" && !Object.hasOwn(value, key)) {
@@ -3630,7 +3642,7 @@ function validateJsonSchema(
         }
       }
     }
-    const rawProperties = schema["properties"];
+    const rawProperties = own("properties");
     let properties: Record<string, unknown> | undefined;
     if (rawProperties !== undefined) {
       if (!isRecord(rawProperties)) failAt("properties must be an object of schemas");
@@ -3645,7 +3657,7 @@ function validateJsonSchema(
     }
     // #425: property-count bounds.
     const propertyCount = Object.keys(value).length;
-    const minProperties = schema["minProperties"];
+    const minProperties = own("minProperties");
     if (minProperties !== undefined) {
       if (typeof minProperties !== "number" || !Number.isInteger(minProperties) || minProperties < 0) {
         failAt("minProperties must be a non-negative integer");
@@ -3653,7 +3665,7 @@ function validateJsonSchema(
         failAt(`fewer than minProperties ${minProperties}`);
       }
     }
-    const maxProperties = schema["maxProperties"];
+    const maxProperties = own("maxProperties");
     if (maxProperties !== undefined) {
       if (typeof maxProperties !== "number" || !Number.isInteger(maxProperties) || maxProperties < 0) {
         failAt("maxProperties must be a non-negative integer");
@@ -3661,7 +3673,7 @@ function validateJsonSchema(
         failAt(`more than maxProperties ${maxProperties}`);
       }
     }
-    const propertyNames = schema["propertyNames"];
+    const propertyNames = own("propertyNames");
     if (propertyNames !== undefined) {
       if (propertyNames !== true && propertyNames !== false && !isRecord(propertyNames)) {
         failAt("propertyNames must be a schema");
@@ -3675,7 +3687,7 @@ function validateJsonSchema(
     }
     // #425: patternProperties — entries whose key matches a pattern are
     // validated by that subschema, and are not "additional" properties.
-    const rawPatternProperties = schema["patternProperties"];
+    const rawPatternProperties = own("patternProperties");
     let patternProperties: Record<string, unknown> | undefined;
     if (rawPatternProperties !== undefined) {
       if (!isRecord(rawPatternProperties)) failAt("patternProperties must be an object of schemas");
@@ -3706,7 +3718,7 @@ function validateJsonSchema(
     const isAdditionalKey = (key: string): boolean =>
       (properties === undefined || !Object.hasOwn(properties, key)) &&
       !patternMatchers.some(({ regex }) => regex !== null && regex.test(key));
-    const additional = schema["additionalProperties"];
+    const additional = own("additionalProperties");
     if (additional !== undefined && additional !== true && additional !== false && !isRecord(additional)) {
       failAt("additionalProperties must be a boolean or schema");
     } else if (additional === false) {
@@ -3723,20 +3735,20 @@ function validateJsonSchema(
       }
     }
   }
-  const allOf = schema["allOf"];
+  const allOf = own("allOf");
   if (Array.isArray(allOf)) {
     for (const subSchema of allOf) {
       errors.push(...validateSubschema(value, subSchema, path, "allOf"));
     }
   }
-  const anyOf = schema["anyOf"];
+  const anyOf = own("anyOf");
   if (Array.isArray(anyOf) && anyOf.length > 0) {
     const anyValid = anyOf.some(
       (subSchema) => validateSubschema(value, subSchema, path, "anyOf").length === 0,
     );
     if (!anyValid) failAt("matches no anyOf schema");
   }
-  const oneOf = schema["oneOf"];
+  const oneOf = own("oneOf");
   if (Array.isArray(oneOf) && oneOf.length > 0) {
     const validCount = oneOf.filter(
       (subSchema) => validateSubschema(value, subSchema, path, "oneOf").length === 0,
@@ -3744,7 +3756,7 @@ function validateJsonSchema(
     if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
   }
   // #425: `not` — the value must NOT validate against the subschema.
-  const notSchema = schema["not"];
+  const notSchema = own("not");
   if (notSchema !== undefined) {
     if (notSchema !== true && notSchema !== false && !isRecord(notSchema)) {
       failAt('invalid "not" schema');
@@ -3753,13 +3765,13 @@ function validateJsonSchema(
     }
   }
   // #425: if/then/else — then applies when `if` matches, else when it does not.
-  const ifSchema = schema["if"];
+  const ifSchema = own("if");
   if (ifSchema !== undefined) {
     if (ifSchema !== true && ifSchema !== false && !isRecord(ifSchema)) {
       failAt('invalid "if" schema');
     } else {
       const matches = validateSubschema(value, ifSchema, path, '"if"').length === 0;
-      const branch = matches ? schema["then"] : schema["else"];
+      const branch = matches ? own("then") : own("else");
       if (branch !== undefined) {
         errors.push(...validateSubschema(value, branch, path, matches ? '"then"' : '"else"'));
       }
@@ -6452,15 +6464,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
         assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
-        // #588: absent channel defaults to the author member's first/home
-        // channel (member.channels[0]); coordinator/system or members with
-        // no channels land in "main". Explicit channel wins unchanged.
+        // #588: absent channel defaults to author channels[0]; explicit wins.
         const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
-        // Tier 3C first-touch binding (§Q3 fallback): registered authors
-        // bind/verify against this execute session BEFORE the append —
-        // a different live session or a killed member is a hard ERROR
-        // here and nothing is appended. Unregistered authors (incl. the
-        // reserved coordinator name) keep legacy behavior.
+        // #937: refuse role="narrator" before first-touch binding or append.
+        if (authorEntry.member?.role.trim().toLowerCase() === "narrator") {
+          throw new InputError("board_post denied: narrator is files-only and must never post to the board");
+        }
+        // Tier 3C first-touch binding (§Q3): bind/verify before append; different session or killed errors.
         applyFirstTouchBinding(runDir, from, callCtx, "error");
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
@@ -6635,9 +6645,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // object-shaped agents ({name:"narrator"}), fan-out shards
         // (narrator-1), and slashed/lookalike forms (team/narrator) all
         // count, via the deny-direction candidate/token extraction the
-        // hooks use. The earlier string-only check let object and slashed
-        // narrator identities park and first-touch-bind. Waiting AS a
-        // narrator member is denied for any caller on the same terms.
+        // hooks use. Waiting AS a narrator member is denied on the same terms.
         const targetKey = member.trim().replace(/^@+/, "").toLowerCase();
         if (
           eventIsNarrator(callCtx) ||
@@ -6647,6 +6655,10 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
         }
         const runDir = runDirFor(ctx, runId);
+        // #937: refuse role="narrator" members before first-touch binding or parking.
+        if (registryMemberEntry(runDir, member).member?.role.trim().toLowerCase() === "narrator") {
+          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+        }
         // #381: reserved pseudo-members are refused as members forever
         // (core RESERVED_MEMBER_NAMES), so no session may wait AS them:
         // "all" is never waitable (it is the broadcast doorbell, not a
@@ -7444,14 +7456,26 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // that are absent from the standing-role deny sets.
         // A bound standing-role verifier (or coordinator record) is not vetoed.
         const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
-        if (
-          boundCaller !== null &&
-          boundCaller.name !== "coordinator" &&
-          !boundMemberOwnsStandingRole(boundCaller, "verifier")
-        ) {
-          throw new InputError(
-            `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
-          );
+        if (boundCaller !== null) {
+          if (boundCaller.state === "killed") {
+            throw new InputError(
+              `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
+            );
+          }
+          const targetBound = targetRunBoundMember(runDir, callCtx);
+          if (targetBound === null) {
+            throw new InputError(
+              `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and may not call swarm_status; the binding is the authority, only the coordinator or a target-run bound verifier may call swarm_status`,
+            );
+          }
+          if (
+            targetBound.name !== "coordinator" &&
+            !boundMemberOwnsStandingRole(targetBound, "verifier")
+          ) {
+            throw new InputError(
+              `swarm_status denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
+            );
+          }
         }
         const members = listMembers(runDir);
         // #334 parity header inputs: persisted title + board head/authors.
@@ -8405,6 +8429,29 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
         const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
+        const nonMonitorHeadSeq = (
+          board: readonly BoardMessage[],
+          members: readonly MemberRecord[],
+        ): number => {
+          const memberByNormName = new Map<string, MemberRecord>();
+          for (const member of members) {
+            memberByNormName.set(member.name.trim().replace(/^@+/, "").toLowerCase(), member);
+          }
+          const isMonitorIdentity = (name: string): boolean =>
+            name === "monitor" || /^monitor-\d+$/.test(name);
+          const isMonitorRecord = (member: Pick<MemberRecord, "name" | "role">): boolean =>
+            member.role.trim().toLowerCase() === "monitor" ||
+            isMonitorIdentity(member.name.trim().toLowerCase());
+          let maxSeq = 0;
+          for (const message of board) {
+            const author = message.from.trim().replace(/^@+/, "").toLowerCase();
+            if (isMonitorIdentity(author)) continue;
+            const member = memberByNormName.get(author);
+            if (member !== undefined && isMonitorRecord(member)) continue;
+            if (message.seq > maxSeq) maxSeq = message.seq;
+          }
+          return maxSeq;
+        };
         const callDeadline = Date.now() + timeoutMs;
         let lastReport: StallReport | null = null;
         for (;;) {
@@ -8436,7 +8483,9 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
-          if (doneSeq !== null && headSeq === doneSeq) {
+          // #916: match detectStall's non-monitor head (#868) so monitor posts
+          // never keep dormant(done) from firing after coordinator [done].
+          if (doneSeq !== null && nonMonitorHeadSeq(board, members) === doneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
@@ -8484,7 +8533,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             return jsonResult({ outcome: "dormant", reason: "no-live-members" });
           }
           const freshDoneSeq = monitorDoneSeq(freshBoard);
-          if (freshDoneSeq !== null && freshHeadSeq === freshDoneSeq) {
+          if (freshDoneSeq !== null && nonMonitorHeadSeq(freshBoard, freshMembers) === freshDoneSeq) {
             state.quietStreak = 0;
             state.quietSignature = null;
             return jsonResult({ outcome: "dormant", reason: "done" });
@@ -8505,7 +8554,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               externalMemberMove = true;
               break;
             }
-            if (fresh.state === previous.state) continue;
+            if (fresh.state === previous.state && fresh.updatedAt === previous.updatedAt) continue;
             if (
               fresh.state === "error" &&
               freshBoard.some(
@@ -11165,7 +11214,10 @@ function verifierFindExecMutation(args: string[], depth: number, splitArgv = fal
   return null;
 }
 
-function verifierShellScriptFromArgs(args: string[], splitArgv = false): string | null {
+function verifierShellScriptInfoFromArgs(
+  args: string[],
+  splitArgv = false,
+): { script: string; positionalArgs: string[] } | null {
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
@@ -11201,12 +11253,17 @@ function verifierShellScriptFromArgs(args: string[], splitArgv = false): string 
         let scriptIndex = index + 1;
         if (args[scriptIndex] === "--") scriptIndex += 1;
         if (scriptIndex >= args.length) return null;
-        if (!splitArgv) return args[scriptIndex] ?? null;
+        if (!splitArgv) {
+          return {
+            script: args[scriptIndex] ?? "",
+            positionalArgs: args.slice(scriptIndex + 1),
+          };
+        }
         // #828: split-array resources lose argv quoting; conservatively inspect
         // every trailing word after an unquoted -c as part of the script instead
         // of only the first token. Single-string resources preserve quoting, so
         // positional arguments stay separate data and only the script is parsed.
-        return args.slice(scriptIndex).join(" ");
+        return { script: args.slice(scriptIndex).join(" "), positionalArgs: [] };
       }
       index += takesNextArg ? 2 : 1;
       continue;
@@ -11297,6 +11354,141 @@ function verifierStripCommandPrefix(words: string[]): number {
   return index;
 }
 
+function verifierResolvedCommandWords(words: string[], limit = 8): string[] {
+  let current = words;
+  for (let depth = 0; depth < limit; depth += 1) {
+    const index = verifierStripCommandPrefix(current);
+    if (index >= current.length) return [];
+    const command = verifierShellBasename(current[index] ?? "");
+    const args = current.slice(index + 1);
+    let resolved: VerifierShellResolution | null = null;
+    if (command === "env") resolved = verifierResolveEnvWrapper(args);
+    else if (command === "command") resolved = verifierResolveCommandWrapper(args);
+    else if (command === "exec") resolved = verifierResolveExecWrapper(args);
+    else if (command === "nohup") resolved = verifierResolveNoHupWrapper(args);
+    else if (command === "time") resolved = verifierResolveTimeWrapper(args);
+    else if (command === "sudo" || command === "doas") resolved = verifierResolveSudoWrapper(args);
+    else if (command === "nice") resolved = verifierResolveNiceWrapper(args);
+    else if (command === "ionice") resolved = verifierResolveIoniceWrapper(args);
+    else if (command === "timeout") resolved = verifierResolveTimeoutWrapper(args);
+    else if (command === "stdbuf") resolved = verifierResolveStdbufWrapper(args);
+    else if (command === "setsid") resolved = verifierResolveSetsidWrapper(args);
+    else if (command === "busybox") resolved = verifierResolveBusyboxWrapper(args);
+    else if (command === "xargs") resolved = verifierResolveXargsWrapper(args);
+    else if (command === "npx") resolved = verifierResolveNpxLike(args, "npm");
+    else if (command === "bunx") resolved = verifierResolveNpxLike(args, "bun");
+    else if (command === "bun") resolved = verifierResolveBunWrapper(args);
+    else if (command === "npm") resolved = verifierResolveNpmWrapper(args);
+    else if (command === "pnpm") resolved = verifierResolvePnpmWrapper(args);
+    else if (command === "yarn") resolved = verifierResolveYarnWrapper(args);
+    else if (command === "watch") resolved = verifierResolveWatchWrapper(args);
+    if (resolved === null) return current.slice(index);
+    if (resolved.kind === "none") return [];
+    if (resolved.kind === "script") return ["sh", "-c", resolved.script];
+    current = resolved.words;
+  }
+  return [];
+}
+
+function verifierExpandShellPositionals(script: string, positionalArgs: readonly string[]): string {
+  if (positionalArgs.length === 0) return script;
+  let out = "";
+  let index = 0;
+  let inSingle = false;
+  let inDouble = false;
+  const escapeForDouble = (value: string): string =>
+    value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
+  while (index < script.length) {
+    const ch = script.charAt(index);
+    if (ch === "\\" && !inSingle) {
+      out += ch;
+      index += 1;
+      if (index < script.length) {
+        out += script.charAt(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === "$" && !inSingle) {
+      const next = script.charAt(index + 1);
+      let consumed = 0;
+      let replacement: string | null = null;
+      if (next >= "0" && next <= "9") {
+        consumed = 2;
+        const value = positionalArgs[Number(next)];
+        if (value !== undefined) replacement = value;
+      } else if (next === "@" || next === "*") {
+        consumed = 2;
+        replacement = positionalArgs.slice(1).join(" ");
+      } else if (next === "{") {
+        const close = script.indexOf("}", index + 2);
+        if (close > index + 2) {
+          const inner = script.slice(index + 2, close);
+          if (/^[0-9]+$/.test(inner)) {
+            const value = positionalArgs[Number(inner)];
+            if (value !== undefined) {
+              consumed = close + 1 - index;
+              replacement = value;
+            }
+          } else if (inner === "@" || inner === "*") {
+            consumed = close + 1 - index;
+            replacement = positionalArgs.slice(1).join(" ");
+          }
+        }
+      }
+      if (replacement !== null && consumed > 0) {
+        out += inDouble ? escapeForDouble(replacement) : replacement;
+        index += consumed;
+        continue;
+      }
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+function verifierWordHasPositionalParameter(word: string): boolean {
+  return /\$(?:[0-9@*]|\{[0-9@*])/.test(word);
+}
+
+function verifierScriptHasExecutableEval(script: string): boolean {
+  for (const segment of verifierParseShell(script)) {
+    const words = verifierResolvedCommandWords(segment.words);
+    const command = words[0];
+    if (command !== undefined && verifierShellBasename(command) === "eval") return true;
+  }
+  return false;
+}
+
+function verifierScriptHasUnresolvedExecutablePositional(script: string): boolean {
+  for (const segment of verifierParseShell(script)) {
+    const words = verifierResolvedCommandWords(segment.words);
+    const command = words[0];
+    if (command === undefined) continue;
+    if (verifierWordHasPositionalParameter(command)) return true;
+    if (
+      verifierShellBasename(command) === "eval" &&
+      words.slice(1).some((word) => verifierWordHasPositionalParameter(word))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function verifierInspectCommand(
   words: string[],
   depth: number,
@@ -11374,9 +11566,35 @@ function verifierInspectCommand(
     return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts, splitArgv);
   }
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
-    const script = verifierShellScriptFromArgs(args, splitArgv);
-    if (script !== null) {
-      return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv);
+    const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
+    if (scriptInfo !== null) {
+      const expandedScript = verifierExpandShellPositionals(
+        scriptInfo.script,
+        scriptInfo.positionalArgs,
+      );
+      const scriptLabel = verifierContinueInspection(
+        { kind: "script", script: expandedScript },
+        depth,
+        [],
+        splitArgv,
+      );
+      if (scriptLabel !== null) return scriptLabel;
+      if (verifierScriptHasUnresolvedExecutablePositional(expandedScript)) {
+        return "unresolved executable script argument";
+      }
+      // #913: when a quoted -c script invokes eval, positional arguments
+      // ($0, $1, ...) may be executed as shell code even in single-string mode.
+      if (
+        scriptInfo.positionalArgs.length > 0 &&
+        verifierScriptHasExecutableEval(expandedScript)
+      ) {
+        for (const posArg of scriptInfo.positionalArgs) {
+          if (posArg.trim() === "") continue;
+          const posLabel = verifierContinueInspection({ kind: "script", script: posArg }, depth, [], false);
+          if (posLabel !== null) return posLabel;
+        }
+      }
+      return null;
     }
     if (!verifierShellReadsScriptFromStdin(args)) return null;
     for (const stdinScript of stdinScripts) {
@@ -11462,13 +11680,15 @@ function verifierShellMutation(event: unknown): string | null {
   let splitArgv = false;
   try {
     if (Array.isArray(resources)) {
-      splitArgv = true;
       for (const r of resources) {
         // #820: a non-string element means the shell command cannot be
         // fully inspected (matching the scalar non-string fail-closed path).
         if (typeof r !== "string") return "unreadable shell resources";
         parts.push(r);
       }
+      // #913: a 1-element array retains intact shell quoting just like a
+      // single string; only multi-element argv arrays lose quoting.
+      splitArgv = parts.length > 1;
     } else if (typeof resources === "string") {
       parts.push(resources);
     } else if (resources !== undefined) {
@@ -12514,6 +12734,9 @@ const plugin = {
           const transformResult = (transform as (fn: (editor: ToolEditor) => void) => unknown).call(
             toolObj,
             (editor: ToolEditor) => {
+              // #907: ignore deferred transform callbacks after unload so
+              // toolExecuteRegistry stays cleared and no post-unload logs fire.
+              if (cleanupCalled) return;
               transformFired = true;
               clearWatchdog();
               const namesBeforeFire = new Set(cumulativeRegistered);
@@ -12625,6 +12848,9 @@ const plugin = {
                 retainTransformRegistrationDispose(registration);
               },
               (error: unknown) => {
+                // #907: mirror registerHooks (#819) — ignore late async
+                // rejection after unload so notes and logs stay clean.
+                if (cleanupCalled) return;
                 transformRejected = true;
                 clearWatchdog();
                 const message = `tool.transform failed: ${errorMessage(error)}`;

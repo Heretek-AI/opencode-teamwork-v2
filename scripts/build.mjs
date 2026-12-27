@@ -353,7 +353,20 @@ function collectSpecifierLiterals(text) {
   /** @type {boolean[]} */
   const braceContext = [];
   let lastClosedControl = false;
+  let lastClosedControlKeyword = null;
   let lastWasArrow = false;
+  let inStatementStart = true;
+  let pendingFuncExpr = false;
+  let lastClosedFuncExpr = false;
+  /** @type {number[]} */
+  const pendingClassExprDepths = [];
+  /** @type {number[]} */
+  const switchBodyDepths = [];
+  /** @type {Array<{ braceDepth: number, parenDepth: number, ternaryDepth: number }>} */
+  const pendingSwitchLabels = [];
+  /** @type {Array<{ braceDepth: number, parenDepth: number }>} */
+  const ternaryDepths = [];
+  let lineBreakBeforeToken = false;
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -369,6 +382,7 @@ function collectSpecifierLiterals(text) {
         i += 1;
         lastToken = "value";
         lastKeyword = "";
+        inStatementStart = false;
         continue;
       }
       if (ch === "$" && text[i + 1] === "{") {
@@ -377,12 +391,14 @@ function collectSpecifierLiterals(text) {
         lastToken = "punct";
         lastKeyword = "";
         inModuleClause = false;
+        inStatementStart = false;
         continue;
       }
       i += 1;
       continue;
     }
     if (isSpaceChar(ch)) {
+      if (ch === "\n" || ch === "\r") lineBreakBeforeToken = true;
       i += 1;
       continue;
     }
@@ -393,20 +409,30 @@ function collectSpecifierLiterals(text) {
     }
     if (ch === "/" && text[i + 1] === "*") {
       i += 2;
-      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n" || text[i] === "\r") lineBreakBeforeToken = true;
+        i += 1;
+      }
       if (i < n) i += 2;
       continue;
     }
+    const lineBreakBefore = lineBreakBeforeToken;
+    lineBreakBeforeToken = false;
     const afterControlParen = lastClosedControl;
+    const afterControlKeyword = afterControlParen ? lastClosedControlKeyword : null;
     lastClosedControl = false;
+    lastClosedControlKeyword = null;
     const afterArrow = lastWasArrow;
     lastWasArrow = false;
+    const afterFuncExprParen = lastClosedFuncExpr;
+    lastClosedFuncExpr = false;
     if (ch === "/" && isRegexAllowed(lastToken, lastKeyword)) {
       const end = scanRegexLiteral(text, i);
       if (end !== -1) {
         i = end;
         lastToken = "value";
         lastKeyword = "";
+        inStatementStart = false;
         continue;
       }
     }
@@ -416,11 +442,13 @@ function collectSpecifierLiterals(text) {
         i += 1;
         lastToken = "punct";
         lastKeyword = "";
+        inStatementStart = false;
         continue;
       }
       i = lit.end;
       lastToken = "value";
       lastKeyword = "";
+      inStatementStart = false;
       continue;
     }
     if (ch === "`") {
@@ -435,6 +463,7 @@ function collectSpecifierLiterals(text) {
       const word = text.slice(start, i);
       /** @type {boolean} */
       const afterDot = lastToken === "dot";
+      const declarationAfterLineBreak = lineBreakBefore && lastToken === "value";
       const inForHeader =
         parenContext.length > 0 &&
         parenContext[parenContext.length - 1] === "for";
@@ -453,6 +482,7 @@ function collectSpecifierLiterals(text) {
               lastToken = "value";
               lastKeyword = "";
               inModuleClause = false;
+              inStatementStart = false;
               continue;
             }
           }
@@ -468,6 +498,7 @@ function collectSpecifierLiterals(text) {
             lastToken = "value";
             lastKeyword = "";
             inModuleClause = false;
+            inStatementStart = false;
             continue;
           }
         } else if (next === "(") {
@@ -482,6 +513,7 @@ function collectSpecifierLiterals(text) {
               lastToken = "value";
               lastKeyword = "";
               inModuleClause = false;
+              inStatementStart = false;
               continue;
             }
           }
@@ -492,6 +524,7 @@ function collectSpecifierLiterals(text) {
         }
         lastToken = "keyword";
         lastKeyword = word;
+        inStatementStart = false;
         continue;
       } else if (word === "export" && lastToken !== "dot") {
         const k = skipTrivia(text, i);
@@ -507,6 +540,7 @@ function collectSpecifierLiterals(text) {
         inModuleClause = clause;
         lastToken = "keyword";
         lastKeyword = word;
+        inStatementStart = true;
         continue;
       } else if (word === "from" && lastToken !== "dot" && inModuleClause) {
         const k = skipTrivia(text, i);
@@ -519,12 +553,49 @@ function collectSpecifierLiterals(text) {
             lastToken = "value";
             lastKeyword = "";
             inModuleClause = false;
+            inStatementStart = false;
             continue;
           }
         }
         lastToken = "value";
         lastKeyword = word;
+        inStatementStart = false;
         continue;
+      } else if (word === "function" && !afterDot) {
+        if (!inStatementStart && !declarationAfterLineBreak) pendingFuncExpr = true;
+        lastToken = "keyword";
+        lastKeyword = word;
+        inStatementStart = false;
+        continue;
+      } else if (word === "class" && !afterDot) {
+        const nextChar = text[skipTrivia(text, i)] ?? "";
+        if (
+          !inStatementStart &&
+          !declarationAfterLineBreak &&
+          nextChar !== ":" &&
+          nextChar !== "("
+        ) {
+          pendingClassExprDepths.push(parenContext.length);
+        }
+        lastToken = "keyword";
+        lastKeyword = word;
+        inStatementStart = false;
+        continue;
+      } else if (!afterDot && (word === "case" || word === "default")) {
+        const switchDepth = switchBodyDepths[switchBodyDepths.length - 1];
+        const isDefaultLabel =
+          word !== "default" || text[skipTrivia(text, i)] === ":";
+        if (
+          switchDepth !== undefined &&
+          braceContext.length === switchDepth &&
+          (word === "case" || isDefaultLabel)
+        ) {
+          pendingSwitchLabels.push({
+            braceDepth: braceContext.length,
+            parenDepth: parenContext.length,
+            ternaryDepth: ternaryDepths.length,
+          });
+        }
       }
       if (word === "await" && lastToken === "value" && lastKeyword === "for") {
         // `for await (...)`: keep the pending control-flow keyword so the
@@ -538,6 +609,23 @@ function collectSpecifierLiterals(text) {
         (word !== "of" || inForHeader) &&
         REGEX_ALLOWED_WORDS.has(word) &&
         !afterDot;
+      if (word === "async" && !afterDot) {
+        // Preserve statement/expression position across `async` so
+        // `async function` declarations stay blocks while `async function`
+        // expressions remain expression values (#933).
+        if (declarationAfterLineBreak) inStatementStart = true;
+      } else if (
+        !afterDot &&
+        (word === "else" ||
+          word === "do" ||
+          word === "try" ||
+          word === "finally" ||
+          word === "default")
+      ) {
+        inStatementStart = true;
+      } else {
+        inStatementStart = false;
+      }
       lastToken = regexKeyword ? "keyword" : "value";
       lastKeyword = afterDot ? "" : word;
       continue;
@@ -546,6 +634,7 @@ function collectSpecifierLiterals(text) {
       i = scanNumberLiteral(text, i);
       lastToken = "value";
       lastKeyword = "";
+      inStatementStart = false;
       continue;
     }
     if (top !== undefined && top.kind === "interp") {
@@ -564,12 +653,59 @@ function collectSpecifierLiterals(text) {
       i += 2;
       lastToken = "dot";
       lastKeyword = "";
+      inStatementStart = false;
+      continue;
+    }
+    if (ch === "?" && text[i + 1] === "?") {
+      i += 2;
+      lastToken = "punct";
+      lastKeyword = "";
+      inStatementStart = false;
+      continue;
+    }
+    if (ch === "?") {
+      ternaryDepths.push({ braceDepth: braceContext.length, parenDepth: parenContext.length });
+      i += 1;
+      lastToken = "punct";
+      lastKeyword = "";
+      inStatementStart = false;
+      continue;
+    }
+    if (ch === ":") {
+      const pendingLabel = pendingSwitchLabels[pendingSwitchLabels.length - 1];
+      if (
+        pendingLabel !== undefined &&
+        pendingLabel.braceDepth === braceContext.length &&
+        pendingLabel.parenDepth === parenContext.length &&
+        pendingLabel.ternaryDepth === ternaryDepths.length
+      ) {
+        pendingSwitchLabels.pop();
+        i += 1;
+        lastToken = "punct";
+        lastKeyword = "";
+        inStatementStart = true;
+        if (inModuleClause) inModuleClause = false;
+        continue;
+      }
+      const ternary = ternaryDepths[ternaryDepths.length - 1];
+      if (
+        ternary !== undefined &&
+        ternary.braceDepth === braceContext.length &&
+        ternary.parenDepth === parenContext.length
+      ) {
+        ternaryDepths.pop();
+      }
+      i += 1;
+      lastToken = "punct";
+      lastKeyword = "";
+      inStatementStart = false;
       continue;
     }
     if (text.startsWith("...", i)) {
       i += 3;
       lastToken = "punct";
       lastKeyword = "";
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -577,6 +713,7 @@ function collectSpecifierLiterals(text) {
       i += 2;
       if (lastToken !== "value") lastToken = "punct";
       lastKeyword = "";
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -584,6 +721,7 @@ function collectSpecifierLiterals(text) {
       i += 1;
       lastToken = "dot";
       lastKeyword = "";
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -591,10 +729,16 @@ function collectSpecifierLiterals(text) {
       const control =
         (lastToken === "keyword" || lastToken === "value") &&
         CONTROL_FLOW_PAREN_WORDS.has(lastKeyword);
-      parenContext.push(control ? lastKeyword : null);
+      if (pendingFuncExpr) {
+        parenContext.push("function-expr");
+        pendingFuncExpr = false;
+      } else {
+        parenContext.push(control ? lastKeyword : null);
+      }
       i += 1;
       lastToken = "punct";
       lastKeyword = "";
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -602,12 +746,18 @@ function collectSpecifierLiterals(text) {
       // `)` ending a control-flow condition (`if (x) /re/`) returns to
       // statement position, where `/` starts a regex; a call/group `)`
       // still ends an operand (`(a) / b` is division) (#776).
+      // `)` ending a function expression parameter list flags its body `{`
+      // as an expression brace (#933).
       const closedKeyword = parenContext.pop();
-      const control = closedKeyword !== undefined && closedKeyword !== null;
+      const isFuncExpr = closedKeyword === "function-expr";
+      const control = closedKeyword !== undefined && closedKeyword !== null && !isFuncExpr;
       lastClosedControl = control;
+      lastClosedControlKeyword = control ? closedKeyword : null;
+      lastClosedFuncExpr = isFuncExpr;
       i += 1;
       lastToken = control ? "punct" : "value";
       lastKeyword = "";
+      inStatementStart = control;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -615,35 +765,69 @@ function collectSpecifierLiterals(text) {
       i += 1;
       lastToken = "value";
       lastKeyword = "";
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
     if (ch === "{") {
-      // Object-literal braces end an expression operand (following `/` is
-      // division); statement blocks end at statement position (following
-      // `/` starts a regex) (#776).
+      // Object-literal, function-expression, and class-expression braces end
+      // an expression operand (following `/` is division); statement blocks
+      // end at statement position (following `/` starts a regex) (#776/#933).
+      let isClassExprBrace = false;
+      if (
+        pendingClassExprDepths.length > 0 &&
+        pendingClassExprDepths[pendingClassExprDepths.length - 1] === parenContext.length
+      ) {
+        pendingClassExprDepths.pop();
+        isClassExprBrace = true;
+      }
       const objectBrace =
-        !afterControlParen &&
-        !afterArrow &&
-        (lastToken === "punct" ||
-          (lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(lastKeyword)));
+        isClassExprBrace ||
+        afterFuncExprParen ||
+        (!afterControlParen &&
+          !afterArrow &&
+          (lastToken === "punct" ||
+            (lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(lastKeyword))));
       braceContext.push(objectBrace);
+      if (afterControlParen && afterControlKeyword === "switch") {
+        switchBodyDepths.push(braceContext.length);
+      }
+      pendingFuncExpr = false;
       i += 1;
       lastToken = "punct";
       lastKeyword = "";
+      inStatementStart = !objectBrace || afterFuncExprParen;
       continue;
     }
     if (ch === "}") {
+      const closingBraceDepth = braceContext.length;
+      if (
+        switchBodyDepths.length > 0 &&
+        switchBodyDepths[switchBodyDepths.length - 1] === closingBraceDepth
+      ) {
+        switchBodyDepths.pop();
+        while (
+          pendingSwitchLabels.length > 0 &&
+          (pendingSwitchLabels[pendingSwitchLabels.length - 1]?.braceDepth ?? 0) >=
+            closingBraceDepth
+        ) {
+          pendingSwitchLabels.pop();
+        }
+      }
       const objectBrace = braceContext.pop() === true;
+      pendingFuncExpr = false;
       i += 1;
       lastToken = objectBrace ? "value" : "punct";
       lastKeyword = "";
+      inStatementStart = !objectBrace;
       continue;
     }
     if (ch === ";") {
+      pendingFuncExpr = false;
       i += 1;
       lastToken = "none";
       lastKeyword = "";
+      inStatementStart = true;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -652,6 +836,7 @@ function collectSpecifierLiterals(text) {
       lastToken = "punct";
       lastKeyword = "";
       lastWasArrow = true;
+      inStatementStart = false;
       if (inModuleClause) inModuleClause = false;
       continue;
     }
@@ -659,11 +844,13 @@ function collectSpecifierLiterals(text) {
       i += 1;
       lastToken = "punct";
       lastKeyword = "";
+      inStatementStart = false;
       continue;
     }
     i += 1;
     lastToken = "punct";
     lastKeyword = "";
+    inStatementStart = false;
     if (inModuleClause) inModuleClause = false;
   }
   return specifiers;
