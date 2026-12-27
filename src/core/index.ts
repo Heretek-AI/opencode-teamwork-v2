@@ -809,11 +809,11 @@ function scrubbedGitEnv(): Record<string, string | undefined> {
     }
     env[name] = value;
   }
-  // Deterministic (English) git diagnostics: the not-a-repo verdict in
-  // gitCommonDirFor is matched on stderr text (#392), so a localized git
-  // must not turn a genuine non-repo into a spurious io failure.
+  // Deterministic (English) git diagnostics (#392); also disable repo-local
+  // replace refs and .git/info/grafts for every core git spawn (#1076).
   env["LC_ALL"] = "C";
   env["LANGUAGE"] = "C";
+  env["GIT_NO_REPLACE_OBJECTS"] = "1"; env["GIT_GRAFT_FILE"] = "/dev/null";
   return env;
 }
 
@@ -823,13 +823,13 @@ function scrubbedGitEnv(): Record<string, string | undefined> {
  * commands, or define configured hooks (`hook.<name>.event`/`command`),
  * which ignore core.hooksPath. `-c` overrides only; no protocol.allow=never
  * (#527). Repo-local filters/hooks are neutralized per repo in
- * filterSafetyConfigArgs (#708/#926/#987/#1071); system filters stay trusted.
+ * filterSafetyConfigArgs (#708/#926/#987/#1071); replace refs off (#1076).
  */
 const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
-  "core.fsmonitor=false",
+  "core.fsmonitor=false", "-c", "core.useReplaceRefs=false", "--no-replace-objects",
 ];
 
 /**
@@ -3128,7 +3128,7 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 function isBareRepository(dir: string, action: string): boolean {
   const result = runGit(["-C", dir, "rev-parse", "--is-bare-repository"]);
   if (!gitOk(result)) return failGitIo(action, result);
-  return gitFirstLine(result) === "true";
+  return isBareRepositoryVerdict(dir, action, gitFirstLine(result) === "true");
 }
 
 /**
@@ -3171,7 +3171,7 @@ function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
     pin.dirty = false;
     return pin;
   }
-  const statusResult = runGit(["-C", target, "status", "--porcelain", "--untracked-files=all"]);
+  const statusResult = runGit(worktreeStatusArgs(target, false));
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
@@ -7190,8 +7190,8 @@ function workspaceBranchOf(dir: string): string | null {
 }
 
 /** `git rev-list --count <baseHead>..HEAD` in `wsDir` (adopt-time counting, #324). */
-function countCommitsAhead(wsDir: string, baseHead: string, memberName: string): number {
-  const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
+function countCommitsAhead(wsDir: string, baseHead: string, memberName: string, includeLocalRefs = false): number {
+  const result = runGit(["-C", wsDir, "rev-list", "--count", ...workspaceAheadRanges(wsDir, baseHead, memberName, includeLocalRefs)]);
   if (!gitOk(result)) {
     return failGitIo(`cannot count adopted commits for member ${memberName}`, result);
   }
@@ -7541,9 +7541,9 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
     // #713: compare the tracked index mode against the worktree owner-exec
     // bit even when core.fileMode=false hides chmod-only changes from
     // porcelain (skip-worktree/assume-unchanged entries especially).
-    if (indexMode === "100644" || indexMode === "100755") {
-      const worktreeExecutable = (stats.mode & 0o100) !== 0;
-      if (!stats.isFile() || worktreeExecutable !== (indexMode === "100755")) return true;
+    // #713/#1023: match index mode/type (exec bit; symlink mode 120000).
+    if (!worktreeModeMatches(indexMode, stats)) {
+      return true;
     }
     if (gitFirstLine(hash).toLowerCase() !== indexSha) return true;
   }
@@ -7935,7 +7935,7 @@ function createMemberWorkspaceInner(
       }
       adoptedExisting = true;
     } else if (branchExistedBefore && !existedBefore) {
-      const result = runGit(["-C", canonicalProject, "worktree", "add", wsDir, branch]);
+      const result = runGitWithWorktree(canonicalProject, ["worktree", "add", wsDir, branch]);
       if (!gitOk(result)) {
         cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
         return failGitIo(`cannot adopt share branch for member ${member.name}`, result);
@@ -7953,7 +7953,7 @@ function createMemberWorkspaceInner(
         try {
           seedTempDir = mkdtempSync(join(tmpdir(), "teamwork-seed-"));
           const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") };
-          const addResult = runGit(["-C", canonicalProject, "add", "-A"], undefined, seedEnv);
+          const addResult = runGitWithWorktree(canonicalProject, ["add", "-A"], seedEnv);
           if (!gitOk(addResult)) {
             return failGitIo(`cannot snapshot project working tree for member ${member.name}`, addResult);
           }
@@ -7973,7 +7973,7 @@ function createMemberWorkspaceInner(
           if (seedTempDir !== null) rmSync(seedTempDir, { recursive: true, force: true });
         }
       }
-      const result = runGit(["-C", canonicalProject, "worktree", "add", "-b", branch, wsDir, "HEAD"]);
+      const result = runGitWithWorktree(canonicalProject, ["worktree", "add", "-b", branch, wsDir, "HEAD"]);
       if (!gitOk(result)) {
         cleanupPartialWorkspace(
           canonicalProject,
@@ -7988,12 +7988,12 @@ function createMemberWorkspaceInner(
       }
       createdBranch = branch;
       if (seedTree !== null) {
-        const readResult = runGit(["-C", wsDir, "read-tree", "-u", "--reset", seedTree]);
+        const readResult = runGitWithWorktree(wsDir, ["read-tree", "-u", "--reset", seedTree]);
         if (!gitOk(readResult)) {
           cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
           return failGitIo(`cannot seed share workspace for member ${member.name}`, readResult);
         }
-        const resetResult = runGit(["-C", wsDir, "reset", "-q"]);
+        const resetResult = runGitWithWorktree(wsDir, ["reset", "-q"]);
         if (!gitOk(resetResult)) {
           cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, createdBranch);
           return failGitIo(`cannot seed share workspace for member ${member.name}`, resetResult);
@@ -8054,7 +8054,7 @@ function createMemberWorkspaceInner(
       ? gitHeadSha(canonicalProject, `cannot read project HEAD to adopt orphaned workspace for member ${member.name}`)
       : gitHeadSha(wsDir, `cannot read HEAD in new workspace for member ${member.name}`);
     if (adoptedExisting) {
-      initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name);
+      initialCommitsAhead = countCommitsAhead(wsDir, baseHead, member.name, mode === "branch");
       initialDirty = porcelainDirty(wsDir, `cannot survey adopted workspace status for member ${member.name}`);
     } else if (seededFromParent) {
       initialDirty = porcelainDirty(wsDir, `cannot survey seeded workspace status for member ${member.name}`);
@@ -8181,7 +8181,7 @@ function refreshMemberWorkspaceInner(
   const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
   let commitsAhead = 0;
   let branchTipSha: string | undefined;
-  let branchRef: string | undefined;
+  let branchRef: string | undefined; let extraBranchRefs: Array<{ ref: string; tipSha: string }> = [];
   const baseHead = member.workspace.baseHead;
   if (baseHead !== undefined) {
     if (!GIT_SHA_PATTERN.test(baseHead)) {
@@ -8189,18 +8189,11 @@ function refreshMemberWorkspaceInner(
         `member ${member.name} workspace baseHead is not a git sha: ${boundedEcho(baseHead)}`,
       );
     }
-    const result = runGit(["-C", wsDir, "rev-list", "--count", `${baseHead}..HEAD`]);
-    if (!gitOk(result)) {
-      return failGitIo(`cannot refresh workspace for member ${member.name}`, result);
-    }
-    const text = gitFirstLine(result);
-    if (!/^[0-9]+$/.test(text)) {
-      return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
-    }
-    commitsAhead = Number(text);
     // #663/#711: in branch and share modes the member branch tip must not be
     // hidden by a detached/switched HEAD (share reaches the shared ref via the
     // linked common dir). Union baseHead..HEAD and baseHead..<branch>; failed probe -> io.
+    // #1074: isolated branch clones also count all local branch/tag/stash refs.
+    const aheadRanges: string[] = [`${baseHead}..HEAD`];
     const derivedBranch = `teamwork/${runIdFromRunDir(dir)}/${member.name}`;
     const tip = shareBranchTip(wsDir, derivedBranch);
     if (tip.state === "failed") {
@@ -8209,23 +8202,30 @@ function refreshMemberWorkspaceInner(
     if (tip.state === "present") {
       branchTipSha = tip.sha;
       branchRef = derivedBranch;
-      const unionResult = runGit([
-        "-C",
-        wsDir,
-        "rev-list",
-        "--count",
-        `${baseHead}..HEAD`,
-        `${baseHead}..refs/heads/${derivedBranch}`,
-      ]);
-      if (!gitOk(unionResult)) {
-        return failGitIo(`cannot refresh workspace for member ${member.name}`, unionResult);
-      }
-      const unionText = gitFirstLine(unionResult);
-      if (!/^[0-9]+$/.test(unionText)) {
-        return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(unionText)}`);
-      }
-      commitsAhead = Number(unionText);
+      aheadRanges.push(`${baseHead}..refs/heads/${derivedBranch}`);
     }
+    if (member.workspace.mode === "branch") {
+      for (const localRef of branchCloneLocalRefs(wsDir, member.name)) {
+        if (localRef.ref === `refs/heads/${derivedBranch}`) continue;
+        aheadRanges.push(`${baseHead}..${localRef.ref}`);
+        extraBranchRefs.push(localRef);
+      }
+    }
+    const result = runGit([
+      "-C",
+      wsDir,
+      "rev-list",
+      "--count",
+      ...aheadRanges,
+    ]);
+    if (!gitOk(result)) {
+      return failGitIo(`cannot refresh workspace for member ${member.name}`, result);
+    }
+    const text = gitFirstLine(result);
+    if (!/^[0-9]+$/.test(text)) {
+      return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
+    }
+    commitsAhead = Number(text);
   } else {
     // #663 (P2): a path-present share/branch record without baseHead has
     // an unknown ahead-count — without baseHead there is nothing to count
@@ -8275,12 +8275,12 @@ function refreshMemberWorkspaceInner(
   if (!dirty && !landed && commitsAhead > 0) {
     landed = workspaceHeadContainedInProject(dir, wsDir, member.name, options);
     if (landed && branchTipSha !== undefined) {
-      // #663/#711: a detached HEAD at baseHead is trivially contained; the
-      // member branch tip must be contained in the project too (share mode
-      // included — a clean share workspace with an unmerged branch tip must
-      // not auto-land).
+      // #663/#711: detached HEAD at baseHead is trivially contained; the member
+      // branch tip must be contained in the project too (share mode included).
       landed = shaContainedInProject(dir, branchTipSha, member.name, options);
     }
+    // #1074: every extra local ref tip in a branch clone must also be contained.
+    landed = branchExtraRefsContainedInProject(dir, landed, extraBranchRefs, member.name, options);
   }
   // #552: killed members refuse registry patches (updateMember), but a
   // leftover workspace still needs an accurate land-guard refresh before a
@@ -8545,15 +8545,13 @@ function porcelainDirty(cwd: string, action: string): boolean {
   // WIP cannot be hidden from the #332 dirty-work land/kill guards.
   // #713: override repo-local core.fileMode=false so chmod-only WIP is
   // visible to the dirty survey instead of being hidden from land/kill.
-  const result = runGit([
-    "-C",
-    cwd,
-    "-c",
-    "core.fileMode=true",
-    "status",
-    "--porcelain",
-    "--untracked-files=all",
-  ]);
+  // #1077: force core.symlinks=true so symlink/regular-file type changes
+  // are visible despite a repo-local core.symlinks=false override.
+  // #1075: --ignore-submodules=none overrides diff.ignoreSubmodules=all,
+  // submodule.<name>.ignore=all and tracked .gitmodules ignore=all.
+  // #1072/#1073: pin --work-tree to cwd to neutralize repo-local
+  // core.worktree redirection and spoofed core.bare=true.
+  const result = runGit(worktreeStatusArgs(cwd, false));
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.trim() !== "";
 }
@@ -8567,7 +8565,7 @@ function porcelainDirty(cwd: string, action: string): boolean {
  * the answer is an existence check, not a full enumeration.
  */
 function ignoredPresent(cwd: string, action: string): boolean {
-  const result = runGit(["-C", cwd, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+  const result = runGit(worktreeStatusArgs(cwd, true));
   if (!gitOk(result)) return failGitIo(action, result);
   return result.stdout.split("\n").some((line) => line.startsWith("!! "));
 }
@@ -10951,5 +10949,182 @@ function isBoardLockPresentRegular(lockPath: string): boolean {
   }
   if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked board lock: ${lockPath}`);
   if (!stats.isFile()) fail("invalid_input", `board lock is not a regular file: ${lockPath}`);
+  return true;
+}
+
+/**
+ * Explicit `--work-tree` global option for worktree-scoped git operations
+ * (#1072/#1073): a repo-local `core.worktree=<outside dir>` redirects every
+ * worktree operation at that directory, and a spoofed repo-local
+ * `core.bare=true` stops git from seeing the checkout at all. Pinning the
+ * work tree to the exact directory being surveyed/seeded overrides both
+ * without affecting ref/object operations.
+ */
+function worktreeOption(dir: string): string {
+  return `--work-tree=${resolve(dir)}`;
+}
+
+/** Run a git command in `dir` with its work tree pinned to `dir` (#1072/#1073). */
+function runGitWithWorktree(
+  dir: string,
+  args: readonly string[],
+  extraEnv?: Readonly<Record<string, string>>,
+): GitRunResult {
+  return runGit(["-C", dir, worktreeOption(dir), ...args], undefined, extraEnv);
+}
+
+/**
+ * Worktree status survey args (#530/#709/#713/#1075/#1077/#1072/#1073):
+ * untracked files forced on, fileMode/symlinks forced true, submodule
+ * ignores overridden, and work tree pinned to `dir`.
+ */
+function worktreeStatusArgs(dir: string, includeIgnored: boolean): string[] {
+  const args = [
+    "-C",
+    dir,
+    worktreeOption(dir),
+    "-c",
+    "core.fileMode=true",
+    "-c",
+    "core.symlinks=true",
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+  ];
+  if (includeIgnored) args.push("--ignored=matching");
+  args.push("--ignore-submodules=none");
+  return args;
+}
+
+/**
+ * Real bare-repo check behind isBareRepository (#1073): repo-local
+ * core.bare=true must not spoof a bare repository for a real worktree
+ * checkout. A genuine bare repo's absolute git dir IS the probed directory,
+ * while a checkout's git dir is `.git` (or a linked worktree admin dir)
+ * underneath/elsewhere.
+ */
+function isBareRepositoryVerdict(dir: string, action: string, reportedBare: boolean): boolean {
+  if (!reportedBare) return false;
+  const gitDirResult = runGit(["-C", dir, "rev-parse", "--absolute-git-dir"]);
+  if (!gitOk(gitDirResult)) return failGitIo(action, gitDirResult);
+  const gitDirRaw = gitFirstLine(gitDirResult);
+  if (gitDirRaw === "") {
+    return fail("io", `${action}: git rev-parse --absolute-git-dir returned no path`);
+  }
+  const canonicalGitDir = canonicalIfExists(gitDirRaw);
+  const canonicalDir = canonicalIfExists(dir);
+  return canonicalGitDir === canonicalDir;
+}
+
+/**
+ * Check the tracked index mode against the worktree entry type/bits
+ * (#713/#927/#1023): regular modes require a regular file with matching
+ * owner-exec bit; mode 120000 requires an actual symlink.
+ */
+function worktreeModeMatches(
+  indexMode: string,
+  stats: { mode: number | bigint; isFile(): boolean; isSymbolicLink(): boolean },
+): boolean {
+  if (indexMode === "100644" || indexMode === "100755") {
+    const worktreeExecutable = (Number(stats.mode) & 0o100) !== 0;
+    return stats.isFile() && worktreeExecutable === (indexMode === "100755");
+  }
+  if (indexMode === "120000") return stats.isSymbolicLink();
+  return true;
+}
+
+/**
+ * Commit-ish local refs in an isolated branch clone (#1074): the clone's
+ * object store is destroyed with the workspace directory, so any local
+ * branch, tag or stash ref may be the sole copy of member commits. Returns
+ * ref names and peeled commit tips (non-commit tags skipped); probe
+ * failures fail closed.
+ */
+function branchCloneLocalRefs(
+  wsDir: string,
+  memberName: string,
+): Array<{ ref: string; tipSha: string }> {
+  const result = runGit([
+    "-C",
+    wsDir,
+    "for-each-ref",
+    "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)",
+    "refs/heads",
+    "refs/tags",
+    "refs/stash",
+  ]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot list local refs in workspace for member ${memberName}`, result);
+  }
+  const refs: Array<{ ref: string; tipSha: string }> = [];
+  for (const line of result.stdout.split("\n")) {
+    if (line === "") continue;
+    const fields = line.split("\t");
+    const ref = fields[0] ?? "";
+    const objectSha = fields[1] ?? "";
+    const objectType = fields[2] ?? "";
+    const peeledSha = fields[3] ?? "";
+    const peeledType = fields[4] ?? "";
+    if (ref === "" || !ref.startsWith("refs/")) {
+      return fail(
+        "io",
+        `cannot list local refs in workspace for member ${memberName}: invalid ref name: ${boundedEcho(line)}`,
+      );
+    }
+    let tipSha: string;
+    if (objectType === "commit") {
+      tipSha = objectSha.toLowerCase();
+    } else if (objectType === "tag" && peeledType === "commit") {
+      tipSha = peeledSha.toLowerCase();
+    } else {
+      continue;
+    }
+    if (!GIT_SHA_PATTERN.test(tipSha)) {
+      return fail(
+        "io",
+        `cannot list local refs in workspace for member ${memberName}: invalid ref sha: ${boundedEcho(line)}`,
+      );
+    }
+    refs.push({ ref, tipSha });
+  }
+  return refs;
+}
+
+/**
+ * Rev-list count ranges for `baseHead..HEAD` plus, for isolated branch
+ * clones, every local branch/tag/stash ref so sole-copy commits on another
+ * local ref are not counted as zero (#1074).
+ */
+function workspaceAheadRanges(
+  wsDir: string,
+  baseHead: string,
+  memberName: string,
+  includeLocalRefs: boolean,
+): string[] {
+  const ranges = [`${baseHead}..HEAD`];
+  if (includeLocalRefs) {
+    for (const localRef of branchCloneLocalRefs(wsDir, memberName)) {
+      ranges.push(`${baseHead}..${localRef.ref}`);
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Auto-land containment guard (#1074): when `landed` already holds for HEAD
+ * and the member branch tip, every extra local-ref tip in an isolated branch
+ * clone must also be contained in project HEAD.
+ */
+function branchExtraRefsContainedInProject(
+  dir: string,
+  landed: boolean,
+  extraBranchRefs: ReadonlyArray<{ ref: string; tipSha: string }>,
+  memberName: string,
+  options?: WorkspaceOptions,
+): boolean {
+  if (!landed) return false;
+  for (const extraRef of extraBranchRefs) {
+    if (!shaContainedInProject(dir, extraRef.tipSha, memberName, options)) return false;
+  }
   return true;
 }
