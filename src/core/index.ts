@@ -818,12 +818,12 @@ function scrubbedGitEnv(): Record<string, string | undefined> {
 }
 
 /**
- * Config hardening prepended to EVERY core git spawn (#528/#708):
- * repo-local `.git/config` can point hooksPath/fsmonitor at scripts or
- * declare filter.*.clean/smudge/process commands. `-c` overrides for
- * this process only; no protocol.allow=never (clone/worktree need file,
- * #527). Repo-local filter commands are neutralized per repo in
- * filterSafetyConfigArgs (#708), keeping trusted system filters intact.
+ * Config hardening for EVERY core git spawn (#528/#708/#1071): repo-local
+ * `.git/config` can point hooksPath/fsmonitor at scripts, declare filter.*
+ * commands, or define configured hooks (`hook.<name>.event`/`command`),
+ * which ignore core.hooksPath. `-c` overrides only; no protocol.allow=never
+ * (#527). Repo-local filters/hooks are neutralized per repo in
+ * filterSafetyConfigArgs (#708/#926/#987/#1071); system filters stay trusted.
  */
 const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "-c",
@@ -8710,11 +8710,14 @@ function invalidGitConfigSurvey(): GitRunResult {
   return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: "EINVAL" };
 }
 /**
- * Build the `-c` safety prefix and env-based filter overrides for one core
- * git spawn (#528/#708/#926): survey config scopes through runGit (never
- * runs filters), then override each non-system filter key with the trusted
- * system value or a neutral one via GIT_CONFIG_COUNT/KEY_n/VALUE_n so filter
- * subsection names containing `=` cannot bypass `-c` parsing.
+ * Build the `-c` safety prefix and env-based config overrides for one core
+ * git spawn (#528/#708/#926/#987/#1071): survey config scopes through runGit
+ * (never runs filters/hooks), then override each non-system filter key with
+ * the trusted system value or a neutral one via GIT_CONFIG_COUNT/KEY_n/VALUE_n
+ * so filter subsection names containing `=` (or an empty subsection) cannot
+ * bypass override parsing. Every non-system configured hook friendly-name is
+ * disabled via `hook.<name>.enabled=false` (configured hooks are independent
+ * of `core.hooksPath`).
  */
 function filterSafetyConfigArgs(
   args: readonly string[],
@@ -8749,31 +8752,41 @@ function filterSafetyConfigArgs(
   }
   const trustedSystem = new Map<string, Map<string, string>>();
   const untrustedKeys = new Map<string, Set<string>>();
+  const untrustedHookNames = new Set<string>();
   for (let index = 0; index + 1 < tokens.length; index += 2) {
     const scope = tokens[index] as string;
     const record = tokens[index + 1] as string;
     const newline = record.indexOf("\n");
     const key = newline === -1 ? record : record.slice(0, newline);
     if (key === "") return { ok: false, result: invalidGitConfigSurvey() };
-    if (!key.startsWith("filter.")) continue;
-    const lastDot = key.lastIndexOf(".");
-    if (lastDot <= "filter.".length) continue;
-    const filterName = key.slice("filter.".length, lastDot);
-    const variable = key.slice(lastDot + 1).toLowerCase();
-    if (!GIT_FILTER_CONFIG_VARS.has(variable)) continue;
-    if (scope === "system") {
-      const values = trustedSystem.get(filterName) ?? new Map<string, string>();
-      // Git's valueless config records are implicit boolean true for
-      // boolean keys (`required`) and empty strings otherwise; absent
-      // separator is valid (`[fetch]\nprune`), never an EINVAL survey error.
-      const value =
-        newline === -1 ? (variable === "required" ? "true" : "") : record.slice(newline + 1);
-      values.set(variable, value);
-      trustedSystem.set(filterName, values);
-    } else {
-      const variables = untrustedKeys.get(filterName) ?? new Set<string>();
-      variables.add(variable);
-      untrustedKeys.set(filterName, variables);
+    if (key.startsWith("filter.")) {
+      const lastDot = key.lastIndexOf(".");
+      // `filter..clean` (empty subsection) has lastDot === "filter.".length;
+      // only a missing subsection separator (lastDot < length) is skipped.
+      if (lastDot < "filter.".length) continue;
+      const filterName = key.slice("filter.".length, lastDot);
+      const variable = key.slice(lastDot + 1).toLowerCase();
+      if (!GIT_FILTER_CONFIG_VARS.has(variable)) continue;
+      if (scope === "system") {
+        const values = trustedSystem.get(filterName) ?? new Map<string, string>();
+        // Git's valueless config records are implicit boolean true for
+        // boolean keys (`required`) and empty strings otherwise; absent
+        // separator is valid (`[fetch]\nprune`), never an EINVAL survey error.
+        const value =
+          newline === -1 ? (variable === "required" ? "true" : "") : record.slice(newline + 1);
+        values.set(variable, value);
+        trustedSystem.set(filterName, values);
+      } else {
+        const variables = untrustedKeys.get(filterName) ?? new Set<string>();
+        variables.add(variable);
+        untrustedKeys.set(filterName, variables);
+      }
+      continue;
+    }
+    if (key.startsWith("hook.") && scope !== "system") {
+      const lastDot = key.lastIndexOf(".");
+      if (lastDot < "hook.".length) continue;
+      untrustedHookNames.add(key.slice("hook.".length, lastDot));
     }
   }
   const configOverrides: Array<readonly [string, string]> = [];
@@ -8785,6 +8798,11 @@ function filterSafetyConfigArgs(
         trustedValue !== undefined ? trustedValue : variable === "required" ? "false" : "";
       configOverrides.push([`filter.${filterName}.${variable}`, replacement]);
     }
+  }
+  for (const hookName of untrustedHookNames) {
+    // Configured hooks fire independently of core.hooksPath; disabling the
+    // friendly-name via the command-scope override wins over every file scope.
+    configOverrides.push([`hook.${hookName}.enabled`, "false"]);
   }
   return { ok: true, args: GIT_SAFETY_CONFIG_ARGS, configOverrides };
 }
