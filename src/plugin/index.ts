@@ -665,17 +665,20 @@ interface AllWakeBreakerState {
   lastAllSignature: string | null;
 }
 
-const allWakeBreakerStates = new Map<string, AllWakeBreakerState>();
-
-function allWakeBreakerFor(runDir: string, targetKey: string, callCtx: unknown): AllWakeBreakerState {
+function allWakeBreakerFor(
+  setupState: PluginSetupState,
+  runDir: string,
+  targetKey: string,
+  callCtx: unknown,
+): AllWakeBreakerState {
   const callerKey = callSessionID(callCtx) ?? agentOf(callCtx) ?? "anonymous";
   const key = `${runDir}::${targetKey}::${callerKey}`;
-  let state = allWakeBreakerStates.get(key);
-  if (state === undefined) {
-    state = { consecutiveAllWakes: 0, lastAllSignature: null };
-    allWakeBreakerStates.set(key, state);
+  let breaker = setupState.allWakeBreakerStates.get(key);
+  if (breaker === undefined) {
+    breaker = { consecutiveAllWakes: 0, lastAllSignature: null };
+    setupState.allWakeBreakerStates.set(key, breaker);
   }
-  return state;
+  return breaker;
 }
 
 /**
@@ -869,22 +872,47 @@ function bestEffortUpdateMember(
 }
 
 /**
- * Session IDs this process has bound to swarm members (3D1,
- * #243-residual): populated on every successful `bindMemberSession`
- * this process performs — `swarm_add` declared binds and 3C
- * first-touch binds both route through here. Both hook handlers deny
- * spawn tools/actions when the event session belongs to this set,
- * regardless of agent name (a member running under agent `general`
- * must still not spawn). #325: the set is only the fast path — on a
- * miss, spawn-denial checks also scan the run registries under the
- * project (`boundMemberInAnyRun`), so a binding made by another
- * process (fresh set here) still denies; the scan runs only for
- * spawn-shaped hook events / no-runDir spawn gates, never per event.
- * Killed sessions are forgotten via `unregisterBoundSessionID`.
- * Registration is a `Set.add`, so repeated `tool.transform` fires
- * (R7, observed 6×) stay idempotent.
+ * Per-setup process-local state (#818/#997): every `plugin.setup(ctx)`
+ * owns its own workflow records, bound-session cache, spawn-depth map,
+ * monitor alert state, swarm-add completion set, and wake-breaker state.
+ * A setup (its project/location) can never read or cancel another setup's
+ * workflow records, reused caches, or wipe them when it unloads/cleans up.
+ * Workflow records remain process-local (lost on unload — documented).
  */
-const boundMemberSessionIDs = new Set<string>();
+interface PluginSetupState {
+  workflowRecords: Map<string, WorkflowRecord>;
+  /**
+   * Session IDs this setup bound to swarm members (3D1, #243-residual):
+   * populated on every successful `bindMemberSession` (declared `swarm_add`
+   * binds and 3C first-touch binds). Both hook handlers deny spawn
+   * tools/actions when the event session belongs here regardless of agent
+   * name. #325: fast path only — on a miss, spawn-denial checks scan the
+   * project registries (`boundMemberInAnyRun`) so another process's binding
+   * still denies. Killed sessions are forgotten via `unregisterBoundSessionID`.
+   * Registration is a `Set.add`, so repeated `tool.transform` fires stay
+   * idempotent.
+   */
+  boundMemberSessionIDs: Set<string>;
+  workflowSessionDepths: Map<string, number>;
+  monitorRunStates: Map<string, MonitorRunState>;
+  completedSwarmAddKeys: Set<string>;
+  allWakeBreakerStates: Map<string, AllWakeBreakerState>;
+}
+
+const liveSetupStates = new Set<PluginSetupState>();
+
+function createSetupState(): PluginSetupState {
+  const state: PluginSetupState = {
+    workflowRecords: new Map(),
+    boundMemberSessionIDs: new Set(),
+    workflowSessionDepths: new Map(),
+    monitorRunStates: new Map(),
+    completedSwarmAddKeys: new Set(),
+    allWakeBreakerStates: new Map(),
+  };
+  liveSetupStates.add(state);
+  return state;
+}
 
 /**
  * Host `subagent_depth` budget is config-gated (#558, GROUND_TRUTH §9):
@@ -907,10 +935,9 @@ const boundMemberSessionIDs = new Set<string>();
  * to a live member, not pending removal) are pruned (#657 P3).
  */
 const DEFAULT_HOST_SUBAGENT_DEPTH = 2;
-const workflowSessionDepths = new Map<string, number>();
 
-function spawnDepthOfSession(sessionID: string | null): number {
-  return sessionID === null ? 0 : (workflowSessionDepths.get(sessionID) ?? 0);
+function spawnDepthOfSession(setupState: PluginSetupState, sessionID: string | null): number {
+  return sessionID === null ? 0 : (setupState.workflowSessionDepths.get(sessionID) ?? 0);
 }
 
 function configErrnoCode(error: unknown): string | undefined {
@@ -1023,40 +1050,44 @@ function inheritedWorkflowDepth(): number {
 }
 
 /**
- * Swarm-add completions recorded by this process (#388): key
+ * Swarm-add completions recorded by this setup (#388): key
  * `<runDir> <member> <sessionID> <briefSeq>` for members whose brief was
  * posted AND whose prompt was delivered. A fan-out retry that finds a
  * bound member with a matching brief post consults this set: recorded
  * members resume without a duplicate prompt; unrecorded ones (prompt-step
  * failure, or a prior process) are re-prompted exactly once on retry.
  */
-const completedSwarmAddKeys = new Set<string>();
-
 function swarmAddCompletionKey(runDir: string, memberName: string, sessionID: string, briefSeq: number): string {
   return `${runDir} ${memberName} ${sessionID} ${briefSeq}`;
 }
 
-function registerBoundSessionID(sessionID: unknown, memberName?: string): void {
+function registerBoundSessionID(
+  setupState: PluginSetupState,
+  sessionID: unknown,
+  memberName?: string,
+): void {
   // Coordinator bindings are never cached as denied members: the trusted
   // coordinator record keeps spawn/run_create authority, and caching its
   // session would make assertNotBoundMemberSession / the spawn gate
   // reject it as an ordinary bound member (#669 CR).
   if (memberName === "coordinator") return;
-  if (typeof sessionID === "string" && sessionID.trim() !== "") boundMemberSessionIDs.add(sessionID.trim());
+  if (typeof sessionID === "string" && sessionID.trim() !== "") {
+    setupState.boundMemberSessionIDs.add(sessionID.trim());
+  }
 }
 
 /**
- * Forget a session this process bound (#325): called on swarm_kill (every
+ * Forget a session this setup bound (#325): called on swarm_kill (every
  * killed member incl. descendants), so the bound set does not accumulate
  * dead session IDs across kills. (In-memory workflow spawn-depth entries
  * are dropped too; per-project persisted provenance #557 stays on disk —
  * settle cleanup never deletes it.) The registry scan below remains the
  * cross-process binding authority regardless.
  */
-function unregisterBoundSessionID(sessionID: unknown): void {
+function unregisterBoundSessionID(setupState: PluginSetupState, sessionID: unknown): void {
   if (typeof sessionID === "string" && sessionID.trim() !== "") {
-    boundMemberSessionIDs.delete(sessionID.trim());
-    workflowSessionDepths.delete(sessionID.trim());
+    setupState.boundMemberSessionIDs.delete(sessionID.trim());
+    setupState.workflowSessionDepths.delete(sessionID.trim());
   }
 }
 
@@ -1094,6 +1125,7 @@ function eventSessionID(event: unknown): string | null {
  * post-bind record (null for legacy unregistered members).
  */
 function applyFirstTouchBinding(
+  setupState: PluginSetupState,
   runDir: string,
   memberRaw: string,
   callCtx: unknown,
@@ -1122,7 +1154,7 @@ function applyFirstTouchBinding(
   }
   if (member.sessionID === null) {
     const bound = bindMemberSession(runDir, member.name, sessionID, callAgentName(callCtx));
-    registerBoundSessionID(bound.sessionID, bound.name);
+    registerBoundSessionID(setupState, bound.sessionID, bound.name);
     return { member: bound, killed: false };
   }
   if (!sameSessionID(member.sessionID, sessionID)) {
@@ -1134,13 +1166,13 @@ function applyFirstTouchBinding(
     const agent = callAgentName(callCtx);
     if (agent !== undefined) {
       const refreshed = bindMemberSession(runDir, member.name, sessionID, agent);
-      registerBoundSessionID(refreshed.sessionID, refreshed.name);
+      registerBoundSessionID(setupState, refreshed.sessionID, refreshed.name);
       return { member: refreshed, killed: false };
     }
   }
   // Already-bound session verified by this process: remember it for
   // the #243-residual spawn denial even though no bind write was needed.
-  registerBoundSessionID(sessionID, member.name);
+  registerBoundSessionID(setupState, sessionID, member.name);
   return { member, killed: false };
 }
 
@@ -1219,12 +1251,14 @@ interface MonitorRunState {
   warnedQuota: Set<string>;
 }
 
-/** Process-local monitor state by runId+caller (#361 keying; lost on unload). */
-const monitorRunStates = new Map<string, MonitorRunState>();
-
-function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
+/** Per-setup monitor state by runId+caller (#361 keying; lost on unload). */
+function monitorStateFor(
+  setupState: PluginSetupState,
+  runId: string,
+  callerKey: string,
+): MonitorRunState {
   const key = `${runId}::${callerKey}`;
-  let state = monitorRunStates.get(key);
+  let state = setupState.monitorRunStates.get(key);
   if (state === undefined) {
     state = {
       ticksSinceAlert: 0,
@@ -1234,7 +1268,7 @@ function monitorStateFor(runId: string, callerKey: string): MonitorRunState {
       quietSignature: null,
       warnedQuota: new Set<string>(),
     };
-    monitorRunStates.set(key, state);
+    setupState.monitorRunStates.set(key, state);
   }
   return state;
 }
@@ -1872,13 +1906,18 @@ function boundMemberInAnyRun(projectDir: string, sessionID: string): MemberRecor
  * registries throw through to the surrounding guard (fail closed),
  * exactly like the spawn path.
  */
-function effectiveBoundMember(runDir: string, callCtx: unknown, projectDir: string): MemberRecord | null {
+function effectiveBoundMember(
+  setupState: PluginSetupState,
+  runDir: string,
+  callCtx: unknown,
+  projectDir: string,
+): MemberRecord | null {
   const caller = callerBoundMember(runDir, callCtx);
   if (caller !== null) return caller;
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return null;
   const foreign = boundMemberInAnyRun(projectDir, sessionID);
-  if (foreign !== null) registerBoundSessionID(foreign.sessionID, foreign.name);
+  if (foreign !== null) registerBoundSessionID(setupState, foreign.sessionID, foreign.name);
   return foreign;
 }
 
@@ -1900,12 +1939,16 @@ function targetRunBoundMember(runDir: string, callCtx: unknown): MemberRecord | 
  * spawn actions only — loud, never silent. A scan hit is remembered in
  * the set. Never throws into the host.
  */
-function hookSessionIsBoundMember(hostCtx: unknown, sessionID: string): boolean {
-  if (boundMemberSessionIDs.has(sessionID)) return true;
+function hookSessionIsBoundMember(
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+  sessionID: string,
+): boolean {
+  if (setupState.boundMemberSessionIDs.has(sessionID)) return true;
   try {
     const found = boundMemberInAnyRun(resolveCwd(hostCtx), sessionID);
     if (found !== null) {
-      registerBoundSessionID(found.sessionID, found.name);
+      registerBoundSessionID(setupState, found.sessionID, found.name);
       return true;
     }
   } catch (error) {
@@ -1965,10 +2008,15 @@ function boundMemberOwnsStandingRole(member: MemberRecord, role: string): boolea
  * failures propagate as ERROR (fail closed); a trusted coordinator-record
  * binding keeps authority.
  */
-function assertNotBoundMemberSession(toolName: string, callCtx: unknown, projectDir?: string): void {
+function assertNotBoundMemberSession(
+  setupState: PluginSetupState,
+  toolName: string,
+  callCtx: unknown,
+  projectDir?: string,
+): void {
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return;
-  if (boundMemberSessionIDs.has(sessionID)) {
+  if (setupState.boundMemberSessionIDs.has(sessionID)) {
     throw new InputError(
       `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
     );
@@ -1976,7 +2024,7 @@ function assertNotBoundMemberSession(toolName: string, callCtx: unknown, project
   if (projectDir === undefined) return;
   const found = boundMemberInAnyRun(projectDir, sessionID);
   if (found === null) return;
-  registerBoundSessionID(found.sessionID, found.name);
+  registerBoundSessionID(setupState, found.sessionID, found.name);
   if (found.name !== "coordinator") {
     throw new InputError(
       `${toolName} denied: bound member session ${boundedEcho(sessionID)} may not call ${toolName}; the binding is the authority (body gate #659)`,
@@ -2005,6 +2053,7 @@ function assertNotBoundMemberSession(toolName: string, callCtx: unknown, project
  * never coordinator.
  */
 function assertSpawnAllowed(
+  setupState: PluginSetupState,
   runDir: string | undefined,
   callCtx: unknown,
   toolName: string,
@@ -2027,7 +2076,7 @@ function assertSpawnAllowed(
   // process-local bound set and the project-wide registry scan — a bound
   // member passing a different valid runId must still be denied.
   if (runDirBindingMissed) {
-    if (sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+    if (sessionID !== null && setupState.boundMemberSessionIDs.has(sessionID)) {
       throw new InputError(
         `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
       );
@@ -2040,7 +2089,7 @@ function assertSpawnAllowed(
       // callerBoundMember above).
       const foreign = boundMemberInAnyRun(projectDir, sessionID);
       if (foreign !== null) {
-        registerBoundSessionID(foreign.sessionID, foreign.name);
+        registerBoundSessionID(setupState, foreign.sessionID, foreign.name);
         if (foreign.name !== "coordinator") {
           throw new InputError(
             `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
@@ -2076,7 +2125,7 @@ function assertSpawnAllowed(
       `${toolName} spawn denied: host subagent_depth config unreadable: ${detailText(error)}`,
     );
   }
-  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth, inheritedWorkflowDepth());
+  const depth = Math.max(spawnDepthOfSession(setupState, sessionID), persistedDepth, inheritedWorkflowDepth());
   if (depth >= depthBudget) {
     throw new InputError(
       `${toolName} spawn denied: caller session depth ${depth} reached the host subagent_depth budget (${depthBudget}); creating another session would exceed the depth budget`,
@@ -2860,8 +2909,7 @@ interface WorkflowRecord {
   promise?: Promise<void>;
 }
 
-/** Process-local workflow records by workflowId (lost on unload — documented). */
-const workflowRecords = new Map<string, WorkflowRecord>();
+/** Workflow records live per setup in {@link PluginSetupState.workflowRecords} (process-local, lost on unload — documented). */
 
 /**
  * Active workflow execution context (#553): a workflow script's async
@@ -2957,10 +3005,13 @@ function markWorkflowCancelled(record: WorkflowRecord): void {
  * accounted, and everything tracked/pending on live workflow records.
  * Core adds registry-bound and durable-pending-removal IDs on top.
  */
-function provenanceProtectedSessionIDs(extra: readonly string[] = []): Set<string> {
-  const protectedIDs = new Set<string>(boundMemberSessionIDs);
-  for (const id of workflowSessionDepths.keys()) protectedIDs.add(id);
-  for (const record of workflowRecords.values()) {
+function provenanceProtectedSessionIDs(
+  setupState: PluginSetupState,
+  extra: readonly string[] = [],
+): Set<string> {
+  const protectedIDs = new Set<string>(setupState.boundMemberSessionIDs);
+  for (const id of setupState.workflowSessionDepths.keys()) protectedIDs.add(id);
+  for (const record of setupState.workflowRecords.values()) {
     for (const id of record.sessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
     for (const id of record.createdSessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
     for (const id of record.inFlight) protectedIDs.add(id);
@@ -3161,6 +3212,7 @@ interface WorkflowRuntime {
   /** Plugin-accounted spawn depth of the workflow caller (#322). */
   callerDepth: number;
   setupLocationDir: string;
+  setupState: PluginSetupState; // #997 owning setup's process-local state
   toolExecuteRegistry: ReadonlyMap<string, ToolDefinition["execute"]>; // #818 owning setup's registry
   cwdOpt?: string;
   runId?: string;
@@ -4107,9 +4159,9 @@ function workflowHasPendingCleanup(record: WorkflowRecord): boolean {
  * the host cleanup signature is synchronous (`(): string[]`); async errors
  * are logged loudly, never swallowed.
  */
-function cancelWorkflowsForUnload(): number {
+function cancelWorkflowsForUnload(setupState: PluginSetupState): number {
   let cancelled = 0;
-  for (const record of workflowRecords.values()) {
+  for (const record of setupState.workflowRecords.values()) {
     const rt = record.runtime;
     if (record.status === "running" && rt !== undefined) {
       cancelled += 1;
@@ -4128,22 +4180,22 @@ function cancelWorkflowsForUnload(): number {
       });
     }
   }
-  for (const projectDir of new Set([...workflowRecords.values()].flatMap((record) => {
+  for (const projectDir of new Set([...setupState.workflowRecords.values()].flatMap((record) => {
     const dirs: string[] = [];
     if (record.runtime !== undefined) dirs.push(record.runtime.setupLocationDir);
     return dirs;
   }))) {
     const activeIDs = new Set<string>();
-    for (const record of workflowRecords.values()) {
+    for (const record of setupState.workflowRecords.values()) {
       if (record.runtime?.setupLocationDir !== projectDir) continue;
       for (const id of record.sessions) activeIDs.add(id);
       for (const id of record.createdSessions) activeIDs.add(id);
       for (const id of record.inFlight) activeIDs.add(id);
       for (const id of record.pendingSessionRemovals) activeIDs.add(id);
     }
-    for (const id of workflowSessionDepths.keys()) activeIDs.add(id);
+    for (const id of setupState.workflowSessionDepths.keys()) activeIDs.add(id);
     const pendingIDs = new Set<string>();
-    for (const record of workflowRecords.values()) {
+    for (const record of setupState.workflowRecords.values()) {
       if (record.runtime?.setupLocationDir !== projectDir) continue;
       for (const id of record.pendingSessionRemovals) pendingIDs.add(id);
     }
@@ -4151,11 +4203,12 @@ function cancelWorkflowsForUnload(): number {
       if (!pendingIDs.has(id)) setWorkflowDepthActiveBestEffort(projectDir, id, false);
     }
   }
-  workflowRecords.clear();
-  boundMemberSessionIDs.clear();
-  workflowSessionDepths.clear();
-  monitorRunStates.clear();
-  completedSwarmAddKeys.clear();
+  setupState.workflowRecords.clear();
+  setupState.boundMemberSessionIDs.clear();
+  setupState.workflowSessionDepths.clear();
+  setupState.monitorRunStates.clear();
+  setupState.completedSwarmAddKeys.clear();
+  setupState.allWakeBreakerStates.clear();
   return cancelled;
 }
 
@@ -4216,7 +4269,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         if (record.removedSessions.has(sessionID)) { record.pendingSessionRemovals.delete(sessionID); continue; }
         try {
           await removeFn({ sessionID });
-          markWorkflowSessionRemoved(record, sessionID);
+          markWorkflowSessionRemoved(rt, record, sessionID);
           setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, false);
         } catch (error) {
           reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
@@ -4239,8 +4292,8 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
           const marked = markMemberKilled(runDir, memberName);
           const sid = marked.sessionID ?? before.sessionID;
           if (sid !== null) {
-            boundMemberSessionIDs.delete(sid);
-            workflowSessionDepths.delete(sid);
+            rt.setupState.boundMemberSessionIDs.delete(sid);
+            rt.setupState.workflowSessionDepths.delete(sid);
             if (!record.pendingSessionRemovals.has(sid)) {
               setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
             }
@@ -4262,8 +4315,8 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         const marked = markMemberKilled(member.runDir, member.name);
         const sid = marked.sessionID ?? before.sessionID;
         if (sid !== null) {
-          unregisterBoundSessionID(sid);
-          workflowSessionDepths.delete(sid);
+          unregisterBoundSessionID(rt.setupState, sid);
+          rt.setupState.workflowSessionDepths.delete(sid);
           if (!record.pendingSessionRemovals.has(sid)) {
             setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
           }
@@ -4862,7 +4915,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           createdID,
           nextDepth,
           undefined,
-          provenanceProtectedSessionIDs(rt.callerSessionID !== null ? [rt.callerSessionID] : []),
+          provenanceProtectedSessionIDs(
+            rt.setupState,
+            rt.callerSessionID !== null ? [rt.callerSessionID] : [],
+          ),
         );
       } catch (error) {
         if (slotReservation !== null) {
@@ -4886,7 +4942,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       // #322: account this child's spawn depth so a depth-budget caller
       // session cannot reset depth by spawning parentless grandchildren.
-      workflowSessionDepths.set(sessionID, nextDepth);
+      rt.setupState.workflowSessionDepths.set(sessionID, nextDepth);
       setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, true);
       if (resolved.ephemeralMember !== undefined) {
         const runDir = wfRunDir(rt);
@@ -4897,7 +4953,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
             `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(sessionID, resolved.ephemeralMember);
+        registerBoundSessionID(rt.setupState, sessionID, resolved.ephemeralMember);
       }
     }
     assertBudgetScopeActive();
@@ -6294,7 +6350,13 @@ function planSchema(): ToolInputSchema {
   };
 }
 
-function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<string> = new Set(), toolExecuteRegistry: ToolExecuteRegistry = new Map()): void {
+function registerTools(
+  ctx: unknown,
+  editor: ToolEditor,
+  alreadyRegistered: Set<string> = new Set(),
+  toolExecuteRegistry: ToolExecuteRegistry = new Map(),
+  setupState: PluginSetupState = createSetupState(),
+): void {
   editor.namespace({
     name: "teamwork",
     description: "Teamwork swarm tools: run lifecycle + shared board (§4.1).",
@@ -6350,7 +6412,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("ping", callCtx, resolveCwd(ctx));
+        assertNotBoundMemberSession(setupState, "ping", callCtx, resolveCwd(ctx));
         const message = optionalString(record, "message");
         if (message !== undefined && unicodeCodePointLength(message) > MAX_PING_MESSAGE_CHARS) {
           throw new InputError(`message must be at most ${MAX_PING_MESSAGE_CHARS} characters (got ${unicodeCodePointLength(message)})`);
@@ -6380,7 +6442,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["goal"]);
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_create", callCtx, resolveCwd(ctx));
+        assertNotBoundMemberSession(setupState, "run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
         const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
         return jsonResult({ runId: handle.runId, path: handle.runDir });
@@ -6402,7 +6464,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("run_list", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("run_list", callCtx, resolveCwd(ctx));
+        assertNotBoundMemberSession(setupState, "run_list", callCtx, resolveCwd(ctx));
         return jsonResult(listRunsDetailed(resolveCwd(ctx)));
       }),
   });
@@ -6463,7 +6525,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         assertBoardPostIdentity(from, callCtx);
         const runDir = runDirFor(ctx, runId);
-        assertBoardPostStandingRoleBinding(runDir, from, callCtx, resolveCwd(ctx));
+        assertBoardPostStandingRoleBinding(setupState, runDir, from, callCtx, resolveCwd(ctx));
         // #588: absent channel defaults to author channels[0]; explicit wins.
         const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
         // #937: refuse role="narrator" before first-touch binding or append.
@@ -6471,7 +6533,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           throw new InputError("board_post denied: narrator is files-only and must never post to the board");
         }
         // Tier 3C first-touch binding (§Q3): bind/verify before append; different session or killed errors.
-        applyFirstTouchBinding(runDir, from, callCtx, "error");
+        applyFirstTouchBinding(setupState, runDir, from, callCtx, "error");
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding run before either append). Both message and
@@ -6545,7 +6607,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
         wakesMember({ text: "" }, member);
         const memberEntry = registryMemberEntry(runDir, member);
-        assertCoordinatorReceiptBindingVeto(runDir, member, callCtx, resolveCwd(ctx));
+        assertCoordinatorReceiptBindingVeto(setupState, runDir, member, callCtx, resolveCwd(ctx));
         const messages = readBoardForMemberView(runDir, channelFilter, sinceSeq, memberEntry.member);
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
@@ -6674,7 +6736,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         if (targetKey === "coordinator") {
-          const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+          const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
           // #655: a bound non-coordinator member's binding vetoes its
           // claimed coordinator agent (spawn doctrine, all gates).
           const coordinatorClaimVetoed =
@@ -6694,7 +6756,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // unbound registered member binds to this session; a different
         // live session is a hard ERROR. A killed member is NOT an error
         // here — the loop answers with the killed outcome below.
-        const binding = applyFirstTouchBinding(runDir, member, callCtx, "outcome");
+        const binding = applyFirstTouchBinding(setupState, runDir, member, callCtx, "outcome");
         const receiptFailures: string[] = [];
         // #440: collected receipt failures are reported (loud signal)
         // before every outcome return below — previously the array was
@@ -6721,7 +6783,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #372 breaker state for this (run, member, caller session); a
         // suppressed @all episode in this call is flagged on the timeout
         // return so the suppression is diagnosable, never silent.
-        const allBreaker = allWakeBreakerFor(runDir, targetKey, callCtx);
+        const allBreaker = allWakeBreakerFor(setupState, runDir, targetKey, callCtx);
         let suppressedAllEpisode = false;
         for (;;) {
           if (callAborted(callCtx)) {
@@ -6855,7 +6917,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           );
         }
         const runDir = runDirFor(ctx, runId);
-        assertViewWriteBindingVeto(runDir, agent, callCtx, resolveCwd(ctx));
+        assertViewWriteBindingVeto(setupState, runDir, agent, callCtx, resolveCwd(ctx));
         writeView(runDir, view);
         return jsonResult({ ok: true, runId });
       }),
@@ -6894,7 +6956,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // non-coordinator member does not gain plan_write by claiming
         // the coordinator agent (mirrors assertSpawnAllowed). A bound
         // coordinator record is not vetoed.
-        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         if (boundCaller !== null && boundCaller.name !== "coordinator") {
           throw new InputError(
             `plan_write denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not write plan as coordinator; the binding is the authority, only the coordinator may write plan.json`,
@@ -6966,7 +7028,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const runDir = runDirFor(ctx, runId);
         // #322 spawn gate (before fork/effort host reads and any creation):
         // bound members and swarm-role agents must not spawn via this tool.
-        const callerSpawnDepth = assertSpawnAllowed(runDir, callCtx, "swarm_add", resolveCwd(ctx));
+        const callerSpawnDepth = assertSpawnAllowed(setupState, runDir, callCtx, "swarm_add", resolveCwd(ctx));
         // #377 positive authorization: swarm_add posts its brief AS
         // coordinator and stamps parentMember="coordinator" — that
         // attribution is only truthful for a real coordinator caller.
@@ -7092,7 +7154,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               owner.createdSessions.delete(lateSessionID);
             }
           }
-          unregisterBoundSessionID(lateSessionID);
+          unregisterBoundSessionID(setupState, lateSessionID);
           return throwSwarmAddWorkflowTripped();
         };
         const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, modelRef, effort, workspaceProvided, workspaceMode);
@@ -7169,7 +7231,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               }
             }
             const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
-            if (!completedSwarmAddKeys.has(completionKey)) {
+            if (!setupState.completedSwarmAddKeys.has(completionKey)) {
               const resumeMetadata =
                 `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
               // #657: recheck immediately before the resume prompt.
@@ -7181,7 +7243,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
                   `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist, brief board seq ${briefPost.seq}): ${detailText(error)}`,
                 );
               }
-              completedSwarmAddKeys.add(completionKey);
+              setupState.completedSwarmAddKeys.add(completionKey);
             }
             membersOut.push({
               name: memberName,
@@ -7315,6 +7377,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               persistedDepth,
               undefined,
               provenanceProtectedSessionIDs(
+                setupState,
                 callSessionID(callCtx) !== null ? [String(callSessionID(callCtx))] : [],
               ),
             );
@@ -7348,8 +7411,8 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
             );
           }
-          registerBoundSessionID(sessionID, memberName);
-          workflowSessionDepths.set(sessionID, persistedDepth);
+          registerBoundSessionID(setupState, sessionID, memberName);
+          setupState.workflowSessionDepths.set(sessionID, persistedDepth);
           // #657: recheck before the board post; a tripped workflow discards
           // the just-bound session instead of posting/prompting it.
           if (swarmAddWorkflowTripped()) {
@@ -7403,7 +7466,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
             );
           }
-          completedSwarmAddKeys.add(swarmAddCompletionKey(runDir, memberName, sessionID, briefMessage.seq));
+          setupState.completedSwarmAddKeys.add(swarmAddCompletionKey(runDir, memberName, sessionID, briefMessage.seq));
           membersOut.push({
             name: memberName,
             sessionID,
@@ -7455,7 +7518,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // regardless of the member's role, including custom non-standing roles
         // that are absent from the standing-role deny sets.
         // A bound standing-role verifier (or coordinator record) is not vetoed.
-        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         if (boundCaller !== null) {
           if (boundCaller.state === "killed") {
             throw new InputError(
@@ -7575,7 +7638,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (target.name === "coordinator") {
           throw new InputError("swarm_kill denied: the coordinator cannot be killed");
         }
-        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         const parentCaller = targetRunBoundMember(runDir, callCtx);
         // #655: binding over claim — a bound non-coordinator member's
         // claimed coordinator agent contributes no authority here; its
@@ -7772,7 +7835,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             }
             // #325: forget the killed session locally (registry scan
             // remains the cross-process authority for its record).
-            unregisterBoundSessionID(sid);
+            unregisterBoundSessionID(setupState, sid);
             if (sessionRemoved) {
               setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
             }
@@ -7853,7 +7916,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt denied: member ${target.name} is unbound (no session to prompt); create/resume it with swarm_add first`,
           );
         }
-        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         const parentCaller = targetRunBoundMember(runDir, callCtx);
         // #655: binding over claim (see swarm_kill) — parentMember
         // authority is unaffected by the coordinator-claim veto.
@@ -7883,7 +7946,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
             `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
           );
         }
-        registerBoundSessionID(target.sessionID, target.name);
+        registerBoundSessionID(setupState, target.sessionID, target.name);
         // Best-effort receipt: the prompt already landed, so a registry
         // write failure never fails the revival (board/session are truth).
         const receiptFailures: string[] = [];
@@ -7935,7 +7998,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // non-coordinator member cannot reach the coordinator
         // self-switch branch or the named-target gate by claiming the
         // coordinator agent — see the named-target check below.
-        const callerMember = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         const parentCaller = targetRunBoundMember(runDir, callCtx);
         const targetName = nameOpt ?? parentCaller?.name;
         if (targetName === undefined) {
@@ -8076,7 +8139,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession("swarm_models", callCtx, resolveCwd(ctx));
+        assertNotBoundMemberSession(setupState, "swarm_models", callCtx, resolveCwd(ctx));
         const listFn = requireHostModelFn(ctx, "list");
         let rawList: unknown;
         try {
@@ -8187,7 +8250,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #655: binding is the authority — a claimed coordinator agent
         // does not authorize a session bound to a non-coordinator
         // member. A bound coordinator record is not vetoed.
-        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         if (boundCaller !== null && boundCaller.name !== "coordinator") {
           throw new InputError(
             `swarm_title denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not set title as coordinator; the binding is the authority, only the coordinator may set the run title`,
@@ -8296,7 +8359,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // #724: binding over claimed coordinator — resolve the effective
         // bound caller (claimed run then project-wide registry scan) and
         // veto coordinator authority for any non-coordinator member record.
-        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         const coordinatorClaimVetoed =
           coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
         const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
@@ -8405,7 +8468,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // exact-monitor-role member may run the tick as monitor, and a killed
         // bound member retains no standing-role authority in any run. No
         // state/quota scan/board post before denial.
-        const boundCaller = effectiveBoundMember(runDir, callCtx, resolveCwd(ctx));
+        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         if (boundCaller !== null) {
           if (boundCaller.state === "killed") {
             throw new InputError(
@@ -8428,7 +8491,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         }
         // #361: episode state is per caller session (fallback: agent), so a
         // monitor caller and a coordinator caller never interleave counters.
-        const state = monitorStateFor(runId, callSessionID(callCtx) ?? agent);
+        const state = monitorStateFor(setupState, runId, callSessionID(callCtx) ?? agent);
         const nonMonitorHeadSeq = (
           board: readonly BoardMessage[],
           members: readonly MemberRecord[],
@@ -8808,6 +8871,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         // runId there is no runDir — pass the project dir so the gate can
         // scan registries for cross-process bindings.
         const callerDepth = assertSpawnAllowed(
+          setupState,
           runDir,
           callCtx,
           "workflow_run",
@@ -8877,7 +8941,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           }
           argsSnapshot = snapshotWorkflowArgs(rawArgs, MAX_WORKFLOW_ARGS_BYTES);
         }
-        workflowRecords.set(workflowId, record);
+        setupState.workflowRecords.set(workflowId, record);
         if (parentWorkflow !== undefined) parentWorkflow.children.add(record);
         const rt: WorkflowRuntime = {
           hostCtx: ctx,
@@ -8886,6 +8950,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
           callerAgent: callAgentName(callCtx),
           callerDepth,
           setupLocationDir,
+          setupState,
           toolExecuteRegistry,
           ...(cwdOpt !== undefined ? { cwdOpt } : {}),
           ...(runId !== undefined ? { runId } : {}),
@@ -8981,8 +9046,22 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         if (cancel !== undefined && typeof cancel !== "boolean") {
           throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
         }
-        const record = workflowRecords.get(workflowId);
+        const record = setupState.workflowRecords.get(workflowId);
         if (record === undefined) {
+          if (cancel === true && foreignWorkflowRecordExists(setupState, workflowId)) {
+            // #997: a workflow owned by another setup (project) is not
+            // disclosed and not cancellable here; cancellation is idempotent,
+            // so report cancelled:false without touching the foreign record.
+            return jsonResult({
+              workflowId,
+              status: "failed",
+              cancelled: false,
+              error: {
+                name: "InputError",
+                message: `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
+              },
+            });
+          }
           throw new InputError(
             `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
           );
@@ -9007,13 +9086,13 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
         const resolveStatusBoundMember = (): MemberRecord | null => {
           const runtimeRunDir = record.runtime?.runDir;
           if (runtimeRunDir !== undefined) {
-            return effectiveBoundMember(runtimeRunDir, callCtx, resolveCwd(ctx));
+            return effectiveBoundMember(setupState, runtimeRunDir, callCtx, resolveCwd(ctx));
           }
           const sid = callSessionID(callCtx);
           if (sid === null) return null;
           const found = boundMemberInAnyRun(resolveCwd(ctx), sid);
           if (found !== null && found.name !== "coordinator") {
-            registerBoundSessionID(found.sessionID, found.name);
+            registerBoundSessionID(setupState, found.sessionID, found.name);
           }
           return found;
         };
@@ -9025,7 +9104,7 @@ function registerTools(ctx: unknown, editor: ToolEditor, alreadyRegistered: Set<
               `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
           }
-          if (boundCaller === null && sessionID !== null && boundMemberSessionIDs.has(sessionID)) {
+          if (boundCaller === null && sessionID !== null && setupState.boundMemberSessionIDs.has(sessionID)) {
             throw new InputError(
               `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
             );
@@ -9181,10 +9260,14 @@ function monitorCallAborted(callCtx: unknown): boolean {
 }
 
 /** #881: a confirmed session.remove is global truth — every record tracking the ID clears pending/inFlight/provenance without losing createdSessions budget counts (#553). */
-function markWorkflowSessionRemoved(record: WorkflowRecord, sessionID: string): void {
-  unregisterBoundSessionID(sessionID);
+function markWorkflowSessionRemoved(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionID: string,
+): void {
+  unregisterBoundSessionID(rt.setupState, sessionID);
   const owners = new Set<WorkflowRecord>([record]);
-  for (const candidate of workflowRecords.values()) {
+  for (const candidate of rt.setupState.workflowRecords.values()) {
     if (
       candidate.createdSessions.has(sessionID) ||
       candidate.pendingSessionRemovals.has(sessionID) ||
@@ -11716,7 +11799,12 @@ function verifierShellMutation(event: unknown): string | null {
  * Read/config failures deny spawn loudly (loudSignal warn + returned
  * denial reason) instead of silently loosening. Returns null to allow.
  */
-function hookSpawnDepthDenial(hostCtx: unknown, sessionID: string | null, suffix: string): string | null {
+function hookSpawnDepthDenial(
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+  sessionID: string | null,
+  suffix: string,
+): string | null {
   const projectDir = resolveCwd(hostCtx);
   let persistedDepth = 0;
   try {
@@ -11735,7 +11823,7 @@ function hookSpawnDepthDenial(hostCtx: unknown, sessionID: string | null, suffix
     loudSignal(hostCtx, "warn", `[teamwork] WARN: ${reason}`);
     return reason;
   }
-  const depth = Math.max(spawnDepthOfSession(sessionID), persistedDepth, inheritedWorkflowDepth());
+  const depth = Math.max(spawnDepthOfSession(setupState, sessionID), persistedDepth, inheritedWorkflowDepth());
   if (depth >= budget) {
     return `subagent spawn denied: session ${boundedEcho(sessionID ?? "<unknown>")} at workflow depth ${depth} reached host subagent_depth budget (${budget}) ${suffix}`;
   }
@@ -11776,7 +11864,11 @@ function assertHookEventFieldsReadable(event: Record<string, unknown>): void {
   if (isRecord(infoSession)) read(infoSession, ["id", "sessionID"]);
 }
 
-function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHandler {
+function permissionEvaluateHandler(
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx?: unknown,
+): HookHandler {
   return (event) => {
     let eventFieldsUnreadable = false;
     try {
@@ -11820,7 +11912,7 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
         // #551: plugin-accounted workflow depth is parentless on the host,
         // so host subagent/task spawn hooks must consult the depth map —
         // at the host subagent_depth budget any agent identity is denied.
-        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
@@ -11829,7 +11921,12 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
             "permission.evaluate",
           );
         } else {
-          const depthDenied = hookSpawnDepthDenial(hostCtx, boundSessionID, `(agent ${display})`);
+          const depthDenied = hookSpawnDepthDenial(
+            setupState,
+            hostCtx,
+            boundSessionID,
+            `(agent ${display})`,
+          );
           if (depthDenied !== null) {
             markDenied(event, notes, depthDenied, hostCtx, "permission.evaluate");
           }
@@ -11884,7 +11981,11 @@ function permissionEvaluateHandler(notes: string[], hostCtx?: unknown): HookHand
   };
 }
 
-function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandler {
+function toolExecuteBeforeHandler(
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx?: unknown,
+): HookHandler {
   return (event) => {
     let eventFieldsUnreadable = false;
     try {
@@ -11937,7 +12038,7 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
         const boundSessionID = eventSessionID(event);
         // #551: workflow-created sessions are parentless host roots; the
         // plugin depth map enforces the host subagent_depth budget here too.
-        if (boundSessionID !== null && hookSessionIsBoundMember(hostCtx, boundSessionID)) {
+        if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
           markDenied(
             event,
             notes,
@@ -11946,7 +12047,12 @@ function toolExecuteBeforeHandler(notes: string[], hostCtx?: unknown): HookHandl
             "tool.execute.before",
           );
         } else {
-          const depthDenied = hookSpawnDepthDenial(hostCtx, boundSessionID, `(tool ${boundedEcho(toolName)})`);
+          const depthDenied = hookSpawnDepthDenial(
+            setupState,
+            hostCtx,
+            boundSessionID,
+            `(tool ${boundedEcho(toolName)})`,
+          );
           if (depthDenied !== null) {
             markDenied(event, notes, depthDenied, hostCtx, "tool.execute.before");
           }
@@ -12020,9 +12126,10 @@ function registerHooks(
     cleanupCalled: () => boolean;
     retainDispose: (label: string, dispose: () => unknown) => void;
   },
+  setupState: PluginSetupState = createSetupState(),
 ): Record<string, HookHandler> {
-  const permissionEvaluate = permissionEvaluateHandler(notes, ctx);
-  const toolExecuteBefore = toolExecuteBeforeHandler(notes, ctx);
+  const permissionEvaluate = permissionEvaluateHandler(notes, setupState, ctx);
+  const toolExecuteBefore = toolExecuteBeforeHandler(notes, setupState, ctx);
   const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => unknown }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
@@ -12262,9 +12369,19 @@ function transformWatchdogMs(): number {
   return TRANSFORM_WATCHDOG_DEFAULT_MS;
 }
 
-/** Exported for tests only (#294): process-local workflow record count. Kept off the shipped plugin object, whose shape is exactly `{id, setup}` per the host contract (GROUND_TRUTH §9) — the #404 exported-for-test module precedent (`assertInside` in core). */
+/** Exported for tests only (#294): process-local workflow record count across live setups. Kept off the shipped plugin object, whose shape is exactly `{id, setup}` per the host contract (GROUND_TRUTH §9) — the #404 exported-for-test module precedent (`assertInside` in core). */
 export function workflowRecordCountForTest(): number {
-  return workflowRecords.size;
+  let count = 0;
+  for (const state of liveSetupStates) count += state.workflowRecords.size;
+  return count;
+}
+
+/** #997: true when another live setup owns this workflowId (never the caller's own state). */
+function foreignWorkflowRecordExists(ownState: PluginSetupState, workflowId: string): boolean {
+  for (const state of liveSetupStates) {
+    if (state !== ownState && state.workflowRecords.has(workflowId)) return true;
+  }
+  return false;
 }
 
 /** Exact model-pin equality (#772): id, providerID and variant must all match. */
@@ -12288,6 +12405,7 @@ function memberModelRefLabel(ref: MemberModelRef): string {
  * member (or as oneself) is untouched.
  */
 function assertBoardPostStandingRoleBinding(
+  setupState: PluginSetupState,
   runDir: string,
   from: string,
   callCtx: unknown,
@@ -12296,7 +12414,7 @@ function assertBoardPostStandingRoleBinding(
   const authorKey = from.trim().replace(/^@+/, "").toLowerCase();
   const authorRole = standingRoleOfAuthor(authorKey);
   if (authorRole === null) return;
-  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, projectDir);
   if (boundCaller === null) return;
   if (boundCaller.state === "killed") {
     throw new InputError(
@@ -12327,6 +12445,7 @@ function assertBoardPostStandingRoleBinding(
  * records and ordinary member reads keep their behavior.
  */
 function assertCoordinatorReceiptBindingVeto(
+  setupState: PluginSetupState,
   runDir: string,
   member: string,
   callCtx: unknown,
@@ -12334,7 +12453,7 @@ function assertCoordinatorReceiptBindingVeto(
 ): void {
   const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
   if (memberKey !== "coordinator" || !isCoordinatorAgent(callCtx)) return;
-  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, projectDir);
   if (boundCaller !== null && boundCaller.name !== "coordinator") {
     throw new InputError(
       `board_read denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not read as coordinator; the binding is the authority, only the coordinator may read as member "coordinator"`,
@@ -12350,12 +12469,13 @@ function assertCoordinatorReceiptBindingVeto(
  * role members keep their write right.
  */
 function assertViewWriteBindingVeto(
+  setupState: PluginSetupState,
   runDir: string,
   agent: string,
   callCtx: unknown,
   projectDir: string,
 ): void {
-  const boundCaller = effectiveBoundMember(runDir, callCtx, projectDir);
+  const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, projectDir);
   if (boundCaller === null) return;
   if (boundCaller.state === "killed") {
     throw new InputError(
@@ -12633,6 +12753,9 @@ const plugin = {
     // dispatch and host bare-name alias resolution — never shared across
     // setups, and released by this setup's cleanup on unload.
     const toolExecuteRegistry: ToolExecuteRegistry = new Map();
+    // #997: per-setup workflow records + binding/monitor/depth caches,
+    // isolated exactly like the execute registry above.
+    const setupState = createSetupState();
     let transformAccepted = false;
     let transformFired = false;
     // #782: a thenable transform registration that rejects is a settled
@@ -12795,7 +12918,7 @@ const plugin = {
                 },
               };
               try {
-                registerTools(hostCtx, safeEditor, cumulativeRegistered, toolExecuteRegistry);
+                registerTools(hostCtx, safeEditor, cumulativeRegistered, toolExecuteRegistry, setupState);
               } catch (error) {
                 localOtherFailure = true;
                 fail(`registerTools failed: ${errorMessage(error)}`);
@@ -12882,10 +13005,15 @@ const plugin = {
     // Hooks section (isolated per attempt inside registerHooks).
     let hooks: Record<string, HookHandler> = {};
     try {
-      hooks = registerHooks(hostCtx, notes, {
-        cleanupCalled: () => cleanupCalled,
-        retainDispose: retainRegistrationDispose,
-      });
+      hooks = registerHooks(
+        hostCtx,
+        notes,
+        {
+          cleanupCalled: () => cleanupCalled,
+          retainDispose: retainRegistrationDispose,
+        },
+        setupState,
+      );
     } catch (error) {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
@@ -12919,7 +13047,8 @@ const plugin = {
           }
         }
         invokeRetainedRegistrationDisposes();
-        const cancelledOnUnload = cancelWorkflowsForUnload();
+        const cancelledOnUnload = cancelWorkflowsForUnload(setupState);
+        liveSetupStates.delete(setupState);
         // #818: release this setup's execute closures on unload; other setups
         // in the same process keep their own isolated registries.
         toolExecuteRegistry.clear();

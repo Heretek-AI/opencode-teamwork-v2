@@ -6557,11 +6557,47 @@ export function removeAddedMember(
 }
 
 /**
+ * #986: project-wide session-uniqueness scan. A session may bind at most one
+ * member record across all runs of the project, including killed tombstones
+ * (#831 extended cross-run). The current run is excluded because its registry
+ * is already checked under the members lock; a corrupt sibling run is
+ * reported/scanned fail-closed (mirrors the plugin's bound-member scan).
+ */
+function sessionBoundInOtherRun(
+  projectDir: string,
+  currentRunDir: string,
+  boundSessionID: string,
+  options?: MembersOptions,
+): boolean {
+  const listing = listRunsDetailed(projectDir, options);
+  const current = resolve(currentRunDir);
+  for (const corrupt of listing.corrupt) {
+    if (resolve(corrupt.runDir) === current) continue;
+    let found: MemberRecord | null = null;
+    try {
+      found = memberBySession(corrupt.runDir, boundSessionID, options);
+    } catch (error) {
+      fail(
+        "invalid_member",
+        `session ${boundedEcho(boundSessionID)} uniqueness check failed closed: corrupt run ${corrupt.runId} (${corrupt.code}): ${errorMessage(error)}`,
+      );
+    }
+    if (found !== null) return true;
+  }
+  for (const run of listing.runs) {
+    if (resolve(run.runDir) === current) continue;
+    if (memberBySession(run.runDir, boundSessionID, options) !== null) return true;
+  }
+  return false;
+}
+
+/**
  * Bind a member to a host session (first-touch or coordinator-declared).
  * Idempotent for the same sessionID (and any same agent/role options); a
  * live member bound to a different sessionID refuses rebind, as does a
  * killed member. A session already bound to any other member record (including a
- * killed tombstone, #831) refuses binding. An optional `options.role` updates the
+ * killed tombstone, #831) in this run or any other run of the project (#986)
+ * refuses binding. An optional `options.role` updates the
  * registry role in the same atomic write (#586), validated against the role pattern.
  */
 export function bindMemberSession(
@@ -6572,6 +6608,7 @@ export function bindMemberSession(
   options?: BindMemberSessionOptions,
 ): MemberRecord {
   const dir = assertContainedRunDir(runDir, options);
+  const run = loadRun(dir, options);
   const boundSessionID = requireRegistryString(sessionID, "sessionID").trim();
   let boundAgent: string | null | undefined;
   if (agent !== undefined) {
@@ -6597,12 +6634,13 @@ export function bindMemberSession(
     }
     if (
       member.sessionID === null &&
-      registry.members.some(
+      (registry.members.some(
         (other) =>
           other.name !== member.name &&
           other.sessionID !== null &&
           other.sessionID.trim() === boundSessionID,
-      )
+      ) ||
+        sessionBoundInOtherRun(run.projectDir, dir, boundSessionID, options))
     ) {
       return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
     }
