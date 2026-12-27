@@ -52,13 +52,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// Session IDs are unique across the whole file/project: a host session may
+// bind only one member record project-wide (#986).
+let sessionCounter = 0;
+
 function setupPlugin(options: HostOptions = {}): Captured {
   const tools: ToolDefinition[] = [];
   const calls: HostCall[] = [];
   const record = (api: "session" | "model", method: string, arg?: unknown): void => {
     calls.push({ api, method, arg });
   };
-  let sessionCounter = 0;
   const session: Record<string, (arg?: unknown) => Promise<unknown>> = {
     create: async (arg?: unknown) => {
       record("session", "create", arg);

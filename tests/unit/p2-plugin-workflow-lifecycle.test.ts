@@ -537,9 +537,13 @@ describe("#555 workflow cancel/unload race", () => {
       expect(await waitFor(contextCalled, 1000)).toBe(true);
       await sleep(30);
       expect(captured.host.sessions.has(child)).toBe(true);
+      const recordsBeforeCleanup = workflowRecordCountForTest();
+      expect(recordsBeforeCleanup).toBeGreaterThanOrEqual(1);
       captured.cleanup();
       cleanupCalled = true;
-      expect(workflowRecordCountForTest()).toBe(0);
+      // #997: cleanup releases only this setup's state (other live setups'
+      // records, if any, are untouched), so the count drops by this setup's one record.
+      expect(workflowRecordCountForTest()).toBe(recordsBeforeCleanup - 1);
       const removedPromptly = await waitFor(
         () => captured.host.removedSessions.has(child) && !captured.host.sessions.has(child),
         1200,

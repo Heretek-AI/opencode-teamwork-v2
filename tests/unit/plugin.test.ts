@@ -6534,6 +6534,8 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(first["status"]).toBe("running");
     const child = String((first["sessions"] as string[])[0] ?? "");
     expect(child).not.toBe("");
+    const recordsBeforeCleanup = workflowRecordCountForTest();
+    expect(recordsBeforeCleanup).toBeGreaterThanOrEqual(1);
     const notes = cleanup();
     expect(notes.join("\n")).toContain("cleanup: plugin unloaded");
     // Unload initiates cancellation asynchronously: poll for the interrupt+remove.
@@ -6542,7 +6544,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     }
     expect(interruptedSessions(captured)).toContain(child);
     expect(captured.host.removedSessions.has(child)).toBe(true);
-    expect(workflowRecordCountForTest()).toBe(0);
+    // #997: cleanup releases only this setup's state; the count drops by
+    // this setup's one workflow record without wiping other live setups.
+    expect(workflowRecordCountForTest()).toBe(recordsBeforeCleanup - 1);
   });
 
   test("workflow_run validation: description/waitMs/cwd/unknown fields are ERROR content", async () => {
