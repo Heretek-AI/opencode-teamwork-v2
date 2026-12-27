@@ -4,6 +4,24 @@
 # trace-agy.sh harness with an explicit --gateway-model allowlist.
 set -euo pipefail
 
+# Isolate the optional magpie upstream key from env/argv/proc surfaces before
+# any child starts: move it off the environment into an anonymous pipe fd and
+# re-exec this script, so the long-lived shell's /proc environment is clean.
+if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
+  _agy_sandbox_magpie_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
+  unset AGY_SANDBOX_MAGPIE_KEY
+  exec 3< <(printf '%s\n' "$_agy_sandbox_magpie_key")
+  unset _agy_sandbox_magpie_key
+  export AGY_SANDBOX_INTERNAL_KEY_FD=3
+  exec bash "$0" "$@"
+fi
+MAGPIE_KEY=""
+if [ "${AGY_SANDBOX_INTERNAL_KEY_FD:-}" = "3" ]; then
+  IFS= read -r MAGPIE_KEY <&3 || true
+  exec 3<&-
+  unset AGY_SANDBOX_INTERNAL_KEY_FD
+fi
+
 export HOME="${AGY_SANDBOX_HOME:-/sandbox/home}"
 WORKSPACE="${AGY_SANDBOX_WORKSPACE:-/workspace}"
 TEAM_ID="${AGY_SANDBOX_TEAM_ID:-sandbox}"
@@ -51,6 +69,7 @@ PYEOF
 }
 
 if [ "$BACKEND" = "mock" ]; then
+  unset MAGPIE_KEY
   scenario="${AGY_SANDBOX_SCENARIO:-/sandbox/scenario.json}"
   if [ ! -f "$scenario" ]; then
     scenario="/opt/agy-sandbox/scenarios/teamwork-smoke.json"
@@ -66,16 +85,20 @@ if [ "$BACKEND" = "mock" ]; then
 elif [ "$BACKEND" = "magpie" ]; then
   upstream="${AGY_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}"
   upstream_model="${AGY_SANDBOX_MAGPIE_MODEL:-group/agy-teamwork}"
-  upstream_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
+  upstream_key="${MAGPIE_KEY:-magpie-agy}"
+  unset MAGPIE_KEY
+  # Feed the key via stdin only; it never appears in argv or the environment.
   python3 -u /opt/agy-sandbox/alias_proxy.py \
     --listen-host 127.0.0.1 \
     --port "$PORT" \
     --upstream "$upstream" \
     --map "${MODEL}=${upstream_model}" \
-    --upstream-key "$upstream_key" \
+    --upstream-key-stdin \
     --log "$WORKSPACE/.agy-sandbox/proxy-requests.jsonl" \
-    >"$WORKSPACE/.agy-sandbox/proxy-server.log" 2>&1 &
+    >"$WORKSPACE/.agy-sandbox/proxy-server.log" 2>&1 \
+    < <(printf '%s\n' "$upstream_key") &
   BACKEND_PID=$!
+  unset upstream_key
 else
   echo "ERROR: AGY_SANDBOX_BACKEND must be 'mock' or 'magpie' (got '$BACKEND')" >&2
   exit 64

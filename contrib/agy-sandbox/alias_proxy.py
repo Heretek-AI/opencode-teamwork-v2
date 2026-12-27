@@ -61,6 +61,14 @@ def redact_path_query(path: str) -> str:
     )
 
 
+_URL_WITH_QUERY = re.compile(r"\S*\?\S*")
+
+
+def redact_log_line(line: str) -> str:
+    """Redact credential query params in any URL/path token in a log line."""
+    return _URL_WITH_QUERY.sub(lambda match: redact_path_query(match.group(0)), line)
+
+
 class ProxyState:
     def __init__(
         self, upstream: str, model_map: dict[str, str], upstream_key: str, log_path: str
@@ -120,7 +128,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "agy-sandbox-alias-proxy/1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        message = fmt % args if args else fmt
+        sys.stderr.write("%s %s\n" % (self.address_string(), redact_log_line(message)))
 
     @property
     def state(self) -> ProxyState:
@@ -235,8 +244,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
+                self.wfile.flush()
                 while True:
-                    chunk = response.read(4096)
+                    # read1 returns whatever upstream bytes are available now
+                    # instead of blocking until a full read buffer accumulates.
+                    chunk = response.read1(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
@@ -327,10 +339,20 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="AGY_MODEL=UPSTREAM_MODEL (repeatable)",
     )
-    parser.add_argument("--upstream-key", default="")
+    parser.add_argument(
+        "--upstream-key-stdin",
+        action="store_true",
+        help=(
+            "read the upstream bearer key from the first stdin line "
+            "(keeps secrets out of argv/environ)"
+        ),
+    )
     parser.add_argument("--log", required=True)
     args = parser.parse_args(argv)
-    state = ProxyState(args.upstream, parse_map(args.map), args.upstream_key, args.log)
+    upstream_key = ""
+    if args.upstream_key_stdin:
+        upstream_key = sys.stdin.readline().rstrip("\r\n")
+    state = ProxyState(args.upstream, parse_map(args.map), upstream_key, args.log)
     server = ProxyServer((args.listen_host, args.port), ProxyHandler, state)
     actual_port = server.server_address[1]
     print(f"PROXY_LISTENING {actual_port}", flush=True)

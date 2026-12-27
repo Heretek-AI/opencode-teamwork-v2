@@ -123,8 +123,13 @@ Then run:
 proxy reaches host magpie at `http://127.0.0.1:3425` (magpie binds loopback
 only). Overrides: `AGY_SANDBOX_MAGPIE_URL`, `AGY_SANDBOX_MAGPIE_MODEL`
 (default `group/agy-teamwork`), `AGY_SANDBOX_MAGPIE_KEY` (default
-`magpie-agy`; pass secrets via the environment, never commit them). Verify
-with `magpie groups`; do not put the key in the image.
+`magpie-agy`; pass secrets via the host environment, never commit them).
+`compose.yaml` does not declare the key: `run.sh` forwards it only at runtime
+with `docker compose run -e AGY_SANDBOX_MAGPIE_KEY` (direct Compose users must
+pass the same `-e`). The entrypoint moves the key to an anonymous pipe fd,
+`alias_proxy.py --upstream-key-stdin` reads it from stdin (never argv), and the
+key is absent from the proxy/agy environment before agy or the trace harness
+starts. Verify with `magpie groups`; do not put the key in the image.
 
 The proxy request log lands at
 `<workspace>/.agy-sandbox/proxy-requests.jsonl` and is captured in the

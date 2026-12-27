@@ -60,13 +60,20 @@ def redact_path_query(path: str) -> str:
         return path
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     redacted = [
-        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v)
-        for k, v in pairs
+        (k, "[REDACTED]" if k.lower() in REDACTED_QUERY_PARAMS else v) for k, v in pairs
     ]
     query = urllib.parse.urlencode(redacted, safe="[]")
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment)
     )
+
+
+_URL_WITH_QUERY = re.compile(r"\S*\?\S*")
+
+
+def redact_log_line(line: str) -> str:
+    """Redact credential query params in any URL/path token in a log line."""
+    return _URL_WITH_QUERY.sub(lambda match: redact_path_query(match.group(0)), line)
 
 
 def estimate_tokens(value: Any) -> int:
@@ -147,7 +154,8 @@ class MockHandler(BaseHTTPRequestHandler):
     server_version = "agy-sandbox-mock/1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        message = fmt % args if args else fmt
+        sys.stderr.write("%s %s\n" % (self.address_string(), redact_log_line(message)))
 
     @property
     def state(self) -> ScenarioState:
