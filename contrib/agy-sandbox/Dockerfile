@@ -33,7 +33,7 @@ RUN curl -fsSL "https://github.com/google-antigravity/antigravity-cli/releases/d
     && rm -rf /tmp/agy.tar.gz /tmp/agy-extract \
     && test "$(sha256sum /usr/local/bin/agy | awk '{print $1}')" = "${AGY_SHA256}"
 
-COPY mock_gateway.py alias_proxy.py entrypoint.sh /opt/agy-sandbox/
+COPY mock_gateway.py alias_proxy.py redaction.py entrypoint.sh /opt/agy-sandbox/
 COPY scenarios /opt/agy-sandbox/scenarios
 
 RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \
