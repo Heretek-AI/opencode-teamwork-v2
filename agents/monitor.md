@@ -1,6 +1,6 @@
 ---
 name: monitor
-description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
+description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role/monitor-named members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
 mode: subagent
 # Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
 permissions:
@@ -87,15 +87,13 @@ Your `runId` comes from the coordinator's brief/dispatch
   hand-classify members from board text: the member registry, not the
   board, carries liveness.
 - **Stall definition (fixed): every live member except monitor-role
-  members — the coordinator included — is `waiting|stopped|error`, and the
-  job is not finished** (no coordinator structured done — a
-  `from="coordinator"` post with `kind:"done"` at the board head — stands).
-  A fresh `working` member masks the stall; a `working` member with stale
-  registry receipts older than 600000ms (10 minutes) is `hung` and does
-  not mask it. Monitor-role members are
-  excluded only; everyone else counts. Legacy runs have none: judged on
-  real members only, no coordinator state is synthesized from board
-  evidence (#370).
+  members and monitor/monitor-N names (any role; coordinator included) is
+  `waiting|stopped|error`, and the job is not finished** (no coordinator
+  structured done — a `from="coordinator"` post with `kind:"done"` as
+  newest non-monitor post — stands). A fresh `working` member masks; stale
+  `working` registry receipts older than 600000ms (10 minutes) are `hung`,
+  not masking. Legacy runs (none): real members only; no coordinator state
+  is synthesized from board evidence (#370).
 - Alert discipline is the tool's (above): never post a manual alert
   duplicating it — normal progress is silence, not alerts.
 - **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
@@ -106,19 +104,20 @@ Your `runId` comes from the coordinator's brief/dispatch
   `@<member> [error] session outcome=…` when its host session outcome
   contains an error. You neither author nor relay those.
 - **Dormant outcomes** (`{outcome:"dormant", reason}`) mean stop parking
-  in `teamwork_monitor_wait`: the coordinator posted a structured
-  done — `from="coordinator"` with `kind:"done"` at the board head (job
-  finished; a worker/verifier structured done, or a text-only `[done]`
-  post, does not count), no live non-monitor members remain (nothing left
-  to watch; needs every non-monitor member killed incl. the coordinator
-  record when present — live in normal operation, `swarm_kill` refuses
-  it — via CLI kill; legacy runs without one reach it at zero
-  members), or 5 quiet ticks only when nobody is `working` (#603: anyone
-  working keeps it ticking) with the board head and member receipts
-  unmoved (receipt churn resets the quiet count, #371). Dormant is not
-  failure. For `done`/`no-live-members`, report
-  once if asked, then stop (terminal). For `quiet-ticks`, do
-  not go blind: park in `teamwork_board_wait` with your exact member name
+  in `teamwork_monitor_wait`: the coordinator posted a structured done —
+  `from="coordinator"` with `kind:"done"` as newest non-monitor post (job
+  finished; trailing monitor/monitor-N posts ignored, any later
+  non-monitor post breaks it; a worker/verifier structured done or
+  text-only `[done]` does not count), no live non-monitor members remain
+  (needs every non-monitor member killed incl. the coordinator record when
+  present — live in normal operation, `swarm_kill` refuses it, CLI `kill`
+  too; only legacy runs without one or records killed outside shipped
+  tools reach zero members), or 5 quiet ticks only when nobody is
+  `working` (#603: anyone working keeps it ticking) with the board head
+  and member receipts unmoved (receipt churn resets the quiet count,
+  #371). Dormant is not failure. For `done`/`no-live-members`, report once
+  if asked, then stop (terminal). For `quiet-ticks`, do not go blind: park
+  in `teamwork_board_wait` with your exact member name
   as `member`, `mentionsOnly: false`, and `sinceSeq` at the current board
   head — any post in a visible/subscribed open channel wakes you, own
   posts excluded (#321 revival park); then re-enter `teamwork_monitor_wait`
