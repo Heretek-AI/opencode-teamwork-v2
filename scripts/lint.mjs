@@ -4573,10 +4573,15 @@ function findShippedLocalPathViolations() {
     return found;
   }
   const files = Array.isArray(pkg?.files) ? pkg.files : [];
+  /** @type {Set<string>} */
+  const checked = new Set();
   /**
    * @param {string} rel
    */
   const checkFile = (rel) => {
+    const key = rel.replace(/^\.\//, "");
+    if (checked.has(key)) return;
+    checked.add(key);
     let text;
     try {
       text = readFileSync(join(ROOT, rel), "utf8");
@@ -4589,6 +4594,8 @@ function findShippedLocalPathViolations() {
       );
     }
   };
+  // npm always packs package.json even when omitted from `files` (#932).
+  checkFile("package.json");
   for (const entry of files) {
     if (typeof entry !== "string" || entry.startsWith("dist/")) continue;
     const abs = join(ROOT, entry);
