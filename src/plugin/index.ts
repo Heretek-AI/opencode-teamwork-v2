@@ -992,11 +992,19 @@ function configErrnoCode(error: unknown): string | undefined {
 
 function globalOpencodeConfigPath(): string {
   // #328 parity with CLI: empty/blank or relative XDG_CONFIG_HOME falls
-  // back to ~/.config (never resolves against cwd).
+  // back to ~/.config (never resolves against cwd). #1048: a relative
+  // ambient HOME cannot name an absolute ~/.config, so fail closed instead
+  // of resolving against cwd.
   const raw = process.env["XDG_CONFIG_HOME"];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  const base = trimmed !== "" && isAbsolute(trimmed) ? trimmed : join(homedir(), ".config");
-  return join(base, "opencode", "opencode.json");
+  if (trimmed !== "" && isAbsolute(trimmed)) {
+    return join(trimmed, "opencode", "opencode.json");
+  }
+  const hostHome = homedir();
+  if (!isAbsolute(hostHome)) {
+    throw new Error("HOME must be an absolute path (a relative HOME must never resolve against cwd)");
+  }
+  return join(hostHome, ".config", "opencode", "opencode.json");
 }
 
 /**

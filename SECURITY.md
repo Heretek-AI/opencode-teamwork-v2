@@ -51,11 +51,11 @@ with exploit details.
   environment, timeout/buffer caps), and core git operations
   (`src/core/index.ts:952`, `spawnSync`, `shell:false`, scrubbed
   environment, timeout/buffer caps);
-  the CLI probe supervisor script (`src/cli/index.ts:636`, `spawn` inside
+  the CLI probe supervisor script (`src/cli/index.ts:659`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
-  `spawnSync` (`src/cli/index.ts:684`, `shell:false`, timeout/buffer
+  `spawnSync` (`src/cli/index.ts:707`, `shell:false`, timeout/buffer
   caps); and the direct CLI version-probe fallback
-  (`src/cli/index.ts:777`, `spawnSync`, timeout/buffer caps). There is no
+  (`src/cli/index.ts:800`, `spawnSync`, timeout/buffer caps). There is no
   `execFileSync` use in `src/`.
 
 ## Non-goals

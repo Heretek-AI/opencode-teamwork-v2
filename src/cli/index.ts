@@ -188,10 +188,33 @@ export type EnvMap = Record<string, string | undefined>;
  * host home; blank/relative HOME values fall back to the process home (never
  * cwd-relative, matching the XDG rule).
  */
-function effectiveHomeDir(env: EnvMap): string {
+function absoluteHomeDir(env: EnvMap): string | null {
   const raw = env["HOME"];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  return trimmed !== "" && isAbsolute(trimmed) ? trimmed : homedir();
+  if (trimmed !== "" && isAbsolute(trimmed)) return trimmed;
+  const host = homedir();
+  return isAbsolute(host) ? host : null;
+}
+
+function effectiveHomeDir(env: EnvMap): string {
+  const home = absoluteHomeDir(env);
+  if (home === null) {
+    throw new Error("HOME must be an absolute path (a relative HOME must never resolve against cwd)");
+  }
+  return home;
+}
+
+// #1048: when no absolute home exists, pass the relative ambient home through
+// to core so its fail-closed RunError (`XDG data home must be an absolute
+// path` / `HOME must be an absolute path`) is the single verdict, never a
+// cwd-relative store path.
+function storeFallbackXdg(env: EnvMap): string {
+  const home = absoluteHomeDir(env);
+  if (home !== null) return join(home, ".local", "share");
+  const raw = env["HOME"];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const candidate = trimmed !== "" ? trimmed : homedir();
+  return join(candidate, ".local", "share");
 }
 
 export function opencodeConfigPath(env: EnvMap = process.env): string {
@@ -1004,8 +1027,9 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   type StoreOptions = { xdgDataHome?: string };
   const storeOpts = (env: EnvMap): StoreOptions => {
     const xdg = env["XDG_DATA_HOME"];
-    // #990: the `~/.local/share` fallback follows injected env.HOME.
-    const fallbackXdg = join(effectiveHomeDir(env), ".local", "share");
+    // #990/#1048: the `~/.local/share` fallback follows injected env.HOME;
+    // a relative ambient HOME fails closed in core.
+    const fallbackXdg = storeFallbackXdg(env);
     return {
       xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg,
     };
@@ -1497,8 +1521,8 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
   let storePath: string;
   try {
     const xdg = env["XDG_DATA_HOME"];
-    // #990: the fallback store follows injected env.HOME, not ambient host home.
-    const fallbackXdg = join(effectiveHomeDir(env), ".local", "share");
+    // #990/#1048: the fallback store follows injected env.HOME, not ambient host home.
+    const fallbackXdg = storeFallbackXdg(env);
     storePath = storeRootPath({ xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg });
   } catch (error) {
     return { storeWritable: false, storeError: errorMessageOf(error) };
@@ -1584,12 +1608,27 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
 
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const env = io.env ?? process.env;
-  const configPath = io.configPath ?? opencodeConfigPath(env);
+  let configPath: string;
+  let configPathError: string | null = null;
+  if (io.configPath !== undefined) {
+    configPath = io.configPath;
+  } else {
+    try {
+      configPath = opencodeConfigPath(env);
+    } catch (error) {
+      configPath = "(unresolved)";
+      configPathError = errorMessageOf(error);
+    }
+  }
   const cwdResolved = io.projectDir !== undefined ? { cwd: io.projectDir, cwdError: undefined } : safeCwd();
   const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
   const projectDir = cwdResolved.cwd;
 
-  const globalConfig = readConfigFile(configPath);
+  const unknownExperimental: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
+  const globalConfig: ConfigRead =
+    configPathError !== null
+      ? { found: false, error: configPathError, experimental: unknownExperimental, present: {} }
+      : readConfigFile(configPath);
   const projectConfigPath =
     io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
   const projectConfig =
@@ -1665,8 +1704,12 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
                 join(projectDir, ".opencode", "plugins", "teamwork", "index.js"),
               ]
             : []),
-          join(dirname(configPath), "plugins", "teamwork.js"),
-          join(dirname(configPath), "plugins", "teamwork", "index.js"),
+          ...(configPathError === null
+            ? [
+                join(dirname(configPath), "plugins", "teamwork.js"),
+                join(dirname(configPath), "plugins", "teamwork", "index.js"),
+              ]
+            : []),
         ];
   // #541: scan ALL plugin candidates (never break at the first valid one)
   // so a syntax-broken project/global candidate is surfaced even when
