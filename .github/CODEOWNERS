@@ -12,6 +12,8 @@
 # Workflow definitions run with repository privileges: a change here can alter
 # what CI, release and packaging checks execute.
 /.github/workflows/ @BillyOutlast
+/.github/codeql/ @BillyOutlast
+/.github/actionlint.yaml @BillyOutlast
 /.github/CODEOWNERS @BillyOutlast
 
 # Live release, build and lint guards: a weakened guard must not merge
@@ -25,3 +27,4 @@
 
 # Privilege and trust boundaries in the shipped core, plugin and CLI source.
 /src/ @BillyOutlast
+/agents/ @BillyOutlast
