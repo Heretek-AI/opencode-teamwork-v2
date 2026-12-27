@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   HELP_LINES,
@@ -159,7 +159,7 @@ describe("#853 doctor CliIO.env isolation", () => {
     expect(cap.out.find((line) => line.startsWith("git: "))).toBe("git: not found");
   });
 
-  test("explicit empty XDG_DATA_HOME ignores ambient process.env.XDG_DATA_HOME", () => {
+  test("explicit empty XDG_DATA_HOME ignores ambient process.env.XDG_DATA_HOME and follows injected HOME", () => {
     const root = makeTemp("853-xdg");
     const ambientXdg = join(root, "ambient-xdg");
     const injectedXdg = join(root, "injected-xdg");
@@ -181,7 +181,9 @@ describe("#853 doctor CliIO.env isolation", () => {
       });
       expect(emptyInfo.storePath).toBeDefined();
       expect(emptyInfo.storePath?.startsWith(ambientXdg)).toBe(false);
-      expect(emptyInfo.storePath).toBe(storeRootPath({ xdgDataHome: join(homedir(), ".local", "share") }));
+      // #990: the default fallback ~/.local/share follows injected env.HOME,
+      // never the ambient host user's real home.
+      expect(emptyInfo.storePath).toBe(storeRootPath({ xdgDataHome: join(home, ".local", "share") }));
 
       // Positive control: an explicit non-empty injected XDG is honored.
       const injectedInfo = collectDoctorInfo({
