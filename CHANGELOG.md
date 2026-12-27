@@ -2,6 +2,20 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [Unreleased]
+
+- **Gateway sandbox for live `/teamwork` analysis**: added
+  `contrib/agy-sandbox/` (pinned agy 1.6.4 Enterprise Gateway container,
+  offline deterministic mock gateway, optional magpie routing-group alias
+  proxy; `AGY_LLM_GATEWAY_URL` path expands `/teamwork` with no Google
+  account) and `.audit-traces/bin/trace-agy.sh --gateway-model MODEL`
+  allowlist with `command.json` gateway provenance, plus interactive TTY
+  sessions (`run.sh --interactive`) that dump their run state/workspace via
+  `dump.sh`. API-key
+  `modelProvider: "gemini"` was verified to send `/teamwork` literally
+  instead of expanding it. See `contrib/agy-sandbox/README.md` and
+  `docs/NOTES.md`.
+
 ## [1.2.0] - 2026-12-26 — Audit remediation cycles 2026-12-25 + 2026-12-26
 
 - **Audit remediation cycle 2026-12-26 (#802 → #887)**: all 69 Wave-2

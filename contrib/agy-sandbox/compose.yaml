@@ -1,0 +1,64 @@
+name: agy-sandbox
+
+x-sandbox-common: &sandbox-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: agy-sandbox:${AGY_VERSION:-1.6.4}
+  user: "${AGY_SANDBOX_UID:-1000}:${AGY_SANDBOX_GID:-1000}"
+  working_dir: /workspace
+  volumes:
+    - "${AGY_SANDBOX_AUDIT_TRACES:-../../.audit-traces}:/audit/.audit-traces:z"
+    - "${AGY_SANDBOX_WORKSPACE_DIR:-./workspace}:/workspace:z"
+    - "${AGY_SANDBOX_HOME_DIR:-./run/home}:/sandbox/home:z"
+    - "${AGY_SANDBOX_SCENARIO_FILE:-./scenarios/teamwork-smoke.json}:/sandbox/scenario.json:ro,z"
+
+services:
+  sandbox:
+    <<: *sandbox-common
+    network_mode: none
+    environment:
+      HOME: /sandbox/home
+      AGY_SANDBOX_HOME: /sandbox/home
+      AGY_SANDBOX_WORKSPACE: /workspace
+      AGY_SANDBOX_BACKEND: mock
+      AGY_SANDBOX_INTERACTIVE: ${AGY_SANDBOX_INTERACTIVE:-0}
+      AGY_SANDBOX_MODEL: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_SANDBOX_TEAM_ID: ${AGY_SANDBOX_TEAM_ID:-sandbox}
+      AGY_SANDBOX_TIMEOUT: ${AGY_SANDBOX_TIMEOUT:-120}
+      AGY_SANDBOX_SCENARIO: /sandbox/scenario.json
+      AGY_SANDBOX_MOCK_PORT: ${AGY_SANDBOX_MOCK_PORT:-8787}
+      AGY_LLM_GATEWAY_URL: http://127.0.0.1:${AGY_SANDBOX_MOCK_PORT:-8787}
+      AGY_LLM_GATEWAY_API_KEY: ${AGY_LLM_GATEWAY_API_KEY:-sandbox-key}
+      AGY_LLM_GATEWAY_WIRE_PROTOCOL: genai
+      AGY_LLM_GATEWAY_MODELS: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_PRO: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_FLASH: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_FLASH_LITE: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+
+  sandbox-magpie:
+    <<: *sandbox-common
+    profiles: ["magpie"]
+    network_mode: host
+    environment:
+      HOME: /sandbox/home
+      AGY_SANDBOX_HOME: /sandbox/home
+      AGY_SANDBOX_WORKSPACE: /workspace
+      AGY_SANDBOX_BACKEND: magpie
+      AGY_SANDBOX_INTERACTIVE: ${AGY_SANDBOX_INTERACTIVE:-0}
+      AGY_SANDBOX_MODEL: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_SANDBOX_TEAM_ID: ${AGY_SANDBOX_TEAM_ID:-sandbox-magpie}
+      AGY_SANDBOX_TIMEOUT: ${AGY_SANDBOX_TIMEOUT:-120}
+      AGY_SANDBOX_MAGPIE_URL: ${AGY_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}
+      AGY_SANDBOX_MAGPIE_MODEL: ${AGY_SANDBOX_MAGPIE_MODEL:-group/agy-teamwork}
+      AGY_SANDBOX_MAGPIE_KEY: ${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}
+      AGY_SANDBOX_MOCK_PORT: ${AGY_SANDBOX_MOCK_PORT:-8787}
+      AGY_LLM_GATEWAY_URL: http://127.0.0.1:${AGY_SANDBOX_MOCK_PORT:-8787}
+      AGY_LLM_GATEWAY_API_KEY: ${AGY_LLM_GATEWAY_API_KEY:-sandbox-key}
+      AGY_LLM_GATEWAY_WIRE_PROTOCOL: genai
+      AGY_LLM_GATEWAY_MODELS: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_PRO: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_FLASH: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_LLM_GATEWAY_TIER_FLASH_LITE: ${AGY_SANDBOX_MODEL:-gemini-4-neon}
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
