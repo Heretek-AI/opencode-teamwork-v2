@@ -239,8 +239,8 @@ members (briefs, receipts, wake/kill, channels).
    briefs are verified and the job is finished, post your own structured
    completion last: `teamwork_board_post` with `from="coordinator"`,
    `kind:"done"`, text `[done] <summary>` — only that coordinator-authored
-   structured done at the board head makes the monitor go `dormant` with
-   reason `done`, so make it the final post.
+   structured done as newest non-monitor post makes the monitor go `dormant`
+   with reason `done`, so make it the final non-monitor post.
 8. **Re-wake: parked ≠ stopped (#112).** A member parked inside
    `teamwork_board_wait` wakes directly on your `@name` post — no respawn
    needed. A stopped/ended session differs: `teamwork_board_post` alone
@@ -283,8 +283,9 @@ members (briefs, receipts, wake/kill, channels).
   `teamwork_swarm_add` role `monitor`; brief says park and re-call). Spawn
   exactly one monitor per run: tool stall/quota posts author as `monitor`,
   so fan-out duplicates episodes under one author. Stall = every live
-  member **except monitor-role members — you (coordinator) included** — is
-  `waiting|stopped|error` and the job is not finished; a fresh `working`
+  member **except monitor-role or `monitor`/`monitor-N`-named members —
+  you (coordinator) included** — is `waiting|stopped|error` and the job is
+  not finished; a fresh `working`
   member masks it, while a registry `working` with stale receipts older than
   600000ms (10 minutes) is `hung` → stalled (cause `hung`). Act on its
   `@coordinator [stall]` alerts; resume a dormant monitor via

@@ -142,8 +142,9 @@ summaries.
    blocker. `waiting` (parked): asleep in `teamwork_board_wait` — a
    `timeout` re-call keeps you parked, a wake flips you to `working`.
    Monitor stall checks read the registry: a stall needs every live
-   non-monitor member (coordinator included) `waiting|stopped|error`, so a
-   parked worker alone is normal, not a stall. Your
+   non-monitor member (coordinator included) `waiting|stopped|error` or
+   `working` with stale registry receipts older than 600000ms/10 minutes
+   (`hung`); fresh `working` masks. Your
    model/effort is coordinator-chosen at spawn (`teamwork_swarm_add`
    model/variant) — not yours to switch; if wrong, post `[blocked]`.
 
