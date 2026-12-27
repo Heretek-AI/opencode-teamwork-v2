@@ -4137,7 +4137,7 @@ function reclaimMalformedLockByPath(lockPath: string): boolean {
     }
     return true;
   }
-  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
   try {
     linkSync(trashPath, lockPath);
   } catch (linkError) {
@@ -4169,7 +4169,7 @@ function reclaimMalformedLockByPath(lockPath: string): boolean {
  */
 function reclaimStaleLockByPath(lockPath: string): boolean {
   const captured = readLockSnapshot(lockPath);
-  if (captured === null) return reclaimMalformedLockByPath(lockPath);
+  if (captured === null) return reclaimReleasedOrMalformedLock(lockPath);
   if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
@@ -4192,7 +4192,7 @@ function reclaimStaleLockByPath(lockPath: string): boolean {
     }
     return true;
   }
-  // We grabbed a fresh lock: restore its pathname, otherwise drop our copy.
+  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
   try {
     linkSync(trashPath, lockPath);
   } catch (linkError) {
@@ -4385,7 +4385,7 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   try {
     const fdStats = fstatSync(lock.fd);
     fdDev = fdStats.dev;
-    fdIno = fdStats.ino;
+    fdIno = fdStats.ino; if (fdStats.isFile()) markBoardLockReleased(lock.fd, lock.token);
   } catch {
     // Unreadable fd identity: skip unlinking below rather than risk
     // deleting a successor's lock. fdDev/fdIno stay undefined, which the
@@ -4407,7 +4407,7 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
       pathStats.isFile() &&
       pathStats.dev === fdDev &&
       pathStats.ino === fdIno;
-    if (stillOurs && readTextNoFollow(lockPath) === lock.token) {
+    if (stillOurs && isOwnLockOrReleasedToken(readTextNoFollow(lockPath), lock.token)) {
       rmSync(lockPath, { force: true });
     }
   } catch {
@@ -10644,4 +10644,166 @@ function orphanLockReapable(runDir: string): boolean {
 function readBoundedLockToken(fd: number, isFile: boolean, size: number): string {
   if (!isFile || size > 4096) return "";
   return readFileSync(fd, "utf8").trim();
+}
+
+const RELEASED_LOCK_PREFIX = "released:";
+const RELEASED_LOCK_TOKEN_PATTERN = /^released:([1-9][0-9]*):([0-9a-f]{32})$/;
+
+function isReleasedLockToken(content: string): boolean {
+  if (!content.startsWith(RELEASED_LOCK_PREFIX)) return false;
+  const match = RELEASED_LOCK_TOKEN_PATTERN.exec(content);
+  if (match === null || match[1] === undefined) return false;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) && pid > 0;
+}
+
+function isOwnLockOrReleasedToken(content: string, token: string): boolean {
+  return content === token || content === `${RELEASED_LOCK_PREFIX}${token}`;
+}
+
+function writeAllAtZeroSync(fd: number, encoded: Buffer): void {
+  // Complete pwrite loop from offset 0 (#935) so overwriting a live lock
+  // token with its longer released tombstone never truncates to empty bytes.
+  let written = 0;
+  while (written < encoded.length) {
+    const n = writeSync(fd, encoded, written, encoded.length - written, written);
+    if (n <= 0) throw new Error(`writeSync returned ${n} at offset ${written}`);
+    written += n;
+  }
+}
+
+/**
+ * Best-effort released tombstone write (#935) while `lock.fd` is still open.
+ * Never throws into {@link releaseBoardLock} or masks the caller's outcome.
+ */
+function markBoardLockReleased(fd: number, token: string): void {
+  try {
+    writeAllAtZeroSync(fd, Buffer.from(`${RELEASED_LOCK_PREFIX}${token}`, "utf8"));
+  } catch {
+    // Best-effort tombstone write: releaseBoardLock still closes the fd and
+    // checks the pathname before unlinking without masking the caller outcome.
+    return;
+  }
+}
+
+interface ReleasedLockSnapshot {
+  token: string;
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+}
+
+/**
+ * Snapshot of a lock file already marked `released:<pid>:<32hex>` by its
+ * owner during {@link releaseBoardLock} (#935), or null otherwise. The
+ * `lstat` pre-open check refuses symlinks/non-regular files before open.
+ */
+function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null {
+  let pathStats;
+  try {
+    pathStats = lstatSync(lockPath);
+  } catch {
+    // Missing/unreadable lock: not a proven released tombstone.
+    return null;
+  }
+  if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(lockPath);
+  } catch {
+    // Missing/unreadable/symlinked lock: not a proven released tombstone.
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    const token = readBoundedLockToken(fd, stats.isFile(), stats.size);
+    if (!isReleasedLockToken(token)) return null;
+    return { token, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+  } catch {
+    // Unreadable lock contents: not a proven released tombstone.
+    return null;
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+/**
+ * If a moved lock at `trashPath` carries a `released:<pid>:<32hex>` tombstone
+ * (#935), drop it and return true so reclaim never resurrects it via linkSync.
+ */
+function dropReleasedMovedLock(trashPath: string): boolean {
+  if (readReleasedLockSnapshot(trashPath) === null) return false;
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove released board lock ${trashPath}: ${errorMessage(error)}`);
+  }
+  return true;
+}
+
+/**
+ * On mismatch after moving a candidate lock to `trashPath`, drop it if its
+ * owner already wrote a released tombstone (#935); otherwise restore its
+ * pathname or drop our copy if the path is already reoccupied.
+ */
+function restoreOrDropMovedLock(trashPath: string, lockPath: string): void {
+  if (dropReleasedMovedLock(trashPath)) return;
+  try {
+    linkSync(trashPath, lockPath);
+  } catch (linkError) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (unlinkError) {
+      fail(
+        "io",
+        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
+      );
+    }
+    return;
+  }
+  try {
+    rmSync(trashPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
+  }
+}
+
+const RELEASED_LOCK_GRACE_MS = 50;
+
+/**
+ * Reclaim a lock carrying a `released:<pid>:<32hex>` tombstone (#935)
+ * after a brief grace window so normal owner close+unlink finishes without
+ * contending renameSync storms, while avoiding the 1000ms malformed wait.
+ */
+function reclaimReleasedLockByPath(lockPath: string): boolean {
+  const captured = readReleasedLockSnapshot(lockPath);
+  if (captured === null) return false;
+  if (Date.now() - captured.mtimeMs < RELEASED_LOCK_GRACE_MS) return false;
+  const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(lockPath, trashPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    fail("io", `cannot reclaim released board lock ${lockPath}: ${errorMessage(error)}`);
+  }
+  const moved = readReleasedLockSnapshot(trashPath);
+  const matches =
+    moved !== null &&
+    moved.token === captured.token &&
+    moved.dev === captured.dev &&
+    moved.ino === captured.ino;
+  if (matches) {
+    try {
+      rmSync(trashPath, { force: true });
+    } catch (error) {
+      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    }
+    return true;
+  }
+  restoreOrDropMovedLock(trashPath, lockPath);
+  return false;
+}
+
+function reclaimReleasedOrMalformedLock(lockPath: string): boolean {
+  return reclaimReleasedLockByPath(lockPath) || reclaimMalformedLockByPath(lockPath);
 }
