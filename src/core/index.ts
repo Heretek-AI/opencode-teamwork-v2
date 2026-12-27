@@ -2335,10 +2335,10 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
     fail("invalid_json", `run.json in ${runDir} is not an object`);
   }
   const record = raw as Record<string, unknown>;
-  const runId = record["runId"];
-  const projectDir = record["projectDir"];
-  const createdAt = record["createdAt"];
-  const goal = record["goal"];
+  const runId = ownField(record, "runId");
+  const projectDir = ownField(record, "projectDir");
+  const createdAt = ownField(record, "createdAt");
+  const goal = ownField(record, "goal");
   if (!isValidRunId(runId)) fail("invalid_json", `run.json runId is invalid in ${runDir}`);
   const segments = resolve(runDir).split(sep).filter((part) => part.length > 0);
   if (runId !== segments.at(-1)) {
@@ -2349,13 +2349,19 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   }
   const createdAtFailure = registryStringFailure(createdAt, "run.json createdAt");
   if (createdAtFailure !== null) fail("invalid_json", `${createdAtFailure} in ${runDir}`);
-  const out: RunRecord = { runId, projectDir, createdAt: createdAt as string };
+  // Null-prototype record so absent optional fields never resolve through
+  // Object.prototype (prototype pollution must not fabricate run fields).
+  const out = Object.assign(Object.create(null) as object, {
+    runId,
+    projectDir,
+    createdAt: createdAt as string,
+  }) as RunRecord;
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
     if (persistedJsonStringBytes(goal) > MAX_GOAL_BYTES) fail("invalid_json", `run.json goal exceeds the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`);
     out.goal = goal;
   } // #334/#872: title absent is fine; present must match setRunTitle (#613).
-  const title = record["title"];
+  const title = ownField(record, "title");
   if (title !== undefined) {
     // Legacy titles written before #840 measured raw UTF-8 bytes (so JSON
     // escaping could push the persisted form past MAX_GOAL_BYTES). Keep the
@@ -2366,17 +2372,17 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   }
   // Tier 3B pins (#186): absent is fine; present-but-wrong-type is
   // invalid_json, consistent with every other run.json field.
-  const headSha = record["headSha"];
+  const headSha = ownField(record, "headSha");
   if (headSha !== undefined) {
     if (typeof headSha !== "string") fail("invalid_json", `run.json headSha is invalid in ${runDir}`);
     out.headSha = headSha;
   }
-  const branch = record["branch"];
+  const branch = ownField(record, "branch");
   if (branch !== undefined) {
     if (typeof branch !== "string") fail("invalid_json", `run.json branch is invalid in ${runDir}`);
     out.branch = branch;
   }
-  const dirty = record["dirty"];
+  const dirty = ownField(record, "dirty");
   if (dirty !== undefined) {
     if (typeof dirty !== "boolean") fail("invalid_json", `run.json dirty is invalid in ${runDir}`);
     out.dirty = dirty;
@@ -2388,7 +2394,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   // tampered/corrupt run.json cannot smuggle newline/control chars, empty
   // variants, or arbitrary tier names into tier resolution or
   // `tiers --list`. Failures stay invalid_json like every other field.
-  const workflowTiers = record["workflowTiers"];
+  const workflowTiers = ownField(record, "workflowTiers");
   if (workflowTiers !== undefined) {
     if (typeof workflowTiers !== "object" || workflowTiers === null || Array.isArray(workflowTiers)) {
       fail("invalid_json", `run.json workflowTiers is invalid in ${runDir}`);
@@ -2402,15 +2408,17 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
         fail("invalid_json", `run.json workflowTiers.${tier} is invalid in ${runDir}`);
       }
       const refRecord = ref as Record<string, unknown>;
-      const idFailure = registryStringFailure(refRecord["id"], "workflowTiers.id");
+      const refId = ownField(refRecord, "id");
+      const providerID = ownField(refRecord, "providerID");
+      const idFailure = registryStringFailure(refId, "workflowTiers.id");
       if (idFailure !== null) fail("invalid_json", `run.json ${idFailure} in ${runDir}`);
-      const providerFailure = registryStringFailure(refRecord["providerID"], "workflowTiers.providerID");
+      const providerFailure = registryStringFailure(providerID, "workflowTiers.providerID");
       if (providerFailure !== null) fail("invalid_json", `run.json ${providerFailure} in ${runDir}`);
       const parsedRef: MemberModelRef = {
-        id: refRecord["id"] as string,
-        providerID: refRecord["providerID"] as string,
+        id: refId as string,
+        providerID: providerID as string,
       };
-      const variant = refRecord["variant"];
+      const variant = ownField(refRecord, "variant");
       if (variant !== undefined) {
         const variantFailure = registryStringFailure(variant, "workflowTiers.variant");
         if (variantFailure !== null) fail("invalid_json", `run.json ${variantFailure} in ${runDir}`);
@@ -3114,7 +3122,7 @@ function createRunAttempt(
 export function loadRun(runDir: string, options?: StoreOptions): RunHandle {
   const dir = assertContainedRunDir(runDir, options);
   const record = parseRunRecord(readJsonFile(join(dir, "run.json")), dir);
-  return { ...record, runDir: dir };
+  return Object.assign(Object.create(null) as object, record, { runDir: dir }) as RunHandle;
 }
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -3632,7 +3640,7 @@ function parseBoardMessage(
   boardPath: string,
   previousSeq: number,
 ): BoardMessage {
-  const seq = record["seq"];
+  const seq = ownField(record, "seq");
   if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= previousSeq) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has a non-increasing or unsafe seq`);
   }
@@ -3641,11 +3649,11 @@ function parseBoardMessage(
   // port does not model (extra fields are ignored). Accept `agent` as an
   // alias for `from`, map `brief` to `message`, and derive mentions from
   // the text when the line carries none.
-  const from = record["from"] ?? record["agent"];
+  const from = ownField(record, "from") ?? ownField(record, "agent");
   if (typeof from !== "string" || from.trim() === "") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no author`);
   }
-  const text = record["text"];
+  const text = ownField(record, "text");
   if (typeof text !== "string") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has no text`);
   }
@@ -3658,7 +3666,7 @@ function parseBoardMessage(
   // mentions are kept but normalized to lowercase/de-duplicated at parse so
   // legacy uppercase mentions compare case-insensitively, and stored
   // `@#channel` mention entries route into `channels`, not member mentions.
-  const rawMentions = record["mentions"] ?? mentionsFromText(text);
+  const rawMentions = ownField(record, "mentions") ?? mentionsFromText(text);
   if (!Array.isArray(rawMentions) || rawMentions.some((mention) => typeof mention !== "string")) {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has invalid mentions`);
   }
@@ -3674,7 +3682,7 @@ function parseBoardMessage(
     const normalized = trimHyphensEnd(normalizeMemberName(mention).toLowerCase()); // #656
     if (normalized !== "" && !mentions.includes(normalized)) mentions.push(normalized);
   }
-  const rawChannels = record["channels"];
+  const rawChannels = ownField(record, "channels");
   let channels: string[];
   if (rawChannels === undefined || rawChannels === null) {
     channels = channelsFromText(text);
@@ -3691,7 +3699,7 @@ function parseBoardMessage(
   for (const channel of routedChannels) {
     if (!channels.includes(channel)) channels.push(channel);
   }
-  const rawChannel = record["channel"];
+  const rawChannel = ownField(record, "channel");
   let channel: string;
   if (rawChannel === undefined || rawChannel === null) {
     channel = "main";
@@ -3700,7 +3708,7 @@ function parseBoardMessage(
   } else {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid channel`);
   }
-  const rawKind = record["kind"] ?? "message";
+  const rawKind = ownField(record, "kind") ?? "message";
   const kind = rawKind === "brief" ? "message" : rawKind;
   if (kind !== "message" && kind !== "done") {
     fail("invalid_board_message", `board line ${index + 1} of ${boardPath} has an invalid kind`);
@@ -3830,7 +3838,12 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   // #415: a present non-array mentions (number/object/string/null from a
   // JS caller) fails closed with a coded RunError — never a raw TypeError
   // from iterating it, and a string must not persist per-character.
-  const explicitMentions = input.mentions;
+  // Own-property only: inherited prototype fields are never caller input.
+  const text = ownField(input, "text");
+  if (typeof text !== "string") {
+    fail("invalid_board_message", "message text must be a non-empty string");
+  }
+  const explicitMentions = ownField(input, "mentions");
   if (explicitMentions !== undefined) {
     if (!Array.isArray(explicitMentions)) {
       fail(
@@ -3864,7 +3877,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
     }
     mentions.push(name);
   }
-  for (const mention of mentionsFromText(input.text)) {
+  for (const mention of mentionsFromText(text)) {
     if (!MEMBER_PATTERN.test(mention) || mentions.includes(mention)) continue;
     // #623: derived mentions share the same ceiling as explicit ones.
     if (mentions.length >= MAX_BOARD_MENTIONS) {
@@ -3875,7 +3888,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
     }
     mentions.push(mention);
   }
-  for (const channel of channelsFromText(input.text)) {
+  for (const channel of channelsFromText(text)) {
     if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
   }
   return { mentions, channels };
@@ -3885,13 +3898,14 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input !== "object" || input === null) {
     fail("invalid_board_message", "board message input must be an object");
   }
-  const from = requireMemberName(input.from, "message author");
-  if (typeof input.text !== "string" || input.text.trim() === "") {
+  const from = requireMemberName(ownField(input, "from"), "message author");
+  const text = ownField(input, "text");
+  if (typeof text !== "string" || text.trim() === "") {
     fail("invalid_board_message", "message text must be a non-empty string");
   }
   // #153/#752: bound the persisted payload by persisted JSON-escaped string
   // bytes (inclusive), so JSON escaping cannot exceed the cap.
-  const textBytes = persistedJsonStringBytes(input.text);
+  const textBytes = persistedJsonStringBytes(text);
   if (textBytes > MAX_BOARD_TEXT_BYTES) {
     fail(
       "invalid_board_message",
@@ -3900,12 +3914,14 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   }
   // #415: only an ABSENT kind defaults; null/non-string kinds fail closed
   // like channel:null already did, instead of silently posting "message".
-  const kind = input.kind === undefined ? "message" : input.kind;
+  const rawKind = ownField(input, "kind");
+  const kind = rawKind === undefined ? "message" : rawKind;
   if (kind !== "message" && kind !== "done") {
-    fail("invalid_board_message", `invalid message kind: ${boundedEcho(input.kind)}`);
+    fail("invalid_board_message", `invalid message kind: ${boundedEcho(rawKind)}`);
   }
+  const rawChannel = ownField(input, "channel");
   const channel =
-    input.channel === undefined ? undefined : requireChannelName(input.channel, "message channel");
+    rawChannel === undefined ? undefined : requireChannelName(rawChannel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
   // #312: kind "done" is a structured completion signal, not a free-form
   // label — core refuses shapeless done posts so direct core callers
@@ -3914,21 +3930,21 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   // carry the "[done]" text prefix and a coordinator mention (explicit
   // or @coordinator in text, already collected above).
   if (kind === "done") {
-    if (!input.text.startsWith("[done]")) {
+    if (!text.startsWith("[done]")) {
       fail("invalid_board_message", "done message text must start with [done]");
     }
     if (!mentions.includes("coordinator")) {
       fail("invalid_board_message", "done message must mention coordinator");
     }
   }
-  return {
+  return Object.assign(Object.create(null) as object, {
     from,
-    text: input.text,
+    text,
     kind,
     mentions,
     ...(channel !== undefined ? { channel } : {}),
     channels,
-  };
+  }) as ValidatedBoardInput;
 }
 
 // Cross-process board lock (CodeRabbit #111 Majors; audit F7; #224/#225/
@@ -4004,15 +4020,24 @@ interface LockSnapshot {
   ino: number;
 }
 
+interface OpenedLockSnapshot {
+  fd: number;
+  snapshot: LockSnapshot;
+}
+
 /**
- * Token+inode snapshot of a lock file, or null when missing, symlinked,
- * non-regular, oversized, unreadable, or carrying no complete token. A
- * non-null snapshot is necessary (never sufficient) for stale proof.
+ * Open a lock file with O_NOFOLLOW and return its token+inode snapshot
+ * together with the still-open fd, or null when missing, symlinked,
+ * non-regular, oversized, unreadable, or carrying no complete token. The
+ * caller owns the fd and must close it.
  */
-function readLockSnapshot(lockPath: string): LockSnapshot | null {
+function openLockSnapshotNoFollow(lockPath: string): OpenedLockSnapshot | null {
   let fd: number;
   try {
-    fd = openRegularFileNoFollow(lockPath);
+    fd = openSync(
+      lockPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch {
     // Missing/unreadable/malformed/symlinked lock: unknown, never proven stale.
     return null;
@@ -4021,14 +4046,28 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
     const stats = fstatSync(fd);
     const token = readBoundedLockToken(fd, stats.isFile(), stats.size);
     const pid = parseLockTokenPid(token);
-    if (pid === null) return null;
-    return { token, pid, dev: stats.dev, ino: stats.ino };
+    if (pid === null) {
+      closeSyncGuarded(fd);
+      return null;
+    }
+    return { fd, snapshot: { token, pid, dev: stats.dev, ino: stats.ino } };
   } catch {
     // Unreadable lock contents: unknown, never proven stale.
-    return null;
-  } finally {
     closeSyncGuarded(fd);
+    return null;
   }
+}
+
+/**
+ * Token+inode snapshot of a lock file, or null when missing, symlinked,
+ * non-regular, oversized, unreadable, or carrying no complete token. A
+ * non-null snapshot is necessary (never sufficient) for stale proof.
+ */
+function readLockSnapshot(lockPath: string): LockSnapshot | null {
+  const opened = openLockSnapshotNoFollow(lockPath);
+  if (opened === null) return null;
+  closeSyncGuarded(opened.fd);
+  return opened.snapshot;
 }
 
 const MALFORMED_LOCK_GRACE_MS = 1000;
@@ -4043,15 +4082,18 @@ interface MalformedLockSnapshot {
   ctimeMs: number;
 }
 
+interface OpenedMalformedLockSnapshot {
+  fd: number;
+  snapshot: MalformedLockSnapshot;
+}
+
 /**
- * Snapshot of a malformed lock file (empty/garbage, no complete
- * `pid:hex` token), or null when missing, symlinked, non-regular,
- * unreadable, oversized, or carrying a valid token. The `lstat` pre-open
- * check refuses non-regular files before any open that could block
- * (e.g. a FIFO). A non-null snapshot is necessary (never sufficient) for
- * malformed-lock reclaim.
+ * Open a malformed lock file and return its snapshot together with the
+ * still-open fd. The `lstat` pre-open check refuses non-regular files
+ * before any open that could block (e.g. a FIFO). The caller owns the fd
+ * and must close it.
  */
-function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | null {
+function openMalformedLockSnapshotNoFollow(lockPath: string): OpenedMalformedLockSnapshot | null {
   let pathStats;
   try {
     pathStats = lstatSync(lockPath);
@@ -4062,31 +4104,54 @@ function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | nu
   if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
   let fd: number;
   try {
-    fd = openRegularFileNoFollow(lockPath);
+    fd = openSync(
+      lockPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch {
     // Missing/unreadable/malformed/symlinked lock: unknown, never reclaimed.
     return null;
   }
   try {
     const stats = fstatSync(fd);
-    if (!stats.isFile()) return null;
-    if (stats.size > 4096) return null;
+    if (!stats.isFile() || stats.size > 4096) {
+      closeSyncGuarded(fd);
+      return null;
+    }
     const content = readFileSync(fd);
-    if (parseLockTokenPid(content.toString("utf8")) !== null) return null;
+    if (parseLockTokenPid(content.toString("utf8")) !== null) {
+      closeSyncGuarded(fd);
+      return null;
+    }
     return {
-      content,
-      dev: stats.dev,
-      ino: stats.ino,
-      size: stats.size,
-      mtimeMs: stats.mtimeMs,
-      ctimeMs: stats.ctimeMs,
+      fd,
+      snapshot: {
+        content,
+        dev: stats.dev,
+        ino: stats.ino,
+        size: stats.size,
+        mtimeMs: stats.mtimeMs,
+        ctimeMs: stats.ctimeMs,
+      },
     };
   } catch {
     // Unreadable lock contents: unknown, never reclaimed.
-    return null;
-  } finally {
     closeSyncGuarded(fd);
+    return null;
   }
+}
+
+/**
+ * Snapshot of a malformed lock file (empty/garbage, no complete
+ * `pid:hex` token), or null when missing, symlinked, non-regular,
+ * unreadable, oversized, or carrying a valid token. A non-null snapshot
+ * is necessary (never sufficient) for malformed-lock reclaim.
+ */
+function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | null {
+  const opened = openMalformedLockSnapshotNoFollow(lockPath);
+  if (opened === null) return null;
+  closeSyncGuarded(opened.fd);
+  return opened.snapshot;
 }
 
 function malformedLockSnapshotsEqual(
@@ -4157,51 +4222,43 @@ function reclaimMalformedLockByPath(lockPath: string): boolean {
   const snap2 = readMalformedLockSnapshot(lockPath);
   if (snap2 === null || !malformedLockSnapshotsEqual(snap1, snap2)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  // Re-verify immediately before moving (#1055): the pathname must still
+  // name the snap2 inode/content. A live successor acquired between the
+  // snapshot and the rename must never be moved aside by this reclaimer.
+  const opened = openMalformedLockSnapshotNoFollow(lockPath);
+  if (opened === null) return false;
   try {
-    renameSync(lockPath, trashPath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
-  }
-  const moved = readMalformedLockSnapshot(trashPath);
-  // rename itself bumps ctimeMs, so the moved-file check compares every
-  // field except ctime (dev+ino+size+mtime+content still pin identity);
-  // the snap1/snap2 stability check above does include ctimeMs.
-  const matches =
-    moved !== null &&
-    moved.dev === snap2.dev &&
-    moved.ino === snap2.ino &&
-    moved.size === snap2.size &&
-    moved.mtimeMs === snap2.mtimeMs &&
-    moved.content.equals(snap2.content);
-  if (matches) {
+    if (!malformedLockSnapshotsEqual(opened.snapshot, snap2)) return false;
     try {
-      rmSync(trashPath, { force: true });
+      renameSync(lockPath, trashPath);
     } catch (error) {
-      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+      if (errorCode(error) === "ENOENT") return false;
+      fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
     }
-    return true;
-  }
-  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
-  try {
-    linkSync(trashPath, lockPath);
-  } catch (linkError) {
-    try {
-      rmSync(trashPath, { force: true });
-    } catch (unlinkError) {
-      fail(
-        "io",
-        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
-      );
+    const moved = readMalformedLockSnapshot(trashPath);
+    // rename itself bumps ctimeMs, so the moved-file check compares every
+    // field except ctime (dev+ino+size+mtime+content still pin identity);
+    // the snap1/snap2 stability check above does include ctimeMs.
+    const matches =
+      moved !== null &&
+      moved.dev === opened.snapshot.dev &&
+      moved.ino === opened.snapshot.ino &&
+      moved.size === opened.snapshot.size &&
+      moved.mtimeMs === opened.snapshot.mtimeMs &&
+      moved.content.equals(opened.snapshot.content);
+    if (matches) {
+      try {
+        rmSync(trashPath, { force: true });
+      } catch (error) {
+        fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+      }
+      return true;
     }
+    restoreOrDropMovedLock(trashPath, lockPath);
     return false;
+  } finally {
+    closeSyncGuarded(opened.fd);
   }
-  try {
-    rmSync(trashPath, { force: true });
-  } catch (error) {
-    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
-  }
-  return false;
 }
 
 /**
@@ -4217,46 +4274,46 @@ function reclaimStaleLockByPath(lockPath: string): boolean {
   if (captured === null) return reclaimReleasedOrMalformedLock(lockPath);
   if (captured.pid === process.pid || !isPidProvenDead(captured.pid)) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  // Re-verify immediately before moving (#1055): the pathname must still
+  // name the captured stale inode+token. A live successor acquired between
+  // the snapshot and the rename must never be moved aside by this reclaimer.
+  const opened = openLockSnapshotNoFollow(lockPath);
+  if (opened === null) return false;
   try {
-    renameSync(lockPath, trashPath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
-  }
-  const moved = readLockSnapshot(trashPath);
-  const matches =
-    moved !== null &&
-    moved.token === captured.token &&
-    moved.dev === captured.dev &&
-    moved.ino === captured.ino;
-  if (matches) {
+    const current = opened.snapshot;
+    if (
+      current.token !== captured.token ||
+      current.pid !== captured.pid ||
+      current.dev !== captured.dev ||
+      current.ino !== captured.ino
+    ) {
+      return false;
+    }
     try {
-      rmSync(trashPath, { force: true });
+      renameSync(lockPath, trashPath);
     } catch (error) {
-      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+      if (errorCode(error) === "ENOENT") return false;
+      fail("io", `cannot reclaim stale board lock ${lockPath}: ${errorMessage(error)}`);
     }
-    return true;
-  }
-  if (dropReleasedMovedLock(trashPath)) return false; // #935: never resurrect released lock.
-  try {
-    linkSync(trashPath, lockPath);
-  } catch (linkError) {
-    try {
-      rmSync(trashPath, { force: true });
-    } catch (unlinkError) {
-      fail(
-        "io",
-        `cannot restore board lock ${lockPath} (${errorMessage(linkError)}); removing moved copy failed: ${errorMessage(unlinkError)}`,
-      );
+    const moved = readLockSnapshot(trashPath);
+    const matches =
+      moved !== null &&
+      moved.token === opened.snapshot.token &&
+      moved.dev === opened.snapshot.dev &&
+      moved.ino === opened.snapshot.ino;
+    if (matches) {
+      try {
+        rmSync(trashPath, { force: true });
+      } catch (error) {
+        fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+      }
+      return true;
     }
+    restoreOrDropMovedLock(trashPath, lockPath);
     return false;
+  } finally {
+    closeSyncGuarded(opened.fd);
   }
-  try {
-    rmSync(trashPath, { force: true });
-  } catch (error) {
-    fail("io", `cannot remove moved board lock copy ${trashPath}: ${errorMessage(error)}`);
-  }
-  return false;
 }
 
 /**
@@ -4430,7 +4487,8 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
   try {
     const fdStats = fstatSync(lock.fd);
     fdDev = fdStats.dev;
-    fdIno = fdStats.ino; if (fdStats.isFile()) markBoardLockReleased(lock.fd, lock.token);
+    fdIno = fdStats.ino;
+    if (fdStats.isFile()) markBoardLockReleased(lock.fd, lock.token);
   } catch {
     // Unreadable fd identity: skip unlinking below rather than risk
     // deleting a successor's lock. fdDev/fdIno stay undefined, which the
@@ -4439,25 +4497,46 @@ function releaseBoardLock(lock: BoardLock, lockPath: string): void {
     fdIno = undefined;
   }
   // #442: release must never throw into a caller's finally and mask the
-  // append/mutation outcome it is releasing after (see catch below).
+  // append/mutation outcome it is releasing after (see catches below).
   closeSyncGuarded(lock.fd);
-  // Unlink only if the pathname still names our inode carrying our token;
-  // never delete a successor's fresh lock.
+  if (fdDev === undefined || fdIno === undefined) return;
+  // Remove only our own released lock (#968): rename the pathname aside
+  // to a private trash name, then verify the moved inode is still ours
+  // before unlinking it. A waiter may reclaim our released tombstone and
+  // let a successor acquire lockPath between the check and the rename;
+  // the post-rename identity check catches that and restores the moved
+  // successor instead of deleting it. Never unlink lockPath by pathname.
   try {
+    const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
     const pathStats = lstatSync(lockPath);
     const stillOurs =
-      fdDev !== undefined &&
-      fdIno !== undefined &&
       !pathStats.isSymbolicLink() &&
       pathStats.isFile() &&
       pathStats.dev === fdDev &&
       pathStats.ino === fdIno;
-    if (stillOurs && isOwnLockOrReleasedToken(readTextNoFollow(lockPath), lock.token)) {
-      rmSync(lockPath, { force: true });
+    if (!stillOurs || !isOwnLockOrReleasedToken(readTextNoFollow(lockPath), lock.token)) return;
+    renameSync(lockPath, trashPath);
+    try {
+      const movedStats = lstatSync(trashPath);
+      const movedOurs =
+        !movedStats.isSymbolicLink() &&
+        movedStats.isFile() &&
+        movedStats.dev === fdDev &&
+        movedStats.ino === fdIno &&
+        isOwnLockOrReleasedToken(readTextNoFollow(trashPath), lock.token);
+      if (movedOurs) {
+        rmSync(trashPath, { force: true });
+        return;
+      }
+      restoreOrDropMovedLock(trashPath, lockPath);
+    } catch {
+      // Best-effort cleanup after a mismatched move: release must never
+      // mask the caller's outcome (#442).
+      return;
     }
   } catch {
-    // Lock already gone (operator cleanup, incl. stale reclaim) or
-    // unreadable: nothing safe left to release, and a release failure
+    // Lock already gone (operator cleanup, incl. stale reclaim), unreadable,
+    // or rename raced: nothing safe left to remove, and a release failure
     // must never mask the append outcome.
     return;
   }
@@ -9402,7 +9481,7 @@ function validateViewThreads(view: Record<string, unknown>): void {
   const seenIds = new Set<string>();
   for (const thread of threads) {
     if (!isRecord(thread)) fail("invalid_view", "view.threads items must be objects");
-    const id = requireId("invalid_view", thread["id"], "view thread id");
+    const id = requireId("invalid_view", ownField(thread, "id"), "view thread id");
     // #164: thread ids key downstream state, so they must be unique.
     if (seenIds.has(id)) fail("invalid_view", `view.threads contains duplicate thread id "${id}"`);
     seenIds.add(id);
@@ -10821,12 +10900,18 @@ interface ReleasedLockSnapshot {
   mtimeMs: number;
 }
 
+interface OpenedReleasedLockSnapshot {
+  fd: number;
+  snapshot: ReleasedLockSnapshot;
+}
+
 /**
- * Snapshot of a lock file already marked `released:<pid>:<32hex>` by its
- * owner during {@link releaseBoardLock} (#935), or null otherwise. The
- * `lstat` pre-open check refuses symlinks/non-regular files before open.
+ * Open a lock file already marked `released:<pid>:<32hex>` by its owner
+ * and return its snapshot together with the still-open fd. The `lstat`
+ * pre-open check refuses symlinks/non-regular files before open. The
+ * caller owns the fd and must close it.
  */
-function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null {
+function openReleasedLockSnapshotNoFollow(lockPath: string): OpenedReleasedLockSnapshot | null {
   let pathStats;
   try {
     pathStats = lstatSync(lockPath);
@@ -10837,7 +10922,10 @@ function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null
   if (pathStats.isSymbolicLink() || !pathStats.isFile()) return null;
   let fd: number;
   try {
-    fd = openRegularFileNoFollow(lockPath);
+    fd = openSync(
+      lockPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch {
     // Missing/unreadable/symlinked lock: not a proven released tombstone.
     return null;
@@ -10845,14 +10933,30 @@ function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null
   try {
     const stats = fstatSync(fd);
     const token = readBoundedLockToken(fd, stats.isFile(), stats.size);
-    if (!isReleasedLockToken(token)) return null;
-    return { token, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+    if (!isReleasedLockToken(token)) {
+      closeSyncGuarded(fd);
+      return null;
+    }
+    return {
+      fd,
+      snapshot: { token, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs },
+    };
   } catch {
     // Unreadable lock contents: not a proven released tombstone.
-    return null;
-  } finally {
     closeSyncGuarded(fd);
+    return null;
   }
+}
+
+/**
+ * Snapshot of a lock file already marked `released:<pid>:<32hex>` by its
+ * owner during {@link releaseBoardLock} (#935), or null otherwise.
+ */
+function readReleasedLockSnapshot(lockPath: string): ReleasedLockSnapshot | null {
+  const opened = openReleasedLockSnapshotNoFollow(lockPath);
+  if (opened === null) return null;
+  closeSyncGuarded(opened.fd);
+  return opened.snapshot;
 }
 
 /**
@@ -10908,28 +11012,45 @@ function reclaimReleasedLockByPath(lockPath: string): boolean {
   if (captured === null) return false;
   if (Date.now() - captured.mtimeMs < RELEASED_LOCK_GRACE_MS) return false;
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  // Re-verify immediately before moving: a reclaimer may have already
+  // released this tombstone and a live successor acquired lockPath; never
+  // move aside a lock that is no longer the captured tombstone.
+  const opened = openReleasedLockSnapshotNoFollow(lockPath);
+  if (opened === null) return false;
   try {
-    renameSync(lockPath, trashPath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    fail("io", `cannot reclaim released board lock ${lockPath}: ${errorMessage(error)}`);
-  }
-  const moved = readReleasedLockSnapshot(trashPath);
-  const matches =
-    moved !== null &&
-    moved.token === captured.token &&
-    moved.dev === captured.dev &&
-    moved.ino === captured.ino;
-  if (matches) {
-    try {
-      rmSync(trashPath, { force: true });
-    } catch (error) {
-      fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+    const current = opened.snapshot;
+    if (
+      current.token !== captured.token ||
+      current.dev !== captured.dev ||
+      current.ino !== captured.ino
+    ) {
+      return false;
     }
-    return true;
+    try {
+      renameSync(lockPath, trashPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return false;
+      fail("io", `cannot reclaim released board lock ${lockPath}: ${errorMessage(error)}`);
+    }
+    const moved = readReleasedLockSnapshot(trashPath);
+    const matches =
+      moved !== null &&
+      moved.token === opened.snapshot.token &&
+      moved.dev === opened.snapshot.dev &&
+      moved.ino === opened.snapshot.ino;
+    if (matches) {
+      try {
+        rmSync(trashPath, { force: true });
+      } catch (error) {
+        fail("io", `cannot remove reclaimed board lock ${trashPath}: ${errorMessage(error)}`);
+      }
+      return true;
+    }
+    restoreOrDropMovedLock(trashPath, lockPath);
+    return false;
+  } finally {
+    closeSyncGuarded(opened.fd);
   }
-  restoreOrDropMovedLock(trashPath, lockPath);
-  return false;
 }
 
 function reclaimReleasedOrMalformedLock(lockPath: string): boolean {
