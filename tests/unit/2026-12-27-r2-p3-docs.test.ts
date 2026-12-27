@@ -304,18 +304,25 @@ describe("2026-12-27-r2 P3 docs batch B", () => {
     expect(unreleased).toContain("Epic #939");
     expect(unreleased).toContain("Audit Epic #891");
     expect(unreleased).toContain("32/32");
-    // The 2026-12-27-r2 remediation cycle must not be recorded yet.
-    expect(unreleased).not.toContain("2026-12-27-r2");
+    // At closeout the completed 2026-12-27-r2 cycle entry is recorded too.
+    expect(unreleased).toContain("2026-12-27-r2");
+    expect(unreleased).toContain("Epic #1093");
+    expect(unreleased).toContain("Audit Epic #941");
+    expect(unreleased).toContain("134/134");
 
     const readmeTop = README.split("\n").slice(0, 30).join("\n");
     expect(readmeTop).toContain("2026-12-27");
     expect(readmeTop).toContain("PR #940");
     expect(readmeTop).toContain("Epic #939");
+    expect(readmeTop).toContain("2026-12-27-r2");
+    expect(readmeTop).toContain("Epic #1093");
 
     const history = README.slice(README.indexOf("History:"));
     expect(history).toContain("2026-12-27");
     expect(history).toContain("PR #940");
     expect(history).toContain("Epic #939");
+    expect(history).toContain("2026-12-27-r2");
+    expect(history).toContain("Epic #1093");
 
     expect(NOTES).toContain(
       "## Cycle 2026-12-27 Remediation Summary (Audit Epic #891 / Remediation Epic #939)",
