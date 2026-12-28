@@ -3641,7 +3641,7 @@ function normalizeChannelForCompare(raw: string): string {
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
+  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
@@ -3659,7 +3659,7 @@ export function mentionsFromText(text: string): string[] {
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9._%+\-@])@+#([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(?!\.[A-Za-z])/g)) {
+  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -5216,7 +5216,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -11894,4 +11894,23 @@ function ownRepairCreatedAt(input: RunRepairInput): string {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
   return createdAtRaw === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: createdAtRaw });
+}
+
+/**
+ * #1185: resolve trailing-hyphen-normalized mentions back to the unique
+ * registered trailing-hyphen member name (e.g. `alice` -> `alice-`) before
+ * the #1113 addressed-mention check and persistence. Exact names always win;
+ * ambiguous/missing candidates stay unchanged so fail-closed checks apply.
+ */
+function resolveRegistryTrailingHyphenMentions(registry: MembersFile, mentions: string[]): void {
+  for (let i = 0; i < mentions.length; i += 1) {
+    const mention = mentions[i];
+    if (mention === undefined) continue;
+    if (registry.members.some((member) => member.name === mention)) continue;
+    const matches = registry.members.filter(
+      (member) => member.name !== mention && trimHyphensEnd(member.name) === mention,
+    );
+    const only = matches[0];
+    if (matches.length === 1 && only !== undefined) mentions[i] = only.name;
+  }
 }
