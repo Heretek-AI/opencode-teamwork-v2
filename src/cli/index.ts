@@ -300,12 +300,14 @@ export interface DoctorInfo {
  * must never collapse into one another (or into a false "ok").
  */
 export type VersionProbeResult =
-  | { status: "ok"; version: string }
-  | { status: "not_found" }
-  | { status: "failed"; exitCode: number | null; stderrFirstLine: string }
-  | { status: "timeout" }
-  | { status: "signal"; signal: string }
-  | { status: "unparsed"; output: string };
+  // #1312: additive optional `cleanupLeakedPath` names the supervisor temp
+  // dir that leaked when its removal failed; probe semantics are unchanged.
+  | { status: "ok"; version: string; cleanupLeakedPath?: string }
+  | { status: "not_found"; cleanupLeakedPath?: string }
+  | { status: "failed"; exitCode: number | null; stderrFirstLine: string; cleanupLeakedPath?: string }
+  | { status: "timeout"; cleanupLeakedPath?: string }
+  | { status: "signal"; signal: string; cleanupLeakedPath?: string }
+  | { status: "unparsed"; output: string; cleanupLeakedPath?: string };
 
 // Anchored, digit-bounded version shape (CodeQL js/polynomial-redos): the
 // prefix class is disjoint from digits, digit groups are capped and
@@ -356,29 +358,45 @@ function safeConfigErrorText(error: string): string {
   return safeBoundedEcho(error);
 }
 
+/** Attach the #1312 leaked supervisor temp dir, when cleanup failed, without changing probe semantics. */
+function withCleanupLeakedPath(result: VersionProbeResult, leaked: string | undefined): VersionProbeResult {
+  return leaked === undefined ? result : { ...result, cleanupLeakedPath: leaked };
+}
+
 /** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
 export function normalizeProbeResult(raw: unknown): VersionProbeResult {
   if (typeof raw === "object" && raw !== null && "status" in raw) {
     const rec = raw as Record<string, unknown>;
+    // #1312: preserve the additive leaked-path signal through normalization.
+    const leaked =
+      typeof rec["cleanupLeakedPath"] === "string" && rec["cleanupLeakedPath"] !== ""
+        ? rec["cleanupLeakedPath"]
+        : undefined;
     if (rec["status"] === "ok" && typeof rec["version"] === "string") {
-      return { status: "ok", version: rec["version"] };
+      return withCleanupLeakedPath({ status: "ok", version: rec["version"] }, leaked);
     }
-    if (rec["status"] === "not_found") return { status: "not_found" };
+    if (rec["status"] === "not_found") return withCleanupLeakedPath({ status: "not_found" }, leaked);
     if (rec["status"] === "failed") {
-      return {
-        status: "failed",
-        exitCode: typeof rec["exitCode"] === "number" ? rec["exitCode"] : null,
-        stderrFirstLine: typeof rec["stderrFirstLine"] === "string" ? rec["stderrFirstLine"] : "",
-      };
+      return withCleanupLeakedPath(
+        {
+          status: "failed",
+          exitCode: typeof rec["exitCode"] === "number" ? rec["exitCode"] : null,
+          stderrFirstLine: typeof rec["stderrFirstLine"] === "string" ? rec["stderrFirstLine"] : "",
+        },
+        leaked,
+      );
     }
-    if (rec["status"] === "timeout") return { status: "timeout" };
+    if (rec["status"] === "timeout") return withCleanupLeakedPath({ status: "timeout" }, leaked);
     if (rec["status"] === "signal" && typeof rec["signal"] === "string") {
-      return { status: "signal", signal: rec["signal"] };
+      return withCleanupLeakedPath({ status: "signal", signal: rec["signal"] }, leaked);
     }
     if (rec["status"] === "unparsed") {
-      return { status: "unparsed", output: typeof rec["output"] === "string" ? rec["output"] : "" };
+      return withCleanupLeakedPath(
+        { status: "unparsed", output: typeof rec["output"] === "string" ? rec["output"] : "" },
+        leaked,
+      );
     }
-    return { status: "unparsed", output: "" };
+    return withCleanupLeakedPath({ status: "unparsed", output: "" }, leaked);
   }
   if (typeof raw === "string") {
     const line = firstLine(raw);
@@ -405,6 +423,16 @@ function probeDisplayLine(probe: VersionProbeResult, label = "opencode"): string
     case "unparsed":
       return `${label}: unparsed version output: ${probe.output !== "" ? safeBoundedEcho(probe.output) : "(empty)"}`;
   }
+}
+
+/** #1312: leaked supervisor temp dirs carried on any probe result, de-duplicated in probe order. */
+function probeCleanupLeakedPaths(info: DoctorInfo): string[] {
+  const paths: string[] = [];
+  for (const probe of [info.opencodeProbe, info.gitProbe, info.nodeProbe]) {
+    const leaked = probe?.cleanupLeakedPath;
+    if (typeof leaked === "string" && leaked !== "" && !paths.includes(leaked)) paths.push(leaked);
+  }
+  return paths;
 }
 
 export function doctorLines(info: DoctorInfo): string[] {
@@ -483,6 +511,13 @@ export function doctorLines(info: DoctorInfo): string[] {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
   lines.push(...doctorNodeWarnLines(info));
+  // #1312: a probe whose supervisor temp dir could not be removed leaks it
+  // for good; name the path so the operator can remove it manually.
+  for (const leaked of probeCleanupLeakedPaths(info)) {
+    lines.push(
+      `WARN: version probe temporary directory cleanup failed; leaked path: ${safeBoundedEcho(leaked)} (remove it manually; doctor still exits 0)`,
+    );
+  }
   // #354: name a host that is not the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
   const opencodeVersionText =
     probe?.status === "ok"
@@ -690,87 +725,109 @@ child.on("exit", function (code, signal) {
  * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
  * JSON report onto the discriminated probe result (same ordering as the
  * direct path: timeout > not_found > ENOBUFS > signal > error > exit
- * code > parse). Returns null only when the supervisor could not run; transport
- * ENOBUFS (#852) fails closed instead of falling back to direct spawnSync.
+ * code > parse). The result is null only when the supervisor could not run; transport
+ * ENOBUFS (#852) fails closed instead of falling back to direct spawnSync. A temp dir
+ * that survives cleanup is reported as `cleanupLeakedPath` (#1312, never voided).
  */
 function probeViaSupervisor(
   resolvedCommand: string,
   args: readonly string[],
   timeoutMs: number,
-): VersionProbeResult | null {
+): { result: VersionProbeResult | null; cleanupLeakedPath?: string } {
   let dir: string | undefined;
-  let cleanupFailed = false;
+  let outcome: VersionProbeResult | null = null;
+  let cleanupLeakedPath: string | undefined;
   try {
-    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
-    const scriptPath = join(dir, "probe.mjs");
-    writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
-    const result = spawnSync(
-      process.execPath,
-      [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
-      {
-        timeout: timeoutMs + 5000,
-        killSignal: "SIGKILL",
-        maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
-        encoding: "utf8",
-        shell: false,
-      },
-    );
-    const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    if (spawnErrCode === "ENOBUFS") return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
-    const outText = typeof result.stdout === "string" ? result.stdout : "";
-    const lastLine = outText.trim().split("\n").pop() ?? "";
-    let report: unknown;
-    try {
-      report = JSON.parse(lastLine) as unknown;
-    } catch { return null; }
-    if (typeof report !== "object" || report === null) return null;
-    const rec = report as Record<string, unknown>;
-    const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
-    const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
-    if (rec["timedOut"] === true) return { status: "timeout" };
-    if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
-    if (rec["overflow"] === true) {
-      // #1025: when the direct child exits cleanly with a parseable version
-      // line, a background grandchild flooding stdout past the cap (possibly
-      // before the exit event is delivered) must not turn the good exit into
-      // a false ENOBUFS failure. A killed/signalled or version-less output
-      // still fails closed as ENOBUFS below.
-      const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
-      const overflowSignal = rec["signal"];
-      const cleanExit =
-        overflowStatus === 0 &&
-        (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
-      const versionLine = firstLine(reportStdout.slice(0, 512));
-      if (cleanExit && isVersionLine(versionLine)) {
-        return { status: "ok", version: versionLine };
+    probe: {
+      dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+      const scriptPath = join(dir, "probe.mjs");
+      writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
+      const result = spawnSync(
+        process.execPath,
+        [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
+        {
+          timeout: timeoutMs + 5000,
+          killSignal: "SIGKILL",
+          maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
+          encoding: "utf8",
+          shell: false,
+        },
+      );
+      const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      if (spawnErrCode === "ENOBUFS") {
+        outcome = { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+        break probe;
       }
-      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+      const outText = typeof result.stdout === "string" ? result.stdout : "";
+      const lastLine = outText.trim().split("\n").pop() ?? "";
+      let report: unknown;
+      try {
+        report = JSON.parse(lastLine) as unknown;
+      } catch {
+        break probe;
+      }
+      if (typeof report !== "object" || report === null) break probe;
+      const rec = report as Record<string, unknown>;
+      const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
+      const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
+      if (rec["timedOut"] === true) {
+        outcome = { status: "timeout" };
+        break probe;
+      }
+      if (rec["errorCode"] === "ENOENT") {
+        outcome = { status: "not_found" };
+        break probe;
+      }
+      if (rec["overflow"] === true) {
+        // #1025: when the direct child exits cleanly with a parseable version
+        // line, a background grandchild flooding stdout past the cap (possibly
+        // before the exit event is delivered) must not turn the good exit into
+        // a false ENOBUFS failure. A killed/signalled or version-less output
+        // still fails closed as ENOBUFS below.
+        const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
+        const overflowSignal = rec["signal"];
+        const cleanExit =
+          overflowStatus === 0 &&
+          (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
+        const versionLine = firstLine(reportStdout.slice(0, 512));
+        if (cleanExit && isVersionLine(versionLine)) {
+          outcome = { status: "ok", version: versionLine };
+        } else {
+          outcome = { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+        }
+        break probe;
+      }
+      if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
+        outcome = { status: "signal", signal: rec["signal"] };
+        break probe;
+      }
+      if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
+        const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
+        outcome = { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+        break probe;
+      }
+      const status = typeof rec["status"] === "number" ? rec["status"] : null;
+      if (status !== 0) {
+        outcome = { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
+        break probe;
+      }
+      const line = firstLine(reportStdout);
+      outcome = isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
     }
-    if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
-      return { status: "signal", signal: rec["signal"] };
-    }
-    if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
-      const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
-      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
-    }
-    const status = typeof rec["status"] === "number" ? rec["status"] : null;
-    if (status !== 0) {
-      return { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
-    }
-    const line = firstLine(reportStdout);
-    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
   } catch {
-    return null;
+    outcome = null;
   } finally {
     if (dir !== undefined) {
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {
-        cleanupFailed = true;
+        // #1312: surface the leaked dir on the result (doctor WARN names it)
+        // instead of voiding the failure while the probe reports ok.
+        cleanupLeakedPath = dir;
       }
     }
-    void cleanupFailed;
   }
+  return cleanupLeakedPath === undefined ? { result: outcome } : { result: outcome, cleanupLeakedPath };
 }
 
 export function defaultVersionProbe(
@@ -791,12 +848,18 @@ export function defaultVersionProbe(
     if (resolved === null) return { status: "not_found" };
     target = resolved;
   }
+  // #1312: a supervisor temp dir leaked on the supervised path stays named
+  // on whichever result (supervised or direct fallback) is returned.
+  let cleanupLeakedPath: string | undefined;
+  const finish = (result: VersionProbeResult): VersionProbeResult =>
+    withCleanupLeakedPath(result, cleanupLeakedPath);
   try {
     // #452: settle on child exit via the supervisor when available, so a
     // grandchild holding the stdout pipe cannot discard a good version;
     // resolution above already applied #342 trusted-dir discipline.
     const supervised = probeViaSupervisor(target, args, timeoutMs);
-    if (supervised !== null) return supervised;
+    cleanupLeakedPath = supervised.cleanupLeakedPath;
+    if (supervised.result !== null) return finish(supervised.result);
     const result = spawnSync(target, [...args], {
       timeout: timeoutMs,
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
@@ -806,31 +869,31 @@ export function defaultVersionProbe(
     const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
     // Order matters: a timed-out probe also carries a kill signal, and so
     // does a buffer-overflow kill — both must win over the signal branch.
-    if (errCode === "ETIMEDOUT") return { status: "timeout" };
-    if (errCode === "ENOENT") return { status: "not_found" };
+    if (errCode === "ETIMEDOUT") return finish({ status: "timeout" });
+    if (errCode === "ENOENT") return finish({ status: "not_found" });
     if (errCode === "ENOBUFS") {
-      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+      return finish({ status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" });
     }
     if (result.signal !== null && result.signal !== undefined) {
-      return { status: "signal", signal: result.signal };
+      return finish({ status: "signal", signal: result.signal });
     }
     if (result.error !== undefined) {
-      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(String(result.error.message)) };
+      return finish({ status: "failed", exitCode: null, stderrFirstLine: firstLine(String(result.error.message)) });
     }
     if (result.status !== 0) {
-      return {
+      return finish({
         status: "failed",
         exitCode: result.status,
         stderrFirstLine: firstLine(typeof result.stderr === "string" ? result.stderr : ""),
-      };
+      });
     }
     const line = firstLine(typeof result.stdout === "string" ? result.stdout : "");
-    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+    return finish(isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return message.includes("ENOENT")
-      ? { status: "not_found" }
-      : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+      ? finish({ status: "not_found" })
+      : finish({ status: "failed", exitCode: null, stderrFirstLine: firstLine(message) });
   }
 }
 
@@ -1939,6 +2002,12 @@ function doneBriefBinding(text: string): number | "malformed" | undefined {
 export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   const briefSeq = new Map<string, number>();
   const knownMembers = collectExactMemberNames(messages);
+  // #1310/#23: genuine poster identities, distinct from hint-only text tokens.
+  const authorNames = new Set<string>();
+  for (const message of messages) {
+    const author = statusMemberName(message.from);
+    if (author !== "") authorNames.add(author);
+  }
   // Latest UNBOUND (legacy) completion per author. Bound completions are
   // tracked separately so stale bindings never mask a legacy completion.
   const unboundDoneSeq = new Map<string, number>();
@@ -1946,8 +2015,26 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   for (const message of messages) {
     const author = resolveStatusMember(statusMemberName(message.from), knownMembers);
     if (author === "coordinator") {
+      // CR: brief each distinct exact @token for its own recipient — core
+      // collapses `@alice @alice-` into one stored mention, so resolving
+      // per stored mention alone would lose the prefix member's brief.
+      // Yield rule (#23): a token-only candidate that never posted yields
+      // to an exact-name author of the trimmed base (`@alice-` briefs
+      // `alice` when only `alice` exists); poster tokens stay exact
+      // (#1310) and unposted tokens with no exact-name author are the
+      // identity themselves (#1185).
+      const coveredBases = new Set<string>();
+      for (const token of exactMentionTokensFromText(message.text)) {
+        if (token === "" || token === "all" || token === "coordinator" || !knownMembers.has(token)) continue;
+        const base = trimTrailingHyphens(token);
+        const recipient = authorNames.has(token) || !authorNames.has(base) ? token : base;
+        briefSeq.set(recipient, Math.max(briefSeq.get(recipient) ?? -1, message.seq));
+        coveredBases.add(base);
+      }
       for (const mention of message.mentions) {
-        const name = resolveStatusMention(statusMemberName(mention), message.text, knownMembers);
+        const raw = statusMemberName(mention);
+        if (coveredBases.has(trimTrailingHyphens(raw))) continue;
+        const name = resolveStatusMention(raw, message.text, knownMembers, authorNames);
         if (name !== "" && name !== "all" && name !== "coordinator") {
           briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
         }
@@ -1990,7 +2077,9 @@ function trimTrailingHyphens(value: string): string {
 /** Exact @mention tokens from text with trailing hyphens preserved for status name resolution. */
 function exactMentionTokensFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  // CR: core mentionsFromText strips backtick-quoted spans, so a quoted
+  // `@alice-` is not a mention — token extraction must skip them too.
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -2028,19 +2117,47 @@ function resolveStatusMember(name: string, known: ReadonlySet<string>): string {
   return matches.length === 1 && only !== undefined ? only : name;
 }
 
-function resolveStatusMention(name: string, text: string, known: ReadonlySet<string>): string {
+function longestName(candidates: ReadonlySet<string>): string {
+  const sorted = [...candidates].sort((a, b) => b.length - a.length || a.localeCompare(b));
+  return sorted[0] ?? "";
+}
+
+function resolveStatusMention(
+  name: string,
+  text: string,
+  known: ReadonlySet<string>,
+  authors: ReadonlySet<string>,
+): string {
   if (name === "") return name;
-  if (known.has(name)) return name;
+  // #1310: the exact @token written in the coordinator text must win over
+  // the known set once that token is a genuine poster. Core mention
+  // extraction trims trailing hyphens, so `@alice-` is stored as mention
+  // `alice`; when `alice-` herself has posted, the old `known.has(name)`
+  // short-circuit re-keyed her brief to the prefix member `alice` as soon
+  // as `alice` posted, resurrecting it after her bound completion.
+  // Candidates trimming to the same base differ only in trailing hyphens,
+  // so the longest exact text token is the most specific match.
+  // PR #1283 #23 reconciliation: a token-only candidate (that member has
+  // never posted) still yields to an exact-name author — when only `alice`
+  // exists on the board, `@alice-` briefs `alice`. With no exact-name
+  // author either, the token itself is the identity (#1185, not-yet-posted
+  // `alice-`). A stored mention ending in "-" is already an exact name
+  // (foreign lines carry it verbatim) and stays authoritative.
+  if (name.endsWith("-") && known.has(name)) return name;
   const base = trimTrailingHyphens(name);
   const candidates = new Set<string>();
   for (const token of exactMentionTokensFromText(text)) {
     if (trimTrailingHyphens(token) === base && known.has(token)) candidates.add(token);
   }
-  if (candidates.size === 1) {
-    const only = candidates.values().next().value;
-    if (only !== undefined) return only;
+  if (candidates.size > 0) {
+    const authorCandidates = new Set([...candidates].filter((candidate) => authors.has(candidate)));
+    if (authorCandidates.size > 0) return longestName(authorCandidates);
+    if (authors.has(name)) return name;
+    return longestName(candidates);
   }
-  return resolveStatusMember(name, known);
+  // No unquoted exact token names this brief: the stored mention stands
+  // verbatim (a backtick-quoted `@alice-` must not re-key it to alice-).
+  return name;
 }
 
 /** Parse the anchored `[done] brief=#<N>` binding; malformed binding tokens are not legacy unbound. */

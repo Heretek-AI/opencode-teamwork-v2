@@ -348,6 +348,23 @@ function safeGet(source: unknown, key: string): unknown {
   }
 }
 
+/**
+ * #1313: like `safeGet`, but distinguishes a throwing getter from an absent
+ * property. Registration/retention sites use this so a hostile `then`/
+ * `dispose` getter is never misread as "absent" (which falsely claimed
+ * registration success or silently lost dispose retention).
+ */
+type SafeGetResult = { threw: true; error: unknown } | { threw: false; value: unknown };
+
+function safeGetStrict(source: unknown, key: string): SafeGetResult {
+  try {
+    if (source === null || source === undefined) return { threw: false, value: undefined };
+    return { threw: false, value: (source as Record<string, unknown>)[key] };
+  } catch (error) {
+    return { threw: true, error };
+  }
+}
+
 function textResult(text: string): ToolResult {
   return { content: [{ type: "text", text }] };
 }
@@ -3247,7 +3264,7 @@ const JSON_SCHEMA_TYPE_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /** #425/#615/#700/#841: unsupported assertion keywords fail loudly at every walked subschema node. */
-const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "$dynamicRef", "$recursiveRef", "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties"];
+const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "$dynamicRef", "$recursiveRef", "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties", "contentSchema"];
 
 /**
  * #700: static keyword-shape validation independent of the reply value.
@@ -14805,8 +14822,12 @@ function permissionEvaluateHandler(
   notes: string[],
   setupState: PluginSetupState,
   hostCtx?: unknown,
+  isCleanupCalled: () => boolean = () => false,
 ): HookHandler {
   return (event) => {
+    // #1314: a stale handler invoked after unload is inert — no event
+    // mutation, no notes growth, no WARN (mirrors #907/#819).
+    if (isCleanupCalled()) return;
     let eventFieldsUnreadable = false;
     let eventSnapshot: Record<string, unknown> | undefined;
     try {
@@ -14874,6 +14895,7 @@ function permissionEvaluateHandler(
         }
       }
     } catch (error) {
+      if (isCleanupCalled()) return;
       const detail = errorMessage(error);
       notes.push(`permission.evaluate handler failed (${detail})`);
       // #664: fail closed on the deny-decision path instead of notes-only
@@ -14927,8 +14949,12 @@ function toolExecuteBeforeHandler(
   notes: string[],
   setupState: PluginSetupState,
   hostCtx?: unknown,
+  isCleanupCalled: () => boolean = () => false,
 ): HookHandler {
   return (event) => {
+    // #1314: a stale handler invoked after unload is inert — no event
+    // mutation, no notes growth, no WARN (mirrors #907/#819).
+    if (isCleanupCalled()) return;
     let eventFieldsUnreadable = false;
     let eventSnapshot: Record<string, unknown> | undefined;
     try {
@@ -15003,6 +15029,7 @@ function toolExecuteBeforeHandler(
         }
       }
     } catch (error) {
+      if (isCleanupCalled()) return;
       const detail = errorMessage(error);
       notes.push(`tool.execute.before handler failed (${detail})`);
       // #664: same fail-closed rule as permission.evaluate — re-classify
@@ -15074,8 +15101,8 @@ function registerHooks(
   },
   setupState: PluginSetupState = createSetupState(),
 ): Record<string, HookHandler> {
-  const permissionEvaluate = permissionEvaluateHandler(notes, setupState, ctx);
-  const toolExecuteBefore = toolExecuteBeforeHandler(notes, setupState, ctx);
+  const permissionEvaluate = permissionEvaluateHandler(notes, setupState, ctx, lifecycle.cleanupCalled);
+  const toolExecuteBefore = toolExecuteBeforeHandler(notes, setupState, ctx, lifecycle.cleanupCalled);
   const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => unknown }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
@@ -15176,7 +15203,19 @@ function registerHooks(
   let permissionRegistered = false;
   let toolRegistered = false;
   const retainResolvedRegistration = (label: string, registration: unknown): void => {
-    const dispose = safeGet(registration, "dispose");
+    // #1313: a throwing `dispose` getter must surface loudly instead of
+    // silently reading as "no dispose" and leaking retention. Post-cleanup
+    // late settlement stays silent (#819/#977).
+    const disposeRead = safeGetStrict(registration, "dispose");
+    if (disposeRead.threw) {
+      if (!lifecycle.cleanupCalled()) {
+        const message = `hook registration (${label}) dispose unavailable: ${errorMessage(disposeRead.error)}`;
+        notes.push(message);
+        loudSignal(ctx, "warn", `[teamwork] WARN: ${message}`);
+      }
+      return;
+    }
+    const dispose = disposeRead.value;
     if (typeof dispose === "function") {
       lifecycle.retainDispose(`hook registration (${label})`, () =>
         (dispose as () => unknown).call(registration),
@@ -15205,7 +15244,11 @@ function registerHooks(
           recordRegistrationFailure(attempt.label, error);
           continue;
         }
-        if (typeof safeGet(result, "then") === "function") {
+        // #1313: a throwing `then` getter is a rejecting thenable — route it
+        // through the same async settlement path (Promise.resolve rejects,
+        // the chain advances, never a false registered claim).
+        const thenRead = safeGetStrict(result, "then");
+        if (thenRead.threw || typeof thenRead.value === "function") {
           Promise.resolve(result).then(
             (registration: unknown) => {
               // #819: late settlement after cleanup must not signal
@@ -15741,11 +15784,11 @@ async function resolveSwarmAddPlans(
 }
 
 function isThenableValue(value: unknown): boolean {
-  return (
-    value !== null &&
-    (typeof value === "object" || typeof value === "function") &&
-    typeof safeGet(value, "then") === "function"
-  );
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+  // #1313: a throwing `then` getter is a rejecting thenable — callers route
+  // it through Promise.resolve settlement instead of treating it as sync.
+  const thenRead = safeGetStrict(value, "then");
+  return thenRead.threw || typeof thenRead.value === "function";
 }
 
 /** #1177: handle thenable host logger returns so rejections never surface unhandled. */
@@ -15784,6 +15827,20 @@ const plugin = {
     // this setup — per-fire counters alone false-degrade on a
     // duplicate-rejecting re-fire while fire #1's tools stand.
     const cumulativeRegistered = new Set<string>();
+    // #1311: per-name latest registering transform fire. A late async
+    // rejection from an earlier fire must not roll back names a later fire
+    // has since re-registered in this setup.
+    let transformFireCounter = 0;
+    const latestRegisteringFire = new Map<string, number>();
+    // CR (PR #1325): names with at least one claim that settled as
+    // accepted (sync-accept or thenable resolved non-false). A late
+    // rejection rolls back the provisional entry only when no claim
+    // for the name ever confirmed — a failed attempt must not erase a
+    // successful registration, and a name whose attempts all failed
+    // must not stay dispatchable.
+    const confirmedRegistered = new Set<string>();
+    // Unsettled thenable add attempts per name (all fires of this setup).
+    const pendingAddAttempts = new Map<string, number>();
     // #818: this setup's own execute registry for workflow `call_tool`
     // dispatch and host bare-name alias resolution — never shared across
     // setups, and released by this setup's cleanup on unload.
@@ -15858,11 +15915,8 @@ const plugin = {
     ): void => {
       try {
         const result = dispose();
-        if (
-          result !== null &&
-          (typeof result === "object" || typeof result === "function") &&
-          typeof safeGet(result, "then") === "function"
-        ) {
+        // #1313: throwing `then` getters route through Promise.resolve too.
+        if (isThenableValue(result)) {
           void Promise.resolve(result).catch((error: unknown) => {
             reportRegistrationDisposeFailure(label, error, silent);
           });
@@ -15888,7 +15942,14 @@ const plugin = {
       for (const dispose of retainedRegistrationDisposes.splice(0)) dispose();
     };
     const retainTransformRegistrationDispose = (registration: unknown): void => {
-      const dispose = safeGet(registration, "dispose");
+      // #1313: a throwing `dispose` getter must surface instead of silently
+      // losing retention (silent only for post-cleanup settlement, #977).
+      const disposeRead = safeGetStrict(registration, "dispose");
+      if (disposeRead.threw) {
+        reportRegistrationDisposeFailure("tool registration", disposeRead.error, cleanupCalled);
+        return;
+      }
+      const dispose = disposeRead.value;
       if (typeof dispose === "function") {
         retainRegistrationDispose("tool registration", () =>
           (dispose as () => unknown).call(registration),
@@ -15908,9 +15969,12 @@ const plugin = {
               if (cleanupCalled) return;
               transformFired = true;
               clearWatchdog();
+              const fireGeneration = ++transformFireCounter;
               const namesBeforeFire = new Set(cumulativeRegistered);
-              const notesBeforeFire = notes.length;
-              const toolsFailureBeforeFire = toolsFailure;
+              // CR (PR #1325): this fire's own `notes` entries, by identity,
+              // so duplicate-only cleanup removes only what this fire wrote
+              // — never notes other fires appended meanwhile.
+              const ownNotes: string[] = [];
               let localFailure: string | undefined;
               let localOtherFailure = false;
               const localAddFailedNames: string[] = [];
@@ -15919,9 +15983,21 @@ const plugin = {
               const fail = (message: string): void => {
                 if (localFailure === undefined) localFailure = message;
                 recordToolsFailure(message);
+                ownNotes.push(`tool registration degraded: ${message}`);
               };
+              // #1311: this name was re-registered by a later transform fire;
+              // this fire's late settlement no longer owns it.
+              const isSupersededByLaterFire = (name: string): boolean =>
+                (latestRegisteringFire.get(name) ?? 0) > fireGeneration;
               const rollbackRejectedAdd = (toolDef: ToolDefinition): void => {
-                if (namesBeforeFire.has(toolDef.name)) return;
+                // CR (PR #1325): prune the provisional entry only when no
+                // claim for the name ever confirmed and none is still
+                // pending — a later fire's pending/successful claim stands,
+                // and when every attempt has failed the name must go.
+                if (confirmedRegistered.has(toolDef.name)) return;
+                if ((pendingAddAttempts.get(toolDef.name) ?? 0) > 0) return;
+                if ((latestRegisteringFire.get(toolDef.name) ?? 0) > fireGeneration) return;
+                latestRegisteringFire.delete(toolDef.name);
                 toolExecuteRegistry.delete(toolDef.name);
                 cumulativeRegistered.delete(toolDef.name);
               };
@@ -15937,10 +16013,18 @@ const plugin = {
                   localFailure !== undefined &&
                   !localOtherFailure &&
                   localAddFailedNames.length > 0 &&
-                  localAddFailedNames.every((name) => namesBeforeFire.has(name));
+                  localAddFailedNames.every(
+                    (name) =>
+                      confirmedRegistered.has(name) ||
+                      (namesBeforeFire.has(name) && cumulativeRegistered.has(name) && confirmedRegistered.has(name)),
+                  );
                 if (duplicateOnlyFailure) {
-                  notes.length = notesBeforeFire;
-                  toolsFailure = toolsFailureBeforeFire;
+                  // CR (PR #1325): remove only this fire's own failure
+                  // notes; other fires' notes/toolsFailure stand.
+                  for (const own of ownNotes) {
+                    const at = notes.lastIndexOf(own);
+                    if (at >= 0) notes.splice(at, 1);
+                  }
                   emitToolSignal(undefined, cumulativeRegistered.size);
                 } else {
                   emitToolSignal(localFailure, cumulativeRegistered.size);
@@ -15997,9 +16081,20 @@ const plugin = {
                     const addResult = (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
                     if (isThenableValue(addResult)) {
                       pendingEditorOps += 1;
+                      // #1311: claim ownership for this fire until settlement;
+                      // a later fire re-registering the name supersedes us.
+                      latestRegisteringFire.set(toolDef.name, fireGeneration);
+                      pendingAddAttempts.set(toolDef.name, (pendingAddAttempts.get(toolDef.name) ?? 0) + 1);
+                      const settleAttempt = (accepted: boolean): void => {
+                        const left = (pendingAddAttempts.get(toolDef.name) ?? 1) - 1;
+                        if (left <= 0) pendingAddAttempts.delete(toolDef.name);
+                        else pendingAddAttempts.set(toolDef.name, left);
+                        if (accepted) confirmedRegistered.add(toolDef.name);
+                      };
                       Promise.resolve(addResult).then(
                         (resolved: unknown) => {
-                          if (resolved === false) {
+                          settleAttempt(resolved !== false);
+                          if (resolved === false && !isSupersededByLaterFire(toolDef.name)) {
                             rollbackRejectedAdd(toolDef);
                             if (!cleanupCalled) {
                               localAddFailedNames.push(toolDef.name);
@@ -16009,10 +16104,17 @@ const plugin = {
                           settleEditorOp();
                         },
                         (error: unknown) => {
-                          rollbackRejectedAdd(toolDef);
-                          if (!cleanupCalled) {
-                            localAddFailedNames.push(toolDef.name);
-                            fail(`editor.add(${toolDef.name}) failed: ${errorMessage(error)}`);
+                          settleAttempt(false);
+                          // #1311: a name a later fire re-registered stands in
+                          // the catalog — this late rejection must neither
+                          // prune it nor degrade this setup. When every
+                          // claim failed, rollback+degrade still happen.
+                          if (!isSupersededByLaterFire(toolDef.name) || !confirmedRegistered.has(toolDef.name)) {
+                            rollbackRejectedAdd(toolDef);
+                            if (!cleanupCalled) {
+                              localAddFailedNames.push(toolDef.name);
+                              fail(`editor.add(${toolDef.name}) failed: ${errorMessage(error)}`);
+                            }
                           }
                           settleEditorOp();
                         },
@@ -16030,6 +16132,9 @@ const plugin = {
                       fail(`editor.add(${toolDef.name}) failed: host editor rejected the definition (returned false)`);
                       return false;
                     }
+                    // #1311: sync acceptance claims this name for this fire.
+                    latestRegisteringFire.set(toolDef.name, fireGeneration);
+                    confirmedRegistered.add(toolDef.name);
                     return true;
                   } catch (error) {
                     localAddFailedNames.push(toolDef.name);
@@ -16070,7 +16175,9 @@ const plugin = {
           // #782: the v2.6.7 transform registrar returns Promise<Registration>;
           // handle it so an async rejection never becomes an unhandled
           // rejection, degrades loudly, and a resolved dispose is retained.
-          if (typeof safeGet(transformResult, "then") === "function") {
+          // #1313: a throwing `then` getter is a rejecting thenable.
+          const transformThenRead = safeGetStrict(transformResult, "then");
+          if (transformThenRead.threw || typeof transformThenRead.value === "function") {
             Promise.resolve(transformResult).then(
               (registration: unknown) => {
                 retainTransformRegistrationDispose(registration);
@@ -16157,6 +16264,9 @@ const plugin = {
         // #818: release this setup's execute closures on unload; other setups
         // in the same process keep their own isolated registries.
         toolExecuteRegistry.clear();
+        latestRegisteringFire.clear();
+        confirmedRegistered.clear();
+        pendingAddAttempts.clear();
         notes.push("cleanup: plugin unloaded");
         if (cancelledOnUnload > 0) {
           notes.push(`cleanup: cancelled ${cancelledOnUnload} running workflow(s) on unload (#333)`);

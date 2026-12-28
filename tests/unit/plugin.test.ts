@@ -2479,11 +2479,12 @@ describe("Tier 2C #218: each hook registrar shape in isolation", () => {
     expect(beforeCaptured).toHaveLength(1);
     expect([...genericCaptured.keys()].sort()).toEqual(["evaluate"]);
     if (!cleanup) throw new Error("setup returned no cleanup");
-    expect(cleanup().join("\n")).toContain("boom-perm-218");
-    // And the surviving tool-hook handler still gates correctly.
+    // And the surviving tool-hook handler still gates correctly. Invoked
+    // BEFORE cleanup(): post-cleanup handlers are inert under #1314.
     const event: Record<string, unknown> = { tool: "teamwork_view_write", agent: "alice", effect: "allow" };
     beforeCaptured[0]?.(event);
     expect(event["effect"]).toBe("deny");
+    expect(cleanup().join("\n")).toContain("boom-perm-218");
   });
 });
 

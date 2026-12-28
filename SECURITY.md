@@ -44,18 +44,18 @@ with exploit details.
   `tool.execute.before` hook alone as a security boundary.
 - **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
-  the core account-home fallback (`src/core/index.ts:571`, `spawnSync`
+  the core account-home fallback (`src/core/index.ts:585`, `spawnSync`
   for absolute `getent passwd`, `shell:false`, minimal fixed environment,
   timeout/buffer caps), the core Git version probe
-  (`src/core/index.ts:864`, `spawnSync`, `shell:false`, scrubbed
+  (`src/core/index.ts:878`, `spawnSync`, `shell:false`, scrubbed
   environment, timeout/buffer caps), and core git operations
-  (`src/core/index.ts:954`, `spawnSync`, `shell:false`, scrubbed
+  (`src/core/index.ts:968`, `spawnSync`, `shell:false`, scrubbed
   environment, timeout/buffer caps);
-  the CLI probe supervisor script (`src/cli/index.ts:659`, `spawn` inside
+  the CLI probe supervisor script (`src/cli/index.ts:694`, `spawn` inside
   `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
-  `spawnSync` (`src/cli/index.ts:707`, `shell:false`, timeout/buffer
+  `spawnSync` (`src/cli/index.ts:745`, `shell:false`, timeout/buffer
   caps); and the direct CLI version-probe fallback
-  (`src/cli/index.ts:800`, `spawnSync`, timeout/buffer caps). There is no
+  (`src/cli/index.ts:863`, `spawnSync`, timeout/buffer caps). There is no
   `execFileSync` use in `src/`.
 
 ## Host hygiene (outside repo enforcement)

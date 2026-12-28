@@ -30,9 +30,11 @@
  *    violation in that construct, never a false positive by itself.
  *  - Catch bodies are then judged on the masked text: split into
  *    top-level `;` statements; a body is a swallow iff every statement is
- *    empty or a simple noop operand (`void <operand>`, bare literal or
- *    identifier/property path, parenthesized operand, or nested empty
- *    block). Anything else (return/throw/assign/call/control flow/...)
+ *    empty or a noop statement (a simple noop operand, a pure literal
+ *    expression such as a unary/array/object literal or a comma sequence
+ *    of pure operands, a dead declaration with pure literal initialisers,
+ *    a parenthesized operand, or a nested empty block — #1305). Anything
+ *    else (return/throw/assign/call/control flow/...)
  *    is effectful and never flagged. Promise handlers are flagged only
  *    for the documented swallow shapes: an arrow/function body that is
  *    a noop body, `() => void <operand>`, `() => undefined`, or an
@@ -866,6 +868,69 @@ function isNoopCallStatement(raw, noopNames) {
 }
 
 /**
+ * Dead declaration with only pure literal initialisers (`const x=1;`,
+ * `let y="a", z=[1];` — #1305): every declarator binds a simple name
+ * (an optional TS type annotation is stripped) to a pure literal
+ * expression. Destructuring patterns, missing initialisers and
+ * effectful initialisers are never judged pure. `var` is excluded:
+ * its function-scoped binding can update a value read after the catch
+ * (`var failed=false; try{throw 1}catch{var failed=true} return failed`)
+ * so the declaration is not provably dead without scope analysis.
+ * @param {string} raw masked statement
+ * @returns {boolean}
+ */
+function isDeadPureDeclaration(raw) {
+  const s = trimWhitespace(raw);
+  let rest = "";
+  for (const word of ["const", "let"]) {
+    if (startsWithWord(s, 0, word)) {
+      rest = trimWhitespace(s.slice(word.length));
+      break;
+    }
+  }
+  if (rest === "") return false;
+  return splitTopLevel(rest, ",").every((declarator) => {
+    const decl = trimWhitespace(declarator);
+    if (decl === "") return false;
+    // Find the top-level declarator `=` (not `==`, `=>`, `>=`, ...).
+    let eq = -1;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    for (let i = 0; i < decl.length; i += 1) {
+      const ch = decl[i] ?? "";
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket = Math.max(0, bracket - 1);
+      else if (ch === "{") brace += 1;
+      else if (ch === "}") brace = Math.max(0, brace - 1);
+      else if (ch === "=" && paren === 0 && bracket === 0 && brace === 0) {
+        const prev = decl[i - 1] ?? "";
+        const next = decl[i + 1] ?? "";
+        if (
+          next !== "=" &&
+          next !== ">" &&
+          prev !== "=" &&
+          prev !== "!" &&
+          prev !== "<" &&
+          prev !== ">"
+        ) {
+          eq = i;
+          break;
+        }
+      }
+    }
+    if (eq === -1) return false;
+    let namePart = trimWhitespace(splitTopLevel(decl.slice(0, eq), ":")[0] ?? "");
+    if (namePart.endsWith("?")) namePart = trimWhitespace(namePart.slice(0, -1));
+    if (!isSimpleIdentifierWord(namePart)) return false;
+    const init = trimWhitespace(decl.slice(eq + 1));
+    return init !== "" && isPureLiteralExpression(init);
+  });
+}
+
+/**
  * @param {string} raw
  * @param {Set<string>} [noopNames]
  * @returns {boolean}
@@ -887,16 +952,22 @@ function isNoopStatement(raw, noopNames) {
     return isNoopBody(s.slice(1, close), noopNames);
   }
   if (isNoopCallStatement(s, noopNames)) return true;
-  if (startsWithWord(s, 0, "void")) {
-    const rest = trimWhitespace(s.slice(4));
-    return rest !== "" && isSimpleOperand(rest);
-  }
   // Control-flow keywords are identifier-shaped but effectful as statements
   // (`return;`, `break;`, ...); never read them as bare noop operands.
   for (const word of ["return", "break", "continue", "throw", "yield", "await"]) {
     if (startsWithWord(s, 0, word)) return false;
   }
-  return isSimpleOperand(s);
+  // #1305: mirror the promise judge — pure literal expressions (unary,
+  // array/object literals, `void <pure>`, comma sequences of pures) and
+  // dead declarations with pure literal initialisers hold no effectful
+  // statement. Effectful forms (`foo()`, `x++`, effectful initialisers)
+  // make isPureLiteralExpression/isDeadPureDeclaration return false.
+  if (startsWithWord(s, 0, "void")) {
+    const rest = trimWhitespace(s.slice(4));
+    return rest !== "" && isPureLiteralExpression(rest);
+  }
+  if (isDeadPureDeclaration(s)) return true;
+  return isPureLiteralExpression(s);
 }
 
 /**
@@ -1012,9 +1083,10 @@ function isPureObjectEntry(raw) {
 /**
  * A masked expression with no possible side effect: a simple operand
  * (literal / identifier / property path, parenthesized), a unary
- * application thereof, or an object/array literal built only from
- * pure literal expressions (#450). Any call, computed key, spread, or
- * operator expression is NOT pure and keeps the handler unflagged.
+ * application thereof, a comma sequence of pure operands (#1305), or
+ * an object/array literal built only from pure literal expressions
+ * (#450). Any call, computed key, spread, or other operator
+ * expression is NOT pure and keeps the handler unflagged.
  * @param {string} raw
  * @returns {boolean}
  */
@@ -1027,6 +1099,14 @@ function isPureLiteralExpression(raw) {
   }
   if (s === "") return false;
   if (isSimpleOperand(s)) return true;
+  // SequenceExpression: a comma expression is pure iff every operand is
+  // pure (`(0,1)`, `0,1` — #1305, flagged by both catch judges). Commas
+  // nested in brackets/parens/braces are not top-level here, so array,
+  // object and call separators never reach this branch as one operand.
+  const sequenceParts = splitTopLevel(s, ",");
+  if (sequenceParts.length > 1) {
+    return sequenceParts.every((part) => isPureLiteralExpression(part));
+  }
   // `void <pure>` has no side effect and mirrors the void noop family
   // when wrapped in grouping parentheses (`() => (void 0)`, #1195).
   if (startsWithWord(s, 0, "void")) {
@@ -1382,7 +1462,7 @@ function isNoopPromiseHandler(rawArg, noopNames) {
   if (isNoopCallStatement(rhs, noopNames)) return true;
   if (startsWithWord(rhs, 0, "void")) {
     const rest = trimWhitespace(rhs.slice(4));
-    return rest !== "" && isSimpleOperand(rest);
+    return rest !== "" && isPureLiteralExpression(rest);
   }
   if (rhs === "undefined") return true;
   return isPureLiteralExpression(rhs);

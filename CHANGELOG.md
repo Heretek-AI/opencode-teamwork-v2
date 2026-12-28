@@ -4,6 +4,20 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Audit remediation cycle 2026-12-28 (Epic #1324 / Audit Epic #1285)**:
+  all 21/21 Wave-2 verified findings fixed (P0/P1 vacuous; P2 2/2,
+  P3 19/19): agent prompts corrected for `board_read` `sinceSeq`
+  semantics; trace redaction covers presigned-URL/header signatures
+  and singular credentials; plugin `contentSchema` loud-fail,
+  post-cleanup hook inertness, throwing-getter registration fail-close,
+  and async cross-fire rollback ownership; core lock-tombstone/
+  oversized-lock reclaim, `detectStall` future/unparseable timestamps,
+  sparse-escape handling, and `refs/remotes`/reflog land-guard sole-copy
+  enumeration; CLI trailing-hyphen brief keying and probe temp-leak
+  doctor WARN; build/lint/CI/CODEOWNERS guard hardenings; duplicate
+  `--effort` trace-lock pin; SECURITY/HANDOFF doc sync. Independent
+  verification, E2E base adjudication, and sabotage spot-check recorded
+  in `docs/NOTES.md`.
 - **Gateway sandbox for live `/teamwork` analysis**: added
   `contrib/agy-sandbox/` (pinned agy 1.6.4 Enterprise Gateway container,
   offline deterministic mock gateway, optional magpie routing-group alias

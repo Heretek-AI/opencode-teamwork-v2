@@ -67,7 +67,7 @@ Required parameters (plugin schemas; extra fields rejected): `teamwork_board_pos
 optional `kind` (`"message"` default, `kind:"done"` for your completion
 report in step 2) and `channel` (default: first subscribed channel, else
 `main`); `teamwork_board_read` — required `runId`, optional
-`sinceSeq` (non-negative integer, default 0), `member`, and `channel`
+`sinceSeq` (omitted: most-recent-`limit`(default-20); given: oldest-`limit`-after-cursor), `member`, and `channel`
 (omitted: own view; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel),

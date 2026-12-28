@@ -201,6 +201,49 @@ describe("trace harness Helium and gateway-model lock", () => {
       expectManifestStrict(matchingLocked.bundle);
     });
   }, 30_000);
+
+  test("effort preflight rejects duplicate --effort (last-wins matching tier) and empty --effort on a non-tier model before spawn", () => {
+    withTraceFixture(STUB_AGY_OUT, (fixture) => {
+      // Last-wins --effort=medium matches the gemini-helium-medium tier, so
+      // only the duplicate branch (#838) can reject this before spawn.
+      const duplicate = runHarness(fixture, {
+        harnessArgs: ["--timeout", "20"],
+        agyArgs: [
+          "--model",
+          LOCKED_MODEL,
+          "--effort",
+          "low",
+          "--effort",
+          "medium",
+          "--print=hi",
+        ],
+      });
+      expect(duplicate.status).toBe(2);
+      expect(duplicate.spawned).toBe(false);
+      const duplicateCommand = requireCommand(fixture, duplicate);
+      expect(duplicateCommand.model_lock.decision).toBe("reject");
+      expect(duplicateCommand.model_lock.mode).toBe("locked");
+      expect(duplicateCommand.model_lock.reason).toContain("duplicate --effort");
+      expect(duplicate.stderr).toContain("TRACE-AGY REJECTED (model lock):");
+      expect(duplicate.stdoutLog).not.toContain("FAKEAGY_ARGS:");
+
+      // mock-teamwork has no tier suffix, so the discordant branch cannot
+      // reject an empty --effort=; only the empty branch (#838) can.
+      const empty = runHarness(fixture, {
+        harnessArgs: ["--timeout", "20", "--gateway-model", "mock-teamwork"],
+        agyArgs: ["--model", "mock-teamwork", "--effort=", "--print=hi"],
+        env: { AGY_LLM_GATEWAY_URL: "http://127.0.0.1:1" },
+      });
+      expect(empty.status).toBe(2);
+      expect(empty.spawned).toBe(false);
+      const emptyCommand = requireCommand(fixture, empty);
+      expect(emptyCommand.model_lock.decision).toBe("reject");
+      expect(emptyCommand.model_lock.mode).toBe("locked");
+      expect(emptyCommand.model_lock.reason).toContain("--effort given without a value");
+      expect(empty.stderr).toContain("TRACE-AGY REJECTED (model lock):");
+      expect(empty.stdoutLog).not.toContain("FAKEAGY_ARGS:");
+    });
+  }, 30_000);
 });
 
 describe("trace harness argument scanner and preflight", () => {

@@ -60,7 +60,7 @@ Required parameters (plugin schemas; extra fields rejected): `teamwork_monitor_w
 optional `kind` (`"message"` default for your alerts; never `kind:"done"`
 — see the dormant rule below) and `channel` (default: first subscribed,
 else `main`); `teamwork_board_read` — required `runId`,
-optional `sinceSeq` (non-negative integer, default 0), `member`, and
+optional `sinceSeq` (omitted: most-recent-`limit`(default-20); given: oldest-`limit`-after-cursor), `member`, and
 `channel` (omitted: own view; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
 `member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel),
